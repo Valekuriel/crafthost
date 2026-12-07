@@ -5159,6 +5159,45 @@ fn whitelist_save_reaches_the_runtime_that_owns_the_folder() {
 }
 
 #[test]
+fn explicit_files_save_takes_ownership_from_a_pending_repair() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let mut fixture = WhitelistFixture::new(
+        "whitelist-files-owner",
+        None,
+        "# test server\nserver-port=25565\nwhite-list=true\nmotd=Old MOTD\n",
+        Status::Running,
+        WhitelistReply::None,
+    );
+    replace_text(&mut fixture.harness, "MOTD", "New MOTD");
+    fixture.harness.get_by_label("Whitelist enabled").click();
+    fixture.harness.run_steps(2);
+    fixture.save();
+
+    // The settings save left a pending repair. An explicit Files edit is a
+    // newer owner and must not be overwritten by that repair.
+    fixture.harness.get_by_label("Files").click();
+    fixture.harness.run_steps(2);
+    fixture
+        .harness
+        .get_by_label("Edit server.properties")
+        .click();
+    fixture.harness.run_steps(2);
+    let manual = "server-port=25565\nmotd=Manual\nwhite-list=true\n";
+    replace_text(&mut fixture.harness, "File contents", manual);
+    fixture.harness.get_by_label("Save file").click();
+    fixture.harness.run_steps(10);
+
+    assert_eq!(
+        fs::read_to_string(fixture.dir.join("server.properties")).unwrap(),
+        manual,
+        "the explicit file edit must own the file, not the stale repair"
+    );
+    fixture.finish();
+}
+
+#[test]
 fn unconfirmed_live_whitelist_change_still_persists_and_repairs_the_file() {
     let _guard = serial();
     let _scratch = scratch();
@@ -5270,6 +5309,27 @@ fn whitelist_off_save_applies_live_and_survives_reload() {
 }
 
 #[test]
+fn saving_off_writes_explicit_false_when_the_white_list_key_is_absent() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let mut fixture = WhitelistFixture::new(
+        "whitelist-missing-key",
+        Some("1.20.1"),
+        "server-port=25565\n",
+        Status::Stopped,
+        WhitelistReply::None,
+    );
+    fixture.save();
+    assert_eq!(
+        fixture.props().get("white-list"),
+        Some("false"),
+        "saving an off toggle must write the key, not rely on its default"
+    );
+    fixture.finish();
+}
+
+#[test]
 fn changing_whitelist_off_while_transitional_persists_and_requests_restart() {
     let _guard = serial();
     let _scratch = scratch();
@@ -5291,6 +5351,59 @@ fn changing_whitelist_off_while_transitional_persists_and_requests_restart() {
     assert!(
         fixture.toast("starting or stopping") && fixture.toast("Restart"),
         "the UI must explain that the transitional save needs a restart"
+    );
+    fixture.finish();
+}
+
+#[test]
+fn changing_whitelist_off_while_stopping_persists_and_requests_restart() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let mut fixture = WhitelistFixture::new(
+        "whitelist-stopping-change",
+        None,
+        "# test server\nserver-port=25565\nwhite-list=true\n",
+        Status::Stopping,
+        WhitelistReply::None,
+    );
+    fixture.harness.get_by_label("Whitelist enabled").click();
+    fixture.harness.run_steps(2);
+    fixture.save();
+    assert!(
+        !fixture.props().get_bool("white-list", true),
+        "a stopping off save must persist false"
+    );
+    assert!(
+        fixture.toast("starting or stopping") && fixture.toast("Restart"),
+        "the UI must explain that the stopping save needs a restart"
+    );
+    fixture.finish();
+}
+
+#[test]
+fn motd_only_transitional_save_does_not_claim_a_whitelist_restart() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let mut fixture = WhitelistFixture::new(
+        "whitelist-transitional-motd",
+        None,
+        "# test server\nserver-port=25565\nwhite-list=true\n",
+        Status::Starting,
+        WhitelistReply::None,
+    );
+    replace_text(&mut fixture.harness, "MOTD", "New MOTD");
+    fixture.harness.run_steps(2);
+    fixture.save();
+    assert_eq!(fixture.props().get("motd"), Some("New MOTD"));
+    assert!(
+        fixture.toast("starting or stopping"),
+        "the transition warning must still be shown"
+    );
+    assert!(
+        !fixture.toast("Restart it to apply the whitelist"),
+        "an unchanged whitelist must not promise a whitelist restart"
     );
     fixture.finish();
 }

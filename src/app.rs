@@ -977,6 +977,9 @@ struct HistoryLoad {
 struct PendingPropertiesSave {
     props: Properties,
     next_check: f64,
+    /// A failed final write is retried on the normal interval, not every
+    /// frame while the file is locked or read-only.
+    stop_attempted: bool,
 }
 
 /// The live command a running server needs for this save. Whichever value is
@@ -2849,6 +2852,12 @@ impl App {
         let after = props.get_bool("white-list", default);
         let status = self.live_status_of(id);
         let transitional = !matches!(status, Status::Stopped | Status::Running);
+        let whitelist_changed = before != after;
+        // An absent key still reads as off for older versions, but the owner's
+        // saved state must be physically present on disk. Write the canonical
+        // key without disturbing any other edited property.
+        let mut persisted = props.clone();
+        persisted.set_bool("white-list", after);
         let command = whitelist_reconcile_command(status, before, after);
         let mut applied = false;
         if let Some(command) = command {
@@ -2865,7 +2874,7 @@ impl App {
 
         // Persisting the user's save is unconditional. If the server rewrites
         // the file after this, the pending repair below restores these values.
-        self.write_server_properties(id, &cfg, props)?;
+        self.write_server_properties(id, &cfg, &persisted)?;
         if status == Status::Stopped {
             self.pending_properties.remove(id);
         } else {
@@ -2875,17 +2884,22 @@ impl App {
             self.pending_properties.insert(
                 id.to_string(),
                 PendingPropertiesSave {
-                    props: props.clone(),
+                    props: persisted.clone(),
                     next_check: self.now + 0.25,
+                    stop_attempted: false,
                 },
             );
         }
 
         let toast = if let (true, Some(command)) = (applied, command) {
             format!("server.properties saved; `{command}` applied to the running server.")
-        } else if transitional {
+        } else if transitional && (whitelist_changed || !after) {
             "server.properties saved; the server is starting or stopping. Restart it to apply the \
              whitelist."
+                .to_string()
+        } else if transitional {
+            "server.properties saved; the server is starting or stopping. The saved properties will \
+             be restored after it stops."
                 .to_string()
         } else if command.is_some() {
             "server.properties saved; the running server did not confirm the whitelist change. \
@@ -2925,9 +2939,13 @@ impl App {
             };
             let status = self.live_status_of(&id);
             if status == Status::Stopped {
+                if pending.stop_attempted && now < pending.next_check {
+                    continue;
+                }
                 if props.save(&cfg.dir).is_ok() {
                     self.pending_properties.remove(&id);
                 } else if let Some(pending) = self.pending_properties.get_mut(&id) {
+                    pending.stop_attempted = true;
                     pending.next_check = now + 0.25;
                 }
                 continue;
@@ -2940,6 +2958,7 @@ impl App {
             }
             if let Some(pending) = self.pending_properties.get_mut(&id) {
                 pending.next_check = now + 0.25;
+                pending.stop_attempted = false;
             }
         }
     }
