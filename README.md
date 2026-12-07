@@ -143,9 +143,10 @@ In-app updates
 --------------
 
 The app version comes from `Cargo.toml` (`0.2.0`); there is no hard-coded
-"newest version" in the UI. One check runs after startup, and **Settings →
-Crafthost updates → Check for updates** always performs a manual check. With no
-server created yet, **About & updates** in the empty state opens the same card.
+"newest version" in the UI. One check runs after startup, and **Crafthost
+settings → Updates → Check for updates** always performs a manual check. The
+**Crafthost settings** button in the top bar opens it; with no server created,
+the empty state offers the same entry.
 The check uses the Crafthost site's release manifest at
 `https://crafthost-ra09ml.freebuff.site/updates.json` with a short timeout and a
 16 KiB response cap. **The live endpoint is not published yet (it returns HTTP
@@ -193,7 +194,7 @@ install while a Java/runtime or software install, restore, migration, backup,
 file/catalog install, playit.gg claim, or tunnel connection is still in flight.
 A skipped version is stored in `update-state.json` and is not offered
 automatically again; manual checks still show it. After a successful relaunch,
-Settings shows **Updated to** the new version. Relaunches are never silent with
+Crafthost settings shows **Updated to** the new version. Relaunches are never silent with
 servers running, and a failed check or download is retryable from the same
 card.
 

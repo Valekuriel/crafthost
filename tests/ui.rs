@@ -13217,7 +13217,7 @@ fn update_waits_for_the_named_server_to_reach_stopped() {
 }
 
 #[test]
-fn settings_snapshot_shows_current_and_available_versions() {
+fn crafthost_settings_snapshot_shows_current_and_available_versions() {
     let _guard = serial();
     let _scratch = scratch();
 
@@ -13234,13 +13234,14 @@ fn settings_snapshot_shows_current_and_available_versions() {
         b"staged update",
     ));
     app.tab = Tab::Settings;
+    app.update.settings_open = true;
     let mut harness = harness(app);
     harness.run_steps(2);
     snapshot(&mut harness, "30-update-available");
 }
 
 #[test]
-fn settings_shows_the_version_installed_by_the_update_helper() {
+fn crafthost_settings_shows_the_version_installed_by_the_update_helper() {
     let _guard = serial();
     let _scratch = scratch();
 
@@ -13249,20 +13250,20 @@ fn settings_shows_the_version_installed_by_the_update_helper() {
     let mut app = make_app(&ctx, vec![server_config("update-success", "Updated", &dir)]);
     app.update.checked = true;
     app.update.last_success = "9.9.9".to_string();
-    app.tab = Tab::Settings;
+    app.update.settings_open = true;
     let mut harness = harness(app);
     harness.run_steps(2);
     harness.get_by_label("Updated to 9.9.9");
 }
 
 #[test]
-fn about_updates_is_available_without_creating_a_server() {
+fn crafthost_settings_is_available_without_creating_a_server() {
     let _guard = serial();
     let _scratch = scratch();
 
     let ctx = settled_ctx();
     let mut app = make_app(&ctx, Vec::new());
-    app.update.about_open = true;
+    app.update.settings_open = true;
     app.update.checked = true;
     app.update.found = Some(update_test_manifest(
         "9.9.9",
@@ -13271,8 +13272,11 @@ fn about_updates_is_available_without_creating_a_server() {
     ));
     let mut harness = harness(app);
     harness.run_steps(2);
-    harness.get_by_label("About Crafthost");
-    harness.get_by_label("Crafthost updates");
+    assert!(
+        harness.get_all_by_label("Crafthost settings").count() >= 2,
+        "the top-bar entry and the app-settings window title must be present"
+    );
+    harness.get_by_label("Updates");
     harness.get_by_label("Check for updates");
     snapshot(&mut harness, "31-about-updates");
 }
@@ -13291,7 +13295,7 @@ fn update_error_heading_distinguishes_download_from_check_failure() {
     app.update.checked = true;
     app.update.error = Some("SHA-256 mismatch: expected aa, found bb".to_string());
     app.update.error_title = "Update download failed".to_string();
-    app.tab = Tab::Settings;
+    app.update.settings_open = true;
     let mut harness = harness(app);
     harness.run_steps(2);
     harness.get_by_label("Update download failed: SHA-256 mismatch: expected aa, found bb");
@@ -14470,4 +14474,46 @@ fn paper_direct_create_downloads_and_registers_the_server() {
     );
     assert!(target.join("eula.txt").is_file());
     assert!(state.new.pending.is_none());
+}
+
+#[test]
+fn server_settings_do_not_show_app_update_controls() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("update-app-level");
+    let ctx = settled_ctx();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("update-app-level", "App Level", &dir)],
+    );
+    app.update.checked = true;
+    app.update.found = Some(update_test_manifest(
+        "9.9.9",
+        "https://crafthost-ra09ml.freebuff.site/downloads/Crafthost-9.9.9.exe",
+        b"staged update",
+    ));
+    app.tab = Tab::Settings;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    assert!(
+        harness.query_by_label("Check for updates").is_none(),
+        "server Settings must not offer an app update check"
+    );
+    assert!(
+        harness.query_by_label("Skip this version").is_none(),
+        "server Settings must not offer app update skip controls"
+    );
+    assert!(
+        harness.query_by_label("Updates").is_none(),
+        "server Settings must not have an app Updates section"
+    );
+
+    // The app-level entry is in the top bar and works while a server is selected.
+    harness.get_by_label("Crafthost settings").click();
+    harness.run_steps(2);
+    harness.get_by_label("Updates");
+    harness.get_by_label("Check for updates");
+    harness.get_by_label("Skip this version");
 }

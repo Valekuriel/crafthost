@@ -1,3 +1,4 @@
+pub mod app_settings;
 pub mod backups;
 pub mod console;
 pub mod dialogs;

@@ -49,43 +49,8 @@ impl App {
         self.delete_backup_dialog(ctx);
         self.setup_dialogs(ctx);
         self.playit_setup_dialog(ctx);
-        self.about_dialog(ctx);
+        self.app_settings_dialog(ctx);
         self.update_running_dialog(ctx);
-    }
-
-    fn about_dialog(&mut self, ctx: &egui::Context) {
-        if !self.update.about_open {
-            return;
-        }
-        let mut close = false;
-        egui::Window::new("About Crafthost")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(660.0)
-            .show(ctx, |ui| {
-                ui.set_width(640.0);
-                ui.label(RichText::new("Crafthost").size(20.0).strong());
-                ui.label(
-                    RichText::new(
-                        "Native Minecraft server manager for Windows. Updates come from the Crafthost site; no server is restarted without asking.",
-                    )
-                    .size(11.0)
-                    .color(theme::MUTED),
-                );
-                ui.add_space(8.0);
-                egui::ScrollArea::vertical()
-                    .max_height(430.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| self.update_card(ui));
-                ui.add_space(8.0);
-                if theme::ghost_button(ui, "Close").clicked() {
-                    close = true;
-                }
-            });
-        if close {
-            self.update.about_open = false;
-        }
     }
 
     fn update_running_dialog(&mut self, ctx: &egui::Context) {

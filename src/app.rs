@@ -432,9 +432,10 @@ pub struct UpdateUi {
     /// may replace the exe. The deadline prevents an update hanging forever.
     pub stop_ids: Vec<String>,
     pub stop_deadline: Option<std::time::Instant>,
-    /// The app-wide About surface is reachable from the empty state, so a
-    /// manual check does not require creating a server first.
-    pub about_open: bool,
+    /// The app-level settings window owns Crafthost's own updates. It is
+    /// reachable from the top bar and from the empty state, never from a
+    /// server's Settings tab.
+    pub settings_open: bool,
 }
 
 impl Default for UpdateUi {
@@ -460,7 +461,7 @@ impl Default for UpdateUi {
             close_after_defer: false,
             stop_ids: Vec::new(),
             stop_deadline: None,
-            about_open: false,
+            settings_open: false,
         }
     }
 }
@@ -1687,7 +1688,7 @@ impl App {
                                 self.update.notified_version = version.clone();
                                 self.toast(
                                     format!(
-                                        "Crafthost {version} is available from the Crafthost site. Open Settings, or About & updates with no server, to install it."
+                                        "Crafthost {version} is available from the Crafthost site. Open Crafthost settings in the top bar to install it."
                                     ),
                                     false,
                                 );
@@ -6915,6 +6916,10 @@ impl App {
             );
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::ghost_button(ui, "Crafthost settings").clicked() {
+                    self.update.settings_open = true;
+                }
+                ui.add_space(4.0);
                 let scanning = self.java.running() && self.java_list.is_empty();
                 if scanning {
                     ui.spinner();
@@ -7007,8 +7012,8 @@ impl App {
                 if theme::ghost_button(ui, "Import folder").clicked() {
                     self.import_folder();
                 }
-                if theme::ghost_button(ui, "About & updates").clicked() {
-                    self.update.about_open = true;
+                if theme::ghost_button(ui, "Crafthost settings").clicked() {
+                    self.update.settings_open = true;
                 }
             });
         });
@@ -7503,7 +7508,7 @@ impl App {
             let update_running = self.update.download.is_some();
             self.toast(
                 if update_running {
-                    "The app update is still downloading. Cancel it in Settings, or wait for it to finish, before closing."
+                    "The app update is still downloading. Cancel it in Crafthost settings, or wait for it to finish, before closing."
                 } else if create_running {
                     "A server is still being created. Use Cancel install in the New Server dialog, or wait for it to finish, before closing."
                 } else if download_running {

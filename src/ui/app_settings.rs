@@ -1,0 +1,289 @@
+use egui::{Align2, RichText};
+
+use crate::app::App;
+use crate::theme;
+
+use super::settings::card_header;
+
+fn shorten_update_notes(notes: &str) -> String {
+    let cleaned = notes.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.chars().count() <= 220 {
+        cleaned
+    } else {
+        format!("{}…", cleaned.chars().take(219).collect::<String>())
+    }
+}
+
+impl App {
+    /// App-level settings for Crafthost itself. This window is reachable from
+    /// the top bar and from the empty state, so a manual update check never
+    /// depends on selecting or configuring a Minecraft server.
+    pub fn app_settings_dialog(&mut self, ctx: &egui::Context) {
+        if !self.update.settings_open {
+            return;
+        }
+        let mut close = false;
+        egui::Window::new("Crafthost settings")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(660.0)
+            .show(ctx, |ui| {
+                ui.set_width(640.0);
+                ui.label(RichText::new("Crafthost").size(20.0).strong());
+                ui.label(
+                    RichText::new(
+                        "Native Minecraft server manager for Windows. These settings apply to \
+                         the whole app, not to any one server.",
+                    )
+                    .size(11.0)
+                    .color(theme::MUTED),
+                );
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .max_height(430.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| self.update_card(ui));
+                ui.add_space(8.0);
+                if theme::ghost_button(ui, "Close").clicked() {
+                    close = true;
+                }
+            });
+        if close {
+            self.update.settings_open = false;
+        }
+    }
+
+    /// The single app-update card. It is rendered only by
+    /// `app_settings_dialog`, never by a server's Settings tab.
+    fn update_card(&mut self, ui: &mut egui::Ui) {
+        let current = crate::update::current_version().to_string();
+        let checking = self.update.check.running();
+        let found = self.update.found.clone();
+        let ready = self.update.ready.is_some();
+        let skipped = found
+            .as_ref()
+            .is_some_and(|manifest| manifest.version == self.update.skipped);
+        let blockers = self.update_blockers();
+        let running = self.update_running_server_names();
+        let mut check = false;
+        let mut download = false;
+        let mut install = false;
+        let mut defer = false;
+        let mut skip: Option<bool> = None;
+        let mut cancel_download = false;
+        let mut cancel_stop = false;
+
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            card_header(
+                ui,
+                "Updates",
+                "Crafthost app updates, checked from the Crafthost site",
+                |ui| {
+                    if theme::ghost_button(ui, "Check for updates").clicked() {
+                        check = true;
+                    }
+                },
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Current version")
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+                theme::chip(ui, &current, theme::ACCENT);
+                if !self.update.last_success.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Updated to {}", self.update.last_success))
+                            .size(11.0)
+                            .color(theme::ACCENT),
+                    );
+                }
+            });
+
+            if self.update.stop_deadline.is_some() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Waiting for the affected servers to finish stopping before installing the update. The app stays open until they exit.",
+                    )
+                    .size(11.0)
+                    .color(theme::ACCENT),
+                );
+                if theme::ghost_button(ui, "Cancel update").clicked() {
+                    cancel_stop = true;
+                }
+            }
+
+            ui.add_space(4.0);
+            if checking {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("Checking the Crafthost site…")
+                            .size(11.5)
+                            .color(theme::MUTED),
+                    );
+                });
+            } else if let Some(error) = &self.update.error {
+                let title = if self.update.error_title.is_empty() {
+                    "Update failed"
+                } else {
+                    &self.update.error_title
+                };
+                ui.label(
+                    RichText::new(format!("{title}: {error}"))
+                        .size(11.0)
+                        .color(theme::RED),
+                );
+                ui.label(
+                    RichText::new(
+                        "Crafthost keeps working offline. You can try the check again at any time.",
+                    )
+                    .size(10.5)
+                    .color(theme::MUTED),
+                );
+            } else if let Some(manifest) = &found {
+                ui.label(
+                    RichText::new(if ready {
+                        format!(
+                            "Version {} is downloaded and SHA-256 verified. It is ready to install.",
+                            manifest.version
+                        )
+                    } else {
+                        format!(
+                            "Version {} is available from the Crafthost site.",
+                            manifest.version
+                        )
+                    })
+                    .size(12.0)
+                    .color(theme::TEXT),
+                );
+                if !manifest.notes.trim().is_empty() {
+                    ui.label(
+                        RichText::new(shorten_update_notes(&manifest.notes))
+                            .size(10.5)
+                            .color(theme::MUTED),
+                    );
+                }
+                if skipped {
+                    ui.label(
+                        RichText::new(
+                            "This version is skipped for automatic offers. Manual checks still show it.",
+                        )
+                        .size(10.5)
+                        .color(theme::MUTED),
+                    );
+                }
+            } else if self.update.checked {
+                ui.label(
+                    RichText::new("You're up to date.")
+                        .size(11.5)
+                        .color(theme::MUTED),
+                );
+            } else {
+                ui.label(
+                    RichText::new("Not checked yet. Crafthost checks once on startup when online.")
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+            }
+
+            if let Some(download) = &self.update.download {
+                if let Ok(progress) = download.progress.lock() {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::ProgressBar::new(progress.fraction)
+                            .desired_height(7.0)
+                            .fill(theme::ACCENT),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&progress.message)
+                                .size(10.5)
+                                .color(theme::MUTED),
+                        );
+                        if theme::ghost_button(ui, "Cancel download").clicked() {
+                            cancel_download = true;
+                        }
+                    });
+                }
+            }
+
+            if !blockers.is_empty() {
+                ui.label(
+                    RichText::new(format!(
+                        "An update must wait for {} to finish.",
+                        blockers.join(", ")
+                    ))
+                    .size(10.5)
+                    .color(theme::MUTED),
+                );
+            } else if !running.is_empty() {
+                ui.label(
+                    RichText::new(format!(
+                        "Running servers will be named before Crafthost restarts: {}.",
+                        running.join(", ")
+                    ))
+                    .size(10.5)
+                    .color(theme::MUTED),
+                );
+            }
+
+            if found.is_some() {
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ready {
+                        if theme::primary_button(ui, "Install and restart").clicked() {
+                            install = true;
+                        }
+                        if theme::ghost_button(ui, "Update on exit").clicked() {
+                            defer = true;
+                        }
+                    } else if self.update.download.is_none()
+                        && theme::primary_button(ui, "Download update").clicked()
+                    {
+                        download = true;
+                    }
+                    if skipped {
+                        if theme::ghost_button(ui, "Don't skip this version").clicked() {
+                            skip = Some(false);
+                        }
+                    } else if theme::ghost_button(ui, "Skip this version").clicked() {
+                        skip = Some(true);
+                    }
+                });
+            }
+            ui.label(
+                RichText::new(
+                    "The update comes from the Crafthost site. Crafthost verifies the download's SHA-256 before offering it and never replaces this executable while it is running.",
+                )
+                .size(10.0)
+                .color(theme::MUTED),
+            );
+        });
+
+        if check {
+            self.check_for_updates(true);
+        }
+        if download {
+            self.begin_update_download();
+        }
+        if cancel_download {
+            self.cancel_update_download();
+        }
+        if cancel_stop {
+            self.cancel_update_stop();
+        }
+        if install {
+            self.request_update_install();
+        }
+        if defer {
+            self.request_update_on_exit();
+        }
+        if let Some(skipped) = skip {
+            self.set_update_skipped(skipped);
+        }
+    }
+}
