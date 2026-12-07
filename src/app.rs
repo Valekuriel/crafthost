@@ -807,6 +807,7 @@ pub struct App {
     pub cfg: AppConfig,
     pub runtimes: HashMap<String, Runtime>,
     pub server_ui: HashMap<String, ServerUi>,
+    pending_properties: HashMap<String, PendingPropertiesSave>,
     pub selected: Option<String>,
     pub tab: Tab,
 
@@ -970,6 +971,14 @@ struct HistoryLoad {
     waiting: bool,
 }
 
+/// A save that must survive a later full-file rewrite by the server. A live
+/// command, a transitional save, and a shutdown can all rewrite the file after
+/// the save returns, so the saved values stay authoritative until stop.
+struct PendingPropertiesSave {
+    props: Properties,
+    next_check: f64,
+}
+
 /// The live command a running server needs for this save. Whichever value is
 /// off is always reconciled because the JVM can hold an old value even when the
 /// file already matches; turning it on is only needed when the file was off.
@@ -1039,6 +1048,7 @@ impl App {
             cfg,
             runtimes: HashMap::new(),
             server_ui: HashMap::new(),
+            pending_properties: HashMap::new(),
             tab: Tab::Console,
             new: NewServerForm::default(),
             versions: Async::new(),
@@ -1164,6 +1174,26 @@ impl App {
 
     fn dir_key(&self, id: &str) -> Option<PathBuf> {
         self.cfg.find(id).map(|cfg| canonical_dir(&cfg.dir))
+    }
+
+    /// Picks the runtime that actually owns this folder. Configs can point at
+    /// the same directory, and a save must reach the live JVM even when it was
+    /// started from the other config.
+    fn runtime_id_for_live_server(&self, id: &str) -> String {
+        let Some(dir) = self.dir_key(id) else {
+            return id.to_string();
+        };
+        for cfg in &self.cfg.servers {
+            if self.dir_key(&cfg.id).as_ref() != Some(&dir) {
+                continue;
+            }
+            if let Some(runtime) = self.runtimes.get(&cfg.id) {
+                if runtime.live_status().is_active() {
+                    return cfg.id.clone();
+                }
+            }
+        }
+        id.to_string()
     }
 
     pub fn load_server(&mut self, id: &str) {
@@ -2818,44 +2848,100 @@ impl App {
         let before = Properties::load(&cfg.dir).get_bool("white-list", default);
         let after = props.get_bool("white-list", default);
         let status = self.live_status_of(id);
-        if before != after && !matches!(status, Status::Stopped | Status::Running) {
-            return Err(
-                "wait for the server to finish starting or stopping before changing the whitelist"
-                    .to_string(),
+        let transitional = !matches!(status, Status::Stopped | Status::Running);
+        let command = whitelist_reconcile_command(status, before, after);
+        let mut applied = false;
+        if let Some(command) = command {
+            let runtime_id = self.runtime_id_for_live_server(id);
+            match self
+                .runtimes
+                .get(&runtime_id)
+                .map(|runtime| runtime.send_whitelist_and_wait(command))
+            {
+                Some(Some(true)) => applied = true,
+                Some(Some(false)) | Some(None) | None => {}
+            }
+        }
+
+        // Persisting the user's save is unconditional. If the server rewrites
+        // the file after this, the pending repair below restores these values.
+        self.write_server_properties(id, &cfg, props)?;
+        if status == Status::Stopped {
+            self.pending_properties.remove(id);
+        } else {
+            // Every save made while the server is alive stays authoritative
+            // until it stops, including a confirmed live change and a shutdown
+            // rewrite.
+            self.pending_properties.insert(
+                id.to_string(),
+                PendingPropertiesSave {
+                    props: props.clone(),
+                    next_check: self.now + 0.25,
+                },
             );
         }
 
-        let command = whitelist_reconcile_command(status, before, after);
-        let mut applied = None;
-        if let Some(command) = command {
-            match self
-                .runtimes
-                .get(id)
-                .map(|runtime| runtime.send_whitelist_and_wait(command))
-            {
-                Some(Some(true)) => applied = Some(command),
-                Some(Some(false)) => {
-                    return Err(format!(
-                        "the running server did not confirm `{command}`. Stop the server, save \
-                         again, and start it to apply the whitelist"
-                    ));
-                }
-                Some(None) | None => {}
-            }
-        }
-
-        self.write_server_properties(id, &cfg, props)?;
-        let toast = match applied {
-            Some(command) => {
-                format!("server.properties saved; `{command}` applied to the running server.")
-            }
-            None if status == Status::Running && command.is_some() => {
-                "server.properties saved; restart the server to apply the whitelist.".to_string()
-            }
-            None => "server.properties saved.".to_string(),
+        let toast = if let (true, Some(command)) = (applied, command) {
+            format!("server.properties saved; `{command}` applied to the running server.")
+        } else if transitional {
+            "server.properties saved; the server is starting or stopping. Restart it to apply the \
+             whitelist."
+                .to_string()
+        } else if command.is_some() {
+            "server.properties saved; the running server did not confirm the whitelist change. \
+             Restart it to apply the whitelist."
+                .to_string()
+        } else {
+            "server.properties saved.".to_string()
         };
         self.toast(toast, false);
         Ok(())
+    }
+
+    /// Discards a pending settings repair when the user writes the file
+    /// explicitly, so the newer explicit edit owns the file.
+    pub(crate) fn discard_pending_properties(&mut self, id: &str) {
+        self.pending_properties.remove(id);
+    }
+
+    /// Restores saved properties if the server rewrites server.properties after
+    /// the save returned. The saved values stay authoritative until the server
+    /// stops; the final write happens as soon as the stopped status is seen, so
+    /// a shutdown rewrite cannot win even across a fast restart.
+    fn repair_pending_properties(&mut self) {
+        if self.pending_properties.is_empty() {
+            return;
+        }
+        let now = self.now;
+        let ids: Vec<String> = self.pending_properties.keys().cloned().collect();
+        for id in ids {
+            let Some(pending) = self.pending_properties.get(&id) else {
+                continue;
+            };
+            let props = pending.props.clone();
+            let Some(cfg) = self.cfg.find(&id).cloned() else {
+                self.pending_properties.remove(&id);
+                continue;
+            };
+            let status = self.live_status_of(&id);
+            if status == Status::Stopped {
+                if props.save(&cfg.dir).is_ok() {
+                    self.pending_properties.remove(&id);
+                } else if let Some(pending) = self.pending_properties.get_mut(&id) {
+                    pending.next_check = now + 0.25;
+                }
+                continue;
+            }
+            if now < pending.next_check {
+                continue;
+            }
+            if Properties::load(&cfg.dir) != props {
+                let _ = props.save(&cfg.dir);
+            }
+            if let Some(pending) = self.pending_properties.get_mut(&id) {
+                pending.next_check = now + 0.25;
+            }
+        }
     }
 
     fn write_server_properties(
@@ -6671,6 +6757,7 @@ impl App {
         for runtime in self.runtimes.values_mut() {
             runtime.refresh();
         }
+        self.repair_pending_properties();
         // A tunnel must never outlive the server it publishes. Crash and
         // auto-stop paths do not go through stop_server, so reconcile here.
         let orphaned: Vec<String> = self

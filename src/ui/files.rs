@@ -125,6 +125,9 @@ impl App {
             if files::is_server_properties(&relative) {
                 // Settings, the stopped header and Test join cache the parsed
                 // properties and port. A raw save or delete must refresh them.
+                // An explicit file edit is a newer owner of the file than a
+                // pending settings repair.
+                self.discard_pending_properties(id);
                 self.load_server(id);
             }
         }
