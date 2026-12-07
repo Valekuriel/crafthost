@@ -12,6 +12,9 @@ use crate::theme;
 
 pub const MAX_LOGS: usize = 6000;
 pub const VISIBLE_LOGS: usize = 1200;
+/// A whitelist command rewrites server.properties from the server's own
+/// in-memory copy. A saved file must wait for that write to finish.
+const WHITELIST_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
 /// How many lines "Load latest.log" appends to the console.
 pub const LOG_TAIL_LINES: usize = 1000;
 /// Only the final part of a server log is read, so a large or still-growing
@@ -81,6 +84,12 @@ pub struct Player {
 /// never be mistaken for a player that a command can target.
 pub fn one_token_player_name(name: &str) -> bool {
     !name.is_empty() && !name.chars().any(char::is_whitespace)
+}
+
+/// The server's reply to a successful `whitelist on/off` command.
+fn whitelist_reply(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.contains("whitelist") && text.contains("turned")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -819,6 +828,35 @@ impl Runtime {
                 .push(LogKind::Warn, "No running server accepted that command.");
         }
         delivered
+    }
+
+    /// Sends `whitelist on/off` and waits for the server's reply. Returns
+    /// `Some(true)` when the server confirmed it, `Some(false)` when it did
+    /// not answer before the deadline, and `None` when stdin was unavailable.
+    /// The caller writes server.properties only after a confirmation, because
+    /// the command itself replaces the file from the JVM's in-memory copy.
+    pub fn send_whitelist_and_wait(&self, command: &str) -> Option<bool> {
+        let (capture, after_seq) = self.begin_capture();
+        let delivered = self.send(command);
+        let confirmed = delivered && {
+            let deadline = Instant::now() + WHITELIST_REPLY_TIMEOUT;
+            loop {
+                let answered = self
+                    .scan_capture(capture, after_seq, |line| {
+                        (line.kind != LogKind::Command && whitelist_reply(&line.text)).then_some(())
+                    })
+                    .is_some();
+                if answered {
+                    break true;
+                }
+                if Instant::now() >= deadline || !self.shared.lock().status.is_active() {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        self.end_capture(capture);
+        delivered.then_some(confirmed)
     }
 
     pub fn stop(&self) -> StopOutcome {

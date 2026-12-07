@@ -21,7 +21,7 @@ use crafthost::minecraft::{self, JavaInstall, Properties, VersionEntry};
 use crafthost::model::{config_path, AppConfig, ServerConfig, TunnelProvider};
 use crafthost::playit;
 use crafthost::presets::ServerPreset;
-use crafthost::runtime::{LogKind, LogLine, Player, Runtime, Status};
+use crafthost::runtime::{LogKind, LogLine, Player, Runtime, Shared, Status};
 use crafthost::schedule::{RestartMode, ServerSchedules};
 use crafthost::software::SourceCatalog;
 use crafthost::status::{ServerStatus, StatusErrorKind};
@@ -52,6 +52,41 @@ impl Write for RecordingStdin {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Answers a whitelist command like a running server: the optional action runs
+/// after the command was sent but before the reply, which is where the server
+/// rewrites server.properties from its in-memory copy.
+fn reply_to_whitelist(
+    shared: Arc<Shared>,
+    sent: Arc<Mutex<Vec<u8>>>,
+    before_reply: impl FnOnce() + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut before_reply = Some(before_reply);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let command = String::from_utf8_lossy(&sent.lock().unwrap_or_else(|e| e.into_inner()))
+                .to_string();
+            if command.contains("whitelist off") || command.contains("whitelist on") {
+                if let Some(before_reply) = before_reply.take() {
+                    before_reply();
+                }
+                let reply = if command.contains("whitelist off") {
+                    "[Server thread/INFO]: Whitelist is now turned off"
+                } else {
+                    "[Server thread/INFO]: Whitelist is now turned on"
+                };
+                shared.push(LogKind::Info, reply);
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the app did not send a whitelist command"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    })
 }
 
 /// A console whose write fails, to exercise a failed scheduled restart without
@@ -4896,12 +4931,14 @@ fn whitelist_off_save_reconciles_a_running_server_with_stale_memory() {
     let ctx = egui::Context::default();
     let mut app = make_app(&ctx, vec![server_config(id, "Whitelist Stale", &dir)]);
     app.tab = Tab::Settings;
+    let shared = app.runtime(id).shared.clone();
     {
         let runtime = app.runtime(id);
         let mut inner = runtime.shared.lock();
         inner.status = Status::Running;
         inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
     }
+    let reply = reply_to_whitelist(shared, sent.clone(), || {});
     let mut harness = harness(app);
     harness.run_steps(2);
 
@@ -4915,6 +4952,147 @@ fn whitelist_off_save_reconciles_a_running_server_with_stale_memory() {
         "Save must reconcile a running server even when the file already matches"
     );
     assert!(!Properties::load(&dir).get_bool("white-list", true));
+    reply
+        .join()
+        .expect("the simulated server reply must finish");
+}
+
+#[test]
+fn whitelist_on_save_applies_live_and_persists() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "whitelist-on";
+    let dir = server_dir(id);
+    fs::write(
+        dir.join("server.properties"),
+        "# test server\nserver-port=25565\nwhite-list=false\n",
+    )
+    .unwrap();
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Whitelist On", &dir)]);
+    app.tab = Tab::Settings;
+    let shared = app.runtime(id).shared.clone();
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+    }
+    let reply = reply_to_whitelist(shared, sent.clone(), || {});
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    harness.get_by_label("Whitelist enabled").click();
+    harness.run_steps(2);
+    harness.get_by_label("Save properties").click();
+    harness.run_steps(2);
+    reply
+        .join()
+        .expect("the simulated server reply must finish");
+
+    assert_eq!(
+        String::from_utf8(sent.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap(),
+        "whitelist on\n"
+    );
+    assert!(Properties::load(&dir).get_bool("white-list", false));
+}
+
+#[test]
+fn live_whitelist_reconcile_does_not_clobber_other_properties() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "whitelist-no-clobber";
+    let dir = server_dir(id);
+    fs::write(
+        dir.join("server.properties"),
+        "# test server\nserver-port=25565\nwhite-list=true\nenforce-whitelist=true\nmotd=Old MOTD\n",
+    )
+    .unwrap();
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Whitelist No Clobber", &dir)]);
+    app.tab = Tab::Settings;
+    let shared = app.runtime(id).shared.clone();
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+    }
+    // `whitelist off` makes the server rewrite the whole file from its own
+    // startup copy. That happens before its reply, so the app's later write
+    // must be the one that survives.
+    let rewrite_dir = dir.clone();
+    let reply = reply_to_whitelist(shared, sent.clone(), move || {
+        fs::write(
+            rewrite_dir.join("server.properties"),
+            "# server rewrite\nserver-port=25565\nwhite-list=false\nenforce-whitelist=true\nmotd=Old MOTD\n",
+        )
+        .unwrap();
+    });
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    replace_text(&mut harness, "MOTD", "New MOTD");
+    harness.get_by_label("Whitelist enabled").click();
+    harness.run_steps(2);
+    harness.get_by_label("Save properties").click();
+    harness.run_steps(2);
+    reply
+        .join()
+        .expect("the simulated server reply must finish");
+
+    let props = Properties::load(&dir);
+    assert_eq!(props.get("motd"), Some("New MOTD"));
+    assert_eq!(props.get("enforce-whitelist"), Some("true"));
+    assert!(!props.get_bool("white-list", true));
+}
+
+#[test]
+fn unconfirmed_live_whitelist_change_does_not_rewrite_the_file() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "whitelist-unconfirmed";
+    let dir = server_dir(id);
+    fs::write(
+        dir.join("server.properties"),
+        "# test server\nserver-port=25565\nwhite-list=true\nenforce-whitelist=true\n",
+    )
+    .unwrap();
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Whitelist Unconfirmed", &dir)]);
+    app.tab = Tab::Settings;
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+    }
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    harness.get_by_label("Whitelist enabled").click();
+    harness.run_steps(2);
+    harness.get_by_label("Save properties").click();
+    harness.run_steps(2);
+
+    assert!(
+        Properties::load(&dir).get_bool("white-list", false),
+        "without a server reply the app must not race the server's own write"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("did not confirm")),
+        "the UI must say why the live change was not saved"
+    );
 }
 
 #[test]
@@ -4933,12 +5111,14 @@ fn whitelist_off_save_applies_live_and_survives_reload() {
     let ctx = egui::Context::default();
     let mut app = make_app(&ctx, vec![server_config(id, "Whitelist Live", &dir)]);
     app.tab = Tab::Settings;
+    let shared = app.runtime(id).shared.clone();
     {
         let runtime = app.runtime(id);
         let mut inner = runtime.shared.lock();
         inner.status = Status::Running;
         inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
     }
+    let reply = reply_to_whitelist(shared, sent.clone(), || {});
     let mut harness = harness(app);
     harness.run_steps(2);
 
@@ -4964,6 +5144,9 @@ fn whitelist_off_save_applies_live_and_survives_reload() {
             .any(|toast| toast.text.contains("whitelist off") && toast.text.contains("applied")),
         "the UI must say the change was applied to the running server"
     );
+    reply
+        .join()
+        .expect("the simulated server reply must finish");
 
     // A server in a transitional state must not accept a whitelist edit that
     // its in-memory copy could write back later.

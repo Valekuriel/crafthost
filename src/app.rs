@@ -970,6 +970,22 @@ struct HistoryLoad {
     waiting: bool,
 }
 
+/// The live command a running server needs for this save. Whichever value is
+/// off is always reconciled because the JVM can hold an old value even when the
+/// file already matches; turning it on is only needed when the file was off.
+fn whitelist_reconcile_command(status: Status, before: bool, after: bool) -> Option<&'static str> {
+    if status != Status::Running {
+        return None;
+    }
+    if !after {
+        Some("whitelist off")
+    } else if !before {
+        Some("whitelist on")
+    } else {
+        None
+    }
+}
+
 /// Settings edits that change the jar or software also change the launch
 /// shape; a Forge/NeoForge args file must not survive a switch to a normal jar.
 /// Pro owns its launch shape explicitly: choosing a loader folder sets both the
@@ -2808,38 +2824,52 @@ impl App {
                     .to_string(),
             );
         }
+
+        let command = whitelist_reconcile_command(status, before, after);
+        let mut applied = None;
+        if let Some(command) = command {
+            match self
+                .runtimes
+                .get(id)
+                .map(|runtime| runtime.send_whitelist_and_wait(command))
+            {
+                Some(Some(true)) => applied = Some(command),
+                Some(Some(false)) => {
+                    return Err(format!(
+                        "the running server did not confirm `{command}`. Stop the server, save \
+                         again, and start it to apply the whitelist"
+                    ));
+                }
+                Some(None) | None => {}
+            }
+        }
+
+        self.write_server_properties(id, &cfg, props)?;
+        let toast = match applied {
+            Some(command) => {
+                format!("server.properties saved; `{command}` applied to the running server.")
+            }
+            None if status == Status::Running && command.is_some() => {
+                "server.properties saved; restart the server to apply the whitelist.".to_string()
+            }
+            None => "server.properties saved.".to_string(),
+        };
+        self.toast(toast, false);
+        Ok(())
+    }
+
+    fn write_server_properties(
+        &mut self,
+        id: &str,
+        cfg: &ServerConfig,
+        props: &Properties,
+    ) -> Result<(), String> {
         props
             .save(&cfg.dir)
             .map_err(|error| format!("could not write server.properties: {error:#}"))?;
         if let Some(state) = self.server_ui.get_mut(id) {
             state.props = props.clone();
             state.port = props.port();
-        }
-        if status == Status::Running {
-            // The JVM can still hold an old value even when the file already
-            // matches the checkbox, so reconcile the whitelist on every save.
-            let command = if after {
-                "whitelist on"
-            } else {
-                "whitelist off"
-            };
-            let delivered = self
-                .runtimes
-                .get(id)
-                .is_some_and(|runtime| runtime.send(command));
-            if delivered {
-                self.toast(
-                    format!("server.properties saved; `{command}` applied to the running server."),
-                    false,
-                );
-            } else {
-                self.toast(
-                    "server.properties saved, but the running server did not accept the whitelist command. Restart the server to apply it.",
-                    true,
-                );
-            }
-        } else {
-            self.toast("server.properties saved.", false);
         }
         Ok(())
     }
