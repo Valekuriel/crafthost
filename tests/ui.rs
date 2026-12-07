@@ -5154,6 +5154,20 @@ fn dialogs_fit_the_minimum_window() {
     );
     harness.get_all_by_label("Cancel").last().unwrap().click();
     harness.run_steps(2);
+
+    // App-level settings fit the minimum window and open from the top bar.
+    harness.get_by_label("Crafthost settings").click();
+    harness.run_steps(2);
+    for label in ["Updates", "Current version", "Check for updates", "Close"] {
+        assert_inside(
+            "app settings at minimum size",
+            label,
+            bounds(&harness, label),
+            area,
+        );
+    }
+    harness.get_by_label("Close").click();
+    harness.run_steps(2);
 }
 
 #[test]
@@ -14498,18 +14512,19 @@ fn server_settings_do_not_show_app_update_controls() {
     let mut harness = harness(app);
     harness.run_steps(2);
 
-    assert!(
-        harness.query_by_label("Check for updates").is_none(),
-        "server Settings must not offer an app update check"
-    );
-    assert!(
-        harness.query_by_label("Skip this version").is_none(),
-        "server Settings must not offer app update skip controls"
-    );
-    assert!(
-        harness.query_by_label("Updates").is_none(),
-        "server Settings must not have an app Updates section"
-    );
+    for label in [
+        "Updates",
+        "Check for updates",
+        "Download update",
+        "Install and restart",
+        "Skip this version",
+        "Update on exit",
+    ] {
+        assert!(
+            harness.query_by_label(label).is_none(),
+            "server Settings must not show the app update control {label:?}"
+        );
+    }
 
     // The app-level entry is in the top bar and works while a server is selected.
     harness.get_by_label("Crafthost settings").click();
