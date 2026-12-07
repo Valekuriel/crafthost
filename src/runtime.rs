@@ -77,6 +77,12 @@ pub struct Player {
     pub joined: String,
 }
 
+/// A live player name is one token. Chat prefixes and other rendered text must
+/// never be mistaken for a player that a command can target.
+pub fn one_token_player_name(name: &str) -> bool {
+    !name.is_empty() && !name.chars().any(char::is_whitespace)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StopOutcome {
     /// The console accepted the graceful-stop command.
@@ -214,10 +220,10 @@ impl Shared {
         }
         if let Some((_, msg)) = text.rsplit_once("]: ") {
             if let Some(name) = msg.strip_suffix(" joined the game") {
-                let name = name.trim().to_string();
-                if !name.is_empty() && !g.players.iter().any(|p| p.name == name) {
+                let name = name.trim();
+                if one_token_player_name(name) && !g.players.iter().any(|p| p.name == name) {
                     g.players.push(Player {
-                        name,
+                        name: name.to_string(),
                         joined: chrono::Local::now().format("%H:%M:%S").to_string(),
                     });
                 }
@@ -1116,6 +1122,27 @@ mod log_tests {
             "the newest line must be the final line of the file"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_prefixed_join_lines_do_not_become_players() {
+        let ctx = egui::Context::default();
+        let mut runtime = Runtime::new(&ctx);
+        runtime.shared.ingest(
+            "[12:00:00] [Server thread/INFO]: System chat: LittleNight_GHG joined the game",
+        );
+        runtime.refresh();
+        assert!(
+            runtime.cache.players.is_empty(),
+            "a rendered system-chat line must not become a player row"
+        );
+
+        runtime
+            .shared
+            .ingest("[12:00:01] [Server thread/INFO]: LittleNight_GHG joined the game");
+        runtime.refresh();
+        assert_eq!(runtime.cache.players.len(), 1);
+        assert_eq!(runtime.cache.players[0].name, "LittleNight_GHG");
     }
 
     #[test]

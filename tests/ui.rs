@@ -4881,6 +4881,43 @@ fn whitelist_off_save_persists_false_for_the_next_start() {
 }
 
 #[test]
+fn whitelist_off_save_reconciles_a_running_server_with_stale_memory() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "whitelist-stale";
+    let dir = server_dir(id);
+    fs::write(
+        dir.join("server.properties"),
+        "# test server\nserver-port=25565\nwhite-list=false\nenforce-whitelist=true\n",
+    )
+    .unwrap();
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Whitelist Stale", &dir)]);
+    app.tab = Tab::Settings;
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+    }
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    // The file already says false, but the JVM may still hold the old true
+    // value. Saving the untouched off value must reconcile it anyway.
+    harness.get_by_label("Save properties").click();
+    harness.run_steps(2);
+    assert_eq!(
+        String::from_utf8(sent.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap(),
+        "whitelist off\n",
+        "Save must reconcile a running server even when the file already matches"
+    );
+    assert!(!Properties::load(&dir).get_bool("white-list", true));
+}
+
+#[test]
 fn whitelist_off_save_applies_live_and_survives_reload() {
     let _guard = serial();
     let _scratch = scratch();

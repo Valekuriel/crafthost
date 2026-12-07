@@ -2815,7 +2815,9 @@ impl App {
             state.props = props.clone();
             state.port = props.port();
         }
-        if before != after && status == Status::Running {
+        if status == Status::Running {
+            // The JVM can still hold an old value even when the file already
+            // matches the checkbox, so reconcile the whitelist on every save.
             let command = if after {
                 "whitelist on"
             } else {
