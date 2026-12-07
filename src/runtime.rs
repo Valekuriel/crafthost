@@ -86,10 +86,19 @@ pub fn one_token_player_name(name: &str) -> bool {
     !name.is_empty() && !name.chars().any(char::is_whitespace)
 }
 
-/// The server's reply to a successful `whitelist on/off` command.
+/// The exact server replies to `whitelist on/off`. Chat lines and plugin text
+/// can contain the same words, so they must not confirm the command.
 fn whitelist_reply(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
-    text.contains("whitelist") && text.contains("turned")
+    let message = text.rsplit_once("]: ").map_or(text, |(_, message)| message);
+    matches!(
+        message.trim().to_ascii_lowercase().as_str(),
+        "whitelist is now turned on"
+            | "whitelist is now turned off"
+            | "whitelist is already turned on"
+            | "whitelist is already turned off"
+            | "turned on the whitelist"
+            | "turned off the whitelist"
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -806,12 +815,19 @@ impl Runtime {
         if command.trim().is_empty() {
             return false;
         }
+        self.write_command(command).0
+    }
+
+    /// Writes the exact typed text and appends its display echo. The returned
+    /// sequence is the echo's position, so a waiter can ignore older output.
+    fn write_command(&self, command: &str) -> (bool, u64) {
         let mut g = self.shared.lock();
         let delivered = if let Some(stdin) = g.stdin.as_mut() {
             writeln!(stdin, "{command}").is_ok() && stdin.flush().is_ok()
         } else {
             false
         };
+        let echo_seq = g.next_log_seq;
         push_line(
             &mut g,
             LogLine {
@@ -827,7 +843,7 @@ impl Runtime {
             self.shared
                 .push(LogKind::Warn, "No running server accepted that command.");
         }
-        delivered
+        (delivered, echo_seq)
     }
 
     /// Sends `whitelist on/off` and waits for the server's reply. Returns
@@ -836,13 +852,13 @@ impl Runtime {
     /// The caller writes server.properties only after a confirmation, because
     /// the command itself replaces the file from the JVM's in-memory copy.
     pub fn send_whitelist_and_wait(&self, command: &str) -> Option<bool> {
-        let (capture, after_seq) = self.begin_capture();
-        let delivered = self.send(command);
+        let (capture, _) = self.begin_capture();
+        let (delivered, echo_seq) = self.write_command(command);
         let confirmed = delivered && {
             let deadline = Instant::now() + WHITELIST_REPLY_TIMEOUT;
             loop {
                 let answered = self
-                    .scan_capture(capture, after_seq, |line| {
+                    .scan_capture(capture, echo_seq, |line| {
                         (line.kind != LogKind::Command && whitelist_reply(&line.text)).then_some(())
                     })
                     .is_some();
@@ -1160,6 +1176,23 @@ mod log_tests {
             "the newest line must be the final line of the file"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn whitelist_confirmation_requires_the_exact_server_reply() {
+        for reply in [
+            "[Server thread/INFO]: Whitelist is now turned off",
+            "[Server thread/INFO]: Whitelist is now turned on",
+            "[Server thread/INFO]: Whitelist is already turned off",
+            "[Server thread/INFO]: Turned off the whitelist",
+        ] {
+            assert!(whitelist_reply(reply), "{reply:?} must confirm the command");
+        }
+        assert!(
+            !whitelist_reply("[Server thread/INFO]: <Alex> Whitelist is now turned off"),
+            "a player chat line must not confirm a console command"
+        );
+        assert!(!whitelist_reply("Someone said whitelist is now turned off"));
     }
 
     #[test]

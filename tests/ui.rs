@@ -69,6 +69,13 @@ fn reply_to_whitelist(
             let command = String::from_utf8_lossy(&sent.lock().unwrap_or_else(|e| e.into_inner()))
                 .to_string();
             if command.contains("whitelist off") || command.contains("whitelist on") {
+                // A chat line can contain the same words as the server's reply.
+                // It must not confirm the command before the real answer.
+                shared.push(
+                    LogKind::Info,
+                    "[Server thread/INFO]: <Alex> Whitelist is now turned off",
+                );
+                std::thread::sleep(Duration::from_millis(100));
                 if let Some(before_reply) = before_reply.take() {
                     before_reply();
                 }
@@ -126,7 +133,7 @@ fn ui_root() -> PathBuf {
             } else {
                 std::env::temp_dir().join("crafthost-tests")
             };
-            let dir = base.join(format!("crafthost-ui-{}", std::process::id()));
+            let dir = base.join("crafthost-ui");
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             std::env::set_var("CRAFTHOST_DATA_DIR", &dir);
