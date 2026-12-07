@@ -432,9 +432,8 @@ pub struct UpdateUi {
     /// may replace the exe. The deadline prevents an update hanging forever.
     pub stop_ids: Vec<String>,
     pub stop_deadline: Option<std::time::Instant>,
-    /// The app-level settings window owns Crafthost's own updates. It is
-    /// reachable from the top bar and from the empty state, never from a
-    /// server's Settings tab.
+    /// The app-level settings window owns Crafthost's own updates. The global
+    /// top bar opens it on every screen, never a server's Settings tab.
     pub settings_open: bool,
 }
 

@@ -15,9 +15,9 @@ fn shorten_update_notes(notes: &str) -> String {
 }
 
 impl App {
-    /// App-level settings for Crafthost itself. This window is reachable from
-    /// the top bar and from the empty state, so a manual update check never
-    /// depends on selecting or configuring a Minecraft server.
+    /// App-level settings for Crafthost itself. The global top bar opens this
+    /// window on every screen, so a manual update check never depends on
+    /// selecting or configuring a Minecraft server.
     pub fn app_settings_dialog(&mut self, ctx: &egui::Context) {
         if !self.update.settings_open {
             return;
