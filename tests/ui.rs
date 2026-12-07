@@ -13263,7 +13263,6 @@ fn crafthost_settings_is_available_without_creating_a_server() {
 
     let ctx = settled_ctx();
     let mut app = make_app(&ctx, Vec::new());
-    app.update.settings_open = true;
     app.update.checked = true;
     app.update.found = Some(update_test_manifest(
         "9.9.9",
@@ -13272,13 +13271,15 @@ fn crafthost_settings_is_available_without_creating_a_server() {
     ));
     let mut harness = harness(app);
     harness.run_steps(2);
+    harness.get_by_label("Crafthost settings").click();
+    harness.run_steps(2);
     assert!(
         harness.get_all_by_label("Crafthost settings").count() >= 2,
         "the top-bar entry and the app-settings window title must be present"
     );
     harness.get_by_label("Updates");
     harness.get_by_label("Check for updates");
-    snapshot(&mut harness, "31-about-updates");
+    snapshot(&mut harness, "31-crafthost-settings");
 }
 
 #[test]

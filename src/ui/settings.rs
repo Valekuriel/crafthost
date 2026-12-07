@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use egui::{Align, Layout, RichText};
+use egui::RichText;
 
 use crate::app::{App, Tab};
 use crate::java_runtime;
@@ -13,22 +13,7 @@ use crate::theme;
 const GAMEMODES: [&str; 4] = ["survival", "creative", "adventure", "spectator"];
 const DIFFICULTIES: [&str; 4] = ["peaceful", "easy", "normal", "hard"];
 
-pub(super) fn card_header(
-    ui: &mut egui::Ui,
-    title: &str,
-    note: &str,
-    buttons: impl FnOnce(&mut egui::Ui),
-) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(title).size(15.0).strong());
-        // The note is decorative: drop it before the buttons can overlap it.
-        if !note.is_empty() && ui.available_width() > 300.0 {
-            ui.label(RichText::new(note).size(11.5).color(theme::MUTED));
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), buttons);
-    });
-    ui.add_space(6.0);
-}
+use super::common::card_header;
 
 impl App {
     /// The restart policy is stored outside the Settings draft. These controls

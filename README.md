@@ -145,8 +145,8 @@ In-app updates
 The app version comes from `Cargo.toml` (`0.2.0`); there is no hard-coded
 "newest version" in the UI. One check runs after startup, and **Crafthost
 settings → Updates → Check for updates** always performs a manual check. The
-**Crafthost settings** button in the top bar opens it; with no server created,
-the empty state offers the same entry.
+**Crafthost settings** button in the top bar opens it, with or without a
+server selected.
 The check uses the Crafthost site's release manifest at
 `https://crafthost-ra09ml.freebuff.site/updates.json` with a short timeout and a
 16 KiB response cap. **The live endpoint is not published yet (it returns HTTP

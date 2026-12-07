@@ -3,7 +3,7 @@ use egui::{Align2, RichText};
 use crate::app::App;
 use crate::theme;
 
-use super::settings::card_header;
+use super::common::card_header;
 
 fn shorten_update_notes(notes: &str) -> String {
     let cleaned = notes.split_whitespace().collect::<Vec<_>>().join(" ");

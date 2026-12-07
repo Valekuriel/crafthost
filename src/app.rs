@@ -7012,9 +7012,6 @@ impl App {
                 if theme::ghost_button(ui, "Import folder").clicked() {
                     self.import_folder();
                 }
-                if theme::ghost_button(ui, "Crafthost settings").clicked() {
-                    self.update.settings_open = true;
-                }
             });
         });
     }
