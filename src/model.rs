@@ -1,0 +1,446 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::schedule::{Scheduler, ServerSchedules};
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TunnelProvider {
+    /// playit.gg's persistent relay. The default for newly created servers.
+    #[default]
+    Playit,
+    /// Pinggy's free, temporary SSH relay (about 60 minutes).
+    Pinggy,
+}
+
+/// Which playit.gg tunnel type a server should use.
+///
+/// `Auto` is the default for existing and newly created servers: a Minecraft
+/// Java game server gets playit's free dedicated Java tunnel, while anything
+/// Crafthost cannot prove is a Java game server must explicitly opt into raw
+/// TCP/UDP (plan-checked by playit) or use Pinggy. It must never silently use a
+/// Java tunnel for a proxy, Bedrock server or arbitrary port.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlayitTunnel {
+    #[default]
+    Auto,
+    /// playit.gg's free `minecraft-java` tunnel type.
+    MinecraftJava,
+    /// A raw TCP port; playit.gg requires Premium for this type.
+    RawTcp,
+    /// A raw UDP port, for a Bedrock/Geyser listener or another UDP service.
+    RawUdp,
+}
+
+impl TunnelProvider {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Playit => "playit.gg",
+            Self::Pinggy => "Pinggy",
+        }
+    }
+}
+
+pub fn data_dir() -> PathBuf {
+    // The UI tests point this at a scratch folder so they never touch real settings.
+    if let Some(dir) = std::env::var_os("CRAFTHOST_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Crafthost")
+}
+
+pub fn config_path() -> PathBuf {
+    data_dir().join("config.json")
+}
+
+pub fn java_cache_dir() -> PathBuf {
+    data_dir().join("java")
+}
+
+pub fn new_id() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("s{millis}")
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct ServerConfig {
+    pub id: String,
+    pub name: String,
+    pub dir: PathBuf,
+    pub jar: String,
+    /// Forge/NeoForge's generated `win_args.txt`/`unix_args.txt`, relative to
+    /// the server folder. Empty means the normal `-jar <jar>` launch.
+    pub launch_args: String,
+    pub version: String,
+    /// "Vanilla", "Paper", or a detected software name. Empty/unknown is fine
+    /// for an imported folder with a custom jar.
+    pub software: String,
+    pub memory_min_mb: u32,
+    pub memory_max_mb: u32,
+    pub java_path: String,
+    /// Java executables this server has used and for which Crafthost added a
+    /// firewall rule. Keeping the history lets deletion remove rules left by an
+    /// earlier automatic Java switch instead of only the current runtime.
+    pub firewall_java_paths: Vec<String>,
+    pub jvm_args: String,
+    pub server_args: String,
+    /// Per-server manual mode. When on, Crafthost does not replace this
+    /// server's jar or edit its files on its own; it only starts, stops and
+    /// observes what the user configured. One-click remains the default.
+    pub pro_mode: bool,
+    /// Pro-only full launch arguments after the Java executable. Empty uses
+    /// the normal computed memory/JVM/jar/server arguments. When set, it is
+    /// parsed into an argument list and never handed to a shell.
+    pub pro_launch_override: String,
+    pub auto_restart: bool,
+    /// Opt-in public relay. Off by default; the app never exposes a server
+    /// publicly without this explicit choice.
+    pub tunnel_enabled: bool,
+    /// Which relay to use for this server. New servers default to playit.gg;
+    /// configs saved before this field existed load as Pinggy so an upgrade
+    /// never silently changes where an existing public address points.
+    pub tunnel_provider: TunnelProvider,
+    /// Ask playit.gg for a second address to the same local port.
+    pub tunnel_fallback: bool,
+    /// playit tunnel type. `Auto` selects the free Minecraft Java tunnel for a
+    /// proven Java game server and requires an explicit raw TCP choice for
+    /// anything else.
+    pub playit_tunnel: PlayitTunnel,
+    /// Whether Geyser was installed during creation, so the Bedrock companion
+    /// tunnel can be offered in Test join. Existing imported Geyser servers can
+    /// still opt in from Test join.
+    pub geyser: bool,
+    /// Local UDP port Geyser listens on. Only used by the explicit Bedrock
+    /// companion tunnel; the Java tunnel keeps using the server port.
+    pub bedrock_port: u16,
+    /// Explicit opt-in to add a plan-checked raw UDP tunnel for a Bedrock/Geyser
+    /// listener alongside the normal Java/raw primary tunnel.
+    pub playit_bedrock: bool,
+    /// Prism/MultiMC launcher last used for *Test join* (`prism` or
+    /// `multimc`). Empty means choose the first launcher with instances.
+    pub join_launcher: String,
+    /// Prism/MultiMC instance last used for *Test join*. Empty means choose
+    /// the instance matching this server's version (or the first one).
+    pub join_instance: String,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            id: new_id(),
+            name: "Minecraft server".to_string(),
+            dir: PathBuf::new(),
+            jar: "server.jar".to_string(),
+            launch_args: String::new(),
+            version: String::new(),
+            software: "Vanilla".to_string(),
+            memory_min_mb: 1024,
+            memory_max_mb: 4096,
+            java_path: String::new(),
+            firewall_java_paths: Vec::new(),
+            jvm_args: "-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=200"
+                .to_string(),
+            server_args: "--nogui".to_string(),
+            pro_mode: false,
+            pro_launch_override: String::new(),
+            auto_restart: false,
+            tunnel_enabled: false,
+            tunnel_provider: TunnelProvider::Pinggy,
+            tunnel_fallback: false,
+            playit_tunnel: PlayitTunnel::Auto,
+            geyser: false,
+            bedrock_port: 19132,
+            playit_bedrock: false,
+            join_launcher: String::new(),
+            join_instance: String::new(),
+        }
+    }
+}
+
+impl ServerConfig {
+    pub fn new(name: &str, dir: PathBuf) -> Self {
+        Self {
+            id: new_id(),
+            name: name.trim().to_string(),
+            dir,
+            // `Default` stays Pinggy for old configs; a newly created server
+            // gets the durable provider.
+            tunnel_provider: TunnelProvider::Playit,
+            ..Default::default()
+        }
+    }
+
+    pub fn jar_path(&self) -> PathBuf {
+        let jar = Path::new(self.jar.trim());
+        if jar.is_absolute() {
+            jar.to_path_buf()
+        } else {
+            self.dir.join(jar)
+        }
+    }
+
+    pub fn has_jar(&self) -> bool {
+        !self.jar.trim().is_empty() && self.jar_path().is_file()
+    }
+
+    /// A modern Forge/NeoForge server has libraries and an args file instead of
+    /// a single launch jar. Start checks whichever target this config uses.
+    pub fn has_launch_target(&self) -> bool {
+        if self.pro_mode && !self.pro_launch_override.trim().is_empty() {
+            // A Pro command may use -cp or another entry point instead of a jar.
+            // It is checked (and reported) by the Pro preflight before launch;
+            // never advertise a missing configured jar for a custom command.
+            true
+        } else if !self.launch_args.trim().is_empty() {
+            self.dir.join(&self.launch_args).is_file()
+        } else {
+            self.has_jar()
+        }
+    }
+
+    pub fn launch_description(&self) -> String {
+        if self.pro_mode && !self.pro_launch_override.trim().is_empty() {
+            "the custom Pro launch arguments".to_string()
+        } else if self.launch_args.trim().is_empty() {
+            self.jar.clone()
+        } else {
+            format!("@{}", self.launch_args)
+        }
+    }
+
+    /// Switch to a plain `-jar` launch after a download or migration. Clearing
+    /// `launch_args` here is what prevents a Forge/NeoForge server from keeping
+    /// its old `@args.txt` command after it has been turned into Vanilla/Paper.
+    pub fn adopt_jar_launch(&mut self, jar: impl Into<String>, software: impl Into<String>) {
+        // A Pro server's chosen jar and launch are the user's. Downloads and
+        // migrations must ask before changing them, so a background completion
+        // can never overwrite a manual setup here.
+        if self.pro_mode {
+            return;
+        }
+        self.jar = jar.into();
+        self.software = software.into();
+        self.launch_args.clear();
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct AppConfig {
+    pub servers: Vec<ServerConfig>,
+    /// Scheduling policy lives outside `ServerConfig`, so Settings drafts can
+    /// never overwrite a schedule edited in another tab.
+    pub schedules: Scheduler,
+}
+
+#[derive(Deserialize)]
+struct LegacyRoot {
+    #[serde(default)]
+    servers: Vec<LegacyServer>,
+}
+
+#[derive(Deserialize)]
+struct LegacyServer {
+    id: String,
+    #[serde(default)]
+    backup_interval_minutes: u32,
+    #[serde(default)]
+    backup_retention: u32,
+}
+
+fn migrate_legacy_backup_fields(text: &str, config: &mut AppConfig) {
+    let Ok(legacy) = serde_json::from_str::<LegacyRoot>(text) else {
+        return;
+    };
+    for server in legacy.servers {
+        if config.schedules.contains(&server.id) {
+            continue;
+        }
+        if server.backup_interval_minutes > 0
+            || (server.backup_retention > 0 && server.backup_retention != 5)
+        {
+            let mut schedule = ServerSchedules::default();
+            schedule.backup.interval_minutes = server.backup_interval_minutes;
+            // Older configs from before the field existed have no retention
+            // value; keep the old default of five rather than turning it into 1.
+            schedule.backup.retention = if server.backup_retention == 0 {
+                5
+            } else {
+                server.backup_retention
+            };
+            config.schedules.insert_loaded(server.id, schedule);
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn load() -> Self {
+        let path = config_path();
+        match fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str::<Self>(&text) {
+                Ok(mut config) => {
+                    migrate_legacy_backup_fields(&text, &mut config);
+                    config
+                }
+                Err(_) => {
+                    let _ = fs::rename(&path, path.with_extension("json.broken"));
+                    Self::default()
+                }
+            },
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) {
+        let _ = self.try_save();
+    }
+
+    /// Saves through a temporary file and reports failures. Deletion uses this
+    /// before removing any files so a failed write cannot resurrect the server
+    /// from the old config after its folder is gone.
+    pub fn try_save(&self) -> Result<(), String> {
+        let dir = data_dir();
+        fs::create_dir_all(&dir)
+            .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|error| format!("could not serialize settings: {error}"))?;
+        let path = config_path();
+        let tmp = path.with_extension("json.tmp");
+        if let Err(error) = fs::write(&tmp, text) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("could not write {}: {error}", tmp.display()));
+        }
+        if let Err(error) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("could not replace {}: {error}", path.display()));
+        }
+        Ok(())
+    }
+
+    pub fn find(&self, id: &str) -> Option<&ServerConfig> {
+        self.servers.iter().find(|s| s.id == id)
+    }
+
+    pub fn find_mut(&mut self, id: &str) -> Option<&mut ServerConfig> {
+        self.servers.iter_mut().find(|s| s.id == id)
+    }
+
+    pub fn schedules(&self, id: &str) -> ServerSchedules {
+        self.schedules.get(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_configs_without_software_still_load() {
+        let json = r#"{
+            "servers": [{
+                "id": "old",
+                "name": "Old server",
+                "dir": "C:\\servers\\old",
+                "jar": "server.jar",
+                "version": "1.21.4",
+                "memory_min_mb": 1024,
+                "memory_max_mb": 2048,
+                "java_path": "",
+                "jvm_args": "",
+                "server_args": "--nogui",
+                "auto_restart": false
+            }]
+        }"#;
+        let config: AppConfig = serde_json::from_str(json).expect("old config must deserialize");
+        assert_eq!(config.servers[0].software, "Vanilla");
+        assert!(!config.servers[0].pro_mode);
+        assert!(config.servers[0].pro_launch_override.is_empty());
+        assert_eq!(config.schedules("old"), ServerSchedules::default());
+    }
+
+    #[test]
+    fn old_backup_fields_migrate_into_the_schedule_map() {
+        let text = r#"{
+            "servers": [{
+                "id": "old",
+                "name": "Old server",
+                "dir": "C:\\servers\\old",
+                "jar": "server.jar",
+                "backup_interval_minutes": 30,
+                "backup_retention": 3
+            }]
+        }"#;
+        let mut config: AppConfig = serde_json::from_str(text).unwrap();
+        migrate_legacy_backup_fields(text, &mut config);
+        let schedule = config.schedules("old").backup;
+        assert_eq!(schedule.interval_minutes, 30);
+        assert_eq!(schedule.retention, 3);
+    }
+
+    #[test]
+    fn adopting_a_downloaded_or_migrated_jar_clears_forge_launch_arguments() {
+        let mut config = ServerConfig {
+            jar: String::new(),
+            launch_args: "libraries/net/minecraftforge/forge/1.21.4-54.0.0/win_args.txt"
+                .to_string(),
+            software: "Forge".to_string(),
+            ..Default::default()
+        };
+        config.adopt_jar_launch("server.jar", "Vanilla");
+        assert_eq!(config.jar, "server.jar");
+        assert_eq!(config.software, "Vanilla");
+        assert!(config.launch_args.is_empty());
+    }
+
+    #[test]
+    fn pro_values_survive_a_round_trip_and_downloads_cannot_overwrite_them() {
+        let mut config = ServerConfig {
+            jar: "C:\\servers\\custom\\paper.jar".to_string(),
+            software: "Paper".to_string(),
+            pro_mode: true,
+            pro_launch_override: "-Xmx6G -jar paper.jar nogui".to_string(),
+            ..Default::default()
+        };
+        config.adopt_jar_launch("server.jar", "Vanilla");
+        assert_eq!(config.jar, "C:\\servers\\custom\\paper.jar");
+        assert_eq!(config.software, "Paper");
+        assert_eq!(config.pro_launch_override, "-Xmx6G -jar paper.jar nogui");
+
+        let json = serde_json::to_string(&config).unwrap();
+        let restored: ServerConfig = serde_json::from_str(&json).unwrap();
+        assert!(restored.pro_mode);
+        assert_eq!(restored.pro_launch_override, config.pro_launch_override);
+        assert_eq!(restored.jar_path().to_string_lossy(), config.jar);
+    }
+
+    #[test]
+    fn future_next_run_and_last_outcome_survive_a_config_round_trip() {
+        let mut config = AppConfig::default();
+        let mut schedule = ServerSchedules::default();
+        schedule.backup.interval_minutes = 15;
+        schedule.backup.retention = 2;
+        schedule.backup.next_run = Some(1_000_000);
+        schedule.backup.last_run = Some(crate::schedule::LastRun {
+            at: 999_000,
+            outcome: crate::schedule::RunOutcome::Success,
+            detail: "Automatic backup saved".to_string(),
+        });
+        schedule.restart.mode = crate::schedule::RestartMode::Daily { hour: 4, minute: 0 };
+        schedule.restart.next_run = Some(2_000_000);
+        config
+            .schedules
+            .insert_loaded("server".to_string(), schedule.clone());
+
+        let json = serde_json::to_string(&config).unwrap();
+        let restored: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.schedules("server"), schedule);
+    }
+}

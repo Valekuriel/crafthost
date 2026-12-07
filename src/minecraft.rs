@@ -1,0 +1,2312 @@
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Deserialize;
+
+use crate::model;
+
+use crate::version::USER_AGENT as UA;
+// A large server JAR or mod may legitimately take a while, but a stalled
+// socket must not hold a folder job and Start forever.
+const DOWNLOAD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const DOWNLOAD_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+pub fn command(exe: &str) -> Command {
+    let mut cmd = Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+// ---------------------------------------------------------------- properties
+
+#[derive(Clone, PartialEq)]
+pub enum PropLine {
+    Comment(String),
+    Entry(String, String),
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub struct Properties {
+    pub lines: Vec<PropLine>,
+}
+
+impl Properties {
+    pub fn load(dir: &Path) -> Self {
+        let properties = dir.join("server.properties");
+        let text = fs::read_to_string(&properties).unwrap_or_default();
+        let mut lines = Vec::new();
+        for raw in text.lines() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+                lines.push(PropLine::Comment(raw.to_string()));
+            } else if let Some((key, value)) = trimmed.split_once('=') {
+                lines.push(PropLine::Entry(
+                    key.trim().to_string(),
+                    value.trim().to_string(),
+                ));
+            } else {
+                lines.push(PropLine::Comment(raw.to_string()));
+            }
+        }
+        if !properties.exists() {
+            // Proxies do not have server.properties. Read their bind address so
+            // the app's port reservation and duplicate-port checks still work.
+            if let Some(port) = proxy_port(dir) {
+                lines.push(PropLine::Entry("server-port".to_string(), port.to_string()));
+            }
+        }
+        Self { lines }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.lines.iter().find_map(|line| match line {
+            PropLine::Entry(k, v) if k == key => Some(v.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn get_or(&self, key: &str, fallback: &str) -> String {
+        self.get(key).unwrap_or(fallback).to_string()
+    }
+
+    pub fn get_bool(&self, key: &str, fallback: bool) -> bool {
+        match self.get(key) {
+            Some(v) => v.eq_ignore_ascii_case("true"),
+            None => fallback,
+        }
+    }
+
+    pub fn get_u32(&self, key: &str, fallback: u32) -> u32 {
+        self.get(key)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(fallback)
+    }
+
+    pub fn set(&mut self, key: &str, value: impl Into<String>) {
+        let value = value.into();
+        for line in self.lines.iter_mut() {
+            if let PropLine::Entry(k, v) = line {
+                if k == key {
+                    *v = value;
+                    return;
+                }
+            }
+        }
+        self.lines.push(PropLine::Entry(key.to_string(), value));
+    }
+
+    pub fn set_bool(&mut self, key: &str, value: bool) {
+        self.set(key, if value { "true" } else { "false" });
+    }
+
+    pub fn port(&self) -> u16 {
+        self.get_u32("server-port", 25565) as u16
+    }
+
+    pub fn level_name(&self) -> String {
+        self.get_or("level-name", "world")
+    }
+
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        fs::create_dir_all(dir)?;
+        let mut text = String::new();
+        for line in &self.lines {
+            match line {
+                PropLine::Comment(c) => text.push_str(c),
+                PropLine::Entry(k, v) => {
+                    text.push_str(k);
+                    text.push('=');
+                    text.push_str(v);
+                }
+            }
+            text.push('\n');
+        }
+        let path = dir.join("server.properties");
+        let tmp = dir.join("server.properties.tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+}
+
+fn proxy_port(dir: &Path) -> Option<u16> {
+    if let Ok(velocity) = fs::read_to_string(dir.join("velocity.toml")) {
+        if let Some(bind) = velocity
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("bind ="))
+        {
+            if let Some(port) = bind.rsplit(':').next() {
+                if let Ok(port) = port.trim_matches(['"', '\'', ' ']).parse() {
+                    return Some(port);
+                }
+            }
+        }
+    }
+    if let Ok(bungee) = fs::read_to_string(dir.join("config.yml")) {
+        return bungee.lines().find_map(|line| {
+            let host = line.trim().trim_start_matches("- ").strip_prefix("host:")?;
+            let port = host.rsplit(':').next()?;
+            port.trim_matches(['"', '\'', ' ']).parse().ok()
+        });
+    }
+    None
+}
+
+// ----------------------------------------------------------------------- eula
+
+pub fn eula_accepted(dir: &Path) -> bool {
+    fs::read_to_string(dir.join("eula.txt"))
+        .map(|text| {
+            text.lines().any(|line| {
+                let line = line.trim();
+                line.starts_with("eula=") && line.ends_with("true")
+            })
+        })
+        .unwrap_or(false)
+}
+
+pub fn accept_eula(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join("eula.txt");
+    let text = fs::read_to_string(&path).unwrap_or_default();
+    let mut found = false;
+    let mut out = String::new();
+    for line in text.lines() {
+        if line.trim_start().starts_with("eula=") {
+            out.push_str("eula=true\n");
+            found = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !found {
+        if out.is_empty() {
+            out.push_str(
+                "# eula.txt - by setting eula=true you agree to https://aka.ms/MinecraftEULA\n",
+            );
+        }
+        out.push_str("eula=true\n");
+    }
+    fs::write(&path, out)?;
+    Ok(())
+}
+
+// ----------------------------------------------------------------------- java
+
+#[derive(Clone)]
+pub struct JavaInstall {
+    pub path: String,
+    pub version: Option<String>,
+}
+
+impl JavaInstall {
+    pub fn label(&self) -> String {
+        match &self.version {
+            Some(v) => format!("Java {v}"),
+            None => "Java (unknown version)".to_string(),
+        }
+    }
+
+    pub fn major(&self) -> Option<u32> {
+        self.version
+            .as_ref()?
+            .split('.')
+            .next()
+            .and_then(|v| v.parse().ok())
+    }
+}
+
+fn exe_name() -> &'static str {
+    if cfg!(windows) {
+        "java.exe"
+    } else {
+        "java"
+    }
+}
+
+/// Java class-file major version to Java release (65 -> 21, 69 -> 25).
+fn class_file_java_major(header: &[u8]) -> Option<u32> {
+    if header.get(0..4) != Some(b"\xCA\xFE\xBA\xBE") {
+        return None;
+    }
+    let major = u16::from_be_bytes([*header.get(6)?, *header.get(7)?]);
+    (major >= 45).then(|| u32::from(major) - 44)
+}
+
+/// The Java release a server jar needs, read from its bundler/server main class
+/// instead of guessing from the Minecraft version. Repackaged jars without those
+/// entry points use their highest base class version (multi-release overrides are
+/// ignored). Returns None for an older jar or a file that is not a zip.
+pub fn required_java_major(jar: &Path) -> Option<u32> {
+    let file = fs::File::open(jar).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    for name in [
+        "net/minecraft/bundler/Main.class",
+        "net/minecraft/server/Main.class",
+    ] {
+        let Ok(mut entry) = archive.by_name(name) else {
+            continue;
+        };
+        let mut header = [0u8; 8];
+        if entry.read_exact(&mut header).is_ok() {
+            if let Some(major) = class_file_java_major(&header) {
+                return Some(major);
+            }
+        }
+    }
+
+    // Paper and its forks ship the exact Java release in version.json; their
+    // paperclip bootstrap classes are deliberately older than the server.
+    #[derive(Deserialize)]
+    struct ServerVersion {
+        java_version: Option<u32>,
+    }
+    if let Ok(mut entry) = archive.by_name("version.json") {
+        let mut text = String::new();
+        if entry.read_to_string(&mut text).is_ok() {
+            if let Ok(version) = serde_json::from_str::<ServerVersion>(&text) {
+                if let Some(java) = version.java_version {
+                    return Some(java);
+                }
+            }
+        }
+    }
+
+    // Repackaged jars without that metadata do not use the vanilla entry
+    // points. Their highest base class version is the best available signal.
+    let mut highest = None;
+    for index in 0..archive.len() {
+        let Ok(mut entry) = archive.by_index(index) else {
+            continue;
+        };
+        if !entry.name().ends_with(".class") || entry.name().starts_with("META-INF/versions/") {
+            continue;
+        }
+        let mut header = [0u8; 8];
+        if entry.read_exact(&mut header).is_ok() {
+            if let Some(major) = class_file_java_major(&header) {
+                highest = Some(highest.map_or(major, |current: u32| current.max(major)));
+            }
+        }
+    }
+    highest
+}
+
+pub fn java_version(exe: &str) -> Option<String> {
+    let output = command(exe)
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stderr);
+    let line = text.lines().next().unwrap_or("");
+    let start = line.find('"')? + 1;
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// Scan only runtimes Crafthost itself downloaded into its shared cache.
+///
+/// This intentionally does **not** inspect `JAVA_HOME`, `PATH`, Program Files
+/// or any other system location. Server launches use a runtime copied into the
+/// server folder (see `java_runtime`); this cache is only a download source and
+/// the place where Settings/New Server discovers an already downloaded major.
+pub fn detect_java() -> Vec<JavaInstall> {
+    let mut installs = Vec::new();
+    let Ok(read) = fs::read_dir(model::java_cache_dir()) else {
+        return installs;
+    };
+    for entry in read.flatten() {
+        let root = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            // Hidden staging folders are never registered.
+            continue;
+        }
+        let Some(java) = find_java_exe(&root) else {
+            continue;
+        };
+        let version = java_version(&java.to_string_lossy());
+        installs.push(JavaInstall {
+            path: java.to_string_lossy().into_owned(),
+            version,
+        });
+    }
+    installs
+}
+
+/// Removes hidden staging folders left by a process that died mid-install.
+/// Detection already ignores them; doing this at startup also reclaims the
+/// disk instead of leaving a half-downloaded archive forever.
+pub fn cleanup_stale_java_staging() {
+    let Ok(read) = fs::read_dir(model::java_cache_dir()) else {
+        return;
+    };
+    for entry in read.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with(".incoming-temurin-") {
+            let _ = fs::remove_dir_all(entry.path());
+        } else if let Some(rest) = name.strip_prefix(".temurin-") {
+            if let Some((major, _)) = rest.split_once("-old-") {
+                let final_root = model::java_cache_dir().join(format!("temurin-{major}"));
+                if !final_root.exists() {
+                    // A crash between moving the old runtime aside and moving
+                    // the new one in: restore the only usable runtime.
+                    let _ = fs::rename(entry.path(), final_root);
+                    continue;
+                }
+            }
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// True when a Minecraft server could bind this TCP port.
+///
+/// Windows provides its listener table, so the app inspects that table without
+/// opening a listening socket. The loopback bind is the fallback and also
+/// catches sockets the table could not report; it never binds a LAN interface
+/// or the wildcard address as a side effect of opening New Server.
+pub fn port_is_available(port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    if let Some(listeners) = windows_tcp_listeners() {
+        if listeners.iter().any(|listener| listener.port == port) {
+            return false;
+        }
+    }
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+/// One IPv4 listening endpoint from the Windows TCP table. The app only needs
+/// the port and owning PID, never the addresses or connection state.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowsTcpListener {
+    port: u16,
+    pid: u32,
+}
+
+/// Reads the IPv4 listener table with `GetExtendedTcpTable`. This is a plain
+/// in-process API call: no helper executable, no subprocess and no socket.
+/// `None` means the query failed and the caller should use the loopback bind.
+#[cfg(windows)]
+fn windows_tcp_listeners() -> Option<Vec<WindowsTcpListener>> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+        TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    let mut size = 0u32;
+    let first = unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if first == 0 {
+        return Some(Vec::new());
+    }
+    if first != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+        return None;
+    }
+
+    // The table starts with a u32 count, so a u32 buffer is correctly aligned
+    // for the row array and any padding Windows includes.
+    let mut buffer = vec![0u32; (size as usize).div_ceil(std::mem::size_of::<u32>())];
+    loop {
+        let mut length = (buffer.len() * std::mem::size_of::<u32>()) as u32;
+        let result = unsafe {
+            GetExtendedTcpTable(
+                buffer.as_mut_ptr().cast(),
+                &mut length,
+                0,
+                AF_INET as u32,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if result == ERROR_INSUFFICIENT_BUFFER {
+            buffer.resize((length as usize).div_ceil(std::mem::size_of::<u32>()), 0);
+            continue;
+        }
+        if result != 0 {
+            return None;
+        }
+        break;
+    }
+
+    let table = buffer.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
+    let count = unsafe { (*table).dwNumEntries as usize };
+    let rows = unsafe { std::ptr::addr_of!((*table).table) }.cast::<MIB_TCPROW_OWNER_PID>();
+    let mut listeners = Vec::with_capacity(count);
+    for index in 0..count {
+        let row = unsafe { &*rows.add(index) };
+        // dwLocalPort is stored in network byte order in the low 16 bits.
+        let port = u16::from_be((row.dwLocalPort & 0xffff) as u16);
+        listeners.push(WindowsTcpListener {
+            port,
+            pid: row.dwOwningPid,
+        });
+    }
+    Some(listeners)
+}
+
+/// The executable name behind a PID, read through the process API. This keeps
+/// the busy-port hint useful without running `tasklist`.
+#[cfg(windows)]
+fn windows_process_name(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut buffer = vec![0u16; 32_768];
+    let mut length = buffer.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut length) };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 || length == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&buffer[..length as usize]);
+    std::path::Path::new(&path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+}
+
+/// Picks the first free port at or after `preferred`, skipping ports already
+/// claimed by another configured server. The search is deliberately bounded so
+/// a machine with an unusual port policy reports a clear error instead of
+/// hanging the dialog.
+pub fn choose_free_port(preferred: u16, excluded: &[u16]) -> Option<u16> {
+    let start = preferred.max(1024);
+    (start..=u16::MAX)
+        .take(1000)
+        .find(|port| !excluded.contains(port) && port_is_available(*port))
+}
+
+/// Best-effort owner lookup for a busy port. On Windows the listener table
+/// supplies the PID and the process image name; elsewhere it returns None
+/// rather than guessing. No command or helper executable is started.
+pub fn port_owner(port: u16) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let listener = windows_tcp_listeners()?
+            .into_iter()
+            .find(|listener| listener.port == port)?;
+        return Some(match windows_process_name(listener.pid) {
+            Some(name) => format!("{name} (PID {})", listener.pid),
+            None => format!("process (PID {})", listener.pid),
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        None
+    }
+}
+
+// ---------------------------------------------------------------- downloads
+
+pub(crate) fn download_to(
+    url: &str,
+    dest: &Path,
+    progress: &mut dyn FnMut(f32, &str),
+) -> Result<()> {
+    download_to_limited(url, dest, None, progress)
+}
+
+/// Downloads a file while refusing to grow it past `max_bytes`. The catalog
+/// uses this so an advertised-size lie cannot fill the disk before the install
+/// plan is checked.
+pub(crate) fn download_to_limited(
+    url: &str,
+    dest: &Path,
+    max_bytes: Option<u64>,
+    progress: &mut dyn FnMut(f32, &str),
+) -> Result<()> {
+    download_to_limited_with_timeout(
+        url,
+        dest,
+        max_bytes,
+        DOWNLOAD_READ_TIMEOUT,
+        DOWNLOAD_TOTAL_TIMEOUT,
+        None,
+        progress,
+    )
+}
+
+/// The loader download path can be cancelled between chunks. The read itself
+/// is still bounded by `read_timeout`; this stops an active, flowing download
+/// promptly instead of waiting for the whole artifact.
+pub(crate) fn download_to_limited_cancellable(
+    url: &str,
+    dest: &Path,
+    max_bytes: Option<u64>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32, &str),
+) -> Result<()> {
+    download_to_limited_with_timeout(
+        url,
+        dest,
+        max_bytes,
+        DOWNLOAD_READ_TIMEOUT,
+        DOWNLOAD_TOTAL_TIMEOUT,
+        Some(cancel),
+        progress,
+    )
+}
+
+fn download_to_limited_with_timeout(
+    url: &str,
+    dest: &Path,
+    max_bytes: Option<u64>,
+    read_timeout: std::time::Duration,
+    total_timeout: std::time::Duration,
+    cancel: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(f32, &str),
+) -> Result<()> {
+    let mut response = ureq::get(url)
+        .config()
+        .timeout_per_read(Some(read_timeout))
+        .timeout_recv_response(Some(read_timeout))
+        .timeout_connect(Some(read_timeout))
+        .timeout_global(Some(total_timeout))
+        .build()
+        .header("User-Agent", UA)
+        .call()
+        .with_context(|| format!("request failed: {url}"))?;
+
+    let total: Option<u64> = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok());
+    if let (Some(limit), Some(total)) = (max_bytes, total) {
+        if total > limit {
+            return Err(anyhow!(
+                "download is {}; the limit is {} MiB",
+                human_bytes(total),
+                limit / (1024 * 1024)
+            ));
+        }
+    }
+
+    let mut reader = response.body_mut().as_reader();
+    let mut file =
+        fs::File::create(dest).with_context(|| format!("could not write {}", dest.display()))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut received: u64 = 0;
+    let mut last = Instant::now();
+    loop {
+        if cancel
+            .map(|cancel| cancel.load(Ordering::SeqCst))
+            .unwrap_or(false)
+        {
+            return Err(anyhow!("download cancelled"));
+        }
+        let read = reader.read(&mut buf).context("download interrupted")?;
+        if read == 0 {
+            break;
+        }
+        file.write_all(&buf[..read])?;
+        received += read as u64;
+        if let Some(limit) = max_bytes {
+            if received > limit {
+                return Err(anyhow!(
+                    "download exceeded the {} MiB install limit",
+                    limit / (1024 * 1024)
+                ));
+            }
+        }
+        if last.elapsed().as_millis() > 120 {
+            let fraction = total
+                .map(|t| (received as f32 / t.max(1) as f32).min(0.99))
+                .unwrap_or(0.0);
+            progress(
+                fraction,
+                &format!(
+                    "{} / {}",
+                    human_bytes(received),
+                    human_bytes(total.unwrap_or(0))
+                ),
+            );
+            last = Instant::now();
+        }
+    }
+    file.flush()?;
+    progress(0.99, &human_bytes(received));
+    Ok(())
+}
+
+pub fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[derive(Clone)]
+pub struct VersionEntry {
+    pub id: String,
+    pub kind: String,
+    pub url: String,
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    versions: Vec<ManifestVersion>,
+}
+
+#[derive(Deserialize)]
+struct ManifestVersion {
+    id: String,
+    #[serde(rename = "type")]
+    kind: String,
+    url: String,
+}
+
+pub fn fetch_versions() -> Result<Vec<VersionEntry>> {
+    // A first run has no cached catalog, so this is the first network step in
+    // the New Server dialog. Without a bound, a dropped connection left Create
+    // disabled behind a spinner forever with no error or Retry.
+    let mut response = ureq::get("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json")
+        .config()
+        .timeout_connect(Some(std::time::Duration::from_secs(15)))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
+        .timeout_recv_body(Some(std::time::Duration::from_secs(30)))
+        .timeout_global(Some(std::time::Duration::from_secs(45)))
+        .build()
+        .header("User-Agent", UA)
+        .call()
+        .context("could not reach the Minecraft version list")?;
+    let manifest: Manifest = response
+        .body_mut()
+        .read_json()
+        .context("unexpected version list format")?;
+    Ok(manifest
+        .versions
+        .into_iter()
+        // Mojang's manifest includes alpha, beta and the first six releases,
+        // but those predate server JAR downloads. Offering them would make a
+        // one-click Create fail after the folder was prepared.
+        .filter(|v| v.kind == "snapshot" || (v.kind == "release" && release_has_server(&v.id)))
+        .map(|v| VersionEntry {
+            id: v.id,
+            kind: v.kind,
+            url: v.url,
+        })
+        .collect())
+}
+
+fn release_has_server(id: &str) -> bool {
+    let parts: Vec<u64> = id.split('.').filter_map(|part| part.parse().ok()).collect();
+    !parts.is_empty() && parts.as_slice() >= &[1, 2, 5][..]
+}
+
+#[derive(Deserialize)]
+struct VersionDetail {
+    downloads: Downloads,
+}
+
+#[derive(Deserialize)]
+struct Downloads {
+    server: Option<ServerDownload>,
+}
+
+#[derive(Deserialize)]
+struct ServerDownload {
+    url: String,
+}
+
+/// A server jar is a zip archive; a saved error page must never become server.jar.
+fn is_zip_archive(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok() && magic == *b"PK"
+}
+
+/// Downloads the official server jar for `entry` into `target`.
+pub fn download_server_to(
+    entry: &VersionEntry,
+    target: &Path,
+    progress: &mut dyn FnMut(f32, &str),
+) -> Result<()> {
+    download_server_to_cancellable(entry, target, None, progress)
+}
+
+pub fn download_server_to_cancellable(
+    entry: &VersionEntry,
+    target: &Path,
+    cancel: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(f32, &str),
+) -> Result<()> {
+    if cancel
+        .map(|cancel| cancel.load(Ordering::SeqCst))
+        .unwrap_or(false)
+    {
+        return Err(anyhow!("download cancelled"));
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    progress(0.02, "Reading version metadata");
+    let mut response = ureq::get(&entry.url)
+        .config()
+        .timeout_global(Some(std::time::Duration::from_secs(15)))
+        .timeout_connect(Some(std::time::Duration::from_secs(15)))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(15)))
+        .build()
+        .header("User-Agent", UA)
+        .call()
+        .context("could not read version metadata")?;
+    let detail: VersionDetail = response
+        .body_mut()
+        .read_json()
+        .context("unexpected version metadata")?;
+    if cancel
+        .map(|cancel| cancel.load(Ordering::SeqCst))
+        .unwrap_or(false)
+    {
+        return Err(anyhow!("download cancelled"));
+    }
+    let server = detail
+        .downloads
+        .server
+        .ok_or_else(|| anyhow!("{} has no server download", entry.id))?;
+
+    let tmp = target.with_file_name(format!(
+        "{}.download",
+        target
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "server.jar".to_string())
+    ));
+    let _ = fs::remove_file(&tmp);
+    let downloaded = match cancel {
+        Some(cancel) => {
+            download_to_limited_cancellable(&server.url, &tmp, None, cancel, &mut |frac, note| {
+                progress(0.04 + frac * 0.94, note)
+            })
+        }
+        None => download_to(&server.url, &tmp, &mut |frac, note| {
+            progress(0.04 + frac * 0.94, note)
+        }),
+    };
+    if let Err(error) = downloaded {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    validate_downloaded_jar(&tmp)?;
+    let _ = fs::remove_file(target);
+    fs::rename(&tmp, target)?;
+    progress(1.0, "Server jar ready");
+    Ok(())
+}
+
+/// Downloads the official server jar into `dir/server.jar`.
+pub fn download_server(
+    dir: &Path,
+    entry: &VersionEntry,
+    progress: &mut dyn FnMut(f32, &str),
+) -> Result<PathBuf> {
+    let target = dir.join("server.jar");
+    download_server_to(entry, &target, progress)?;
+    Ok(target)
+}
+
+pub(crate) fn validate_server_jar(path: &Path) -> Result<()> {
+    validate_downloaded_jar(path)
+}
+
+/// Quilt's official installer writes a tiny (under 1 KiB) generated launcher
+/// that only contains a manifest with `Main-Class` and `Class-Path`. It is a
+/// valid JAR, so it must not be rejected by the server-jar download size floor.
+pub(crate) fn validate_generated_launcher(path: &Path) -> Result<()> {
+    let Ok(file) = fs::File::open(path) else {
+        return Err(anyhow!("the generated loader launcher is missing"));
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return Err(anyhow!(
+            "the generated loader launcher is not a valid JAR archive"
+        ));
+    };
+    if archive.len() == 0 {
+        return Err(anyhow!("the generated loader launcher is empty"));
+    }
+    let mut manifest = String::new();
+    let Ok(mut entry) = archive.by_name("META-INF/MANIFEST.MF") else {
+        return Err(anyhow!("the generated loader launcher has no manifest"));
+    };
+    entry
+        .read_to_string(&mut manifest)
+        .context("could not read the generated loader manifest")?;
+    if !manifest.lines().any(|line| line.starts_with("Main-Class:")) {
+        return Err(anyhow!("the generated loader launcher has no main class"));
+    }
+    Ok(())
+}
+
+fn validate_downloaded_jar(path: &Path) -> Result<()> {
+    if path.metadata().map(|m| m.len()).unwrap_or(0) < 1024 {
+        let _ = fs::remove_file(path);
+        return Err(anyhow!("the downloaded server jar looks incomplete"));
+    }
+    if !is_zip_archive(path) {
+        let _ = fs::remove_file(path);
+        return Err(anyhow!(
+            "the downloaded file is not a server jar (not a zip archive)"
+        ));
+    }
+    // The four-byte magic is not enough: a truncated download can still start
+    // with PK. Reading the central directory catches that before it replaces a
+    // working server jar.
+    let valid = fs::File::open(path)
+        .ok()
+        .and_then(|file| zip::ZipArchive::new(file).ok())
+        .map(|archive| archive.len() > 0)
+        .unwrap_or(false);
+    if !valid {
+        let _ = fs::remove_file(path);
+        return Err(anyhow!(
+            "the downloaded server jar is corrupt or incomplete"
+        ));
+    }
+    Ok(())
+}
+
+pub const SOFTWARE_VANILLA: &str = "Vanilla";
+pub const SOFTWARE_PAPER: &str = "Paper";
+pub const SOFTWARE_SPIGOT: &str = "Spigot";
+pub const SOFTWARE_BUKKIT: &str = "Bukkit";
+pub const SOFTWARE_PURPUR: &str = "Purpur";
+pub const SOFTWARE_PUFFERFISH: &str = "Pufferfish";
+pub const SOFTWARE_LEAF: &str = "Leaf";
+pub const SOFTWARE_FOLIA: &str = "Folia";
+pub const SOFTWARE_FORGE: &str = "Forge";
+pub const SOFTWARE_FABRIC: &str = "Fabric";
+pub const SOFTWARE_QUILT: &str = "Quilt";
+pub const SOFTWARE_NEOFORGE: &str = "NeoForge";
+pub const SOFTWARE_VELOCITY: &str = "Velocity";
+pub const SOFTWARE_BUNGEECORD: &str = "BungeeCord";
+pub const SOFTWARE_UNKNOWN: &str = "Unknown";
+
+/// Best-effort software name for a jar, used when importing a folder and for
+/// choosing migration defaults. Loader jars are labelled so migration can warn
+/// instead of silently replacing them with Vanilla; anything else is Unknown.
+pub fn detect_server_software(jar: &Path) -> Option<&'static str> {
+    let file_name = jar
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    for (needle, label) in [
+        // NeoForge must be tested before Forge: "neoforge" contains "forge".
+        ("neoforge", SOFTWARE_NEOFORGE),
+        ("fabric", SOFTWARE_FABRIC),
+        ("quilt", SOFTWARE_QUILT),
+        ("forge", SOFTWARE_FORGE),
+    ] {
+        if file_name.contains(needle) {
+            return Some(label);
+        }
+    }
+
+    let file = fs::File::open(jar).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    if let Ok(mut manifest) = archive.by_name("META-INF/MANIFEST.MF") {
+        let mut text = String::new();
+        if manifest.read_to_string(&mut text).is_ok() {
+            let text = text.to_ascii_lowercase();
+            if text.contains("fabricmc") {
+                return Some(SOFTWARE_FABRIC);
+            }
+            if text.contains("quiltmc") {
+                return Some(SOFTWARE_QUILT);
+            }
+            if text.contains("neoforged") {
+                return Some(SOFTWARE_NEOFORGE);
+            }
+            if text.contains("minecraftforge") {
+                return Some(SOFTWARE_FORGE);
+            }
+        }
+    }
+    let names: Vec<String> = archive.file_names().map(str::to_string).collect();
+    if names.iter().any(|name| name.starts_with("net/neoforged/")) {
+        return Some(SOFTWARE_NEOFORGE);
+    }
+    if names
+        .iter()
+        .any(|name| name.starts_with("io/papermc/paperclip/"))
+        || (names.iter().any(|name| name == "version.json")
+            && names.iter().any(|name| name.contains("paperclip")))
+    {
+        return Some(SOFTWARE_PAPER);
+    }
+    if names.iter().any(|name| {
+        name == "net/minecraft/bundler/Main.class" || name == "net/minecraft/server/Main.class"
+    }) {
+        return Some(SOFTWARE_VANILLA);
+    }
+    None
+}
+
+#[derive(Deserialize)]
+struct PaperBuild {
+    channel: Option<String>,
+    downloads: std::collections::HashMap<String, PaperFile>,
+}
+
+#[derive(Deserialize)]
+struct PaperFile {
+    url: String,
+    name: String,
+}
+
+/// Downloads a Paper server jar for a Minecraft release. Paperclip downloads
+/// the actual server on first start, so this is only the bootstrap jar.
+pub fn download_paper_server(
+    target: &Path,
+    version: &str,
+    progress: &mut dyn FnMut(f32, &str),
+) -> Result<()> {
+    download_paper_server_cancellable(target, version, None, progress)
+}
+
+pub fn download_paper_server_cancellable(
+    target: &Path,
+    version: &str,
+    cancel: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(f32, &str),
+) -> Result<()> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    progress(0.02, "Reading Paper builds");
+    let url = format!("https://fill.papermc.io/v3/projects/paper/versions/{version}/builds");
+    let mut response = ureq::get(&url)
+        .config()
+        .timeout_global(Some(std::time::Duration::from_secs(15)))
+        .timeout_connect(Some(std::time::Duration::from_secs(15)))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(15)))
+        .build()
+        .header("User-Agent", UA)
+        .call()
+        .with_context(|| format!("Paper has no build for Minecraft {version}"))?;
+    let builds: Vec<PaperBuild> = response
+        .body_mut()
+        .read_json()
+        .context("unexpected Paper build format")?;
+    let build = builds
+        .iter()
+        .find(|build| {
+            build.channel.as_deref() == Some("STABLE")
+                && build.downloads.contains_key("server:default")
+        })
+        .or_else(|| {
+            builds
+                .iter()
+                .find(|build| build.downloads.contains_key("server:default"))
+        })
+        .ok_or_else(|| anyhow!("Paper has no downloadable build for Minecraft {version}"))?;
+    let file = build
+        .downloads
+        .get("server:default")
+        .expect("checked above");
+
+    if cancel
+        .map(|cancel| cancel.load(Ordering::SeqCst))
+        .unwrap_or(false)
+    {
+        return Err(anyhow!("download cancelled"));
+    }
+    let tmp = target.with_file_name(".crafthost-paper.download");
+    let _ = fs::remove_file(&tmp);
+    progress(0.05, &format!("Downloading {}", file.name));
+    let downloaded = match cancel {
+        Some(cancel) => {
+            download_to_limited_cancellable(&file.url, &tmp, None, cancel, &mut |frac, note| {
+                progress(0.05 + frac * 0.94, note)
+            })
+        }
+        None => download_to(&file.url, &tmp, &mut |frac, note| {
+            progress(0.05 + frac * 0.94, note)
+        }),
+    };
+    if let Err(error) = downloaded {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    validate_downloaded_jar(&tmp)?;
+    let _ = fs::remove_file(target);
+    fs::rename(&tmp, target).context("could not keep the Paper server jar")?;
+    progress(1.0, "Paper server jar ready");
+    Ok(())
+}
+
+// ------------------------------------------------------------------- java jre
+
+fn adoptium_platform() -> (&'static str, &'static str) {
+    let os = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "mac"
+    } else {
+        "linux"
+    };
+    let arch = if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        "x64"
+    };
+    (os, arch)
+}
+
+pub fn install_java(major: u32, progress: &mut dyn FnMut(f32, &str)) -> Result<PathBuf> {
+    install_java_from(
+        major,
+        "https://api.adoptium.net/v3",
+        &AtomicBool::new(false),
+        progress,
+    )
+}
+
+/// A verified Adoptium release selected from the official API. `checksum` is
+/// the SHA-256 of the downloaded archive, not a value supplied by the caller.
+#[derive(Clone, Debug)]
+pub struct JavaPackage {
+    pub url: String,
+    pub checksum: String,
+    pub size: u64,
+    pub version: String,
+}
+
+#[derive(Deserialize)]
+struct AdoptiumAsset {
+    binary: AdoptiumBinary,
+    #[serde(default)]
+    release_name: String,
+}
+
+#[derive(Deserialize)]
+struct AdoptiumBinary {
+    package: AdoptiumPackage,
+}
+
+#[derive(Deserialize)]
+struct AdoptiumPackage {
+    link: String,
+    checksum: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    name: String,
+}
+
+pub fn fetch_java_package(major: u32, api_base: &str) -> Result<JavaPackage> {
+    let (os, arch) = adoptium_platform();
+    let base = api_base.trim_end_matches('/');
+    let url =
+        format!("{base}/assets/latest/{major}/hotspot?os={os}&architecture={arch}&image_type=jdk");
+    let mut response = ureq::get(&url)
+        .config()
+        .timeout_global(Some(std::time::Duration::from_secs(15)))
+        .timeout_connect(Some(std::time::Duration::from_secs(15)))
+        .build()
+        .header("User-Agent", UA)
+        .call()
+        .with_context(|| format!("could not reach the Java download API at {url}"))?;
+    let assets: Vec<AdoptiumAsset> = response
+        .body_mut()
+        .read_json()
+        .context("the Java download API returned an unexpected response")?;
+    let asset = assets
+        .into_iter()
+        .find(|asset| {
+            !asset.binary.package.link.trim().is_empty()
+                && asset.binary.package.checksum.trim().len() == 64
+        })
+        .ok_or_else(|| anyhow!("Adoptium has no verified Java {major} JDK for {os}/{arch}"))?;
+    let package = asset.binary.package;
+    if package.size > 300 * 1024 * 1024 {
+        return Err(anyhow!(
+            "the Java {major} download is larger than the 300 MiB limit"
+        ));
+    }
+    Ok(JavaPackage {
+        url: package.link,
+        checksum: package.checksum.trim().to_ascii_lowercase(),
+        size: package.size,
+        version: if asset.release_name.trim().is_empty() {
+            package.name
+        } else {
+            asset.release_name
+        },
+    })
+}
+
+/// Downloads and installs a managed Temurin JDK into the shared download
+/// cache. Everything is written into a hidden sibling of the final directory; a
+/// failed checksum, cancellation or unpack error removes that sibling and
+/// leaves an existing runtime untouched. This is the only download path; a
+/// caller copies the verified result into each server that needs the major.
+pub fn install_java_from(
+    major: u32,
+    api_base: &str,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32, &str),
+) -> Result<PathBuf> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(anyhow!("Java installation was cancelled"));
+    }
+    let cache = model::java_cache_dir();
+    install_java_into(major, api_base, &cache, cancel, progress)
+}
+
+/// The cache root is a parameter so the complete download/checksum/extract/
+/// replace path can be exercised against a loopback API without touching the
+/// developer's real managed Java folder.
+fn install_java_into(
+    major: u32,
+    api_base: &str,
+    cache: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32, &str),
+) -> Result<PathBuf> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(anyhow!("Java installation was cancelled"));
+    }
+    progress(0.01, &format!("Looking up Eclipse Temurin Java {major}"));
+    let package = fetch_java_package(major, api_base)?;
+    fs::create_dir_all(cache)?;
+    let id = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    );
+    let staging = cache.join(format!(".incoming-temurin-{major}-{id}"));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging)?;
+    let _cleanup = JavaStaging {
+        path: staging.clone(),
+    };
+
+    let archive = staging.join(if cfg!(windows) {
+        "jdk.zip"
+    } else {
+        "jdk.tar.gz"
+    });
+    let limit = 300 * 1024 * 1024;
+    progress(0.03, "Downloading the Java runtime");
+    download_to_limited_cancellable(
+        &package.url,
+        &archive,
+        Some(limit),
+        cancel,
+        &mut |fraction, note| progress(0.03 + fraction * 0.62, note),
+    )
+    .context("Java runtime download failed")?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err(anyhow!("Java installation was cancelled"));
+    }
+    progress(0.68, "Verifying the downloaded checksum");
+    let actual_size = fs::metadata(&archive)
+        .context("could not read the downloaded Java archive metadata")?
+        .len();
+    if package.size > 0 && actual_size != package.size {
+        return Err(anyhow!(
+            "Java runtime size mismatch: the API advertised {} bytes, downloaded {actual_size}",
+            package.size
+        ));
+    }
+    let bytes = fs::read(&archive).context("could not read the downloaded Java archive")?;
+    let actual = sha256_hex(&bytes);
+    if actual != package.checksum {
+        return Err(anyhow!(
+            "Java runtime checksum mismatch: expected {}, downloaded {actual}",
+            package.checksum
+        ));
+    }
+
+    progress(0.73, "Unpacking the Java runtime");
+    let unpacked = staging.join("unpacked");
+    fs::create_dir_all(&unpacked)?;
+    extract_java_archive(&archive, &unpacked, cancel)?;
+    let payload = if unpacked.is_dir() {
+        unpacked
+    } else {
+        bail!("the Java archive did not contain an unpacked folder")
+    };
+    if cancel.load(Ordering::SeqCst) {
+        return Err(anyhow!("Java installation was cancelled"));
+    }
+    progress(0.94, "Looking for the java executable");
+    let java = find_java_exe(&payload)
+        .ok_or_else(|| anyhow!("the Java runtime was unpacked but no java executable was found"))?;
+    let final_root = cache.join(format!("temurin-{major}"));
+    let backup = cache.join(format!(".temurin-{major}-old-{id}"));
+    let had_old = final_root.exists();
+    if had_old {
+        fs::rename(&final_root, &backup).context("could not replace the previous Java runtime")?;
+    }
+    // `find_java_exe` may return a root/bin/java.exe or root/<jdk>/bin/java.exe.
+    // Keep the directory that contains the actual distribution root.
+    let source_root = if payload.join("bin").join(exe_name()).is_file() {
+        payload.clone()
+    } else if java.parent().and_then(Path::parent) == Some(payload.as_path()) {
+        payload.clone()
+    } else {
+        java.parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| payload.clone())
+    };
+    if let Err(error) = fs::rename(&source_root, &final_root) {
+        if had_old {
+            let _ = fs::rename(&backup, &final_root);
+        }
+        return Err(error).context("could not install the Java runtime");
+    }
+    // The staging folder (and its archive) is removed by `_cleanup` after the
+    // payload has been moved into place. Do not leave a hidden half-runtime.
+    // Return the final path, not the pre-rename location.
+    let relative = java
+        .strip_prefix(&source_root)
+        .unwrap_or(Path::new(exe_name()));
+    let installed = final_root.join(relative);
+    if !installed.is_file() {
+        let _ = fs::remove_dir_all(&final_root);
+        if had_old {
+            let _ = fs::rename(&backup, &final_root);
+        }
+        bail!("the Java runtime was installed but its executable is missing");
+    }
+    // Record the hash-pinned download and the tree digest. A runtime without
+    // this manifest is not offered for per-server reuse. If writing it fails,
+    // restore the old runtime rather than leave an unverifiable install.
+    if let Err(error) = crate::java_runtime::write_manifest(
+        &final_root,
+        major,
+        &package.version,
+        "downloaded from Adoptium",
+        None,
+        Some(package.checksum.clone()),
+    ) {
+        let _ = fs::remove_dir_all(&final_root);
+        if had_old {
+            let _ = fs::rename(&backup, &final_root);
+        }
+        return Err(anyhow!(
+            "could not record the Java runtime checksum: {error}"
+        ));
+    }
+    // Keep the previous runtime until the replacement has been proven usable.
+    // A failed final check must restore it instead of leaving no runtime.
+    if had_old {
+        let _ = fs::remove_dir_all(&backup);
+    }
+    progress(1.0, &format!("Java {major} is ready"));
+    Ok(installed)
+}
+
+struct JavaStaging {
+    path: PathBuf,
+}
+
+impl Drop for JavaStaging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn extract_java_archive(archive: &Path, root: &Path, cancel: &AtomicBool) -> Result<()> {
+    if cfg!(windows) {
+        let file = fs::File::open(archive)?;
+        let mut zip = zip::ZipArchive::new(file).context("downloaded runtime is not a zip file")?;
+        for index in 0..zip.len() {
+            if cancel.load(Ordering::SeqCst) {
+                bail!("Java installation was cancelled");
+            }
+            let mut entry = zip.by_index(index)?;
+            let Some(rel) = entry.enclosed_name() else {
+                continue;
+            };
+            let out_path = root.join(rel);
+            if entry.is_dir() {
+                fs::create_dir_all(&out_path)?;
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut out = fs::File::create(&out_path)?;
+                std::io::copy(&mut entry, &mut out)?;
+            }
+        }
+        return Ok(());
+    }
+    let tar = archive.with_file_name("jdk.tar");
+    let status = Command::new("gzip")
+        .args(["-dc", &archive.to_string_lossy()])
+        .stdout(Stdio::from(fs::File::create(&tar)?))
+        .status()
+        .context("could not unpack the Java archive")?;
+    if !status.success() {
+        bail!("could not decompress the Java archive");
+    }
+    let status = Command::new("tar")
+        .args(["-xf", &tar.to_string_lossy(), "-C", &root.to_string_lossy()])
+        .status()
+        .context("could not extract the Java archive")?;
+    let _ = fs::remove_file(&tar);
+    if !status.success() {
+        bail!("could not extract the Java archive");
+    }
+    Ok(())
+}
+
+/// Small dependency-free SHA-256 used to verify Adoptium's published package
+/// checksum before a JDK is unpacked or registered.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h = [
+        0x6a09e667u32,
+        0xbb67ae85,
+        0x3c6ef372,
+        0xa54ff53a,
+        0x510e527f,
+        0x9b05688c,
+        0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut message = bytes.to_vec();
+    let bit_len = (bytes.len() as u64).wrapping_mul(8);
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_len.to_be_bytes());
+    for block in message.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, chunk) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    h.iter().map(|word| format!("{word:08x}")).collect()
+}
+
+fn find_java_exe(root: &Path) -> Option<PathBuf> {
+    let direct = root.join("bin").join(exe_name());
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let read = fs::read_dir(root).ok()?;
+    for entry in read.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        for candidate in [
+            dir.join("bin").join(exe_name()),
+            dir.join("Contents")
+                .join("Home")
+                .join("bin")
+                .join(exe_name()),
+            dir.join("jre").join("bin").join(exe_name()),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+// ----------------------------------------------------------------- utilities
+
+pub fn reveal_dir(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let _ = Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+pub fn find_server_jars(dir: &Path) -> Vec<String> {
+    let Ok(read) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut jars: Vec<String> = read
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let name = path.file_name()?.to_string_lossy().to_string();
+            if path.is_file() && name.to_ascii_lowercase().ends_with(".jar") {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    jars.sort();
+    if let Some(index) = jars
+        .iter()
+        .position(|n| n.eq_ignore_ascii_case("server.jar"))
+    {
+        let preferred = jars.remove(index);
+        jars.insert(0, preferred);
+    }
+    jars
+}
+
+/// The first root jar in preference order. Pro folder import validates every
+/// candidate instead of stopping at this name.
+pub fn find_server_jar(dir: &Path) -> Option<String> {
+    find_server_jars(dir).into_iter().next()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = std::path::Path;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(name: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!("crafthost-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    #[test]
+    fn versions_without_server_jars_are_not_offered() {
+        assert!(!release_has_server("1.0"));
+        assert!(!release_has_server("1.2"));
+        assert!(!release_has_server("1.2.4"));
+        assert!(release_has_server("1.2.5"));
+        assert!(release_has_server("1.3"));
+        assert!(release_has_server("26.3"));
+    }
+
+    #[test]
+    fn properties_round_trip() {
+        let dir = scratch("properties");
+        let mut props = Properties::load(&dir);
+        props.set("server-port", "25566");
+        props.set_bool("online-mode", false);
+        props.set("motd", "Crafthost & friends");
+        props.save(&dir).unwrap();
+
+        let reloaded = Properties::load(&dir);
+        assert_eq!(reloaded.port(), 25566);
+        assert!(!reloaded.get_bool("online-mode", true));
+        assert_eq!(reloaded.get_or("motd", ""), "Crafthost & friends");
+    }
+
+    #[test]
+    fn required_java_is_read_from_the_server_jar_class_header() {
+        let dir = scratch("java-major");
+        let jar = dir.join("server.jar");
+        let file = fs::File::create(&jar).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file(
+            "net/minecraft/bundler/Main.class",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        // CAFEBABE, minor 0, major 69 (Java 25).
+        zip.write_all(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 69])
+            .unwrap();
+        zip.finish().unwrap();
+        assert_eq!(required_java_major(&jar), Some(25));
+
+        let old = dir.join("old.jar");
+        let file = fs::File::create(&old).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file(
+            "net/minecraft/server/Main.class",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 61])
+            .unwrap();
+        zip.finish().unwrap();
+        assert_eq!(required_java_major(&old), Some(17));
+
+        let not_a_jar = dir.join("not.jar");
+        fs::write(&not_a_jar, b"not a zip").unwrap();
+        assert_eq!(required_java_major(&not_a_jar), None);
+
+        // Paperclip classes are Java 17 even when the downloaded server is 25;
+        // version.json is authoritative for Paper and its forks.
+        let paper = dir.join("paper.jar");
+        let file = fs::File::create(&paper).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file(
+            "io/papermc/paperclip/Paperclip.class",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 61])
+            .unwrap();
+        zip.start_file("version.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(br#"{"id":"26.3","java_version":25}"#)
+            .unwrap();
+        zip.finish().unwrap();
+        assert_eq!(required_java_major(&paper), Some(25));
+
+        // A repackaged jar with no metadata still falls back to its classes.
+        let repacked = dir.join("repacked.jar");
+        let file = fs::File::create(&repacked).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file(
+            "libraries/newer/Helper.class",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 69])
+            .unwrap();
+        zip.finish().unwrap();
+        assert_eq!(required_java_major(&repacked), Some(25));
+    }
+
+    #[test]
+    fn repeated_saves_do_not_duplicate_content() {
+        let dir = scratch("properties-resave");
+        fs::write(
+            dir.join("server.properties"),
+            "# hand written\nmotd=Hello\n",
+        )
+        .unwrap();
+        let mut props = Properties::load(&dir);
+        props.set("server-port", "25566");
+        props.save(&dir).unwrap();
+        // Saving the same in-memory properties twice must be idempotent.
+        props.save(&dir).unwrap();
+
+        let text = fs::read_to_string(dir.join("server.properties")).unwrap();
+        assert_eq!(text.matches("# hand written").count(), 1, "{text}");
+        assert_eq!(text.matches("motd=Hello").count(), 1, "{text}");
+        assert_eq!(text.matches("server-port=25566").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn properties_keep_unknown_keys_and_comments() {
+        let dir = scratch("properties-raw");
+        fs::write(
+            dir.join("server.properties"),
+            "# hand written\nserver-port=25577\nlevel-seed=123456\n",
+        )
+        .unwrap();
+        let mut props = Properties::load(&dir);
+        props.set("motd", "hi");
+        props.save(&dir).unwrap();
+
+        let text = fs::read_to_string(dir.join("server.properties")).unwrap();
+        assert!(text.contains("level-seed=123456"));
+        assert!(text.contains("# hand written"));
+        assert!(text.contains("motd=hi"));
+        assert_eq!(props.level_name(), "world");
+    }
+
+    #[test]
+    fn eula_is_only_written_on_acceptance() {
+        let dir = scratch("eula");
+        assert!(!eula_accepted(&dir));
+        accept_eula(&dir).unwrap();
+        assert!(eula_accepted(&dir));
+
+        fs::write(dir.join("eula.txt"), "eula=false\n").unwrap();
+        assert!(!eula_accepted(&dir));
+        accept_eula(&dir).unwrap();
+        assert!(eula_accepted(&dir));
+    }
+
+    #[test]
+    fn non_zip_downloads_are_rejected() {
+        let dir = scratch("jar-check");
+        fs::write(dir.join("page.jar"), b"<html>error</html>").unwrap();
+        assert!(!is_zip_archive(&dir.join("page.jar")));
+        fs::write(dir.join("server.jar"), b"PKrest").unwrap();
+        assert!(is_zip_archive(&dir.join("server.jar")));
+
+        let mut truncated = vec![0u8; 2048];
+        truncated[..4].copy_from_slice(b"PK\x03\x04");
+        fs::write(dir.join("truncated.jar"), &truncated).unwrap();
+        assert!(is_zip_archive(&dir.join("truncated.jar")));
+        assert!(
+            validate_downloaded_jar(&dir.join("truncated.jar")).is_err(),
+            "a magic-only truncated zip must not pass validation"
+        );
+
+        let valid = dir.join("valid.jar");
+        let file = fs::File::create(&valid).unwrap();
+        let mut archive = zip::ZipWriter::new(file);
+        archive
+            .start_file(
+                "META-INF/MANIFEST.MF",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+        archive.write_all(&vec![b'x'; 2048]).unwrap();
+        archive.finish().unwrap();
+        validate_downloaded_jar(&valid).expect("a valid zip should pass");
+    }
+
+    #[test]
+    fn loader_jars_are_not_mislabelled_as_vanilla() {
+        let dir = scratch("loader-detect");
+        let forge = dir.join("forge-1.21.5.jar");
+        fs::write(&forge, b"not a zip").unwrap();
+        assert_eq!(detect_server_software(&forge), Some(SOFTWARE_FORGE));
+        // NeoForge contains "forge"; it must win the filename check without
+        // changing the existing Forge result.
+        let neoforge = dir.join("neoforge-21.1.0.jar");
+        fs::write(&neoforge, b"not a zip").unwrap();
+        assert_eq!(detect_server_software(&neoforge), Some(SOFTWARE_NEOFORGE));
+        let custom = dir.join("custom-server.jar");
+        fs::write(&custom, b"not a zip").unwrap();
+        assert_eq!(detect_server_software(&custom), None);
+    }
+
+    #[test]
+    fn jar_detection_prefers_server_jar() {
+        let dir = scratch("jars");
+        fs::write(dir.join("paper-1.21.jar"), b"x").unwrap();
+        assert_eq!(find_server_jar(&dir).as_deref(), Some("paper-1.21.jar"));
+        fs::write(dir.join("server.jar"), b"x").unwrap();
+        assert_eq!(find_server_jar(&dir).as_deref(), Some("server.jar"));
+    }
+
+    #[test]
+    fn a_stalled_download_is_bounded() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _stalled = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n"
+            );
+            std::thread::sleep(Duration::from_secs(2));
+        });
+        let dir = scratch("download-stall");
+        let dest = dir.join("download.bin");
+        let started = Instant::now();
+        let error = download_to_limited_with_timeout(
+            &format!("http://127.0.0.1:{port}/file"),
+            &dest,
+            None,
+            Duration::from_millis(100),
+            Duration::from_secs(2),
+            None,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "a stalled body must be stopped by the read timeout"
+        );
+        assert!(
+            format!("{error:#}").contains("download interrupted"),
+            "the stalled read should be reported as an interrupted download: {error:#}"
+        );
+    }
+
+    #[test]
+    fn cancelling_a_server_download_publishes_nothing() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            let metadata = format!(
+                "{{\"downloads\":{{\"server\":{{\"url\":\"http://127.0.0.1:{port}/server.jar\"}}}}}}"
+            );
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                metadata.len(),
+                metadata
+            );
+            drop(stream);
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(b"partial!");
+        });
+        let dir = scratch("download-cancel");
+        let target = dir.join("server.jar");
+        let entry = VersionEntry {
+            id: "1.21.4".to_string(),
+            kind: "release".to_string(),
+            url: format!("http://127.0.0.1:{port}/1.21.4.json"),
+        };
+        let cancel = AtomicBool::new(true);
+        let error = download_server_to_cancellable(&entry, &target, Some(&cancel), &mut |_, _| {})
+            .unwrap_err();
+        // The token is checked before the request, so this test deliberately
+        // leaves the loopback listener unused; its detached thread is harmless.
+        drop(server);
+        assert!(
+            format!("{error:#}").contains("cancelled"),
+            "the cancellation reason should be explicit: {error:#}"
+        );
+        assert!(
+            !target.exists(),
+            "a cancelled download must not publish a jar"
+        );
+        assert!(
+            !dir.join("server.jar.download").exists(),
+            "a cancelled download must remove its temporary file"
+        );
+    }
+
+    #[test]
+    fn capped_download_refuses_content_length_and_streamed_overflow() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        for advertised in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                if advertised {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                } else {
+                    write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").unwrap();
+                }
+                let _ = stream.write_all(&[b'x'; 20]);
+            });
+            let dir = scratch(if advertised {
+                "download-cap-length"
+            } else {
+                "download-cap-stream"
+            });
+            let dest = dir.join("download.bin");
+            let error = download_to_limited(
+                &format!("http://127.0.0.1:{port}/file"),
+                &dest,
+                Some(10),
+                &mut |_, _| {},
+            )
+            .unwrap_err();
+            assert!(
+                format!("{error:#}").to_lowercase().contains("limit"),
+                "the limit error should be explicit: {error:#}"
+            );
+            if advertised {
+                assert!(
+                    !dest.exists(),
+                    "a declared over-limit body must be refused before creating the file"
+                );
+            } else {
+                let written = fs::metadata(&dest).map(|meta| meta.len()).unwrap_or(0);
+                assert_eq!(
+                    written, 20,
+                    "the streamed body is stopped at the first over-limit read"
+                );
+            }
+            server.join().unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod network_tests {
+    use super::*;
+
+    struct Cleanup(PathBuf);
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn sha256_matches_known_vectors() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    fn fake_jre_zip() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
+            zip.start_file(
+                format!("jre/bin/{}", exe_name()),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(b"fake java executable").unwrap();
+            zip.finish().unwrap();
+        }
+        bytes
+    }
+
+    /// Serves the Adoptium assets response and then the archive. The tests use
+    /// HTTP only so the complete managed-install path can run without a live
+    /// Adoptium call or a real JDK.
+    fn serve_java(
+        major: u32,
+        checksum: String,
+        archive: Vec<u8>,
+        advertised_size: u64,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/v3");
+        let thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request);
+                let text = String::from_utf8_lossy(&request);
+                let path = text
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                let body = if path.contains("/assets/latest/") {
+                    // Proves the managed download is a JDK, as required by the
+                    // per-server runtime feature, not the old global JRE.
+                    assert!(
+                        text.contains("image_type=jdk"),
+                        "Adoptium assets request must ask for a JDK: {}",
+                        text.lines().next().unwrap_or("")
+                    );
+                    serde_json::json!([{
+                        "binary": {"package": {
+                            "link": format!("http://127.0.0.1:{port}/jre.zip"),
+                            "checksum": checksum,
+                            "size": advertised_size,
+                            "name": format!("temurin-{major}.zip")
+                        }},
+                        "release_name": format!("jdk-{major}.0.1+1")
+                    }])
+                    .to_string()
+                    .into_bytes()
+                } else {
+                    archive.clone()
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        (url, thread)
+    }
+
+    #[test]
+    fn managed_java_install_verifies_and_lands_cleanly() {
+        let archive = fake_jre_zip();
+        let checksum = sha256_hex(&archive);
+        let advertised = archive.len() as u64;
+        let (api, server) = serve_java(21, checksum, archive, advertised);
+        let root =
+            std::env::temp_dir().join(format!("crafthost-java-managed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _cleanup = Cleanup(root.clone());
+        let cancel = AtomicBool::new(false);
+        let mut fractions = Vec::new();
+        let exe = install_java_into(21, &api, &root, &cancel, &mut |fraction, _| {
+            fractions.push(fraction);
+        })
+        .expect("managed Java install");
+        assert!(exe.is_file());
+        assert!(fractions.last().copied().unwrap_or(0.0) >= 0.99);
+        assert!(root.join("temurin-21").is_dir());
+        assert!(!root.read_dir().unwrap().flatten().any(|entry| entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".incoming-")));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_failed_java_reinstall_keeps_the_existing_runtime() {
+        let archive = fake_jre_zip();
+        let checksum = sha256_hex(&archive);
+        let root =
+            std::env::temp_dir().join(format!("crafthost-java-existing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _cleanup = Cleanup(root.clone());
+
+        let advertised = archive.len() as u64;
+        let (api, server) = serve_java(21, checksum, archive.clone(), advertised);
+        let old = install_java_into(21, &api, &root, &AtomicBool::new(false), &mut |_, _| {})
+            .expect("first Java install");
+        server.join().unwrap();
+        assert!(old.is_file());
+
+        let advertised = archive.len() as u64;
+        let (api, server) = serve_java(21, "0".repeat(64), archive, advertised);
+        install_java_into(21, &api, &root, &AtomicBool::new(false), &mut |_, _| {})
+            .expect_err("checksum mismatch must fail the replacement");
+        server.join().unwrap();
+        assert!(
+            old.is_file(),
+            "a failed replacement must restore/keep the previous runtime"
+        );
+        assert!(root.join("temurin-21").is_dir());
+        assert!(!root.read_dir().unwrap().flatten().any(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with(".incoming-") || name.starts_with(".temurin-")
+        }));
+    }
+
+    #[test]
+    fn managed_java_checksum_mismatch_leaves_no_runtime() {
+        let archive = fake_jre_zip();
+        let advertised = archive.len() as u64;
+        let (api, server) = serve_java(21, "0".repeat(64), archive, advertised);
+        let root = std::env::temp_dir().join(format!("crafthost-java-bad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _cleanup = Cleanup(root.clone());
+        let error = install_java_into(21, &api, &root, &AtomicBool::new(false), &mut |_, _| {})
+            .expect_err("a checksum mismatch must fail");
+        assert!(error.to_string().contains("checksum mismatch"));
+        assert!(!root.join("temurin-21").exists());
+        assert_eq!(root.read_dir().unwrap().count(), 0);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn managed_java_rejects_the_wrong_advertised_size_before_checksum() {
+        let archive = fake_jre_zip();
+        let checksum = sha256_hex(&archive);
+        let advertised = archive.len() as u64 + 1;
+        let (api, server) = serve_java(21, checksum, archive, advertised);
+        let root = std::env::temp_dir().join(format!("crafthost-java-size-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _cleanup = Cleanup(root.clone());
+        let error = install_java_into(21, &api, &root, &AtomicBool::new(false), &mut |_, _| {})
+            .expect_err("an advertised-size mismatch must fail the download");
+        assert!(
+            error.to_string().contains("size mismatch"),
+            "unexpected error: {error:#}"
+        );
+        assert!(!root.join("temurin-21").exists());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn managed_java_cancellation_leaves_no_runtime() {
+        let root =
+            std::env::temp_dir().join(format!("crafthost-java-cancel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _cleanup = Cleanup(root.clone());
+        let cancel = AtomicBool::new(true);
+        let error = install_java_into(21, "http://127.0.0.1:1/v3", &root, &cancel, &mut |_, _| {})
+            .expect_err("a cancelled install must fail");
+        assert!(error.to_string().contains("cancelled"));
+        assert!(!root.join("temurin-21").exists());
+    }
+
+    #[test]
+    fn busy_ports_are_skipped_and_named_by_the_owner_probe() {
+        let before = port_helper_files();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy = listener.local_addr().unwrap().port();
+        assert!(!port_is_available(busy));
+        let loopback = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let loopback_port = loopback.local_addr().unwrap().port();
+        assert!(!port_is_available(loopback_port));
+        let picked = choose_free_port(busy, &[]).expect("a free port after a busy one");
+        assert_ne!(picked, busy);
+        assert!(port_is_available(picked));
+        let excluded = [picked];
+        let next = choose_free_port(picked, &excluded).expect("excluded port skipped");
+        assert_ne!(next, picked);
+        // The owner lookup is Windows-only, but when it has a result it must at
+        // least name this port's process rather than another port's.
+        if let Some(owner) = port_owner(busy) {
+            assert!(owner.contains(&std::process::id().to_string()), "{owner}");
+        }
+        // Port checks used to launch a freshly extracted helper from %TEMP%,
+        // which made Windows Firewall ask about an unsigned program. Nothing
+        // in this path may write one of those probes again.
+        assert_eq!(
+            before,
+            port_helper_files(),
+            "port checks must not create a helper executable in %TEMP%"
+        );
+    }
+
+    fn port_helper_files() -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(std::env::temp_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                let name = name.to_ascii_lowercase();
+                name.contains("checkport")
+                    || name.contains("porttest")
+                    || name.contains("portprobe")
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    #[ignore = "downloads the server jar from Mojang"]
+    fn fetches_versions_and_downloads_server_jar() {
+        let versions = fetch_versions().expect("version manifest");
+        assert!(versions.len() > 50, "manifest should list many versions");
+        let entry = versions
+            .iter()
+            .find(|v| v.id == "1.21.4")
+            .or_else(|| versions.iter().find(|v| v.kind == "release"))
+            .cloned()
+            .expect("a release version");
+
+        let dir = std::env::temp_dir().join(format!("crafthost-jar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _cleanup = Cleanup(dir.clone());
+
+        let mut last = 0.0f32;
+        let path = download_server(&dir, &entry, &mut |fraction, _| last = fraction)
+            .expect("server jar download");
+        assert!(path.is_file());
+        assert!(path.metadata().unwrap().len() > 1_000_000);
+        assert!(last > 0.9);
+
+        let mut signature = [0u8; 4];
+        fs::File::open(&path)
+            .unwrap()
+            .read_exact(&mut signature)
+            .unwrap();
+        assert_eq!(
+            &signature, b"PK\x03\x04",
+            "server jar should be a zip archive"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "downloads a Java 21 runtime"]
+    fn installs_java_runtime() {
+        let exe = install_java(21, &mut |_, _| {}).expect("java install");
+        assert!(exe.is_file(), "java executable should exist");
+        let version = java_version(&exe.to_string_lossy()).expect("java -version");
+        assert!(
+            version.starts_with("21"),
+            "unexpected java version: {version}"
+        );
+
+        let detected = detect_java();
+        assert!(
+            detected.iter().any(|j| j.path == exe.to_string_lossy()),
+            "provisioned runtime should be detected"
+        );
+    }
+
+    #[test]
+    fn proxy_configs_supply_the_reserved_port_without_server_properties() {
+        let root =
+            std::env::temp_dir().join(format!("crafthost-proxy-port-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("velocity.toml"), "bind = \"0.0.0.0:25580\"\n").unwrap();
+        assert_eq!(Properties::load(&root).port(), 25580);
+        fs::remove_file(root.join("velocity.toml")).unwrap();
+        fs::write(
+            root.join("config.yml"),
+            "listeners:\n- host: '0.0.0.0:25581'\n",
+        )
+        .unwrap();
+        assert_eq!(Properties::load(&root).port(), 25581);
+        assert!(!root.join("server.properties").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "downloads the real Paper 1.21.4 clip from PaperMC"]
+    fn downloads_a_real_paper_server_jar() {
+        let dir = std::env::temp_dir().join(format!("crafthost-paper-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _cleanup = Cleanup(dir.clone());
+        let target = dir.join("server.jar");
+        let mut last = 0.0f32;
+        download_paper_server(&target, "1.21.4", &mut |fraction, _| last = fraction)
+            .expect("Paper download");
+        assert!(target.is_file());
+        assert!(target.metadata().unwrap().len() > 100_000);
+        assert!(last > 0.9);
+        assert_eq!(detect_server_software(&target), Some(SOFTWARE_PAPER));
+    }
+
+    #[test]
+    #[ignore = "downloads a Java 25 runtime"]
+    fn installs_java_25_runtime() {
+        let exe = install_java(25, &mut |_, _| {}).expect("java 25 install");
+        assert!(exe.is_file(), "java executable should exist");
+        let version = java_version(&exe.to_string_lossy()).expect("java -version");
+        assert!(
+            version.starts_with("25"),
+            "unexpected java version: {version}"
+        );
+        let detected = detect_java();
+        assert!(
+            detected.iter().any(|j| j.path == exe.to_string_lossy()),
+            "provisioned Java 25 should be detected"
+        );
+    }
+}

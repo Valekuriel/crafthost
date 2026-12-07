@@ -1,0 +1,25 @@
+# Rust build output
+/target/
+
+# Per-server Java runtimes and their records
+.crafthost-java/
+.crafthost-java.json
+
+# Local secrets and credentials
+.secrets-local/
+.env
+.env.*
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+
+# Editor and OS junk
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini

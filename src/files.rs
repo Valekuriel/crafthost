@@ -1,0 +1,1494 @@
+//! Safe browsing, text editing and plugin/mod installation for one server
+//! folder.
+//!
+//! Browser targets are relative to the server folder and existing targets are
+//! canonicalised back under that root. Install sources may live anywhere, but a
+//! source name is sanitised into a single child of plugins/ or mods/ and the
+//! copy job checks its canonical parent again, so neither a crafted name nor a
+//! symlink can turn a destination into an escape.
+
+use std::fmt;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// A raw text editor has to stay responsive and bounded. Larger files are
+/// still listed and can be managed, but not opened here.
+pub const MAX_EDIT_BYTES: u64 = 1024 * 1024;
+
+/// A plugin or mod can legitimately be a large archive, but an accidental
+/// world backup or installer must not be copied through this path forever.
+pub const MAX_INSTALL_BYTES: u64 = 250 * 1024 * 1024;
+
+const INSTALL_TEMP_PREFIX: &str = ".crafthost-install-";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InstallDestination {
+    #[default]
+    Plugins,
+    Mods,
+}
+
+impl InstallDestination {
+    pub fn folder(self) -> &'static str {
+        match self {
+            Self::Plugins => "plugins",
+            Self::Mods => "mods",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Plugins => "Plugins",
+            Self::Mods => "Mods",
+        }
+    }
+
+    fn accepts(self, extension: &str) -> bool {
+        match self {
+            Self::Plugins => extension.eq_ignore_ascii_case("jar"),
+            Self::Mods => {
+                extension.eq_ignore_ascii_case("jar") || extension.eq_ignore_ascii_case("zip")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    Directory,
+    File,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileEntry {
+    pub name: String,
+    /// Path relative to the server folder, using the platform's separator.
+    pub relative: PathBuf,
+    pub kind: EntryKind,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileEditor {
+    pub relative: PathBuf,
+    pub text: String,
+    /// Text as it was read or last saved; the difference is the dirty state.
+    pub original: String,
+}
+
+impl FileEditor {
+    pub fn new(relative: PathBuf, text: String) -> Self {
+        Self {
+            relative,
+            original: text.clone(),
+            text,
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.text != self.original
+    }
+}
+
+/// Per-server state of the Files tab. It survives tab switches and resets when
+/// the server folder itself changes.
+#[derive(Clone, Debug, Default)]
+pub struct FilesState {
+    pub root: PathBuf,
+    pub relative: PathBuf,
+    pub entries: Vec<FileEntry>,
+    pub loaded: bool,
+    pub error: Option<String>,
+    pub editor: Option<FileEditor>,
+    pub new_folder_open: bool,
+    pub folder_name: String,
+    pub pending_delete: Option<PathBuf>,
+    /// The install form is open. Keeping its source text lets a refusal show a
+    /// toast without making the user retype the path.
+    pub install_open: bool,
+    pub install_source: String,
+    pub install_destination: InstallDestination,
+    /// Destination relative path waiting for an explicit Replace click.
+    pub install_replace: Option<PathBuf>,
+    /// Set when the Files tab is entered, so it re-reads a folder a background
+    /// job may have changed while another tab was open.
+    pub reload_requested: bool,
+    /// A folder-owning job was active on the previous frame; when it ends the
+    /// listing is reloaded automatically.
+    pub was_busy: bool,
+}
+
+impl FilesState {
+    /// Binds the view to a server folder. A changed folder starts at the root
+    /// with no stale editor or confirmation left over.
+    pub fn ensure_root(&mut self, root: &Path) {
+        if self.root != root {
+            *self = Self {
+                root: root.to_path_buf(),
+                ..Self::default()
+            };
+        }
+    }
+
+    pub fn reload(&mut self) {
+        match list_directory(&self.root, &self.relative) {
+            Ok(entries) => {
+                self.entries = entries;
+                self.error = None;
+            }
+            Err(error) => {
+                self.entries.clear();
+                self.error = Some(error);
+            }
+        }
+        self.loaded = true;
+    }
+
+    pub fn navigate(&mut self, relative: PathBuf) {
+        self.relative = safe_relative(&relative).unwrap_or_default();
+        self.editor = None;
+        self.pending_delete = None;
+        self.new_folder_open = false;
+        self.folder_name.clear();
+        self.close_install();
+        self.reload();
+    }
+
+    /// Closes the install form and clears its one-shot confirmation. The
+    /// destination choice is kept for the next install; a folder change resets
+    /// the whole state instead.
+    pub fn close_install(&mut self) {
+        self.install_open = false;
+        self.install_source.clear();
+        self.install_replace = None;
+    }
+}
+
+/// Accepts only normal components, so absolute paths and `..` cannot escape.
+pub fn safe_relative(path: &Path) -> Result<PathBuf, String> {
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => clean.push(name),
+            Component::CurDir => {}
+            _ => return Err("That path is outside the server folder.".to_string()),
+        }
+    }
+    Ok(clean)
+}
+
+/// A portable, single-folder name. Rejecting Windows' reserved names and
+/// characters here gives the same clear error on every platform.
+pub fn validate_name(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Enter a folder name.".to_string());
+    }
+    if name == "." || name == ".." {
+        return Err("That name is reserved.".to_string());
+    }
+    if name.chars().any(|c| {
+        c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+    }) {
+        return Err("Use a name without < > : \" / \\ | ? *.".to_string());
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err("Windows does not allow a name ending in a dot or space.".to_string());
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    let reserved = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        return Err(format!("\"{name}\" is a reserved Windows name."));
+    }
+    Ok(())
+}
+
+fn display_path(relative: &Path) -> String {
+    display_relative(relative)
+}
+
+/// Forward-slash display form, independent of the platform separator.
+pub fn display_relative(relative: &Path) -> String {
+    let clean = safe_relative(relative).unwrap_or_default();
+    let parts: Vec<String> = clean
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        "server folder".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// The root `server.properties`, including Windows' case-variant spellings.
+/// Nested or differently named files are not the file Settings owns.
+pub fn is_server_properties(relative: &Path) -> bool {
+    let Ok(clean) = safe_relative(relative) else {
+        return false;
+    };
+    let mut components = clean.components();
+    let Some(Component::Normal(name)) = components.next() else {
+        return false;
+    };
+    if components.next().is_some() {
+        return false;
+    }
+    let name = name.to_string_lossy();
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case("server.properties")
+    } else {
+        name == "server.properties"
+    }
+}
+
+/// Cumulative path segments for breadcrumb buttons.
+pub fn breadcrumbs(relative: &Path) -> Vec<(String, PathBuf)> {
+    let clean = safe_relative(relative).unwrap_or_default();
+    let mut path = PathBuf::new();
+    clean
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => {
+                path.push(name);
+                Some((name.to_string_lossy().to_string(), path.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn canonical_root(root: &Path) -> Result<PathBuf, String> {
+    fs::canonicalize(root).map_err(|error| {
+        format!(
+            "Could not open the server folder {}: {error}",
+            root.display()
+        )
+    })
+}
+
+/// Resolves an existing target and proves it is still inside `root`.
+fn resolve_existing(root: &Path, relative: &Path) -> Result<PathBuf, String> {
+    let clean = safe_relative(relative)?;
+    let root = canonical_root(root)?;
+    let target = root.join(&clean);
+    let canonical = fs::canonicalize(&target).map_err(|error| {
+        format!(
+            "Could not open {}: {error}",
+            if clean.as_os_str().is_empty() {
+                "the server folder".to_string()
+            } else {
+                display_path(&clean)
+            }
+        )
+    })?;
+    if !canonical.starts_with(&root) {
+        return Err("That path is outside the server folder.".to_string());
+    }
+    Ok(canonical)
+}
+
+/// Lists one directory, directories first and then names case-insensitively.
+pub fn list_directory(root: &Path, relative: &Path) -> Result<Vec<FileEntry>, String> {
+    let relative = safe_relative(relative)?;
+    let directory = resolve_existing(root, &relative)?;
+    let metadata =
+        fs::metadata(&directory).map_err(|error| format!("Could not read that folder: {error}"))?;
+    if !metadata.is_dir() {
+        return Err("That is a file, not a folder.".to_string());
+    }
+
+    let mut entries = Vec::new();
+    let read = fs::read_dir(&directory)
+        .map_err(|error| format!("Could not read {}: {error}", display_path(&relative)))?;
+    for item in read {
+        let Ok(item) = item else {
+            continue;
+        };
+        let Ok(name) = item.file_name().into_string() else {
+            continue;
+        };
+        // The installer's half-written temp file is an implementation detail,
+        // never a server file the user should see or try to edit.
+        if name.starts_with(INSTALL_TEMP_PREFIX) {
+            continue;
+        }
+        let path = item.path();
+        // Follow a symlink only to decide whether it is a folder or a file;
+        // opening it later canonicalises again and rejects an outside target.
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        let kind = if metadata.is_dir() {
+            EntryKind::Directory
+        } else if metadata.is_file() {
+            EntryKind::File
+        } else {
+            continue;
+        };
+        let mut entry_relative = relative.clone();
+        entry_relative.push(&name);
+        entries.push(FileEntry {
+            name,
+            relative: entry_relative,
+            kind,
+            size: if kind == EntryKind::File {
+                metadata.len()
+            } else {
+                0
+            },
+            modified: metadata.modified().ok(),
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        let a_directory = a.kind == EntryKind::Directory;
+        let b_directory = b.kind == EntryKind::Directory;
+        b_directory
+            .cmp(&a_directory)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(entries)
+}
+
+/// Reads an existing UTF-8 text file. Binary, invalid UTF-8 and oversized
+/// files are reported instead of being shown as editable text.
+pub fn read_text(root: &Path, relative: &Path) -> Result<String, String> {
+    let path = resolve_existing(root, relative)?;
+    let metadata =
+        fs::metadata(&path).map_err(|error| format!("Could not read that file: {error}"))?;
+    if !metadata.is_file() {
+        return Err("That is a folder, not a file.".to_string());
+    }
+    if metadata.len() > MAX_EDIT_BYTES {
+        return Err(format!(
+            "{} is too large to edit here ({} KiB limit).",
+            display_path(relative),
+            MAX_EDIT_BYTES / 1024
+        ));
+    }
+    let bytes = fs::read(&path)
+        .map_err(|error| format!("Could not read {}: {error}", display_path(relative)))?;
+    if bytes.contains(&0) {
+        return Err(format!(
+            "{} looks like a binary file.",
+            display_path(relative)
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8 text.", display_path(relative)))
+}
+
+/// Saves an existing text file in place, but only when it still contains
+/// `expected` or the new text already matches what is on disk. The target is
+/// canonicalised again, and Settings, a plugin or another editor may have
+/// changed the file while it was open; overwriting that would lose it.
+pub fn write_text_checked(
+    root: &Path,
+    relative: &Path,
+    expected: &str,
+    text: &str,
+) -> Result<(), String> {
+    let path = resolve_existing(root, relative)?;
+    let metadata =
+        fs::metadata(&path).map_err(|error| format!("Could not read that file: {error}"))?;
+    if !metadata.is_file() {
+        return Err("That is a folder, not a file.".to_string());
+    }
+    if text.len() as u64 > MAX_EDIT_BYTES {
+        return Err(format!(
+            "The edited {} is larger than the {} MiB editor limit and was not saved.",
+            display_path(relative),
+            MAX_EDIT_BYTES / (1024 * 1024)
+        ));
+    }
+    let current = fs::read_to_string(&path).map_err(|error| {
+        format!(
+            "Could not re-read {} before saving: {error}",
+            display_path(relative)
+        )
+    })?;
+    if current != expected && current != text {
+        return Err(format!(
+            "{} changed on disk since it was opened. Use Reload file to load the new content, or close and reopen the editor.",
+            display_path(relative)
+        ));
+    }
+    fs::write(&path, text)
+        .map_err(|error| format!("Could not save {}: {error}", display_path(relative)))
+}
+
+/// Creates one folder directly inside the current directory.
+pub fn create_directory(root: &Path, parent: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = name.trim();
+    validate_name(name)?;
+    let parent = safe_relative(parent)?;
+    let parent_path = resolve_existing(root, &parent)?;
+    let metadata = fs::metadata(&parent_path)
+        .map_err(|error| format!("Could not read that folder: {error}"))?;
+    if !metadata.is_dir() {
+        return Err("That is a file, not a folder.".to_string());
+    }
+    let mut relative = parent.clone();
+    relative.push(name);
+    let target = parent_path.join(name);
+    if target.exists() {
+        return Err(format!("\"{name}\" already exists."));
+    }
+    fs::create_dir(&target).map_err(|error| {
+        format!(
+            "Could not create folder {}: {error}",
+            display_relative(&relative)
+        )
+    })?;
+    let root = canonical_root(root)?;
+    let canonical = fs::canonicalize(&target)
+        .map_err(|error| format!("Could not verify the new folder: {error}"))?;
+    if !canonical.starts_with(&root) {
+        let _ = fs::remove_dir(&target);
+        return Err("That path is outside the server folder.".to_string());
+    }
+    Ok(relative)
+}
+
+/// Deletes one file. Folders are deliberately not recursive here.
+pub fn delete_file(root: &Path, relative: &Path) -> Result<(), String> {
+    let clean = safe_relative(relative)?;
+    let root = canonical_root(root)?;
+    // Prove the full entry resolves inside, while removing the entry from a
+    // canonical parent. Removing the canonical target would delete a symlink's
+    // target instead of unlinking the symlink itself.
+    resolve_existing(&root, &clean)?;
+    let parent = clean.parent().unwrap_or_else(|| Path::new(""));
+    let name = clean
+        .file_name()
+        .ok_or_else(|| "Only files can be deleted here.".to_string())?;
+    let path = resolve_existing(&root, parent)?.join(name);
+    let metadata =
+        fs::metadata(&path).map_err(|error| format!("Could not read that file: {error}"))?;
+    if !metadata.is_file() {
+        return Err("Only files can be deleted here.".to_string());
+    }
+    fs::remove_file(&path)
+        .map_err(|error| format!("Could not delete {}: {error}", display_path(relative)))
+}
+
+/// Why an install was refused, or what failed while copying it. The variants
+/// carry enough detail for an honest toast rather than a generic failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallError {
+    Source {
+        path: PathBuf,
+        detail: String,
+    },
+    SourceNotAFile(PathBuf),
+    UnsupportedType {
+        name: String,
+        destination: InstallDestination,
+    },
+    UnsafeName(String),
+    TooLarge {
+        size: u64,
+        max: u64,
+    },
+    Exists(PathBuf),
+    OutsideRoot,
+    Io(String),
+}
+
+impl fmt::Display for InstallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Source { path, detail } => {
+                write!(
+                    f,
+                    "Could not read the source file {}: {detail}",
+                    path.display()
+                )
+            }
+            Self::SourceNotAFile(path) => {
+                write!(
+                    f,
+                    "{} is not a file, so it cannot be installed.",
+                    path.display()
+                )
+            }
+            Self::UnsupportedType { name, destination } => match destination {
+                InstallDestination::Plugins => {
+                    write!(f, "Plugins must be .jar files; {name} is not a .jar.")
+                }
+                InstallDestination::Mods => {
+                    write!(f, "Mods must be .jar or .zip files; {name} is neither.")
+                }
+            },
+            Self::UnsafeName(reason) => f.write_str(reason),
+            Self::TooLarge { size, max } => write!(
+                f,
+                "That file is {} MiB; installing is limited to {} MiB.",
+                size.div_ceil(1024 * 1024),
+                max / (1024 * 1024)
+            ),
+            Self::Exists(relative) => write!(
+                f,
+                "{} already exists. Confirm replacing it.",
+                display_relative(relative)
+            ),
+            Self::OutsideRoot => f.write_str("That destination is outside the server folder."),
+            Self::Io(message) => f.write_str(message),
+        }
+    }
+}
+
+/// A validated install. The UI previews it, then hands it to a background job.
+#[derive(Clone, Debug)]
+pub struct InstallPlan {
+    /// Canonical server folder, checked again by the copy job.
+    pub root: PathBuf,
+    pub source: PathBuf,
+    /// Server-relative destination, e.g. `plugins/My Plugin.jar`.
+    pub relative: PathBuf,
+    pub destination_kind: InstallDestination,
+    pub overwrite: bool,
+}
+
+impl InstallPlan {
+    pub fn file_name(&self) -> String {
+        self.relative
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+}
+
+/// Makes a source file name safe for a child of plugins/ or mods/. Path
+/// separators and characters Windows cannot store become `_`; trailing dots
+/// and spaces are removed. A result that is empty or a reserved device name
+/// is refused rather than guessed at.
+pub fn sanitize_install_name(raw: &str) -> Result<String, InstallError> {
+    let mut cleaned = String::with_capacity(raw.len());
+    for character in raw.trim().chars() {
+        if character.is_control()
+            || matches!(
+                character,
+                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+            )
+        {
+            cleaned.push('_');
+        } else {
+            cleaned.push(character);
+        }
+    }
+    let cleaned = cleaned
+        .trim()
+        .trim_end_matches([' ', '.'])
+        .trim()
+        .to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return Err(InstallError::UnsafeName(
+            "The source file name is empty after sanitizing.".to_string(),
+        ));
+    }
+    validate_name(&cleaned).map_err(InstallError::UnsafeName)?;
+    Ok(cleaned)
+}
+
+/// Builds the only kind of destination the installer accepts: exactly one
+/// sanitized name directly under plugins/ or mods/. Any separator, parent
+/// component or absolute prefix is refused here as a second line of defence.
+pub fn destination_relative(
+    destination: InstallDestination,
+    name: &str,
+) -> Result<PathBuf, InstallError> {
+    let clean = safe_relative(Path::new(name)).map_err(|_| InstallError::OutsideRoot)?;
+    let mut components = clean.components();
+    let Some(Component::Normal(only)) = components.next() else {
+        return Err(InstallError::OutsideRoot);
+    };
+    if components.next().is_some() {
+        return Err(InstallError::OutsideRoot);
+    }
+    let mut relative = PathBuf::from(destination.folder());
+    relative.push(only);
+    Ok(relative)
+}
+
+/// Canonicalises an existing plugins/ or mods/ folder and proves it is still
+/// inside the server root. A missing folder is safe because it is joined under
+/// that canonical root and created by the copy job.
+fn install_parent(root: &Path, parent: &Path) -> Result<PathBuf, InstallError> {
+    let path = root.join(parent);
+    if !path.exists() {
+        return Ok(path);
+    }
+    let metadata = fs::metadata(&path).map_err(|error| {
+        InstallError::Io(format!(
+            "Could not read the install folder {}: {error}",
+            display_relative(parent)
+        ))
+    })?;
+    if !metadata.is_dir() {
+        return Err(InstallError::Io(format!(
+            "{} is a file, not an install folder.",
+            display_relative(parent)
+        )));
+    }
+    let canonical = fs::canonicalize(&path).map_err(|error| {
+        InstallError::Io(format!(
+            "Could not verify the install folder {}: {error}",
+            display_relative(parent)
+        ))
+    })?;
+    if !canonical.starts_with(root) {
+        return Err(InstallError::OutsideRoot);
+    }
+    Ok(canonical)
+}
+
+/// Validates a source path and produces the plan shown to the user. This reads
+/// metadata only; the actual copy happens in a background job.
+pub fn plan_install(
+    root: &Path,
+    source: &Path,
+    destination: InstallDestination,
+    overwrite: bool,
+) -> Result<InstallPlan, InstallError> {
+    if source.as_os_str().is_empty() {
+        return Err(InstallError::Source {
+            path: source.to_path_buf(),
+            detail: "Enter a source file path.".to_string(),
+        });
+    }
+    let metadata = fs::metadata(source).map_err(|error| InstallError::Source {
+        path: source.to_path_buf(),
+        detail: error.to_string(),
+    })?;
+    if !metadata.is_file() {
+        return Err(InstallError::SourceNotAFile(source.to_path_buf()));
+    }
+    let raw_name = source
+        .file_name()
+        .ok_or_else(|| InstallError::UnsafeName("The source path has no file name.".to_string()))?
+        .to_str()
+        .ok_or_else(|| {
+            InstallError::UnsafeName("The source file name is not valid UTF-8.".to_string())
+        })?;
+    let name = sanitize_install_name(raw_name)?;
+    let extension = Path::new(&name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("");
+    if !destination.accepts(extension) {
+        return Err(InstallError::UnsupportedType { name, destination });
+    }
+    if metadata.len() > MAX_INSTALL_BYTES {
+        return Err(InstallError::TooLarge {
+            size: metadata.len(),
+            max: MAX_INSTALL_BYTES,
+        });
+    }
+    let relative = destination_relative(destination, &name)?;
+    let root = canonical_root(root).map_err(InstallError::Io)?;
+    let parent_relative = relative.parent().ok_or(InstallError::OutsideRoot)?;
+    let parent = install_parent(&root, parent_relative)?;
+    let destination_path = parent.join(
+        relative
+            .file_name()
+            .ok_or_else(|| InstallError::OutsideRoot)?,
+    );
+    if destination_path.is_dir() {
+        return Err(InstallError::Io(format!(
+            "{} is a folder, not a file, so it cannot be replaced.",
+            display_relative(&relative)
+        )));
+    }
+    if !overwrite && destination_path.exists() {
+        return Err(InstallError::Exists(relative));
+    }
+    Ok(InstallPlan {
+        root,
+        source: source.to_path_buf(),
+        relative,
+        destination_kind: destination,
+        overwrite,
+    })
+}
+
+/// Removes an unswapped temp file even if a panic unwinds the copy job.
+struct TempGuard {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl TempGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, keep: false }
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Copies a planned plugin or mod in bounded chunks. The bytes land in a
+/// hidden temp file in the destination folder and are synced before a rename
+/// makes them visible under the real name; a failure removes the temp and
+/// puts an existing destination back. If that rollback itself fails, the error
+/// names the retained backup. Runs on a job thread, never the UI thread.
+pub fn copy_install(
+    plan: &InstallPlan,
+    progress: &mut dyn FnMut(f32, &str),
+) -> Result<(), InstallError> {
+    copy_install_inner(plan, progress, None)
+}
+
+/// The copy seam also accepts an injected reader so the mid-copy failure path
+/// can be tested without a real disk error.
+fn copy_install_inner(
+    plan: &InstallPlan,
+    progress: &mut dyn FnMut(f32, &str),
+    injected_reader: Option<&mut dyn Read>,
+) -> Result<(), InstallError> {
+    // Rebuild the destination from the canonical server root and the safe
+    // relative path before creating any parent folder; a tampered plan must not
+    // create a directory outside the server.
+    let root = canonical_root(&plan.root).map_err(InstallError::Io)?;
+    let relative = safe_relative(&plan.relative).map_err(|_| InstallError::OutsideRoot)?;
+    let parent_relative = relative.parent().ok_or(InstallError::OutsideRoot)?;
+    let parent = root.join(parent_relative);
+    if !parent.starts_with(&root) {
+        return Err(InstallError::OutsideRoot);
+    }
+    let parent = match fs::symlink_metadata(&parent) {
+        Ok(metadata) => {
+            // A symlink/junction is resolved and checked below; a file is not
+            // an install folder. A dangling link must not be followed into a
+            // newly created outside target.
+            if !metadata.is_dir() && !metadata.file_type().is_symlink() {
+                return Err(InstallError::Io(format!(
+                    "{} is a file, not an install folder.",
+                    display_relative(parent_relative)
+                )));
+            }
+            let canonical = fs::canonicalize(&parent).map_err(|error| {
+                InstallError::Io(format!(
+                    "Could not open the install folder {}: {error}",
+                    display_relative(parent_relative)
+                ))
+            })?;
+            if !canonical.starts_with(&root) {
+                return Err(InstallError::OutsideRoot);
+            }
+            canonical
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&parent).map_err(|error| {
+                InstallError::Io(format!(
+                    "Could not create the {} install folder: {error}",
+                    plan.destination_kind.folder()
+                ))
+            })?;
+            let canonical = fs::canonicalize(&parent).map_err(|error| {
+                InstallError::Io(format!("Could not verify the install folder: {error}"))
+            })?;
+            if !canonical.starts_with(&root) {
+                let _ = fs::remove_dir(&parent);
+                return Err(InstallError::OutsideRoot);
+            }
+            canonical
+        }
+        Err(error) => {
+            return Err(InstallError::Io(format!(
+                "Could not read the install folder: {error}"
+            )))
+        }
+    };
+    let name = relative
+        .file_name()
+        .ok_or_else(|| InstallError::UnsafeName("The destination has no file name.".to_string()))?;
+    let destination = parent.join(name);
+    let name_display = name.to_string_lossy();
+    if destination.is_dir() {
+        return Err(InstallError::Io(format!(
+            "{} is a folder, not a file, so it cannot be replaced.",
+            display_relative(&plan.relative)
+        )));
+    }
+    if !plan.overwrite && destination.exists() {
+        return Err(InstallError::Exists(plan.relative.clone()));
+    }
+    let source_metadata = fs::metadata(&plan.source).map_err(|error| InstallError::Source {
+        path: plan.source.clone(),
+        detail: error.to_string(),
+    })?;
+    if !source_metadata.is_file() {
+        return Err(InstallError::SourceNotAFile(plan.source.clone()));
+    }
+    if source_metadata.len() > MAX_INSTALL_BYTES {
+        return Err(InstallError::TooLarge {
+            size: source_metadata.len(),
+            max: MAX_INSTALL_BYTES,
+        });
+    }
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp = parent.join(format!(
+        "{INSTALL_TEMP_PREFIX}{}-{nonce}.tmp",
+        std::process::id()
+    ));
+    let backup = parent.join(format!(
+        ".crafthost-backup-{}-{nonce}.tmp",
+        std::process::id()
+    ));
+    let mut guard = TempGuard::new(temp.clone());
+
+    {
+        let mut source_file = if injected_reader.is_some() {
+            None
+        } else {
+            Some(
+                fs::File::open(&plan.source).map_err(|error| InstallError::Source {
+                    path: plan.source.clone(),
+                    detail: error.to_string(),
+                })?,
+            )
+        };
+        let source: &mut dyn Read = match injected_reader {
+            Some(reader) => reader,
+            None => source_file.as_mut().expect("source was opened above"),
+        };
+        let mut target = fs::File::create(&temp).map_err(|error| {
+            InstallError::Io(format!(
+                "Could not create a temporary file next to {}: {error}",
+                display_relative(&plan.relative)
+            ))
+        })?;
+        let total = source_metadata.len().max(1);
+        let mut copied = 0u64;
+        let mut buffer = vec![0u8; 1024 * 1024];
+        loop {
+            let read = source.read(&mut buffer).map_err(|error| {
+                InstallError::Io(format!("Could not read the source file: {error}"))
+            })?;
+            if read == 0 {
+                break;
+            }
+            copied += read as u64;
+            if copied > MAX_INSTALL_BYTES {
+                return Err(InstallError::TooLarge {
+                    size: copied,
+                    max: MAX_INSTALL_BYTES,
+                });
+            }
+            target.write_all(&buffer[..read]).map_err(|error| {
+                InstallError::Io(format!(
+                    "Could not write to the temporary install file: {error}"
+                ))
+            })?;
+            let fraction = (copied as f32 / total as f32).clamp(0.0, 0.98);
+            progress(fraction, &format!("Copying {name_display}"));
+        }
+        target.sync_all().map_err(|error| {
+            InstallError::Io(format!(
+                "Could not flush the temporary install file: {error}"
+            ))
+        })?;
+    }
+
+    if plan.overwrite && destination.exists() {
+        fs::rename(&destination, &backup).map_err(|error| {
+            InstallError::Io(format!(
+                "Could not set aside the old {}: {error}",
+                display_relative(&plan.relative)
+            ))
+        })?;
+        if let Err(error) = fs::rename(&temp, &destination) {
+            let restored = fs::rename(&backup, &destination).is_ok();
+            return Err(InstallError::Io(if restored {
+                format!(
+                    "Could not replace {}: {error}. The old file was kept.",
+                    display_relative(&plan.relative)
+                )
+            } else {
+                format!(
+                    "Could not replace {}: {error}. The old file is at {}.",
+                    display_relative(&plan.relative),
+                    backup.display()
+                )
+            }));
+        }
+        let _ = fs::remove_file(&backup);
+        guard.keep = true;
+    } else {
+        // A hard link is an atomic no-overwrite publish where the filesystem
+        // supports it. Fall back to rename only after rechecking, which keeps
+        // Windows' own no-replace rename behaviour.
+        match fs::hard_link(&temp, &destination) {
+            Ok(()) => {
+                let _ = fs::remove_file(&temp);
+                guard.keep = true;
+            }
+            Err(_) if destination.exists() => {
+                return Err(InstallError::Exists(plan.relative.clone()));
+            }
+            Err(_) => {
+                fs::rename(&temp, &destination).map_err(|error| {
+                    if destination.exists() {
+                        InstallError::Exists(plan.relative.clone())
+                    } else {
+                        InstallError::Io(format!(
+                            "Could not move the completed file into {}: {error}",
+                            display_relative(&plan.relative)
+                        ))
+                    }
+                })?;
+                guard.keep = true;
+            }
+        }
+    }
+    progress(1.0, &format!("Installed {name_display}"));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(tag: &str) -> (Scratch, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("crafthost-files-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        (Scratch(dir.clone()), dir)
+    }
+
+    #[test]
+    fn relative_paths_accept_only_components_inside_the_root() {
+        assert_eq!(
+            safe_relative(Path::new("plugins/config")).unwrap(),
+            PathBuf::from("plugins/config")
+        );
+        assert_eq!(
+            safe_relative(Path::new("./plugins/./config")).unwrap(),
+            PathBuf::from("plugins/config")
+        );
+        assert!(safe_relative(Path::new("../outside")).is_err());
+        assert!(safe_relative(Path::new("plugins/../outside")).is_err());
+        assert!(safe_relative(Path::new("/outside")).is_err());
+        assert_eq!(safe_relative(Path::new("")).unwrap(), PathBuf::new());
+    }
+
+    #[test]
+    fn folder_names_reject_portable_windows_traps() {
+        for valid in ["configs", "my world", "plug-ins_2", ".hidden"] {
+            assert!(validate_name(valid).is_ok(), "{valid} should be valid");
+        }
+        for invalid in ["", "   ", ".", "..", "a/b", "a\\b", "a:b", "bad*", "trail."] {
+            assert!(
+                validate_name(invalid).is_err(),
+                "{invalid:?} should be rejected"
+            );
+        }
+        for reserved in ["CON", "nul.txt", "Com1", "LPT9.log", "conin$"] {
+            assert!(
+                validate_name(reserved).is_err(),
+                "{reserved:?} should be reserved"
+            );
+        }
+    }
+
+    #[test]
+    fn listing_puts_folders_first_and_reports_sizes() {
+        let (_scratch, root) = scratch("listing");
+        fs::create_dir(root.join("plugins")).unwrap();
+        fs::write(root.join("b.txt"), b"two").unwrap();
+        fs::write(root.join("A.txt"), b"one!").unwrap();
+
+        let entries = list_directory(&root, Path::new("")).unwrap();
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["plugins", "A.txt", "b.txt"]);
+        assert_eq!(entries[0].kind, EntryKind::Directory);
+        assert_eq!(entries[1].kind, EntryKind::File);
+        assert_eq!(entries[1].size, 4);
+        assert_eq!(entries[1].relative, PathBuf::from("A.txt"));
+        assert!(entries[1].modified.is_some());
+
+        fs::write(root.join(".crafthost-install-1.tmp"), b"partial").unwrap();
+        let names: Vec<String> = list_directory(&root, Path::new(""))
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert!(!names
+            .iter()
+            .any(|name| name.starts_with(INSTALL_TEMP_PREFIX)));
+    }
+
+    #[test]
+    fn text_reading_refuses_binary_invalid_utf8_oversized_and_folders() {
+        let (_scratch, root) = scratch("reading");
+        fs::write(root.join("ok.yml"), b"enabled: true\n").unwrap();
+        fs::write(root.join("binary.dat"), [0xff, 0x00, 0x41]).unwrap();
+        fs::write(root.join("invalid.dat"), [0xc3, 0x28]).unwrap();
+        fs::write(
+            root.join("big.txt"),
+            vec![b'a'; MAX_EDIT_BYTES as usize + 1],
+        )
+        .unwrap();
+        fs::create_dir(root.join("plugins")).unwrap();
+
+        assert_eq!(
+            read_text(&root, Path::new("ok.yml")).unwrap(),
+            "enabled: true\n"
+        );
+        assert!(read_text(&root, Path::new("binary.dat"))
+            .unwrap_err()
+            .contains("binary"));
+        assert!(read_text(&root, Path::new("invalid.dat"))
+            .unwrap_err()
+            .contains("UTF-8"));
+        assert!(read_text(&root, Path::new("big.txt"))
+            .unwrap_err()
+            .contains("too large"));
+        assert!(read_text(&root, Path::new("plugins"))
+            .unwrap_err()
+            .contains("folder"));
+        assert!(read_text(&root, Path::new("../outside.txt")).is_err());
+    }
+
+    #[test]
+    fn writing_and_deleting_never_leave_the_root_or_touch_folders() {
+        let (_scratch, root) = scratch("writing");
+        fs::write(root.join("server.properties"), b"motd=old\n").unwrap();
+        fs::create_dir(root.join("plugins")).unwrap();
+
+        write_text_checked(
+            &root,
+            Path::new("server.properties"),
+            "motd=old\n",
+            "motd=new\n",
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("server.properties")).unwrap(),
+            "motd=new\n"
+        );
+        let oversized = "a".repeat(MAX_EDIT_BYTES as usize + 1);
+        assert!(write_text_checked(
+            &root,
+            Path::new("server.properties"),
+            "motd=new\n",
+            &oversized
+        )
+        .unwrap_err()
+        .contains("editor limit"));
+        assert_eq!(
+            fs::read_to_string(root.join("server.properties")).unwrap(),
+            "motd=new\n",
+            "an oversized save must leave the file alone"
+        );
+        // A save refuses to clobber a file changed by Settings or another writer.
+        assert!(write_text_checked(
+            &root,
+            Path::new("server.properties"),
+            "motd=old\n",
+            "motd=mine\n"
+        )
+        .unwrap_err()
+        .contains("changed on disk"));
+        assert_eq!(
+            fs::read_to_string(root.join("server.properties")).unwrap(),
+            "motd=new\n"
+        );
+        write_text_checked(
+            &root,
+            Path::new("server.properties"),
+            "motd=new\n",
+            "motd=fresh\n",
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("server.properties")).unwrap(),
+            "motd=fresh\n"
+        );
+        assert!(write_text_checked(&root, Path::new("plugins"), "", "not a file").is_err());
+        assert!(write_text_checked(&root, Path::new("../outside.txt"), "", "no").is_err());
+
+        delete_file(&root, Path::new("server.properties")).unwrap();
+        assert!(!root.join("server.properties").exists());
+        assert!(delete_file(&root, Path::new("plugins")).is_err());
+        assert!(delete_file(&root, Path::new("../outside.txt")).is_err());
+    }
+
+    #[test]
+    fn install_names_are_sanitized_and_containment_is_explicit() {
+        assert_eq!(
+            sanitize_install_name("My Plugin.jar").unwrap(),
+            "My Plugin.jar"
+        );
+        assert_eq!(
+            sanitize_install_name("bad/name.jar").unwrap(),
+            "bad_name.jar"
+        );
+        assert_eq!(
+            sanitize_install_name(".._still_a_file.jar").unwrap(),
+            ".._still_a_file.jar"
+        );
+        assert!(sanitize_install_name("...").is_err());
+        assert!(sanitize_install_name("   ").is_err());
+        assert!(sanitize_install_name("CON.jar").is_err());
+        assert!(sanitize_install_name("").is_err());
+
+        assert_eq!(
+            destination_relative(InstallDestination::Plugins, "Foo.jar").unwrap(),
+            PathBuf::from("plugins/Foo.jar")
+        );
+        assert_eq!(
+            destination_relative(InstallDestination::Mods, "Foo.zip").unwrap(),
+            PathBuf::from("mods/Foo.zip")
+        );
+        assert!(destination_relative(InstallDestination::Plugins, "").is_err());
+        assert!(destination_relative(InstallDestination::Plugins, "../escape.jar").is_err());
+        assert!(destination_relative(InstallDestination::Plugins, "sub/Foo.jar").is_err());
+        assert!(destination_relative(InstallDestination::Plugins, "/Foo.jar").is_err());
+        #[cfg(windows)]
+        assert!(destination_relative(InstallDestination::Plugins, "C:\\Foo.jar").is_err());
+
+        // The sanitizer removes separators, so even a hostile raw name is a
+        // single safe component before it reaches the filesystem.
+        let sanitized = sanitize_install_name("../escape.jar").unwrap();
+        let relative = destination_relative(InstallDestination::Plugins, &sanitized).unwrap();
+        assert_eq!(relative, PathBuf::from("plugins/.._escape.jar"));
+        assert!(safe_relative(&relative).is_ok());
+    }
+
+    #[test]
+    fn install_types_and_size_limits_are_checked() {
+        let (_scratch, root) = scratch("install-types");
+        fs::create_dir(root.join("plugins")).unwrap();
+        fs::write(root.join("Plugin.jar"), b"jar").unwrap();
+        fs::write(root.join("Upper.JAR"), b"jar").unwrap();
+        fs::write(root.join("Pack.zip"), b"zip").unwrap();
+        fs::write(root.join("Notes.txt"), b"text").unwrap();
+
+        assert!(matches!(
+            plan_install(
+                &root,
+                &root.join("Notes.txt"),
+                InstallDestination::Plugins,
+                false
+            ),
+            Err(InstallError::UnsupportedType { .. })
+        ));
+        assert!(matches!(
+            plan_install(
+                &root,
+                &root.join("Pack.zip"),
+                InstallDestination::Plugins,
+                false
+            ),
+            Err(InstallError::UnsupportedType { .. })
+        ));
+        assert!(plan_install(
+            &root,
+            &root.join("Plugin.jar"),
+            InstallDestination::Plugins,
+            false
+        )
+        .is_ok());
+        assert!(plan_install(
+            &root,
+            &root.join("Upper.JAR"),
+            InstallDestination::Plugins,
+            false
+        )
+        .is_ok());
+        assert!(plan_install(
+            &root,
+            &root.join("Pack.zip"),
+            InstallDestination::Mods,
+            false
+        )
+        .is_ok());
+        assert!(matches!(
+            plan_install(
+                &root,
+                &root.join("plugins"),
+                InstallDestination::Plugins,
+                false
+            ),
+            Err(InstallError::SourceNotAFile(_))
+        ));
+
+        let huge = root.join("Huge.jar");
+        fs::File::create(&huge)
+            .unwrap()
+            .set_len(MAX_INSTALL_BYTES + 1)
+            .unwrap();
+        assert!(matches!(
+            plan_install(&root, &huge, InstallDestination::Plugins, false),
+            Err(InstallError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn install_requires_confirmation_then_replaces_and_cleans_temps() {
+        let (_scratch, root) = scratch("install-overwrite");
+        fs::create_dir(root.join("plugins")).unwrap();
+        let source = root.join("Incoming.jar");
+        fs::write(&source, b"new-plugin").unwrap();
+        let destination = root.join("plugins/Incoming.jar");
+        fs::write(&destination, b"old-plugin").unwrap();
+
+        assert!(matches!(
+            plan_install(
+                &root,
+                &source,
+                InstallDestination::Plugins,
+                false
+            ),
+            Err(InstallError::Exists(relative)) if relative == Path::new("plugins/Incoming.jar")
+        ));
+        let plan = plan_install(&root, &source, InstallDestination::Plugins, true).unwrap();
+        let mut fractions = Vec::new();
+        copy_install(&plan, &mut |fraction, _| fractions.push(fraction)).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"new-plugin");
+        assert!(!fractions.is_empty());
+        assert_eq!(fractions.last().copied(), Some(1.0));
+        let leftovers: Vec<String> = fs::read_dir(root.join("plugins"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".crafthost-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn install_copy_rejects_a_tampered_relative_escape() {
+        let (_scratch, root) = scratch("install-containment");
+        let (_outside_scratch, outside) = scratch("install-containment-outside");
+        fs::create_dir(root.join("plugins")).unwrap();
+        let source = root.join("Contained.jar");
+        fs::write(&source, b"contained").unwrap();
+        // A plan built outside the normal planner cannot make the copy walk
+        // up from the canonical root; the relative path is checked first.
+        let plan = InstallPlan {
+            root: fs::canonicalize(&root).unwrap(),
+            source,
+            relative: PathBuf::from("../outside/Contained.jar"),
+            destination_kind: InstallDestination::Plugins,
+            overwrite: false,
+        };
+        assert!(matches!(
+            copy_install(&plan, &mut |_, _| {}),
+            Err(InstallError::OutsideRoot)
+        ));
+        assert!(!outside.join("Contained.jar").exists());
+    }
+
+    struct FailingReader {
+        sent: bool,
+    }
+
+    impl Read for FailingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.sent {
+                return Err(std::io::Error::other("injected read failure"));
+            }
+            self.sent = true;
+            let bytes = b"part";
+            buffer[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len())
+        }
+    }
+
+    #[test]
+    fn a_mid_copy_read_failure_removes_the_temp_and_keeps_the_destination() {
+        let (_scratch, root) = scratch("install-mid-copy");
+        fs::create_dir(root.join("plugins")).unwrap();
+        let source = root.join("Reader.jar");
+        fs::write(&source, b"unused-source").unwrap();
+        let destination = root.join("plugins/Reader.jar");
+        fs::write(&destination, b"old-plugin").unwrap();
+        let plan = plan_install(&root, &source, InstallDestination::Plugins, true).unwrap();
+        let mut reader = FailingReader { sent: false };
+        let error = copy_install_inner(&plan, &mut |_, _| {}, Some(&mut reader)).unwrap_err();
+        assert!(matches!(error, InstallError::Io(_)));
+        assert_eq!(fs::read(&destination).unwrap(), b"old-plugin");
+        assert!(
+            fs::read_dir(root.join("plugins")).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(INSTALL_TEMP_PREFIX)
+            }),
+            "a failed copy must remove the partial temp and leave the old file"
+        );
+    }
+
+    #[test]
+    fn temp_guard_removes_a_partial_file_on_drop() {
+        let (_scratch, root) = scratch("install-guard");
+        let removed = root.join(".crafthost-install-1.tmp");
+        fs::write(&removed, b"partial").unwrap();
+        drop(TempGuard::new(removed.clone()));
+        assert!(!removed.exists(), "an unswapped temp must be removed");
+
+        let kept = root.join(".crafthost-install-2.tmp");
+        fs::write(&kept, b"published").unwrap();
+        let mut guard = TempGuard::new(kept.clone());
+        guard.keep = true;
+        drop(guard);
+        assert!(kept.exists(), "a published file must not be cleaned up");
+    }
+
+    #[test]
+    fn failed_install_copy_leaves_the_destination_and_no_temp_behind() {
+        let (_scratch, root) = scratch("install-failure");
+        fs::create_dir(root.join("plugins")).unwrap();
+        let source = root.join("Gone.jar");
+        fs::write(&source, b"new-plugin").unwrap();
+        let destination = root.join("plugins/Gone.jar");
+        fs::write(&destination, b"old-plugin").unwrap();
+        let plan = plan_install(&root, &source, InstallDestination::Plugins, true).unwrap();
+        fs::remove_file(&source).unwrap();
+
+        assert!(matches!(
+            copy_install(&plan, &mut |_, _| {}),
+            Err(InstallError::Source { .. })
+        ));
+        assert_eq!(fs::read(&destination).unwrap(), b"old-plugin");
+        assert!(fs::read_dir(root.join("plugins")).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".crafthost-")
+        }));
+    }
+
+    #[test]
+    fn deleting_a_symlink_unlinks_the_link_not_its_target() {
+        let (_scratch, root) = scratch("symlink");
+        fs::write(root.join("important.txt"), b"data").unwrap();
+        let link = root.join("link.txt");
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(root.join("important.txt"), &link);
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(root.join("important.txt"), &link);
+        #[cfg(not(any(windows, unix)))]
+        let created: std::io::Result<()> = Err(std::io::Error::other("symlinks unavailable"));
+        if created.is_err() {
+            // Creating symlinks needs developer mode or elevation on Windows.
+            eprintln!("skipping symlink deletion test: this host cannot create symlinks");
+            return;
+        }
+
+        delete_file(&root, Path::new("link.txt")).unwrap();
+        assert!(!link.exists(), "the link itself must be gone");
+        assert!(
+            root.join("important.txt").exists(),
+            "the link target must survive"
+        );
+    }
+
+    #[test]
+    fn new_folders_are_single_level_and_validated() {
+        let (_scratch, root) = scratch("folders");
+        fs::create_dir(root.join("plugins")).unwrap();
+
+        let created = create_directory(&root, Path::new("plugins"), "configs").unwrap();
+        assert_eq!(created, PathBuf::from("plugins/configs"));
+        assert!(root.join("plugins/configs").is_dir());
+        assert!(create_directory(&root, Path::new("plugins"), "configs").is_err());
+        assert!(create_directory(&root, Path::new("plugins"), "a/b").is_err());
+        assert!(create_directory(&root, Path::new("plugins"), "..").is_err());
+        assert!(create_directory(&root, Path::new("missing"), "child").is_err());
+        assert!(create_directory(&root, Path::new("../outside"), "child").is_err());
+    }
+
+    #[test]
+    fn server_properties_identity_is_root_only_and_platform_aware() {
+        assert!(is_server_properties(Path::new("server.properties")));
+        assert!(!is_server_properties(Path::new(
+            "plugins/server.properties"
+        )));
+        assert!(!is_server_properties(Path::new("other.properties")));
+        assert!(!is_server_properties(Path::new("")));
+        assert!(!is_server_properties(Path::new("../server.properties")));
+        assert_eq!(
+            is_server_properties(Path::new("Server.properties")),
+            cfg!(windows)
+        );
+    }
+
+    #[test]
+    fn breadcrumbs_and_display_paths_are_forward_slash_paths() {
+        assert_eq!(display_relative(Path::new("")), "server folder");
+        assert_eq!(
+            display_relative(Path::new("plugins/config")),
+            "plugins/config"
+        );
+        let crumbs = breadcrumbs(Path::new("plugins/config"));
+        assert_eq!(
+            crumbs,
+            vec![
+                ("plugins".to_string(), PathBuf::from("plugins")),
+                ("config".to_string(), PathBuf::from("plugins/config")),
+            ]
+        );
+    }
+
+    #[test]
+    fn changing_the_server_folder_resets_navigation_and_the_editor() {
+        let (_scratch, root) = scratch("state");
+        fs::create_dir(root.join("plugins")).unwrap();
+        let mut state = FilesState::default();
+        state.ensure_root(&root);
+        state.reload();
+        assert_eq!(state.entries.len(), 1);
+        state.navigate(PathBuf::from("plugins"));
+        state.editor = Some(FileEditor::new(
+            PathBuf::from("plugins/example.yml"),
+            "old".to_string(),
+        ));
+        state.folder_name = "pending".to_string();
+
+        state.ensure_root(&root.join("other"));
+        assert_eq!(state.root, root.join("other"));
+        assert!(state.relative.as_os_str().is_empty());
+        assert!(state.editor.is_none());
+        assert!(state.folder_name.is_empty());
+    }
+}

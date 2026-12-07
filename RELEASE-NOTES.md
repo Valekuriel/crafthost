@@ -1,0 +1,70 @@
+# GitHub release notes
+
+These are the release bodies for the Windows builds already published on the
+Crafthost website. The attached binaries are those published artifacts. The
+repository source is the current source tree and includes later fixes that are
+not part of the 0.2.0 binary.
+
+## v0.2.0 — 6 December 2026
+
+- All 14 server types in one picker: Vanilla, Paper, Spigot, Bukkit, Purpur,
+  Pufferfish, Leaf, Folia, Fabric, Quilt, Forge, NeoForge, Velocity and
+  BungeeCord.
+- Spigot and Bukkit are built with the official BuildTools, which needs Git and
+  a compatible JDK. Velocity and BungeeCord use Crafthost's maintained proxy
+  release lists.
+- Each version picker is fed by its source's live catalog, so only versions with
+  an installable build are offered. Snapshots and pre-releases appear for
+  Vanilla and Paper only.
+- playit.gg is the default tunnel: Minecraft Java gets a free
+  `minecraft-java` tunnel and a portless `*.joinmc.link` address. Raw TCP and
+  raw UDP are explicit opt-ins that may need playit Premium, and playit's own
+  refusal is shown instead of calling them free. A Java server with Geyser can
+  add the separate UDP Bedrock companion. First use still needs a real playit.gg
+  account claim.
+- Pinggy remains the no-account quick tunnel: about an hour per free session, a
+  warning before expiry and a reconnect on the new address.
+- The busy-port check reads Windows' TCP listener table in-process, so it no
+  longer launches a throwaway helper or causes a spurious firewall prompt.
+  Allowing Java through Windows Firewall remains a deliberate one-time action.
+- Delete server and files is a real deletion: it stops the server, closes its
+  tunnels, removes its Java firewall rules, folder, backups, schedules and
+  config entry.
+- Each managed Java runtime lives in that server's `.crafthost-java/`, reused
+  only after a hash-verified copy. Nothing is installed system-wide, and
+  JAVA_HOME, PATH, Program Files and the registry are not searched.
+- Pro mode accepts a custom `.jar` or an existing server folder (including
+  Forge/NeoForge args-file launches), records the chosen path, and does not copy,
+  rename or delete the user's files. A custom launch is passed to Java as an
+  argument list, never a shell string. Start preflights the saved setup, and
+  Download and Migrate refuse while Pro mode is on.
+- The in-app updater checks the release manifest, verifies the download's size
+  and SHA-256, stages it and swaps the executable after the old process exits,
+  naming running servers and asking before restarting them.
+- **Not proven yet:** the manifest endpoint is live, but the real Windows
+  self-replace still needs a release-build run before it can be called verified.
+
+Asset: `crafthost-0.2.0-windows-x64.exe`
+
+- Size: 12,125,184 bytes
+- SHA-256: `996033ebca06849047cb8782abe8b31892a418015bc7b4cbc58683d25a06ff56`
+
+The attached binary is the published 0.2.0 artifact; the repository source may
+include later fixes that are not in this binary.
+
+## v0.1.0 — 5 December 2026
+
+- First public build: one-click creation for Vanilla, Paper, Purpur, Pufferfish,
+  Leaf, Folia, Fabric, Quilt, Forge and NeoForge.
+- Managed Java, the invite tunnel, backups and restores, migration between
+  Vanilla and Paper, multiworld and gameplay presets are included.
+- Kept online as an archive, unchanged.
+
+Asset: `crafthost-0.1.0-windows-x64.exe`
+
+- Size: 11,222,528 bytes
+- SHA-256: `dda6ef72da712735b071d448d93953200a60dbdebe2ca385441679b8386c3683`
+
+The attached binary is the published 0.1.0 artifact. It contains build paths
+from the machine that produced it; the repository source is not a historical
+0.1.0 source snapshot.

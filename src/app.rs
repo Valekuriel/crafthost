@@ -1,0 +1,8376 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use egui::{Align, Color32, Layout, RichText};
+
+use crate::backup::{self, BackupInfo, BackupRunOutcome};
+use crate::catalog;
+use crate::files::{self, FilesState};
+use crate::firewall;
+use crate::java_runtime;
+use crate::join;
+use crate::loader::{self, LoaderCatalog, LoaderKey, ServerFlavor};
+use crate::migration::{self, Assets, Software};
+use crate::minecraft::{self, JavaInstall, Properties, VersionEntry};
+use crate::model::{AppConfig, PlayitTunnel, ServerConfig, TunnelProvider};
+use crate::multiworld::{self, WorldEnvironment, WorldSpec};
+use crate::playit;
+use crate::presets::{self, ServerPreset};
+use crate::runtime::{self, LogKind, Runtime, Status, StopOutcome};
+use crate::schedule::{self, ServerSchedules};
+use crate::software;
+use crate::status::StatusError;
+use crate::test_join::JoinCheck;
+use crate::theme;
+use crate::tunnel;
+use crate::update;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tab {
+    Console,
+    Settings,
+    Players,
+    Files,
+    Backups,
+}
+
+#[derive(Clone)]
+pub struct RestoreFailure {
+    pub archive: String,
+    pub detail: String,
+}
+
+#[derive(Clone)]
+pub struct FirewallPrompt {
+    pub server_id: String,
+    pub java: String,
+}
+
+/// Non-fatal cleanup problems after a hard delete. Folder and config removal
+/// are fatal and returned as `Err`; a firewall rule that could not be removed
+/// is reported here because the files and app entry are already gone.
+#[derive(Debug, Default)]
+pub struct DeleteOutcome {
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorldCommandState {
+    Queued,
+    Sent,
+    Created,
+    /// The world was already on disk, so the setup goal is met without creating
+    /// it again (and retrying it would only fail again).
+    AlreadyPresent,
+    Failed(String),
+}
+
+/// One `/mv create` request, tracked until Multiverse reports its outcome.
+#[derive(Clone, Debug)]
+pub struct WorldCommand {
+    pub world: String,
+    pub command: String,
+    pub state: WorldCommandState,
+    pub send_at: f64,
+    pub sent_at: Option<f64>,
+    /// Newest log sequence when the command was sent; only newer lines are read
+    /// for this command's result.
+    pub after_seq: u64,
+    /// Command-scoped runtime buffer. `None` only for manually restored state.
+    pub capture_id: Option<u64>,
+}
+
+const WORLD_CONFIRM_TIMEOUT: f64 = 300.0;
+const WORLD_COMMAND_GAP: f64 = 1.5;
+
+impl WorldCommand {
+    fn queued(world: &str, command: String) -> Self {
+        Self {
+            world: world.to_string(),
+            command,
+            state: WorldCommandState::Queued,
+            send_at: 0.0,
+            sent_at: None,
+            after_seq: 0,
+            capture_id: None,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.state,
+            WorldCommandState::Queued | WorldCommandState::Sent
+        )
+    }
+}
+
+pub struct ServerUi {
+    pub props: Properties,
+    pub props_loaded: bool,
+    pub port: u16,
+    pub backups: Vec<BackupInfo>,
+    pub backups_at: Option<Instant>,
+    pub restart_at: Option<f64>,
+    pub confirm_restore: Option<PathBuf>,
+    pub confirm_backup_delete: Option<PathBuf>,
+    /// Settings being edited; committed to `AppConfig` only by Save runtime.
+    pub draft: Option<ServerConfig>,
+    /// Port the running process was launched with (from server.properties).
+    pub started_port: Option<u16>,
+    /// An automatic relaunch was already attempted for the current crash.
+    pub auto_restarted: bool,
+    /// Cached jar metadata (path, modified, size, required Java) so neither
+    /// Settings nor the header reopens the server zip every frame. A changed
+    /// or newly dropped jar no longer matches and is re-read.
+    pub required_java: Option<(PathBuf, Option<SystemTime>, u64, Option<u32>)>,
+    /// Multiverse world requests, including their confirmed result.
+    pub world_commands: Vec<WorldCommand>,
+    /// Name typed into the Players-tab moderation actions.
+    pub moderation_name: String,
+    /// Safe prefix of the file tail already handled by "Load latest.log". The
+    /// matcher scans the whole current tail for anchors, and a later load
+    /// imports only lines the console does not already show (and, while live,
+    /// only lines older than the live frontier). This is not simply the newest
+    /// line seen: it stops before ambiguous repeated or in-flight lines so a
+    /// line left to the live reader can still be recovered after a stop.
+    /// Cleared only by the console's Clear action.
+    pub loaded_log_tail: Vec<String>,
+    /// Console sequence at the last "Load latest.log" click. When the current
+    /// tail no longer overlaps the consumed prefix, live lines delivered up to
+    /// this point may belong to the file that was rotated away, so they cannot
+    /// anchor the new one. Also cleared by the console's Clear action.
+    pub loaded_log_seq: Option<u64>,
+    /// Files-tab view state: current folder, cached listing and editor.
+    pub files: FilesState,
+    /// Modrinth discovery state for this server. Kept per server so switching
+    /// tabs or servers does not throw away a search or a chosen file.
+    pub catalog: CatalogUi,
+}
+
+impl Default for ServerUi {
+    fn default() -> Self {
+        Self {
+            props: Properties::default(),
+            props_loaded: false,
+            port: 25565,
+            backups: Vec::new(),
+            backups_at: None,
+            restart_at: None,
+            confirm_restore: None,
+            confirm_backup_delete: None,
+            draft: None,
+            started_port: None,
+            auto_restarted: false,
+            required_java: None,
+            world_commands: Vec::new(),
+            moderation_name: String::new(),
+            loaded_log_tail: Vec::new(),
+            loaded_log_seq: None,
+            files: FilesState::default(),
+            catalog: CatalogUi::default(),
+        }
+    }
+}
+
+/// Per-server Modrinth catalog state. Network work runs on `Async` threads so
+/// the frame loop never waits for Modrinth.
+pub struct CatalogUi {
+    pub open: bool,
+    pub query: String,
+    /// The server software/version this state was last prepared for. Results
+    /// are cleared when either changes.
+    pub mode: Option<catalog::CatalogMode>,
+    pub version: String,
+    pub results: Vec<catalog::Project>,
+    pub error: Option<String>,
+    pub searched: bool,
+    pub search: Async<Vec<catalog::Project>>,
+    /// The mode/version/query a search belongs to, so a late result cannot
+    /// appear under a different loader, Minecraft version or search text.
+    pub search_for: Option<(catalog::CatalogMode, String, String)>,
+    pub selected: Option<catalog::Project>,
+    pub candidate: Option<catalog::Candidate>,
+    pub version_error: Option<String>,
+    pub candidate_for: Option<(catalog::CatalogMode, String, String)>,
+    pub versions: Async<catalog::Candidate>,
+}
+
+impl Default for CatalogUi {
+    fn default() -> Self {
+        Self {
+            open: false,
+            query: String::new(),
+            mode: None,
+            version: String::new(),
+            results: Vec::new(),
+            error: None,
+            searched: false,
+            search: Async::new(),
+            search_for: None,
+            selected: None,
+            candidate: None,
+            version_error: None,
+            candidate_for: None,
+            versions: Async::new(),
+        }
+    }
+}
+
+impl CatalogUi {
+    /// Resets the catalog when the server's loader/version changed. Keeping a
+    /// stale Fabric result under a newly selected Forge server would be worse
+    /// than losing the search.
+    pub fn reset_for(&mut self, mode: catalog::CatalogMode, version: &str) {
+        if self.mode == Some(mode) && self.version == version {
+            return;
+        }
+        self.mode = Some(mode);
+        self.version = version.to_string();
+        self.results.clear();
+        self.error = None;
+        self.searched = false;
+        self.search_for = None;
+        self.selected = None;
+        self.candidate = None;
+        self.version_error = None;
+        self.candidate_for = None;
+    }
+}
+
+/// Download scratch space outside the server folder. It is removed on every
+/// path, including a failed download or a rejected JAR.
+struct CatalogTempDir {
+    path: PathBuf,
+}
+
+impl CatalogTempDir {
+    fn new() -> Result<Self, String> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "crafthost-catalog-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&path)
+            .map_err(|error| format!("could not create a temporary download folder: {error}"))?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for CatalogTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Clone)]
+pub struct MigrationForm {
+    pub target_version: String,
+    pub software: Software,
+    /// An imported Forge/Fabric/Quilt or unknown jar needs an explicit warning
+    /// acknowledgement before its loader jar is replaced.
+    pub acknowledge_loader: bool,
+    /// Scanned when the dialog opens, so rendering the dialog does not walk
+    /// every playerdata folder on each frame.
+    pub assets: Option<Assets>,
+}
+
+impl Default for MigrationForm {
+    fn default() -> Self {
+        Self {
+            target_version: String::new(),
+            software: Software::Vanilla,
+            acknowledge_loader: false,
+            assets: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct MultiworldForm {
+    pub name: String,
+    pub environment: WorldEnvironment,
+    pub worlds: Vec<WorldSpec>,
+}
+
+impl Default for MultiworldForm {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            environment: WorldEnvironment::Normal,
+            worlds: Vec::new(),
+        }
+    }
+}
+
+pub struct JoinForm {
+    pub open: bool,
+    pub server: Option<String>,
+    pub detection: join::Detection,
+    pub selected_client: usize,
+    pub selected_instance: String,
+    /// A started server is still coming online; open the client once it is
+    /// actually accepting connections.
+    pub pending: bool,
+    pub pending_since: f64,
+    pub pending_until: f64,
+    pub error: Option<String>,
+    /// One owner for the status-check target, in-flight request and result.
+    pub check: JoinCheck,
+}
+
+impl Default for JoinForm {
+    fn default() -> Self {
+        Self {
+            open: false,
+            server: None,
+            detection: join::Detection::default(),
+            selected_client: 0,
+            selected_instance: String::new(),
+            pending: false,
+            pending_since: 0.0,
+            pending_until: 0.0,
+            error: None,
+            check: JoinCheck::default(),
+        }
+    }
+}
+
+/// What a successful direct creation produced. `created_dir` is measured by
+/// the worker itself, immediately before it creates the folder, so rollback
+/// knows whether the folder belonged to the user or to this attempt.
+#[derive(Clone)]
+pub struct CreatedServer {
+    pub config: ServerConfig,
+    pub created_dir: bool,
+}
+
+#[derive(Clone)]
+pub struct PendingNewServer {
+    pub label: String,
+    pub flavor: ServerFlavor,
+    pub progress: Arc<Mutex<JobProgress>>,
+    pub cancel: Arc<AtomicBool>,
+    /// Loaders/proxies are assembled in a sibling staging folder and renamed
+    /// into place; direct Vanilla/Paper creation writes into the chosen folder.
+    pub staged: bool,
+}
+
+/// Everything the direct (Vanilla/Paper) creation worker needs. The form owns
+/// the values, so the worker can keep preparing after the dialog has been
+/// redrawn, without borrowing `self`.
+pub(crate) struct DirectCreateRequest {
+    pub config: ServerConfig,
+    /// Mojang metadata for Vanilla; `None` for Paper.
+    pub entry: Option<VersionEntry>,
+    pub paper: bool,
+    pub geyser_port: Option<u16>,
+    pub experimental: bool,
+    pub accept_eula: bool,
+    pub preset: Option<ServerPreset>,
+    pub port: u16,
+    pub players: u32,
+    pub motd: String,
+    pub world: String,
+    pub auto_start: bool,
+}
+
+/// State for the managed-Java download dialog. The token is shared with the
+/// background job so Cancel is effective while the archive is downloading or
+/// being unpacked; no half-written runtime is ever registered.
+pub struct JavaSetupState {
+    pub open: bool,
+    pub major: u32,
+    /// The server this download will be copied into. `None` downloads only to
+    /// the shared cache, used while preparing a server that does not exist yet.
+    pub server_id: Option<String>,
+    pub cancel: Arc<AtomicBool>,
+    pub error: Option<String>,
+    pub done: bool,
+    pub installed: Option<PathBuf>,
+}
+
+/// One in-flight app update download. The thread owns the HTTP request; the
+/// UI only reads progress and can set the shared cancellation bit.
+pub struct UpdateDownload {
+    pub manifest: update::UpdateManifest,
+    pub progress: Arc<Mutex<JobProgress>>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// Session state for the updater. Persisted user intent (skip/last success)
+/// lives in update-state.json, not in the server config.
+pub struct UpdateUi {
+    pub check: Async<update::UpdateCheck>,
+    pub check_was_manual: bool,
+    pub checked: bool,
+    pub auto_check_pending: bool,
+    pub found: Option<update::UpdateManifest>,
+    pub ready: Option<PathBuf>,
+    pub ready_manifest: Option<update::UpdateManifest>,
+    pub download: Option<UpdateDownload>,
+    pub error: Option<String>,
+    pub error_title: String,
+    pub skipped: String,
+    pub last_success: String,
+    pub notice: Option<String>,
+    pub notified_version: String,
+    pub show_running_prompt: bool,
+    pub pending_on_exit: bool,
+    /// The user closed the window while an update was pending. If a server is
+    /// running, the confirmation dialog must be shown once more before closing.
+    pub close_after_defer: bool,
+    /// Servers that were asked to stop and must reach Stopped before the helper
+    /// may replace the exe. The deadline prevents an update hanging forever.
+    pub stop_ids: Vec<String>,
+    pub stop_deadline: Option<std::time::Instant>,
+    /// The app-wide About surface is reachable from the empty state, so a
+    /// manual check does not require creating a server first.
+    pub about_open: bool,
+}
+
+impl Default for UpdateUi {
+    fn default() -> Self {
+        let preferences = update::load_preferences();
+        Self {
+            check: Async::new(),
+            check_was_manual: false,
+            checked: false,
+            auto_check_pending: false,
+            found: None,
+            ready: None,
+            ready_manifest: None,
+            download: None,
+            error: None,
+            error_title: String::new(),
+            skipped: preferences.skipped_version,
+            last_success: preferences.last_success_version,
+            notice: None,
+            notified_version: String::new(),
+            show_running_prompt: false,
+            pending_on_exit: false,
+            close_after_defer: false,
+            stop_ids: Vec::new(),
+            stop_deadline: None,
+            about_open: false,
+        }
+    }
+}
+
+/// A tunnel SSH launch running off the UI thread. Keeping the
+/// cancellation bit here means Disable/Stop can drop a relay that finishes its
+/// launch later, instead of leaking a public child process.
+pub struct PendingTunnel {
+    pub result: Arc<Mutex<Option<Result<tunnel::Tunnel, String>>>>,
+    pub cancelled: Arc<AtomicBool>,
+}
+
+/// A playit tunnel creation running off the UI thread. It uses the shared
+/// playit agent but owns its own cancellation because a server can be stopped
+/// while playit is still creating the tunnel or waiting for an address.
+pub struct PendingPlayit {
+    pub result: Arc<Mutex<Option<Result<playit::ServerTunnels, String>>>>,
+    pub cancelled: Arc<AtomicBool>,
+}
+
+impl Default for JavaSetupState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            major: 25,
+            server_id: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            error: None,
+            done: false,
+            installed: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct NewServerForm {
+    pub open: bool,
+    pub name: String,
+    pub dir: String,
+    pub version: String,
+    pub server_type: ServerFlavor,
+    /// Proxy releases are not Minecraft versions. Velocity/BungeeCord use this
+    /// separate selection so the Minecraft catalog stays untouched.
+    pub proxy_version: String,
+    /// Show Mojang snapshots and pre-releases in the version picker. Off by
+    /// default; stable releases remain the recommended path.
+    pub experimental: bool,
+    /// Install Geyser so Bedrock clients can join. Only offered for platforms
+    /// that can load a plugin from `plugins/`.
+    pub geyser: bool,
+    pub bedrock_port: u16,
+    /// Selected build from the live Fabric/Quilt/Forge/NeoForge metadata.
+    pub loader_version: String,
+    /// A loader creation job is running. The form stays open and cannot be
+    /// submitted again until the staged install succeeds or fails.
+    pub pending: Option<PendingNewServer>,
+    /// Persistent, plain-English reason the last Create click could not
+    /// proceed or the creation failed. Shown inside the dialog (not only as a
+    /// transient toast) until the next attempt or Dismiss.
+    pub error: Option<String>,
+    /// Chosen in the New Server dialog and written to server.properties when
+    /// the folder is created. None means Minecraft defaults; no file is written.
+    pub preset: Option<ServerPreset>,
+    pub ram: u32,
+    pub ram_auto: bool,
+    /// Player count drives the recommended memory and max-players default.
+    pub players: u32,
+    /// Empty means derive the MOTD and world name from the server name.
+    pub motd: String,
+    pub world: String,
+    pub port: u16,
+    /// Cached preflight for the port as `(port, busy, owner)`; checked again
+    /// when Create is pressed so a port that becomes busy while the dialog is
+    /// open is still refused.
+    pub port_checked: Option<(u16, bool, Option<String>)>,
+    /// False once the user types a port; auto mode may pick a different free
+    /// port at creation instead of failing on the next example server.
+    pub port_auto: bool,
+    /// Explains a port that automatic selection replaced because it was busy.
+    pub port_note: Option<String>,
+    pub invite_friends: bool,
+    pub invite_provider: TunnelProvider,
+    pub invite_playit_tunnel: PlayitTunnel,
+    pub invite_fallback: bool,
+    /// Keep the free Java/raw primary and add a plan-checked raw UDP tunnel for
+    /// Geyser's Bedrock listener.
+    pub invite_playit_bedrock: bool,
+    pub start_after_create: bool,
+    pub accept_eula: bool,
+}
+
+impl Default for NewServerForm {
+    fn default() -> Self {
+        Self {
+            open: false,
+            name: "My Minecraft server".to_string(),
+            dir: String::new(),
+            version: String::new(),
+            server_type: ServerFlavor::Vanilla,
+            proxy_version: String::new(),
+            experimental: false,
+            geyser: false,
+            bedrock_port: 19132,
+            loader_version: String::new(),
+            pending: None,
+            error: None,
+            preset: None,
+            ram: 4096,
+            ram_auto: true,
+            players: 20,
+            motd: String::new(),
+            world: String::new(),
+            port: 25565,
+            port_checked: None,
+            port_auto: true,
+            port_note: None,
+            invite_friends: false,
+            invite_provider: TunnelProvider::Playit,
+            invite_playit_tunnel: PlayitTunnel::Auto,
+            invite_fallback: false,
+            invite_playit_bedrock: false,
+            start_after_create: true,
+            accept_eula: true,
+        }
+    }
+}
+
+pub struct Toast {
+    pub text: String,
+    pub error: bool,
+    pub until: f64,
+}
+
+/// One background result slot, polled from the UI thread.
+pub struct Async<T> {
+    slot: Arc<Mutex<Option<Result<T, String>>>>,
+    running: Arc<AtomicBool>,
+}
+
+impl<T> Clone for Async<T> {
+    fn clone(&self) -> Self {
+        Self {
+            slot: self.slot.clone(),
+            running: self.running.clone(),
+        }
+    }
+}
+
+impl<T: Send + 'static> Async<T> {
+    pub fn new() -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(None)),
+            running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn spawn(&self, task: impl FnOnce() -> Result<T, String> + Send + 'static) {
+        if self.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // Starting a new request must invalidate a completed-but-unconsumed
+        // result from the previous one. Otherwise a result arriving between
+        // the frame's poll and a new Search click could be applied under the
+        // new query.
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = None;
+        }
+        let slot = self.slot.clone();
+        let running = self.running.clone();
+        std::thread::spawn(move || {
+            // A panic in a request thread used to skip the `running` reset, so
+            // the dialog waited on a spinner forever with Create disabled and
+            // no error or retry. Convert it into a normal, visible failure.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
+                .unwrap_or_else(|payload| {
+                    Err(format!(
+                        "the request stopped unexpectedly: {}",
+                        panic_detail(payload)
+                    ))
+                });
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(result);
+            }
+            running.store(false, Ordering::SeqCst);
+        });
+    }
+
+    pub fn running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    pub fn take(&self) -> Option<Result<T, String>> {
+        self.slot.lock().ok().and_then(|mut g| g.take())
+    }
+}
+
+pub struct JobProgress {
+    pub fraction: f32,
+    pub message: String,
+    pub done: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone)]
+pub enum JobKind {
+    ServerDownload {
+        server_id: String,
+        version: String,
+        /// `Vanilla` or `Paper`; chooses the download source and the saved jar
+        /// launch kind.
+        software: String,
+        /// True only for the download that finishes creating a new server. A
+        /// failure removes that half-created server instead of leaving an empty
+        /// folder and config behind.
+        initial: bool,
+        /// Present for an initial creation download so the UI can cancel it and
+        /// remove the half-created folder.
+        cancel: Option<Arc<AtomicBool>>,
+        /// True when this initial attempt created the server folder. False for
+        /// a user-chosen pre-existing empty folder, which must survive cleanup.
+        created_dir: bool,
+        /// Install Geyser into plugins/ after the primary jar is verified.
+        geyser_port: Option<u16>,
+    },
+    InstallFile {
+        server_id: String,
+        relative: PathBuf,
+        source: PathBuf,
+    },
+    /// A downloaded Modrinth file. The source is temporary and is removed by
+    /// the job; `relative` is the final server-relative destination.
+    CatalogInstall {
+        server_id: String,
+        relative: PathBuf,
+        project: String,
+        /// Cancels the bounded catalog download before it can touch the folder.
+        cancel: Arc<AtomicBool>,
+    },
+    /// A staged Fabric/Quilt/Forge/NeoForge creation. The config slot is filled
+    /// only after every artifact is in place and the staging folder has been
+    /// renamed into the target, so a failed job registers nothing.
+    LoaderCreate {
+        flavor: ServerFlavor,
+        config: Arc<Mutex<Option<ServerConfig>>>,
+        /// Shared with the staging/installer work so deletion can stop a
+        /// creation that has not committed a server config yet.
+        cancel: Arc<AtomicBool>,
+        /// See `SoftwareCreate::created_dir`.
+        created_dir: bool,
+    },
+    /// A staged direct fork, proxy, or BuildTools creation.
+    SoftwareCreate {
+        flavor: ServerFlavor,
+        config: Arc<Mutex<Option<ServerConfig>>>,
+        cancel: Arc<AtomicBool>,
+        /// True when the attempt created the target folder. A save failure
+        /// removes it; a user-chosen empty folder is emptied instead.
+        created_dir: bool,
+    },
+    /// A one-click Vanilla/Paper creation. Folder, settings and jar are all
+    /// prepared off the UI thread and only committed together, so the server
+    /// appears in the list only when every step succeeded.
+    DirectCreate {
+        config: Arc<Mutex<Option<CreatedServer>>>,
+        cancel: Arc<AtomicBool>,
+        /// Filled by the folder guard when this attempt's cleanup could not
+        /// remove everything; surfaced instead of claiming the folder is gone.
+        cleanup_error: Arc<Mutex<Option<String>>>,
+    },
+    /// Downloads and verifies one shared Temurin JDK, then (when a server was
+    /// targeted) copies it into that server's folder. The result is the launch
+    /// path placed in the shared slot so the UI can adopt it without re-scanning
+    /// on a race.
+    Java {
+        cancel: Arc<AtomicBool>,
+        result: Arc<Mutex<Option<PathBuf>>>,
+    },
+    Migration {
+        server_id: String,
+        version: String,
+        software: String,
+        /// The exact jar file the job replaced, so a late settings edit cannot
+        /// leave the saved config pointing at a different file.
+        jar: String,
+    },
+    Multiworld {
+        server_id: String,
+        worlds: Vec<WorldSpec>,
+        /// Cancels the Multiverse-Core lookup/download before it writes.
+        cancel: Arc<AtomicBool>,
+    },
+    Backup {
+        server_id: String,
+        automatic: bool,
+        outcome: Arc<Mutex<Option<BackupRunOutcome>>>,
+    },
+    Restore {
+        server_id: String,
+        archive_name: String,
+    },
+}
+
+pub struct Job {
+    pub label: String,
+    pub server: Option<String>,
+    /// Canonical server folder this job touches, captured when it starts. Guards
+    /// keep working even if the config that started the job is removed.
+    pub dir: Option<PathBuf>,
+    pub progress: Arc<Mutex<JobProgress>>,
+    pub kind: JobKind,
+    pub finished: bool,
+    /// Cancellation request for workers that honour it. Deletion sets this and
+    /// then joins the worker; workers without a cancel-aware path are simply
+    /// awaited so they cannot write after the folder is removed.
+    pub cancel: Arc<AtomicBool>,
+    /// Joined by deletion before any file is removed. `None` is used by
+    /// synthetic jobs in tests that have no worker behind them.
+    pub worker: Option<JoinHandle<()>>,
+}
+
+impl Job {
+    fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        match &self.kind {
+            JobKind::ServerDownload {
+                cancel: Some(cancel),
+                ..
+            } => cancel.store(true, Ordering::SeqCst),
+            JobKind::Java { cancel, .. }
+            | JobKind::LoaderCreate { cancel, .. }
+            | JobKind::SoftwareCreate { cancel, .. }
+            | JobKind::DirectCreate { cancel, .. }
+            | JobKind::CatalogInstall { cancel, .. }
+            | JobKind::Multiworld { cancel, .. } => {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub struct App {
+    pub ctx: egui::Context,
+    pub cfg: AppConfig,
+    pub runtimes: HashMap<String, Runtime>,
+    pub server_ui: HashMap<String, ServerUi>,
+    pub selected: Option<String>,
+    pub tab: Tab,
+
+    pub new: NewServerForm,
+    pub versions: Async<Vec<VersionEntry>>,
+    pub version_list: Vec<VersionEntry>,
+    /// Versions the *selected software source* actually publishes. The dialog
+    /// intersects this with Mojang's release/snapshot catalog before rendering
+    /// a picker, so a reachable choice cannot resolve to a 404 after Create.
+    pub source_versions: Async<software::SourceCatalog>,
+    pub source_versions_key: Option<ServerFlavor>,
+    pub source_versions_request: Option<ServerFlavor>,
+    pub source_versions_list: Vec<String>,
+    /// Versions with any downloadable build. This is a superset of
+    /// `source_versions_list` and is used only while Paper's experimental
+    /// toggle is on; it keeps pre-release-only versions out of the stable
+    /// picker while still allowing them when explicitly requested.
+    pub source_experimental_list: Vec<String>,
+    pub source_versions_error: Option<String>,
+    pub source_versions_cache: HashMap<ServerFlavor, software::SourceCatalog>,
+    /// One automatic catalog load was attempted; until it succeeds the UI
+    /// offers an explicit retry instead of hammering Mojang every frame.
+    pub versions_attempted: bool,
+    /// Live loader metadata for the New Server dialog. `loader_key` identifies
+    /// which software/version the current list belongs to; late results for a
+    /// previous choice are discarded.
+    pub loader_async: Async<LoaderCatalog>,
+    pub loader_catalog: LoaderCatalog,
+    pub loader_key: Option<LoaderKey>,
+    pub loader_request: Option<LoaderKey>,
+    pub loader_attempted: Option<LoaderKey>,
+    pub loader_error: Option<String>,
+    pub loader_sources: loader::Sources,
+    /// Official download roots for Paper forks, proxies, BuildTools and Geyser.
+    pub software_sources: software::Sources,
+    pub buildtools_runner: Arc<dyn software::BuildToolsRunner>,
+    pub buildtools_cache: PathBuf,
+    /// Production launches Java; the widget tests replace this boundary with
+    /// a local installer double while still driving the real install flow.
+    pub installer_runner: loader::InstallerRunner,
+    pub releases: Vec<String>,
+    pub java: Async<Vec<JavaInstall>>,
+    pub java_list: Vec<JavaInstall>,
+    pub java_setup: JavaSetupState,
+    /// Start asked for Java and should retry once the background install/copy
+    /// has placed the verified runtime in this server's folder.
+    pub pending_java_start: Option<String>,
+    /// Set after the user asks to remove a server-folder runtime; the Settings
+    /// card shows the warning inline before anything is deleted.
+    pub java_remove_confirm: Option<String>,
+    /// Shared-cache major awaiting the inline Settings warning.
+    pub java_remove_cache_confirm: Option<u32>,
+    /// Adoptium API root; tests point this at a loopback server.
+    pub java_api_base: String,
+    /// Start may begin the one managed JDK download when no runtime exists.
+    /// Production leaves this on; the headless UI tests turn it off so a test
+    /// that exercises the missing-Java message never touches the network.
+    pub java_auto_download: bool,
+    /// Modrinth API root. Tests point this at a loopback server; production
+    /// uses the public v2 API.
+    pub catalog_base: String,
+    /// The Crafthost-site release manifest. Tests replace this with a loopback
+    /// URL; production always uses the HTTPS constant in `update`.
+    pub update_manifest_url: String,
+    pub update: UpdateUi,
+
+    pub jobs: Vec<Job>,
+    /// Grace period after the console accepts `stop` before deletion kills the
+    /// process. Injectable so tests can exercise the graceful path quickly.
+    pub delete_grace: Duration,
+    /// Restore failures waiting to be shown in full, oldest first. A later
+    /// failure or a later successful restore never erases an unread one.
+    pub restore_failures: Vec<RestoreFailure>,
+
+    pub firewall: Async<u32>,
+    pub firewall_prompt: Option<FirewallPrompt>,
+    pub firewall_pending_start: Option<String>,
+    /// Java path for the in-flight Allow Java request; persisted into the
+    /// server's rule history only after the helper reports success.
+    pub firewall_pending_java: Option<String>,
+    /// Helper exit code from the last successful Allow Java run (0), for the
+    /// live proof and diagnostics.
+    pub firewall_helper_exit: Option<u32>,
+    /// Public relays currently attached to running servers. Each process is
+    /// killed on Stop/Kill, server removal and app shutdown.
+    pub tunnels: HashMap<String, tunnel::Tunnel>,
+    pub tunnel_errors: HashMap<String, String>,
+    /// Servers whose Pinggy "about to expire" toast has been shown for the
+    /// current relay. Cleared when the relay is replaced.
+    pub pinggy_warned: HashSet<String>,
+    pub tunnel_pending: HashMap<String, PendingTunnel>,
+    /// The install-wide playit.gg account, agent and claim dialog.
+    pub playit: playit::Playit,
+    pub playit_pending: HashMap<String, PendingPlayit>,
+    pub playit_servers: HashMap<String, playit::ServerTunnels>,
+    /// Tests inject a local fake child; production starts system OpenSSH.
+    pub tunnel_launcher: tunnel::Launcher,
+    /// Java paths the user chose to start without a rule for this session; do
+    /// not open the same question again until the app restarts.
+    pub firewall_skipped: Vec<String>,
+    /// Tests set `Some(true)` to assume a rule or `Some(false)` to force the
+    /// prompt. Production leaves this `None` and asks Windows.
+    pub firewall_override: Option<bool>,
+    /// Removes only the path-specific rule Crafthost added. Production uses
+    /// the elevated firewall helper; tests replace this boundary so a delete
+    /// test never opens UAC.
+    pub firewall_remover: Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>,
+
+    pub toasts: Vec<Toast>,
+    /// The newest error, kept in a full-width banner until dismissed. Toasts
+    /// fade after five seconds; an error that leaves a click looking dead must
+    /// not fade before the user can read it.
+    pub action_error: Option<String>,
+    pub versions_error: Option<String>,
+    pub console_input: String,
+    pub autoscroll: bool,
+    pub eula_prompt: Option<String>,
+    /// Created server that should start once its jar/loader is ready. Cleared
+    /// on failure or cancellation so a later background result cannot start an
+    /// unrelated server.
+    pub pending_auto_start: Option<String>,
+    /// The form that started a first Vanilla/Paper download. It is restored if
+    /// that download fails, so the user can retry without retyping the name,
+    /// folder, version and game settings.
+    pub initial_retry: Option<NewServerForm>,
+    pub eula_agree: bool,
+    pub show_remove: Option<String>,
+    pub show_migration: bool,
+    /// Server the migration dialog was opened for. Sidebar selection changes
+    /// must never retarget an open dialog to another server.
+    pub migration_server: Option<String>,
+    pub migration: MigrationForm,
+    pub show_presets: bool,
+    pub preset_server: Option<String>,
+    pub show_multiworld: bool,
+    pub multiworld: MultiworldForm,
+    pub multiworld_server: Option<String>,
+    pub join: JoinForm,
+    /// Indirection for tests; production spawns the launcher process.
+    pub join_opener: Arc<dyn Fn(&join::LaunchPlan) -> Result<(), String> + Send + Sync>,
+    /// Indirection for tests; production opens the official launcher.
+    pub official_opener: Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>,
+    pub now: f64,
+    /// Unix-second clock used by the schedulers. Production advances it from
+    /// the wall clock; fake-clock tests set `schedule_clock_fixed`.
+    pub schedule_now: i64,
+    pub schedule_clock_fixed: bool,
+    theme_applied: bool,
+}
+
+const WAITING_FOR_LIVE_LOG: &str = "Waiting for live output before loading the log tail.";
+
+/// What one "Load latest.log" click should append, and how much of the file
+/// tail it has consumed. While streaming, consumed stops at the live frontier
+/// so lines left for the live reader can still be recovered after a stop.
+/// `waiting` says the live console had no line from the current tail, so the
+/// click imported nothing rather than guess at lines that may be in flight.
+struct HistoryLoad {
+    lines: Vec<String>,
+    consumed: Vec<String>,
+    waiting: bool,
+}
+
+/// Settings edits that change the jar or software also change the launch
+/// shape; a Forge/NeoForge args file must not survive a switch to a normal jar.
+/// Pro owns its launch shape explicitly: choosing a loader folder sets both the
+/// empty `-jar` marker and the args file, and an unrelated save must not erase
+/// that pair. A Pro jar picker clears the args file in `apply_custom_jar`.
+fn normalized_runtime_edit(stored: &ServerConfig, mut edited: ServerConfig) -> ServerConfig {
+    if !edited.pro_mode && (edited.jar != stored.jar || edited.software != stored.software) {
+        edited.launch_args.clear();
+    }
+    edited
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context) -> Self {
+        update::cleanup_stale();
+        let mut app = Self::with_config(ctx, AppConfig::load());
+        app.update.auto_check_pending = true;
+        if let Some(version) = update::updated_notice() {
+            app.record_update_success(&version);
+        }
+        if let Some(error) = update::take_helper_error() {
+            // Keep this visible for the whole session. A successful automatic
+            // check must not overwrite the one failure the user needs to see.
+            app.update.auto_check_pending = false;
+            app.update.error = Some(error.clone());
+            app.update.error_title = "The previous update could not be installed".to_string();
+            app.update.notice = Some(format!(
+                "The previous Crafthost update could not be installed: {error}"
+            ));
+        }
+        let servers = app.cfg.servers.clone();
+        app.java
+            .spawn(move || Ok(java_runtime::scan_available(&servers)));
+        app
+    }
+
+    /// Builds the app for an explicit server list; used by the UI tests.
+    pub fn with_config(ctx: &egui::Context, mut cfg: AppConfig) -> Self {
+        theme::install(ctx);
+        minecraft::cleanup_stale_java_staging();
+
+        let now = schedule::unix_now();
+        // The schedule owner normalizes timers loaded from disk and persists
+        // any cleared state, so the load path shares the exact rule used by
+        // automatic-backup and restart advancement.
+        schedule::normalize_config(&mut cfg, now);
+
+        let mut app = Self {
+            ctx: ctx.clone(),
+            selected: cfg.servers.first().map(|s| s.id.clone()),
+            cfg,
+            runtimes: HashMap::new(),
+            server_ui: HashMap::new(),
+            tab: Tab::Console,
+            new: NewServerForm::default(),
+            versions: Async::new(),
+            version_list: Vec::new(),
+            source_versions: Async::new(),
+            source_versions_key: None,
+            source_versions_request: None,
+            source_versions_list: Vec::new(),
+            source_experimental_list: Vec::new(),
+            source_versions_error: None,
+            source_versions_cache: HashMap::new(),
+            versions_attempted: false,
+            loader_async: Async::new(),
+            loader_catalog: LoaderCatalog::default(),
+            loader_key: None,
+            loader_request: None,
+            loader_attempted: None,
+            loader_error: None,
+            loader_sources: loader::Sources::default(),
+            software_sources: software::Sources::default(),
+            buildtools_runner: Arc::new(software::ProcessBuildToolsRunner),
+            buildtools_cache: crate::model::data_dir().join("buildtools"),
+            installer_runner: Arc::new(loader::run_installer),
+            releases: Vec::new(),
+            java: Async::new(),
+            java_list: Vec::new(),
+            java_setup: JavaSetupState::default(),
+            pending_java_start: None,
+            java_remove_confirm: None,
+            java_remove_cache_confirm: None,
+            java_api_base: "https://api.adoptium.net/v3".to_string(),
+            java_auto_download: true,
+            catalog_base: "https://api.modrinth.com/v2".to_string(),
+            update_manifest_url: update::MANIFEST_URL.to_string(),
+            update: UpdateUi::default(),
+            jobs: Vec::new(),
+            delete_grace: Duration::from_secs(10),
+            restore_failures: Vec::new(),
+            firewall: Async::new(),
+            firewall_prompt: None,
+            firewall_pending_start: None,
+            firewall_pending_java: None,
+            firewall_helper_exit: None,
+            tunnels: HashMap::new(),
+            tunnel_errors: HashMap::new(),
+            pinggy_warned: HashSet::new(),
+            tunnel_pending: HashMap::new(),
+            playit: playit::Playit::default(),
+            playit_pending: HashMap::new(),
+            playit_servers: HashMap::new(),
+            tunnel_launcher: tunnel::production_launcher(),
+            firewall_skipped: Vec::new(),
+            firewall_override: None,
+            firewall_remover: Arc::new(|java| firewall::remove_java_rule(java)),
+            toasts: Vec::new(),
+            action_error: None,
+            versions_error: None,
+            console_input: String::new(),
+            autoscroll: true,
+            eula_prompt: None,
+            pending_auto_start: None,
+            initial_retry: None,
+            eula_agree: false,
+            show_remove: None,
+            show_migration: false,
+            migration_server: None,
+            migration: MigrationForm::default(),
+            show_presets: false,
+            preset_server: None,
+            show_multiworld: false,
+            multiworld: MultiworldForm::default(),
+            multiworld_server: None,
+            join: JoinForm::default(),
+            join_opener: Arc::new(join::open),
+            official_opener: Arc::new(join::open_official),
+            now: 0.0,
+            schedule_now: now,
+            schedule_clock_fixed: false,
+            theme_applied: false,
+        };
+
+        let ids: Vec<String> = app.cfg.servers.iter().map(|s| s.id.clone()).collect();
+        for id in ids {
+            app.load_server(&id);
+        }
+        app
+    }
+
+    pub fn runtime(&mut self, id: &str) -> &mut Runtime {
+        let ctx = self.ctx.clone();
+        self.runtimes
+            .entry(id.to_string())
+            .or_insert_with(|| Runtime::new(&ctx))
+    }
+
+    pub fn status_of(&self, id: &str) -> Status {
+        self.runtimes
+            .get(id)
+            .map(|r| r.status())
+            .unwrap_or(Status::Stopped)
+    }
+
+    /// The runtime's own status, not the snapshot refreshed at the top of a
+    /// frame. Confirmation must see a JVM that started after that refresh,
+    /// including a JVM belonging to another config for the same folder.
+    pub fn live_status_of(&self, id: &str) -> Status {
+        let Some(dir) = self.dir_key(id) else {
+            return Status::Stopped;
+        };
+        for cfg in &self.cfg.servers {
+            if self.dir_key(&cfg.id).as_ref() != Some(&dir) {
+                continue;
+            }
+            if let Some(runtime) = self.runtimes.get(&cfg.id) {
+                let status = runtime.live_status();
+                if status.is_active() {
+                    return status;
+                }
+            }
+        }
+        Status::Stopped
+    }
+
+    fn dir_key(&self, id: &str) -> Option<PathBuf> {
+        self.cfg.find(id).map(|cfg| canonical_dir(&cfg.dir))
+    }
+
+    pub fn load_server(&mut self, id: &str) {
+        let Some(cfg) = self.cfg.find(id).cloned() else {
+            return;
+        };
+        let props = Properties::load(&cfg.dir);
+        let port = props.port();
+        let ui = self.server_ui.entry(id.to_string()).or_default();
+        ui.props = props;
+        ui.props_loaded = true;
+        ui.port = port;
+        self.runtime(id);
+    }
+
+    /// Opens a raw Pro config file in the existing Files editor. The editor
+    /// saves UTF-8 text exactly as typed (with its normal size limit); the app
+    /// neither validates config syntax nor executes the file as a command.
+    pub fn open_pro_config(&mut self, id: &str, relative: &str) {
+        let Some(cfg) = self.cfg.find(id).cloned() else {
+            return;
+        };
+        let relative = PathBuf::from(relative);
+        let path = cfg.dir.join(&relative);
+        let text = match crate::files::read_text(&cfg.dir, &relative) {
+            Ok(text) => text,
+            Err(_) if !path.exists() => String::new(),
+            Err(error) => {
+                self.toast(error, true);
+                return;
+            }
+        };
+        let parent = relative.parent().unwrap_or(Path::new("")).to_path_buf();
+        let state = self.server_ui.entry(id.to_string()).or_default();
+        state.files.ensure_root(&cfg.dir);
+        state.files.relative = parent;
+        state.files.reload();
+        state.files.editor = Some(crate::files::FileEditor::new(relative, text));
+        self.tab = Tab::Files;
+    }
+
+    // ------------------------------------------------------------- app updates
+
+    pub fn record_update_success(&mut self, version: &str) {
+        self.update.last_success = version.to_string();
+        self.update.pending_on_exit = false;
+        let preferences = update::Preferences {
+            skipped_version: self.update.skipped.clone(),
+            last_success_version: version.to_string(),
+        };
+        self.update.notice = Some(if let Err(error) = update::save_preferences(&preferences) {
+            format!("Crafthost updated to {version}, but the notice could not be saved: {error}")
+        } else {
+            format!("Crafthost updated to {version}.")
+        });
+        self.ctx.request_repaint();
+    }
+
+    /// Manual checks always run, even for a skipped version. Auto checks run at
+    /// most once per launch and only after the app is constructed.
+    pub fn check_for_updates(&mut self, manual: bool) {
+        if self.update.check.running() {
+            return;
+        }
+        self.update.check_was_manual = manual;
+        self.update.checked = true;
+        self.update.auto_check_pending = false;
+        self.update.error = None;
+        self.update.error_title.clear();
+        let url = self.update_manifest_url.clone();
+        self.update.check.spawn(move || update::check(&url));
+        self.ctx.request_repaint();
+    }
+
+    pub fn begin_update_download(&mut self) {
+        if self.update.download.is_some() {
+            return;
+        }
+        let Some(manifest) = self.update.found.clone() else {
+            return;
+        };
+        self.update.error = None;
+        self.update.error_title.clear();
+        let progress = Arc::new(Mutex::new(JobProgress {
+            fraction: 0.0,
+            message: "Preparing the update download…".to_string(),
+            done: false,
+            error: None,
+        }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_progress = progress.clone();
+        let worker_cancel = cancel.clone();
+        let worker_manifest = manifest.clone();
+        std::thread::spawn(move || {
+            let mut callback = |fraction: f32, message: &str| {
+                if let Ok(mut guard) = worker_progress.lock() {
+                    guard.fraction = fraction;
+                    guard.message = message.to_string();
+                }
+            };
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                update::download_update(&worker_manifest, &worker_cancel, &mut callback)
+            }))
+            .unwrap_or_else(|_| Err("the update downloader stopped unexpectedly".to_string()));
+            if let Ok(mut guard) = worker_progress.lock() {
+                guard.done = true;
+                match outcome {
+                    Ok(_) => {
+                        guard.fraction = 1.0;
+                        guard.message = "Update downloaded and verified".to_string();
+                        guard.error = None;
+                    }
+                    Err(error) => {
+                        guard.message = "Download failed".to_string();
+                        guard.error = Some(error);
+                    }
+                }
+            }
+        });
+        self.update.download = Some(UpdateDownload {
+            manifest,
+            progress,
+            cancel,
+        });
+    }
+
+    pub fn cancel_update_download(&mut self) {
+        if let Some(download) = &self.update.download {
+            download.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn set_update_skipped(&mut self, skipped: bool) {
+        let Some(manifest) = self.update.found.clone() else {
+            return;
+        };
+        self.update.skipped = if skipped {
+            manifest.version.clone()
+        } else {
+            String::new()
+        };
+        let preferences = update::Preferences {
+            skipped_version: self.update.skipped.clone(),
+            last_success_version: self.update.last_success.clone(),
+        };
+        if let Err(error) = update::save_preferences(&preferences) {
+            self.toast(
+                format!("Could not save the update preference: {error}"),
+                true,
+            );
+        } else if skipped {
+            self.toast(
+                format!(
+                    "Crafthost {} will not be offered automatically again. Manual checks still show it.",
+                    manifest.version
+                ),
+                false,
+            );
+        } else {
+            self.toast(
+                format!("Crafthost {} is no longer skipped.", manifest.version),
+                false,
+            );
+        }
+    }
+
+    /// Reasons an app update must wait. Runtime/software installs and tunnel
+    /// claims are the hard requirements; waiting for other active jobs is a
+    /// conservative extra safety margin around backups and file installs.
+    pub fn update_blockers(&self) -> Vec<String> {
+        let mut blockers = Vec::new();
+        for job in self.jobs.iter().filter(|job| !job.finished) {
+            let label = match &job.kind {
+                JobKind::Java { .. } => "a Java runtime install",
+                JobKind::LoaderCreate { .. }
+                | JobKind::SoftwareCreate { .. }
+                | JobKind::DirectCreate { .. } => "a server software install",
+                JobKind::Restore { .. } => "a restore",
+                JobKind::Migration { .. } => "a migration",
+                JobKind::ServerDownload { .. } => "a server download",
+                JobKind::CatalogInstall { .. } => "a Modrinth install",
+                JobKind::InstallFile { .. } => "a file install",
+                JobKind::Backup { .. } => "a backup",
+                JobKind::Multiworld { .. } => "a Multiverse install",
+            };
+            if !blockers.iter().any(|existing| existing == label) {
+                blockers.push(label.to_string());
+            }
+        }
+        if self.playit.setup.active {
+            blockers.push("a playit.gg claim".to_string());
+        }
+        if !self.tunnel_pending.is_empty() || !self.playit_pending.is_empty() {
+            blockers.push("a tunnel connection".to_string());
+        }
+        blockers
+    }
+
+    fn update_running_servers(&self) -> Vec<(String, String)> {
+        let mut servers = Vec::new();
+        for cfg in &self.cfg.servers {
+            if !self.live_status_of(&cfg.id).is_active() {
+                continue;
+            }
+            // Config IDs are distinct even when two servers share a display
+            // name or a folder; every affected entry must be named.
+            servers.push((cfg.id.clone(), cfg.name.clone()));
+        }
+        servers
+    }
+
+    pub fn update_running_server_names(&self) -> Vec<String> {
+        self.update_running_servers()
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect()
+    }
+
+    /// Ask before restarting when a server is live. The UI then offers
+    /// "Update on exit" as the non-disruptive choice.
+    pub fn request_update_install(&mut self) {
+        if self.update.ready.is_none() {
+            return;
+        }
+        if !self.update_blockers().is_empty() {
+            self.toast(
+                format!(
+                    "Wait for {} to finish before installing the app update.",
+                    self.update_blockers().join(", ")
+                ),
+                true,
+            );
+            return;
+        }
+        if self.update_running_servers().is_empty() {
+            self.perform_update();
+        } else {
+            self.update.show_running_prompt = true;
+        }
+    }
+
+    /// Explicit confirmation from the running-server dialog. Servers are stopped
+    /// first; the app then exits and the helper swaps the executable.
+    pub fn confirm_update_install(&mut self) {
+        self.update.show_running_prompt = false;
+        self.update.close_after_defer = false;
+        self.begin_update_after_stop();
+    }
+
+    /// Stop every live server normally, then wait for it to reach Stopped
+    /// before the helper may replace the exe. The app stays open during the
+    /// wait, so the runtime can save and exit instead of being torn down.
+    pub fn begin_update_after_stop(&mut self) {
+        let running = self.update_running_servers();
+        if running.is_empty() {
+            self.perform_update();
+            return;
+        }
+        if !self.update_blockers().is_empty() {
+            self.toast(
+                format!(
+                    "Wait for {} to finish before installing the app update.",
+                    self.update_blockers().join(", ")
+                ),
+                true,
+            );
+            return;
+        }
+        self.update.stop_ids = running.iter().map(|(id, _)| id.clone()).collect();
+        self.update.stop_deadline = Some(std::time::Instant::now() + Duration::from_secs(30));
+        let names: Vec<String> = running.into_iter().map(|(_, name)| name).collect();
+        for id in self.update.stop_ids.clone() {
+            self.stop_server(&id);
+        }
+        self.toast(
+            format!(
+                "Stopping {} before installing the update. Crafthost will stay open until the servers have exited.",
+                names.join(", ")
+            ),
+            false,
+        );
+        self.ctx.request_repaint();
+    }
+
+    pub fn cancel_update_stop(&mut self) {
+        if self.update.stop_deadline.is_none() {
+            return;
+        }
+        self.update.stop_ids.clear();
+        self.update.stop_deadline = None;
+        self.update.pending_on_exit = false;
+        self.update.close_after_defer = false;
+        self.ctx
+            .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        self.toast(
+            "Update cancelled. Servers that were already asked to stop will finish stopping.",
+            false,
+        );
+    }
+
+    fn poll_update_stop(&mut self, ctx: &egui::Context) {
+        let Some(deadline) = self.update.stop_deadline else {
+            return;
+        };
+        let still_running: Vec<String> = self
+            .update
+            .stop_ids
+            .iter()
+            .filter(|id| self.live_status_of(id).is_active())
+            .cloned()
+            .collect();
+        if !still_running.is_empty() {
+            if std::time::Instant::now() < deadline {
+                ctx.request_repaint_after(Duration::from_millis(200));
+                return;
+            }
+            self.update.stop_ids.clear();
+            self.update.stop_deadline = None;
+            self.update.pending_on_exit = false;
+            // Do not let a still-pending window-close request tear down the
+            // server that just failed to stop.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.toast(
+                "The update was cancelled because a server did not finish stopping. Stop it manually, then try again.",
+                true,
+            );
+            return;
+        }
+        self.update.stop_ids.clear();
+        self.update.stop_deadline = None;
+        self.perform_update();
+    }
+
+    /// The card's "Update on exit" is also a restart decision: when servers
+    /// are live, route it through the same named-server confirmation as
+    /// "Install and restart". The confirmation dialog calls
+    /// `defer_update_to_exit` after the user has seen the list.
+    pub fn request_update_on_exit(&mut self) {
+        if self.update.ready.is_none() {
+            return;
+        }
+        if !self.update_blockers().is_empty() {
+            self.toast(
+                format!(
+                    "Wait for {} to finish before scheduling the app update.",
+                    self.update_blockers().join(", ")
+                ),
+                true,
+            );
+            return;
+        }
+        if self.update_running_servers().is_empty() {
+            self.defer_update_to_exit();
+        } else {
+            self.update.show_running_prompt = true;
+        }
+    }
+
+    pub fn defer_update_to_exit(&mut self) {
+        if self.update.ready.is_none() {
+            return;
+        }
+        if !self.update_blockers().is_empty() {
+            self.toast(
+                format!(
+                    "Wait for {} to finish before scheduling the app update.",
+                    self.update_blockers().join(", ")
+                ),
+                true,
+            );
+            return;
+        }
+        self.update.show_running_prompt = false;
+        self.update.pending_on_exit = true;
+        let names = self.update_running_server_names();
+        let suffix = if names.is_empty() {
+            String::new()
+        } else {
+            format!(" It will stop {} when Crafthost closes.", names.join(", "))
+        };
+        self.toast(
+            format!("The verified update will install when Crafthost closes.{suffix}"),
+            false,
+        );
+        // The close path re-opened this dialog because servers were still live.
+        // Now that the user has seen the names and chosen the safe action, finish
+        // the close instead of waiting for another Alt+F4.
+        if self.update.close_after_defer {
+            self.update.close_after_defer = false;
+            self.begin_update_after_stop();
+        }
+    }
+
+    fn perform_update(&mut self) -> bool {
+        if self.update.download.is_some() {
+            self.toast(
+                "Wait for the update download to finish or cancel it before installing.",
+                true,
+            );
+            return false;
+        }
+        if !self.can_close() {
+            self.toast(
+                "A background job is still running; Crafthost will update only after it can close safely.",
+                true,
+            );
+            return false;
+        }
+        self.update.stop_ids.clear();
+        self.update.stop_deadline = None;
+        let blockers = self.update_blockers();
+        if !blockers.is_empty() {
+            self.toast(
+                format!(
+                    "Crafthost cannot update while {} is running.",
+                    blockers.join(", ")
+                ),
+                true,
+            );
+            return false;
+        }
+        let (Some(manifest), Some(staged)) = (
+            self.update.ready_manifest.clone(),
+            self.update.ready.clone(),
+        ) else {
+            self.toast("Download a verified update before installing it.", true);
+            return false;
+        };
+        if let Err(error) = update::verify_staged(&manifest) {
+            self.update.ready = None;
+            self.update.ready_manifest = None;
+            self.update.error = Some(error.clone());
+            self.update.error_title = "The downloaded update is not usable".to_string();
+            self.toast(
+                format!("The downloaded update is not usable: {error}"),
+                true,
+            );
+            return false;
+        }
+        let target = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(error) => {
+                self.toast(
+                    format!("Could not locate the running Crafthost executable: {error}"),
+                    true,
+                );
+                return false;
+            }
+        };
+        if let Err(error) = update::launch_helper(
+            &staged,
+            &target,
+            &manifest.version,
+            &manifest.sha256,
+            manifest.size,
+            std::process::id(),
+        ) {
+            self.toast(format!("Could not start the update helper: {error}"), true);
+            return false;
+        }
+        self.update.pending_on_exit = false;
+        self.update.show_running_prompt = false;
+        self.update.close_after_defer = false;
+        self.toast(
+            "Crafthost is restarting to finish the verified update.",
+            false,
+        );
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        true
+    }
+
+    fn maybe_update_on_exit(&mut self, ctx: &egui::Context) -> bool {
+        if !self.update.pending_on_exit || !ctx.input(|input| input.viewport().close_requested()) {
+            return false;
+        }
+        if self.update.stop_deadline.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.toast(
+                "Crafthost is waiting for the servers to finish stopping before it updates.",
+                false,
+            );
+            return false;
+        }
+        if !self.can_close() || !self.update_blockers().is_empty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.toast(
+                "Crafthost is still busy; the pending update will install when it can close safely.",
+                false,
+            );
+            return false;
+        }
+        if !self.prepare_pending_update_for_close() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return false;
+        }
+        true
+    }
+
+    /// The close-time half of the deferred update. Returns true only when the
+    /// app may close and the helper has been launched. If a server started
+    /// after the deferral, this re-opens the named-server dialog instead.
+    pub fn prepare_pending_update_for_close(&mut self) -> bool {
+        if self.update_blockers().is_empty() && !self.update_running_servers().is_empty() {
+            // Never stop a server at close time without naming it again.
+            self.update.show_running_prompt = true;
+            self.update.close_after_defer = true;
+            return false;
+        }
+        self.perform_update()
+    }
+
+    fn poll_update(&mut self) {
+        if !self.update.check.running() {
+            if let Some(result) = self.update.check.take() {
+                let manual = self.update.check_was_manual;
+                self.update.checked = true;
+                match result {
+                    Ok(check) => {
+                        self.update.error = None;
+                        self.update.error_title.clear();
+                        if check.newer {
+                            let version = check.manifest.version.clone();
+                            if self.update.ready_manifest.as_ref() != Some(&check.manifest) {
+                                self.update.ready = None;
+                                self.update.ready_manifest = None;
+                            }
+                            if self.update.ready.is_none() {
+                                if let Ok(path) = update::verify_staged(&check.manifest) {
+                                    self.update.ready = Some(path);
+                                    self.update.ready_manifest = Some(check.manifest.clone());
+                                }
+                            }
+                            self.update.found = Some(check.manifest.clone());
+                            if (manual || self.update.skipped != version)
+                                && self.update.notified_version != version
+                            {
+                                self.update.notified_version = version.clone();
+                                self.toast(
+                                    format!(
+                                        "Crafthost {version} is available from the Crafthost site. Open Settings, or About & updates with no server, to install it."
+                                    ),
+                                    false,
+                                );
+                            }
+                        } else {
+                            self.update.found = None;
+                            self.update.ready = None;
+                            self.update.ready_manifest = None;
+                            if manual {
+                                self.toast("Crafthost is up to date.", false);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.update.error = Some(error.clone());
+                        self.update.error_title = "Update check failed".to_string();
+                        if manual {
+                            self.toast(format!("Could not check for updates: {error}"), false);
+                        }
+                    }
+                }
+            }
+        }
+
+        let finished = self
+            .update
+            .download
+            .as_ref()
+            .and_then(|download| download.progress.lock().ok().map(|guard| guard.done))
+            .unwrap_or(false);
+        if finished {
+            let download = self.update.download.take();
+            if let Some(download) = download {
+                let (error, message) = download
+                    .progress
+                    .lock()
+                    .map(|guard| (guard.error.clone(), guard.message.clone()))
+                    .unwrap_or((Some("download state was lost".to_string()), String::new()));
+                if let Some(error) = error {
+                    self.update.error = Some(error.clone());
+                    self.update.error_title = "Update download failed".to_string();
+                    self.toast(format!("Update download failed: {error}"), true);
+                } else if let Ok(path) = update::verify_staged(&download.manifest) {
+                    self.update.ready = Some(path);
+                    self.update.ready_manifest = Some(download.manifest.clone());
+                    self.update.error = None;
+                    self.update.error_title.clear();
+                    self.toast(message, false);
+                } else {
+                    let error =
+                        "The downloaded update disappeared before it could be staged.".to_string();
+                    self.update.error = Some(error.clone());
+                    self.update.error_title = "Update download failed".to_string();
+                    self.toast(error, true);
+                }
+            }
+        }
+    }
+
+    /// Records a chosen/downloaded version. Only these two fields are written to
+    /// the stored config, so unsaved settings drafts are never persisted by a
+    /// download.
+    pub(crate) fn remember_download(&mut self, server_id: &str, version: &str, software: &str) {
+        // A job that was started before the user switched to Pro must not
+        // rewrite the Pro config when it completes. Start/Save already block
+        // entering Pro during a job; this is the defensive companion, and it
+        // includes an unsaved Pro toggle in Settings.
+        if self.pro_mode_in_effect(server_id) {
+            return;
+        }
+        if let Some(cfg) = self.cfg.find_mut(server_id) {
+            cfg.version = version.to_string();
+            cfg.adopt_jar_launch("server.jar", software);
+        }
+        if let Some(draft) = self
+            .server_ui
+            .get_mut(server_id)
+            .and_then(|state| state.draft.as_mut())
+        {
+            draft.version = version.to_string();
+            draft.adopt_jar_launch("server.jar", software);
+        }
+        let mut persisted = AppConfig::load();
+        if let Some(target) = persisted.find_mut(server_id) {
+            target.version = version.to_string();
+            target.adopt_jar_launch("server.jar", software);
+            if let Err(error) = persisted.try_save() {
+                self.toast(
+                    format!(
+                        "The downloaded jar works, but the server list could not be updated on \
+                         disk: {error}. Check that {} is writable.",
+                        crate::model::data_dir().display()
+                    ),
+                    true,
+                );
+            }
+        }
+    }
+
+    pub fn toast(&mut self, text: impl Into<String>, error: bool) {
+        let text = text.into();
+        if error {
+            // Keep the full text; the top-bar toast is shortened to a single
+            // line, which used to cut off the actionable part of the message.
+            self.action_error = Some(text.clone());
+        }
+        self.toasts.push(Toast {
+            text,
+            error,
+            until: self.now + 5.0,
+        });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+        // Actions run after `tick`, so the frame that will show this toast still
+        // has to be requested explicitly.
+        self.ctx.request_repaint();
+    }
+
+    pub fn dismiss_action_error(&mut self) {
+        // Dismiss the failure everywhere, so reopening the New Server dialog
+        // cannot resurrect a message the user already acknowledged.
+        self.action_error = None;
+        self.new.error = None;
+        self.ctx.request_repaint();
+    }
+
+    /// Every refusal or failure inside the New Server dialog lands here: the
+    /// dialog keeps a persistent, full explanation even after the toast fades.
+    pub(crate) fn new_server_failure(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.new.error = Some(message.clone());
+        self.toast(message, true);
+    }
+
+    /// Adds a server and persists the list. The caller must already own the
+    /// folder; on failure the entry is rolled back so the in-memory list never
+    /// disagrees with config.json.
+    pub(crate) fn try_add_server_config(&mut self, cfg: ServerConfig) -> Result<(), String> {
+        self.cfg.servers.push(cfg);
+        if let Err(error) = self.cfg.try_save() {
+            self.cfg.servers.pop();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Choose a runtime for display/preflight. Production returns only the
+    /// verified runtime inside this server's folder (or a configured path that
+    /// matches that manifest); shared-cache and other-server paths are copy
+    /// sources, never launch choices. The test seam widens this to injected
+    /// fake runtimes so headless tests can drive the preflight without a JVM.
+    pub fn java_for(&self, cfg: &ServerConfig, required: Option<u32>) -> Option<String> {
+        let configured = cfg.java_path.trim();
+        if self.java_auto_download {
+            // Production: only the verified copy in this server's folder is a
+            // launch path. Shared-cache and other-server paths are sources for
+            // copying, never something the UI or a launch may use directly.
+            if !configured.is_empty()
+                && std::path::Path::new(configured).is_file()
+                && std::path::Path::new(configured)
+                    .starts_with(java_runtime::runtime_root(&cfg.dir))
+            {
+                // A configured executable inside the runtime folder is only a
+                // launch/display path when it is the manifest's executable and
+                // still matches its hash. Otherwise fall through to the next
+                // verified runtime (or to the managed resolver).
+                let configured_info = java_runtime::server_runtime(cfg)
+                    .filter(|info| info.java.to_string_lossy().eq_ignore_ascii_case(configured))
+                    .filter(|info| {
+                        required
+                            .map(|required| info.manifest.major >= required)
+                            .unwrap_or(true)
+                    })
+                    .filter(|info| {
+                        java_runtime::verify_quick(&info.root, Some(info.manifest.major)).is_ok()
+                    })
+                    .map(|info| info.java.to_string_lossy().into_owned());
+                if configured_info.is_some() {
+                    return configured_info;
+                }
+            }
+            return java_runtime::server_runtime(cfg)
+                .filter(|info| {
+                    required
+                        .map(|required| info.manifest.major >= required)
+                        .unwrap_or(true)
+                })
+                .filter(|info| {
+                    java_runtime::verify_quick(&info.root, Some(info.manifest.major)).is_ok()
+                })
+                .map(|info| info.java.to_string_lossy().into_owned());
+        }
+        if !configured.is_empty() && std::path::Path::new(configured).is_file() {
+            return Some(configured.to_string());
+        }
+        if let Some(info) = java_runtime::server_runtime(cfg) {
+            let compatible = required
+                .map(|required| info.manifest.major >= required)
+                .unwrap_or(true);
+            if compatible
+                && java_runtime::verify_quick(&info.root, Some(info.manifest.major)).is_ok()
+            {
+                return Some(info.java.to_string_lossy().into_owned());
+            }
+        }
+        if let Some(required) = required {
+            if let Some(install) = self
+                .java_list
+                .iter()
+                .filter(|java| java.major().map(|major| major >= required).unwrap_or(false))
+                .min_by_key(|java| java.major().unwrap_or(u32::MAX))
+            {
+                return Some(install.path.clone());
+            }
+            // Nothing is new enough: hand the newest one to the preflight so
+            // the user sees the required version instead of "no Java found".
+            return self
+                .java_list
+                .iter()
+                .max_by_key(|java| java.major().unwrap_or(0))
+                .map(|java| java.path.clone());
+        }
+        self.java_list
+            .iter()
+            .find(|j| j.major().map(|m| m >= 17).unwrap_or(true))
+            .or_else(|| self.java_list.first())
+            .map(|j| j.path.clone())
+    }
+
+    /// True for a path in the app-wide download cache. A cache runtime is never
+    /// launched directly: Start copies it into the server folder first.
+    fn is_shared_java(path: &str) -> bool {
+        Path::new(path).starts_with(java_runtime::shared_cache_dir())
+    }
+
+    /// True when `path` is an explicit runtime belonging to a different
+    /// Crafthost server. That runtime is copied, never borrowed for launch.
+    fn belongs_to_another_server(&self, id: &str, path: &str) -> bool {
+        self.cfg.servers.iter().any(|server| {
+            server.id != id && Path::new(path).starts_with(java_runtime::runtime_root(&server.dir))
+        })
+    }
+
+    pub fn start_server(&mut self, id: &str) {
+        if self.firewall.running() {
+            self.toast("Waiting for the Windows Firewall approval to finish.", true);
+            return;
+        }
+        if self.firewall_prompt.is_some() {
+            self.toast("Answer the Windows Firewall question first.", true);
+            return;
+        }
+        self.start_server_with_firewall(id, true);
+    }
+
+    pub(crate) fn start_server_with_firewall(&mut self, id: &str, ask_firewall: bool) {
+        // A new attempt supersedes the previous failure banner; if this attempt
+        // fails, its own reason replaces it.
+        self.action_error = None;
+        if self.restore_in_flight(id) {
+            self.toast(
+                "A restore is running for this server. Wait for it to finish.",
+                true,
+            );
+            return;
+        }
+        if self.migration_in_flight(id) {
+            self.toast(
+                "Wait for the version migration to finish before starting the server.",
+                true,
+            );
+            return;
+        }
+        if self.multiworld_in_flight(id) {
+            self.toast(
+                "Wait for Multiverse-Core to finish installing before starting the server.",
+                true,
+            );
+            return;
+        }
+        if self.install_in_flight(id) {
+            self.toast(
+                "Wait for the plugin/mod install to finish before starting the server.",
+                true,
+            );
+            return;
+        }
+        // A Java replacement for this folder may rename the runtime while a
+        // launch is starting. Refuse even when the old runtime is still usable.
+        if let Some(cfg) = self.cfg.find(id) {
+            let dir = canonical_dir(&cfg.dir);
+            if self.jobs.iter().any(|job| {
+                !job.finished
+                    && matches!(&job.kind, JobKind::Java { .. })
+                    && job_belongs_to(job, id, &dir)
+            }) {
+                self.toast(
+                    "Java is being prepared for this server. Wait for that to finish, then start it.",
+                    false,
+                );
+                return;
+            }
+        }
+        // Check unsaved Pro edits before they are written, so an unclosed quote
+        // or missing custom target is reported without persisting it first.
+        if let Some(draft) = self
+            .server_ui
+            .get(id)
+            .and_then(|state| state.draft.as_ref())
+            .filter(|draft| draft.pro_mode)
+        {
+            if let Err(error) = crate::pro::preflight(draft) {
+                self.toast(error, true);
+                // The fix is in the Pro card; take the user there instead of
+                // leaving a dead-end error on the console.
+                self.tab = Tab::Settings;
+                return;
+            }
+        }
+        // Start what the user sees: commit any unsaved settings edits first.
+        self.commit_settings_draft(id);
+        let Some(mut cfg) = self.cfg.find(id).cloned() else {
+            self.toast(
+                "That server is no longer in the list. Create or import it again.",
+                true,
+            );
+            return;
+        };
+        // Pro mode is the user's setup. Refuse with a specific reason instead of
+        // downloading, migrating or repairing over it. Nothing is written here.
+        if let Err(error) = crate::pro::preflight(&cfg) {
+            self.toast(error, true);
+            self.tab = Tab::Settings;
+            return;
+        }
+        // A duplicate config for the same folder must not launch a second JVM.
+        if self.live_status_of(id).is_active() {
+            self.toast(format!("{} is already running.", cfg.name), false);
+            return;
+        }
+        if !cfg.has_launch_target() {
+            let advice = if cfg.launch_args.trim().is_empty() {
+                "download a server or drop the jar into the folder"
+            } else {
+                "reinstall the loader to regenerate its launch arguments"
+            };
+            self.toast(
+                format!("{} is missing — {advice}.", cfg.launch_description()),
+                true,
+            );
+            return;
+        }
+        let proxy = ServerFlavor::from_software(&cfg.software).is_some_and(|f| f.is_proxy());
+        if !proxy && !minecraft::eula_accepted(&cfg.dir) {
+            self.eula_prompt = Some(id.to_string());
+            self.eula_agree = false;
+            return;
+        }
+        let required = self.required_java_for(id, &cfg.jar_path());
+        let desired = required.unwrap_or(25);
+        let configured = cfg.java_path.trim().to_string();
+        // An explicit path outside Crafthost's storage is honored for backwards
+        // compatibility and for the UI tests' fake executables. A path in the
+        // shared cache or another server is not a launch location: it has to be
+        // copied into this server first.
+        let configured_is_launchable = !configured.is_empty()
+            && Path::new(&configured).is_file()
+            && !Self::is_shared_java(&configured)
+            && !self.belongs_to_another_server(id, &configured)
+            // In production only the server-folder copy may launch. Explicit
+            // external paths remain a test seam for the headless UI suite.
+            && (Path::new(&configured).starts_with(java_runtime::runtime_root(&cfg.dir))
+                || !self.java_auto_download);
+        let mut java = if configured_is_launchable {
+            if self.java_auto_download {
+                // In production an explicit path inside the server folder must
+                // still match the manifest and its executable hash; a tampered
+                // java.exe is replaced through the managed resolver.
+                java_runtime::server_runtime(&cfg)
+                    .filter(|info| {
+                        info.java
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&configured)
+                    })
+                    .and_then(|info| {
+                        java_runtime::verify(&info.root, Some(info.manifest.major))
+                            .ok()
+                            .map(|info| info.java.to_string_lossy().into_owned())
+                    })
+            } else {
+                Some(configured.clone())
+            }
+        } else if let Some(info) = java_runtime::server_runtime(&cfg).filter(|info| {
+            required
+                .map(|required| info.manifest.major >= required)
+                .unwrap_or(true)
+        }) {
+            // Verify the executable and the full tree digest before launch. A
+            // modified library or launcher is replaced through the resolver.
+            java_runtime::verify(&info.root, Some(info.manifest.major))
+                .ok()
+                .map(|info| info.java.to_string_lossy().into_owned())
+        } else if !self.java_auto_download {
+            // The UI suite injects fake runtimes and must not touch the network
+            // when a managed one is absent.
+            self.java_for(&cfg, required)
+                .filter(|path| !Self::is_shared_java(path))
+        } else {
+            None
+        };
+        let Some(ref mut selected_java) = java else {
+            if self.java_auto_download {
+                if self
+                    .jobs
+                    .iter()
+                    .any(|job| !job.finished && matches!(&job.kind, JobKind::Java { .. }))
+                {
+                    self.toast(
+                        "A Java install is already running. Wait for it to finish before starting this server.",
+                        false,
+                    );
+                    return;
+                }
+                self.pending_java_start = Some(id.to_string());
+                self.begin_java_install(desired, Some(id.to_string()));
+                self.toast(
+                    format!(
+                        "Java {desired} is required for {}. Crafthost is reusing or downloading \
+                         it once and will place it in {}. The server will start when that finishes.",
+                        cfg.name,
+                        java_runtime::runtime_root(&cfg.dir).display()
+                    ),
+                    false,
+                );
+                return;
+            }
+            self.toast(
+                format!(
+                    "No Java runtime found in {} or another Crafthost server. Install Java {desired} \
+                     from the header or Settings; Crafthost downloads it once and copies it into \
+                     this server folder.",
+                    java_runtime::runtime_root(&cfg.dir).display()
+                ),
+                true,
+            );
+            return;
+        };
+
+        // The server jar itself says which Java release its classes need. Do
+        // not launch an older runtime into UnsupportedClassVersionError; pick a
+        // compatible installed Java or stop with an actionable message.
+        if let Some(required) = required {
+            let selected = self.java_major(selected_java);
+            if selected.map(|major| major < required).unwrap_or(true) {
+                if self.java_auto_download {
+                    // The jar's own class metadata can require more than the
+                    // selected game minimum. Resolve that major through the
+                    // same managed path instead of borrowing a shared-cache or
+                    // other-server executable for launch.
+                    if self
+                        .jobs
+                        .iter()
+                        .any(|job| !job.finished && matches!(&job.kind, JobKind::Java { .. }))
+                    {
+                        self.toast(
+                            "A Java install is already running. Wait for it to finish before starting this server.",
+                            false,
+                        );
+                        return;
+                    }
+                    self.pending_java_start = Some(id.to_string());
+                    self.begin_java_install(required, Some(id.to_string()));
+                    self.toast(
+                        format!(
+                            "{} needs Java {required}. Crafthost is preparing that runtime in the server folder and will start it when ready.",
+                            cfg.name
+                        ),
+                        false,
+                    );
+                    return;
+                }
+                let compatible = self
+                    .java_list
+                    .iter()
+                    .filter(|install| {
+                        install
+                            .major()
+                            .map(|major| major >= required)
+                            .unwrap_or(false)
+                    })
+                    .min_by_key(|install| install.major().unwrap_or(u32::MAX))
+                    .map(|install| install.path.clone());
+                if let Some(path) = compatible {
+                    if !path.eq_ignore_ascii_case(selected_java) {
+                        // Commit the switch so Settings, the header and the
+                        // launched process all describe the same runtime.
+                        self.adopt_java_path(id, &path);
+                        cfg.java_path = path.clone();
+                        self.toast(
+                            format!(
+                                "Using Java {} for {} (the server jar requires Java {required}).",
+                                self.java_major(&path).unwrap_or(required),
+                                cfg.name
+                            ),
+                            false,
+                        );
+                        *selected_java = path;
+                    }
+                } else {
+                    self.toast(
+                        format!(
+                            "{} needs Java {required}, but no compatible runtime is installed. \
+                             Install Java {required} in Settings.",
+                            cfg.name
+                        ),
+                        true,
+                    );
+                    return;
+                }
+            }
+        }
+
+        if ask_firewall {
+            let skipped = self
+                .firewall_skipped
+                .iter()
+                .any(|path| path.eq_ignore_ascii_case(selected_java));
+            let installed = if skipped {
+                true
+            } else {
+                self.firewall_override
+                    .unwrap_or_else(|| firewall::rule_installed(Path::new(selected_java)))
+            };
+            if !installed {
+                // Ask before Java starts: adding the rule now means Windows will
+                // not show its own prompt once the server begins listening.
+                self.firewall_prompt = Some(FirewallPrompt {
+                    server_id: id.to_string(),
+                    java: selected_java.clone(),
+                });
+                self.ctx.request_repaint();
+                return;
+            }
+        }
+        // The port the process will actually bind is the one on disk.
+        let launch_port = Properties::load(&cfg.dir).port();
+        let runtime = self.runtime(id);
+        match runtime.start(&cfg, selected_java) {
+            Ok(()) => {
+                if let Some(ui) = self.server_ui.get_mut(id) {
+                    ui.restart_at = None;
+                    ui.started_port = Some(launch_port);
+                }
+                if cfg.tunnel_enabled {
+                    self.start_tunnel(id);
+                }
+            }
+            Err(err) => self.toast(err, true),
+        }
+    }
+
+    /// Starts the public relay that was opted into for this server. The tunnel
+    /// follows the server lifecycle: Stop, Kill, a crash, removal and app exit
+    /// all tear it down rather than leaving a public listener behind.
+    pub fn start_tunnel(&mut self, id: &str) {
+        let provider = self
+            .cfg
+            .find(id)
+            .map(|cfg| cfg.tunnel_provider)
+            .unwrap_or_default();
+        match provider {
+            TunnelProvider::Pinggy => self.start_pinggy_tunnel(id),
+            TunnelProvider::Playit => self.start_playit_tunnel(id),
+        }
+    }
+
+    fn start_pinggy_tunnel(&mut self, id: &str) {
+        self.pinggy_warned.remove(id);
+        if let Some(existing) = self.tunnels.get_mut(id) {
+            if existing.is_running() {
+                return;
+            }
+            existing.stop();
+        }
+        self.tunnels.remove(id);
+        if self.tunnel_pending.contains_key(id) {
+            return;
+        }
+        let Some(cfg) = self.cfg.find(id).cloned() else {
+            return;
+        };
+        let port = self
+            .server_ui
+            .get(id)
+            .and_then(|ui| ui.started_port)
+            .unwrap_or_else(|| Properties::load(&cfg.dir).port());
+        let launcher = self.tunnel_launcher.clone();
+        let result: Arc<Mutex<Option<Result<tunnel::Tunnel, String>>>> = Arc::new(Mutex::new(None));
+        let worker_result = result.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = cancelled.clone();
+        self.tunnel_pending
+            .insert(id.to_string(), PendingTunnel { result, cancelled });
+        self.tunnel_errors.remove(id);
+        self.toast(
+            format!("Invite tunnel starting for {} on port {port}.", cfg.name),
+            false,
+        );
+        // Connecting to the relay can take a few seconds; never block a UI
+        // frame on SSH or the network. The worker stores the child here and the
+        // tick polls it (or drops it, stopping the child, if the app exits).
+        std::thread::spawn(move || {
+            let mut started = tunnel::Tunnel::start(port, &launcher);
+            // The pending entry can disappear before SSH finishes connecting
+            // (server deletion is the common case). Cancellation still stops
+            // the child here, even if no UI frame is left to poll its result.
+            if worker_cancelled.load(Ordering::SeqCst) {
+                if let Ok(tunnel) = started.as_mut() {
+                    tunnel.stop();
+                }
+            }
+            if let Ok(mut slot) = worker_result.lock() {
+                *slot = Some(started);
+            }
+        });
+        self.ctx.request_repaint();
+    }
+
+    fn start_playit_tunnel(&mut self, id: &str) {
+        if self.playit_servers.contains_key(id) || self.playit_pending.contains_key(id) {
+            return;
+        }
+        let Some(cfg) = self.cfg.find(id).cloned() else {
+            return;
+        };
+        let kind = match playit::tunnel_kind_for(&cfg.software, cfg.playit_tunnel) {
+            Ok(kind) => kind,
+            Err(error) => {
+                self.tunnel_errors.insert(id.to_string(), error.clone());
+                self.toast(error, true);
+                return;
+            }
+        };
+        if let Err(error) = self.playit.ensure_agent() {
+            self.tunnel_errors.insert(id.to_string(), error.clone());
+            self.toast(error, true);
+            if !self.playit.linked() || !self.playit.agent_installed() {
+                self.playit.begin_setup();
+            }
+            return;
+        }
+        let Some(secret) = self.playit.secret().map(str::to_string) else {
+            return;
+        };
+        let api = self.playit.api.clone();
+        let server_port = self
+            .server_ui
+            .get(id)
+            .and_then(|ui| ui.started_port)
+            .unwrap_or_else(|| Properties::load(&cfg.dir).port());
+        let port = playit::local_port(&cfg, server_port);
+        let result: Arc<Mutex<Option<Result<playit::ServerTunnels, String>>>> =
+            Arc::new(Mutex::new(None));
+        let worker_result = result.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = cancelled.clone();
+        self.playit_pending
+            .insert(id.to_string(), PendingPlayit { result, cancelled });
+        self.tunnel_errors.remove(id);
+        self.toast(
+            format!("playit.gg is preparing the invite tunnel for {}.", cfg.name),
+            false,
+        );
+        let server_id = id.to_string();
+        let server_name = cfg.name.clone();
+        let fallback = cfg.tunnel_fallback;
+        let bedrock =
+            (cfg.playit_bedrock && kind != playit::TunnelKind::RawUdp).then_some(cfg.bedrock_port);
+        std::thread::spawn(move || {
+            let mut outcome = playit::start_server_tunnels_with_bedrock(
+                &api,
+                &secret,
+                &server_id,
+                &server_name,
+                port,
+                kind,
+                fallback,
+                bedrock,
+                &worker_cancelled,
+            );
+            if worker_cancelled.load(Ordering::SeqCst) {
+                if let Ok(tunnels) = outcome.as_ref() {
+                    let ids = tunnels
+                        .primary
+                        .iter()
+                        .chain(tunnels.fallback.iter())
+                        .chain(tunnels.bedrock.iter())
+                        .map(|tunnel| tunnel.id.clone())
+                        .collect::<Vec<_>>();
+                    playit::delete_tunnels(&api, &secret, &ids);
+                }
+                outcome = Err("tunnel setup was cancelled".to_string());
+            }
+            if let Ok(mut slot) = worker_result.lock() {
+                *slot = Some(outcome);
+            }
+        });
+        self.ctx.request_repaint();
+    }
+
+    pub fn stop_tunnel(&mut self, id: &str) {
+        self.stop_pinggy_tunnel(id);
+        self.stop_playit_tunnel(id);
+    }
+
+    fn stop_pinggy_tunnel(&mut self, id: &str) {
+        self.pinggy_warned.remove(id);
+        if let Some(pending) = self.tunnel_pending.get(id) {
+            pending.cancelled.store(true, Ordering::SeqCst);
+        }
+        if let Some(mut tunnel) = self.tunnels.remove(id) {
+            tunnel.stop();
+        }
+    }
+
+    fn stop_playit_tunnel(&mut self, id: &str) {
+        let mut ids = Vec::new();
+        if let Some(pending) = self.playit_pending.remove(id) {
+            pending.cancelled.store(true, Ordering::SeqCst);
+            if let Ok(mut slot) = pending.result.lock() {
+                if let Some(Ok(tunnels)) = slot.take() {
+                    ids.extend(tunnels.primary.iter().map(|tunnel| tunnel.id.clone()));
+                    ids.extend(tunnels.fallback.iter().map(|tunnel| tunnel.id.clone()));
+                    ids.extend(tunnels.bedrock.iter().map(|tunnel| tunnel.id.clone()));
+                }
+            }
+        }
+        if let Some(server) = self.playit_servers.remove(id) {
+            ids.extend(server.primary.iter().map(|tunnel| tunnel.id.clone()));
+            ids.extend(server.fallback.iter().map(|tunnel| tunnel.id.clone()));
+            ids.extend(server.bedrock.iter().map(|tunnel| tunnel.id.clone()));
+        }
+        self.delete_playit_ids(&ids);
+        if self.playit_servers.is_empty() && self.playit_pending.is_empty() {
+            self.playit.stop_agent();
+        }
+    }
+
+    fn delete_playit_ids(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(secret) = self.playit.secret().map(str::to_string) {
+            let api = self.playit.api.clone();
+            let ids = ids.to_vec();
+            std::thread::spawn(move || playit::delete_tunnels(&api, &secret, &ids));
+        }
+    }
+
+    pub fn tunnel_address(&self, id: &str) -> Option<String> {
+        if let Some(server) = self.playit_servers.get(id) {
+            return server.primary.as_ref().map(|tunnel| tunnel.address.clone());
+        }
+        self.tunnels
+            .get(id)
+            .and_then(|tunnel| tunnel.public_address())
+    }
+
+    /// After a claim finishes while servers are already running, start the
+    /// invite tunnels that were waiting for the account link.
+    fn start_waiting_playit_tunnels(&mut self) {
+        let waiting: Vec<String> = self
+            .cfg
+            .servers
+            .iter()
+            .filter(|cfg| {
+                cfg.tunnel_enabled
+                    && cfg.tunnel_provider == TunnelProvider::Playit
+                    && self.status_of(&cfg.id).is_active()
+                    && !self.playit_servers.contains_key(&cfg.id)
+                    && !self.playit_pending.contains_key(&cfg.id)
+            })
+            .map(|cfg| cfg.id.clone())
+            .collect();
+        for id in waiting {
+            self.start_playit_tunnel(&id);
+        }
+    }
+
+    pub fn set_tunnel_enabled(&mut self, id: &str, enabled: bool) {
+        let provider = {
+            let Some(cfg) = self.cfg.find_mut(id) else {
+                return;
+            };
+            if cfg.tunnel_enabled == enabled {
+                return;
+            }
+            cfg.tunnel_enabled = enabled;
+            cfg.tunnel_provider
+        };
+        self.cfg.save();
+        if enabled {
+            if self.status_of(id).is_active() {
+                self.start_tunnel(id);
+            } else {
+                self.toast("Invite tunnel will start with the server.", false);
+            }
+            if provider == TunnelProvider::Playit && !self.playit.linked() {
+                self.playit.begin_setup();
+            }
+        } else {
+            self.stop_tunnel(id);
+            self.toast("Invite tunnel stopped.", false);
+        }
+    }
+
+    pub fn set_tunnel_provider(&mut self, id: &str, provider: TunnelProvider) {
+        let enabled = {
+            let Some(cfg) = self.cfg.find_mut(id) else {
+                return;
+            };
+            if cfg.tunnel_provider == provider {
+                return;
+            }
+            let enabled = cfg.tunnel_enabled;
+            cfg.tunnel_provider = provider;
+            enabled
+        };
+        self.cfg.save();
+        self.tunnel_errors.remove(id);
+        self.stop_tunnel(id);
+        if enabled {
+            if provider == TunnelProvider::Playit && !self.playit.linked() {
+                self.playit.begin_setup();
+            } else if self.status_of(id).is_active() {
+                self.start_tunnel(id);
+            }
+        }
+        self.toast(
+            format!("Invite tunnel provider set to {}.", provider.label()),
+            false,
+        );
+    }
+
+    pub fn set_tunnel_fallback(&mut self, id: &str, fallback: bool) {
+        let restart = {
+            let Some(cfg) = self.cfg.find_mut(id) else {
+                return;
+            };
+            if cfg.tunnel_fallback == fallback {
+                return;
+            }
+            cfg.tunnel_fallback = fallback;
+            cfg.tunnel_enabled && cfg.tunnel_provider == TunnelProvider::Playit
+        };
+        self.cfg.save();
+        if restart {
+            self.stop_tunnel(id);
+            if self.status_of(id).is_active() {
+                self.start_tunnel(id);
+            }
+        }
+    }
+
+    /// Switch a playit server between the free Minecraft Java tunnel and the
+    /// explicit raw TCP opt-in. This is deliberately separate from the
+    /// provider switch: a free-account paywall on raw TCP can recover by
+    /// choosing the Java tunnel without leaving playit.gg.
+    pub fn set_playit_tunnel(&mut self, id: &str, tunnel: crate::model::PlayitTunnel) {
+        let restart = {
+            let Some(cfg) = self.cfg.find_mut(id) else {
+                return;
+            };
+            if cfg.playit_tunnel == tunnel {
+                return;
+            }
+            cfg.playit_tunnel = tunnel;
+            cfg.tunnel_enabled && cfg.tunnel_provider == TunnelProvider::Playit
+        };
+        self.cfg.save();
+        self.tunnel_errors.remove(id);
+        if restart {
+            self.stop_tunnel(id);
+            if self.status_of(id).is_active() {
+                self.start_tunnel(id);
+            }
+        }
+    }
+
+    /// Change the local UDP port used by the explicit raw-udp tunnel. This is
+    /// separate from the Minecraft server port and only restarts an active
+    /// playit tunnel, never the Minecraft process.
+    pub fn set_bedrock_port(&mut self, id: &str, port: u16) {
+        let restart = {
+            let Some(cfg) = self.cfg.find_mut(id) else {
+                return;
+            };
+            if cfg.bedrock_port == port {
+                return;
+            }
+            cfg.bedrock_port = port;
+            (cfg.playit_tunnel == crate::model::PlayitTunnel::RawUdp || cfg.playit_bedrock)
+                && cfg.tunnel_enabled
+                && cfg.tunnel_provider == TunnelProvider::Playit
+        };
+        self.cfg.save();
+        if restart {
+            self.stop_tunnel(id);
+            if self.status_of(id).is_active() {
+                self.start_tunnel(id);
+            }
+        }
+    }
+
+    /// Toggle the optional raw UDP Bedrock companion. The Java primary stays
+    /// untouched; only an active playit tunnel is restarted to add/remove the
+    /// companion.
+    pub fn set_playit_bedrock(&mut self, id: &str, enabled: bool) {
+        let restart = {
+            let Some(cfg) = self.cfg.find_mut(id) else {
+                return;
+            };
+            if cfg.playit_bedrock == enabled {
+                return;
+            }
+            cfg.playit_bedrock = enabled;
+            cfg.tunnel_enabled && cfg.tunnel_provider == TunnelProvider::Playit
+        };
+        self.cfg.save();
+        self.tunnel_errors.remove(id);
+        if restart {
+            self.stop_tunnel(id);
+            if self.status_of(id).is_active() {
+                self.start_tunnel(id);
+            }
+        }
+    }
+
+    /// Account recovery: cancel in-flight playit work, delete the old account's
+    /// tunnels while its secret is still usable, then forget the DPAPI secret
+    /// and installed agent and start a fresh claim. The old setup worker is
+    /// invalidated by the setup generation and cannot save its secret later.
+    pub fn relink_playit(&mut self) {
+        self.playit.cancel_setup();
+        let mut ids = Vec::new();
+        let pending: Vec<(String, PendingPlayit)> = self.playit_pending.drain().collect();
+        for (id, pending) in pending {
+            pending.cancelled.store(true, Ordering::SeqCst);
+            self.tunnel_errors.remove(&id);
+            if let Ok(mut slot) = pending.result.lock() {
+                if let Some(Ok(tunnels)) = slot.take() {
+                    ids.extend(tunnels.primary.iter().map(|tunnel| tunnel.id.clone()));
+                    ids.extend(tunnels.fallback.iter().map(|tunnel| tunnel.id.clone()));
+                    ids.extend(tunnels.bedrock.iter().map(|tunnel| tunnel.id.clone()));
+                }
+            }
+        }
+        for server in self.playit_servers.values() {
+            ids.extend(server.primary.iter().map(|tunnel| tunnel.id.clone()));
+            ids.extend(server.fallback.iter().map(|tunnel| tunnel.id.clone()));
+            ids.extend(server.bedrock.iter().map(|tunnel| tunnel.id.clone()));
+        }
+        let server_ids: Vec<String> = self.playit_servers.keys().cloned().collect();
+        self.playit_servers.clear();
+        for id in server_ids {
+            self.tunnel_errors.remove(&id);
+        }
+        self.delete_playit_ids(&ids);
+        self.playit.unlink();
+        self.playit.clear_tunnel_registry();
+        self.playit.begin_setup();
+    }
+
+    pub fn pinggy_expiry(&self, id: &str) -> Option<Duration> {
+        let cfg = self.cfg.find(id)?;
+        if cfg.tunnel_provider != TunnelProvider::Pinggy {
+            return None;
+        }
+        self.tunnels
+            .get(id)
+            .and_then(tunnel::Tunnel::expiry_warning)
+    }
+
+    pub fn stop_server(&mut self, id: &str) {
+        self.stop_tunnel(id);
+        if self.pending_java_start.as_deref() == Some(id) {
+            self.pending_java_start = None;
+        }
+        // An explicit Stop cancels any pending (re)start.
+        if let Some(ui) = self.server_ui.get_mut(id) {
+            ui.restart_at = None;
+        }
+        if let Some(runtime) = self.runtimes.get(id) {
+            runtime.stop();
+        }
+    }
+
+    pub fn kill_server(&mut self, id: &str) {
+        self.stop_tunnel(id);
+        if let Some(runtime) = self.runtimes.get(id) {
+            runtime.kill();
+            // A crash seen before the Kill must not schedule a relaunch later.
+            runtime.forget_crash();
+        }
+        if let Some(ui) = self.server_ui.get_mut(id) {
+            ui.restart_at = None;
+        }
+    }
+
+    pub fn restart_server(&mut self, id: &str) -> schedule::RestartResult {
+        self.restart_server_checked(id, false)
+    }
+
+    fn restart_server_checked(&mut self, id: &str, scheduled: bool) -> schedule::RestartResult {
+        let shown = self.status_of(id);
+        let allowed = if scheduled {
+            // A scheduled restart must observe Running twice: once when the
+            // scheduler snapshots statuses and once against the authoritative
+            // runtime immediately before the stop. Starting/Stopping is not a
+            // running server for this action.
+            shown == Status::Running && self.live_status_of(id) == Status::Running
+        } else {
+            shown.is_active()
+        };
+        if !allowed {
+            // Nothing to restart: a stopped server is started with Start, not
+            // silently launched by a Restart action.
+            return schedule::RestartResult::AbortedNotRunning;
+        }
+        // Restart must launch the same settings Start would, pending edits included.
+        self.commit_settings_draft(id);
+        let result = match self.runtimes.get(id) {
+            Some(runtime) => runtime.stop(),
+            None => StopOutcome::Failed("the server runtime is unavailable".to_string()),
+        };
+        match result {
+            StopOutcome::Sent => {
+                if let Some(ui) = self.server_ui.get_mut(id) {
+                    ui.restart_at = Some(self.now + 6.0);
+                }
+                self.toast(
+                    "Server is stopping — it will start again automatically.",
+                    false,
+                );
+                schedule::RestartResult::Completed
+            }
+            StopOutcome::NotRunning => schedule::RestartResult::AbortedNotRunning,
+            StopOutcome::Failed(error) => {
+                self.toast(format!("Restart failed: {error}"), true);
+                schedule::RestartResult::Failed(error)
+            }
+        }
+    }
+
+    /// Pro mode as the user currently sees it: selected in the saved config or
+    /// in the unsaved Settings draft. Jar-replacing actions must use this, not
+    /// the saved flag alone, so toggling Pro on cannot be bypassed before Save.
+    pub(crate) fn pro_mode_in_effect(&self, id: &str) -> bool {
+        self.cfg.find(id).is_some_and(|cfg| cfg.pro_mode)
+            || self
+                .server_ui
+                .get(id)
+                .and_then(|state| state.draft.as_ref())
+                .is_some_and(|draft| draft.pro_mode)
+    }
+
+    /// Commits pending settings edits so Start and Restart launch what is shown.
+    fn commit_settings_draft(&mut self, id: &str) {
+        if let Some(draft) = self.server_ui.get(id).and_then(|u| u.draft.clone()) {
+            let Some(stored) = self.cfg.find(id).cloned() else {
+                return;
+            };
+            let draft = normalized_runtime_edit(&stored, draft);
+            if stored != draft {
+                if let Some(target) = self.cfg.find_mut(id) {
+                    *target = draft;
+                }
+                if let Err(error) = self.cfg.try_save() {
+                    self.toast(
+                        format!(
+                            "The settings were applied for this session but could not be saved: \
+                             {error}. Check that {} is writable before relying on them next launch.",
+                            crate::model::data_dir().display()
+                        ),
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn send_command(&mut self, id: &str, command: &str) {
+        let Some(runtime) = self.runtimes.get(id) else {
+            return;
+        };
+        runtime.send(command);
+    }
+
+    /// Appends the recent tail of the server's own `logs/latest.log` to the
+    /// console. Minecraft writes that file even while Crafthost is closed, so
+    /// this recovers output from before the current app session (and from a
+    /// crash that happened before the panel saw it).
+    pub fn load_console_history(&mut self, id: &str) {
+        let Some(dir) = self.cfg.find(id).map(|cfg| cfg.dir.clone()) else {
+            return;
+        };
+        let path = dir.join("logs").join("latest.log");
+        let streaming = self.status_of(id).is_active();
+        let lines = match runtime::read_log_tail(&path, runtime::LOG_TAIL_LINES, streaming) {
+            Ok(lines) => lines,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.toast(
+                    "No logs/latest.log yet — start the server once to create it.",
+                    false,
+                );
+                return;
+            }
+            Err(error) => {
+                self.toast(format!("Could not read logs/latest.log: {error}"), true);
+                return;
+            }
+        };
+        if lines.is_empty() {
+            // A live server can leave only an unterminated line in the file;
+            // that line is deliberately skipped until the next load.
+            let has_bytes = fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false);
+            if streaming && has_bytes {
+                self.toast(WAITING_FOR_LIVE_LOG, false);
+            } else {
+                self.toast("logs/latest.log is empty.", false);
+            }
+            return;
+        }
+        let previous = self
+            .server_ui
+            .entry(id.to_string())
+            .or_default()
+            .loaded_log_tail
+            .clone();
+        let previous_seq = self.server_ui.get(id).and_then(|ui| ui.loaded_log_seq);
+        let console: Vec<String> = self
+            .runtime(id)
+            .cache
+            .logs
+            .iter()
+            .map(|line| line.text.clone())
+            .collect();
+        // A file that no longer overlaps the consumed tail was rotated or
+        // truncated. Live lines delivered before this load may belong to the
+        // old file, and matching them against the new one can import a line
+        // the new run is about to deliver. Only output delivered since the
+        // previous load may anchor a replaced file.
+        let rotated =
+            !previous.is_empty() && Self::new_history_lines(&previous, &lines).len() == lines.len();
+        // Only real server output can anchor the file. The app's own notices
+        // and command echoes are not in latest.log and would split the live
+        // frontier if they were matched as if they were.
+        let live_console: Vec<String> = self
+            .runtime(id)
+            .cache
+            .logs
+            .iter()
+            .filter(|line| {
+                !line.history
+                    && !matches!(line.kind, LogKind::System | LogKind::Command)
+                    && (!rotated || previous_seq.map_or(true, |seq| line.seq > seq))
+            })
+            .map(|line| line.text.clone())
+            .collect();
+        let load = Self::history_load(&previous, &lines, &console, &live_console, streaming);
+        let count = load.lines.len();
+        if count > 0 {
+            self.runtime(id).import_log("logs/latest.log", &load.lines);
+        }
+        let loaded_seq = self.runtime(id).last_log_seq();
+        if let Some(ui) = self.server_ui.get_mut(id) {
+            ui.loaded_log_tail = load.consumed;
+            ui.loaded_log_seq = Some(loaded_seq);
+        }
+        if count == 0 {
+            if load.waiting {
+                self.toast(WAITING_FOR_LIVE_LOG, false);
+            } else {
+                self.toast("No new lines in logs/latest.log.", false);
+            }
+            return;
+        }
+        self.toast(
+            format!(
+                "Loaded {count} new line{} from logs/latest.log.",
+                if count == 1 { "" } else { "s" }
+            ),
+            false,
+        );
+    }
+
+    /// Forgets what was imported so the next load starts from the whole tail
+    /// again. Only clearing the console resets it: a log that disappears and
+    /// is recreated must keep the old memory, otherwise the live block already
+    /// shown below an appended older block could be imported a second time.
+    pub(crate) fn reset_loaded_history(&mut self, id: &str) {
+        if let Some(ui) = self.server_ui.get_mut(id) {
+            ui.loaded_log_tail.clear();
+            ui.loaded_log_seq = None;
+        }
+    }
+
+    /// The part of `current` that follows the tail already loaded from
+    /// `previous`. The largest suffix/prefix overlap handles a log that merely
+    /// grew; a rotated or unrelated file has no overlap and loads from the
+    /// start. Matching the largest overlap keeps repeated identical lines from
+    /// being appended twice.
+    fn new_history_lines<'a>(previous: &[String], current: &'a [String]) -> &'a [String] {
+        let max = previous.len().min(current.len());
+        let overlap = (1..=max)
+            .rev()
+            .find(|&count| previous[previous.len() - count..] == current[..count])
+            .unwrap_or(0);
+        &current[overlap..]
+    }
+
+    /// Decides what a load should append. The previous import removes lines
+    /// already handled; matching against the whole current tail, not just the
+    /// post-overlap suffix, keeps a visible line that predates that suffix as
+    /// the live anchor. Only live console lines (not appended history blocks)
+    /// define the frontier, and the frontier is the newest file line that
+    /// occurrence matching can account for, so a repeated line never reaches
+    /// past an in-flight copy. While streaming, nothing newer than the frontier
+    /// is imported: those lines are still in flight and the live reader will
+    /// deliver them.
+    fn history_load(
+        previous: &[String],
+        current: &[String],
+        console: &[String],
+        live_console: &[String],
+        streaming: bool,
+    ) -> HistoryLoad {
+        let new_lines = Self::new_history_lines(previous, current);
+        let start = current.len() - new_lines.len();
+        let visible = Self::console_matches(current, console);
+        // The frontier uses the same one-for-one occurrence matching as
+        // visibility, so an older visible copy of a repeated line cannot
+        // vouch for a newer copy that is still in flight. Only live console
+        // lines are considered, so appended history cannot move it backwards.
+        let live_visible = Self::console_matches(current, live_console);
+        let frontier = live_visible.iter().rposition(|&shown| shown);
+        let mut imported = vec![false; current.len()];
+        let mut lines = Vec::new();
+        if !streaming {
+            for (index, line) in current.iter().enumerate().skip(start) {
+                if !visible[index] {
+                    imported[index] = true;
+                    lines.push(line.clone());
+                }
+            }
+        } else if let Some(frontier) = frontier {
+            for (index, line) in current.iter().enumerate().take(frontier).skip(start) {
+                if !visible[index] {
+                    imported[index] = true;
+                    lines.push(line.clone());
+                }
+            }
+        }
+        // Persist only a prefix that is unambiguously accounted for: retained
+        // by the previous import, imported now, or a visible line whose text is
+        // unique in the file. A repeated line may be an older on-screen copy
+        // while the newer copy is still in flight, so consuming it here could
+        // permanently lose it if the live reader never delivers it. A repeated
+        // visible line stays out of the consumed prefix and is re-evaluated on
+        // the next load; the count matching keeps it from being duplicated.
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for line in current {
+            *counts.entry(line.as_str()).or_default() += 1;
+        }
+        let mut consumed_len = 0;
+        for (index, line) in current.iter().enumerate() {
+            let unambiguous_visible = visible[index] && counts[line.as_str()] == 1;
+            if index < start || imported[index] || unambiguous_visible {
+                consumed_len = index + 1;
+            } else {
+                break;
+            }
+        }
+        // With no live anchor (for example, right after Clear), importing the
+        // whole tail could duplicate the newest lines when they stream in. The
+        // previous consumed prefix is retained until a live line anchors the
+        // file again or the server stops.
+        let consumed = if streaming {
+            if frontier.is_some() {
+                current[..consumed_len].to_vec()
+            } else {
+                previous.to_vec()
+            }
+        } else {
+            current.to_vec()
+        };
+        HistoryLoad {
+            lines,
+            consumed,
+            waiting: streaming && frontier.is_none(),
+        }
+    }
+
+    /// Marks the candidate occurrences the console already shows, oldest first,
+    /// and returns the flags. Each console occurrence accounts for one candidate
+    /// occurrence, independent of the order the two blocks appear in: live
+    /// output sits above appended history, so an ordered cursor would let an
+    /// old imported block hide newer live lines. Oldest-first is deliberate:
+    /// with repeated identical lines, it leaves a newer occurrence unmatched
+    /// rather than treating an in-flight copy as the one already on screen.
+    /// System lines that are not in the file find no match.
+    fn console_matches(candidate: &[String], console: &[String]) -> Vec<bool> {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for line in console {
+            *counts.entry(line.as_str()).or_default() += 1;
+        }
+        let mut visible = vec![false; candidate.len()];
+        for (index, line) in candidate.iter().enumerate() {
+            let Some(count) = counts.get_mut(line.as_str()) else {
+                continue;
+            };
+            if *count > 0 {
+                *count -= 1;
+                visible[index] = true;
+            }
+        }
+        visible
+    }
+
+    /// Any restore job currently touching this server's folder. Keyed by the
+    /// canonical directory, so a second config for the same folder cannot race.
+    pub fn restore_in_flight(&self, id: &str) -> bool {
+        let Some(dir) = self.dir_key(id) else {
+            return false;
+        };
+        self.jobs.iter().any(|job| {
+            !job.finished && matches!(&job.kind, JobKind::Restore { .. }) && job_in_dir(job, &dir)
+        })
+    }
+
+    /// Any background job currently touching this server's folder. The scope is
+    /// captured when the job starts, so it still applies if the config that
+    /// started the job is removed while the job runs.
+    pub fn job_in_flight(&self, id: &str) -> bool {
+        let Some(dir) = self.dir_key(id) else {
+            return false;
+        };
+        self.jobs
+            .iter()
+            .any(|job| !job.finished && job_in_dir(job, &dir))
+    }
+
+    /// Whether this job belongs to the selected server or to another config for
+    /// the same folder. The panel shows such jobs so a duplicate import still
+    /// names the restore that is busy.
+    fn job_touches_dir(&self, job: &Job, id: &str) -> bool {
+        if job.server.as_deref() == Some(id) {
+            return true;
+        }
+        let Some(dir) = self.dir_key(id) else {
+            return false;
+        };
+        job_in_dir(job, &dir)
+    }
+
+    /// Closing mid-swap would strand a half-renamed world, so the window stays
+    /// open until every restore or migration job has finished.
+    pub fn can_close(&self) -> bool {
+        self.tunnel_pending.is_empty()
+            && self.playit_pending.is_empty()
+            && !self.playit.setup.active
+            && self.update.download.is_none()
+            && self.update.stop_deadline.is_none()
+            && !self.jobs.iter().any(|job| {
+                !job.finished
+                    && matches!(
+                        &job.kind,
+                        JobKind::Restore { .. }
+                            | JobKind::Migration { .. }
+                            | JobKind::LoaderCreate { .. }
+                            | JobKind::SoftwareCreate { .. }
+                            | JobKind::DirectCreate { .. }
+                            | JobKind::Java { .. }
+                            | JobKind::ServerDownload { initial: true, .. }
+                    )
+            })
+    }
+
+    /// Re-checks the stopped state and starts a background restore. Returns
+    /// false when the request was refused.
+    pub fn request_restore(&mut self, id: &str, path: PathBuf) -> bool {
+        let Some(cfg) = self.cfg.find(id).cloned() else {
+            return false;
+        };
+        if self.live_status_of(id).is_active() {
+            self.toast("Stop the server before restoring a backup.", true);
+            return false;
+        }
+        if self.restore_in_flight(id) {
+            self.toast("A restore is already running for this server.", true);
+            return false;
+        }
+        if self.job_in_flight(id) {
+            self.toast(
+                "Wait for the running background job to finish before restoring.",
+                true,
+            );
+            return false;
+        }
+        let archive_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "backup".to_string());
+        let label = format!("Restoring {}", cfg.name);
+        let dir = cfg.dir;
+        if let Some(state) = self.server_ui.get_mut(id) {
+            // A timed restart must not start a JVM while the world is swapped.
+            state.restart_at = None;
+        }
+        self.spawn_job(
+            label,
+            Some(id.to_string()),
+            Some(dir.clone()),
+            JobKind::Restore {
+                server_id: id.to_string(),
+                archive_name,
+            },
+            Box::new(move |progress| {
+                let report = backup::restore_with_progress(&dir, &path, progress)
+                    .map_err(|err| format!("{err:#}"))?;
+                let detail = if report.worlds.is_empty() {
+                    "configuration files".to_string()
+                } else {
+                    report.worlds.join(", ")
+                };
+                progress(1.0, &detail);
+                Ok(())
+            }),
+        );
+        true
+    }
+
+    pub fn refresh_backups(&mut self, id: &str) {
+        let Some(cfg) = self.cfg.find(id) else { return };
+        let list = backup::list(&cfg.dir);
+        let ui = self.server_ui.entry(id.to_string()).or_default();
+        ui.backups = list;
+        ui.backups_at = Some(Instant::now());
+    }
+
+    pub fn spawn_job(
+        &mut self,
+        label: impl Into<String>,
+        server: Option<String>,
+        dir: Option<PathBuf>,
+        kind: JobKind,
+        work: Box<dyn FnOnce(&mut dyn FnMut(f32, &str)) -> Result<(), String> + Send>,
+    ) -> Arc<Mutex<JobProgress>> {
+        let progress = Arc::new(Mutex::new(JobProgress {
+            fraction: 0.0,
+            message: "Starting".to_string(),
+            done: false,
+            error: None,
+        }));
+        let cancel = match &kind {
+            JobKind::ServerDownload {
+                cancel: Some(cancel),
+                ..
+            } => cancel.clone(),
+            JobKind::Java { cancel, .. }
+            | JobKind::LoaderCreate { cancel, .. }
+            | JobKind::SoftwareCreate { cancel, .. }
+            | JobKind::DirectCreate { cancel, .. }
+            | JobKind::CatalogInstall { cancel, .. }
+            | JobKind::Multiworld { cancel, .. } => cancel.clone(),
+            _ => Arc::new(AtomicBool::new(false)),
+        };
+        let for_finish = progress.clone();
+        let worker = std::thread::spawn(move || run_job(for_finish, work));
+
+        self.jobs.push(Job {
+            label: label.into(),
+            server,
+            dir: dir.map(|dir| canonical_dir(&dir)),
+            progress: progress.clone(),
+            kind,
+            finished: false,
+            cancel,
+            worker: Some(worker),
+        });
+        // Show the new progress row now instead of waiting for the next click.
+        self.ctx.request_repaint();
+        progress
+    }
+
+    /// Copies a validated plugin/mod plan on the existing background-job
+    /// thread. The callers have already applied the running-server and
+    /// folder-job guards; this method only owns the copy and its completion.
+    pub(crate) fn start_file_install(&mut self, server_id: &str, plan: files::InstallPlan) {
+        let Some(cfg) = self.cfg.find(server_id).cloned() else {
+            return;
+        };
+        let name = plan.file_name();
+        let label = format!("Installing {name} into {}", plan.destination_kind.folder());
+        let kind = JobKind::InstallFile {
+            server_id: server_id.to_string(),
+            relative: plan.relative.clone(),
+            source: plan.source.clone(),
+        };
+        self.spawn_job(
+            label,
+            Some(server_id.to_string()),
+            Some(cfg.dir),
+            kind,
+            Box::new(move |progress| {
+                files::copy_install(&plan, progress).map_err(|error| error.to_string())
+            }),
+        );
+    }
+
+    /// Downloads a Modrinth file to an isolated temp folder, verifies that it
+    /// is a real JAR, then hands it to the existing safe install plan/copy. The
+    /// caller owns the running-server and folder-job guards, exactly like the
+    /// manual install path.
+    pub(crate) fn start_catalog_install(
+        &mut self,
+        server_id: &str,
+        request: catalog::InstallRequest,
+    ) {
+        if request.size > files::MAX_INSTALL_BYTES {
+            self.toast(
+                format!(
+                    "That {} is larger than the {} MiB install limit.",
+                    request.project,
+                    files::MAX_INSTALL_BYTES / (1024 * 1024)
+                ),
+                true,
+            );
+            return;
+        }
+        let Some(cfg) = self.cfg.find(server_id).cloned() else {
+            return;
+        };
+        let file_name = match files::sanitize_install_name(&request.file_name) {
+            Ok(name) => name,
+            Err(error) => {
+                self.toast(error.to_string(), true);
+                return;
+            }
+        };
+        if !file_name.to_ascii_lowercase().ends_with(".jar") {
+            self.toast("Modrinth files must be plugin or mod JARs.", true);
+            return;
+        }
+        let relative = match files::destination_relative(request.destination, &file_name) {
+            Ok(relative) => relative,
+            Err(error) => {
+                self.toast(error.to_string(), true);
+                return;
+            }
+        };
+        let project = request.project.clone();
+        let label = format!("Installing {project} from Modrinth");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let kind = JobKind::CatalogInstall {
+            server_id: server_id.to_string(),
+            relative,
+            project,
+            cancel: cancel.clone(),
+        };
+        self.spawn_job(
+            label,
+            Some(server_id.to_string()),
+            Some(cfg.dir.clone()),
+            kind,
+            Box::new(move |progress| {
+                let temp = CatalogTempDir::new()?;
+                let source = temp.path.join(&file_name);
+                progress(0.01, "Downloading from Modrinth");
+                minecraft::download_to_limited_cancellable(
+                    &request.url,
+                    &source,
+                    Some(files::MAX_INSTALL_BYTES),
+                    &worker_cancel,
+                    &mut |fraction, note| progress(0.02 + fraction * 0.78, note),
+                )
+                .map_err(|error| format!("{error:#}"))?;
+                if !catalog::is_jar_archive(&source) {
+                    return Err("Modrinth did not return a valid plugin/mod JAR.".to_string());
+                }
+                let plan =
+                    files::plan_install(&cfg.dir, &source, request.destination, request.overwrite)
+                        .map_err(|error| error.to_string())?;
+                progress(0.82, "Installing into the server folder");
+                files::copy_install(&plan, &mut |fraction, note| {
+                    progress(0.82 + fraction * 0.18, note)
+                })
+                .map_err(|error| error.to_string())?;
+                Ok(())
+            }),
+        );
+    }
+
+    pub fn download_server_version(
+        &mut self,
+        server_id: &str,
+        entry: VersionEntry,
+        software: String,
+        initial: bool,
+        created_dir: bool,
+        geyser_port: Option<u16>,
+        experimental: bool,
+    ) {
+        let version = entry.id.clone();
+        self.start_download(
+            server_id,
+            version,
+            Some(entry),
+            software,
+            initial,
+            created_dir,
+            geyser_port,
+            experimental,
+        );
+    }
+
+    pub fn download_paper_version(
+        &mut self,
+        server_id: &str,
+        version: String,
+        initial: bool,
+        created_dir: bool,
+        geyser_port: Option<u16>,
+        experimental: bool,
+    ) {
+        self.start_download(
+            server_id,
+            version,
+            None,
+            minecraft::SOFTWARE_PAPER.to_string(),
+            initial,
+            created_dir,
+            geyser_port,
+            experimental,
+        );
+    }
+
+    /// Downloads a version by id, fetching Mojang's list inside the job when the
+    /// panel has not loaded it yet (an imported server needs this).
+    pub fn download_version(&mut self, server_id: &str, version: String) {
+        let software = self
+            .cfg
+            .find(server_id)
+            .map(|cfg| cfg.software.clone())
+            .unwrap_or_else(|| minecraft::SOFTWARE_VANILLA.to_string());
+        self.start_download(
+            server_id, version, None, software, false, false, None, false,
+        );
+    }
+
+    fn start_download(
+        &mut self,
+        server_id: &str,
+        version: String,
+        entry: Option<VersionEntry>,
+        software: String,
+        initial: bool,
+        created_dir: bool,
+        geyser_port: Option<u16>,
+        experimental: bool,
+    ) {
+        self.action_error = None;
+        if self.job_in_flight(server_id) {
+            self.toast(
+                "A background job is already running for this server. Wait for it to finish.",
+                true,
+            );
+            return;
+        }
+        if self.status_of(server_id).is_active() {
+            self.toast("Stop the server before replacing its jar.", true);
+            return;
+        }
+        let Some(cfg) = self.cfg.find(server_id).cloned() else {
+            self.toast(
+                "That server is no longer in the list. Reopen this window and try again.",
+                true,
+            );
+            return;
+        };
+        if self.pro_mode_in_effect(server_id) {
+            self.toast(
+                "Pro mode keeps this server's jar and launch under your control. Turn Pro mode off before Crafthost downloads or replaces a jar.",
+                true,
+            );
+            return;
+        }
+        let dir = cfg.dir.clone();
+        let paper = software == minecraft::SOFTWARE_PAPER;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let label = if paper {
+            format!("Downloading Paper {version}")
+        } else {
+            format!("Downloading Minecraft {version}")
+        };
+        let kind = JobKind::ServerDownload {
+            server_id: server_id.to_string(),
+            version: version.clone(),
+            software: software.clone(),
+            initial,
+            created_dir,
+            geyser_port,
+            cancel: Some(cancel),
+        };
+        let sources = self.software_sources.clone();
+        self.spawn_job(
+            label,
+            Some(server_id.to_string()),
+            Some(dir.clone()),
+            kind,
+            Box::new(move |progress| {
+                let cancel = Some(worker_cancel.as_ref());
+                if paper {
+                    let artifact = software::fetch_artifact(
+                        ServerFlavor::Paper,
+                        &version,
+                        &sources,
+                        experimental,
+                    )
+                    .map_err(|e| format!("{e:#}"))?;
+                    software::download_artifact(
+                        &artifact,
+                        &dir.join("server.jar"),
+                        worker_cancel.as_ref(),
+                        progress,
+                    )
+                    .map_err(|e| format!("{e:#}"))?;
+                } else {
+                    let entry = match entry {
+                        Some(entry) => entry,
+                        None => {
+                            progress(0.01, "Reading Mojang's version list");
+                            let versions =
+                                minecraft::fetch_versions().map_err(|e| format!("{e:#}"))?;
+                            versions
+                                .into_iter()
+                                .find(|candidate| candidate.id == version)
+                                .ok_or_else(|| {
+                                    format!("Minecraft {version} is not in Mojang's version list")
+                                })?
+                        }
+                    };
+                    let target = dir.join("server.jar");
+                    minecraft::download_server_to_cancellable(&entry, &target, cancel, progress)
+                        .map(|_| ())
+                        .map_err(|e| format!("{e:#}"))?;
+                }
+                if let Some(port) = geyser_port {
+                    let flavor = ServerFlavor::from_software(&software)
+                        .ok_or_else(|| format!("unsupported software {software}"))?;
+                    software::install_geyser(
+                        &dir,
+                        flavor,
+                        &version,
+                        port,
+                        &sources,
+                        worker_cancel.as_ref(),
+                        progress,
+                    )
+                    .map_err(|error| format!("{error:#}"))?;
+                }
+                Ok(())
+            }),
+        );
+    }
+
+    pub fn create_backup(&mut self, id: &str) {
+        let keep = self.cfg.schedules(id).backup.retention.max(1);
+        let _ = self.start_backup(id, false, keep);
+    }
+
+    /// The only write path for scheduling policy. Backups and Settings both
+    /// pass a complete schedule through this setter; no UI module writes config
+    /// directly and no Settings draft owns a copy that could roll it back.
+    pub fn save_runtime_config(&mut self, id: &str, cfg: &ServerConfig) {
+        if let Some(target) = self.cfg.find_mut(id) {
+            let stored = target.clone();
+            *target = normalized_runtime_edit(&stored, cfg.clone());
+            self.cfg.save();
+        }
+    }
+
+    fn remove_server_config(&mut self, id: &str) -> Result<(), String> {
+        let previous = self.cfg.clone();
+        self.cfg.servers.retain(|server| server.id != id);
+        self.cfg.schedules.remove(id);
+        if let Err(error) = self.cfg.try_save() {
+            self.cfg = previous;
+            return Err(format!(
+                "could not save the server list, so nothing was deleted: {error}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Removes a server. `keep_files` is the soft path: the runtime, tunnel and
+    /// app entry are removed, but the folder, external backups and Java firewall
+    /// rule are deliberately left alone. A hard delete stops Java, cancels and
+    /// joins every folder job, removes its Java firewall rules, and only then
+    /// deletes the folder and backups.
+    pub fn delete_server(&mut self, id: &str, keep_files: bool) -> Result<DeleteOutcome, String> {
+        let cfg = self
+            .cfg
+            .find(id)
+            .cloned()
+            .ok_or_else(|| "that server is no longer configured".to_string())?;
+        let dir = cfg.dir.clone();
+
+        if !keep_files {
+            validate_delete_target(&dir)?;
+            if self
+                .cfg
+                .servers
+                .iter()
+                .any(|other| other.id != id && same_folder(&other.dir, &dir))
+            {
+                return Err(format!(
+                    "another Crafthost server entry uses {}. Remove that entry first so its files cannot be deleted by mistake.",
+                    dir.display()
+                ));
+            }
+        }
+        if self.firewall.running() && self.firewall_pending_start.as_deref() == Some(id) {
+            return Err(
+                "the Windows Firewall approval for this server is still running. Wait for it to finish, then delete again."
+                    .to_string(),
+            );
+        }
+
+        // Close the public relay first, then give the JVM a chance to save.
+        self.stop_tunnel(id);
+        // The worker owns the cancellation bit too, so dropping the pending
+        // entry cannot leak a relay that finishes connecting later.
+        self.tunnel_pending.remove(id);
+        self.tunnel_errors.remove(id);
+        self.stop_runtime_for_delete(id)?;
+        self.cancel_and_wait_jobs_for(id, &dir);
+
+        if !keep_files {
+            let mut warnings = Vec::new();
+            // Save the checked config first. If this fails, no firewall rule
+            // has been touched and the server remains usable; the previous
+            // order removed rules and then failed the save, leaving a running
+            // server without its allow rule.
+            self.remove_server_config(id)?;
+            let mut java_paths: Vec<PathBuf> = cfg
+                .firewall_java_paths
+                .iter()
+                .filter(|path| !path.trim().is_empty())
+                .map(PathBuf::from)
+                .collect();
+            if let Some(java) = self.java_for_delete(&cfg) {
+                java_paths.push(java);
+            }
+            let mut seen = Vec::<String>::new();
+            for java in java_paths {
+                let key = java.to_string_lossy().to_lowercase();
+                if seen.contains(&key) {
+                    continue;
+                }
+                seen.push(key);
+                if self.other_server_uses_java(id, java.as_path()) {
+                    // One executable has one Firewall rule. Keep it while a
+                    // server that remains can still start through it.
+                    continue;
+                }
+                if let Err(error) = (self.firewall_remover)(java.as_path()) {
+                    warnings.push(format!(
+                        "The server was deleted, but its Java firewall rule for {} could not be removed: {error}",
+                        java.display()
+                    ));
+                }
+            }
+
+            self.forget_deleted_ui(id, &cfg, &dir);
+            if let Some(external) = backup::external_backups_dir(id) {
+                remove_path_if_present(&external, "external backup folder")?;
+            }
+            remove_path_if_present(&dir, "server folder")?;
+            return Ok(DeleteOutcome { warnings });
+        }
+
+        self.remove_server_config(id)?;
+        self.forget_deleted_ui(id, &cfg, &dir);
+        Ok(DeleteOutcome::default())
+    }
+
+    fn remember_firewall_java(&mut self, id: &str, java: &str) {
+        let java = java.trim();
+        if java.is_empty() {
+            return;
+        }
+        let Some(cfg) = self.cfg.find_mut(id) else {
+            return;
+        };
+        if cfg
+            .firewall_java_paths
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(java))
+        {
+            return;
+        }
+        cfg.firewall_java_paths.push(java.to_string());
+        self.cfg.save();
+    }
+
+    fn other_server_uses_java(&self, id: &str, java: &Path) -> bool {
+        self.cfg.servers.iter().any(|other| {
+            other.id != id
+                && (other
+                    .java_path
+                    .trim()
+                    .eq_ignore_ascii_case(&java.to_string_lossy())
+                    || other
+                        .firewall_java_paths
+                        .iter()
+                        .any(|known| known.trim().eq_ignore_ascii_case(&java.to_string_lossy())))
+        })
+    }
+
+    fn java_for_delete(&self, cfg: &ServerConfig) -> Option<PathBuf> {
+        // Never guess an installed runtime here: a rule belongs to the exact
+        // configured executable, and a guessed Java may be shared with another
+        // server. Automatic runtimes are covered by the recorded rule history.
+        let configured = cfg.java_path.trim();
+        if configured.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(configured))
+        }
+    }
+
+    /// Graceful stop followed by force and a wait. A failed console write takes
+    /// the force path immediately; a successful one gets `delete_grace` to save.
+    fn stop_runtime_for_delete(&mut self, id: &str) -> Result<(), String> {
+        let Some(runtime) = self.runtimes.get(id) else {
+            return Ok(());
+        };
+        if !runtime.live_status().is_active() {
+            return Ok(());
+        }
+        let outcome = runtime.stop();
+        if matches!(outcome, StopOutcome::Sent) {
+            let deadline = Instant::now() + self.delete_grace;
+            while runtime.live_status().is_active() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        if runtime.live_status().is_active() {
+            runtime.kill();
+        }
+        if runtime.live_status().is_active() {
+            return Err(
+                "the server process could not be stopped; the server was not deleted".to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    fn cancel_and_wait_jobs_for(&mut self, id: &str, dir: &Path) {
+        let mut workers = Vec::new();
+        for job in &mut self.jobs {
+            if !job_belongs_to(job, id, dir) {
+                continue;
+            }
+            job.request_cancel();
+            if let Some(worker) = job.worker.take() {
+                workers.push(worker);
+            }
+        }
+        // Join before touching the folder. Cancel-aware workers stop early;
+        // backup/restore/migration workers finish their current atomic step so
+        // no writer can recreate the folder after it is removed.
+        for worker in workers {
+            let _ = worker.join();
+        }
+        self.jobs.retain(|job| !job_belongs_to(job, id, dir));
+    }
+
+    fn forget_deleted_ui(&mut self, id: &str, cfg: &ServerConfig, dir: &Path) {
+        self.runtimes.remove(id);
+        self.server_ui.remove(id);
+        self.pending_auto_start = self
+            .pending_auto_start
+            .take()
+            .filter(|pending| pending != id);
+        self.pending_java_start = self
+            .pending_java_start
+            .take()
+            .filter(|pending| pending != id);
+        if self.selected.as_deref() == Some(id) {
+            self.selected = self.cfg.servers.first().map(|server| server.id.clone());
+        }
+        if self.show_remove.as_deref() == Some(id) {
+            self.show_remove = None;
+        }
+        if self.migration_server.as_deref() == Some(id) {
+            self.show_migration = false;
+            self.migration_server = None;
+        }
+        if self.preset_server.as_deref() == Some(id) {
+            self.show_presets = false;
+            self.preset_server = None;
+        }
+        if self.multiworld_server.as_deref() == Some(id) {
+            self.show_multiworld = false;
+            self.multiworld_server = None;
+        }
+        if self
+            .firewall_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.server_id == id)
+        {
+            self.firewall_prompt = None;
+        }
+        if self.firewall_pending_start.as_deref() == Some(id) {
+            self.firewall_pending_start = None;
+            self.firewall_pending_java = None;
+        }
+        if self.eula_prompt.as_deref() == Some(id) {
+            self.eula_prompt = None;
+        }
+        self.firewall_skipped
+            .retain(|java| !cfg.java_path.trim().eq_ignore_ascii_case(java));
+        if self
+            .initial_retry
+            .as_ref()
+            .is_some_and(|form| same_folder(Path::new(&form.dir), dir))
+        {
+            self.initial_retry = None;
+        }
+    }
+
+    pub fn set_schedules(&mut self, id: &str, schedules: ServerSchedules) {
+        schedule::replace_config(&mut self.cfg, id, schedules);
+    }
+
+    /// Starts a world backup. Manual requests report refusals. The automatic
+    /// path returns the skip reason so the schedule owner can persist it; it
+    /// still waits for the next interval before trying again.
+    fn start_backup(&mut self, id: &str, automatic: bool, keep: u32) -> Result<(), String> {
+        if self.restore_in_flight(id) {
+            let reason = "a restore is using this server".to_string();
+            if !automatic {
+                self.toast(
+                    "A restore is running for this server. Wait for it to finish.",
+                    true,
+                );
+            }
+            return Err(reason);
+        }
+        if self.job_in_flight(id) {
+            let reason = "another background job is using this server".to_string();
+            if !automatic {
+                self.toast(
+                    "Wait for the running background job to finish before creating a backup.",
+                    true,
+                );
+            }
+            return Err(reason);
+        }
+        let Some(cfg) = self.cfg.find(id).cloned() else {
+            return Err("the server configuration is missing".to_string());
+        };
+        // Back up the world that is on disk, not an unsaved properties edit.
+        let level = Properties::load(&cfg.dir).level_name();
+        let dir = cfg.dir.clone();
+        let label = if automatic {
+            format!("Automatic backup of {}", cfg.name)
+        } else {
+            format!("Backing up {}", cfg.name)
+        };
+        let outcome = Arc::new(Mutex::new(None));
+        let kind = JobKind::Backup {
+            server_id: id.to_string(),
+            automatic,
+            outcome: outcome.clone(),
+        };
+        self.spawn_job(
+            label,
+            Some(id.to_string()),
+            Some(dir.clone()),
+            kind,
+            Box::new(move |progress| {
+                progress(0.2, "Compressing world files");
+                let result = if automatic {
+                    backup::create_auto(&dir, &level, true).map_err(|e| format!("{e:#}"))?;
+                    backup::finish_auto_backup(&dir, keep.max(1) as usize)
+                } else {
+                    backup::create(&dir, &level, true).map_err(|e| format!("{e:#}"))?;
+                    BackupRunOutcome::default()
+                };
+                let detail = if let Some(error) = &result.cleanup_error {
+                    format!("Automatic backup saved; cleanup failed: {error}")
+                } else if automatic && result.removed > 0 {
+                    format!(
+                        "Automatic backup saved; removed {} old backup{}",
+                        result.removed,
+                        if result.removed == 1 { "" } else { "s" }
+                    )
+                } else if automatic {
+                    "Automatic backup saved".to_string()
+                } else {
+                    "Backup saved".to_string()
+                };
+                if let Ok(mut slot) = outcome.lock() {
+                    *slot = Some(result);
+                }
+                progress(1.0, &detail);
+                Ok(())
+            }),
+        );
+        Ok(())
+    }
+
+    /// The schedule owner advances timers and persists its map. The app only
+    /// supplies observed status and executes the returned actions. Public so a
+    /// headless test can drive one real action tick without a rendered frame.
+    pub fn tick_schedules(&mut self) {
+        let statuses: Vec<(String, bool)> = self
+            .cfg
+            .servers
+            .iter()
+            .map(|cfg| (cfg.id.clone(), self.status_of(&cfg.id) == Status::Running))
+            .collect();
+        let actions = schedule::advance_config(&mut self.cfg, self.schedule_now, &statuses);
+        for action in actions {
+            match action {
+                schedule::ScheduleAction::Backup { server_id, keep } => {
+                    if let Err(reason) = self.start_backup(&server_id, true, keep) {
+                        schedule::record_backup_config(
+                            &mut self.cfg,
+                            &server_id,
+                            self.schedule_now,
+                            schedule::RunOutcome::Aborted,
+                            format!("Automatic backup skipped: {reason}"),
+                        );
+                    }
+                }
+                schedule::ScheduleAction::Say { server_id, command } => {
+                    self.send_command(&server_id, &command);
+                }
+                schedule::ScheduleAction::Restart { server_id } => {
+                    let result = self.restart_server_checked(&server_id, true);
+                    // Record only what the action actually reached. The stop
+                    // path returns Completed after the console accepted it;
+                    // a later JVM relaunch is still unobservable.
+                    schedule::record_restart_config(
+                        &mut self.cfg,
+                        &server_id,
+                        self.schedule_now,
+                        result,
+                    );
+                }
+            }
+        }
+    }
+
+    fn record_backup_outcome(&mut self, id: &str, outcome: &BackupRunOutcome) {
+        if let Some(error) = &outcome.cleanup_error {
+            schedule::record_backup_config(
+                &mut self.cfg,
+                id,
+                self.schedule_now,
+                schedule::RunOutcome::Warning,
+                format!("Automatic backup saved; cleanup failed: {error}"),
+            );
+        } else {
+            schedule::record_backup_config(
+                &mut self.cfg,
+                id,
+                self.schedule_now,
+                schedule::RunOutcome::Success,
+                "Automatic backup saved".to_string(),
+            );
+        }
+    }
+
+    fn record_backup_failure(&mut self, id: &str, detail: &str) {
+        schedule::record_backup_config(
+            &mut self.cfg,
+            id,
+            self.schedule_now,
+            schedule::RunOutcome::Failed,
+            detail.to_string(),
+        );
+    }
+
+    /// A plugin download must finish before the server starts, otherwise the
+    /// queued `/mv` commands would be sent to a server that never loaded it.
+    pub fn multiworld_in_flight(&self, id: &str) -> bool {
+        let Some(dir) = self.dir_key(id) else {
+            return false;
+        };
+        self.jobs.iter().any(|job| {
+            !job.finished
+                && matches!(&job.kind, JobKind::Multiworld { .. })
+                && job_in_dir(job, &dir)
+        })
+    }
+
+    /// A migration replaces the server jar, so Start must wait for it.
+    pub fn migration_in_flight(&self, id: &str) -> bool {
+        let Some(dir) = self.dir_key(id) else {
+            return false;
+        };
+        self.jobs.iter().any(|job| {
+            !job.finished && matches!(&job.kind, JobKind::Migration { .. }) && job_in_dir(job, &dir)
+        })
+    }
+
+    /// A plugin/mod install writes into plugins/ or mods/. Starting the server
+    /// while it is still copying would load a half-populated plugin folder, so
+    /// Start waits for this job just like it waits for a restore or migration.
+    pub fn install_in_flight(&self, id: &str) -> bool {
+        let Some(dir) = self.dir_key(id) else {
+            return false;
+        };
+        self.jobs.iter().any(|job| {
+            !job.finished
+                && matches!(
+                    &job.kind,
+                    JobKind::InstallFile { .. } | JobKind::CatalogInstall { .. }
+                )
+                && job_in_dir(job, &dir)
+        })
+    }
+
+    pub fn open_migration(&mut self, id: &str) {
+        let Some(cfg) = self.cfg.find(id).cloned() else {
+            return;
+        };
+        self.ensure_versions();
+        self.show_migration = true;
+        self.migration_server = Some(id.to_string());
+        self.migration.software = Software::from_label(&cfg.software);
+        self.migration.acknowledge_loader = false;
+        self.migration.assets = Some(migration::inspect(&cfg.dir));
+        if self.migration.target_version.is_empty()
+            || !self
+                .releases
+                .iter()
+                .any(|release| release == &self.migration.target_version)
+        {
+            self.migration.target_version = self
+                .releases
+                .iter()
+                .find(|release| **release != cfg.version)
+                .cloned()
+                .or_else(|| self.releases.first().cloned())
+                .unwrap_or_default();
+        }
+    }
+
+    pub fn open_presets(&mut self, id: &str) {
+        if self.cfg.find(id).is_none() {
+            return;
+        }
+        self.preset_server = Some(id.to_string());
+        self.show_presets = true;
+    }
+
+    pub fn open_multiworld(&mut self, id: &str) {
+        self.show_multiworld = true;
+        if self.multiworld_server.as_deref() != Some(id) {
+            self.multiworld_server = Some(id.to_string());
+            self.multiworld.name.clear();
+            self.multiworld.environment = WorldEnvironment::Normal;
+            self.multiworld.worlds = vec![
+                WorldSpec::new("pvp", WorldEnvironment::Normal).unwrap(),
+                WorldSpec::new("creative", WorldEnvironment::Normal).unwrap(),
+            ];
+        }
+    }
+
+    /// Opens the join dialog and detects Prism/MultiMC afresh, so installing a
+    /// launcher while Crafthost is open does not require a restart.
+    pub fn open_join(&mut self, id: &str) {
+        let Some(cfg) = self.cfg.find(id).cloned() else {
+            return;
+        };
+        let detection = join::detect();
+        // Prefer the launcher last used for this server, but never let an empty
+        // Prism install hide a working MultiMC install.
+        let selected_client =
+            join::preferred_client(&detection.clients, &cfg.join_launcher, &cfg.join_instance)
+                .unwrap_or(0);
+        let selected_instance = detection
+            .clients
+            .get(selected_client)
+            .and_then(|client| {
+                join::choose_instance(&client.instances, &cfg.join_instance, &cfg.version)
+            })
+            .unwrap_or_default();
+        self.join = JoinForm {
+            open: true,
+            server: Some(id.to_string()),
+            detection,
+            selected_client,
+            selected_instance,
+            ..JoinForm::default()
+        };
+        self.ctx.request_repaint();
+    }
+
+    pub fn refresh_join(&mut self) {
+        let Some(id) = self.join.server.clone() else {
+            return;
+        };
+        let pending = self.join.pending;
+        let pending_since = self.join.pending_since;
+        let pending_until = self.join.pending_until;
+        let error = self.join.error.clone();
+        let selected_kind = self
+            .join
+            .detection
+            .clients
+            .get(self.join.selected_client)
+            .map(|client| client.kind.key().to_string());
+        let selected_instance = self.join.selected_instance.clone();
+        self.open_join(&id);
+        // Refreshing discovery must not cancel the intent to launch once the
+        // server becomes ready.
+        if pending {
+            self.join.pending = true;
+            self.join.pending_since = pending_since;
+            self.join.pending_until = pending_until;
+            self.join.error = error;
+        }
+        if let Some(kind) = selected_kind {
+            if let Some(index) = self
+                .join
+                .detection
+                .clients
+                .iter()
+                .position(|client| client.kind.key() == kind)
+            {
+                self.join.selected_client = index;
+                let has_instance = self.join.detection.clients[index]
+                    .instances
+                    .iter()
+                    .any(|instance| instance.id == selected_instance);
+                if has_instance {
+                    self.join.selected_instance = selected_instance;
+                }
+            }
+        }
+    }
+
+    /// The address the client on this computer should use. While a server is
+    /// running, the port it was launched with wins over an unsaved properties
+    /// draft, exactly like the header.
+    pub fn join_address(&self, id: &str) -> Option<String> {
+        let cfg = self.cfg.find(id)?;
+        let status = self.status_of(id);
+        let port = if status.is_active() {
+            self.server_ui
+                .get(id)
+                .and_then(|ui| ui.started_port)
+                .unwrap_or_else(|| self.server_ui.get(id).map(|ui| ui.port).unwrap_or(25565))
+        } else {
+            self.server_ui.get(id).map(|ui| ui.port).unwrap_or(25565)
+        };
+        let bound = Properties::load(&cfg.dir).get_or("server-ip", "");
+        let host = match bound.trim() {
+            "" | "0.0.0.0" | "::" => "127.0.0.1",
+            host => host,
+        };
+        join::address_for(host, port)
+    }
+
+    /// Pings the Minecraft status endpoint without opening a client or writing
+    /// launcher preferences.
+    pub fn check_join_status(&mut self, id: &str) {
+        let can_succeed = matches!(self.status_of(id), Status::Starting | Status::Running);
+        let Some(address) = self.join_address(id) else {
+            self.join.check.sync(Some(id), None, can_succeed);
+            self.join.check.fail(
+                id,
+                StatusError::connection("This server has no usable port."),
+            );
+            self.ctx.request_repaint();
+            return;
+        };
+        self.join.check.sync(Some(id), Some(&address), can_succeed);
+        self.join.check.start(id, &address);
+        self.ctx.request_repaint();
+    }
+
+    /// Keeps the one status-check owner aligned with the current dialog,
+    /// address and server state. This is where stale results are invalidated.
+    fn sync_join_check(&mut self) {
+        if !self.join.open {
+            self.join.check.cancel();
+            return;
+        }
+        let Some(id) = self.join.server.clone() else {
+            self.join.check.cancel();
+            return;
+        };
+        let address = self.join_address(&id);
+        let can_succeed = matches!(self.status_of(&id), Status::Starting | Status::Running);
+        self.join
+            .check
+            .sync(Some(&id), address.as_deref(), can_succeed);
+    }
+
+    pub(crate) fn launch_join(&mut self, id: &str) -> bool {
+        let Some(address) = self.join_address(id) else {
+            self.join.error = Some("This server has no usable port.".to_string());
+            return false;
+        };
+        let Some(client) = self
+            .join
+            .detection
+            .clients
+            .get(self.join.selected_client)
+            .cloned()
+        else {
+            self.join.error = Some(
+                "Install Prism Launcher or MultiMC to launch Minecraft from here.".to_string(),
+            );
+            return false;
+        };
+        let Some(instance) = client
+            .instances
+            .iter()
+            .find(|instance| instance.id == self.join.selected_instance)
+            .cloned()
+        else {
+            self.join.error = Some(format!(
+                "Create a Minecraft instance in {} first.",
+                client.label()
+            ));
+            return false;
+        };
+        let plan = client.launch_plan(&instance.id, &address);
+        match (self.join_opener)(&plan) {
+            Ok(()) => {
+                self.join.pending = false;
+                self.join.error = None;
+                self.remember_join_instance(id, client.kind.key(), &instance.id);
+                self.toast(
+                    format!("Opening {} and joining {address}…", client.label()),
+                    false,
+                );
+                true
+            }
+            Err(err) => {
+                self.join.pending = false;
+                self.join.error = Some(err.clone());
+                self.toast(err, true);
+                false
+            }
+        }
+    }
+
+    fn remember_join_instance(&mut self, id: &str, launcher: &str, instance: &str) {
+        let mut changed = false;
+        if let Some(cfg) = self.cfg.find_mut(id) {
+            if cfg.join_launcher != launcher {
+                cfg.join_launcher = launcher.to_string();
+                changed = true;
+            }
+            if cfg.join_instance != instance {
+                cfg.join_instance = instance.to_string();
+                changed = true;
+            }
+        }
+        if let Some(draft) = self
+            .server_ui
+            .get_mut(id)
+            .and_then(|state| state.draft.as_mut())
+        {
+            draft.join_launcher = launcher.to_string();
+            draft.join_instance = instance.to_string();
+        }
+        if changed {
+            self.cfg.save();
+        }
+    }
+
+    /// Starts the server and opens the selected client as soon as it is ready.
+    /// If start needs an EULA or firewall answer, the dialog stays open with a
+    /// concrete error instead of pretending Minecraft will appear.
+    pub fn start_server_and_join(&mut self, id: &str) {
+        if self.join.server.as_deref() != Some(id) {
+            self.open_join(id);
+        }
+        match self.live_status_of(id) {
+            Status::Running => {
+                if self.launch_join(id) {
+                    self.join.open = false;
+                }
+            }
+            Status::Starting => {
+                self.join.pending = true;
+                self.join.pending_since = self.now;
+                self.join.pending_until = self.now + 180.0;
+                self.join.error = None;
+            }
+            Status::Stopping => {
+                self.join.error = Some("Wait for the server to finish stopping.".to_string());
+            }
+            Status::Stopped => {
+                self.start_server(id);
+                let waiting_for_eula = self.eula_prompt.as_deref() == Some(id);
+                let waiting_for_firewall = self
+                    .firewall_prompt
+                    .as_ref()
+                    .is_some_and(|prompt| prompt.server_id == id);
+                if self.live_status_of(id).is_active() {
+                    self.join.pending = true;
+                    self.join.pending_since = self.now;
+                    self.join.pending_until = self.now + 180.0;
+                    self.join.error = None;
+                } else if waiting_for_eula || waiting_for_firewall || self.firewall.running() {
+                    // Keep the join intent alive across the EULA/firewall prompt.
+                    // The prompt's Accept path starts the server normally, and
+                    // `poll_pending_join` opens the client once it is ready.
+                    self.join.pending = true;
+                    self.join.pending_since = self.now;
+                    self.join.pending_until = self.now + 900.0;
+                    self.join.error = Some(if waiting_for_eula {
+                        "Accept Mojang's EULA to continue; the test client opens automatically."
+                            .to_string()
+                    } else {
+                        "Answer the Windows Firewall question to continue; the test client opens automatically."
+                            .to_string()
+                    });
+                } else {
+                    self.join.pending = false;
+                    self.join.error = Some(
+                        "The server did not start. Check its jar, Java runtime and console for the reason."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    fn poll_pending_join(&mut self) {
+        if !self.join.open || !self.join.pending {
+            return;
+        }
+        let Some(id) = self.join.server.clone() else {
+            self.join.pending = false;
+            return;
+        };
+        let status = self.live_status_of(&id);
+        if status == Status::Running {
+            if self.launch_join(&id) {
+                self.join.open = false;
+            } else {
+                // A missing address or instance should show its error once, not
+                // retry every frame while the server stays Running.
+                self.join.pending = false;
+                self.ctx.request_repaint();
+            }
+            return;
+        }
+        if status == Status::Starting {
+            self.join.error = None;
+        }
+        let waiting_for_user = self.eula_prompt.as_deref() == Some(id.as_str())
+            || self
+                .firewall_prompt
+                .as_ref()
+                .is_some_and(|prompt| prompt.server_id == id)
+            || self.firewall.running();
+        if status == Status::Stopped
+            && !waiting_for_user
+            && self.now > self.join.pending_since + 5.0
+        {
+            self.join.pending = false;
+            self.join.error = Some(
+                "The server stopped before it became ready. Fix the console error and try again."
+                    .to_string(),
+            );
+            self.ctx.request_repaint();
+        } else if waiting_for_user {
+            // A UAC prompt or reading the EULA can take minutes; do not turn
+            // that into a timeout while the user is still answering it.
+            self.join.pending_until = self.join.pending_until.max(self.now + 60.0);
+        } else if self.now > self.join.pending_until {
+            self.join.pending = false;
+            self.join.error = Some(
+                "The server did not become ready within three minutes. Try joining once the console says Done."
+                    .to_string(),
+            );
+            self.ctx.request_repaint();
+        }
+    }
+
+    /// Applies a common gameplay profile to server.properties. Port, MOTD,
+    /// world name/seed and whitelist settings are preserved by the preset.
+    /// Returns whether the preset was written; refusals keep the dialog open.
+    pub fn apply_preset(&mut self, id: &str, preset: ServerPreset) -> bool {
+        if self.live_status_of(id).is_active() {
+            self.toast("Stop the server before changing its preset.", true);
+            return false;
+        }
+        if self.job_in_flight(id) {
+            self.toast(
+                "Wait for the running background job to finish before changing the preset.",
+                true,
+            );
+            return false;
+        }
+        let Some(cfg) = self.cfg.find(id).cloned() else {
+            return false;
+        };
+        let on_disk = Properties::load(&cfg.dir);
+        if self
+            .server_ui
+            .get(id)
+            .map(|state| state.props != on_disk)
+            .unwrap_or(false)
+        {
+            self.toast(
+                "Save or reload your unsaved server.properties edits before applying a preset.",
+                true,
+            );
+            return false;
+        }
+        match presets::apply_to_dir(&cfg.dir, preset) {
+            Ok(keys) => {
+                let props = Properties::load(&cfg.dir);
+                let port = props.port();
+                if let Some(state) = self.server_ui.get_mut(id) {
+                    state.props = props;
+                    state.port = port;
+                }
+                self.toast(
+                    format!(
+                        "{} preset applied ({} settings). Restart the server to use it.",
+                        preset.label(),
+                        keys.len()
+                    ),
+                    false,
+                );
+                true
+            }
+            Err(err) => {
+                self.toast(format!("Could not apply preset: {err}"), true);
+                false
+            }
+        }
+    }
+
+    /// Installs Multiverse-Core if needed and queues one `/mv create` command per
+    /// new world. The queue is sent only after the server reports ready.
+    pub fn start_multiworld_setup(&mut self, id: &str, worlds: Vec<WorldSpec>) {
+        if self.live_status_of(id).is_active() {
+            self.toast("Stop the server before setting up multiworld.", true);
+            return;
+        }
+        if self.job_in_flight(id) {
+            self.toast(
+                "Wait for the running background job to finish before setting up multiworld.",
+                true,
+            );
+            return;
+        }
+        // Mirror Start: use the version/software the user sees in Settings, not
+        // a stale saved value. The job guard above keeps the draft stable while
+        // the plugin installs.
+        self.commit_settings_draft(id);
+        let Some(cfg) = self.cfg.find(id).cloned() else {
+            return;
+        };
+        if !cfg.software.eq_ignore_ascii_case(minecraft::SOFTWARE_PAPER) {
+            self.toast(
+                "Multiworld needs Paper. Use Version migration to switch this server to Paper.",
+                true,
+            );
+            return;
+        }
+        if worlds.is_empty() {
+            self.toast("Add at least one world first.", true);
+            return;
+        }
+        if cfg.version.trim().is_empty() {
+            self.toast(
+                "Set the server's Minecraft version before adding Multiverse.",
+                true,
+            );
+            return;
+        }
+        if multiworld::find_multiverse(&cfg.dir).is_some() {
+            self.queue_multiworld(id, &worlds);
+            return;
+        }
+        let version = cfg.version.clone();
+        let dir = cfg.dir.clone();
+        let label = format!("Installing Multiverse-Core for {}", cfg.name);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        self.spawn_job(
+            label,
+            Some(id.to_string()),
+            Some(dir.clone()),
+            JobKind::Multiworld {
+                server_id: id.to_string(),
+                worlds,
+                cancel: cancel.clone(),
+            },
+            Box::new(move |progress| {
+                multiworld::install_multiverse(&dir, &version, &worker_cancel, progress)
+                    .map(|_| ())
+                    .map_err(|e| format!("{e:#}"))
+            }),
+        );
+    }
+
+    fn queue_multiworld(&mut self, id: &str, worlds: &[WorldSpec]) {
+        let Some(cfg) = self.cfg.find(id).cloned() else {
+            return;
+        };
+        let existing = multiworld::existing_worlds(&cfg.dir);
+        let queued: Vec<String> = self
+            .server_ui
+            .get(id)
+            .map(|state| {
+                state
+                    .world_commands
+                    .iter()
+                    .filter(|command| command.is_active())
+                    .map(|command| command.world.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let new_worlds: Vec<WorldSpec> = worlds
+            .iter()
+            .filter(|world| {
+                !existing.iter().any(|name| name == &world.name)
+                    && !queued.iter().any(|name| name == &world.name)
+            })
+            .cloned()
+            .collect();
+        let commands = multiworld::commands(&new_worlds);
+        if commands.is_empty() {
+            self.toast("Those worlds already exist or are already queued.", false);
+            return;
+        }
+        let names: Vec<String> = new_worlds.iter().map(|world| world.name.clone()).collect();
+        if let Some(state) = self.server_ui.get_mut(id) {
+            for (world, command) in new_worlds.iter().zip(commands) {
+                // A retried world replaces its old result row; the new request
+                // only reads log lines from its own send point.
+                state
+                    .world_commands
+                    .retain(|existing| existing.world != world.name);
+                state
+                    .world_commands
+                    .push(WorldCommand::queued(&world.name, command));
+            }
+        }
+        self.toast(
+            format!(
+                "Multiverse ready. Start the server; Crafthost will create {} and report each result.",
+                names.join(", ")
+            ),
+            false,
+        );
+    }
+
+    /// Puts failed worlds back into the send queue. A new request starts a new
+    /// log window, so an old failure line cannot immediately fail the retry.
+    pub fn retry_failed_worlds(&mut self, id: &str) {
+        let Some(state) = self.server_ui.get_mut(id) else {
+            return;
+        };
+        let mut retried = 0;
+        for command in &mut state.world_commands {
+            if matches!(command.state, WorldCommandState::Failed(_)) {
+                command.state = WorldCommandState::Queued;
+                command.send_at = 0.0;
+                command.sent_at = None;
+                command.after_seq = 0;
+                command.capture_id = None;
+                retried += 1;
+            }
+        }
+        if retried > 0 {
+            self.toast(
+                format!("Retrying {retried} Multiverse world command(s)."),
+                false,
+            );
+        }
+    }
+
+    /// Removes finished result rows without touching active commands.
+    pub fn clear_world_results(&mut self, id: &str) {
+        let Some(state) = self.server_ui.get_mut(id) else {
+            return;
+        };
+        let before = state.world_commands.len();
+        state.world_commands.retain(|command| command.is_active());
+        let removed = before - state.world_commands.len();
+        if removed > 0 {
+            self.toast("Cleared Multiverse results.", false);
+        }
+    }
+
+    fn flush_pending_commands(&mut self) {
+        let ids: Vec<String> = self.server_ui.keys().cloned().collect();
+        for id in ids {
+            if self.status_of(&id) != Status::Running {
+                continue;
+            }
+            let Some(index) = self
+                .server_ui
+                .get(&id)
+                .and_then(|state| next_world_to_send(&state.world_commands, self.now))
+            else {
+                continue;
+            };
+            let Some(command) = self
+                .server_ui
+                .get(&id)
+                .map(|state| state.world_commands[index].command.clone())
+            else {
+                continue;
+            };
+            let Some(runtime) = self.runtimes.get(&id) else {
+                continue;
+            };
+            let (capture_id, after_seq) = runtime.begin_capture();
+            let delivered = runtime.send(&command);
+            if !delivered {
+                runtime.end_capture(capture_id);
+            }
+            if let Some(state) = self.server_ui.get_mut(&id) {
+                let world = &mut state.world_commands[index];
+                if delivered {
+                    world.state = WorldCommandState::Sent;
+                    world.sent_at = Some(self.now);
+                    world.after_seq = after_seq;
+                    world.capture_id = Some(capture_id);
+                } else {
+                    // Keep the world queued and retry after the server's stdin
+                    // is available again.
+                    world.send_at = self.now + 5.0;
+                }
+            }
+            if delivered {
+                self.toast(format!("Multiworld: /{command}"), false);
+            } else {
+                self.toast(
+                    format!("Multiworld command not delivered yet; retrying: /{command}"),
+                    true,
+                );
+            }
+        }
+    }
+
+    /// Reads new console lines for every sent world command and records
+    /// Multiverse's result. One command is outstanding at a time so a slow
+    /// world generation cannot make the next result ambiguous.
+    fn collect_world_results(&mut self) {
+        let ids: Vec<String> = self.server_ui.keys().cloned().collect();
+        for id in ids {
+            let status = self.status_of(&id);
+            let has_sent = self.server_ui.get(&id).is_some_and(|state| {
+                state
+                    .world_commands
+                    .iter()
+                    .any(|command| command.state == WorldCommandState::Sent)
+            });
+            if !has_sent {
+                continue;
+            }
+            // The full runtime buffer is used, not the 1,200-line visible cache:
+            // a result must still be found after the console fills up.
+            let Some(runtime) = self.runtimes.get(&id) else {
+                continue;
+            };
+            let Some(state) = self.server_ui.get_mut(&id) else {
+                continue;
+            };
+            let mut results: Vec<(String, WorldCommandState, String)> = Vec::new();
+            for command in &mut state.world_commands {
+                if command.state != WorldCommandState::Sent {
+                    continue;
+                }
+                let (mut outcome, rejected) = match command.capture_id {
+                    Some(capture_id) => (
+                        runtime.scan_capture(capture_id, command.after_seq, |line| {
+                            multiworld::creation_outcome(&line.text, &command.world)
+                        }),
+                        runtime.command_rejected_in_capture(capture_id, &command.command),
+                    ),
+                    None => (
+                        runtime.scan_since(command.after_seq, |line| {
+                            multiworld::creation_outcome(&line.text, &command.world)
+                        }),
+                        runtime.command_rejected_since(command.after_seq, &command.command),
+                    ),
+                };
+                if outcome.is_none() && rejected {
+                    outcome = Some(multiworld::CreationOutcome::CommandMissing);
+                }
+                if let Some(outcome) = outcome {
+                    let (state, message) = match outcome {
+                        multiworld::CreationOutcome::Created => (
+                            WorldCommandState::Created,
+                            format!("Multiverse created world '{}'.", command.world),
+                        ),
+                        multiworld::CreationOutcome::AlreadyExists => (
+                            WorldCommandState::AlreadyPresent,
+                            format!(
+                                "World '{}' already exists; no new world was needed.",
+                                command.world
+                            ),
+                        ),
+                        multiworld::CreationOutcome::Failed => (
+                            WorldCommandState::Failed("Multiverse reported an error".to_string()),
+                            format!(
+                                "Multiverse could not create '{}'; see the console for details.",
+                                command.world
+                            ),
+                        ),
+                        multiworld::CreationOutcome::CommandMissing => (
+                            WorldCommandState::Failed(
+                                "the /mv command was not recognized; check that Multiverse-Core loaded"
+                                    .to_string(),
+                            ),
+                            format!(
+                                "The server did not recognize /mv for '{}'; check that Multiverse-Core loaded.",
+                                command.world
+                            ),
+                        ),
+                    };
+                    command.state = state;
+                    end_world_capture(runtime, command);
+                    results.push((command.world.clone(), command.state.clone(), message));
+                } else if status == Status::Stopped {
+                    command.state = WorldCommandState::Failed(
+                        "the server stopped before Multiverse confirmed it".to_string(),
+                    );
+                    end_world_capture(runtime, command);
+                    results.push((
+                        command.world.clone(),
+                        command.state.clone(),
+                        format!(
+                            "Multiverse did not confirm '{}' before the server stopped; retry when it is online.",
+                            command.world
+                        ),
+                    ));
+                } else if command
+                    .sent_at
+                    .map(|sent| self.now - sent > WORLD_CONFIRM_TIMEOUT)
+                    .unwrap_or(false)
+                {
+                    command.state = WorldCommandState::Failed(
+                        "no response from Multiverse after 5 minutes".to_string(),
+                    );
+                    end_world_capture(runtime, command);
+                    results.push((
+                        command.world.clone(),
+                        command.state.clone(),
+                        format!(
+                            "Multiverse did not confirm world '{}' within 5 minutes; check that the plugin loaded.",
+                            command.world
+                        ),
+                    ));
+                }
+            }
+            // Give the next world a short pause after the previous result, but
+            // never send while the server is stopped or stopping.
+            if status == Status::Running
+                && !state
+                    .world_commands
+                    .iter()
+                    .any(|command| command.state == WorldCommandState::Sent)
+            {
+                if let Some(next) = state
+                    .world_commands
+                    .iter_mut()
+                    .find(|command| command.state == WorldCommandState::Queued)
+                {
+                    next.send_at = next.send_at.max(self.now + WORLD_COMMAND_GAP);
+                }
+            }
+            for (_, command_state, message) in results {
+                let failed = matches!(command_state, WorldCommandState::Failed(_));
+                self.toast(message, failed);
+            }
+        }
+    }
+
+    /// Starts a safe in-place migration. The old jar is kept beside the new one
+    /// and a full pre-migration archive is written before anything is changed.
+    pub fn migrate_server(&mut self, id: &str, target_version: String, software: Software) {
+        self.action_error = None;
+        if self.live_status_of(id).is_active() {
+            self.toast("Stop the server before migrating it.", true);
+            return;
+        }
+        if self.job_in_flight(id) {
+            self.toast(
+                "Wait for the running background job to finish before migrating.",
+                true,
+            );
+            return;
+        }
+        if self.pro_mode_in_effect(id) {
+            self.toast(
+                "Pro mode keeps this server's jar and launch under your control. Turn Pro mode off before migrating it.",
+                true,
+            );
+            return;
+        }
+        // Migration replaces the jar the Settings draft names. Commit first so
+        // the saved config and the file that changes are the same jar.
+        self.commit_settings_draft(id);
+        let Some(cfg) = self.cfg.find(id).cloned() else {
+            self.toast(
+                "That server is no longer in the list. Reopen the migration window and try again.",
+                true,
+            );
+            return;
+        };
+        if !Software::is_supported_software(&cfg.software) && !self.migration.acknowledge_loader {
+            self.toast(
+                "This server's jar is not Vanilla or Paper. Confirm the loader replacement in the migration dialog first.",
+                true,
+            );
+            return;
+        }
+        let Some(entry) = self
+            .version_list
+            .iter()
+            .find(|entry| entry.id == target_version)
+            .cloned()
+        else {
+            self.toast(
+                "Choose a target version from the loaded Minecraft release list.",
+                true,
+            );
+            return;
+        };
+        let source_version = cfg.version.clone();
+        // An args-file Forge/NeoForge server may not have a configured jar.
+        // Migration always installs a normal jar; use server.jar as its target
+        // name instead of passing the server directory as the old jar name.
+        let jar = if cfg.jar.trim().is_empty() {
+            "server.jar".to_string()
+        } else {
+            cfg.jar.clone()
+        };
+        let dir = cfg.dir.clone();
+        let label = format!(
+            "Migrating {} to Minecraft {} ({})",
+            cfg.name,
+            entry.id,
+            software.label()
+        );
+        self.spawn_job(
+            label,
+            Some(id.to_string()),
+            Some(dir.clone()),
+            JobKind::Migration {
+                server_id: id.to_string(),
+                version: entry.id.clone(),
+                software: software.label().to_string(),
+                jar: jar.clone(),
+            },
+            Box::new(move |progress| {
+                let report =
+                    migration::migrate(&dir, &jar, &source_version, &entry, software, progress)
+                        .map_err(|err| format!("{err:#}"))?;
+                let note = format!(
+                    "{} worlds, {} players, {} plugins, {} mods, {} resource packs; backup {}",
+                    report.assets.worlds.len(),
+                    report.assets.players,
+                    report.assets.plugins,
+                    report.assets.mods,
+                    report.assets.resource_packs,
+                    report
+                        .backup
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "saved".to_string())
+                );
+                progress(1.0, &note);
+                Ok(())
+            }),
+        );
+    }
+
+    /// Install/reuse Java for the selected server. The copy into its folder is
+    /// attempted without the network first; a download is only started when no
+    /// verified runtime exists in any Crafthost server or the shared cache.
+    pub fn install_java(&mut self, major: u32) {
+        self.begin_java_install(major, self.selected.clone());
+    }
+
+    /// Retry an install for the server that originally started it, even when
+    /// the sidebar selection changed while the error dialog was open.
+    pub fn retry_java_install(&mut self, major: u32) {
+        self.begin_java_install(major, self.java_setup.server_id.clone());
+    }
+
+    /// Download only into the shared cache. The New Server dialog uses this
+    /// before a server folder exists; the first Start copies the verified
+    /// runtime into that folder.
+    pub fn install_java_shared(&mut self, major: u32) {
+        self.begin_java_install(major, None);
+    }
+
+    fn begin_java_install(&mut self, major: u32, server_id: Option<String>) {
+        if self
+            .jobs
+            .iter()
+            .any(|job| matches!(&job.kind, JobKind::Java { .. }) && !job.finished)
+        {
+            self.toast("Java is already being installed.", false);
+            self.java_setup.open = true;
+            return;
+        }
+        // A new install replaces the previous Java failure banner; the dialog
+        // now owns whatever happens next.
+        self.action_error = None;
+        let target = server_id.as_ref().and_then(|id| self.cfg.find(id).cloned());
+        let servers = self.cfg.servers.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        self.java_setup = JavaSetupState {
+            open: true,
+            major,
+            server_id: server_id.clone(),
+            cancel: cancel.clone(),
+            error: None,
+            done: false,
+            installed: None,
+        };
+        let label = format!("Preparing Java {major} (Temurin JDK)");
+        let api_base = self.java_api_base.clone();
+        let job_result = result.clone();
+        let job_dir = target.as_ref().map(|cfg| cfg.dir.clone());
+        self.spawn_job(
+            label.clone(),
+            server_id,
+            job_dir,
+            JobKind::Java {
+                cancel: cancel.clone(),
+                result,
+            },
+            Box::new(move |progress| {
+                // Try the server's own folder, then another server's verified
+                // copy, then the one shared cache. Only a Missing result causes
+                // an Adoptium request, so reuse never spends bandwidth.
+                let prepared = if let Some(cfg) = &target {
+                    match java_runtime::prepare_for_server(
+                        cfg,
+                        &servers,
+                        major,
+                        &cancel,
+                        &mut |fraction, note| progress(fraction * 0.65, note),
+                    )? {
+                        java_runtime::Prepared::Ready(info)
+                        | java_runtime::Prepared::Prepared(info) => Some(info.java),
+                        java_runtime::Prepared::Missing { .. } => None,
+                    }
+                } else {
+                    None
+                };
+                let shared = match prepared {
+                    Some(path) => path,
+                    None => java_runtime::ensure_shared_java(
+                        major,
+                        &api_base,
+                        &cancel,
+                        &mut |fraction, note| progress(fraction * 0.65, note),
+                    )?,
+                };
+                let installed = if let Some(cfg) = &target {
+                    if java_runtime::server_runtime(cfg).is_some_and(|info| info.java == shared) {
+                        // The prepare step already placed the server copy.
+                        progress(1.0, "Java runtime is ready in the server folder");
+                        shared
+                    } else {
+                        java_runtime::install_after_download(
+                            cfg,
+                            major,
+                            &cancel,
+                            &mut |fraction, note| progress(0.65 + fraction * 0.35, note),
+                        )?
+                        .java
+                    }
+                } else {
+                    progress(
+                        1.0,
+                        &format!("Java {major} is verified in the shared cache"),
+                    );
+                    shared
+                };
+                if let Ok(mut slot) = job_result.lock() {
+                    *slot = Some(installed);
+                }
+                Ok(())
+            }),
+        );
+        self.ctx.request_repaint();
+    }
+
+    fn format_disk(bytes: u64) -> String {
+        if bytes >= 1024 * 1024 * 1024 {
+            format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+        } else {
+            format!("{:.0} MB", bytes as f64 / (1024.0 * 1024.0))
+        }
+    }
+
+    /// Remove one shared download-cache major. It is never a launch path, but a
+    /// legacy config may still point at it, so refuse until that is fixed.
+    pub fn remove_java_cache(&mut self, major: u32) {
+        if self
+            .jobs
+            .iter()
+            .any(|job| !job.finished && matches!(&job.kind, JobKind::Java { .. }))
+        {
+            self.toast("Wait for the Java install to finish first.", true);
+            return;
+        }
+        if self.jobs.iter().any(|job| {
+            !job.finished
+                && matches!(
+                    &job.kind,
+                    JobKind::LoaderCreate { .. } | JobKind::SoftwareCreate { .. }
+                )
+        }) {
+            self.toast(
+                "Wait for the server creation to finish before removing a Java cache.",
+                true,
+            );
+            return;
+        }
+        let root = java_runtime::shared_runtime_root(major);
+        if let Some(server) = self.cfg.servers.iter().find(|server| {
+            let path = server.java_path.trim();
+            !path.is_empty() && Path::new(path).starts_with(&root)
+        }) {
+            self.toast(
+                format!(
+                    "{} still points at the shared Java {major} cache. Start it once to place a \
+                     server-folder copy, then remove the cache.",
+                    server.name
+                ),
+                true,
+            );
+            return;
+        }
+        match java_runtime::remove_shared_runtime(major) {
+            Ok(bytes) => {
+                self.java_remove_cache_confirm = None;
+                self.java_list
+                    .retain(|java| !Path::new(&java.path).starts_with(&root));
+                self.toast(
+                    format!(
+                        "Removed the shared Java {major} cache ({}). The next install downloads it \
+                         once again.",
+                        Self::format_disk(bytes)
+                    ),
+                    false,
+                );
+                let servers = self.cfg.servers.clone();
+                self.java
+                    .spawn(move || Ok(java_runtime::scan_available(&servers)));
+            }
+            Err(error) => self.toast(error, true),
+        }
+    }
+
+    /// Remove the runtime inside one server folder. The confirmation warning is
+    /// shown by Settings; this method also refuses if another config still
+    /// points into that folder, so a shared path can never be pulled out from
+    /// under a second server.
+    pub fn remove_java_runtime(&mut self, id: &str) {
+        let Some(cfg) = self.cfg.find(id).cloned() else {
+            return;
+        };
+        // A duplicate config for the same folder owns the same runtime. Use
+        // the live status (which already checks every config with this folder)
+        // rather than only the selected config's cached snapshot.
+        if self.live_status_of(id).is_active() {
+            self.toast("Stop the server before removing its Java runtime.", true);
+            return;
+        }
+        // A Java job may be copying from this folder or writing into it; any
+        // other folder job can be using the same runtime. Refuse until done.
+        let canonical = canonical_dir(&cfg.dir);
+        if self.jobs.iter().any(|job| {
+            !job.finished
+                && (matches!(&job.kind, JobKind::Java { .. }) || job_in_dir(job, &canonical))
+        }) {
+            self.toast(
+                "Wait for background work on this server to finish before removing its Java runtime.",
+                true,
+            );
+            return;
+        }
+        let root = java_runtime::runtime_root(&cfg.dir);
+        let mut referrers: Vec<String> = self
+            .cfg
+            .servers
+            .iter()
+            .filter(|server| {
+                server.id != id
+                    && (canonical_dir(&server.dir) == canonical
+                        || (!server.java_path.trim().is_empty()
+                            && Path::new(server.java_path.trim()).starts_with(&root)))
+            })
+            .map(|server| server.name.clone())
+            .collect();
+        if !referrers.is_empty() {
+            referrers.sort();
+            self.toast(
+                format!(
+                    "The Java runtime in {} is still referenced by {}. Repoint those servers first.",
+                    cfg.name,
+                    referrers.join(", ")
+                ),
+                true,
+            );
+            return;
+        }
+        match java_runtime::remove_server_runtime(&cfg) {
+            Ok(bytes) => {
+                if Path::new(cfg.java_path.trim()).starts_with(&root) {
+                    if let Some(stored) = self.cfg.find_mut(id) {
+                        stored.java_path.clear();
+                    }
+                    if let Some(draft) = self
+                        .server_ui
+                        .get_mut(id)
+                        .and_then(|state| state.draft.as_mut())
+                    {
+                        draft.java_path.clear();
+                    }
+                    self.cfg.save();
+                }
+                self.java_remove_confirm = None;
+                self.toast(
+                    format!(
+                        "Removed the Java runtime from {} ({}). Crafthost will reuse or download one before the next start.",
+                        cfg.name,
+                        Self::format_disk(bytes)
+                    ),
+                    false,
+                );
+                let servers = self.cfg.servers.clone();
+                self.java
+                    .spawn(move || Ok(java_runtime::scan_available(&servers)));
+            }
+            Err(error) => self.toast(error, true),
+        }
+    }
+
+    /// The Java release required to start this server. The jar's class header
+    /// supplies the exact minimum for Paper/vanilla; loader servers also get
+    /// the selected game's minimum, because their launcher/args file may not
+    /// contain the Minecraft classes that would reveal it. Metadata is cached
+    /// by path and file metadata, while the game part is recomputed so a
+    /// migration or version edit cannot leave a stale requirement.
+    pub fn required_java_for(&mut self, id: &str, jar: &Path) -> Option<u32> {
+        let metadata = fs::metadata(jar).ok();
+        let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
+        let len = metadata.map(|meta| meta.len()).unwrap_or(0);
+        // The selected game version supplies a minimum for every software
+        // type, not only loader launchers. The jar's class-file major can still
+        // raise it. This keeps a Vanilla/Paper server on the documented Java 21
+        // even when its jar has not been replaced or read yet, instead of
+        // falling through to the Java 25 default.
+        let game_required = self
+            .cfg
+            .find(id)
+            .map(|cfg| loader::required_java_for_game(&cfg.version));
+        let combine = |jar_required: Option<u32>| match (jar_required, game_required) {
+            (Some(jar), Some(game)) => Some(jar.max(game)),
+            (Some(jar), None) => Some(jar),
+            (None, Some(game)) => Some(game),
+            (None, None) => None,
+        };
+        if let Some(state) = self.server_ui.get_mut(id) {
+            if let Some((cached, cached_modified, cached_len, required)) = &state.required_java {
+                if cached == jar && *cached_modified == modified && *cached_len == len {
+                    return combine(*required);
+                }
+            }
+            let required = minecraft::required_java_major(jar);
+            state.required_java = Some((jar.to_path_buf(), modified, len, required));
+            return combine(required);
+        }
+        combine(minecraft::required_java_major(jar))
+    }
+
+    /// Persist an automatic runtime choice, and update an open Settings draft,
+    /// so the next frame does not show (or save) the incompatible old choice.
+    fn adopt_java_path(&mut self, id: &str, path: &str) {
+        let mut changed = false;
+        if let Some(cfg) = self.cfg.find_mut(id) {
+            if !cfg.java_path.eq_ignore_ascii_case(path) {
+                cfg.java_path = path.to_string();
+                changed = true;
+            }
+        }
+        if changed {
+            self.cfg.save();
+        }
+        if let Some(draft) = self.server_ui.get_mut(id).and_then(|ui| ui.draft.as_mut()) {
+            draft.java_path = path.to_string();
+        }
+    }
+
+    /// Major version of a runtime, using the scanned list first and asking
+    /// `java -version` only for a custom executable outside that list.
+    pub fn java_major(&self, path: &str) -> Option<u32> {
+        if let Some(install) = self
+            .java_list
+            .iter()
+            .find(|install| install.path.eq_ignore_ascii_case(path))
+        {
+            return install.major();
+        }
+        minecraft::java_version(path).and_then(|version| {
+            version
+                .split('.')
+                .next()
+                .and_then(|value| value.parse().ok())
+        })
+    }
+
+    /// Loads Mojang's version catalog once. Settings, the header and the
+    /// new-server dialog share this so none of them shows a dead-end picker.
+    pub fn ensure_versions(&mut self) {
+        if self.versions_attempted || self.versions.running() || !self.version_list.is_empty() {
+            return;
+        }
+        self.versions_attempted = true;
+        self.versions
+            .spawn(|| minecraft::fetch_versions().map_err(|e| format!("{e:#}")));
+        self.ctx.request_repaint();
+    }
+
+    /// Explicit retry after a failed or empty fetch.
+    pub fn retry_versions(&mut self) {
+        // A retry supersedes the failure it is retrying. Without this the red
+        // banner stayed above a version picker that had just started working.
+        self.action_error = None;
+        if self.versions.running() {
+            return;
+        }
+        self.versions_attempted = false;
+        self.versions_error = None;
+        self.ensure_versions();
+    }
+
+    /// Loads the selected source's version catalog. Vanilla uses Mojang's
+    /// release catalog directly; proxies have their own picker.
+    pub fn ensure_source_versions(&mut self) {
+        let flavor = self.new.server_type;
+        if !flavor.needs_source_catalog() {
+            self.source_versions_key = None;
+            self.source_versions_list.clear();
+            self.source_experimental_list.clear();
+            self.source_versions_error = None;
+            return;
+        }
+        if let Some(cached) = self.source_versions_cache.get(&flavor) {
+            self.source_versions_key = Some(flavor);
+            self.source_versions_list = cached.stable.clone();
+            self.source_experimental_list = cached.experimental.clone();
+            self.source_versions_error = None;
+            return;
+        }
+        if self.source_versions_key == Some(flavor)
+            && (self.source_versions.running() || self.source_versions_error.is_some())
+        {
+            return;
+        }
+        // A result for the previous flavor must finish before this slot can be
+        // reused; the next frame starts the new request.
+        if self.source_versions.running() {
+            return;
+        }
+        self.source_versions_key = Some(flavor);
+        self.source_versions_list.clear();
+        self.source_experimental_list.clear();
+        self.source_versions_error = None;
+        self.source_versions_request = Some(flavor);
+        let sources = self.software_sources.clone();
+        let loader_sources = self.loader_sources.clone();
+        self.source_versions.spawn(move || {
+            if flavor.needs_loader() {
+                loader::supported_games(flavor, &loader_sources).map(|versions| {
+                    software::SourceCatalog {
+                        stable: versions.clone(),
+                        experimental: versions,
+                    }
+                })
+            } else {
+                software::supported_versions(flavor, &sources)
+            }
+            .map_err(|error| format!("{error:#}"))
+        });
+        self.ctx.request_repaint();
+    }
+
+    pub fn retry_source_versions(&mut self) {
+        self.action_error = None;
+        if self.source_versions.running() {
+            return;
+        }
+        if let Some(flavor) = self.source_versions_key {
+            self.source_versions_cache.remove(&flavor);
+        }
+        self.source_versions_key = None;
+        self.source_versions_request = None;
+        self.source_versions_list.clear();
+        self.source_experimental_list.clear();
+        self.source_versions_error = None;
+        self.ensure_source_versions();
+    }
+
+    /// Drop a loader selection when the software or game version changes. An
+    /// in-flight request for the old key is discarded by `poll_async`.
+    pub fn reset_loader_choice(&mut self) {
+        self.new.loader_version.clear();
+        self.loader_catalog = LoaderCatalog::default();
+        self.loader_key = None;
+        self.loader_request = None;
+        self.loader_attempted = None;
+        self.loader_error = None;
+    }
+
+    /// Load Fabric/Quilt/Forge/NeoForge builds for the selected software and
+    /// Minecraft version. Results are keyed so a late response cannot populate
+    /// a newer dialog choice.
+    pub fn ensure_loader_versions(&mut self) {
+        let flavor = self.new.server_type;
+        if !flavor.needs_loader() || self.new.version.trim().is_empty() {
+            return;
+        }
+        let key = LoaderKey {
+            flavor,
+            game: self.new.version.trim().to_string(),
+        };
+        if self.loader_key.as_ref() != Some(&key) {
+            self.loader_key = Some(key.clone());
+            self.loader_catalog = LoaderCatalog::default();
+            self.loader_request = None;
+            self.loader_attempted = None;
+            self.loader_error = None;
+            self.new.loader_version.clear();
+        }
+        if self.loader_attempted.as_ref() == Some(&key) || self.loader_async.running() {
+            return;
+        }
+        self.loader_attempted = Some(key.clone());
+        self.loader_request = Some(key.clone());
+        let game = key.game.clone();
+        let sources = self.loader_sources.clone();
+        self.loader_async.spawn(move || {
+            loader::fetch_catalog(flavor, &game, &sources).map_err(|error| format!("{error:#}"))
+        });
+        self.ctx.request_repaint();
+    }
+
+    pub fn retry_loader_versions(&mut self) {
+        self.action_error = None;
+        if self.loader_async.running() {
+            return;
+        }
+        self.loader_attempted = None;
+        self.loader_catalog = LoaderCatalog::default();
+        self.loader_error = None;
+        self.new.loader_version.clear();
+        self.ensure_loader_versions();
+    }
+
+    /// The installer runs on Java and the installed server must run on it too,
+    /// so the required release follows the selected game version (Java 17 for
+    /// 1.20.4 and older, 21 for 1.20.5–1.21, 25 for 26.x). Refuse before a
+    /// staging folder or server record exists, and pick the lowest compatible
+    /// runtime instead of blindly using the newest installation.
+    fn installer_java(&self, flavor: ServerFlavor, game: &str) -> Result<Option<String>, String> {
+        if !flavor.needs_java_installer() {
+            return Ok(None);
+        }
+        let required = loader::required_java_for_game(game);
+        let legacy_forge = flavor == ServerFlavor::Forge && !loader::supports_forge_args(game);
+        let exact_java8 = legacy_forge || (flavor.is_buildtools() && required == 8);
+        if self.java_list.is_empty() {
+            if self.java.running() {
+                return Err(
+                    "Java is still being detected. Try creating the server again in a moment."
+                        .to_string(),
+                );
+            }
+            return Err(format!(
+                "{} needs {} for Minecraft {game}. Install a runtime first; no server folder was created.",
+                flavor.label(),
+                if exact_java8 {
+                    "Java 8".to_string()
+                } else {
+                    format!("Java {required} or newer")
+                }
+            ));
+        }
+        let compatible = self
+            .java_list
+            .iter()
+            .filter(|install| {
+                install
+                    .major()
+                    .map(|major| {
+                        if exact_java8 {
+                            major == 8
+                        } else {
+                            major >= required
+                        }
+                    })
+                    .unwrap_or(false)
+            })
+            .min_by_key(|install| install.major().unwrap_or(u32::MAX));
+        match compatible {
+            Some(install) => Ok(Some(install.path.clone())),
+            None => {
+                let newest = self
+                    .java_list
+                    .iter()
+                    .max_by_key(|install| install.major().unwrap_or(0));
+                Err(format!(
+                    "{} needs {} for Minecraft {game}, but the newest detected runtime is Java {}. No server folder was created.",
+                    flavor.label(),
+                    if exact_java8 {
+                        if legacy_forge {
+                            "Java 8 (legacy Forge)".to_string()
+                        } else {
+                            "Java 8 (legacy BuildTools)".to_string()
+                        }
+                    } else {
+                        format!("Java {required} or newer")
+                    },
+                    newest
+                        .and_then(|install| install.major())
+                        .map(|major| major.to_string())
+                        .unwrap_or_else(|| "unknown".to_string())
+                ))
+            }
+        }
+    }
+
+    /// Starts a loader creation after all validations. The folder itself is not
+    /// touched until the job prepares a sibling staging directory. The new
+    /// config is added only on success.
+    pub(crate) fn start_loader_create(&mut self, name: &str, target: PathBuf, created_dir: bool) {
+        if self.new.pending.is_some() {
+            return;
+        }
+        let flavor = self.new.server_type;
+        let game = self.new.version.trim().to_string();
+        if game.is_empty() {
+            self.toast("Choose a Minecraft version first.", true);
+            return;
+        }
+        let key = LoaderKey {
+            flavor,
+            game: game.clone(),
+        };
+        if self.loader_key.as_ref() != Some(&key) || self.loader_catalog.versions.is_empty() {
+            self.toast(
+                format!(
+                    "Wait for the live {} version list to load before creating the server.",
+                    flavor.label()
+                ),
+                true,
+            );
+            return;
+        }
+        if self.new.loader_version.trim().is_empty() {
+            self.toast("Choose a loader version.", true);
+            return;
+        }
+        let java = match self.installer_java(flavor, &game) {
+            Ok(java) => java,
+            Err(error) => {
+                self.toast(error, true);
+                return;
+            }
+        };
+        let mut cfg = ServerConfig::new(name, target.clone());
+        let created_id = cfg.id.clone();
+        cfg.version = game.clone();
+        cfg.software = flavor.software().to_string();
+        // The installer may have borrowed a runtime from another Crafthost
+        // server or the shared cache, but this new server must not reference
+        // that path for launch. Leave the field empty; the first Start resolves
+        // the game's required major and copies a verified runtime into this
+        // server's own folder.
+        cfg.java_path.clear();
+        cfg.memory_max_mb = self.new.ram;
+        cfg.memory_min_mb = (self.new.ram / 2).max(512);
+        cfg.tunnel_enabled = self.new.invite_friends;
+        cfg.tunnel_provider = self.new.invite_provider;
+        cfg.playit_tunnel = self.new.invite_playit_tunnel;
+        cfg.tunnel_fallback = self.new.invite_fallback;
+        cfg.geyser = self.new.geyser && software::geyser_compatible(flavor);
+        cfg.playit_bedrock =
+            self.new.invite_playit_bedrock && cfg.playit_tunnel != PlayitTunnel::RawUdp;
+        cfg.bedrock_port = self.new.bedrock_port;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let plan = match loader::create_plan(
+            flavor,
+            &game,
+            self.new.loader_version.trim(),
+            &self.loader_catalog,
+            &self.loader_sources,
+            target.clone(),
+            cfg,
+            java,
+            cancel.clone(),
+        ) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.toast(format!("Could not prepare the loader: {error:#}"), true);
+                return;
+            }
+        };
+        let accept_eula = self.new.accept_eula;
+        let preset = self.new.preset;
+        let auto_start = self.new.start_after_create;
+        let port = self.new.port;
+        let players = self.new.players;
+        let motd = if self.new.motd.trim().is_empty() {
+            presets::suggested_motd(name)
+        } else {
+            self.new.motd.trim().to_string()
+        };
+        let world = if self.new.world.trim().is_empty() {
+            presets::suggested_world(name)
+        } else {
+            self.new.world.trim().to_string()
+        };
+        let runner = self.installer_runner.clone();
+        let commit_cancel = cancel.clone();
+        let geyser = (self.new.geyser && software::geyser_compatible(flavor))
+            .then_some(self.new.bedrock_port);
+        let geyser_sources = self.software_sources.clone();
+        let geyser_cancel = cancel.clone();
+        let slot = Arc::new(Mutex::new(None));
+        let finish_slot = slot.clone();
+        let label = format!("Creating {} {} server", flavor.label(), game);
+        let progress = self.spawn_job(
+            label.clone(),
+            None,
+            Some(target),
+            JobKind::LoaderCreate {
+                flavor,
+                config: finish_slot,
+                cancel: cancel.clone(),
+                created_dir,
+            },
+            Box::new(move |progress| {
+                let prepared = loader::prepare(&plan, &runner, progress)
+                    .map_err(|error| format!("{error:#}"))?;
+                if accept_eula {
+                    minecraft::accept_eula(prepared.path())
+                        .map_err(|error| format!("could not write eula.txt: {error:#}"))?;
+                }
+                if let Some(preset) = preset {
+                    presets::apply_to_dir(prepared.path(), preset).map_err(|error| {
+                        format!("could not apply the {} preset: {error:#}", preset.label())
+                    })?;
+                }
+                presets::apply_identity(prepared.path(), port, players, &motd, &world)
+                    .map_err(|error| format!("could not write server defaults: {error:#}"))?;
+                if let Some(bedrock_port) = geyser {
+                    software::install_geyser(
+                        prepared.path(),
+                        flavor,
+                        &game,
+                        bedrock_port,
+                        &geyser_sources,
+                        &geyser_cancel,
+                        progress,
+                    )
+                    .map_err(|error| format!("could not install Geyser: {error:#}"))?;
+                }
+                if commit_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(
+                        "Loader creation was cancelled; the staging folder was removed."
+                            .to_string(),
+                    );
+                }
+                let config = prepared.commit().map_err(|error| format!("{error:#}"))?;
+                let mut guard = slot
+                    .lock()
+                    .map_err(|_| "the creation result was lost".to_string())?;
+                *guard = Some(config);
+                progress(1.0, "Server folder ready");
+                Ok(())
+            }),
+        );
+        self.new.pending = Some(PendingNewServer {
+            label: label.clone(),
+            flavor,
+            progress,
+            cancel,
+            staged: true,
+        });
+        self.pending_auto_start = auto_start.then_some(created_id);
+        self.new.open = true;
+        self.ctx.request_repaint();
+    }
+
+    /// Stages a direct fork, proxy, or BuildTools server. The target folder is
+    /// untouched until the download/build, preset and optional Geyser plugin
+    /// have all succeeded in the sibling staging folder.
+    pub(crate) fn start_software_create(
+        &mut self,
+        name: &str,
+        target: PathBuf,
+        port: u16,
+        created_dir: bool,
+    ) {
+        if self.new.pending.is_some() {
+            return;
+        }
+        let flavor = self.new.server_type;
+        let game = if flavor.is_proxy() {
+            self.new.proxy_version.trim().to_string()
+        } else {
+            self.new.version.trim().to_string()
+        };
+        if game.is_empty() {
+            self.toast("Choose a version first.", true);
+            return;
+        }
+        if flavor.is_buildtools() && !software::git_available() {
+            self.toast(
+                "Spigot and Bukkit are compiled by BuildTools, which needs Git on PATH. Install Git and try again; no server folder was created.",
+                true,
+            );
+            return;
+        }
+        let java = if flavor.is_buildtools() {
+            match self.installer_java(flavor, &game) {
+                Ok(java) => java,
+                Err(error) => {
+                    self.toast(error, true);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let mut cfg = ServerConfig::new(name, target.clone());
+        cfg.version = game.clone();
+        cfg.software = flavor.software().to_string();
+        // BuildTools/installer Java is temporary. The server itself uses a
+        // runtime copied into its own folder on first Start.
+        cfg.java_path.clear();
+        cfg.memory_max_mb = self.new.ram;
+        cfg.memory_min_mb = (self.new.ram / 2).max(512);
+        cfg.tunnel_enabled = self.new.invite_friends;
+        cfg.tunnel_provider = self.new.invite_provider;
+        cfg.playit_tunnel = self.new.invite_playit_tunnel;
+        cfg.tunnel_fallback = self.new.invite_fallback;
+        cfg.geyser = self.new.geyser && software::geyser_compatible(flavor);
+        cfg.playit_bedrock =
+            self.new.invite_playit_bedrock && cfg.playit_tunnel != PlayitTunnel::RawUdp;
+        cfg.bedrock_port = self.new.bedrock_port;
+        if flavor.is_proxy() {
+            cfg.server_args.clear();
+        }
+        let accept_eula = self.new.accept_eula;
+        let preset = self.new.preset;
+        let auto_start = self.new.start_after_create;
+        let players = self.new.players;
+        let motd = if self.new.motd.trim().is_empty() {
+            presets::suggested_motd(name)
+        } else {
+            self.new.motd.trim().to_string()
+        };
+        let world = if self.new.world.trim().is_empty() {
+            presets::suggested_world(name)
+        } else {
+            self.new.world.trim().to_string()
+        };
+        let geyser = (self.new.geyser && software::geyser_compatible(flavor))
+            .then_some(self.new.bedrock_port);
+        let geyser_game = if self.new.version.trim().is_empty() {
+            self.releases.first().cloned().unwrap_or_default()
+        } else {
+            self.new.version.trim().to_string()
+        };
+        let experimental = self.new.experimental;
+        let sources = self.software_sources.clone();
+        let cache = self.buildtools_cache.clone();
+        let runner = self.buildtools_runner.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let created_id = cfg.id.clone();
+        let slot = Arc::new(Mutex::new(None));
+        let finish_slot = slot.clone();
+        let worker_cancel = cancel.clone();
+        let label = format!("Creating {} {} server", flavor.label(), game);
+        let progress = self.spawn_job(
+            label.clone(),
+            None,
+            Some(target),
+            JobKind::SoftwareCreate {
+                flavor,
+                config: finish_slot,
+                cancel: cancel.clone(),
+                created_dir,
+            },
+            Box::new(move |progress| {
+                let prepared = software::prepare(
+                    flavor,
+                    &game,
+                    &cfg.dir,
+                    port,
+                    &motd,
+                    players,
+                    cfg.clone(),
+                    java,
+                    &sources,
+                    &cache,
+                    experimental,
+                    &worker_cancel,
+                    runner.as_ref(),
+                    progress,
+                )
+                .map_err(|error| format!("{error:#}"))?;
+                if !flavor.is_proxy() {
+                    if accept_eula {
+                        minecraft::accept_eula(prepared.path())
+                            .map_err(|error| format!("could not write eula.txt: {error:#}"))?;
+                    }
+                    if let Some(preset) = preset {
+                        presets::apply_to_dir(prepared.path(), preset).map_err(|error| {
+                            format!("could not apply the {} preset: {error:#}", preset.label())
+                        })?;
+                    }
+                    presets::apply_identity(prepared.path(), port, players, &motd, &world)
+                        .map_err(|error| format!("could not write server defaults: {error:#}"))?;
+                }
+                if let Some(bedrock_port) = geyser {
+                    software::install_geyser(
+                        prepared.path(),
+                        flavor,
+                        &geyser_game,
+                        bedrock_port,
+                        &sources,
+                        &worker_cancel,
+                        progress,
+                    )
+                    .map_err(|error| format!("could not install Geyser: {error:#}"))?;
+                }
+                if worker_cancel.load(Ordering::SeqCst) {
+                    return Err(
+                        "Server creation was cancelled; the staging folder was removed."
+                            .to_string(),
+                    );
+                }
+                let config = prepared.commit().map_err(|error| format!("{error:#}"))?;
+                let mut guard = slot
+                    .lock()
+                    .map_err(|_| "the creation result was lost".to_string())?;
+                *guard = Some(config);
+                progress(1.0, "Server folder ready");
+                Ok(())
+            }),
+        );
+        self.new.pending = Some(PendingNewServer {
+            label,
+            flavor,
+            progress,
+            cancel,
+            staged: true,
+        });
+        self.pending_auto_start = auto_start.then_some(created_id);
+        self.new.open = true;
+        self.ctx.request_repaint();
+    }
+
+    /// One-click Vanilla/Paper creation. Everything failure-prone (folder,
+    /// settings, jar, optional Geyser) happens in the worker with real step
+    /// labels; the config is registered only after all of it succeeded. The
+    /// dialog therefore keeps its progress/error surface until the outcome is
+    /// known instead of closing and leaving a background download unaccounted
+    /// for.
+    pub(crate) fn start_direct_create(&mut self, request: DirectCreateRequest) {
+        if self.new.pending.is_some() {
+            self.new_server_failure(
+                "A server creation is already running. Wait for it to finish, then try again.",
+            );
+            return;
+        }
+        let DirectCreateRequest {
+            config,
+            entry,
+            paper,
+            geyser_port,
+            experimental,
+            accept_eula,
+            preset,
+            port,
+            players,
+            motd,
+            world,
+            auto_start,
+        } = request;
+        let id = config.id.clone();
+        let version = config.version.clone();
+        let dir = config.dir.clone();
+        let flavor = if paper {
+            ServerFlavor::Paper
+        } else {
+            ServerFlavor::Vanilla
+        };
+        let label = if paper {
+            format!("Creating Paper {version} server")
+        } else {
+            format!("Creating Minecraft {version} server")
+        };
+        let sources = self.software_sources.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let slot = Arc::new(Mutex::new(None));
+        let finish_slot = slot.clone();
+        let cleanup_error = Arc::new(Mutex::new(None));
+        let worker_cleanup = cleanup_error.clone();
+        let work_dir = dir.clone();
+        let progress = self.spawn_job(
+            label.clone(),
+            None,
+            Some(dir.clone()),
+            JobKind::DirectCreate {
+                config: finish_slot.clone(),
+                cancel: cancel.clone(),
+                cleanup_error: cleanup_error.clone(),
+            },
+            Box::new(move |progress| {
+                // The dialog does not touch the disk; this worker owns the
+                // folder lifecycle. Measuring existence and occupancy here is
+                // race-free and cannot freeze the frame before progress shows.
+                let existed = work_dir.exists();
+                if existed {
+                    match fs::read_dir(&work_dir) {
+                        Ok(mut entries) => {
+                            if entries.next().is_some() {
+                                return Err(format!(
+                                    "the folder {} already has files in it. Choose an empty \
+                                     folder or a new folder name, then press Create server again.",
+                                    work_dir.display()
+                                ));
+                            }
+                        }
+                        Err(error) => {
+                            return Err(format!(
+                                "could not check the folder {}: {error}",
+                                work_dir.display()
+                            ));
+                        }
+                    }
+                }
+                let mut folder = CreateFolderGuard::new(work_dir.clone(), existed, worker_cleanup);
+                progress(0.02, "Creating the server folder");
+                fs::create_dir_all(&work_dir)
+                    .map_err(|error| format!("could not create {}: {error}", work_dir.display()))?;
+                if worker_cancel.load(Ordering::SeqCst) {
+                    return Err("Server creation was cancelled; nothing was added.".to_string());
+                }
+
+                progress(0.08, "Writing the server settings");
+                if accept_eula {
+                    minecraft::accept_eula(&work_dir)
+                        .map_err(|error| format!("could not write eula.txt: {error:#}"))?;
+                }
+                if let Some(preset) = preset {
+                    presets::apply_to_dir(&work_dir, preset).map_err(|error| {
+                        format!("could not apply the {} preset: {error:#}", preset.label())
+                    })?;
+                }
+                presets::apply_identity(&work_dir, port, players, &motd, &world)
+                    .map_err(|error| format!("could not write server.properties: {error:#}"))?;
+                if worker_cancel.load(Ordering::SeqCst) {
+                    return Err("Server creation was cancelled; nothing was added.".to_string());
+                }
+
+                let jar = work_dir.join("server.jar");
+                progress(
+                    0.15,
+                    if paper {
+                        "Downloading the Paper server jar"
+                    } else {
+                        "Downloading the Minecraft server jar"
+                    },
+                );
+                if paper {
+                    let artifact = software::fetch_artifact(
+                        ServerFlavor::Paper,
+                        &version,
+                        &sources,
+                        experimental,
+                    )
+                    .map_err(|error| format!("{error:#}"))?;
+                    software::download_artifact(
+                        &artifact,
+                        &jar,
+                        worker_cancel.as_ref(),
+                        &mut |fraction, note| progress(0.15 + fraction * 0.72, note),
+                    )
+                    .map_err(|error| format!("{error:#}"))?;
+                } else {
+                    let entry = entry.ok_or_else(|| {
+                        format!("Minecraft {version} is not in Mojang's version list")
+                    })?;
+                    minecraft::download_server_to_cancellable(
+                        &entry,
+                        &jar,
+                        Some(worker_cancel.as_ref()),
+                        &mut |fraction, note| progress(0.15 + fraction * 0.72, note),
+                    )
+                    .map_err(|error| format!("{error:#}"))?;
+                }
+                if worker_cancel.load(Ordering::SeqCst) {
+                    return Err("Server creation was cancelled; nothing was added.".to_string());
+                }
+
+                if let Some(bedrock_port) = geyser_port {
+                    progress(0.90, "Installing the Geyser plugin");
+                    software::install_geyser(
+                        &work_dir,
+                        flavor,
+                        &version,
+                        bedrock_port,
+                        &sources,
+                        &worker_cancel,
+                        &mut |fraction, note| progress(0.90 + fraction * 0.08, note),
+                    )
+                    .map_err(|error| format!("could not install Geyser: {error:#}"))?;
+                }
+                if worker_cancel.load(Ordering::SeqCst) {
+                    return Err("Server creation was cancelled; nothing was added.".to_string());
+                }
+
+                progress(0.99, "Saving the server");
+                let mut guard = finish_slot
+                    .lock()
+                    .map_err(|_| "the creation result was lost".to_string())?;
+                *guard = Some(CreatedServer {
+                    config,
+                    created_dir: !existed,
+                });
+                // Commit only once the result is stored: if anything below
+                // failed, the guard would still remove this attempt's folder.
+                folder.commit();
+                progress(1.0, "Server folder ready");
+                Ok(())
+            }),
+        );
+        self.new.pending = Some(PendingNewServer {
+            label: label.clone(),
+            flavor,
+            progress,
+            cancel,
+            staged: false,
+        });
+        self.new.error = None;
+        self.new.open = true;
+        self.pending_auto_start = auto_start.then_some(id);
+        self.ctx.request_repaint();
+    }
+
+    fn poll_async(&mut self) {
+        self.join.check.poll();
+        self.sync_join_check();
+
+        if let Some(result) = self.firewall.take() {
+            let pending = self.firewall_pending_start.take();
+            let pending_java = self.firewall_pending_java.take();
+            match result {
+                Ok(code) => {
+                    self.firewall_helper_exit = Some(code);
+                    if let (Some(id), Some(java)) = (&pending, pending_java) {
+                        self.remember_firewall_java(id, &java);
+                    }
+                    self.toast("Java is allowed through Windows Firewall.", false);
+                    if let Some(id) = pending {
+                        self.start_server_with_firewall(&id, false);
+                    }
+                }
+                Err(err) => {
+                    // Starting now would trigger the very Windows prompt the
+                    // approval was meant to prevent. Let the user choose again.
+                    self.firewall_helper_exit = None;
+                    self.toast(err, true);
+                }
+            }
+        }
+
+        if !self.java.running() {
+            if let Some(result) = self.java.take() {
+                match result {
+                    Ok(mut list) => {
+                        list.sort_by(|a, b| b.major().unwrap_or(0).cmp(&a.major().unwrap_or(0)));
+                        self.java_list = list;
+                    }
+                    Err(err) => self.toast(format!("Java scan failed: {err}"), true),
+                }
+            }
+        }
+
+        if !self.versions.running() {
+            if let Some(result) = self.versions.take() {
+                match result {
+                    Ok(list) => {
+                        self.releases = list
+                            .iter()
+                            .filter(|v| v.kind == "release")
+                            .map(|v| v.id.clone())
+                            .take(400)
+                            .collect();
+                        if let Some(first) = self.releases.first() {
+                            if self.new.version.is_empty() {
+                                self.new.version = first.clone();
+                            }
+                        }
+                        self.version_list = list;
+                        self.versions_error = None;
+                    }
+                    Err(err) => {
+                        self.versions_error = Some(err.clone());
+                        self.toast(format!("Version list failed: {err}"), true);
+                    }
+                }
+            }
+        }
+
+        if !self.source_versions.running() {
+            if let Some(result) = self.source_versions.take() {
+                let request = self.source_versions_request.take();
+                if request.is_some() && request == self.source_versions_key {
+                    match result {
+                        Ok(catalog) => {
+                            if let Some(flavor) = request {
+                                self.source_versions_cache.insert(flavor, catalog.clone());
+                            }
+                            self.source_versions_list = catalog.stable;
+                            self.source_experimental_list = catalog.experimental;
+                            self.source_versions_error = None;
+                        }
+                        Err(error) => {
+                            self.source_versions_list.clear();
+                            self.source_experimental_list.clear();
+                            self.source_versions_error = Some(error);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !self.loader_async.running() {
+            if let Some(result) = self.loader_async.take() {
+                let request = self.loader_request.take();
+                if request.is_some() && request == self.loader_key {
+                    match result {
+                        Ok(mut catalog) => {
+                            if self.new.loader_version.is_empty()
+                                || !catalog
+                                    .versions
+                                    .iter()
+                                    .any(|version| version.id == self.new.loader_version)
+                            {
+                                self.new.loader_version = catalog
+                                    .versions
+                                    .first()
+                                    .map(|version| version.id.clone())
+                                    .unwrap_or_default();
+                            }
+                            // The format shown in the dialog is the live label;
+                            // the id remains what the installer receives.
+                            for version in &mut catalog.versions {
+                                if version.label.trim().is_empty() {
+                                    version.label = version.id.clone();
+                                }
+                            }
+                            self.loader_catalog = catalog;
+                            self.loader_error = None;
+                        }
+                        Err(error) => {
+                            self.loader_catalog = LoaderCatalog {
+                                versions: Vec::new(),
+                                installer: String::new(),
+                                installer_url: String::new(),
+                            };
+                            self.loader_error = Some(error.clone());
+                            self.new.loader_version.clear();
+                            self.toast(format!("Loader list failed: {error}"), true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Registers a fully prepared server. The folder is already committed by
+    /// the worker; if the server list cannot be persisted, that folder is
+    /// rolled back and the dialog keeps a full explanation, so the user never
+    /// gets a server that silently disappears on the next launch.
+    fn complete_created_server(
+        &mut self,
+        config: ServerConfig,
+        flavor_label: &str,
+        created_dir: bool,
+    ) {
+        self.new.pending = None;
+        self.initial_retry = None;
+        let dir = config.dir.clone();
+        if let Err(error) = self.try_add_server_config(config.clone()) {
+            let reset = reset_created_folder(&dir, !created_dir);
+            let removal = create_rollback_note(&dir, created_dir, reset);
+            let message = format!(
+                "The server was prepared in {} but Crafthost could not save its server \
+                 list in {}: {error}\n\n{removal} Check that this location is writable \
+                 (antivirus or a read-only Windows profile can block it), then create the \
+                 server again.",
+                dir.display(),
+                crate::model::data_dir().display()
+            );
+            self.new.open = true;
+            self.pending_auto_start = None;
+            self.new.error = Some(message.clone());
+            // The banner must keep the folder/cleanup facts after the dialog
+            // closes, not only the config error.
+            self.toast(message, true);
+            return;
+        }
+        self.selected = Some(config.id.clone());
+        self.load_server(&config.id);
+        self.tab = Tab::Console;
+        self.new = NewServerForm::default();
+        self.action_error = None;
+        self.toast(format!("Created {} ({flavor_label})", config.name), false);
+        let auto = self.pending_auto_start.as_deref() == Some(config.id.as_str());
+        self.pending_auto_start = None;
+        if auto {
+            // Start owns Java reuse/copy/download.
+            self.start_server(&config.id);
+        }
+    }
+
+    /// The worker reported success but produced no config. That is a bug, not a
+    /// user mistake; keep the form and say so instead of failing silently.
+    fn created_server_lost(&mut self, label: &str) {
+        self.new.pending = None;
+        self.new.open = true;
+        self.pending_auto_start = None;
+        let message = format!(
+            "{label} creation finished without a server configuration. Nothing was added \
+             to your server list. Press Create server to try again; if this repeats, the \
+             folder may be blocked by another program."
+        );
+        self.new.error = Some(message.clone());
+        self.toast(message, true);
+    }
+
+    fn poll_jobs(&mut self) {
+        for index in 0..self.jobs.len() {
+            if self.jobs[index].finished {
+                continue;
+            }
+            let (done, error, message) = {
+                let guard = match self.jobs[index].progress.lock() {
+                    Ok(g) => g,
+                    Err(_) => continue,
+                };
+                (guard.done, guard.error.clone(), guard.message.clone())
+            };
+            if !done {
+                continue;
+            }
+            self.jobs[index].finished = true;
+            let label = self.jobs[index].label.clone();
+            let kind = self.jobs[index].kind.clone();
+            match error {
+                Some(mut err) => {
+                    let mut cancelled_create = false;
+                    let mut cancelled_cleanup_error = false;
+                    let mut create_error: Option<String> = None;
+                    if let JobKind::Restore { archive_name, .. } = &kind {
+                        if err.starts_with("background job panicked") {
+                            err.push_str(
+                                ". The restore may have stopped mid-swap; if the world is \
+                                 missing, look for a .crafthost-restore-old-* folder in the \
+                                 server folder.",
+                            );
+                        }
+                        self.restore_failures.push(RestoreFailure {
+                            archive: archive_name.clone(),
+                            detail: err.clone(),
+                        });
+                    }
+                    if let JobKind::Backup {
+                        server_id,
+                        automatic: true,
+                        ..
+                    } = &kind
+                    {
+                        self.record_backup_failure(server_id, &err);
+                    }
+                    if let JobKind::CatalogInstall { server_id, .. } = &kind {
+                        // Reopen the catalog so the chosen file is still in
+                        // front of the user after a download/install error.
+                        if let Some(state) = self.server_ui.get_mut(server_id) {
+                            state.catalog.open = true;
+                        }
+                    }
+                    if let JobKind::DirectCreate { cleanup_error, .. } = &kind {
+                        if let Some(note) = cleanup_error.lock().ok().and_then(|slot| slot.clone())
+                        {
+                            // Do not claim the folder was removed when a locked
+                            // jar or antivirus left files behind.
+                            err.push_str(&format!(
+                                "\n\nThe files this attempt added could not be fully removed: \
+                                 {note}. Delete the remaining files from the server folder before \
+                                 retrying."
+                            ));
+                        }
+                    }
+                    if matches!(
+                        &kind,
+                        JobKind::LoaderCreate { .. }
+                            | JobKind::SoftwareCreate { .. }
+                            | JobKind::DirectCreate { .. }
+                    ) {
+                        // The worker removed anything it had prepared. Keep the
+                        // completed form and show the reason in the dialog, not
+                        // only in a five-second toast.
+                        self.new.pending = None;
+                        self.new.open = true;
+                        self.pending_auto_start = None;
+                        if err.contains("cancelled") {
+                            cancelled_create = true;
+                            let mut message = "Server creation was cancelled. Nothing was added \
+                                               to your server list. Press Create server to start \
+                                               again."
+                                .to_string();
+                            if let Some((_, note)) =
+                                err.split_once("\n\nThe files this attempt added")
+                            {
+                                cancelled_cleanup_error = true;
+                                message.push_str("\n\nThe files this attempt added");
+                                message.push_str(note);
+                            }
+                            self.new.error = Some(message);
+                        } else {
+                            self.new.error = Some(format!(
+                                "{label} failed.\n\n{err}\n\nNothing was added to your server \
+                                 list. Check the selected version, the folder path and your \
+                                 internet connection, then press Create server again."
+                            ));
+                        }
+                        // A clean cancel is informational. If cleanup failed,
+                        // the user must see the remaining files in the banner
+                        // too, not just in the form.
+                        create_error = if cancelled_create && !cancelled_cleanup_error {
+                            None
+                        } else {
+                            self.new.error.clone()
+                        };
+                    }
+                    if let JobKind::ServerDownload {
+                        server_id,
+                        initial: true,
+                        created_dir,
+                        ..
+                    } = &kind
+                    {
+                        let server_id = server_id.clone();
+                        let folder = self.cfg.find(&server_id).map(|cfg| cfg.dir.clone());
+                        self.cfg.servers.retain(|server| server.id != server_id);
+                        self.cfg.save();
+                        self.server_ui.remove(&server_id);
+                        self.runtimes.remove(&server_id);
+                        if self.selected.as_deref() == Some(server_id.as_str()) {
+                            self.selected =
+                                self.cfg.servers.first().map(|server| server.id.clone());
+                        }
+                        if let Some(folder) = folder {
+                            let shared = self.cfg.servers.iter().any(|server| server.dir == folder);
+                            if !shared {
+                                if *created_dir {
+                                    let _ = std::fs::remove_dir_all(&folder);
+                                } else {
+                                    // The user picked an existing empty folder. Keep
+                                    // the folder itself, but remove everything this
+                                    // failed attempt added (jar, plugins, configs).
+                                    if let Ok(entries) = std::fs::read_dir(&folder) {
+                                        for entry in entries.flatten() {
+                                            let path = entry.path();
+                                            if path.is_dir() {
+                                                let _ = std::fs::remove_dir_all(path);
+                                            } else {
+                                                let _ = std::fs::remove_file(path);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if self.new.open {
+                            // Another New Server form is already open. Never
+                            // overwrite what the user has typed there with an
+                            // older failed attempt.
+                            self.initial_retry = None;
+                        } else {
+                            self.new = self.initial_retry.take().unwrap_or_default();
+                            self.new.open = true;
+                            self.initial_retry = None;
+                            err.push_str(
+                                " No server was created; the incomplete server was removed.",
+                            );
+                            // Keep the full explanation in the dialog. The
+                            // toast alone is short-lived and truncated.
+                            self.new.error = Some(format!(
+                                "{err}\n\nCheck your internet connection and that the \
+                                 folder is writable, then press Create server again."
+                            ));
+                            create_error = self.new.error.clone();
+                        }
+                        if !err.contains("No server was created") {
+                            err.push_str(
+                                " No server was created; the incomplete server was removed.",
+                            );
+                        }
+                    }
+                    if matches!(&kind, JobKind::ServerDownload { .. }) {
+                        self.pending_auto_start = None;
+                    }
+                    if matches!(&kind, JobKind::Java { .. }) {
+                        self.java_setup.error = Some(err.clone());
+                        self.java_setup.done = false;
+                        self.java_setup.open = true;
+                        self.pending_java_start = None;
+                    }
+                    if let JobKind::InstallFile {
+                        server_id,
+                        relative,
+                        source,
+                    } = &kind
+                    {
+                        // A copy can fail after the form closed. Reopen it with
+                        // the same source and folder so the specific error can
+                        // be retried without retyping the path.
+                        if let Some(state) = self.server_ui.get_mut(server_id) {
+                            state.files.install_open = true;
+                            state.files.install_source = source.to_string_lossy().into_owned();
+                            state.files.install_destination =
+                                if relative.parent() == Some(Path::new("mods")) {
+                                    files::InstallDestination::Mods
+                                } else {
+                                    files::InstallDestination::Plugins
+                                };
+                            state.files.install_replace = None;
+                        }
+                    }
+                    if let Some(message) = create_error {
+                        // The banner must carry the same path-and-next-step
+                        // explanation as the dialog, not just the raw error.
+                        self.toast(message, true);
+                    } else if cancelled_create {
+                        self.toast(
+                            format!("{label}: creation cancelled; nothing was added."),
+                            false,
+                        );
+                    } else {
+                        let advice = match &kind {
+                            JobKind::ServerDownload { initial: true, .. } => {
+                                "\n\nCheck your internet connection and that the folder is \
+                                 writable, then press Create server again."
+                            }
+                            JobKind::ServerDownload { .. } => {
+                                "\n\nCheck your internet connection and any antivirus or \
+                                 firewall blocking Crafthost, confirm the chosen version, then \
+                                 press Download again."
+                            }
+                            JobKind::Migration { .. } => {
+                                "\n\nCheck that the server is stopped and your internet \
+                                 connection works, then try the migration again."
+                            }
+                            _ => "",
+                        };
+                        self.toast(format!("{label} failed: {err}{advice}"), true);
+                    }
+                }
+                None => match kind {
+                    JobKind::Restore {
+                        server_id,
+                        archive_name,
+                        ..
+                    } => {
+                        let detail = if message.trim().is_empty() {
+                            "backup".to_string()
+                        } else {
+                            message
+                        };
+                        self.toast(format!("Restored {detail} from {archive_name}."), false);
+                        self.load_server(&server_id);
+                    }
+                    JobKind::ServerDownload {
+                        server_id,
+                        version,
+                        software,
+                        ..
+                    } => {
+                        self.initial_retry = None;
+                        self.toast(format!("{label} — done."), false);
+                        self.remember_download(&server_id, &version, &software);
+                        if let Some(state) = self.server_ui.get_mut(&server_id) {
+                            state.required_java = None;
+                        }
+                        // Do not reload properties here: that would discard
+                        // unsaved edits in the properties editor.
+                        let _ = self.runtime(&server_id);
+                        if self.pending_auto_start.as_deref() == Some(server_id.as_str()) {
+                            self.pending_auto_start = None;
+                            // Start owns Java resolution now: it reuses/copies a
+                            // verified runtime or starts the one managed
+                            // download, then launches after it is ready.
+                            self.start_server(&server_id);
+                        }
+                    }
+                    JobKind::InstallFile {
+                        server_id,
+                        relative,
+                        ..
+                    } => {
+                        let name = relative
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let folder = relative
+                            .parent()
+                            .map(files::display_relative)
+                            .unwrap_or_default();
+                        self.toast(format!("Installed {name} into {folder}."), false);
+                        if let Some(state) = self.server_ui.get_mut(&server_id) {
+                            state.files.relative =
+                                relative.parent().map(Path::to_path_buf).unwrap_or_default();
+                            state.files.reload_requested = true;
+                            // The form that started this job was closed before
+                            // the job began. Do not close a different form the
+                            // user opened while the install was running.
+                        }
+                    }
+                    JobKind::CatalogInstall {
+                        server_id,
+                        relative,
+                        project,
+                        ..
+                    } => {
+                        let folder = relative
+                            .parent()
+                            .map(files::display_relative)
+                            .unwrap_or_default();
+                        self.toast(
+                            format!("Installed {project} from Modrinth into {folder}."),
+                            false,
+                        );
+                        if let Some(state) = self.server_ui.get_mut(&server_id) {
+                            state.files.relative =
+                                relative.parent().map(Path::to_path_buf).unwrap_or_default();
+                            state.files.reload_requested = true;
+                            state.catalog.open = false;
+                        }
+                    }
+                    JobKind::SoftwareCreate {
+                        flavor,
+                        config,
+                        created_dir,
+                        ..
+                    } => {
+                        let config = config.lock().ok().and_then(|slot| slot.clone());
+                        match config {
+                            Some(config) => {
+                                self.complete_created_server(config, flavor.label(), created_dir)
+                            }
+                            None => self.created_server_lost(flavor.label()),
+                        }
+                    }
+                    JobKind::LoaderCreate {
+                        flavor,
+                        config,
+                        created_dir,
+                        ..
+                    } => {
+                        let config = config.lock().ok().and_then(|slot| slot.clone());
+                        match config {
+                            Some(config) => {
+                                self.complete_created_server(config, flavor.label(), created_dir)
+                            }
+                            None => self.created_server_lost(flavor.label()),
+                        }
+                    }
+                    JobKind::DirectCreate { config, .. } => {
+                        let outcome = config.lock().ok().and_then(|mut slot| slot.take());
+                        match outcome {
+                            Some(CreatedServer {
+                                config,
+                                created_dir,
+                            }) => {
+                                let software = config.software.clone();
+                                self.complete_created_server(config, &software, created_dir);
+                            }
+                            None => self.created_server_lost("The server"),
+                        }
+                    }
+                    JobKind::Java { result, .. } => {
+                        let installed = result.lock().ok().and_then(|slot| slot.clone());
+                        if let Some(path) = installed.clone() {
+                            let path_text = path.to_string_lossy().to_string();
+                            let version = java_runtime::inspect(
+                                path.parent()
+                                    .and_then(Path::parent)
+                                    .unwrap_or(Path::new("")),
+                                None,
+                            )
+                            .map(|info| info.manifest.major.to_string())
+                            .or_else(|| minecraft::java_version(&path_text));
+                            if !self
+                                .java_list
+                                .iter()
+                                .any(|java| java.path.eq_ignore_ascii_case(&path_text))
+                            {
+                                self.java_list.push(JavaInstall {
+                                    path: path_text.clone(),
+                                    version,
+                                });
+                                self.java_list.sort_by(|a, b| {
+                                    b.major().unwrap_or(0).cmp(&a.major().unwrap_or(0))
+                                });
+                            }
+                            // A download targeted at a server also places the
+                            // verified copy in that folder. Adopt it so Settings
+                            // and the next Start point at the server-local exe.
+                            if let Some(id) = self.java_setup.server_id.clone() {
+                                if self.cfg.find(&id).is_some() {
+                                    self.adopt_java_path(&id, &path_text);
+                                }
+                            }
+                        }
+                        self.java_setup.done = installed.is_some();
+                        self.java_setup.installed = installed;
+                        self.toast(format!("{label} — done."), false);
+                        // Refresh both server-folder runtimes and the one shared
+                        // cache entry that was downloaded for this major.
+                        let servers = self.cfg.servers.clone();
+                        self.java
+                            .spawn(move || Ok(java_runtime::scan_available(&servers)));
+                        // Start requested this runtime and is waiting for it.
+                        let target = self.java_setup.server_id.clone();
+                        if self.pending_java_start.as_deref() == target.as_deref()
+                            && self.java_setup.installed.is_some()
+                        {
+                            self.pending_java_start = None;
+                            self.java_setup.open = false;
+                            if let Some(id) = target {
+                                if self.cfg.find(&id).is_some() {
+                                    self.start_server(&id);
+                                }
+                            }
+                        }
+                    }
+                    JobKind::Migration {
+                        server_id,
+                        version,
+                        software,
+                        jar,
+                    } => {
+                        // A migration started before the user switched to Pro
+                        // may already have changed files. Do not also adopt its
+                        // jar/launch into the saved config or the Pro draft.
+                        let pro = self.pro_mode_in_effect(&server_id);
+                        if !pro {
+                            if let Some(cfg) = self.cfg.find_mut(&server_id) {
+                                cfg.version = version.clone();
+                                cfg.adopt_jar_launch(jar.clone(), software.clone());
+                            }
+                            if let Some(draft) = self
+                                .server_ui
+                                .get_mut(&server_id)
+                                .and_then(|state| state.draft.as_mut())
+                            {
+                                draft.version = version.clone();
+                                draft.adopt_jar_launch(jar.clone(), software.clone());
+                            }
+                            if let Err(error) = self.cfg.try_save() {
+                                self.toast(
+                                    format!(
+                                        "The migration finished, but the updated server list \
+                                         could not be saved: {error}. Check that {} is writable.",
+                                        crate::model::data_dir().display()
+                                    ),
+                                    true,
+                                );
+                            }
+                        }
+                        if let Some(state) = self.server_ui.get_mut(&server_id) {
+                            state.required_java = None;
+                        }
+                        if pro {
+                            self.toast(
+                                format!(
+                                    "Migration to Minecraft {version} finished on disk, but Pro mode kept the saved jar and launch. Review the folder before starting."
+                                ),
+                                true,
+                            );
+                        } else {
+                            self.toast(
+                                format!("Migrated to Minecraft {version} ({software}) — {message}"),
+                                false,
+                            );
+                        }
+                        self.refresh_backups(&server_id);
+                    }
+                    JobKind::Multiworld {
+                        server_id, worlds, ..
+                    } => {
+                        self.queue_multiworld(&server_id, &worlds);
+                    }
+                    JobKind::Backup {
+                        server_id,
+                        automatic,
+                        outcome,
+                    } => {
+                        let outcome = outcome.lock().ok().and_then(|slot| slot.clone());
+                        let cleanup_failed = outcome
+                            .as_ref()
+                            .and_then(|outcome| outcome.cleanup_error.as_ref())
+                            .is_some();
+                        if automatic {
+                            if let Some(outcome) = &outcome {
+                                self.record_backup_outcome(&server_id, outcome);
+                            }
+                        }
+                        let detail = if message.trim().is_empty() {
+                            "done".to_string()
+                        } else {
+                            message
+                        };
+                        self.toast(format!("{label} — {detail}"), cleanup_failed);
+                        self.refresh_backups(&server_id);
+                    }
+                },
+            }
+        }
+        self.jobs.retain(|job| !job.finished);
+    }
+
+    pub fn tick(&mut self, ctx: &egui::Context) {
+        self.now = ctx.input(|i| i.time);
+        self.poll_update_stop(ctx);
+        if let Some(notice) = self.update.notice.take() {
+            self.toast(notice, false);
+        }
+        if self.update.auto_check_pending {
+            self.check_for_updates(false);
+        }
+        self.poll_update();
+        if !self.schedule_clock_fixed {
+            self.schedule_now = schedule::unix_now();
+        }
+
+        for runtime in self.runtimes.values_mut() {
+            runtime.refresh();
+        }
+        // A tunnel must never outlive the server it publishes. Crash and
+        // auto-stop paths do not go through stop_server, so reconcile here.
+        let orphaned: Vec<String> = self
+            .tunnels
+            .keys()
+            .filter(|id| !self.status_of(id).is_active())
+            .cloned()
+            .collect();
+        for id in orphaned {
+            self.stop_tunnel(&id);
+        }
+        let playit_orphans: Vec<String> = self
+            .playit_servers
+            .keys()
+            .filter(|id| !self.status_of(id).is_active())
+            .cloned()
+            .collect();
+        for id in playit_orphans {
+            self.stop_playit_tunnel(&id);
+        }
+        let dead: Vec<(String, String)> = self
+            .tunnels
+            .iter_mut()
+            .filter_map(|(id, tunnel)| {
+                (!tunnel.is_running()).then(|| {
+                    (
+                        id.clone(),
+                        tunnel
+                            .error()
+                            .unwrap_or_else(|| "the tunnel stopped unexpectedly".to_string()),
+                    )
+                })
+            })
+            .collect();
+        for (id, error) in dead {
+            self.tunnel_errors.insert(id, error);
+        }
+        let expiring: Vec<(String, u64)> = self
+            .tunnels
+            .iter()
+            .filter(|(id, _)| !self.pinggy_warned.contains(*id))
+            .filter(|(id, _)| {
+                self.cfg
+                    .find(id)
+                    .map(|cfg| cfg.tunnel_provider == TunnelProvider::Pinggy)
+                    .unwrap_or(false)
+            })
+            .filter_map(|(id, tunnel)| {
+                tunnel
+                    .expiry_warning()
+                    .map(|left| (id.clone(), left.as_secs() / 60))
+            })
+            .collect();
+        for (id, minutes) in expiring {
+            self.pinggy_warned.insert(id);
+            self.toast(
+                format!(
+                    "Pinggy's free session has about {minutes} minutes left. Crafthost will reconnect automatically and show the new address; players using the old address will need it again."
+                ),
+                false,
+            );
+        }
+        let reconnect: Vec<String> = self
+            .tunnels
+            .iter()
+            .filter(|(id, tunnel)| {
+                self.cfg
+                    .find(id)
+                    .map(|cfg| cfg.tunnel_provider == TunnelProvider::Pinggy)
+                    .unwrap_or(false)
+                    && tunnel.needs_reconnect()
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in reconnect {
+            // Pinggy's free session is about to die. Replace it now, before
+            // players see a dead address, and let the new address publish in
+            // the UI like the first connection.
+            self.stop_pinggy_tunnel(&id);
+            self.start_pinggy_tunnel(&id);
+            self.toast(
+                "Pinggy's 60-minute free session is about to expire; reconnecting for a new address.",
+                false,
+            );
+        }
+        let pending_ids: Vec<String> = self.tunnel_pending.keys().cloned().collect();
+        for id in pending_ids {
+            let active = self.status_of(&id).is_active();
+            let ready = {
+                let Some(pending) = self.tunnel_pending.get(&id) else {
+                    continue;
+                };
+                if !active {
+                    pending.cancelled.store(true, Ordering::SeqCst);
+                }
+                pending.result.lock().ok().and_then(|mut slot| slot.take())
+            };
+            let Some(result) = ready else {
+                continue;
+            };
+            let cancelled = self
+                .tunnel_pending
+                .remove(&id)
+                .map(|pending| pending.cancelled.load(Ordering::SeqCst))
+                .unwrap_or(true);
+            match result {
+                Ok(mut tunnel) if cancelled => tunnel.stop(),
+                Ok(tunnel) => {
+                    self.tunnel_errors.remove(&id);
+                    self.tunnels.insert(id, tunnel);
+                }
+                Err(error) if cancelled => {
+                    let _ = error;
+                }
+                Err(error) => {
+                    self.tunnel_errors.insert(id.clone(), error.clone());
+                    self.toast(format!("Could not start the invite tunnel: {error}"), true);
+                }
+            }
+        }
+        let playit_pending_ids: Vec<String> = self.playit_pending.keys().cloned().collect();
+        for id in playit_pending_ids {
+            let active = self.status_of(&id).is_active();
+            let ready = {
+                let Some(pending) = self.playit_pending.get(&id) else {
+                    continue;
+                };
+                if !active {
+                    pending.cancelled.store(true, Ordering::SeqCst);
+                }
+                pending.result.lock().ok().and_then(|mut slot| slot.take())
+            };
+            let Some(result) = ready else {
+                continue;
+            };
+            let cancelled = self
+                .playit_pending
+                .remove(&id)
+                .map(|pending| pending.cancelled.load(Ordering::SeqCst))
+                .unwrap_or(true);
+            match result {
+                Ok(tunnels) if cancelled => {
+                    if let Some(secret) = self.playit.secret().map(str::to_string) {
+                        let api = self.playit.api.clone();
+                        let ids = tunnels
+                            .primary
+                            .iter()
+                            .chain(tunnels.fallback.iter())
+                            .chain(tunnels.bedrock.iter())
+                            .map(|tunnel| tunnel.id.clone())
+                            .collect::<Vec<_>>();
+                        std::thread::spawn(move || playit::delete_tunnels(&api, &secret, &ids));
+                    }
+                }
+                Ok(tunnels) => {
+                    self.tunnel_errors.remove(&id);
+                    if let Some(warning) = tunnels.warning.clone() {
+                        self.toast(warning, true);
+                    }
+                    self.playit.remember_tunnels(&id, &tunnels);
+                    self.playit_servers.insert(id, tunnels);
+                }
+                Err(error) if cancelled => {
+                    let _ = error;
+                }
+                Err(error) => {
+                    self.tunnel_errors.insert(id.clone(), error.clone());
+                    self.toast(
+                        format!("Could not start the playit.gg tunnel: {error}"),
+                        true,
+                    );
+                }
+            }
+            if self.playit_servers.is_empty() && self.playit_pending.is_empty() {
+                self.playit.stop_agent();
+            }
+        }
+        if let Some(result) = self.playit.poll_setup() {
+            match result {
+                Ok(()) => {
+                    self.toast("playit.gg is linked; invite tunnels are ready.", false);
+                    self.start_waiting_playit_tunnels();
+                }
+                Err(error) => self.toast(format!("playit.gg setup failed: {error}"), true),
+            }
+        }
+        self.poll_async();
+        self.poll_jobs();
+        self.tick_schedules();
+        self.flush_pending_commands();
+        self.collect_world_results();
+        self.poll_pending_join();
+
+        self.toasts.retain(|toast| toast.until > self.now);
+
+        // Crash recovery: schedule a restart, then honour it once the delay passed.
+        let snapshot: Vec<(String, bool, bool, bool, Option<f64>)> = self
+            .cfg
+            .servers
+            .iter()
+            .map(|cfg| {
+                let crashed = self
+                    .runtimes
+                    .get(&cfg.id)
+                    .map(|rt| rt.cache.crashed)
+                    .unwrap_or(false);
+                let active = self.status_of(&cfg.id).is_active();
+                let restart_at = self.server_ui.get(&cfg.id).and_then(|u| u.restart_at);
+                // Settings holds an unsaved draft; honour the checkbox the user
+                // just unchecked, not only the last saved value.
+                let auto_restart = self
+                    .server_ui
+                    .get(&cfg.id)
+                    .and_then(|state| state.draft.as_ref())
+                    .map(|draft| draft.auto_restart)
+                    .unwrap_or(cfg.auto_restart);
+                (cfg.id.clone(), crashed, active, auto_restart, restart_at)
+            })
+            .collect();
+
+        let mut to_start: Vec<String> = Vec::new();
+        for (id, crashed, active, auto_restart, restart_at) in snapshot {
+            if active {
+                if let Some(state) = self.server_ui.get_mut(&id) {
+                    // A successful launch ends the crash episode.
+                    state.auto_restarted = false;
+                    if restart_at.is_some() {
+                        // Measure the restart delay from when the server actually
+                        // stops; a slow shutdown must not fire the timer later on.
+                        state.restart_at = Some(self.now + 6.0);
+                    }
+                }
+                continue;
+            }
+            if crashed && auto_restart {
+                let state = self.server_ui.entry(id.clone()).or_default();
+                if !state.auto_restarted {
+                    // One automatic attempt per crash episode.
+                    state.auto_restarted = true;
+                    state.restart_at = Some(self.now + 8.0);
+                    continue;
+                }
+            }
+            if let Some(at) = restart_at {
+                if self.now >= at {
+                    if crashed && !auto_restart {
+                        // Automatic restarts were turned off after this plan was made.
+                        if let Some(state) = self.server_ui.get_mut(&id) {
+                            state.restart_at = None;
+                        }
+                        continue;
+                    }
+                    to_start.push(id);
+                }
+            }
+        }
+        for id in to_start {
+            if let Some(state) = self.server_ui.get_mut(&id) {
+                state.restart_at = None;
+            }
+            if let Some(runtime) = self.runtimes.get_mut(&id) {
+                runtime.forget_crash();
+            }
+            self.start_server_with_firewall(&id, false);
+        }
+
+        if !self.jobs.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+        if !self.toasts.is_empty()
+            || self.join.pending
+            || self.java.running()
+            || self.update.check.running()
+            || self.update.download.is_some()
+            || self.firewall.running()
+            || self.versions.running()
+            || self.join.check.is_running()
+            || self
+                .tunnels
+                .values()
+                .any(|tunnel| tunnel.public_address().is_none())
+            || !self.tunnel_pending.is_empty()
+            || !self.playit_pending.is_empty()
+            || self.playit.setup.active
+            || self.runtimes.values().any(|rt| rt.status().is_active())
+            || self.cfg.servers.iter().any(|cfg| {
+                self.status_of(&cfg.id) == Status::Running
+                    && self.cfg.schedules.has_active_timer(&cfg.id)
+            })
+            || self.server_ui.values().any(|state| {
+                state.restart_at.is_some()
+                    || state
+                        .world_commands
+                        .iter()
+                        .any(|command| command.is_active())
+            })
+        {
+            // Live uptime, pending timed (re)starts and toast expiry must make
+            // progress even when the user is not touching the window. A crash
+            // without a planned relaunch is already reflected in the cache and
+            // must not keep waking the app forever.
+            ctx.request_repaint_after(Duration::from_millis(600));
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let installing = self
+            .jobs
+            .iter()
+            .any(|job| matches!(&job.kind, JobKind::Java { .. }) && !job.finished);
+        // Offer the release the selected server actually needs (25 when no
+        // server says otherwise), so Java 26+ is not sent to a Java 25 button.
+        let selected_required = self.selected.clone().and_then(|id| {
+            let jar = self.cfg.find(&id)?.jar_path();
+            self.required_java_for(&id, &jar)
+        });
+        let install_offer = selected_required.unwrap_or(25);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("CRAFTHOST")
+                    .size(19.0)
+                    .strong()
+                    .color(theme::ACCENT),
+            );
+            ui.label(
+                RichText::new("Minecraft server manager")
+                    .size(12.0)
+                    .color(theme::MUTED),
+            );
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let scanning = self.java.running() && self.java_list.is_empty();
+                if scanning {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("Scanning for Java…")
+                            .size(12.0)
+                            .color(theme::MUTED),
+                    );
+                } else if let Some(java) = self.java_list.first().cloned() {
+                    let text = match &java.version {
+                        Some(v) => format!("Java {v}"),
+                        None => "Java found".to_string(),
+                    };
+                    theme::chip(ui, &text, theme::ACCENT);
+                    if self.java_list.len() > 1 {
+                        theme::chip(
+                            ui,
+                            &format!("{} runtimes", self.java_list.len()),
+                            theme::MUTED,
+                        );
+                    }
+                    let has_offer = self.java_list.iter().any(|install| {
+                        install
+                            .major()
+                            .map(|major| major >= install_offer)
+                            .unwrap_or(false)
+                    });
+                    if installing {
+                        ui.spinner();
+                    } else if !has_offer
+                        && theme::ghost_button(ui, &format!("Install Java {install_offer}"))
+                            .clicked()
+                    {
+                        self.install_java(install_offer);
+                    }
+                } else {
+                    if installing {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Installing Java…")
+                                .size(12.0)
+                                .color(theme::MUTED),
+                        );
+                    } else if theme::ghost_button(ui, &format!("Install Java {install_offer}"))
+                        .clicked()
+                    {
+                        self.install_java(install_offer);
+                    }
+                    theme::chip(ui, "No Java installed", theme::RED);
+                }
+
+                // Transient messages live in the header so they never cover
+                // the console input or the action buttons.
+                // Errors are shown in full by the persistent action-error
+                // banner below the header; repeating a shortened copy here
+                // would make the same failure appear twice on screen.
+                if let Some(toast) = self.toasts.iter().rev().find(|toast| !toast.error) {
+                    ui.add_space(14.0);
+                    ui.label(
+                        RichText::new(shorten(&toast.text, 96))
+                            .size(11.5)
+                            .color(theme::ACCENT),
+                    );
+                }
+            });
+        });
+    }
+
+    fn empty_state(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(60.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("No servers yet").size(24.0).strong());
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Create a server with one click, or add an existing server folder.\n\
+                     Crafthost downloads the vanilla jar, keeps the console live and backs up your worlds.",
+                )
+                .size(13.0)
+                .color(theme::MUTED),
+            );
+            ui.add_space(18.0);
+            ui.horizontal(|ui| {
+                let total = 620.0;
+                let pad = (ui.available_width() - total).max(0.0) / 2.0;
+                ui.add_space(pad);
+                if theme::primary_button(ui, "Create a server").clicked() {
+                    self.open_new_server();
+                }
+                if theme::ghost_button(ui, "Import folder").clicked() {
+                    self.import_folder();
+                }
+                if theme::ghost_button(ui, "About & updates").clicked() {
+                    self.update.about_open = true;
+                }
+            });
+        });
+    }
+
+    pub fn open_new_server(&mut self) {
+        let base = dirs::document_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Crafthost servers");
+        let name = if self.new.name.trim().is_empty() {
+            "My Minecraft server".to_string()
+        } else {
+            self.new.name.clone()
+        };
+        self.new.dir = base.join(sanitize(&name)).to_string_lossy().to_string();
+        if self.new.version.trim().is_empty() {
+            if let Some(latest) = self.releases.first() {
+                self.new.version = latest.clone();
+            }
+        }
+        // Pick a port that is free on the machine and not already reserved by a
+        // configured server. The dialog still lets the user change it and will
+        // name the owning process if the chosen port is busy.
+        let reserved: Vec<u16> = self
+            .cfg
+            .servers
+            .iter()
+            .map(|server| minecraft::Properties::load(&server.dir).port())
+            .collect();
+        self.new.port = minecraft::choose_free_port(25565, &reserved).unwrap_or(25565);
+        self.new.port_checked = None;
+        self.new.open = true;
+        self.ensure_versions();
+    }
+
+    pub fn import_folder(&mut self) {
+        let Some(folder) = rfd::FileDialog::new()
+            .set_title("Choose a Minecraft server folder")
+            .pick_folder()
+        else {
+            return;
+        };
+        let Some(jar) = minecraft::find_server_jar(&folder) else {
+            self.toast("That folder has no .jar file to run.", true);
+            return;
+        };
+        let name = folder
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Imported server".to_string());
+        let mut cfg = ServerConfig::new(&name, folder.clone());
+        cfg.software = minecraft::detect_server_software(&folder.join(&jar))
+            .unwrap_or(minecraft::SOFTWARE_UNKNOWN)
+            .to_string();
+        cfg.jar = jar;
+        self.cfg.servers.push(cfg);
+        self.cfg.save();
+        self.selected = self.cfg.servers.last().map(|s| s.id.clone());
+        let id = self.selected.clone().unwrap_or_default();
+        self.load_server(&id);
+        self.tab = Tab::Console;
+        self.toast(format!("Imported {name}"), false);
+    }
+
+    fn main_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(id) = self.selected.clone() else {
+            self.empty_state(ui);
+            return;
+        };
+        if self.cfg.find(&id).is_none() {
+            self.selected = self.cfg.servers.first().map(|s| s.id.clone());
+            self.empty_state(ui);
+            return;
+        }
+        if !self.server_ui.contains_key(&id) {
+            self.load_server(&id);
+        }
+
+        self.server_header(ui, &id);
+
+        for job in self
+            .jobs
+            .iter()
+            .filter(|job| self.job_touches_dir(job, &id))
+        {
+            let guard = match job.progress.lock() {
+                Ok(g) => g,
+                Err(_) => continue,
+            };
+            theme::inset().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&job.label).size(12.5).color(theme::TEXT));
+                    if let JobKind::Restore { archive_name, .. } = &job.kind {
+                        ui.label(
+                            RichText::new(format!("from {archive_name}"))
+                                .size(11.5)
+                                .color(theme::MUTED),
+                        );
+                    }
+                    ui.label(RichText::new(&guard.message).size(11.5).color(theme::MUTED));
+                });
+                ui.add(
+                    egui::ProgressBar::new(guard.fraction)
+                        .desired_height(6.0)
+                        .fill(theme::ACCENT),
+                );
+            });
+        }
+
+        self.tab_bar(ui);
+
+        match self.tab {
+            Tab::Console => self.console_tab(ui, &id),
+            Tab::Settings => self.settings_tab(ui, &id),
+            Tab::Players => self.players_tab(ui, &id),
+            Tab::Files => self.files_tab(ui, &id),
+            Tab::Backups => self.backups_tab(ui, &id),
+        }
+    }
+
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let tabs = [
+                (Tab::Console, "Console"),
+                (Tab::Settings, "Settings"),
+                (Tab::Players, "Players"),
+                (Tab::Files, "Files"),
+                (Tab::Backups, "Backups"),
+            ];
+            for (tab, label) in tabs {
+                let selected = self.tab == tab;
+                let text = RichText::new(label)
+                    .size(13.0)
+                    .color(if selected {
+                        Color32::WHITE
+                    } else {
+                        theme::MUTED
+                    })
+                    .strong();
+                let button = egui::Button::new(text)
+                    .fill(if selected {
+                        theme::CARD
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .corner_radius(7)
+                    .min_size(egui::vec2(92.0, 30.0));
+                if ui.add(button).clicked() {
+                    self.tab = tab;
+                    if tab == Tab::Files {
+                        // Entering Files must not show a listing from before a
+                        // restore or migration changed the folder.
+                        if let Some(selected) = &self.selected {
+                            if let Some(ui) = self.server_ui.get_mut(selected) {
+                                ui.files.reload_requested = true;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        ui.add_space(6.0);
+    }
+
+    fn server_header(&mut self, ui: &mut egui::Ui, id: &str) {
+        let status = self.status_of(id);
+        let mut cfg = self.cfg.find(id).cloned().unwrap_or_default();
+        // Reflect unsaved settings edits; Start/Restart commit them before launching.
+        if let Some(draft) = self.server_ui.get(id).and_then(|u| u.draft.clone()) {
+            cfg = draft;
+        }
+        // While running, describe the process that is actually up: its launch
+        // config and port, never an unsaved draft edited since.
+        if status.is_active() {
+            if let Some(launched) = self.runtimes.get(id).and_then(|r| r.started_with()) {
+                cfg = launched;
+            }
+        }
+        let port = if status.is_active() {
+            self.server_ui
+                .get(id)
+                .and_then(|u| u.started_port)
+                .unwrap_or_else(|| self.server_ui.get(id).map(|u| u.port).unwrap_or(25565))
+        } else {
+            self.server_ui.get(id).map(|u| u.port).unwrap_or(25565)
+        };
+        let uptime = self.runtimes.get(id).and_then(|r| r.uptime_secs());
+        let players = self
+            .runtimes
+            .get(id)
+            .map(|r| r.cache.players.len())
+            .unwrap_or(0);
+        // Show the runtime this server will use, not just the globally newest
+        // detected runtime in the top bar.
+        let required_java = self.required_java_for(id, &cfg.jar_path());
+        let tunnel_public = self.tunnel_address(id);
+        let tunnel_fallback = self
+            .playit_servers
+            .get(id)
+            .and_then(|server| server.fallback.as_ref())
+            .map(|tunnel| tunnel.address.clone());
+        let selected_path = self.java_for(&cfg, required_java);
+        let selected_java = selected_path.as_ref().and_then(|path| {
+            java_runtime::server_runtime(&cfg)
+                .filter(|info| info.java.to_string_lossy().eq_ignore_ascii_case(path))
+                .map(|info| info.manifest.major)
+                .or_else(|| {
+                    self.java_list
+                        .iter()
+                        .find(|install| install.path.eq_ignore_ascii_case(path))
+                        .and_then(JavaInstall::major)
+                })
+        });
+        // The header names the server-local executable when one exists. This
+        // keeps the displayed runtime and its provenance tied to the selected
+        // server, not to a globally newest cache entry.
+        let java_origin = java_runtime::server_runtime(&cfg).map(|info| info.origin_label());
+        let resolved_java = match (required_java, selected_java) {
+            (Some(required), Some(selected)) if selected < required => self
+                .java_list
+                .iter()
+                .filter(|java| java.major().map(|major| major >= required).unwrap_or(false))
+                .min_by_key(|java| java.major().unwrap_or(u32::MAX))
+                .and_then(JavaInstall::major)
+                .or(Some(selected)),
+            (_, selected) => selected,
+        };
+        let switching_java = resolved_java.is_some() && resolved_java != selected_java;
+        let java_chip = resolved_java.map(|major| {
+            (
+                format!("Java {major}"),
+                if switching_java {
+                    theme::ACCENT
+                } else {
+                    theme::MUTED
+                },
+            )
+        });
+
+        let mut action: Option<&str> = None;
+        egui::Frame::new()
+            .fill(theme::CARD)
+            .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
+            .corner_radius(12)
+            .inner_margin(egui::Margin::symmetric(16, 14))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&cfg.name).size(22.0).strong());
+                            theme::chip(ui, status.label(), status.color());
+                            // A start/stop is not a background job, so give the
+                            // status chip a moving indicator of its own instead
+                            // of a label that can look frozen during JVM boot.
+                            if matches!(status, Status::Starting | Status::Stopping) {
+                                ui.add(egui::Spinner::new().size(13.0));
+                            }
+                            if !cfg.version.is_empty() {
+                                theme::chip(ui, &format!("MC {}", cfg.version), theme::BLUE);
+                            }
+                            if !cfg.software.is_empty()
+                                && cfg.software != minecraft::SOFTWARE_VANILLA
+                                && cfg.software != minecraft::SOFTWARE_UNKNOWN
+                            {
+                                theme::chip(ui, &cfg.software, theme::MUTED);
+                            }
+                            theme::chip(ui, &format!("port {port}"), theme::MUTED);
+                            if let Some((java, color)) = &java_chip {
+                                let response = theme::chip(ui, java, *color);
+                                if let Some(origin) = &java_origin {
+                                    response.on_hover_text(format!(
+                                        "Stored in this server folder · {origin}"
+                                    ));
+                                }
+                            }
+                        });
+                        ui.label(
+                            RichText::new(cfg.dir.to_string_lossy().to_string())
+                                .size(11.5)
+                                .color(theme::MUTED),
+                        );
+                        if cfg.tunnel_enabled {
+                            ui.horizontal(|ui| {
+                                match &tunnel_public {
+                                    Some(public) => {
+                                        ui.label(
+                                            RichText::new(format!("PUBLIC · {public}"))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(theme::ACCENT),
+                                        );
+                                        if theme::ghost_button(ui, "Copy public address").clicked()
+                                        {
+                                            ui.ctx().copy_text(public.clone());
+                                        }
+                                        if let Some(fallback) = &tunnel_fallback {
+                                            ui.label(
+                                                RichText::new(format!("FALLBACK · {fallback}"))
+                                                    .monospace()
+                                                    .size(10.0)
+                                                    .color(theme::MUTED),
+                                            );
+                                        }
+                                    }
+                                    None => {
+                                        ui.label(
+                                            RichText::new(
+                                                "Public invite address appears while the relay is running.",
+                                            )
+                                            .size(10.5)
+                                            .color(theme::MUTED),
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                    });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if status.is_active() {
+                            if theme::danger_button(ui, "Kill").clicked() {
+                                action = Some("kill");
+                            }
+                            if theme::ghost_button(ui, "Restart").clicked() {
+                                action = Some("restart");
+                            }
+                            if theme::ghost_button(ui, "Stop").clicked() {
+                                action = Some("stop");
+                            }
+                        } else {
+                            if theme::primary_button(ui, "Start server").clicked() {
+                                action = Some("start");
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let uptime_text = match uptime {
+                        Some(secs) => format_duration(secs),
+                        None => "—".to_string(),
+                    };
+                    small_stat(ui, "Uptime", &uptime_text);
+                    small_stat(ui, "Online", &players.to_string());
+                    small_stat(ui, "Memory", &format!("{} MB", cfg.memory_max_mb));
+                    let jar_ready = cfg.has_launch_target();
+                    let jar_state = if jar_ready { "ready" } else { "missing" };
+                    let color = if jar_ready { theme::MUTED } else { theme::AMBER };
+                    ui.label(
+                        RichText::new(if cfg.launch_args.trim().is_empty() {
+                            "Jar"
+                        } else {
+                            "Launch"
+                        })
+                        .size(11.0)
+                        .color(theme::MUTED),
+                    );
+                    ui.label(RichText::new(jar_state).size(11.0).color(color));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // Testing is a diagnostic action; it never displaces
+                        // the normal Start/Stop controls as the primary path.
+                        let join = theme::ghost_button(ui, "Test join");
+                        if join.clicked() {
+                            action = Some("join");
+                        }
+                        if theme::ghost_button(ui, "Open folder").clicked() {
+                            minecraft::reveal_dir(&cfg.dir);
+                        }
+                        if !cfg.has_launch_target()
+                            && !self.jobs.iter().any(|j| j.server.as_deref() == Some(id))
+                        {
+                            if theme::ghost_button(ui, "Download jar").clicked() {
+                                let wanted = cfg.version.clone();
+                                if wanted.is_empty() {
+                                    // A fresh import has no version yet. There is
+                                    // nothing to download until one is picked, and
+                                    // the new-server form is not the place to pick
+                                    // it: send the user to the version picker.
+                                    self.tab = Tab::Settings;
+                                    self.ensure_versions();
+                                    self.toast(
+                                        "Choose a Minecraft version in Settings, then press Download.",
+                                        false,
+                                    );
+                                } else {
+                                    self.download_version(id, wanted);
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+
+        match action {
+            Some("start") => self.start_server(id),
+            Some("stop") => self.stop_server(id),
+            Some("kill") => self.kill_server(id),
+            Some("restart") => {
+                self.restart_server(id);
+            }
+            Some("join") => self.open_join(id),
+            _ => {}
+        }
+        ui.add_space(6.0);
+    }
+}
+
+fn small_stat(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.label(RichText::new(label).size(11.0).color(theme::MUTED));
+    ui.label(RichText::new(value).size(11.0).color(theme::TEXT).strong());
+    ui.add_space(10.0);
+}
+
+pub fn format_duration(secs: u64) -> String {
+    let hours = secs / 3600;
+    let minutes = (secs % 3600) / 60;
+    let seconds = secs % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes:02}m")
+    } else if minutes > 0 {
+        format!("{minutes}m {seconds:02}s")
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+pub fn sanitize(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "server".to_string()
+    } else {
+        trimmed.replace(' ', "-").to_lowercase()
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame(ctx);
+    }
+}
+
+impl App {
+    /// Draws one complete frame: background work first, then the window layout.
+    pub fn frame(&mut self, ctx: &egui::Context) {
+        if !self.theme_applied {
+            // The context can differ from the one the app was built with (headless harness).
+            theme::install(ctx);
+            self.theme_applied = true;
+        }
+        self.ctx = ctx.clone();
+        self.tick(ctx);
+
+        if self.maybe_update_on_exit(ctx) {
+            return;
+        }
+
+        if !self.can_close() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            let create_running = self.jobs.iter().any(|job| {
+                !job.finished
+                    && matches!(
+                        &job.kind,
+                        JobKind::LoaderCreate { .. }
+                            | JobKind::SoftwareCreate { .. }
+                            | JobKind::DirectCreate { .. }
+                    )
+            });
+            let download_running = self
+                .jobs
+                .iter()
+                .any(|job| !job.finished && matches!(&job.kind, JobKind::ServerDownload { .. }));
+            let java_running = self
+                .jobs
+                .iter()
+                .any(|job| !job.finished && matches!(&job.kind, JobKind::Java { .. }));
+            let tunnel_running = !self.tunnel_pending.is_empty();
+            let update_running = self.update.download.is_some();
+            self.toast(
+                if update_running {
+                    "The app update is still downloading. Cancel it in Settings, or wait for it to finish, before closing."
+                } else if create_running {
+                    "A server is still being created. Use Cancel install in the New Server dialog, or wait for it to finish, before closing."
+                } else if download_running {
+                    "A server jar is still downloading. Wait for it to finish, or cancel it in the job banner, before closing."
+                } else if java_running {
+                    "Java is still being downloaded or installed. Wait for the progress dialog to finish before closing."
+                } else if tunnel_running {
+                    "The invite tunnel is connecting. Wait a moment for it to finish or fail before closing."
+                } else {
+                    "A restore or migration is running. Wait for it to finish before closing."
+                },
+                true,
+            );
+        }
+
+        egui::TopBottomPanel::top("topbar")
+            .exact_height(58.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::PANEL)
+                    .inner_margin(egui::Margin::symmetric(18, 12)),
+            )
+            .show(ctx, |ui| self.top_bar(ui));
+
+        // A failed action must stay readable after the five-second toast is
+        // gone. This banner wraps the whole message (the toast is truncated)
+        // and is shared by create, download, migrate and start failures.
+        // While the New Server dialog shows its own persistent explanation,
+        // repeating the same words in the banner behind it only adds noise.
+        // Dismissing the dialog brings the banner back, so the failure is never
+        // lost.
+        let banner_hidden_by_dialog = (self.new.open && self.new.error.is_some())
+            || (self.java_setup.open && self.java_setup.error.is_some());
+        if let Some(error) = self.action_error.clone() {
+            if !banner_hidden_by_dialog {
+                egui::TopBottomPanel::top("action-error")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme::RED.gamma_multiply(0.14))
+                            .inner_margin(egui::Margin::symmetric(18, 7)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("ERROR").size(10.0).strong().color(theme::RED));
+                            ui.label(RichText::new(&error).size(11.5).color(theme::RED));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::ghost_button(ui, "Dismiss").clicked() {
+                                self.dismiss_action_error();
+                            }
+                        });
+                    });
+            }
+        }
+
+        let initial_job = self.jobs.iter().find_map(|job| {
+            if job.finished {
+                return None;
+            }
+            let JobKind::ServerDownload {
+                initial: true,
+                cancel,
+                ..
+            } = &job.kind
+            else {
+                return None;
+            };
+            let fraction = job
+                .progress
+                .lock()
+                .map(|progress| progress.fraction)
+                .unwrap_or(0.0);
+            Some((job.label.clone(), fraction, cancel.clone()))
+        });
+        if let Some((label, fraction, cancel)) = initial_job {
+            egui::TopBottomPanel::top("job-banner")
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::PANEL)
+                        .inner_margin(egui::Margin::symmetric(18, 6)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(label).size(11.5).color(theme::TEXT));
+                        ui.add(
+                            egui::ProgressBar::new(fraction)
+                                .desired_width(180.0)
+                                .desired_height(6.0)
+                                .fill(theme::ACCENT),
+                        );
+                        if let Some(cancel) = cancel {
+                            if theme::ghost_button(ui, "Cancel download").clicked() {
+                                cancel.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    });
+                });
+        }
+
+        egui::SidePanel::left("servers")
+            .exact_width(272.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::PANEL)
+                    .inner_margin(egui::Margin::symmetric(14, 12)),
+            )
+            .show(ctx, |ui| self.sidebar(ui));
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin::symmetric(18, 14)),
+            )
+            .show(ctx, |ui| self.main_panel(ui));
+
+        self.dialogs(ctx);
+    }
+}
+
+fn run_job(
+    progress: Arc<Mutex<JobProgress>>,
+    work: Box<dyn FnOnce(&mut dyn FnMut(f32, &str)) -> Result<(), String> + Send>,
+) {
+    let for_callback = progress.clone();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut callback = move |fraction: f32, message: &str| {
+            if let Ok(mut guard) = for_callback.lock() {
+                guard.fraction = fraction;
+                guard.message = message.to_string();
+            }
+        };
+        work(&mut callback)
+    }));
+
+    let mut guard = match progress.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.done = true;
+    match outcome {
+        Ok(Ok(())) => {
+            guard.fraction = 1.0;
+            guard.error = None;
+        }
+        Ok(Err(err)) => {
+            guard.error = Some(err);
+            guard.message = "Failed".to_string();
+        }
+        Err(payload) => {
+            guard.error = Some(format!(
+                "background job panicked: {}",
+                panic_detail(payload)
+            ));
+            guard.message = "Failed".to_string();
+        }
+    }
+}
+
+fn panic_detail(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+fn canonical_dir(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Owns a target folder during a direct creation. Dropping it without a commit
+/// removes everything this attempt added, including when the worker panics.
+struct CreateFolderGuard {
+    dir: PathBuf,
+    existed: bool,
+    committed: bool,
+    cleanup_error: Arc<Mutex<Option<String>>>,
+}
+
+impl CreateFolderGuard {
+    fn new(dir: PathBuf, existed: bool, cleanup_error: Arc<Mutex<Option<String>>>) -> Self {
+        Self {
+            dir,
+            existed,
+            committed: false,
+            cleanup_error,
+        }
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for CreateFolderGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Err(error) = reset_created_folder(&self.dir, self.existed) {
+                if let Ok(mut slot) = self.cleanup_error.lock() {
+                    *slot = Some(error);
+                }
+            }
+        }
+    }
+}
+
+/// Describes what a failed create's rollback did, without claiming more than
+/// happened. `created_dir` means this app made the folder; otherwise the user
+/// chose an existing folder that rollback empties but deliberately keeps.
+fn create_rollback_note(dir: &Path, created_dir: bool, reset: Result<(), String>) -> String {
+    match (created_dir, reset) {
+        (true, Ok(())) => "Nothing was added and the prepared folder was removed.".to_string(),
+        (false, Ok(())) => format!(
+            "Nothing was added; the folder {} itself was kept and only the files this attempt \
+             added were removed. You can choose it again.",
+            dir.display()
+        ),
+        (true, Err(note)) => format!(
+            "Nothing was added, but the prepared folder could not be fully removed: {note}. \
+             Delete the remaining files from {} before retrying.",
+            dir.display()
+        ),
+        (false, Err(note)) => format!(
+            "Nothing was added and the folder {} itself was kept, but some files this attempt \
+             added could not be removed: {note}. Delete the remaining files from it, or choose \
+             another folder, before retrying.",
+            dir.display()
+        ),
+    }
+}
+
+/// Removes a failed creation's files. A folder the user chose is kept (and
+/// emptied); a folder this app created is removed entirely.
+fn reset_created_folder(dir: &Path, existed: bool) -> Result<(), String> {
+    let mut failures = Vec::new();
+    if existed {
+        match fs::read_dir(dir) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let removed = if path.is_dir() {
+                        fs::remove_dir_all(&path)
+                    } else {
+                        fs::remove_file(&path)
+                    };
+                    if let Err(error) = removed {
+                        if error.kind() != std::io::ErrorKind::NotFound {
+                            failures.push(format!("{}: {error}", path.display()));
+                        }
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => failures.push(format!("{}: {error}", dir.display())),
+        }
+    } else if let Err(error) = fs::remove_dir_all(dir) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            failures.push(format!("{}: {error}", dir.display()));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod create_folder_guard_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crafthost-guard-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn unwinding_removes_a_folder_this_attempt_created() {
+        let root = scratch("new");
+        let target = root.join("server");
+        let result = std::panic::catch_unwind(|| {
+            let _guard = CreateFolderGuard::new(target.clone(), false, Arc::new(Mutex::new(None)));
+            fs::create_dir_all(&target).unwrap();
+            fs::write(target.join("server.jar"), b"partial").unwrap();
+            panic!("simulated worker panic");
+        });
+        assert!(result.is_err(), "the panic must propagate to the job catch");
+        assert!(!target.exists(), "a panicked create must not leave files");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unwinding_keeps_a_user_chosen_folder_but_removes_partial_files() {
+        let root = scratch("existing");
+        let target = root.join("server");
+        fs::create_dir_all(&target).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let _guard = CreateFolderGuard::new(target.clone(), true, Arc::new(Mutex::new(None)));
+            fs::write(target.join("server.jar"), b"partial").unwrap();
+            panic!("simulated worker panic");
+        });
+        assert!(result.is_err());
+        assert!(target.is_dir(), "the user's folder itself must survive");
+        assert!(
+            fs::read_dir(&target).unwrap().next().is_none(),
+            "files added by the failed attempt must be removed"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_notes_never_claim_a_user_folder_was_removed() {
+        let dir = Path::new("C:/servers/chosen");
+        let created = create_rollback_note(dir, true, Ok(()));
+        assert!(created.contains("prepared folder was removed"), "{created}");
+
+        let user = create_rollback_note(dir, false, Ok(()));
+        assert!(user.contains("itself was kept"), "{user}");
+        assert!(!user.contains("prepared folder was removed"), "{user}");
+
+        let app_failure = create_rollback_note(dir, true, Err("server.jar is locked".into()));
+        assert!(
+            app_failure.contains("prepared folder could not be fully removed"),
+            "{app_failure}"
+        );
+
+        let user_failure = create_rollback_note(dir, false, Err("server.jar is locked".into()));
+        assert!(user_failure.contains("itself was kept"), "{user_failure}");
+        assert!(
+            user_failure.contains("could not be removed"),
+            "{user_failure}"
+        );
+        assert!(
+            !user_failure.contains("prepared folder could not be fully removed"),
+            "{user_failure}"
+        );
+    }
+}
+
+fn same_folder(one: &Path, other: &Path) -> bool {
+    canonical_dir(one) == canonical_dir(other)
+}
+
+/// Refuse paths where `remove_dir_all` would destroy the app's own settings, a
+/// filesystem root, or an unrelated entry that merely shares a folder with a
+/// second server config.
+fn validate_delete_target(dir: &Path) -> Result<(), String> {
+    if dir.as_os_str().is_empty() {
+        return Err("the server has no folder configured, so nothing was deleted".to_string());
+    }
+    if !dir.exists() {
+        return Ok(());
+    }
+    if !dir.is_dir() {
+        return Err(format!(
+            "{} is not a folder, so it was not deleted",
+            dir.display()
+        ));
+    }
+    let target = canonical_dir(dir);
+    let data = canonical_dir(&crate::model::data_dir());
+    if target.parent().is_none() {
+        return Err(format!(
+            "refusing to delete the filesystem root {}",
+            dir.display()
+        ));
+    }
+    if target == data || data.starts_with(&target) {
+        return Err(format!(
+            "refusing to delete {} because it contains Crafthost's settings and runtime cache",
+            dir.display()
+        ));
+    }
+    if std::env::current_dir()
+        .ok()
+        .is_some_and(|current| canonical_dir(&current) == target)
+    {
+        return Err(format!(
+            "refusing to delete the current working folder {}",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+fn remove_path_if_present(path: &Path, label: &str) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("could not inspect {label} {}: {error}", path.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to follow the link at {} while deleting the {label}",
+            path.display()
+        ));
+    }
+    let removed = if metadata.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
+    removed.map_err(|error| format!("could not delete {label} {}: {error}", path.display()))?;
+    if path.exists() {
+        return Err(format!(
+            "{label} {} is still present after deletion",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn job_in_dir(job: &Job, dir: &Path) -> bool {
+    job.dir
+        .as_deref()
+        .map(|job_dir| canonical_dir(job_dir) == dir)
+        .unwrap_or(false)
+}
+
+/// A deletion owns every job for the server id or its folder, including a job
+/// whose config was already removed.
+fn job_belongs_to(job: &Job, id: &str, dir: &Path) -> bool {
+    job.server.as_deref() == Some(id)
+        || job
+            .dir
+            .as_deref()
+            .is_some_and(|job_dir| same_folder(job_dir, dir))
+}
+
+fn end_world_capture(runtime: &Runtime, command: &mut WorldCommand) {
+    if let Some(capture_id) = command.capture_id.take() {
+        runtime.end_capture(capture_id);
+    }
+}
+
+/// The queue head is the only command allowed to send. A gap assigned to it
+/// delays the whole queue rather than letting a later world jump ahead.
+fn next_world_to_send(commands: &[WorldCommand], now: f64) -> Option<usize> {
+    if commands
+        .iter()
+        .any(|command| command.state == WorldCommandState::Sent)
+    {
+        return None;
+    }
+    let index = commands
+        .iter()
+        .position(|command| command.state == WorldCommandState::Queued)?;
+    (now >= commands[index].send_at).then_some(index)
+}
+
+fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut shortened: String = text.chars().take(max.saturating_sub(1)).collect();
+    shortened.push('…');
+    shortened
+}
+
+/// Absolute path helper used by the new-server dialog.
+pub fn suggested_dir(name: &str) -> PathBuf {
+    dirs::document_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Crafthost servers")
+        .join(sanitize(name))
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::*;
+
+    #[test]
+    fn a_delayed_queue_head_does_not_let_a_later_world_jump_ahead() {
+        let mut commands = vec![
+            WorldCommand::queued("pvp", "mv create pvp normal".to_string()),
+            WorldCommand::queued("creative", "mv create creative normal".to_string()),
+            WorldCommand::queued("arena", "mv create arena normal".to_string()),
+        ];
+        commands[0].state = WorldCommandState::Created;
+        commands[1].send_at = 10.0;
+        assert_eq!(
+            next_world_to_send(&commands, 1.0),
+            None,
+            "arena must wait for the delayed head of the queue"
+        );
+        assert_eq!(next_world_to_send(&commands, 10.0), Some(1));
+    }
+
+    #[test]
+    fn a_panicking_job_finishes_with_an_error() {
+        let progress = Arc::new(Mutex::new(JobProgress {
+            fraction: 0.4,
+            message: "Working".to_string(),
+            done: false,
+            error: None,
+        }));
+        run_job(progress.clone(), Box::new(|_| panic!("injected panic")));
+        let guard = progress.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.done, "a panicked job must still finish");
+        assert_eq!(guard.message, "Failed");
+        assert!(
+            guard
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("injected panic")),
+            "the panic should be reported: {:?}",
+            guard.error
+        );
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::App;
+
+    fn owned(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|line| line.to_string()).collect()
+    }
+
+    fn new_lines(previous: &[&str], current: &[&str]) -> Vec<String> {
+        App::new_history_lines(&owned(previous), &owned(current)).to_vec()
+    }
+
+    fn decision(
+        previous: &[&str],
+        current: &[&str],
+        console: &[&str],
+        live_console: &[&str],
+        streaming: bool,
+    ) -> (Vec<String>, Vec<String>) {
+        let load = App::history_load(
+            &owned(previous),
+            &owned(current),
+            &owned(console),
+            &owned(live_console),
+            streaming,
+        );
+        (load.lines, load.consumed)
+    }
+
+    fn pending(
+        previous: &[&str],
+        current: &[&str],
+        console: &[&str],
+        streaming: bool,
+    ) -> Vec<String> {
+        decision(previous, current, console, console, streaming).0
+    }
+
+    fn pending_split(
+        previous: &[&str],
+        current: &[&str],
+        console: &[&str],
+        live_console: &[&str],
+        streaming: bool,
+    ) -> Vec<String> {
+        decision(previous, current, console, live_console, streaming).0
+    }
+
+    #[test]
+    fn history_overlap_imports_only_the_new_suffix() {
+        assert!(new_lines(&["a", "b", "c"], &["a", "b", "c"]).is_empty());
+        assert_eq!(new_lines(&["a", "b"], &["a", "b", "c"]), owned(&["c"]));
+        assert_eq!(
+            new_lines(&["a", "b", "c"], &["b", "c", "d", "e"]),
+            owned(&["d", "e"])
+        );
+        assert_eq!(new_lines(&[], &["a", "b"]), owned(&["a", "b"]));
+        assert!(new_lines(&["a"], &[]).is_empty());
+    }
+
+    #[test]
+    fn history_overlap_handles_rotation_truncation_and_identical_lines() {
+        // A rotated or unrelated file shares no overlap and is loaded whole.
+        assert_eq!(new_lines(&["a", "b"], &["x", "y"]), owned(&["x", "y"]));
+        // A file truncated to content already shown has nothing to add.
+        assert!(new_lines(&["a", "b", "c"], &["b", "c"]).is_empty());
+        // Identical lines are compared by position: three copies now vs two
+        // before means exactly one new line.
+        assert_eq!(new_lines(&["a", "a"], &["a", "a", "a"]), owned(&["a"]));
+        // More new lines than one reader window: nothing overlaps, so the
+        // current window is imported whole; the middle is not recoverable.
+        let current = ["1", "2", "3"];
+        assert_eq!(
+            App::new_history_lines(&owned(&["old"]), &owned(&current)).to_vec(),
+            owned(&current)
+        );
+    }
+
+    #[test]
+    fn console_matching_handles_lag_system_lines_and_repeats() {
+        assert!(pending(&[], &["a", "b", "c"], &["a", "b", "c"], false).is_empty());
+        assert_eq!(
+            pending(&[], &["a", "b", "c"], &["b", "c"], false),
+            owned(&["a"])
+        );
+        assert!(
+            pending(
+                &[],
+                &["a", "b", "c"],
+                &["a", "system", "b", "system", "c"],
+                false
+            )
+            .is_empty(),
+            "system lines between live output must not hide visible lines"
+        );
+        assert_eq!(
+            pending(&[], &["a", "a", "a"], &["a", "a"], false),
+            owned(&["a"]),
+            "identical lines are matched one-for-one"
+        );
+        assert_eq!(
+            pending(&[], &["a", "b", "c"], &["b"], false),
+            owned(&["a", "c"]),
+            "a console cache that lags behind the newest file line must not duplicate the visible middle"
+        );
+        assert_eq!(
+            pending(&[], &["a", "b"], &["x", "y"], false),
+            owned(&["a", "b"])
+        );
+        assert!(pending(&[], &[], &["x"], false).is_empty());
+    }
+
+    #[test]
+    fn pending_history_imports_only_what_the_console_does_not_show() {
+        // The live stream already shows the newest five lines; the older two
+        // are still imported.
+        assert_eq!(
+            pending(
+                &[],
+                &["1", "2", "3", "4", "5", "6", "7"],
+                &["3", "4", "5", "6", "7"],
+                true
+            ),
+            owned(&["1", "2"])
+        );
+        // A system line between live lines must not cause duplication.
+        assert_eq!(
+            pending(
+                &[],
+                &["1", "2", "3", "4"],
+                &["2", "Console notice", "3", "4"],
+                true
+            ),
+            owned(&["1"])
+        );
+        // Three identical lines in the file, two visible: the extra copy may
+        // still be in flight, so a live load leaves it alone.
+        assert!(pending(&[], &["A", "A", "A"], &["A", "A"], true).is_empty());
+        // Stopped, the missing copy is imported exactly once.
+        assert_eq!(
+            pending(&[], &["A", "A", "A"], &["A", "A"], false),
+            owned(&["A"])
+        );
+        // A rotated file has no live anchor: while streaming the live reader
+        // still owns the new run, so nothing is imported; stopped, it loads
+        // whole.
+        assert!(pending(&["A", "B"], &["X", "Y"], &["A"], true).is_empty());
+        assert_eq!(
+            pending(&["A", "B"], &["X", "Y"], &["A"], false),
+            owned(&["X", "Y"])
+        );
+        // A truncation to content already imported adds nothing.
+        assert!(pending(&["A", "B", "C"], &["B", "C"], &[], false).is_empty());
+        // A live console that already shows the whole candidate adds nothing.
+        assert!(pending(&[], &["1", "2", "3"], &["1", "2", "3"], true).is_empty());
+        // While streaming, an unseen line newer than the newest shown line is
+        // left to the live reader; the older unseen line is still imported.
+        assert_eq!(
+            pending(&[], &["1", "2", "3", "4"], &["2", "3"], true),
+            owned(&["1"])
+        );
+        // Stopped: there is no live reader, so that newest line is imported.
+        assert_eq!(
+            pending(&[], &["1", "2", "3", "4"], &["2", "3"], false),
+            owned(&["1", "4"])
+        );
+        // A repeated live click whose only anchor is in the previous import:
+        // the file line after it is still in flight and must not be imported.
+        assert!(pending(&["A", "B", "C"], &["B", "C", "D"], &["C"], true).is_empty());
+        assert_eq!(
+            pending(&["A", "B", "C"], &["B", "C", "D"], &["C"], false),
+            owned(&["D"])
+        );
+        // The consumed state stops at the live frontier, so a line left for
+        // the live reader can still be recovered after the server stops.
+        let (lines, consumed) =
+            decision(&[], &["1", "2", "3", "4"], &["2", "3"], &["2", "3"], true);
+        assert_eq!(lines, owned(&["1"]));
+        assert_eq!(
+            consumed,
+            owned(&["1", "2", "3"]),
+            "the in-flight newest line must not be marked consumed"
+        );
+        // Repeated identical output must not lose a newer in-flight copy. The
+        // visible A is treated as the older file copy, so the unconsumed prefix
+        // stops before the new A; if the live reader never delivers it, a
+        // stopped load imports it exactly once.
+        let (lines, consumed) = decision(&["A", "B"], &["A", "B", "A"], &["A"], &["A"], true);
+        assert!(lines.is_empty());
+        assert_eq!(
+            consumed,
+            owned(&["A", "B"]),
+            "the in-flight repeated A must not be marked consumed"
+        );
+        assert_eq!(
+            decision(&["A", "B"], &["A", "B", "A"], &["A"], &["A"], false).0,
+            owned(&["A"]),
+            "stopping must recover the repeated line left to the live reader"
+        );
+        // Without a live anchor, the whole tail could be in flight: import
+        // nothing (for example, immediately after Clear); stopped, load it.
+        assert!(pending(&[], &["1", "2"], &[], true).is_empty());
+        assert_eq!(pending(&[], &["1", "2"], &[], false), owned(&["1", "2"]));
+        // A recreated log repeating the retained tail contributes only its new
+        // line when stopped; while streaming that line is left to live output.
+        assert!(pending(&["A", "B"], &["A", "B", "C"], &["A", "B"], true).is_empty());
+        assert_eq!(
+            pending(&["A", "B"], &["A", "B", "C"], &["A", "B"], false),
+            owned(&["C"])
+        );
+    }
+
+    #[test]
+    fn imported_blocks_do_not_hide_the_live_frontier() {
+        let current = [
+            "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
+        ];
+        // Console order after an import: live output first, then the appended
+        // older block and its history header.
+        let console = [
+            "9",
+            "10",
+            "11",
+            "12",
+            "--- logs/latest.log: 4 lines ---",
+            "1",
+            "2",
+            "3",
+            "4",
+        ];
+        let live = ["9", "10", "11", "12"];
+        assert_eq!(
+            pending_split(&[], &current, &console, &live, true),
+            owned(&["5", "6", "7", "8"]),
+            "the older imported block must not become the live frontier"
+        );
+    }
+
+    #[test]
+    fn rotation_and_truncation_with_repeated_lines_import_the_missing_copy_once() {
+        // Rotation: the old file was [A, B], the new one starts [A, A, C]. The
+        // visible A covers one copy; stopped, the other A and C import once.
+        let (lines, consumed) = decision(&["A", "B"], &["A", "A", "C"], &["A"], &["A"], false);
+        assert_eq!(lines, owned(&["A", "C"]));
+        assert_eq!(consumed, owned(&["A", "A", "C"]));
+        // Truncation: the old file was [A, B, C], the truncated one [A, A].
+        // The visible A covers one copy; stopped, the missing copy imports once.
+        let (lines, consumed) = decision(&["A", "B", "C"], &["A", "A"], &["A"], &["A"], false);
+        assert_eq!(lines, owned(&["A"]));
+        assert_eq!(consumed, owned(&["A", "A"]));
+    }
+
+    #[test]
+    fn streaming_without_a_live_anchor_leaves_the_tail_for_live_output() {
+        let (lines, consumed) = decision(&[], &["1", "2", "3"], &[], &[], true);
+        assert!(lines.is_empty());
+        assert!(consumed.is_empty());
+        assert_eq!(
+            decision(&[], &["1", "2", "3"], &[], &[], false).0,
+            owned(&["1", "2", "3"])
+        );
+        // Once a newer live line anchors the file, the older unseen lines can
+        // be imported without touching the visible live line.
+        let (lines, consumed) = decision(&[], &["1", "2", "3", "4"], &["4"], &["4"], true);
+        assert_eq!(lines, owned(&["1", "2", "3"]));
+        assert_eq!(consumed, owned(&["1", "2", "3", "4"]));
+    }
+
+    #[test]
+    fn repeated_visible_lines_do_not_move_the_live_frontier_past_an_in_flight_line() {
+        // The console shows the first A and B. C is written but not delivered;
+        // the second A later in the file must not become the frontier anchor.
+        let (lines, consumed) = decision(
+            &[],
+            &["A", "B", "C", "A", "D"],
+            &["A", "B"],
+            &["A", "B"],
+            true,
+        );
+        assert!(
+            lines.is_empty(),
+            "C and D are newer than the newest visible line"
+        );
+        assert!(consumed.is_empty());
+        // Once stopped there is no live reader: every unseen occurrence loads
+        // once, including one of the two identical A lines.
+        assert_eq!(
+            decision(
+                &[],
+                &["A", "B", "C", "A", "D"],
+                &["A", "B"],
+                &["A", "B"],
+                false
+            )
+            .0,
+            owned(&["C", "A", "D"])
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_repeated_anchor_defers_the_following_lines_until_stopping() {
+        // The console's visible A could be the first or the last file copy. The
+        // matcher assumes the older one, so the unique lines between them wait
+        // rather than risk importing one the live reader is about to deliver.
+        let (lines, consumed) = decision(&[], &["A", "B", "C", "D", "A"], &["A"], &["A"], true);
+        assert!(lines.is_empty());
+        assert!(consumed.is_empty());
+        assert_eq!(
+            decision(&[], &["A", "B", "C", "D", "A"], &["A"], &["A"], false).0,
+            owned(&["B", "C", "D", "A"]),
+            "stopping imports every unseen occurrence exactly once"
+        );
+    }
+}
+
+#[cfg(test)]
+mod async_tests {
+    use super::Async;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn starting_a_new_request_discards_an_unconsumed_result() {
+        let slot: Async<u8> = Async::new();
+        slot.spawn(|| Ok(1));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while slot.running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!slot.running(), "the first request should finish");
+
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        slot.spawn(move || {
+            let _ = release_rx.recv();
+            Ok(2)
+        });
+        assert!(
+            slot.take().is_none(),
+            "the new request must invalidate the old completed result"
+        );
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while slot.running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            slot.take().map(|result| result.expect("second result")),
+            Some(2)
+        );
+    }
+}

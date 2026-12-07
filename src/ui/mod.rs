@@ -1,0 +1,8 @@
+pub mod backups;
+pub mod console;
+pub mod dialogs;
+pub mod files;
+pub mod players;
+pub mod settings;
+pub mod setup;
+pub mod sidebar;

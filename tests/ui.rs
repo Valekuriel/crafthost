@@ -1,0 +1,14473 @@
+//! Headless UI tests: render every tab and dialog with `egui_kittest`, check the
+//! layout, drive the primary flows through real widgets, and keep PNG snapshots.
+
+use std::fs;
+use std::io::{Cursor, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use crafthost::app::{
+    App, JobKind, JobProgress, NewServerForm, PendingPlayit, Tab, WorldCommand, WorldCommandState,
+};
+use crafthost::backup;
+use crafthost::files::InstallDestination;
+use crafthost::java_runtime;
+use crafthost::join::{Client, ClientKind, Detection};
+use crafthost::loader::ServerFlavor;
+use crafthost::minecraft::{self, JavaInstall, Properties, VersionEntry};
+use crafthost::model::{config_path, AppConfig, ServerConfig, TunnelProvider};
+use crafthost::playit;
+use crafthost::presets::ServerPreset;
+use crafthost::runtime::{LogKind, LogLine, Player, Runtime, Status};
+use crafthost::schedule::{RestartMode, ServerSchedules};
+use crafthost::software::SourceCatalog;
+use crafthost::status::{ServerStatus, StatusErrorKind};
+use crafthost::test_join::CheckResult;
+use crafthost::tunnel;
+use crafthost::update;
+use egui_kittest::kittest::Queryable;
+use egui_kittest::Harness;
+
+mod support;
+
+const WIDTH: f32 = 1280.0;
+const HEIGHT: f32 = 820.0;
+
+/// Captures console commands without starting a JVM.
+#[derive(Clone)]
+struct RecordingStdin(Arc<Mutex<Vec<u8>>>);
+
+impl Write for RecordingStdin {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A console whose write fails, to exercise a failed scheduled restart without
+/// launching Java.
+struct FailingStdin;
+
+impl Write for FailingStdin {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "console closed",
+        ))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Harnesses and the shared data folder are used one test at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Everything the tests write (panel state, provisioned Java) stays under a
+/// neutral scratch root. Do not use the Windows profile temp directory here:
+/// its real user name would be rendered into snapshot PNGs and leak into the
+/// repository.
+fn ui_root() -> PathBuf {
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    let dir = ROOT
+        .get_or_init(|| {
+            let base = if cfg!(windows) {
+                PathBuf::from(r"C:\Crafthost-tests")
+            } else {
+                std::env::temp_dir().join("crafthost-tests")
+            };
+            let dir = base.join(format!("crafthost-ui-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            std::env::set_var("CRAFTHOST_DATA_DIR", &dir);
+            dir
+        })
+        .clone();
+    // A previous test in this process may have cleaned the folder up already.
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+/// Deletes the scratch folder when the test ends, also when it panics.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        // A server process can hold a file for a moment after it is killed.
+        for _ in 0..20 {
+            if fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+fn scratch() -> Scratch {
+    Scratch(ui_root())
+}
+
+fn server_dir(name: &str) -> PathBuf {
+    let dir = ui_root().join("servers").join(name);
+    prepare_server_dir(&dir);
+    dir
+}
+
+fn prepare_server_dir(dir: &Path) {
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir.join("world/region")).unwrap();
+    fs::write(dir.join("world/level.dat"), b"original level").unwrap();
+    fs::write(dir.join("world/region/r.0.0.mca"), b"region bytes").unwrap();
+    fs::write(
+        dir.join("server.properties"),
+        "# test server\nserver-port=25565\nmotd=A Minecraft server\nlevel-name=world\nmax-players=20\n",
+    )
+    .unwrap();
+    fs::write(dir.join("eula.txt"), "eula=true\n").unwrap();
+    fs::write(dir.join("server.jar"), b"placeholder jar").unwrap();
+}
+
+/// Writes a minimal valid server jar for Pro start tests. The named main class
+/// exists, so validation accepts it; it deliberately carries no class-file
+/// version, leaving the selected game version's Java minimum in charge.
+fn write_pro_server_jar(path: &Path) {
+    let file = fs::File::create(path).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("META-INF/MANIFEST.MF", options).unwrap();
+    zip.write_all(b"Manifest-Version: 1.0\r\nMain-Class: example.Main\r\n")
+        .unwrap();
+    zip.start_file("example/Main.class", options).unwrap();
+    zip.write_all(b"\xca\xfe\xba\xbe").unwrap();
+    zip.finish().unwrap();
+}
+
+/// Compiles a tiny fake Java that reports Java 21 for `-version` and records
+/// every normal launch argument into CRAFTHOST_PRO_ARGS. This makes the app's
+/// full Start path deterministic without a real JVM or server.
+fn compile_pro_fake_java(root: &Path) -> PathBuf {
+    let source = root.join("pro-java.rs");
+    fs::write(
+        &source,
+        r#"use std::io::Write;
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "-version") {
+        eprintln!("openjdk version \"21.0.1\" 2024-01-16");
+        return;
+    }
+    let out = std::env::var("CRAFTHOST_PRO_ARGS").unwrap();
+    let mut file = std::fs::File::create(out).unwrap();
+    for arg in args { writeln!(file, "{arg}").unwrap(); }
+}
+"#,
+    )
+    .unwrap();
+    let exe = root.join(format!("pro-java{}", std::env::consts::EXE_SUFFIX));
+    let output = std::process::Command::new("rustc")
+        .args(["--edition=2021", "-O"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .expect("rustc is available for the Pro start fixture");
+    assert!(
+        output.status.success(),
+        "fake Java compile failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    exe
+}
+
+fn server_config(id: &str, name: &str, dir: &Path) -> ServerConfig {
+    ServerConfig {
+        id: id.to_string(),
+        name: name.to_string(),
+        dir: dir.to_path_buf(),
+        jar: "server.jar".to_string(),
+        launch_args: String::new(),
+        version: "1.21.4".to_string(),
+        software: "Vanilla".to_string(),
+        memory_min_mb: 1024,
+        memory_max_mb: 2048,
+        java_path: String::new(),
+        firewall_java_paths: Vec::new(),
+        jvm_args: "-XX:+UseG1GC".to_string(),
+        server_args: "--nogui".to_string(),
+        pro_mode: false,
+        pro_launch_override: String::new(),
+        auto_restart: false,
+        join_launcher: String::new(),
+        join_instance: String::new(),
+        tunnel_enabled: false,
+        tunnel_provider: TunnelProvider::Pinggy,
+        tunnel_fallback: false,
+        playit_tunnel: crafthost::model::PlayitTunnel::Auto,
+        geyser: false,
+        bedrock_port: 19132,
+        playit_bedrock: false,
+    }
+}
+
+fn make_app(ctx: &egui::Context, servers: Vec<ServerConfig>) -> App {
+    let mut app = App::with_config(
+        ctx,
+        AppConfig {
+            servers,
+            schedules: Default::default(),
+        },
+    );
+    // A missing-Java test must report the state, not start a real Adoptium
+    // download in the background. Production defaults this to on.
+    app.java_auto_download = false;
+    // Every fast test gets a loaded catalog: Settings must never start a real
+    // Mojang fetch just because a test opened the tab.
+    app.version_list = vec![VersionEntry {
+        id: "1.21.4".to_string(),
+        kind: "release".to_string(),
+        url: String::new(),
+    }];
+    app.releases = vec!["1.21.4".to_string()];
+    app.versions_attempted = true;
+    // The dialog now asks each source for its published version catalog. Seed
+    // the fixture versions so fast tests stay offline and deterministic; tests
+    // that exercise catalog loading replace these explicitly.
+    for flavor in ServerFlavor::ALL {
+        let versions = if flavor == ServerFlavor::Pufferfish {
+            vec![
+                "1.21.10".to_string(),
+                "1.21.8".to_string(),
+                "1.21.7".to_string(),
+                "1.21.3".to_string(),
+            ]
+        } else {
+            vec![
+                "26.3".to_string(),
+                "1.21.10".to_string(),
+                "1.21.8".to_string(),
+                "1.21.4".to_string(),
+            ]
+        };
+        app.source_versions_cache.insert(
+            flavor,
+            SourceCatalog {
+                stable: versions.clone(),
+                experimental: versions,
+            },
+        );
+    }
+    // Fast tests must never query or change the real Windows firewall.
+    app.firewall_override = Some(true);
+    app.firewall_remover = Arc::new(|_| Ok(()));
+    app
+}
+
+fn harness(app: App) -> Harness<'static, App> {
+    harness_sized(app, egui::vec2(WIDTH, HEIGHT))
+}
+
+fn harness_sized(app: App, size: egui::Vec2) -> Harness<'static, App> {
+    Harness::builder()
+        .with_size(size)
+        .with_max_steps(16)
+        .with_step_dt(1.0 / 30.0)
+        .wgpu()
+        .build_state(|ctx, app: &mut App| app.frame(ctx), app)
+}
+
+/// A context whose initial "repaint twice" request has been consumed, so
+/// `has_requested_repaint` reflects only what the app asks for.
+fn settled_ctx() -> egui::Context {
+    let ctx = egui::Context::default();
+    // egui asks for two frames at startup; consume both so the flag is honest.
+    for _ in 0..2 {
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+    }
+    ctx
+}
+
+// ------------------------------------------------------------------ snapshots
+
+fn snapshot_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/ui-snapshots")
+}
+
+fn baseline_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/ui_snapshots")
+}
+
+fn render(harness: &mut Harness<'_, App>) -> image::RgbaImage {
+    // Let window open/fade animations settle so snapshots are deterministic.
+    harness.run_ok();
+    harness.run_steps(10);
+    harness.render().expect("headless wgpu render")
+}
+
+/// Saves the current frame, checks it is not blank, and diffs it against the
+/// committed baseline so layout changes cannot slip through silently.
+fn snapshot(harness: &mut Harness<'_, App>, name: &str) -> image::RgbaImage {
+    snapshot_sized(harness, name, WIDTH as u32, HEIGHT as u32)
+}
+
+fn snapshot_sized(
+    harness: &mut Harness<'_, App>,
+    name: &str,
+    width: u32,
+    height: u32,
+) -> image::RgbaImage {
+    let image = render(harness);
+    byte_check(&image, name, width, height);
+    save_png(&image, &snapshot_dir(), name);
+    compare_with_baseline(&image, name);
+    image
+}
+
+/// Same, but for content that differs every run (live servers, timestamps).
+fn snapshot_only(harness: &mut Harness<'_, App>, name: &str) -> image::RgbaImage {
+    let image = render(harness);
+    byte_check(&image, name, WIDTH as u32, HEIGHT as u32);
+    save_png(&image, &snapshot_dir(), name);
+    image
+}
+
+fn byte_check(image: &image::RgbaImage, name: &str, width: u32, height: u32) {
+    assert_eq!(image.width(), width, "{name}: unexpected width");
+    assert_eq!(image.height(), height, "{name}: unexpected height");
+    let colors: std::collections::HashSet<[u8; 3]> =
+        image.pixels().map(|p| [p.0[0], p.0[1], p.0[2]]).collect();
+    assert!(
+        colors.len() > 500,
+        "{name}: frame looks blank (only {} colours)",
+        colors.len()
+    );
+}
+
+fn save_png(image: &image::RgbaImage, dir: &Path, name: &str) {
+    fs::create_dir_all(dir).unwrap();
+    image.save(dir.join(format!("{name}.png"))).unwrap();
+}
+
+fn compare_with_baseline(image: &image::RgbaImage, name: &str) {
+    let path = baseline_dir().join(format!("{name}.png"));
+    if !path.exists() {
+        if std::env::var_os("CRAFTHOST_UPDATE_SNAPSHOTS").is_some() {
+            save_png(image, &baseline_dir(), name);
+            eprintln!("ui: wrote baseline {name}.png");
+            return;
+        }
+        panic!(
+            "{name}: no baseline in tests/ui_snapshots. Run with \
+             CRAFTHOST_UPDATE_SNAPSHOTS=1 to write it, then inspect the PNG."
+        );
+    }
+    let baseline = image::open(&path)
+        .unwrap_or_else(|e| panic!("{name}: baseline unreadable: {e}"))
+        .to_rgba8();
+    assert_eq!(
+        baseline.dimensions(),
+        image.dimensions(),
+        "{name}: render size changed"
+    );
+
+    let mut changed = 0usize;
+    let mut total_error: u64 = 0;
+    for (a, b) in baseline.pixels().zip(image.pixels()) {
+        let delta =
+            a.0.iter()
+                .zip(b.0.iter())
+                .map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs())
+                .max()
+                .unwrap_or(0);
+        if delta > 8 {
+            changed += 1;
+        }
+        total_error += delta as u64;
+    }
+    let pixels = (baseline.width() * baseline.height()) as f64;
+    let changed_ratio = changed as f64 / pixels;
+    let mean_error = total_error as f64 / pixels;
+    assert!(
+        changed_ratio < 0.005,
+        "{name}: {:.2}% of pixels differ from the baseline",
+        changed_ratio * 100.0
+    );
+    assert!(
+        mean_error < 2.0,
+        "{name}: mean pixel error {mean_error:.2} is too high"
+    );
+}
+
+// ------------------------------------------------------------------- geometry
+
+type Bounds = (f32, f32, f32, f32);
+
+fn bounds(harness: &Harness<'_, App>, label: &str) -> Bounds {
+    let node = harness.get_by_label(label);
+    let b = node.raw_bounds().expect("node has bounds");
+    (b.x0 as f32, b.y0 as f32, b.x1 as f32, b.y1 as f32)
+}
+
+fn combo_bounds(harness: &Harness<'_, App>, label: &str) -> Bounds {
+    let node = harness.get_by_role_and_label(egui::accesskit::Role::ComboBox, label);
+    let b = node.raw_bounds().expect("node has bounds");
+    (b.x0 as f32, b.y0 as f32, b.x1 as f32, b.y1 as f32)
+}
+
+fn assert_inside(name: &str, what: &str, rect: Bounds, area: Bounds) {
+    let (x0, y0, x1, y1) = rect;
+    let (ax0, ay0, ax1, ay1) = area;
+    assert!(
+        x0 >= ax0 - 1.0 && y0 >= ay0 - 1.0 && x1 <= ax1 + 1.0 && y1 <= ay1 + 1.0,
+        "{name}: {what} at ({x0:.1}, {y0:.1})-({x1:.1}, {y1:.1}) escapes ({ax0:.0}, {ay0:.0})-({ax1:.0}, {ay1:.0})"
+    );
+}
+
+fn screen() -> Bounds {
+    (0.0, 0.0, WIDTH, HEIGHT)
+}
+
+fn pixel_at(image: &image::RgbaImage, x: f32, y: f32) -> [u8; 4] {
+    let pixel = image.get_pixel(
+        (x.max(0.0) as u32).min(image.width().saturating_sub(1)),
+        (y.max(0.0) as u32).min(image.height().saturating_sub(1)),
+    );
+    pixel.0
+}
+
+/// Counts accent-green pixels in `rect`; antialiased text still reads green.
+fn accent_pixels(image: &image::RgbaImage, rect: Bounds) -> usize {
+    let (x0, y0, x1, y1) = rect;
+    let mut count = 0;
+    for y in (y0.max(0.0) as u32)..(y1.max(0.0) as u32).min(image.height()) {
+        for x in (x0.max(0.0) as u32)..(x1.max(0.0) as u32).min(image.width()) {
+            let p = image.get_pixel(x, y).0;
+            if p[1] > 130 && p[0] < 140 && p[2] < 140 {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn serve_update(body: Vec<u8>, content_type: &str) -> (String, std::thread::JoinHandle<()>) {
+    let content_type = content_type.to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/update", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 2048];
+        let _ = stream.read(&mut request);
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(header.as_bytes()).unwrap();
+        stream.write_all(&body).unwrap();
+    });
+    (url, handle)
+}
+
+fn wait_for_jobs(harness: &mut Harness<'_, App>, timeout_ms: u64) {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        harness.step();
+        if harness.state().jobs.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a background job did not finish within {timeout_ms} ms"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    harness.run_steps(2);
+}
+
+/// Focus a text field, select everything, and type over it like a user would.
+/// (Text goes in as a text-input event, like an IME commit, so the selection is
+/// replaced; kittest's `type_text` would refocus and drop the selection.)
+fn replace_text(harness: &mut Harness<'_, App>, label: &str, text: &str) {
+    {
+        harness.get_by_label(label).focus();
+    }
+    harness.run_steps(2);
+    harness.press_key_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.run_steps(2);
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::Text(text.to_string()));
+    harness.run_steps(2);
+}
+
+/// Wheel-scroll at a point, then let egui's smooth scrolling settle.
+fn scroll(harness: &mut Harness<'_, App>, at: egui::Pos2, delta_y: f32) {
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(at));
+    for _ in 0..6 {
+        harness.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, delta_y),
+            modifiers: egui::Modifiers::default(),
+        });
+    }
+    harness.run_steps(8);
+}
+
+/// Runs frames until `done` holds, failing loudly on timeout.
+fn wait_until(
+    harness: &mut Harness<'_, App>,
+    timeout: Duration,
+    mut done: impl FnMut(&Harness<'_, App>) -> bool,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        harness.step();
+        if done(harness) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "condition was not met within {timeout:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Whether an OS process with this id is still alive.
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}"
+        );
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(true)
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(true)
+    }
+}
+
+fn console_text(harness: &Harness<'_, App>, id: &str) -> String {
+    harness
+        .state()
+        .runtimes
+        .get(id)
+        .map(|rt| {
+            rt.cache
+                .logs
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------- tests
+
+#[test]
+fn empty_state_and_new_server_dialog() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.version_list = vec![VersionEntry {
+        id: "1.21.4".to_string(),
+        kind: "release".to_string(),
+        url: String::new(),
+    }];
+    app.releases = vec!["1.21.4".to_string()];
+    let mut harness = harness(app);
+
+    snapshot(&mut harness, "01-empty-state");
+    assert_inside(
+        "empty state",
+        "headline",
+        bounds(&harness, "No servers yet"),
+        screen(),
+    );
+
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    assert!(
+        harness.state().new.open,
+        "the new-server dialog should open"
+    );
+    assert_eq!(
+        harness.state().new.version,
+        "1.21.4",
+        "the newest stable release should be selected by default"
+    );
+
+    snapshot(&mut harness, "02-new-server-dialog");
+    bounds(&harness, "Server name");
+    bounds(&harness, "Server folder");
+    assert_inside(
+        "new server dialog",
+        "dialog title",
+        bounds(&harness, "New Minecraft server"),
+        screen(),
+    );
+    assert_inside(
+        "new server dialog",
+        "create button",
+        bounds(&harness, "Create server"),
+        screen(),
+    );
+
+    // Fill the form through the widgets, replacing the suggested values.
+    let target = ui_root().join("servers").join("created-by-dialog");
+    let _ = fs::remove_dir_all(&target);
+
+    replace_text(&mut harness, "Server name", "Dialog Server");
+    assert_eq!(
+        harness.state().new.name,
+        "Dialog Server",
+        "typing into the name field should replace the suggestion"
+    );
+
+    let target_text = target.to_string_lossy().replace('\\', "/");
+    replace_text(&mut harness, "Server folder", &target_text);
+    assert_eq!(
+        harness.state().new.dir.replace('\\', "/"),
+        target_text,
+        "typing into the folder field should be kept"
+    );
+
+    // Pick the version from the combo (found by role: its accessible name is the label).
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Minecraft version")
+        .click();
+    harness.run_steps(2);
+    harness
+        .get_all_by_label("1.21.4")
+        .last()
+        .expect("version option in the popup")
+        .click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().new.version,
+        "1.21.4",
+        "choosing a version in the combo should reach the form state"
+    );
+    // Creation now requires an available version and starts its normal
+    // download. Point it at a loopback metadata/jar server so this stays fast
+    // and never touches Mojang.
+    let (metadata_url, server) = tiny_migration_server();
+    harness.state_mut().version_list = vec![VersionEntry {
+        id: "1.21.4".to_string(),
+        kind: "release".to_string(),
+        url: metadata_url,
+    }];
+    harness.state_mut().releases = vec!["1.21.4".to_string()];
+    harness.run_steps(1);
+
+    harness.get_by_label("Create server").click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 10_000);
+    server.join().unwrap();
+
+    let state = harness.state();
+    assert_eq!(
+        state.cfg.servers.len(),
+        1,
+        "creating through the dialog should add a server"
+    );
+    assert_eq!(
+        state.cfg.servers[0].name, "Dialog Server",
+        "the name typed into the form should be kept"
+    );
+    assert_eq!(
+        state.cfg.servers[0].dir.canonicalize().unwrap(),
+        target.canonicalize().unwrap(),
+        "the folder typed into the form should be kept"
+    );
+    assert!(target.exists(), "the server folder should be created");
+    assert!(
+        target.join("server.jar").is_file(),
+        "the loopback jar download should publish server.jar"
+    );
+    assert!(
+        state.jobs.is_empty(),
+        "the loopback jar download should settle before the assertions"
+    );
+    assert_eq!(
+        state.selected.as_deref(),
+        Some(state.cfg.servers[0].id.as_str())
+    );
+
+    snapshot(&mut harness, "03-first-server");
+
+    // The next New-server form starts clean instead of pre-filling the folder
+    // that was just created (it now exists and is not empty).
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().new.name,
+        "My Minecraft server",
+        "the form should not reuse the name of the server just created"
+    );
+    assert!(
+        harness.state().new.dir.ends_with("my-minecraft-server"),
+        "the suggested folder should follow the default name, got {:?}",
+        harness.state().new.dir
+    );
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+}
+
+fn create_server_through_new_dialog(
+    harness: &mut Harness<'_, App>,
+    name: &str,
+    folder: &str,
+    preset: Option<ServerPreset>,
+) -> PathBuf {
+    let dir = ui_root().join("servers").join(folder);
+    let _ = fs::remove_dir_all(&dir);
+
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    replace_text(harness, "Server name", name);
+    let dir_text = dir.to_string_lossy().replace('\\', "/");
+    replace_text(harness, "Server folder", &dir_text);
+
+    if let Some(preset) = preset {
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Gameplay preset")
+            .click();
+        harness.run_steps(2);
+        let option = format!("{} — {}", preset.label(), preset.tagline());
+        harness
+            .get_all_by_label(&option)
+            .last()
+            .unwrap_or_else(|| panic!("{option} should be offered in the New Server dialog"))
+            .click();
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().new.preset,
+            Some(preset),
+            "choosing a server type should reach the creation form"
+        );
+    }
+
+    // Creation requires an available version and starts its normal download.
+    // Serve a valid tiny jar over loopback so the helper exercises the real
+    // one-click path without touching Mojang.
+    let (metadata_url, server) = tiny_migration_server();
+    harness.state_mut().new.version = "1.21.4".to_string();
+    harness.state_mut().version_list = vec![VersionEntry {
+        id: "1.21.4".to_string(),
+        kind: "release".to_string(),
+        url: metadata_url,
+    }];
+    harness.state_mut().releases = vec!["1.21.4".to_string()];
+    harness.run_steps(1);
+
+    harness.get_by_label("Create server").click();
+    harness.run_steps(2);
+    wait_for_jobs(harness, 10_000);
+    server.join().unwrap();
+    let created = harness
+        .state()
+        .cfg
+        .servers
+        .last()
+        .expect("the dialog should create a server");
+    assert_eq!(created.name, name);
+    assert_eq!(created.dir, dir);
+    dir
+}
+
+#[test]
+fn create_server_is_disabled_until_a_version_is_available() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.new.version.clear();
+    app.releases.clear();
+    app.version_list.clear();
+    let mut harness = harness(app);
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    harness.state_mut().new.version.clear();
+    harness.state_mut().releases.clear();
+    harness.state_mut().version_list.clear();
+    harness.run_steps(2);
+
+    assert!(
+        harness.get_by_label("Create server").is_disabled(),
+        "Create server must not be clickable without an available version"
+    );
+    assert!(harness
+        .query_by_label("Choose an available Minecraft version to enable Create server.")
+        .is_some());
+    assert!(harness.state().cfg.servers.is_empty());
+    assert!(harness.state().jobs.is_empty());
+}
+
+#[test]
+fn new_server_without_preset_leaves_properties_default() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, Vec::new());
+    let mut harness = harness(app);
+
+    let dir =
+        create_server_through_new_dialog(&mut harness, "Vanilla creation", "new-vanilla", None);
+    assert!(dir.join("server.properties").is_file());
+    let props = Properties::load(&dir);
+    assert!(
+        props.port() >= 1024,
+        "a usable port is chosen automatically"
+    );
+    assert!(
+        props.get_or("motd", "").contains("Vanilla creation"),
+        "the MOTD is derived from the server name"
+    );
+    assert_eq!(props.get_or("level-name", ""), "vanilla-creation");
+    assert_eq!(props.get_or("max-players", ""), "20");
+    assert_eq!(props.get_or("level-seed", ""), "");
+    assert!(!props.get_bool("white-list", false));
+    assert_eq!(props.get_or("gamemode", ""), "");
+}
+
+#[test]
+fn new_server_defaults_and_busy_port_are_handled_in_the_dialog() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, Vec::new());
+    let mut harness = harness(app);
+
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    let form = &harness.state().new;
+    assert!(form.port >= 1024, "a usable port should be selected");
+    assert_eq!(form.players, 20);
+    assert_eq!(form.ram, 4096);
+    assert!(form.start_after_create);
+    assert!(!form.invite_friends);
+    assert!(
+        !form.experimental,
+        "snapshots/pre-releases must stay opt-in by default"
+    );
+    assert!(!form.geyser, "Geyser is an optional add-on");
+    assert_eq!(form.bedrock_port, 19132);
+    let free_port_label = format!("Port {} is free.", form.port);
+    harness.get_by_label(&free_port_label);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy = listener.local_addr().unwrap().port();
+    let target = ui_root().join("servers").join("busy-port");
+    let _ = fs::remove_dir_all(&target);
+    harness.state_mut().new.port = busy;
+    harness.state_mut().new.port_auto = false;
+    harness.state_mut().new.name = "Busy port".to_string();
+    harness.state_mut().new.dir = target.to_string_lossy().to_string();
+    harness.run_steps(1);
+    harness.get_by_label("Create server").click();
+    harness.run_steps(2);
+    assert!(harness.state().cfg.servers.is_empty());
+    assert!(!target.exists(), "a busy port must not create a folder");
+    assert!(
+        harness.state().toasts.iter().any(|toast| {
+            toast.error && toast.text.contains(&busy.to_string()) && toast.text.contains("in use")
+        }),
+        "the warning should name the busy port: {:?}",
+        harness
+            .state()
+            .toasts
+            .iter()
+            .map(|toast| &toast.text)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn paper_and_fabric_are_first_class_creation_options_with_java_guidance() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.java_list.clear();
+    let mut harness = harness(app);
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Server software")
+        .click();
+    harness.run_steps(2);
+    harness.get_all_by_label("Paper").last().unwrap().click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().new.server_type, ServerFlavor::Paper);
+    assert!(!harness.state().new.server_type.needs_loader());
+    harness.get_by_label("Install Java 21 automatically");
+
+    harness.state_mut().new.server_type = ServerFlavor::Fabric;
+    harness.run_steps(2);
+    assert_eq!(harness.state().new.server_type, ServerFlavor::Fabric);
+    // Fabric has no Java installer, but it still needs a runtime to launch; the
+    // New Server dialog must offer the managed install instead of a later dead
+    // end at Start.
+    scroll(&mut harness, egui::pos2(850.0, 520.0), -260.0);
+    harness.get_by_label("Install Java 21 automatically");
+}
+
+#[test]
+fn direct_forks_and_proxies_are_selectable_without_a_loader_list() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, Vec::new());
+    let mut harness = harness(app);
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+
+    harness.state_mut().new.experimental = true;
+    harness.run_steps(2);
+    choose_server_software(&mut harness, "Purpur");
+    assert_eq!(harness.state().new.server_type, ServerFlavor::Purpur);
+    assert!(
+        !harness.state().new.experimental,
+        "the experimental toggle only applies to Vanilla and Paper"
+    );
+    assert!(harness
+        .query_by_label("Show snapshots and pre-releases (experimental)")
+        .is_none());
+    assert!(harness
+        .query_by_role_and_label(egui::accesskit::Role::ComboBox, "Loader version")
+        .is_none());
+
+    harness.state_mut().new.server_type = ServerFlavor::Paper;
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label("Show snapshots and pre-releases (experimental)")
+            .is_some(),
+        "Paper publishes pre-release builds, so its experimental toggle stays available"
+    );
+
+    harness.state_mut().new.server_type = ServerFlavor::Velocity;
+    harness.state_mut().new.proxy_version = "3.5.1".to_string();
+    harness.run_steps(2);
+    assert_eq!(harness.state().new.server_type, ServerFlavor::Velocity);
+    assert!(harness
+        .query_by_role_and_label(egui::accesskit::Role::ComboBox, "Proxy version")
+        .is_some());
+    assert!(!harness.state().new.server_type.needs_loader());
+}
+
+#[test]
+fn pufferfish_versions_are_limited_to_its_published_patches() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.version_list = vec![
+        VersionEntry {
+            id: "26.3".to_string(),
+            kind: "release".to_string(),
+            url: String::new(),
+        },
+        VersionEntry {
+            id: "1.21.4".to_string(),
+            kind: "release".to_string(),
+            url: String::new(),
+        },
+        VersionEntry {
+            id: "1.21.8".to_string(),
+            kind: "release".to_string(),
+            url: String::new(),
+        },
+        VersionEntry {
+            id: "1.21.10".to_string(),
+            kind: "release".to_string(),
+            url: String::new(),
+        },
+    ];
+    app.releases = vec![
+        "26.3".to_string(),
+        "1.21.10".to_string(),
+        "1.21.8".to_string(),
+        "1.21.4".to_string(),
+    ];
+    app.new.open = true;
+    app.new.server_type = ServerFlavor::Pufferfish;
+    app.new.version = "26.3".to_string();
+    app.source_versions_key = Some(ServerFlavor::Pufferfish);
+    app.source_versions_list = app
+        .source_versions_cache
+        .get(&ServerFlavor::Pufferfish)
+        .map(|catalog| catalog.stable.clone())
+        .unwrap_or_default();
+    let mut harness = harness(app);
+    harness.run_steps(3);
+    assert_eq!(
+        harness.state().new.version,
+        "1.21.10",
+        "the default must move to the newest Pufferfish-published release"
+    );
+}
+
+#[test]
+fn every_non_loader_source_defaults_to_a_published_version() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.version_list = vec![
+        VersionEntry {
+            id: "26.3".to_string(),
+            kind: "release".to_string(),
+            url: String::new(),
+        },
+        VersionEntry {
+            id: "1.21.10".to_string(),
+            kind: "release".to_string(),
+            url: String::new(),
+        },
+        VersionEntry {
+            id: "1.21.4".to_string(),
+            kind: "release".to_string(),
+            url: String::new(),
+        },
+    ];
+    app.releases = vec![
+        "26.3".to_string(),
+        "1.21.10".to_string(),
+        "1.21.4".to_string(),
+    ];
+    app.new.open = true;
+    let mut harness = harness(app);
+
+    for (flavor, expected) in [
+        (ServerFlavor::Vanilla, "26.3"),
+        (ServerFlavor::Paper, "26.3"),
+        (ServerFlavor::Spigot, "26.3"),
+        (ServerFlavor::Bukkit, "26.3"),
+        (ServerFlavor::Purpur, "26.3"),
+        (ServerFlavor::Pufferfish, "1.21.10"),
+        (ServerFlavor::Leaf, "26.3"),
+        (ServerFlavor::Folia, "26.3"),
+    ] {
+        harness.state_mut().new.server_type = flavor;
+        harness.state_mut().new.version.clear();
+        harness.run_steps(3);
+        assert_eq!(
+            harness.state().new.version,
+            expected,
+            "{} must default to a version its source publishes",
+            flavor.label()
+        );
+        assert!(
+            !harness.get_by_label("Create server").is_disabled(),
+            "{} should be creatable with its default version",
+            flavor.label()
+        );
+    }
+
+    for (flavor, expected) in [
+        (ServerFlavor::Velocity, "3.5.1"),
+        (ServerFlavor::BungeeCord, "latest"),
+    ] {
+        harness.state_mut().new.server_type = flavor;
+        harness.state_mut().new.proxy_version.clear();
+        harness.run_steps(3);
+        assert_eq!(harness.state().new.proxy_version, expected);
+        assert!(
+            !harness.get_by_label("Create server").is_disabled(),
+            "{} should be creatable with its default proxy version",
+            flavor.label()
+        );
+    }
+}
+
+#[test]
+fn buildtools_sources_only_offer_revisions_their_index_publishes() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.version_list.extend([
+        VersionEntry {
+            id: "26.3".to_string(),
+            kind: "release".to_string(),
+            url: String::new(),
+        },
+        VersionEntry {
+            id: "1.21.8".to_string(),
+            kind: "release".to_string(),
+            url: String::new(),
+        },
+    ]);
+    app.releases = vec![
+        "26.3".to_string(),
+        "1.21.8".to_string(),
+        "1.21.4".to_string(),
+    ];
+    app.source_versions_cache.insert(
+        ServerFlavor::Spigot,
+        SourceCatalog {
+            stable: vec!["1.21.4".to_string()],
+            experimental: vec!["1.21.4".to_string()],
+        },
+    );
+    app.new.open = true;
+    app.new.server_type = ServerFlavor::Spigot;
+    app.new.version = "26.3".to_string();
+    let mut harness = harness(app);
+    harness.run_steps(3);
+
+    assert_eq!(
+        harness.state().new.version,
+        "1.21.4",
+        "BuildTools revisions must be filtered to Spigot's published index"
+    );
+    assert!(!harness.get_by_label("Create server").is_disabled());
+}
+
+#[test]
+fn paper_experimental_snapshots_need_the_toggle_and_fall_back_to_stable() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.version_list = vec![
+        VersionEntry {
+            id: "26.4-rc-1".to_string(),
+            kind: "snapshot".to_string(),
+            url: String::new(),
+        },
+        VersionEntry {
+            id: "1.21.8".to_string(),
+            kind: "release".to_string(),
+            url: String::new(),
+        },
+        VersionEntry {
+            id: "1.21.4".to_string(),
+            kind: "release".to_string(),
+            url: String::new(),
+        },
+        VersionEntry {
+            id: "1.21.5".to_string(),
+            kind: "release".to_string(),
+            url: String::new(),
+        },
+    ];
+    app.releases = vec![
+        "1.21.8".to_string(),
+        "1.21.4".to_string(),
+        "1.21.5".to_string(),
+    ];
+    app.source_versions_cache.insert(
+        ServerFlavor::Paper,
+        SourceCatalog {
+            stable: vec!["1.21.8".to_string()],
+            experimental: vec![
+                "1.21.8".to_string(),
+                "1.21.5".to_string(),
+                "26.4-rc-1".to_string(),
+            ],
+        },
+    );
+    app.new.open = true;
+    app.new.server_type = ServerFlavor::Paper;
+    app.new.version = "1.21.4".to_string();
+    let mut harness = harness(app);
+    harness.run_steps(3);
+    assert_eq!(
+        harness.state().new.version,
+        "1.21.8",
+        "a Paper version without a stable build must not be the default"
+    );
+
+    harness.state_mut().new.experimental = true;
+    harness.state_mut().new.version = "26.4-rc-1".to_string();
+    harness.run_steps(3);
+    assert_eq!(harness.state().new.version, "26.4-rc-1");
+    assert!(
+        !harness.get_by_label("Create server").is_disabled(),
+        "Paper publishes this pre-release and the toggle is on"
+    );
+
+    harness.state_mut().new.version = "1.21.5".to_string();
+    harness.run_steps(3);
+    assert_ne!(
+        harness.state().new.version,
+        "1.21.5",
+        "an alpha-only release ID must not remain selectable as an experimental release",
+    );
+    assert!(!harness.get_by_label("Create server").is_disabled());
+
+    harness.state_mut().new.experimental = false;
+    harness.run_steps(3);
+    assert_eq!(
+        harness.state().new.version,
+        "1.21.8",
+        "turning the toggle off must not leave a snapshot ID in the form"
+    );
+    assert!(!harness.get_by_label("Create server").is_disabled());
+}
+
+#[test]
+fn cached_source_stays_ready_while_another_catalog_loads() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.source_versions.spawn(|| {
+        std::thread::sleep(Duration::from_millis(500));
+        Ok(SourceCatalog::default())
+    });
+    app.source_versions_request = Some(ServerFlavor::Folia);
+    app.new.open = true;
+    app.new.server_type = ServerFlavor::Paper;
+    app.new.version = "1.21.4".to_string();
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    assert_eq!(
+        harness.state().source_versions_key,
+        Some(ServerFlavor::Paper)
+    );
+    assert!(
+        !harness.get_by_label("Create server").is_disabled(),
+        "a cached Paper catalog must not wait for a different flavor's request"
+    );
+}
+
+#[test]
+fn failed_initial_server_download_removes_the_half_created_server() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("failed-initial-download");
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("failed-initial", "Failed initial", &dir)],
+    );
+    let mut retry = NewServerForm::default();
+    retry.open = true;
+    retry.name = "Retry this server".to_string();
+    retry.dir = server_dir("retry-failed-initial")
+        .to_string_lossy()
+        .to_string();
+    retry.version = "1.21.4".to_string();
+    retry.server_type = ServerFlavor::Paper;
+    app.initial_retry = Some(retry);
+    let mut harness = harness(app);
+    let job = running_job(
+        Some("failed-initial"),
+        Some(&dir),
+        JobKind::ServerDownload {
+            server_id: "failed-initial".to_string(),
+            version: "1.21.4".to_string(),
+            software: "Paper".to_string(),
+            initial: true,
+            cancel: None,
+            created_dir: true,
+            geyser_port: None,
+        },
+    );
+    {
+        let mut progress = job.progress.lock().unwrap();
+        progress.done = true;
+        progress.error = Some("Paper download failed".to_string());
+    }
+    harness.state_mut().jobs.push(job);
+    harness.run_steps(2);
+    let state = harness.state();
+    assert!(state.cfg.servers.is_empty());
+    assert!(!dir.exists(), "the half-created folder must be removed");
+    assert!(state.selected.is_none());
+    assert_eq!(state.new.name, "Retry this server");
+    assert_eq!(state.new.version, "1.21.4");
+    assert_eq!(state.new.server_type, ServerFlavor::Paper);
+    assert!(state.new.open, "the form should reopen for a retry");
+    assert!(state
+        .toasts
+        .iter()
+        .any(|toast| toast.text.contains("No server was created")));
+}
+
+#[test]
+fn the_initial_download_banner_can_cancel_the_transfer() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("cancel-initial-download");
+    let ctx = egui::Context::default();
+    let app = make_app(
+        &ctx,
+        vec![server_config("cancel-initial", "Cancel initial", &dir)],
+    );
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut harness = harness(app);
+    let job = running_job(
+        Some("cancel-initial"),
+        Some(&dir),
+        JobKind::ServerDownload {
+            server_id: "cancel-initial".to_string(),
+            version: "1.21.4".to_string(),
+            software: "Paper".to_string(),
+            initial: true,
+            cancel: Some(cancel.clone()),
+            created_dir: true,
+            geyser_port: None,
+        },
+    );
+    harness.state_mut().jobs.push(job);
+    harness.run_steps(2);
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Cancel download")
+        .click();
+    harness.run_steps(2);
+    assert!(cancel.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn failed_initial_download_keeps_a_preexisting_empty_folder() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("preexisting-empty-folder");
+    fs::write(dir.join("server.properties"), "server-port=25566\n").unwrap();
+    let ctx = egui::Context::default();
+    let app = make_app(
+        &ctx,
+        vec![server_config("preexisting", "Preexisting folder", &dir)],
+    );
+    let mut harness = harness(app);
+    let job = running_job(
+        Some("preexisting"),
+        Some(&dir),
+        JobKind::ServerDownload {
+            server_id: "preexisting".to_string(),
+            version: "1.21.4".to_string(),
+            software: "Paper".to_string(),
+            initial: true,
+            cancel: None,
+            created_dir: false,
+            geyser_port: None,
+        },
+    );
+    {
+        let mut progress = job.progress.lock().unwrap();
+        progress.done = true;
+        progress.error = Some("Paper download failed".to_string());
+    }
+    harness.state_mut().jobs.push(job);
+    harness.run_steps(2);
+    let state = harness.state();
+    assert!(state.cfg.servers.is_empty());
+    assert!(dir.is_dir(), "a user-chosen existing folder must survive");
+    assert!(
+        !dir.join("server.properties").exists(),
+        "files added by the failed attempt must be removed"
+    );
+}
+
+#[test]
+fn invite_tunnel_follows_the_server_lifecycle() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("tunnel-lifecycle");
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("tunnel-lifecycle", "Tunnel Server", &dir)],
+    );
+    app.cfg.find_mut("tunnel-lifecycle").unwrap().tunnel_enabled = true;
+    app.server_ui
+        .entry("tunnel-lifecycle".to_string())
+        .or_default()
+        .started_port = Some(25565);
+    app.runtime("tunnel-lifecycle").shared.lock().status = Status::Running;
+    app.tunnel_launcher = Arc::new(|_| {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "Write-Output 'tcp://fake.a.pinggy.link:45678'; Start-Sleep -Seconds 5",
+                ])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|error| error.to_string())
+        }
+        #[cfg(not(windows))]
+        {
+            std::process::Command::new("sh")
+                .args(["-c", "echo tcp://fake.a.pinggy.link:45678; sleep 5"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|error| error.to_string())
+        }
+    });
+
+    app.start_tunnel("tunnel-lifecycle");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while app.tunnel_address("tunnel-lifecycle").is_none() && Instant::now() < deadline {
+        app.tick(&ctx);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        app.tunnel_address("tunnel-lifecycle").as_deref(),
+        Some("fake.a.pinggy.link:45678")
+    );
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label("PUBLIC · fake.a.pinggy.link:45678");
+    harness
+        .state_mut()
+        .tunnels
+        .get_mut("tunnel-lifecycle")
+        .unwrap()
+        .backdate(Duration::from_secs(55 * 60));
+    harness.run_steps(2);
+    assert!(
+        harness.state().toasts.iter().any(|toast| toast
+            .text
+            .contains("Pinggy's free session has about")
+            && toast.text.contains("minutes left")),
+        "Pinggy must warn in the main UI before its hour is up: {:?}",
+        harness
+            .state()
+            .toasts
+            .iter()
+            .map(|toast| toast.text.as_str())
+            .collect::<Vec<_>>()
+    );
+    harness.state_mut().stop_server("tunnel-lifecycle");
+    assert!(
+        harness.state().tunnels.is_empty(),
+        "Stop must tear down the relay"
+    );
+    assert!(harness.state().tunnel_address("tunnel-lifecycle").is_none());
+}
+
+#[test]
+fn new_servers_default_to_playit_and_playit_shows_primary_and_fallback() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("playit-addresses");
+    let mut cfg = server_config("playit-addresses", "Playit test", &dir);
+    cfg.tunnel_enabled = true;
+    cfg.tunnel_provider = TunnelProvider::Playit;
+    cfg.tunnel_fallback = true;
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.playit.set_secret_for_test(&"ab".repeat(32));
+    fs::create_dir_all(&app.playit.paths.root).unwrap();
+    fs::write(app.playit.paths.agent_path(), b"MZ test agent").unwrap();
+    app.server_ui
+        .entry("playit-addresses".to_string())
+        .or_default()
+        .started_port = Some(25565);
+    app.runtime("playit-addresses").shared.lock().status = Status::Running;
+    app.playit_servers.insert(
+        "playit-addresses".to_string(),
+        playit::ServerTunnels {
+            primary: Some(playit::PublicTunnel {
+                id: "primary".to_string(),
+                address: "quiet-forest.joinmc.link".to_string(),
+            }),
+            fallback: Some(playit::PublicTunnel {
+                id: "fallback".to_string(),
+                address: "quiet-forest-2.joinmc.link".to_string(),
+            }),
+            bedrock: None,
+            warning: None,
+        },
+    );
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    harness.get_by_label("MINECRAFT JAVA ADDRESS · quiet-forest.joinmc.link");
+    harness.get_by_label("FALLBACK ADDRESS · quiet-forest-2.joinmc.link");
+    assert!(harness.query_by_label("Copy fallback address").is_some());
+    snapshot(&mut harness, "27-playit-addresses");
+
+    let new = ServerConfig::new("new", PathBuf::from("new"));
+    assert_eq!(new.tunnel_provider, TunnelProvider::Playit);
+    let legacy: ServerConfig = serde_json::from_value(serde_json::json!({"id":"old"})).unwrap();
+    assert_eq!(legacy.tunnel_provider, TunnelProvider::Pinggy);
+}
+
+#[test]
+fn new_server_dialog_exposes_playit_default_and_pinggy_quick_options() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("playit-new-server");
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, vec![server_config("playit-new-server", "Pick", &dir)]);
+    let mut harness = harness(app);
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    harness
+        .get_by_label("Invite friends without port forwarding")
+        .click();
+    harness.run_steps(2);
+    scroll(&mut harness, egui::pos2(640.0, 480.0), -700.0);
+    harness.get_by_label("playit.gg (recommended, stays up)");
+    harness.get_by_label("Pinggy quick tunnel (60 minutes)");
+    harness.get_by_label("Also create a second Minecraft Java address (same agent and network)");
+    harness.get_by_label(
+        "Tunnel type: Minecraft Java (free). It uses playit's name.joinmc.link address and needs no public port.",
+    );
+    harness.get_by_label("Set up playit.gg");
+    snapshot(&mut harness, "29-new-server-playit-options");
+}
+
+#[test]
+fn a_non_java_server_is_never_silently_given_the_free_java_tunnel() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("playit-proxy");
+    let mut cfg = server_config("playit-proxy", "Proxy", &dir);
+    cfg.software = "Velocity".to_string();
+    cfg.tunnel_enabled = true;
+    cfg.tunnel_provider = TunnelProvider::Playit;
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, vec![cfg]);
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    assert!(
+            harness
+                .query_by_label("Tunnel type: Minecraft Java (free). It gives a name.joinmc.link address without a public port; Crafthost gives playit the local server port.")
+                .is_none(),
+            "a proxy must not advertise the free Java tunnel"
+        );
+    harness.get_by_label("Use Pinggy quick tunnel").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness
+            .state()
+            .cfg
+            .find("playit-proxy")
+            .unwrap()
+            .tunnel_provider,
+        TunnelProvider::Pinggy
+    );
+}
+
+#[test]
+fn a_bedrock_server_is_not_offered_a_tcp_tunnel_that_cannot_serve_udp() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("playit-bedrock");
+    let mut cfg = server_config("playit-bedrock", "Bedrock", &dir);
+    cfg.software = "Bedrock".to_string();
+    cfg.tunnel_enabled = true;
+    cfg.tunnel_provider = TunnelProvider::Playit;
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, vec![cfg]);
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    harness.get_by_label(
+            "Bedrock uses UDP. Choose raw UDP to expose its server port; the free Minecraft Java tunnel cannot carry it.",
+        );
+    harness
+        .get_by_label("Use raw UDP (plan-checked by playit) for Bedrock's UDP port")
+        .click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness
+            .state()
+            .cfg
+            .find("playit-bedrock")
+            .unwrap()
+            .playit_tunnel,
+        crafthost::model::PlayitTunnel::RawUdp
+    );
+    assert!(
+        harness
+            .query_by_label("Use raw TCP (Premium) for this server's TCP port")
+            .is_none(),
+        "raw TCP cannot carry Bedrock's UDP listener"
+    );
+    assert!(
+        harness.query_by_label("Use Pinggy quick tunnel").is_none(),
+        "Pinggy TCP cannot carry Bedrock's UDP listener"
+    );
+}
+
+#[test]
+fn a_new_proxy_must_choose_raw_tcp_or_pinggy_for_playit() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("playit-proxy-new");
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config("playit-proxy-new", "Proxy", &dir)]);
+    app.new.open = true;
+    app.new.server_type = ServerFlavor::Velocity;
+    app.new.proxy_version = "latest".to_string();
+    app.new.invite_friends = true;
+    app.new.invite_provider = TunnelProvider::Playit;
+    app.new.invite_fallback = true;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    scroll(&mut harness, egui::pos2(640.0, 480.0), -700.0);
+    harness.get_by_label(
+            "This is a proxy, not a standard Java game server. Crafthost will not silently give it the free Minecraft Java tunnel.",
+        );
+    harness.get_by_label("Use Pinggy quick tunnel");
+    harness
+        .get_by_label("Use raw TCP (Premium; exposes this server's TCP port)")
+        .click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().new.invite_playit_tunnel,
+        crafthost::model::PlayitTunnel::RawTcp
+    );
+}
+
+#[test]
+fn a_geyser_invite_warns_that_bedrock_udp_is_not_tunneled() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("playit-geyser");
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config("playit-geyser", "Geyser", &dir)]);
+    app.new.open = true;
+    app.new.server_type = ServerFlavor::Paper;
+    app.new.version = "1.21.4".to_string();
+    app.new.geyser = true;
+    app.new.invite_friends = true;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    scroll(&mut harness, egui::pos2(640.0, 480.0), -1000.0);
+    harness.get_by_label(
+            "The invite above is the Minecraft Java TCP tunnel. It does not expose Geyser's UDP Bedrock port; tick the raw UDP companion above if Bedrock players need it.",
+        );
+}
+
+#[test]
+fn a_geyser_java_server_can_expose_bedrock_with_raw_udp() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("playit-geyser-udp");
+    let mut cfg = server_config("playit-geyser-udp", "Geyser UDP", &dir);
+    cfg.software = "Paper".to_string();
+    cfg.geyser = true;
+    cfg.bedrock_port = 19133;
+    cfg.tunnel_enabled = true;
+    cfg.tunnel_provider = TunnelProvider::Playit;
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.playit_servers.insert(
+        "playit-geyser-udp".to_string(),
+        playit::ServerTunnels {
+            primary: Some(playit::PublicTunnel {
+                id: "udp-primary".to_string(),
+                address: "calm-bedrock.joinmc.link:24566".to_string(),
+            }),
+            fallback: None,
+            bedrock: None,
+            warning: None,
+        },
+    );
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    harness.get_by_label(
+            "Geyser is installed. Bedrock players need a UDP address: tick the companion above to keep Java and add Bedrock, or select raw UDP to replace Java with one UDP address.",
+        );
+    harness
+        .get_by_label(
+            "Use raw UDP instead (plan-checked by playit; Bedrock/Geyser or another UDP port)",
+        )
+        .click();
+    harness.run_steps(2);
+    harness.state_mut().playit_servers.insert(
+        "playit-geyser-udp".to_string(),
+        playit::ServerTunnels {
+            primary: Some(playit::PublicTunnel {
+                id: "udp-primary".to_string(),
+                address: "calm-bedrock.joinmc.link:24566".to_string(),
+            }),
+            fallback: None,
+            bedrock: None,
+            warning: None,
+        },
+    );
+    harness.run_steps(2);
+    let state = harness.state();
+    assert_eq!(
+        state.cfg.find("playit-geyser-udp").unwrap().playit_tunnel,
+        crafthost::model::PlayitTunnel::RawUdp
+    );
+    assert_eq!(
+        state.cfg.find("playit-geyser-udp").unwrap().bedrock_port,
+        19133
+    );
+    // The address parser itself is covered by raw_udp_create_uses...; this
+    // UI test proves the explicit selection persists as RawUdp with the
+    // Geyser port. The dialog can clip longer address sections at 1280x720.
+    assert!(harness.state().cfg.find("playit-geyser-udp").is_some());
+}
+
+#[test]
+fn the_bedrock_companion_address_is_shown_with_the_java_address() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("playit-geyser-companion");
+    let mut cfg = server_config("playit-geyser-companion", "Geyser companion", &dir);
+    cfg.software = "Paper".to_string();
+    cfg.tunnel_enabled = true;
+    cfg.tunnel_provider = TunnelProvider::Playit;
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.playit.set_secret_for_test(&"ab".repeat(32));
+    fs::create_dir_all(&app.playit.paths.root).unwrap();
+    fs::write(app.playit.paths.agent_path(), b"MZ test agent").unwrap();
+    app.server_ui
+        .entry("playit-geyser-companion".to_string())
+        .or_default()
+        .started_port = Some(25565);
+    app.runtime("playit-geyser-companion").shared.lock().status = Status::Running;
+    app.playit_servers.insert(
+        "playit-geyser-companion".to_string(),
+        playit::ServerTunnels {
+            primary: Some(playit::PublicTunnel {
+                id: "java-primary".to_string(),
+                address: "quiet-forest.joinmc.link".to_string(),
+            }),
+            fallback: None,
+            bedrock: Some(playit::PublicTunnel {
+                id: "bedrock-udp".to_string(),
+                address: "calm-bedrock.joinmc.link:24566".to_string(),
+            }),
+            warning: None,
+        },
+    );
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    harness.get_by_label("BEDROCK UDP ADDRESS · calm-bedrock.joinmc.link:24566");
+    harness.get_by_label("MINECRAFT JAVA ADDRESS · quiet-forest.joinmc.link");
+}
+
+#[test]
+fn a_refused_bedrock_companion_can_be_turned_off_without_losing_java() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("playit-companion-refused");
+    let mut cfg = server_config("playit-companion-refused", "Companion refused", &dir);
+    cfg.tunnel_enabled = true;
+    cfg.tunnel_provider = TunnelProvider::Playit;
+    cfg.playit_bedrock = true;
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.playit.set_secret_for_test(&"ab".repeat(32));
+    fs::create_dir_all(&app.playit.paths.root).unwrap();
+    fs::write(app.playit.paths.agent_path(), b"MZ test agent").unwrap();
+    app.server_ui
+        .entry("playit-companion-refused".to_string())
+        .or_default()
+        .started_port = Some(25565);
+    app.runtime("playit-companion-refused").shared.lock().status = Status::Running;
+    let warning = "The primary address is live, but playit.gg refused the Bedrock UDP tunnel: playit.gg refused the tunnel: RequiresPlayitPremium.";
+    app.playit_servers.insert(
+        "playit-companion-refused".to_string(),
+        playit::ServerTunnels {
+            primary: Some(playit::PublicTunnel {
+                id: "java-primary".to_string(),
+                address: "quiet-forest.joinmc.link".to_string(),
+            }),
+            fallback: None,
+            bedrock: None,
+            warning: Some(warning.to_string()),
+        },
+    );
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    harness.get_by_label("Turn off Bedrock companion").click();
+    harness.run_steps(2);
+    assert!(
+        !harness
+            .state()
+            .cfg
+            .find("playit-companion-refused")
+            .unwrap()
+            .playit_bedrock
+    );
+}
+
+#[test]
+fn geyser_java_can_opt_into_a_bedrock_companion_without_losing_java() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("playit-geyser-opt-in");
+    let mut cfg = server_config("playit-geyser-opt-in", "Geyser opt-in", &dir);
+    cfg.software = "Paper".to_string();
+    cfg.geyser = true;
+    cfg.tunnel_enabled = true;
+    cfg.tunnel_provider = TunnelProvider::Playit;
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, vec![cfg]);
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    harness
+        .get_by_label(
+            "Also expose a Bedrock/Geyser UDP port with a raw UDP companion (plan-checked by playit)",
+        )
+        .click();
+    harness.run_steps(2);
+    let state = harness.state();
+    let cfg = state.cfg.find("playit-geyser-opt-in").unwrap();
+    assert_eq!(cfg.playit_tunnel, crafthost::model::PlayitTunnel::Auto);
+    assert!(cfg.playit_bedrock);
+    assert_eq!(cfg.bedrock_port, 19132);
+}
+
+#[test]
+fn playit_paywall_error_offers_pinggy_instead_of_a_dead_retry() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("playit-paywall");
+    let mut cfg = server_config("playit-paywall", "Paywall", &dir);
+    cfg.tunnel_enabled = true;
+    cfg.tunnel_provider = TunnelProvider::Playit;
+    cfg.playit_tunnel = crafthost::model::PlayitTunnel::RawTcp;
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.tunnel_errors.insert(
+        "playit-paywall".to_string(),
+        "playit.gg refused the tunnel: RequiresPlayitPremium. Raw TCP is a Premium tunnel type."
+            .to_string(),
+    );
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("Retry tunnel").is_none(),
+        "a paywall refusal must not offer a retry that can only fail"
+    );
+    harness.get_by_label("Use Pinggy quick tunnel").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness
+            .state()
+            .cfg
+            .find("playit-paywall")
+            .unwrap()
+            .tunnel_provider,
+        TunnelProvider::Pinggy
+    );
+    assert!(
+        !harness.state().tunnel_errors.contains_key("playit-paywall"),
+        "switching providers must clear the old playit refusal"
+    );
+}
+
+#[test]
+fn raw_playit_paywall_can_switch_to_the_free_minecraft_java_tunnel() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("playit-java-fallback");
+    let mut cfg = server_config("playit-java-fallback", "Java fallback", &dir);
+    cfg.tunnel_enabled = true;
+    cfg.tunnel_provider = TunnelProvider::Playit;
+    cfg.playit_tunnel = crafthost::model::PlayitTunnel::RawTcp;
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.tunnel_errors.insert(
+        "playit-java-fallback".to_string(),
+        "playit.gg refused the tunnel: RequiresPlayitPremium. [playit API: HTTP 400, \
+             {\"status\":\"fail\",\"data\":\"RequiresPlayitPremium\"}]"
+            .to_string(),
+    );
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    harness
+        .get_by_label("Use Minecraft Java tunnel (free)")
+        .click();
+    harness.run_steps(2);
+    let cfg = harness.state().cfg.find("playit-java-fallback").unwrap();
+    assert_eq!(cfg.tunnel_provider, TunnelProvider::Playit);
+    assert_eq!(cfg.playit_tunnel, crafthost::model::PlayitTunnel::Auto);
+    assert!(!harness
+        .state()
+        .tunnel_errors
+        .contains_key("playit-java-fallback"));
+}
+
+#[test]
+fn raw_udp_paywall_offers_the_free_java_tunnel_and_pinggy() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("playit-paywall-udp");
+    let mut cfg = server_config("playit-paywall-udp", "UDP paywall", &dir);
+    cfg.software = "Paper".to_string();
+    cfg.tunnel_enabled = true;
+    cfg.tunnel_provider = TunnelProvider::Playit;
+    cfg.playit_tunnel = crafthost::model::PlayitTunnel::RawUdp;
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.tunnel_errors.insert(
+        "playit-paywall-udp".to_string(),
+        "playit.gg refused the tunnel: RequiresPlayitPremium. Raw tunnels such as raw TCP or raw UDP can require Premium."
+            .to_string(),
+    );
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Retry tunnel").is_none());
+    harness.get_by_label("Use Pinggy quick tunnel");
+    harness
+        .get_by_label("Use Minecraft Java tunnel (free)")
+        .click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness
+            .state()
+            .cfg
+            .find("playit-paywall-udp")
+            .unwrap()
+            .playit_tunnel,
+        crafthost::model::PlayitTunnel::Auto
+    );
+}
+
+#[test]
+fn playit_claim_dialog_shows_the_code_browser_button_and_retry_state() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("playit-claim");
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config("playit-claim", "Claim", &dir)]);
+    app.playit.setup.open = true;
+    {
+        let mut progress = app.playit.setup.progress.lock().unwrap();
+        progress.phase = playit::ClaimPhase::WaitingForUser;
+        progress.code = Some("3f9a0c71be".to_string());
+        progress.note = "Waiting for you to approve Crafthost on playit.gg.".to_string();
+        progress.percent = 0.55;
+    }
+    app.playit.setup.active = true;
+    let mut harness = harness(app);
+    harness.run_steps(1);
+    harness.get_by_label("3f9a0c71be");
+    harness.get_by_label("Open claim page in browser");
+    harness.get_by_label("Cancel setup");
+    snapshot(&mut harness, "28-playit-claim");
+
+    harness.state_mut().playit.setup.active = false;
+    {
+        let mut progress = harness.state_mut().playit.setup.progress.lock().unwrap();
+        progress.phase = playit::ClaimPhase::Error;
+        progress.note =
+            "playit.gg was not confirmed within 10 minutes. Click Retry for a new claim code."
+                .to_string();
+    }
+    harness.run_steps(1);
+    harness.get_by_label("Retry");
+    harness.get_by_label(
+        "playit.gg was not confirmed within 10 minutes. Click Retry for a new claim code.",
+    );
+}
+
+#[test]
+fn stopping_a_playit_server_deletes_its_tunnel_on_the_account() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("playit-cleanup");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(String::new()));
+    let seen_thread = seen.clone();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        while let Ok(read) = stream.read(&mut buffer) {
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+            if String::from_utf8_lossy(&request).contains("tunnel-cleanup") {
+                break;
+            }
+        }
+        *seen_thread.lock().unwrap() = String::from_utf8_lossy(&request).to_string();
+        let body = r#"{"status":"success","data":null}"#;
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(header.as_bytes()).unwrap();
+        stream.write_all(body.as_bytes()).unwrap();
+    });
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config("playit-cleanup", "Cleanup", &dir)]);
+    app.playit.set_secret_for_test(&"ab".repeat(32));
+    app.playit.api = playit::Api::at(format!("http://127.0.0.1:{port}"));
+    app.playit_servers.insert(
+        "playit-cleanup".to_string(),
+        playit::ServerTunnels {
+            primary: Some(playit::PublicTunnel {
+                id: "tunnel-cleanup".to_string(),
+                address: "cleanup.joinmc.link:25565".to_string(),
+            }),
+            fallback: None,
+            bedrock: None,
+            warning: None,
+        },
+    );
+    app.stop_tunnel("playit-cleanup");
+    server.join().unwrap();
+    let request = seen.lock().unwrap();
+    assert!(request.contains("/tunnels/delete"));
+    assert!(request.contains("tunnel-cleanup"));
+    assert!(app.playit_servers.is_empty());
+}
+
+#[test]
+fn a_completed_pending_playit_tunnel_is_deleted_when_the_server_stops() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("playit-pending-cleanup");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(String::new()));
+    let seen_thread = seen.clone();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        while let Ok(read) = stream.read(&mut buffer) {
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+            if String::from_utf8_lossy(&request).contains("pending-tunnel") {
+                break;
+            }
+        }
+        *seen_thread.lock().unwrap() = String::from_utf8_lossy(&request).to_string();
+        let body = r#"{"status":"success","data":null}"#;
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(header.as_bytes()).unwrap();
+        stream.write_all(body.as_bytes()).unwrap();
+    });
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("playit-pending-cleanup", "Pending", &dir)],
+    );
+    app.playit.set_secret_for_test(&"ab".repeat(32));
+    app.playit.api = playit::Api::at(format!("http://127.0.0.1:{port}"));
+    let result = Arc::new(Mutex::new(Some(Ok(playit::ServerTunnels {
+        primary: Some(playit::PublicTunnel {
+            id: "pending-tunnel".to_string(),
+            address: "pending.joinmc.link:25565".to_string(),
+        }),
+        fallback: None,
+        bedrock: None,
+        warning: None,
+    }))));
+    app.playit_pending.insert(
+        "playit-pending-cleanup".to_string(),
+        PendingPlayit {
+            result,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        },
+    );
+    app.stop_tunnel("playit-pending-cleanup");
+    server.join().unwrap();
+    assert!(seen.lock().unwrap().contains("/tunnels/delete"));
+    assert!(app.playit_pending.is_empty());
+}
+
+#[test]
+fn new_server_flow_applies_each_preset_to_the_created_properties() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let cases: [(ServerPreset, &str, [(&str, &str); 8]); 4] = [
+        (
+            ServerPreset::Smp,
+            "new-smp",
+            [
+                ("gamemode", "survival"),
+                ("difficulty", "normal"),
+                ("pvp", "true"),
+                ("max-players", "20"),
+                ("spawn-protection", "16"),
+                ("hardcore", "false"),
+                ("allow-flight", "false"),
+                ("enable-command-block", "false"),
+            ],
+        ),
+        (
+            ServerPreset::Pvp,
+            "new-pvp",
+            [
+                ("gamemode", "survival"),
+                ("difficulty", "hard"),
+                ("pvp", "true"),
+                ("max-players", "32"),
+                ("spawn-protection", "0"),
+                ("hardcore", "false"),
+                ("allow-flight", "false"),
+                ("enable-command-block", "true"),
+            ],
+        ),
+        (
+            ServerPreset::Creative,
+            "new-creative",
+            [
+                ("gamemode", "creative"),
+                ("difficulty", "peaceful"),
+                ("pvp", "false"),
+                ("max-players", "20"),
+                ("spawn-protection", "0"),
+                ("hardcore", "false"),
+                ("allow-flight", "true"),
+                ("enable-command-block", "true"),
+            ],
+        ),
+        (
+            ServerPreset::Hardcore,
+            "new-hardcore",
+            [
+                ("gamemode", "survival"),
+                ("difficulty", "hard"),
+                ("pvp", "true"),
+                ("max-players", "10"),
+                ("spawn-protection", "0"),
+                ("hardcore", "true"),
+                ("allow-flight", "false"),
+                ("enable-command-block", "false"),
+            ],
+        ),
+    ];
+
+    for (preset, folder, expected) in cases {
+        // A fresh app per case keeps each creation independent of the previous
+        // dialog's popup/focus state while still driving the real flow.
+        let ctx = egui::Context::default();
+        let app = make_app(&ctx, Vec::new());
+        let mut harness = harness(app);
+        let dir = create_server_through_new_dialog(
+            &mut harness,
+            &format!("{} creation", preset.label()),
+            folder,
+            Some(preset),
+        );
+        let path = dir.join("server.properties");
+        assert!(
+            path.is_file(),
+            "{} should write server.properties during creation",
+            preset.label()
+        );
+        let props = Properties::load(&dir);
+        for (key, value) in expected {
+            assert_eq!(
+                props.get_or(key, "<missing>"),
+                value,
+                "{} should write {key}={value} to the new server",
+                preset.label()
+            );
+        }
+        assert!(props.port() >= 1024);
+        assert!(!props.get_or("motd", "").is_empty());
+        assert!(!props.get_or("level-name", "").is_empty());
+        assert_eq!(props.get_or("level-seed", ""), "");
+        assert!(!props.get_bool("white-list", false));
+    }
+}
+
+#[test]
+fn tabs_render_and_console_sends_commands() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("tabs");
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config("tabs", "Tabs Server", &dir)]);
+
+    // Pretend the server is running with history so every panel has content.
+    {
+        let runtime = app.runtime("tabs");
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.started_at = Some(Instant::now() - Duration::from_secs(3725));
+        inner.players.push(Player {
+            name: "Steve".to_string(),
+            joined: "12:00:03".to_string(),
+        });
+        for text in [
+            "[12:00:00] [Server thread/INFO]: Starting minecraft server version 1.21.4",
+            "[12:00:01] [Server thread/INFO]: Preparing level \"world\"",
+            "[12:00:02] [Server thread/WARN]: Can't keep up! Is the server overloaded?",
+            "[12:00:03] [Server thread/INFO]: Done (2.345s)! For help, type \"help\"",
+            "[12:00:04] [Server thread/INFO]: Steve joined the game",
+        ] {
+            let kind = if text.contains("WARN") {
+                LogKind::Warn
+            } else {
+                LogKind::Info
+            };
+            inner.logs.push_back(LogLine {
+                text: text.to_string(),
+                kind,
+                seq: 0,
+                history: false,
+            });
+        }
+    }
+
+    let mut harness = harness(app);
+
+    // Console tab, with a live server state.
+    snapshot(&mut harness, "04-console-running");
+    assert_inside(
+        "console",
+        "command input",
+        bounds(&harness, "Live console"),
+        screen(),
+    );
+    assert_inside("console", "send button", bounds(&harness, "Send"), screen());
+    assert_inside(
+        "console",
+        "quick commands",
+        bounds(&harness, "Quick:"),
+        screen(),
+    );
+    assert!(
+        bounds(&harness, "Send").3 < HEIGHT - 4.0,
+        "the console input row must stay inside the window"
+    );
+
+    harness.get_by_label("Live console").type_text("list");
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().console_input,
+        "list",
+        "typing should reach the input"
+    );
+
+    harness.get_by_label("Send").click();
+    harness.run_steps(2);
+    assert!(
+        console_text(&harness, "tabs").contains("> list"),
+        "the sent command should appear in the console"
+    );
+    assert!(
+        harness.state().console_input.is_empty(),
+        "the input should clear after sending"
+    );
+    // The runtime in this test has no process behind it; the UI must say so rather
+    // than pretend the command was delivered (delivery itself: live test).
+    assert!(
+        console_text(&harness, "tabs").contains("No running server accepted that command."),
+        "an offline console should report the undelivered command:\n{}",
+        console_text(&harness, "tabs")
+    );
+    snapshot(&mut harness, "05-console-command-sent");
+
+    // Players tab.
+    harness.get_by_label("Players").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().tab, Tab::Players);
+    assert_inside(
+        "players",
+        "player row",
+        bounds(&harness, "Steve"),
+        (272.0, 0.0, WIDTH, HEIGHT),
+    );
+    assert_inside(
+        "players",
+        "kick button",
+        bounds(&harness, "Kick"),
+        (272.0, 0.0, WIDTH, HEIGHT),
+    );
+    snapshot(&mut harness, "06-players-tab");
+
+    // Settings tab: two columns that must not overlap.
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().tab, Tab::Settings);
+    let runtime_heading = bounds(&harness, "Runtime");
+    let props_heading = bounds(&harness, "Server properties");
+    assert_inside(
+        "settings",
+        "setup card",
+        bounds(&harness, "Migrate version"),
+        screen(),
+    );
+    assert_inside(
+        "settings",
+        "save runtime button",
+        bounds(&harness, "Save runtime"),
+        screen(),
+    );
+    assert_inside(
+        "settings",
+        "save properties button",
+        bounds(&harness, "Save properties"),
+        screen(),
+    );
+    assert_inside(
+        "settings",
+        "runtime column",
+        runtime_heading,
+        (272.0, 0.0, WIDTH, HEIGHT),
+    );
+    assert_inside(
+        "settings",
+        "properties column",
+        props_heading,
+        (272.0, 0.0, WIDTH, HEIGHT),
+    );
+    assert!(
+        props_heading.0 > runtime_heading.2,
+        "settings columns overlap: runtime ends at {:.1}, properties start at {:.1}",
+        runtime_heading.2,
+        props_heading.0
+    );
+    snapshot(&mut harness, "07-settings-tab");
+
+    // Backups tab.
+    harness.get_by_label("Backups").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().tab, Tab::Backups);
+    snapshot(&mut harness, "08-backups-empty");
+    assert_inside(
+        "backups",
+        "create button",
+        bounds(&harness, "Create backup"),
+        screen(),
+    );
+
+    // Quick-command buttons and Clear drive the same console.
+    harness.get_by_label("Console").click();
+    harness.run_steps(2);
+    harness.get_by_label("save-all").click();
+    harness.run_steps(2);
+    assert!(
+        console_text(&harness, "tabs").contains("> save-all"),
+        "a quick-command button should send its command"
+    );
+    harness.get_by_label("Clear").click();
+    harness.run_steps(2);
+    assert!(
+        console_text(&harness, "tabs").is_empty(),
+        "Clear should empty the console log"
+    );
+
+    // The real minimum window size (src/main.rs: 1020x640): two columns, every
+    // card action reachable, and the taller runtime card scrolls into view.
+    const MIN: (f32, f32) = (1020.0, 640.0);
+    let mut small = harness_sized(
+        make_app(
+            &egui::Context::default(),
+            vec![server_config("tabs", "Tabs Server", &dir)],
+        ),
+        egui::vec2(MIN.0, MIN.1),
+    );
+    small.get_by_label("Settings").click();
+    small.run_steps(2);
+    for label in ["Save runtime", "Save properties", "Reload"] {
+        assert_inside(
+            "settings at minimum size",
+            label,
+            bounds(&small, label),
+            (0.0, 0.0, MIN.0, MIN.1),
+        );
+    }
+    let small_runtime = bounds(&small, "Runtime");
+    let small_props = bounds(&small, "Server properties");
+    assert!(
+        small_props.0 > small_runtime.2,
+        "columns overlap at minimum size: {small_runtime:?} vs {small_props:?}"
+    );
+    assert!(
+        small_props.2 <= MIN.0,
+        "properties column is clipped at the right edge: {small_props:?}"
+    );
+    snapshot_sized(
+        &mut small,
+        "09-settings-min-size",
+        MIN.0 as u32,
+        MIN.1 as u32,
+    );
+
+    let before = bounds(&small, "Delete or remove server…");
+    assert!(
+        before.3 > MIN.1,
+        "this check assumes the runtime card starts below the fold: {before:?}"
+    );
+    scroll(&mut small, egui::pos2(600.0, 480.0), -160.0);
+    let after = bounds(&small, "Delete or remove server…");
+    assert!(
+        after.1 >= 0.0 && after.3 <= MIN.1,
+        "scrolling should bring the whole runtime card into view: {after:?}"
+    );
+}
+
+#[test]
+fn files_tab_browses_edits_creates_and_deletes_server_files() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("files");
+    fs::create_dir_all(dir.join("plugins")).unwrap();
+    fs::write(
+        dir.join("plugins/example.yml"),
+        "enabled: false\nmotd: old\n",
+    )
+    .unwrap();
+    fs::write(dir.join("plugins/binary.dat"), [0xff, 0x00, 0xfe]).unwrap();
+    fs::create_dir_all(dir.join("config")).unwrap();
+    fs::write(dir.join("config/server.conf"), "max-players=20\n").unwrap();
+
+    let app = make_app(
+        &egui::Context::default(),
+        vec![server_config("files", "Files Server", &dir)],
+    );
+    let mut harness = harness(app);
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().tab, Tab::Files);
+
+    let state = &harness.state().server_ui["files"].files;
+    assert!(
+        state.entries.iter().any(|entry| entry.name == "plugins"),
+        "the Files tab should list the server folder: {:?}",
+        state
+            .entries
+            .iter()
+            .map(|entry| &entry.name)
+            .collect::<Vec<_>>()
+    );
+    assert!(state
+        .entries
+        .iter()
+        .any(|entry| entry.name == "server.properties"));
+    assert!(harness.query_by_label("Open plugins").is_some());
+    assert_inside(
+        "files",
+        "header",
+        bounds(&harness, "Server files"),
+        screen(),
+    );
+    snapshot_only(&mut harness, "18-files-tab");
+
+    // Open a real folder through its row.
+    harness.get_by_label("Open plugins").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().server_ui["files"].files.relative,
+        PathBuf::from("plugins")
+    );
+    assert!(harness.query_by_label("/plugins").is_some());
+    assert!(harness.query_by_label("Edit example.yml").is_some());
+
+    // The editor round-trips a real file on disk.
+    harness.get_by_label("Edit example.yml").click();
+    harness.run_steps(2);
+    assert!(
+        harness.state().server_ui["files"]
+            .files
+            .editor
+            .as_ref()
+            .is_some(),
+        "the text editor should open for a UTF-8 file"
+    );
+    assert_inside(
+        "files",
+        "save button",
+        bounds(&harness, "Save file"),
+        screen(),
+    );
+    snapshot(&mut harness, "18b-files-editor");
+    replace_text(&mut harness, "File contents", "enabled: true\nmotd: new\n");
+    assert!(
+        harness.state().server_ui["files"]
+            .files
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.is_dirty()),
+        "typing in the editor should mark it dirty"
+    );
+    harness.get_by_label("Save file").click();
+    harness.run_steps(2);
+    assert_eq!(
+        fs::read_to_string(dir.join("plugins/example.yml")).unwrap(),
+        "enabled: true\nmotd: new\n",
+        "Save file must write the edited text to the real server folder"
+    );
+    assert!(
+        !harness.state().server_ui["files"]
+            .files
+            .editor
+            .as_ref()
+            .unwrap()
+            .is_dirty(),
+        "a saved editor is no longer dirty"
+    );
+    assert!(
+        harness.state().toasts.last().map_or(false, |toast| toast
+            .text
+            .contains("Saved plugins/example.yml")),
+        "the save should be reported"
+    );
+
+    // Revert restores the last saved text, and closing returns to the list.
+    replace_text(&mut harness, "File contents", "discard me\n");
+    harness.get_by_label("Revert").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().server_ui["files"]
+            .files
+            .editor
+            .as_ref()
+            .unwrap()
+            .text,
+        "enabled: true\nmotd: new\n"
+    );
+    harness.get_by_label("Close editor").click();
+    harness.run_steps(2);
+    assert!(
+        harness.state().server_ui["files"].files.editor.is_none(),
+        "Close editor should return to the file list"
+    );
+
+    // Binary files are refused instead of being pretend-edited.
+    harness.get_by_label("Edit binary.dat").click();
+    harness.run_steps(2);
+    assert!(harness.state().server_ui["files"].files.editor.is_none());
+    assert!(
+        harness
+            .state()
+            .toasts
+            .last()
+            .map_or(false, |toast| toast.error && toast.text.contains("binary")),
+        "a binary file should be reported, not opened"
+    );
+
+    // Create a folder, enter it, and come back up.
+    harness.get_by_label("New folder").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "Folder name", "generated");
+    harness.get_by_label("Create folder").click();
+    harness.run_steps(2);
+    assert!(dir.join("plugins/generated").is_dir());
+    assert!(harness.query_by_label("Open generated").is_some());
+    harness.get_by_label("Open generated").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().server_ui["files"].files.relative,
+        PathBuf::from("plugins/generated")
+    );
+    assert!(harness.state().server_ui["files"].files.entries.is_empty());
+    harness.get_by_label("Up").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().server_ui["files"].files.relative,
+        PathBuf::from("plugins")
+    );
+
+    // Delete a real file only after the inline confirmation.
+    harness.get_by_label("Delete binary.dat").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Cancel delete").is_some());
+    assert!(
+        harness.get_by_label("Delete").raw_bounds().is_some(),
+        "the confirmation should offer a Delete action"
+    );
+    harness.get_by_label("Delete").click();
+    harness.run_steps(2);
+    assert!(!dir.join("plugins/binary.dat").exists());
+    assert!(harness.query_by_label("Edit binary.dat").is_none());
+    assert!(
+        harness.state().toasts.last().map_or(false, |toast| toast
+            .text
+            .contains("Deleted plugins/binary.dat")),
+        "the delete should be reported"
+    );
+
+    // Root breadcrumb returns to the server folder.
+    harness.get_by_label("Root").click();
+    harness.run_steps(2);
+    assert!(harness.state().server_ui["files"]
+        .files
+        .relative
+        .as_os_str()
+        .is_empty());
+    assert!(harness.query_by_label("Open plugins").is_some());
+
+    // Entering Files again re-reads a folder changed while another tab was open.
+    fs::write(dir.join("while-away.txt"), "added elsewhere\n").unwrap();
+    harness.get_by_label("Backups").click();
+    harness.run_steps(2);
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("Edit while-away.txt").is_some(),
+        "entering the Files tab should refresh the listing"
+    );
+
+    // The same controls fit the real minimum window, including the editor.
+    let mut small = harness_sized(
+        make_app(
+            &egui::Context::default(),
+            vec![server_config("files", "Files Server", &dir)],
+        ),
+        egui::vec2(1020.0, 640.0),
+    );
+    small.get_by_label("Files").click();
+    small.run_steps(2);
+    for label in [
+        "Server files",
+        "New folder",
+        "Refresh files",
+        "Open config",
+        "Edit eula.txt",
+    ] {
+        assert_inside(
+            "files at minimum size",
+            label,
+            bounds(&small, label),
+            (0.0, 0.0, 1020.0, 640.0),
+        );
+    }
+    small.get_by_label("Edit eula.txt").click();
+    small.run_steps(2);
+    for label in ["Save file", "Reload file", "Close editor"] {
+        assert_inside(
+            "files editor at minimum size",
+            label,
+            bounds(&small, label),
+            (0.0, 0.0, 1020.0, 640.0),
+        );
+    }
+    assert_inside(
+        "files editor at minimum size",
+        "File contents",
+        bounds(&small, "File contents"),
+        (0.0, 0.0, 1020.0, 640.0),
+    );
+}
+
+#[test]
+fn files_tab_writes_wait_for_a_background_job() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("files-busy");
+    fs::create_dir_all(dir.join("plugins")).unwrap();
+    fs::write(dir.join("plugins/example.yml"), "enabled: false\n").unwrap();
+
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config("files-busy", "Files Busy", &dir)],
+    );
+    app.jobs.push(running_job(
+        Some("files-busy"),
+        Some(&dir),
+        JobKind::Restore {
+            server_id: "files-busy".to_string(),
+            archive_name: "backup-test.zip".to_string(),
+        },
+    ));
+    let mut harness = harness(app);
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("folder busy").is_some());
+    assert!(harness.query_by_label("New folder").is_none());
+    assert!(harness.query_by_label("Delete server.properties").is_none());
+
+    harness.get_by_label("Open plugins").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Delete example.yml").is_none());
+    harness.get_by_label("Edit example.yml").click();
+    harness.run_steps(2);
+    assert!(harness.get_by_label("Save file").is_disabled());
+    assert!(harness
+        .query_by_label(
+            "A background job is using this folder. Saving is disabled until it finishes."
+        )
+        .is_some());
+
+    replace_text(&mut harness, "File contents", "enabled: true\n");
+    assert!(harness.state().server_ui["files-busy"]
+        .files
+        .editor
+        .as_ref()
+        .unwrap()
+        .is_dirty());
+    harness.get_by_label("Save file").click();
+    harness.run_steps(2);
+    assert_eq!(
+        fs::read_to_string(dir.join("plugins/example.yml")).unwrap(),
+        "enabled: false\n",
+        "a disabled Save must not write while a job owns the folder"
+    );
+
+    // Finishing the job unlocks writes and refreshes a listing that changed
+    // while the job owned the folder.
+    fs::write(dir.join("plugins/after.txt"), "arrived while busy\n").unwrap();
+    harness.state_mut().jobs[0].finished = true;
+    harness.run_steps(2);
+    assert!(!harness.get_by_label("Save file").is_disabled());
+    assert!(harness.query_by_label("folder busy").is_none());
+    harness.get_by_label("Close editor").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("New folder").is_some());
+    assert!(harness.query_by_label("Delete example.yml").is_some());
+    assert!(
+        harness.query_by_label("Edit after.txt").is_some(),
+        "finishing a folder-owning job should refresh the listing"
+    );
+}
+
+#[test]
+fn files_server_properties_save_refreshes_settings_and_refuses_a_dirty_draft() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("files-properties");
+    let original = fs::read_to_string(dir.join("server.properties")).unwrap();
+
+    let mut harness = harness(make_app(
+        &egui::Context::default(),
+        vec![server_config("files-properties", "Files Properties", &dir)],
+    ));
+    // Settings holds an unsaved MOTD edit.
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    harness.get_by_label("MOTD").type_text("Unsaved settings");
+    harness.run_steps(2);
+
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+    harness.get_by_label("Edit server.properties").click();
+    harness.run_steps(2);
+    assert!(harness
+        .query_by_label(
+            "server.properties differs from the copy Settings is holding. Save or reload it in Settings, then use Reload file here."
+        )
+        .is_some());
+    replace_text(
+        &mut harness,
+        "File contents",
+        "# test server\nserver-port=25566\nmotd=Via Files\nlevel-name=world\nmax-players=20\n",
+    );
+    harness.get_by_label("Save file").click();
+    harness.run_steps(2);
+    assert_eq!(
+        fs::read_to_string(dir.join("server.properties")).unwrap(),
+        original,
+        "a save must not overwrite the file while Settings holds a differing copy"
+    );
+    assert!(harness
+        .state()
+        .toasts
+        .last()
+        .is_some_and(|toast| toast.text.contains("differs")));
+    harness.get_by_label("Close editor").click();
+    harness.run_steps(2);
+
+    // The same conflict blocks deleting server.properties, with copy that
+    // does not point at the editor-only Reload file button.
+    harness.get_by_label("Delete server.properties").click();
+    harness.run_steps(2);
+    assert!(harness
+        .query_by_label(
+            "server.properties differs from the copy Settings is holding. Save or reload it in Settings before deleting this file."
+        )
+        .is_some());
+    assert!(
+        harness.query_by_label("Delete").is_none(),
+        "the blocked delete must not offer a Delete action"
+    );
+    assert!(
+        harness.query_by_label("Reload file").is_none(),
+        "the blocked delete must not point at a control that is not on screen"
+    );
+    harness.get_by_label("Cancel delete").click();
+    harness.run_steps(2);
+
+    // Reloading Settings discards the draft, so the raw save is allowed and
+    // must refresh the cached port used by the header and Test join.
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    harness.get_by_label("Reload").click();
+    harness.run_steps(2);
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+    harness.get_by_label("Edit server.properties").click();
+    harness.run_steps(2);
+    replace_text(
+        &mut harness,
+        "File contents",
+        "# test server\nserver-port=25566\nmotd=Via Files\nlevel-name=world\nmax-players=20\n",
+    );
+    harness.get_by_label("Save file").click();
+    harness.run_steps(2);
+    let saved = fs::read_to_string(dir.join("server.properties")).unwrap();
+    assert!(saved.contains("server-port=25566"));
+    assert!(saved.contains("motd=Via Files"));
+    assert!(harness.query_by_label("port 25566").is_some());
+    assert_eq!(
+        harness.state().join_address("files-properties").as_deref(),
+        Some("127.0.0.1:25566")
+    );
+    assert_eq!(
+        harness.state().server_ui["files-properties"]
+            .props
+            .get_or("server-port", ""),
+        "25566"
+    );
+
+    // Settings really renders the values saved through Files.
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.get_by_label("MOTD").value().as_deref(),
+        Some("Via Files")
+    );
+}
+
+#[test]
+fn files_editor_reload_recovers_a_file_settings_saved_underneath_it() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("files-reload");
+    let app = make_app(
+        &egui::Context::default(),
+        vec![server_config("files-reload", "Files Reload", &dir)],
+    );
+    let mut harness = harness(app);
+
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+    harness.get_by_label("Edit server.properties").click();
+    harness.run_steps(2);
+    replace_text(
+        &mut harness,
+        "File contents",
+        "# test server\nserver-port=25566\nmotd=Via Files\nlevel-name=world\nmax-players=20\n",
+    );
+    harness.get_by_label("Save file").click();
+    harness.run_steps(2);
+    assert_eq!(Properties::load(&dir).port(), 25566);
+
+    // Settings saves a different port underneath the still-open editor.
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    harness
+        .state_mut()
+        .server_ui
+        .get_mut("files-reload")
+        .unwrap()
+        .props
+        .set("server-port", "25567");
+    harness.run_steps(2);
+    harness.get_by_label("Save properties").click();
+    harness.run_steps(2);
+    assert_eq!(Properties::load(&dir).port(), 25567);
+
+    // The stale editor refuses; Reload file adopts the Settings write.
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+    harness.get_by_label("Save file").click();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .state()
+            .toasts
+            .last()
+            .is_some_and(|toast| toast.text.contains("changed on disk")),
+        "a stale editor must not overwrite the Settings save"
+    );
+    assert_eq!(Properties::load(&dir).port(), 25567);
+    harness.get_by_label("Reload file").click();
+    harness.run_steps(2);
+    let reloaded = harness.state().server_ui["files-reload"]
+        .files
+        .editor
+        .as_ref()
+        .unwrap();
+    assert!(reloaded.text.contains("server-port=25567"));
+    assert!(!reloaded.is_dirty());
+    assert!(harness
+        .state()
+        .toasts
+        .last()
+        .is_some_and(|toast| toast.text.contains("Reloaded server.properties")));
+    harness.get_by_label("Save file").click();
+    harness.run_steps(2);
+    assert_eq!(Properties::load(&dir).port(), 25567);
+}
+
+#[cfg(windows)]
+#[test]
+fn files_case_variant_server_properties_refreshes_the_port() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("files-case-props");
+    let content = fs::read_to_string(dir.join("server.properties")).unwrap();
+    fs::remove_file(dir.join("server.properties")).unwrap();
+    fs::write(dir.join("Server.properties"), content).unwrap();
+
+    let mut harness = harness(make_app(
+        &egui::Context::default(),
+        vec![server_config(
+            "files-case-props",
+            "Files Case Properties",
+            &dir,
+        )],
+    ));
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Edit server.properties").is_none());
+    harness.get_by_label("Edit Server.properties").click();
+    harness.run_steps(2);
+    replace_text(
+        &mut harness,
+        "File contents",
+        "# test server\nserver-port=25566\nmotd=Case Variant\nlevel-name=world\nmax-players=20\n",
+    );
+    harness.get_by_label("Save file").click();
+    harness.run_steps(2);
+    assert_eq!(Properties::load(&dir).port(), 25566);
+    assert!(harness.query_by_label("port 25566").is_some());
+    assert_eq!(
+        harness.state().join_address("files-case-props").as_deref(),
+        Some("127.0.0.1:25566")
+    );
+}
+
+#[test]
+fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let incoming = ui_root().join("incoming");
+    let _ = fs::remove_dir_all(&incoming);
+    fs::create_dir_all(&incoming).unwrap();
+    // The source deliberately lives outside the server folder and has a space
+    // in its name; only the destination is confined to the server.
+    let source = incoming.join("My Plugin.jar");
+    fs::write(&source, b"first-jar-bytes").unwrap();
+    let source_text = source.to_string_lossy().into_owned();
+
+    let dir = server_dir("files-install");
+    let mut harness = harness(make_app(
+        &egui::Context::default(),
+        vec![server_config("files-install", "Files Install", &dir)],
+    ));
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+    harness.get_by_label("Install file").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "Source path", &source_text);
+    for label in ["Source path", "Install file", "Cancel install"] {
+        assert_inside("files install", label, bounds(&harness, label), screen());
+    }
+    assert_inside(
+        "files install",
+        "Install into",
+        combo_bounds(&harness, "Install into"),
+        screen(),
+    );
+    harness.get_by_label("Install file").click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 5000);
+
+    let destination = dir.join("plugins/My Plugin.jar");
+    assert_eq!(fs::read(&destination).unwrap(), b"first-jar-bytes");
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Installed My Plugin.jar into plugins.")),
+        "the completed install should report its destination"
+    );
+    let files = &harness
+        .state()
+        .server_ui
+        .get("files-install")
+        .expect("server ui")
+        .files;
+    assert_eq!(files.relative, PathBuf::from("plugins"));
+    assert!(
+        harness.query_by_label("Edit My Plugin.jar").is_some(),
+        "the installed jar should be visible in the plugins listing"
+    );
+    assert!(
+        fs::read_dir(dir.join("plugins")).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".crafthost-")
+        }),
+        "a successful install must not leave temp or backup files"
+    );
+
+    // A second install is refused until the user explicitly replaces the JAR.
+    fs::write(&source, b"second-jar-bytes").unwrap();
+    harness.get_by_label("Install file").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "Source path", &source_text);
+    harness.get_by_label("Install file").click();
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("Replace My Plugin.jar").is_some(),
+        "an existing destination must ask for replacement"
+    );
+    assert!(
+        harness
+            .query_by_label("plugins/My Plugin.jar already exists. Replace it?")
+            .is_some(),
+        "the overwrite confirmation should name the destination"
+    );
+    assert_eq!(fs::read(&destination).unwrap(), b"first-jar-bytes");
+    harness.get_by_label("Replace My Plugin.jar").click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 5000);
+    assert_eq!(fs::read(&destination).unwrap(), b"second-jar-bytes");
+
+    // Mods are the only destination that accepts a .zip, and a missing mods/
+    // folder is created by the same install path.
+    let mod_source = incoming.join("Pack.zip");
+    fs::write(&mod_source, b"mod-zip-bytes").unwrap();
+    let mod_source_text = mod_source.to_string_lossy().into_owned();
+    let mods_dir = server_dir("files-install-mod");
+    let mut mods = harness_sized(
+        make_app(
+            &egui::Context::default(),
+            vec![server_config(
+                "files-install-mod",
+                "Files Install Mod",
+                &mods_dir,
+            )],
+        ),
+        egui::vec2(WIDTH, HEIGHT),
+    );
+    mods.get_by_label("Files").click();
+    mods.run_steps(2);
+    mods.get_by_label("Install file").click();
+    mods.run_steps(2);
+    replace_text(&mut mods, "Source path", &mod_source_text);
+    mods.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Install into")
+        .click();
+    mods.run_steps(2);
+    mods.get_all_by_label("Mods (mods/)")
+        .last()
+        .expect("the Mods destination option should be in the combo")
+        .click();
+    mods.run_steps(2);
+    mods.get_by_label("Install file").click();
+    mods.run_steps(2);
+    wait_for_jobs(&mut mods, 5000);
+    assert_eq!(
+        fs::read(mods_dir.join("mods/Pack.zip")).unwrap(),
+        b"mod-zip-bytes"
+    );
+    assert!(mods
+        .state()
+        .toasts
+        .iter()
+        .any(|toast| toast.text.contains("Installed Pack.zip into mods.")));
+    assert!(
+        mods.query_by_label("Edit Pack.zip").is_some(),
+        "the installed zip should be visible in the mods listing"
+    );
+
+    // The form itself must fit the smallest supported window.
+    let small_dir = server_dir("files-install-small");
+    let mut small = harness_sized(
+        make_app(
+            &egui::Context::default(),
+            vec![server_config(
+                "files-install-small",
+                "Files Install Small",
+                &small_dir,
+            )],
+        ),
+        egui::vec2(1020.0, 640.0),
+    );
+    small.get_by_label("Files").click();
+    small.run_steps(2);
+    small.get_by_label("Install file").click();
+    small.run_steps(2);
+    let small_screen = (0.0, 0.0, 1020.0, 640.0);
+    for label in ["Source path", "Install file", "Cancel install"] {
+        assert_inside(
+            "files install small",
+            label,
+            bounds(&small, label),
+            small_screen,
+        );
+    }
+    assert_inside(
+        "files install small",
+        "Install into",
+        combo_bounds(&small, "Install into"),
+        small_screen,
+    );
+
+    // A running server refuses before touching the source.
+    let running_dir = server_dir("files-install-running");
+    let mut running_app = make_app(
+        &egui::Context::default(),
+        vec![server_config(
+            "files-install-running",
+            "Files Install Running",
+            &running_dir,
+        )],
+    );
+    {
+        let runtime = running_app.runtime("files-install-running");
+        runtime.shared.lock().status = Status::Running;
+    }
+    let mut running = harness_sized(running_app, egui::vec2(WIDTH, HEIGHT));
+    running.get_by_label("Files").click();
+    running.run_steps(2);
+    running.get_by_label("Install file").click();
+    running.run_steps(2);
+    replace_text(&mut running, "Source path", &source_text);
+    running.get_by_label("Install file").click();
+    running.run_steps(2);
+    assert!(
+        running
+            .state()
+            .toasts
+            .last()
+            .map_or(false, |toast| toast.text
+                == "Stop the server before installing plugins or mods."),
+        "the running server must refuse the install with a specific toast"
+    );
+    // The same sentence is also the visible form warning; the toast assertion
+    // above is the refusal, and the destination must still be absent.
+    assert!(!running_dir.join("plugins/My Plugin.jar").exists());
+
+    // A second config for the same folder contributes its live Running state
+    // to the guard, even when the selected config itself is stopped.
+    let duplicate_dir = server_dir("files-install-duplicate");
+    let mut duplicate_app = make_app(
+        &egui::Context::default(),
+        vec![
+            server_config("files-install-owner", "Install Owner", &duplicate_dir),
+            server_config("files-install-alias", "Install Alias", &duplicate_dir),
+        ],
+    );
+    duplicate_app.selected = Some("files-install-alias".to_string());
+    duplicate_app
+        .runtime("files-install-owner")
+        .shared
+        .lock()
+        .status = Status::Running;
+    let mut duplicate = harness_sized(duplicate_app, egui::vec2(WIDTH, HEIGHT));
+    duplicate.get_by_label("Files").click();
+    duplicate.run_steps(2);
+    duplicate.get_by_label("Install file").click();
+    duplicate.run_steps(2);
+    replace_text(&mut duplicate, "Source path", &source_text);
+    duplicate.get_by_label("Install file").click();
+    duplicate.run_steps(2);
+    assert!(
+        duplicate
+            .state()
+            .toasts
+            .last()
+            .map_or(false, |toast| toast.text
+                == "Stop the server before installing plugins or mods."),
+        "a JVM under a duplicate config for the same folder must refuse the install"
+    );
+    assert!(!duplicate_dir.join("plugins/My Plugin.jar").exists());
+
+    // A folder-owning restore/migration job refuses through the same guard.
+    let busy_dir = server_dir("files-install-busy");
+    let mut busy_app = make_app(
+        &egui::Context::default(),
+        vec![server_config(
+            "files-install-busy",
+            "Files Install Busy",
+            &busy_dir,
+        )],
+    );
+    busy_app.jobs.push(running_job(
+        Some("files-install-busy"),
+        Some(&busy_dir),
+        JobKind::Restore {
+            server_id: "files-install-busy".to_string(),
+            archive_name: "test.zip".to_string(),
+        },
+    ));
+    let mut busy = harness_sized(busy_app, egui::vec2(WIDTH, HEIGHT));
+    busy.get_by_label("Files").click();
+    busy.run_steps(2);
+    busy.get_by_label("Install file").click();
+    busy.run_steps(2);
+    replace_text(&mut busy, "Source path", &source_text);
+    busy.get_by_label("Install file").click();
+    busy.run_steps(2);
+    assert!(
+        busy.state().toasts.last().map_or(false, |toast| toast.text
+            == "Wait for the background job to finish before installing files."),
+        "an in-flight folder job must refuse the install with a specific toast"
+    );
+    assert!(busy
+        .query_by_label(
+            "A background job is using this folder. Wait for it to finish before installing."
+        )
+        .is_some());
+    assert!(!busy_dir.join("plugins/My Plugin.jar").exists());
+
+    // Start waits for an install as well, so the server cannot boot while a
+    // plugin/mod is briefly missing from the folder during a swap.
+    busy.state_mut().jobs.clear();
+    busy.state_mut().jobs.push(running_job(
+        Some("files-install-busy"),
+        Some(&busy_dir),
+        JobKind::InstallFile {
+            server_id: "files-install-busy".to_string(),
+            relative: PathBuf::from("plugins/My Plugin.jar"),
+            source: source.clone(),
+        },
+    ));
+    busy.state_mut().start_server("files-install-busy");
+    assert_eq!(
+        busy.state().status_of("files-install-busy"),
+        Status::Stopped,
+        "an in-flight install must block Start"
+    );
+    assert!(
+        busy.state().toasts.last().map_or(false, |toast| toast.text
+            == "Wait for the plugin/mod install to finish before starting the server."),
+        "Start should explain that the install is still running"
+    );
+
+    // A Modrinth download is an install too; it must block Start through the
+    // same in-flight predicate.
+    busy.state_mut().jobs.clear();
+    busy.state_mut().jobs.push(running_job(
+        Some("files-install-busy"),
+        Some(&busy_dir),
+        JobKind::CatalogInstall {
+            server_id: "files-install-busy".to_string(),
+            relative: PathBuf::from("plugins/Catalog.jar"),
+            project: "Catalog Plugin".to_string(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+    ));
+    busy.state_mut().start_server("files-install-busy");
+    assert_eq!(
+        busy.state().status_of("files-install-busy"),
+        Status::Stopped,
+        "an in-flight catalog install must block Start"
+    );
+    assert!(
+        busy.state().toasts.last().map_or(false, |toast| toast.text
+            == "Wait for the plugin/mod install to finish before starting the server."),
+        "Start should explain that the catalog install is still running"
+    );
+
+    // A copy that fails after the form closed reopens it with the source and
+    // destination, so the specific error can be retried without retyping.
+    let ctx = busy.state().ctx.clone();
+    busy.state_mut().jobs.clear();
+    let failed = running_job(
+        Some("files-install-busy"),
+        Some(&busy_dir),
+        JobKind::InstallFile {
+            server_id: "files-install-busy".to_string(),
+            relative: PathBuf::from("mods/Broken.zip"),
+            source: PathBuf::from(&source_text),
+        },
+    );
+    {
+        let mut progress = failed.progress.lock().unwrap();
+        progress.done = true;
+        progress.error = Some("disk full".to_string());
+    }
+    busy.state_mut().jobs.push(failed);
+    busy.state_mut().tick(&ctx);
+    let files = &busy
+        .state()
+        .server_ui
+        .get("files-install-busy")
+        .expect("server ui")
+        .files;
+    assert!(
+        files.install_open,
+        "a failed install should reopen the form"
+    );
+    assert_eq!(files.install_source, source_text);
+    assert_eq!(files.install_destination, InstallDestination::Mods);
+    assert!(files.install_replace.is_none());
+    assert!(
+        busy.state()
+            .toasts
+            .last()
+            .map_or(false, |toast| toast.text.contains("disk full")),
+        "the failure toast should carry the specific copy error"
+    );
+
+    // A success for one job must not close a different form the user opened
+    // while that job was finishing; only the starting request closes its form.
+    let completed = running_job(
+        Some("files-install-busy"),
+        Some(&busy_dir),
+        JobKind::InstallFile {
+            server_id: "files-install-busy".to_string(),
+            relative: PathBuf::from("plugins/Done.jar"),
+            source: PathBuf::from(&source_text),
+        },
+    );
+    {
+        let mut progress = completed.progress.lock().unwrap();
+        progress.done = true;
+    }
+    busy.state_mut().jobs.clear();
+    busy.state_mut().jobs.push(completed);
+    busy.state_mut().tick(&ctx);
+    let files = &busy
+        .state()
+        .server_ui
+        .get("files-install-busy")
+        .expect("server ui")
+        .files;
+    assert!(
+        files.install_open,
+        "another job's success must not close a newly opened form"
+    );
+    assert_eq!(files.install_source, source_text);
+    assert_eq!(files.install_destination, InstallDestination::Mods);
+}
+
+fn catalog_jar(label: &str) -> Vec<u8> {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        writer
+            .start_file(
+                "plugin.yml",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+        writer
+            .write_all(format!("name: CatalogTest-{label}").as_bytes())
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    cursor.into_inner()
+}
+
+/// Serves a Modrinth-style search, one version and two downloadable JARs over
+/// loopback. The catalog widget test therefore exercises the real HTTP parsing,
+/// download and install paths without contacting Modrinth.
+struct CatalogMock {
+    slug: &'static str,
+    title: &'static str,
+    description: &'static str,
+    project_type: &'static str,
+    loader: &'static str,
+    file_name: &'static str,
+}
+
+impl CatalogMock {
+    fn plugin() -> Self {
+        Self {
+            slug: "test-plugin",
+            title: "Test Plugin",
+            description: "Test description",
+            project_type: "plugin",
+            loader: "paper",
+            file_name: "TestPlugin-1.0.0.jar",
+        }
+    }
+
+    fn fabric_mod() -> Self {
+        Self {
+            slug: "test-mod",
+            title: "Test Mod",
+            description: "A server mod",
+            project_type: "mod",
+            loader: "fabric",
+            file_name: "TestMod-1.0.0.jar",
+        }
+    }
+}
+
+fn catalog_http(
+    first_jar: Vec<u8>,
+    second_jar: Vec<u8>,
+    connections: usize,
+    mock: CatalogMock,
+) -> (u16, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let CatalogMock {
+        slug,
+        title,
+        description,
+        project_type,
+        loader,
+        file_name,
+    } = mock;
+    let search = format!(
+        r#"{{"hits":[{{"slug":"client-only","title":"Client Only Mod","description":"Renders on the client only","downloads":999,"project_type":"mod","server_side":"unsupported"}},{{"slug":"{slug}","title":"{title}","description":"{description}","downloads":1234,"project_type":"{project_type}","server_side":"required"}}]}}"#
+    );
+    let versions = format!(
+        r#"[{{"id":"v1","name":"{title} 1.0.0","version_number":"1.0.0","version_type":"release","game_versions":["1.21.4"],"loaders":["{loader}"],"environment":"server_only","files":[{{"url":"http://{address}/download/{file_name}","filename":"{file_name}","primary":true,"size":{}}}]}}]"#,
+        first_jar.len()
+    );
+    let version_path = format!("/project/{slug}/version");
+    let download_path = format!("/download/{file_name}");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    let handle = std::thread::spawn(move || {
+        let mut downloads = 0usize;
+        for stream in listener.incoming().take(connections) {
+            let mut stream = stream.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let read = stream.read(&mut chunk).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&request);
+            let path = text
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/")
+                .to_string();
+            recorded.lock().unwrap().push(path.clone());
+            let path = path.split('?').next().unwrap_or("/");
+            let (content_type, body) = if path == "/search" {
+                ("application/json", search.as_bytes().to_vec())
+            } else if path == version_path.as_str() {
+                ("application/json", versions.as_bytes().to_vec())
+            } else if path == download_path.as_str() {
+                let body = if downloads == 0 {
+                    first_jar.clone()
+                } else {
+                    second_jar.clone()
+                };
+                downloads += 1;
+                ("application/java-archive", body)
+            } else {
+                ("text/plain", b"not found".to_vec())
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+        }
+    });
+    (address.port(), requests, handle)
+}
+
+#[test]
+fn files_modrinth_catalog_installs_replaces_and_refuses_a_busy_folder() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let first_jar = catalog_jar("first");
+    let second_jar = catalog_jar("second");
+    let (port, requests, server) = catalog_http(
+        first_jar.clone(),
+        second_jar.clone(),
+        4,
+        CatalogMock::plugin(),
+    );
+    let dir = server_dir("files-catalog");
+    let mut cfg = server_config("files-catalog", "Files Catalog", &dir);
+    cfg.software = "Paper".to_string();
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    app.catalog_base = format!("http://127.0.0.1:{port}");
+    let mut harness = harness(app);
+
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+    harness.get_by_label("Browse plugins").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "Modrinth search", "test");
+    harness.get_by_label("Search Modrinth").click();
+    harness.run_steps(2);
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.query_by_label("Choose Test Plugin").is_some()
+    });
+    for label in ["Modrinth search", "Search Modrinth", "Choose Test Plugin"] {
+        assert_inside("catalog search", label, bounds(&harness, label), screen());
+    }
+    assert!(harness.query_by_label("Test description").is_some());
+    assert!(
+        harness.query_by_label("Choose Client Only Mod").is_none(),
+        "a client-only Modrinth hit must never be offered for server install"
+    );
+    harness.get_by_label("Choose Test Plugin").click();
+    harness.run_steps(2);
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness
+            .query_by_label("Install TestPlugin-1.0.0.jar")
+            .is_some()
+    });
+    assert_inside(
+        "catalog candidate",
+        "Install TestPlugin-1.0.0.jar",
+        bounds(&harness, "Install TestPlugin-1.0.0.jar"),
+        screen(),
+    );
+    harness.get_by_label("Install TestPlugin-1.0.0.jar").click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 5000);
+
+    let destination = dir.join("plugins/TestPlugin-1.0.0.jar");
+    assert_eq!(fs::read(&destination).unwrap(), first_jar);
+    assert!(
+        harness.state().toasts.iter().any(|toast| toast
+            .text
+            .contains("Installed Test Plugin from Modrinth into plugins.")),
+        "the catalog install should report its project and destination"
+    );
+    assert_eq!(
+        harness
+            .state()
+            .server_ui
+            .get("files-catalog")
+            .expect("server ui")
+            .files
+            .relative,
+        PathBuf::from("plugins")
+    );
+    assert!(harness
+        .query_by_label("Edit TestPlugin-1.0.0.jar")
+        .is_some());
+    assert!(
+        fs::read_dir(dir.join("plugins")).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".crafthost-")
+        }),
+        "the catalog download must not leave install temp files behind"
+    );
+
+    // The catalog panel keeps the chosen file after a success. Reopening it is
+    // enough to require the same explicit Replace as the manual installer when
+    // a folder job is already running.
+    harness.state_mut().jobs.push(running_job(
+        Some("files-catalog"),
+        Some(&dir),
+        JobKind::Restore {
+            server_id: "files-catalog".to_string(),
+            archive_name: "busy.zip".to_string(),
+        },
+    ));
+    // Let the busy header lay out before asking kittest for the button bounds;
+    // a click at the pre-busy coordinates would miss the shifted button.
+    harness.run_steps(2);
+    harness.get_by_label("Browse plugins").click();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label("Replace TestPlugin-1.0.0.jar")
+            .is_some(),
+        "a catalog file that exists must offer Replace, not a silent overwrite"
+    );
+    harness.get_by_label("Replace TestPlugin-1.0.0.jar").click();
+    harness.run_steps(2);
+    assert!(
+        harness.state().toasts.last().map_or(false, |toast| {
+            toast.text == "Wait for the background job to finish before installing files."
+        }),
+        "the catalog must share the folder-busy install refusal"
+    );
+    assert_eq!(fs::read(&destination).unwrap(), first_jar);
+
+    harness.state_mut().jobs.clear();
+    harness.run_steps(2);
+    harness.get_by_label("Replace TestPlugin-1.0.0.jar").click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 5000);
+    assert_eq!(fs::read(&destination).unwrap(), second_jar);
+    assert!(harness.state().toasts.iter().any(|toast| toast
+        .text
+        .contains("Installed Test Plugin from Modrinth into plugins.")));
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 4, "search, version and two downloads");
+    assert!(requests[0].starts_with("/search?"));
+    assert!(requests[0].contains("project_type%3Aplugin"));
+    assert!(requests[0].contains("versions%3A1.21.4"));
+    for loader in ["paper", "spigot", "bukkit"] {
+        assert!(
+            requests[0].contains(&format!("categories%3A{loader}")),
+            "the search must narrow plugins to Bukkit platforms: {}",
+            requests[0]
+        );
+    }
+    assert!(requests[1].starts_with("/project/test-plugin/version?"));
+    assert!(requests[1].contains("loaders="));
+    assert!(requests[1].contains("game_versions="));
+    assert!(requests[2].starts_with("/download/TestPlugin-1.0.0.jar"));
+    assert!(requests[3].starts_with("/download/TestPlugin-1.0.0.jar"));
+    drop(requests);
+    server.join().unwrap();
+}
+
+#[test]
+fn files_modrinth_catalog_refuses_while_the_server_is_running() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let jar = catalog_jar("running");
+    let (port, requests, server) = catalog_http(jar.clone(), jar.clone(), 2, CatalogMock::plugin());
+    let dir = server_dir("files-catalog-running");
+    let mut cfg = server_config("files-catalog-running", "Catalog Running", &dir);
+    cfg.software = "Paper".to_string();
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    app.catalog_base = format!("http://127.0.0.1:{port}");
+    {
+        let runtime = app.runtime("files-catalog-running");
+        runtime.shared.lock().status = Status::Running;
+    }
+    let mut harness = harness(app);
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+    harness.get_by_label("Browse plugins").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "Modrinth search", "test");
+    harness.get_by_label("Search Modrinth").click();
+    harness.run_steps(2);
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.query_by_label("Choose Test Plugin").is_some()
+    });
+    harness.get_by_label("Choose Test Plugin").click();
+    harness.run_steps(2);
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness
+            .query_by_label("Install TestPlugin-1.0.0.jar")
+            .is_some()
+    });
+    harness.get_by_label("Install TestPlugin-1.0.0.jar").click();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .state()
+            .toasts
+            .last()
+            .map_or(false, |toast| toast.text
+                == "Stop the server before installing plugins or mods."),
+        "a running server must refuse a catalog install with the install refusal"
+    );
+    assert!(!dir.join("plugins/TestPlugin-1.0.0.jar").exists());
+    assert_eq!(requests.lock().unwrap().len(), 2, "no download may start");
+    server.join().unwrap();
+}
+
+#[test]
+fn files_modrinth_catalog_installs_a_fabric_mod_at_the_minimum_window() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let jar = catalog_jar("fabric");
+    let (port, requests, server) =
+        catalog_http(jar.clone(), jar.clone(), 3, CatalogMock::fabric_mod());
+    let dir = server_dir("files-catalog-fabric");
+    let mut cfg = server_config("files-catalog-fabric", "Catalog Fabric", &dir);
+    cfg.software = "Fabric".to_string();
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    app.catalog_base = format!("http://127.0.0.1:{port}");
+    let mut harness = harness_sized(app, egui::vec2(1020.0, 640.0));
+    let small_screen = (0.0, 0.0, 1020.0, 640.0);
+
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+    harness.get_by_label("Browse mods").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "Modrinth search", "test");
+    harness.get_by_label("Search Modrinth").click();
+    harness.run_steps(2);
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.query_by_label("Choose Test Mod").is_some()
+    });
+    assert!(harness.query_by_label("Choose Client Only Mod").is_none());
+    for label in ["Modrinth search", "Search Modrinth", "Choose Test Mod"] {
+        assert_inside(
+            "catalog fabric search",
+            label,
+            bounds(&harness, label),
+            small_screen,
+        );
+    }
+    harness.get_by_label("Choose Test Mod").click();
+    harness.run_steps(2);
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness
+            .query_by_label("Install TestMod-1.0.0.jar")
+            .is_some()
+    });
+    assert_inside(
+        "catalog fabric candidate",
+        "Install TestMod-1.0.0.jar",
+        bounds(&harness, "Install TestMod-1.0.0.jar"),
+        small_screen,
+    );
+    harness.get_by_label("Install TestMod-1.0.0.jar").click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 5000);
+
+    assert_eq!(fs::read(dir.join("mods/TestMod-1.0.0.jar")).unwrap(), jar);
+    assert!(
+        harness.state().toasts.iter().any(|toast| toast
+            .text
+            .contains("Installed Test Mod from Modrinth into mods.")),
+        "a Fabric catalog install must name the mods destination"
+    );
+    assert_eq!(
+        harness
+            .state()
+            .server_ui
+            .get("files-catalog-fabric")
+            .expect("server ui")
+            .files
+            .relative,
+        PathBuf::from("mods")
+    );
+    assert!(harness.query_by_label("Edit TestMod-1.0.0.jar").is_some());
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].contains("project_type%3Amod"));
+    assert!(requests[0].contains("categories%3Afabric"));
+    assert!(!requests[0].contains("categories%3Aforge"));
+    assert!(requests[1].starts_with("/project/test-mod/version?"));
+    assert!(requests[1].contains("loaders=%5B%22fabric%22%5D"));
+    assert!(requests[2].starts_with("/download/TestMod-1.0.0.jar"));
+    drop(requests);
+    server.join().unwrap();
+}
+
+#[test]
+fn files_modrinth_catalog_rejects_a_non_jar_download() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let bad = b"this is not a jar".to_vec();
+    let (port, requests, server) = catalog_http(bad.clone(), bad, 3, CatalogMock::plugin());
+    let dir = server_dir("files-catalog-bad-jar");
+    let mut cfg = server_config("files-catalog-bad-jar", "Catalog Bad Jar", &dir);
+    cfg.software = "Paper".to_string();
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    app.catalog_base = format!("http://127.0.0.1:{port}");
+    let mut harness = harness(app);
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+    harness.get_by_label("Browse plugins").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "Modrinth search", "test");
+    harness.get_by_label("Search Modrinth").click();
+    harness.run_steps(2);
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.query_by_label("Choose Test Plugin").is_some()
+    });
+    harness.get_by_label("Choose Test Plugin").click();
+    harness.run_steps(2);
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness
+            .query_by_label("Install TestPlugin-1.0.0.jar")
+            .is_some()
+    });
+    harness.get_by_label("Install TestPlugin-1.0.0.jar").click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 5000);
+    assert!(
+        !dir.join("plugins/TestPlugin-1.0.0.jar").exists(),
+        "non-JAR bytes must never become a plugin file"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("did not return a valid plugin/mod JAR")),
+        "the job should explain the invalid archive"
+    );
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        3,
+        "no retry or second download"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn console_loads_the_tail_of_the_servers_latest_log() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("history");
+    fs::create_dir_all(dir.join("logs")).unwrap();
+    let mut log = String::new();
+    for i in 0..1_500 {
+        log.push_str(&format!(
+            "[12:00:00] [Server thread/INFO]: history line {i}\n"
+        ));
+    }
+    fs::write(dir.join("logs/latest.log"), log).unwrap();
+
+    let app = make_app(
+        &egui::Context::default(),
+        vec![server_config("history", "History Server", &dir)],
+    );
+    let mut harness = harness(app);
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+
+    let text = console_text(&harness, "history");
+    assert!(
+        text.contains("--- logs/latest.log: 1000 lines ---"),
+        "the console should mark the imported history:\n{text}"
+    );
+    assert!(
+        text.contains("history line 1499"),
+        "the newest log line should be present:\n{text}"
+    );
+    assert!(
+        text.contains("history line 500"),
+        "the tail should start at the 500th of 1500 lines:\n{text}"
+    );
+    assert!(
+        !text.contains("history line 499\n"),
+        "only the requested tail should be imported:\n{text}"
+    );
+    assert!(
+        !text.contains("history line 0\n"),
+        "old history must not leak into the imported tail:\n{text}"
+    );
+
+    let path = dir.join("logs/latest.log");
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    let text = console_text(&harness, "history");
+    assert_eq!(
+        text.matches("history line 1499").count(),
+        1,
+        "an unchanged log must not be appended twice:\n{text}"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("No new lines")),
+        "an unchanged log should say there is nothing new"
+    );
+
+    let mut updated = fs::read_to_string(&path).unwrap();
+    updated.push_str("[12:00:01] [Server thread/INFO]: appended after the first load\n");
+    fs::write(&path, updated).unwrap();
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    let text = console_text(&harness, "history");
+    assert_eq!(
+        text.matches("appended after the first load").count(),
+        1,
+        "a new line should be imported exactly once:\n{text}"
+    );
+    assert_eq!(
+        text.matches("history line 1499").count(),
+        1,
+        "the overlapping tail must not be imported again:\n{text}"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Loaded 1 new line")),
+        "the toast should count only the appended line"
+    );
+
+    fs::remove_file(&path).unwrap();
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("No logs/latest.log")),
+        "a missing log should be reported instead of silently doing nothing"
+    );
+
+    fs::write(
+        &path,
+        "[12:00:00] [Server thread/INFO]: recreated after missing\n",
+    )
+    .unwrap();
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    assert!(
+        console_text(&harness, "history").contains("recreated after missing"),
+        "a recreated log must load after a missing result"
+    );
+
+    fs::write(&path, "").unwrap();
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("logs/latest.log is empty")),
+        "an empty log should be reported"
+    );
+
+    fs::remove_file(&path).unwrap();
+    fs::create_dir_all(&path).unwrap();
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Could not read logs/latest.log")),
+        "an unreadable log should report the error instead of staying silent"
+    );
+    fs::remove_dir_all(&path).unwrap();
+
+    fs::write(
+        &path,
+        "[12:00:00] [Server thread/INFO]: after clear reload\n",
+    )
+    .unwrap();
+    harness.get_by_label("Clear").click();
+    harness.run_steps(2);
+    assert!(
+        console_text(&harness, "history").is_empty(),
+        "Clear should empty the console"
+    );
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    assert!(
+        console_text(&harness, "history").contains("after clear reload"),
+        "Clear must forget the imported tail so the next load re-imports"
+    );
+}
+
+#[test]
+fn console_history_deduplicates_live_output_and_keeps_older_lines() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("history-live");
+    fs::create_dir_all(dir.join("logs")).unwrap();
+    let line = |i: usize| format!("[12:00:00] [Server thread/INFO]: live history line {i}");
+    let mut log = String::new();
+    // The file is one line ahead of the console: 1500 has been written but has
+    // not reached the displayed cache yet.
+    for i in 0..=1_500 {
+        log.push_str(&line(i));
+        log.push('\n');
+    }
+    let path = dir.join("logs/latest.log");
+    fs::write(&path, log).unwrap();
+
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config("history-live", "Live History", &dir)],
+    );
+    {
+        let runtime = app.runtime("history-live");
+        runtime.shared.lock().status = Status::Running;
+        // The console already shows the newest 499 lines, with a system notice
+        // in the middle, exactly as the live stream would leave it.
+        for i in 1_001..1_500 {
+            if i == 1_201 {
+                runtime.shared.push(LogKind::System, "server notice");
+            }
+            runtime.shared.push(LogKind::Info, line(i));
+        }
+    }
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert_eq!(harness.state().status_of("history-live"), Status::Running);
+
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    let text = console_text(&harness, "history-live");
+    assert!(
+        text.contains("--- logs/latest.log: 500 lines ---"),
+        "only the 500 older lines should be imported while the console is live:\n{text}"
+    );
+    for i in 1_001..=1_499 {
+        assert_eq!(
+            text.matches(&format!("live history line {i}")).count(),
+            1,
+            "visible live line {i} must appear exactly once:\n{text}"
+        );
+    }
+    for i in 501..=1_000 {
+        assert_eq!(
+            text.matches(&format!("live history line {i}")).count(),
+            1,
+            "imported older line {i} must appear exactly once:\n{text}"
+        );
+    }
+    assert_eq!(
+        text.matches("live history line 1500").count(),
+        0,
+        "the newest file line is still in flight and must be left to the live reader:\n{text}"
+    );
+    assert!(
+        !text.contains("live history line 500\n"),
+        "the reader window must still be respected:\n{text}"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .last()
+            .map_or(false, |toast| toast.text.contains("Loaded 500 new lines")),
+        "the toast should count only the older unseen lines"
+    );
+
+    // Clicking again before the in-flight line arrives must still not import
+    // it. The only anchor may now be in the previously consumed prefix, not in
+    // the newly appended suffix.
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    let text = console_text(&harness, "history-live");
+    assert_eq!(
+        text.matches("live history line 1500").count(),
+        0,
+        "a repeated live click must not import the in-flight line:\n{text}"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .last()
+            .map_or(false, |toast| toast.text.contains("No new lines")),
+        "a repeated click should report nothing new while the line is in flight"
+    );
+
+    // The line that was in flight arrives through the live path. It must show
+    // up exactly once, not once from the import and again from the stream.
+    {
+        let runtime = harness.state_mut().runtime("history-live");
+        runtime.shared.push(LogKind::Info, line(1_500));
+    }
+    harness.run_steps(2);
+    let text = console_text(&harness, "history-live");
+    assert_eq!(
+        text.matches("live history line 1500").count(),
+        1,
+        "the in-flight line must appear exactly once after the live reader delivers it:\n{text}"
+    );
+
+    // A line appended after the first load is in flight as well. The click
+    // must leave it alone; the live reader then adds it exactly once.
+    let mut updated = fs::read_to_string(&path).unwrap();
+    updated.push_str(&line(1_501));
+    updated.push('\n');
+    fs::write(&path, updated).unwrap();
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    let text = console_text(&harness, "history-live");
+    assert_eq!(
+        text.matches("live history line 1501").count(),
+        0,
+        "a live click must not import a line the reader is about to deliver:\n{text}"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .last()
+            .map_or(false, |toast| toast.text.contains("No new lines")),
+        "the in-flight line should not be reported as imported"
+    );
+    {
+        let runtime = harness.state_mut().runtime("history-live");
+        runtime.shared.push(LogKind::Info, line(1_501));
+    }
+    harness.run_steps(2);
+    let text = console_text(&harness, "history-live");
+    assert_eq!(
+        text.matches("live history line 1501").count(),
+        1,
+        "the second in-flight line must also appear exactly once:\n{text}"
+    );
+
+    // A line written while the console was not streaming is genuinely unseen
+    // and must still be imported.
+    let mut updated = fs::read_to_string(&path).unwrap();
+    updated.push_str(&line(1_502));
+    updated.push('\n');
+    fs::write(&path, updated).unwrap();
+    {
+        let runtime = harness.state_mut().runtime("history-live");
+        runtime.shared.lock().status = Status::Stopped;
+        runtime.shared.bump();
+    }
+    harness.run_steps(2);
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    let text = console_text(&harness, "history-live");
+    assert_eq!(
+        text.matches("live history line 1502").count(),
+        1,
+        "a line the console never showed must be imported:\n{text}"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .last()
+            .map_or(false, |toast| toast.text.contains("Loaded 1 new line")),
+        "the toast should count only the unseen line"
+    );
+}
+
+#[test]
+fn console_history_recovers_a_line_left_to_the_live_reader() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("history-recover");
+    fs::create_dir_all(dir.join("logs")).unwrap();
+    let line = |i: usize| format!("[12:00:00] [Server thread/INFO]: recover history line {i}");
+    let mut log = String::new();
+    for i in 1..=4 {
+        log.push_str(&line(i));
+        log.push('\n');
+    }
+    let path = dir.join("logs/latest.log");
+    fs::write(&path, log).unwrap();
+
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config("history-recover", "Recover History", &dir)],
+    );
+    {
+        let runtime = app.runtime("history-recover");
+        runtime.shared.lock().status = Status::Running;
+        runtime.shared.push(LogKind::Info, line(2));
+        runtime.shared.push(LogKind::Info, line(3));
+    }
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    let text = console_text(&harness, "history-recover");
+    assert_eq!(
+        text.matches("recover history line 4").count(),
+        0,
+        "the newest line is still in flight and must be left to the reader:\n{text}"
+    );
+    assert_eq!(
+        text.matches("recover history line 1").count(),
+        1,
+        "the older unseen line should import:\n{text}"
+    );
+
+    // A second click while the line is still in flight must not import or
+    // consume it.
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    assert_eq!(
+        console_text(&harness, "history-recover")
+            .matches("recover history line 4")
+            .count(),
+        0,
+        "the repeated click must still leave the in-flight line alone"
+    );
+
+    // The reader never delivered it; stopping must make it recoverable.
+    {
+        let runtime = harness.state_mut().runtime("history-recover");
+        runtime.shared.lock().status = Status::Stopped;
+        runtime.shared.bump();
+    }
+    harness.run_steps(2);
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    let text = console_text(&harness, "history-recover");
+    assert_eq!(
+        text.matches("recover history line 4").count(),
+        1,
+        "a line left to the live reader must be recoverable after a stop:\n{text}"
+    );
+    for i in 1..=3 {
+        assert_eq!(
+            text.matches(&format!("recover history line {i}")).count(),
+            1,
+            "line {i} must not be duplicated or lost:\n{text}"
+        );
+    }
+    assert!(
+        harness
+            .state()
+            .toasts
+            .last()
+            .map_or(false, |toast| toast.text.contains("Loaded 1 new line")),
+        "the recovered line should be reported as the one new line"
+    );
+}
+
+#[test]
+fn console_history_imports_the_gap_between_live_and_imported_blocks() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("history-gap");
+    fs::create_dir_all(dir.join("logs")).unwrap();
+    let line = |i: usize| format!("[12:00:00] [Server thread/INFO]: gap history line {i}");
+    let mut log = String::new();
+    for i in 1..=12 {
+        log.push_str(&line(i));
+        log.push('\n');
+    }
+    let path = dir.join("logs/latest.log");
+    fs::write(&path, log).unwrap();
+
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config("history-gap", "Gap History", &dir)],
+    );
+    {
+        let runtime = app.runtime("history-gap");
+        runtime.shared.lock().status = Status::Running;
+        // Live output sits above the appended history. The imported block is
+        // 1..=5 and the live lines are 10..=12, leaving 6..=9 unseen.
+        for i in 10..=12 {
+            runtime.shared.push(LogKind::Info, line(i));
+        }
+        let imported: Vec<String> = (1..=5).map(line).collect();
+        runtime.import_log("logs/latest.log", &imported);
+    }
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    let text = console_text(&harness, "history-gap");
+    assert!(
+        text.contains("--- logs/latest.log: 4 lines ---"),
+        "the four-line gap should be imported:\n{text}"
+    );
+    for i in 1..=12 {
+        let expected = format!("gap history line {i}");
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.ends_with(&expected))
+                .count(),
+            1,
+            "line {i} must appear exactly once despite the live/imported ordering:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn console_history_clear_while_running_waits_for_a_live_anchor() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("history-clear-live");
+    fs::create_dir_all(dir.join("logs")).unwrap();
+    let line = |i: usize| format!("[12:00:00] [Server thread/INFO]: clear live line {i}");
+    let mut log = String::new();
+    for i in 1..=4 {
+        log.push_str(&line(i));
+        log.push('\n');
+    }
+    let path = dir.join("logs/latest.log");
+    fs::write(&path, log).unwrap();
+
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config("history-clear-live", "Clear Live", &dir)],
+    );
+    {
+        let runtime = app.runtime("history-clear-live");
+        runtime.shared.lock().status = Status::Running;
+        runtime.shared.push(LogKind::Info, line(3));
+        runtime.shared.push(LogKind::Info, line(4));
+    }
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    harness.get_by_label("Clear").click();
+    harness.run_steps(2);
+    assert!(
+        console_text(&harness, "history-clear-live").is_empty(),
+        "Clear should empty the console"
+    );
+
+    // With no live line from the current file tail, the newest file lines may
+    // still be in flight. Importing them now would duplicate them when the
+    // reader catches up, so the load waits.
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    assert!(
+        console_text(&harness, "history-clear-live").is_empty(),
+        "a cleared live console must not import the in-flight tail"
+    );
+    assert!(
+        harness.state().toasts.last().map_or(false, |toast| toast
+            .text
+            .contains("Waiting for live output")),
+        "the empty live console should report that it is waiting"
+    );
+
+    // Once a newer live line anchors the tail, the older unseen lines are safe
+    // to import and the visible live line stays untouched.
+    let mut updated = fs::read_to_string(&path).unwrap();
+    updated.push_str(&line(5));
+    updated.push('\n');
+    fs::write(&path, updated).unwrap();
+    {
+        let runtime = harness.state_mut().runtime("history-clear-live");
+        runtime.shared.push(LogKind::Info, line(5));
+    }
+    harness.run_steps(2);
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    let text = console_text(&harness, "history-clear-live");
+    assert!(
+        text.contains("--- logs/latest.log: 4 lines ---"),
+        "the four older lines should now be imported:\n{text}"
+    );
+    for i in 1..=4 {
+        assert_eq!(
+            text.matches(&format!("clear live line {i}")).count(),
+            1,
+            "older line {i} must appear exactly once:\n{text}"
+        );
+    }
+    assert_eq!(
+        text.matches("clear live line 5").count(),
+        1,
+        "the visible live anchor must not be duplicated:\n{text}"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .last()
+            .map_or(false, |toast| toast.text.contains("Loaded 4 new lines")),
+        "the toast should count only the older unseen lines"
+    );
+}
+
+#[test]
+fn console_history_repeated_line_does_not_move_the_live_frontier_past_the_file() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("history-repeat-frontier");
+    fs::create_dir_all(dir.join("logs")).unwrap();
+    let repeated = "[12:00:00] [Server thread/INFO]: repeated frontier output";
+    let line = |i: usize| format!("[12:00:00] [Server thread/INFO]: frontier line {i}");
+    let mut log = String::new();
+    log.push_str(repeated);
+    log.push('\n');
+    log.push_str(&line(2));
+    log.push('\n');
+    log.push_str(&line(3));
+    log.push('\n');
+    log.push_str(repeated);
+    log.push('\n');
+    log.push_str(&line(5));
+    log.push('\n');
+    fs::write(dir.join("logs/latest.log"), log).unwrap();
+
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config(
+            "history-repeat-frontier",
+            "Repeat Frontier",
+            &dir,
+        )],
+    );
+    {
+        let runtime = app.runtime("history-repeat-frontier");
+        runtime.shared.lock().status = Status::Running;
+        // The reader has delivered the first A and B. C, the second A and D are
+        // already in the file but not in the console yet.
+        runtime.shared.push(LogKind::Info, repeated);
+        runtime.shared.push(LogKind::Info, line(2));
+    }
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    let text = console_text(&harness, "history-repeat-frontier");
+    assert_eq!(
+        text.matches(&line(3)).count(),
+        0,
+        "the line after the newest visible one is still in flight:\n{text}"
+    );
+    assert!(
+        !text.contains("--- logs/latest.log:"),
+        "nothing is older than the newest visible line yet:\n{text}"
+    );
+
+    // The reader catches up with the rest of the file. Every line appears
+    // exactly once, including both copies of the repeated line.
+    {
+        let runtime = harness.state_mut().runtime("history-repeat-frontier");
+        runtime.shared.push(LogKind::Info, line(3));
+        runtime.shared.push(LogKind::Info, repeated);
+        runtime.shared.push(LogKind::Info, line(5));
+    }
+    harness.run_steps(2);
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    let text = console_text(&harness, "history-repeat-frontier");
+    assert_eq!(
+        text.matches(repeated).count(),
+        2,
+        "both file copies of the repeated line must appear exactly once:\n{text}"
+    );
+    for i in [2, 3, 5] {
+        assert_eq!(
+            text.matches(&line(i)).count(),
+            1,
+            "line {i} must appear exactly once:\n{text}"
+        );
+    }
+    assert!(
+        harness
+            .state()
+            .toasts
+            .last()
+            .map_or(false, |toast| toast.text.contains("No new lines")),
+        "a load after the reader catches up should import nothing"
+    );
+}
+
+#[test]
+fn console_history_rotation_and_truncation_with_repeated_lines_import_the_missing_copy_once() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("history-rotate");
+    fs::create_dir_all(dir.join("logs")).unwrap();
+    let repeated = "[12:00:00] [Server thread/INFO]: rotation repeated output";
+    let line = |i: usize| format!("[12:00:00] [Server thread/INFO]: rotation line {i}");
+    let path = dir.join("logs/latest.log");
+    let mut log = String::new();
+    log.push_str(repeated);
+    log.push('\n');
+    for i in 1..=3 {
+        log.push_str(&line(i));
+        log.push('\n');
+    }
+    fs::write(&path, log).unwrap();
+
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config("history-rotate", "Rotation History", &dir)],
+    );
+    {
+        let runtime = app.runtime("history-rotate");
+        runtime.shared.lock().status = Status::Running;
+        // Only the newest old-file line is on screen; it is the live frontier.
+        runtime.shared.push(LogKind::Info, line(3));
+    }
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    let text = console_text(&harness, "history-rotate");
+    assert!(
+        text.contains("--- logs/latest.log: 3 lines ---"),
+        "the first load should import the three older lines:\n{text}"
+    );
+    assert_eq!(
+        text.matches(repeated).count(),
+        1,
+        "the repeated line must be imported once:\n{text}"
+    );
+
+    // The log is rotated to a new run with two identical lines and one line
+    // reused from the old file. The live console still shows only the old
+    // line 3, which no longer anchors the new tail.
+    let mut rotated = String::new();
+    rotated.push_str(repeated);
+    rotated.push('\n');
+    rotated.push_str(repeated);
+    rotated.push('\n');
+    rotated.push_str(&line(1));
+    rotated.push('\n');
+    fs::write(&path, rotated).unwrap();
+
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    let text = console_text(&harness, "history-rotate");
+    assert_eq!(
+        text.matches(repeated).count(),
+        1,
+        "a rotated file with no live anchor must wait:\n{text}"
+    );
+    assert!(
+        harness.state().toasts.last().map_or(false, |toast| toast
+            .text
+            .contains("Waiting for live output")),
+        "the load should say that it is waiting for a live anchor"
+    );
+
+    // Stopping makes the whole unseen tail loadable. The imported block already
+    // holds one copy of the repeated line and one copy of line 1, so only the
+    // second repeated line is missing.
+    {
+        let runtime = harness.state_mut().runtime("history-rotate");
+        runtime.shared.lock().status = Status::Stopped;
+        runtime.shared.bump();
+    }
+    harness.run_steps(2);
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    let text = console_text(&harness, "history-rotate");
+    assert_eq!(
+        text.matches(repeated).count(),
+        2,
+        "the missing copy of the repeated line should import exactly once:\n{text}"
+    );
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.ends_with("rotation line 1"))
+            .count(),
+        1,
+        "a line already imported must not be imported again:\n{text}"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .last()
+            .map_or(false, |toast| toast.text.contains("Loaded 1 new line")),
+        "only the second repeated line should be reported"
+    );
+
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    assert_eq!(
+        console_text(&harness, "history-rotate")
+            .matches(repeated)
+            .count(),
+        2,
+        "a repeated load must not duplicate the recovered line"
+    );
+
+    // Truncation: the file shrinks to content the console already shows, so
+    // the repeated line must not be imported a third time.
+    fs::write(&path, format!("{repeated}\n")).unwrap();
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    let text = console_text(&harness, "history-rotate");
+    assert_eq!(
+        text.matches(repeated).count(),
+        2,
+        "a truncated file must not duplicate the repeated line:\n{text}"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .last()
+            .map_or(false, |toast| toast.text.contains("No new lines")),
+        "a truncation to already shown content should add nothing"
+    );
+}
+
+#[test]
+fn console_history_ignores_a_live_anchor_from_before_the_log_rotated() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("history-old-anchor");
+    fs::create_dir_all(dir.join("logs")).unwrap();
+    let repeated = "[12:00:00] [Server thread/INFO]: rotated anchor output";
+    let unseen = "[12:00:00] [Server thread/INFO]: rotated new line";
+    let path = dir.join("logs/latest.log");
+    fs::write(&path, format!("{repeated}\n")).unwrap();
+
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config("history-old-anchor", "Old Anchor", &dir)],
+    );
+    {
+        let runtime = app.runtime("history-old-anchor");
+        runtime.shared.lock().status = Status::Running;
+        runtime.shared.push(LogKind::Info, repeated);
+    }
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    // The first load records the old live line's sequence and consumes the
+    // one-line tail.
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    assert_eq!(
+        console_text(&harness, "history-old-anchor")
+            .matches(repeated)
+            .count(),
+        1
+    );
+
+    // The file is replaced while the server keeps running. Its tail repeats
+    // the old live line after an unseen line, but the old line predates the
+    // rotation and must not anchor the new file.
+    fs::write(&path, format!("{unseen}\n{repeated}\n")).unwrap();
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    let text = console_text(&harness, "history-old-anchor");
+    assert_eq!(
+        text.matches(unseen).count(),
+        0,
+        "the unseen line must not be imported from an old anchor:\n{text}"
+    );
+    assert!(
+        harness.state().toasts.last().map_or(false, |toast| toast
+            .text
+            .contains("Waiting for live output")),
+        "the old live line should not anchor the rotated file"
+    );
+
+    // The new run delivers the unseen line; the old anchor never causes it to
+    // be imported as well.
+    {
+        let runtime = harness.state_mut().runtime("history-old-anchor");
+        runtime.shared.push(LogKind::Info, unseen);
+    }
+    harness.run_steps(2);
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    let text = console_text(&harness, "history-old-anchor");
+    assert_eq!(
+        text.matches(unseen).count(),
+        1,
+        "the delivered line must appear exactly once:\n{text}"
+    );
+
+    // The new run then delivers the repeated line. The console keeps the old
+    // copy from the previous run, so two occurrences are expected and no
+    // import may add a third.
+    {
+        let runtime = harness.state_mut().runtime("history-old-anchor");
+        runtime.shared.push(LogKind::Info, repeated);
+    }
+    harness.run_steps(2);
+    harness.get_by_label("Load latest.log").click();
+    harness.run_steps(2);
+    let text = console_text(&harness, "history-old-anchor");
+    assert_eq!(
+        text.matches(repeated).count(),
+        2,
+        "the old and new run lines must each appear once:\n{text}"
+    );
+}
+
+#[test]
+fn player_moderation_actions_send_live_server_commands() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("moderation");
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("moderation", "Moderation Server", &dir)],
+    );
+    {
+        let runtime = app.runtime("moderation");
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+    }
+    let mut harness = harness(app);
+    harness.get_by_label("Players").click();
+    harness.run_steps(2);
+
+    replace_text(&mut harness, "Player name", "Alex");
+    harness.run_steps(2);
+    harness.get_by_label("Whitelist add").click();
+    harness.run_steps(2);
+    assert_eq!(
+        String::from_utf8(sent.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap(),
+        "whitelist add Alex\n"
+    );
+    assert_eq!(
+        harness
+            .state()
+            .server_ui
+            .get("moderation")
+            .map(|state| state.moderation_name.as_str()),
+        Some("Alex"),
+        "the moderation target should stay in the field for the next action"
+    );
+
+    harness.get_by_label("Ban").click();
+    harness.run_steps(2);
+    assert_eq!(
+        String::from_utf8(sent.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap(),
+        "whitelist add Alex\nban Alex\n"
+    );
+    assert!(
+        harness
+            .state()
+            .runtimes
+            .get("moderation")
+            .map(|runtime| runtime
+                .cache
+                .logs
+                .iter()
+                .any(|line| line.text == "> ban Alex"))
+            .unwrap_or(false),
+        "the command should also be visible in the console log"
+    );
+
+    // Only a fully Running server can accept these commands. Starting and
+    // Stopping are transitional and must not pretend a command was delivered.
+    for status in [Status::Starting, Status::Stopping, Status::Stopped] {
+        let runtime = harness.state_mut().runtime("moderation");
+        runtime.shared.lock().status = status;
+        runtime.cache.status = status;
+        harness.run_steps(2);
+        assert!(
+            harness.get_by_label("Whitelist add").is_disabled(),
+            "moderation must be disabled while {status:?}"
+        );
+    }
+    let runtime = harness.state_mut().runtime("moderation");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    harness.run_steps(2);
+    assert!(
+        !harness.get_by_label("Whitelist add").is_disabled(),
+        "moderation should be available again once Running"
+    );
+}
+
+#[test]
+fn settings_edits_save_and_dialogs_render() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("settings");
+    let ctx = egui::Context::default();
+    let app = make_app(
+        &ctx,
+        vec![server_config("settings", "Settings Server", &dir)],
+    );
+    let mut harness = harness(app);
+
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+
+    // Drawing the tab must not invent property keys the user never touched.
+    let draft_props = &harness.state().server_ui.get("settings").unwrap().props;
+    assert_eq!(
+        draft_props.get_or("gamemode", ""),
+        "",
+        "rendering settings must not add a gamemode key"
+    );
+    assert_eq!(
+        draft_props.get_or("difficulty", ""),
+        "",
+        "rendering settings must not add a difficulty key"
+    );
+
+    harness
+        .get_by_label("MOTD")
+        .type_text("Edited through the UI");
+    harness.get_by_label("Hardcore").click();
+    harness.get_by_label("Command blocks").click();
+    harness.run_steps(2);
+    harness.get_by_label("Save properties").click();
+    harness.run_steps(2);
+
+    // Toasts are shown in the header and must not cover any action button.
+    let toast = bounds(&harness, "server.properties saved.");
+    let start = bounds(&harness, "Start server");
+    assert!(toast.3 <= 60.0, "toasts belong in the header: {toast:?}");
+    let overlaps = toast.0 < start.2 && toast.2 > start.0 && toast.1 < start.3 && toast.3 > start.1;
+    assert!(
+        !overlaps,
+        "toast {toast:?} overlaps the Start button {start:?}"
+    );
+
+    let saved = Properties::load(&dir);
+    assert!(
+        saved.get_or("motd", "").contains("Edited through the UI"),
+        "MOTD should be written to server.properties, got {:?}",
+        saved.get_or("motd", "")
+    );
+    assert!(
+        fs::read_to_string(dir.join("server.properties"))
+            .unwrap()
+            .contains("# test server"),
+        "saving should preserve comments in server.properties"
+    );
+    assert!(
+        saved.get_bool("hardcore", false),
+        "the Hardcore toggle should be saved"
+    );
+    assert!(
+        saved.get_bool("enable-command-block", false),
+        "the Command blocks toggle should be saved"
+    );
+
+    // Delete/remove confirmation.
+    harness.get_by_label("Delete or remove server…").click();
+    harness.run_steps(2);
+    assert!(harness.state().show_remove.is_some());
+    assert_inside(
+        "delete dialog",
+        "dialog title",
+        bounds(&harness, "Delete server"),
+        screen(),
+    );
+    snapshot(&mut harness, "10-remove-server-dialog");
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+    assert!(harness.state().show_remove.is_none());
+    assert_eq!(
+        harness.state().cfg.servers.len(),
+        1,
+        "cancel keeps the server"
+    );
+
+    // EULA prompt: pressing Start without eula.txt.
+    fs::remove_file(dir.join("eula.txt")).unwrap();
+    harness.get_by_label("Console").click();
+    harness.run_steps(1);
+    harness.get_by_label("Start server").click();
+    harness.run_steps(2);
+    assert!(
+        harness.state().eula_prompt.is_some(),
+        "starting without an accepted EULA should prompt"
+    );
+    let eula_image = snapshot(&mut harness, "11-eula-dialog");
+    let link = bounds(&harness, "Read the Minecraft EULA");
+    assert!(
+        accent_pixels(&eula_image, link) > 20,
+        "the EULA link should be drawn in the accent colour"
+    );
+    let accept = bounds(&harness, "Accept and start");
+    let disabled_fill = pixel_at(&eula_image, accept.0 + 12.0, (accept.1 + accept.3) / 2.0);
+    assert!(
+        disabled_fill[1] < 120,
+        "the disabled Accept button must not look enabled: {disabled_fill:?}"
+    );
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+    assert!(harness.state().eula_prompt.is_none());
+    assert!(
+        !harness.state().status_of("settings").is_active(),
+        "cancelling the EULA must not start the server"
+    );
+    assert!(
+        !dir.join("eula.txt").exists(),
+        "cancelling the EULA must not write eula.txt"
+    );
+
+    // Now accept it: the prompt's checkbox and button must write eula.txt and
+    // hand over to the start path (which stops for the missing Java runtime).
+    harness.get_by_label("Start server").click();
+    harness.run_steps(2);
+    assert!(harness.state().eula_prompt.is_some());
+    harness
+        .get_by_label("I have read and accept the Minecraft End User License Agreement")
+        .click();
+    harness.run_steps(2);
+    assert!(harness.state().eula_agree, "the checkbox should be checked");
+    let enabled_image = render(&mut harness);
+    let enabled_fill = pixel_at(&enabled_image, accept.0 + 12.0, (accept.1 + accept.3) / 2.0);
+    assert!(
+        enabled_fill[1] > 150,
+        "the enabled Accept button should be accent-coloured: {enabled_fill:?}"
+    );
+    harness.get_by_label("Accept and start").click();
+    harness.run_steps(3);
+    assert!(
+        harness.state().eula_prompt.is_none(),
+        "accepting should close the prompt"
+    );
+    assert!(
+        minecraft::eula_accepted(&dir),
+        "accepting should write eula=true to eula.txt"
+    );
+    assert!(
+        !harness.state().status_of("settings").is_active(),
+        "a placeholder jar without Java must not come online"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|t| t.text.contains("No Java runtime found")),
+        "accepting should hand over to the start path, which reports the missing Java: {:?}",
+        harness
+            .state()
+            .toasts
+            .iter()
+            .map(|t| &t.text)
+            .collect::<Vec<_>>()
+    );
+
+    // Save runtime commits the draft: auto-restart and JVM args reach config.json.
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    harness
+        .get_by_label("Restart automatically after a crash")
+        .click();
+    replace_text(&mut harness, "JVM arguments", "-XX:+UseSerialGC");
+    harness.run_steps(2);
+    harness.get_by_label("Save runtime").click();
+    harness.run_steps(2);
+    let stored = AppConfig::load();
+    let saved = stored.find("settings").expect("server in config.json");
+    assert!(
+        saved.auto_restart,
+        "Save runtime should persist the auto-restart toggle"
+    );
+    assert_eq!(saved.jvm_args, "-XX:+UseSerialGC");
+    let draft = harness
+        .state()
+        .server_ui
+        .get("settings")
+        .and_then(|u| u.draft.clone())
+        .expect("settings keeps a draft");
+    assert_eq!(
+        draft.jvm_args, "-XX:+UseSerialGC",
+        "the saved draft should match what was typed"
+    );
+}
+
+#[test]
+fn dialogs_fit_the_minimum_window() {
+    let _guard = serial();
+    let _scratch = scratch();
+    const MIN: (f32, f32) = (1020.0, 640.0);
+    let area = (0.0, 0.0, MIN.0, MIN.1);
+
+    // The delete dialog renders the absolute server folder, so this snapshot
+    // cannot use the per-process UI root. A fixed neutral path keeps the
+    // baseline deterministic and free of the build user's profile name.
+    let dir = PathBuf::from(r"C:\Crafthost-tests\crafthost-ui-dialogs-min");
+    let _stable = Scratch(dir.clone());
+    prepare_server_dir(&dir);
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("dialogs-min", "Tiny Window", &dir)],
+    );
+    app.version_list = vec![VersionEntry {
+        id: "1.21.4".to_string(),
+        kind: "release".to_string(),
+        url: String::new(),
+    }];
+    app.releases = vec!["1.21.4".to_string()];
+    let mut harness = harness_sized(app, egui::vec2(MIN.0, MIN.1));
+
+    // New-server dialog.
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    for label in ["New Minecraft server", "Create server", "Cancel"] {
+        assert_inside(
+            "new server at minimum size",
+            label,
+            bounds(&harness, label),
+            area,
+        );
+    }
+    snapshot_sized(
+        &mut harness,
+        "20-new-server-dialog-min",
+        MIN.0 as u32,
+        MIN.1 as u32,
+    );
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+
+    // Remove-server dialog.
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    harness.get_by_label("Delete or remove server…").click();
+    harness.run_steps(2);
+    for label in [
+        "Delete server",
+        "Delete server and files",
+        "Remove from app, keep files",
+        "Cancel",
+    ] {
+        assert_inside(
+            "remove dialog at minimum size",
+            label,
+            bounds(&harness, label),
+            area,
+        );
+    }
+    snapshot_sized(
+        &mut harness,
+        "21-remove-dialog-min",
+        MIN.0 as u32,
+        MIN.1 as u32,
+    );
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+
+    // EULA dialog.
+    fs::remove_file(dir.join("eula.txt")).unwrap();
+    harness.get_by_label("Console").click();
+    harness.run_steps(1);
+    harness.get_by_label("Start server").click();
+    harness.run_steps(2);
+    for label in ["Minecraft EULA", "Accept and start", "Cancel"] {
+        assert_inside(
+            "EULA dialog at minimum size",
+            label,
+            bounds(&harness, label),
+            area,
+        );
+    }
+    snapshot_sized(
+        &mut harness,
+        "22-eula-dialog-min",
+        MIN.0 as u32,
+        MIN.1 as u32,
+    );
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+
+    // Restore and delete-backup dialogs (with a real backup in place).
+    harness.get_by_label("Backups").click();
+    harness.run_steps(2);
+    harness.get_by_label("Create backup").click();
+    wait_for_jobs(&mut harness, 30_000);
+    harness.get_by_label("Restore").click();
+    harness.run_steps(2);
+    for label in ["Restore backup", "Restore now", "Cancel"] {
+        assert_inside(
+            "restore dialog at minimum size",
+            label,
+            bounds(&harness, label),
+            area,
+        );
+    }
+    snapshot_sized(
+        &mut harness,
+        "23-restore-dialog-min",
+        MIN.0 as u32,
+        MIN.1 as u32,
+    );
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+
+    harness.get_by_label("Delete").click();
+    harness.run_steps(2);
+    for label in ["Delete backup", "Cancel"] {
+        assert_inside(
+            "delete dialog at minimum size",
+            label,
+            bounds(&harness, label),
+            area,
+        );
+    }
+    let confirm = harness
+        .get_all_by_label("Delete")
+        .last()
+        .expect("confirm button");
+    let rect = confirm.raw_bounds().expect("confirm button bounds");
+    assert_inside(
+        "delete dialog at minimum size",
+        "Delete",
+        (
+            rect.x0 as f32,
+            rect.y0 as f32,
+            rect.x1 as f32,
+            rect.y1 as f32,
+        ),
+        area,
+    );
+    snapshot_sized(
+        &mut harness,
+        "24-delete-dialog-min",
+        MIN.0 as u32,
+        MIN.1 as u32,
+    );
+    harness.get_all_by_label("Cancel").last().unwrap().click();
+    harness.run_steps(2);
+}
+
+#[test]
+fn setup_dialogs_fit_the_minimum_window() {
+    let _guard = serial();
+    let _scratch = scratch();
+    const MIN: (f32, f32) = (1020.0, 640.0);
+    let area = (0.0, 0.0, MIN.0, MIN.1);
+
+    let dir = server_dir("setup-min");
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config("setup-min", "Setup Min", &dir)]);
+    app.open_migration("setup-min");
+    let mut harness = harness_sized(app, egui::vec2(MIN.0, MIN.1));
+
+    for label in ["Migrate server", "Migrate now", "Cancel"] {
+        assert_inside(
+            "migration dialog at minimum size",
+            label,
+            bounds(&harness, label),
+            area,
+        );
+    }
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+
+    harness.state_mut().open_presets("setup-min");
+    harness.run_steps(2);
+    for label in ["Apply SMP", "Apply Hardcore", "Close"] {
+        assert_inside(
+            "presets dialog at minimum size",
+            label,
+            bounds(&harness, label),
+            area,
+        );
+    }
+    harness.get_by_label("Close").click();
+    harness.run_steps(2);
+
+    harness.state_mut().open_multiworld("setup-min");
+    harness.run_steps(2);
+    for label in ["Multiworld setup", "Set up worlds", "Cancel"] {
+        assert_inside(
+            "multiworld dialog at minimum size",
+            label,
+            bounds(&harness, label),
+            area,
+        );
+    }
+}
+
+#[test]
+fn multiworld_failure_rows_fit_the_minimum_window() {
+    let _guard = serial();
+    let _scratch = scratch();
+    const MIN: (f32, f32) = (1020.0, 640.0);
+    let area = (0.0, 0.0, MIN.0, MIN.1);
+    let dir = server_dir("setup-failures");
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("setup-failures", "Setup Failures", &dir)],
+    );
+    app.tab = Tab::Settings;
+    app.server_ui
+        .get_mut("setup-failures")
+        .expect("server ui")
+        .world_commands = vec![
+        WorldCommand {
+            world: "pvp".to_string(),
+            command: "mv create pvp normal".to_string(),
+            state: WorldCommandState::Failed(
+                "the /mv command was not recognized; check that Multiverse-Core loaded".to_string(),
+            ),
+            send_at: 0.0,
+            sent_at: None,
+            after_seq: 0,
+            capture_id: None,
+        },
+        WorldCommand {
+            world: "creative".to_string(),
+            command: "mv create creative normal".to_string(),
+            state: WorldCommandState::Failed(
+                "no response from Multiverse after 5 minutes".to_string(),
+            ),
+            send_at: 0.0,
+            sent_at: None,
+            after_seq: 0,
+            capture_id: None,
+        },
+    ];
+    let mut harness = harness_sized(app, egui::vec2(MIN.0, MIN.1));
+    harness.run_steps(2);
+    for label in [
+        "Multiworld failed: pvp (the /mv command was not recognized; check that Multiverse-Core loaded).",
+        "Multiworld failed: creative (no response from Multiverse after 5 minutes).",
+        "Retry failed",
+    ] {
+        assert_inside(
+            "multiworld failure row at minimum size",
+            label,
+            bounds(&harness, label),
+            area,
+        );
+    }
+}
+
+#[test]
+fn backup_and_restore_through_ui() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("backups");
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, vec![server_config("backups", "Backup Server", &dir)]);
+    let mut harness = harness(app);
+
+    harness.get_by_label("Backups").click();
+    harness.run_steps(2);
+
+    harness.get_by_label("Create backup").click();
+    wait_for_jobs(&mut harness, 30_000);
+    let count = harness
+        .state()
+        .server_ui
+        .get("backups")
+        .map(|u| u.backups.len())
+        .unwrap_or(0);
+    assert_eq!(count, 1, "one backup should be listed after creating it");
+    assert_inside(
+        "backups",
+        "backup row",
+        bounds(&harness, "Restore"),
+        (272.0, 0.0, WIDTH, HEIGHT),
+    );
+    snapshot(&mut harness, "12-backups-list");
+
+    fs::write(dir.join("world/level.dat"), b"changed level").unwrap();
+    fs::write(dir.join("world/region/r.9.9.mca"), b"stale chunk").unwrap();
+    harness.get_by_label("Restore").click();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .state()
+            .server_ui
+            .get("backups")
+            .and_then(|u| u.confirm_restore.clone())
+            .is_some(),
+        "Restore should open the confirmation dialog"
+    );
+    snapshot(&mut harness, "13-restore-dialog");
+
+    harness.get_by_label("Restore now").click();
+    wait_for_jobs(&mut harness, 30_000);
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| !toast.error && toast.text.starts_with("Restored world from backup-")),
+        "restore completion should name the world and archive: {:?}",
+        harness
+            .state()
+            .toasts
+            .iter()
+            .map(|toast| toast.text.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        fs::read(dir.join("world/level.dat")).unwrap(),
+        b"original level",
+        "restoring should put the backed-up world back"
+    );
+    assert!(
+        !dir.join("world/region/r.9.9.mca").exists(),
+        "restoring should replace the whole world folder"
+    );
+    assert!(
+        harness
+            .state()
+            .server_ui
+            .get("backups")
+            .and_then(|u| u.confirm_restore.clone())
+            .is_none(),
+        "the restore dialog should close"
+    );
+
+    harness.get_by_label("Delete").click();
+    harness.run_steps(2);
+    snapshot(&mut harness, "14-delete-backup-dialog");
+    harness
+        .get_all_by_label("Delete")
+        .last()
+        .expect("confirm button in the dialog")
+        .click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness
+            .state()
+            .server_ui
+            .get("backups")
+            .map(|u| u.backups.len())
+            .unwrap_or(0),
+        0,
+        "confirming should delete the backup"
+    );
+    snapshot(&mut harness, "15-backups-empty-after-delete");
+}
+
+#[test]
+fn automatic_backup_policy_saves_runs_and_prunes() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("automatic-backups");
+    let backup_dir = crafthost::backup::backups_dir(&dir);
+    fs::create_dir_all(&backup_dir).unwrap();
+    for stamp in [
+        "20200101-000000",
+        "20200102-000000",
+        "20200103-000000",
+        "20200104-000000",
+        "20200105-000000",
+    ] {
+        fs::write(backup_dir.join(format!("auto-backup-{stamp}.zip")), b"old").unwrap();
+    }
+    let manual = backup_dir.join("backup-20200101-000000.zip");
+    fs::write(&manual, b"manual").unwrap();
+
+    let ctx = egui::Context::default();
+    let app = make_app(
+        &ctx,
+        vec![server_config(
+            "automatic-backups",
+            "Automatic Backups",
+            &dir,
+        )],
+    );
+    let mut harness = harness(app);
+    // Opening Settings first creates a draft snapshot. Changing the policy from
+    // the Backups tab and then saving/starting must not restore that old value.
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    harness.get_by_label("Backups").click();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_role_and_label(egui::accesskit::Role::ComboBox, "Automatic backups")
+            .is_some(),
+        "automatic backups must expose a labeled interval control"
+    );
+
+    // Change the real control, not just the config behind it.
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Automatic backups")
+        .click();
+    harness.run_steps(2);
+    harness.get_by_label("Every 15 minutes").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness
+            .state()
+            .cfg
+            .schedules("automatic-backups")
+            .backup
+            .interval_minutes,
+        15
+    );
+    assert_eq!(
+        AppConfig::load()
+            .schedules("automatic-backups")
+            .backup
+            .interval_minutes,
+        15,
+        "the automatic-backup policy must be persisted"
+    );
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Keep automatic backups")
+        .click();
+    harness.run_steps(2);
+    harness.get_by_label("2 backups").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness
+            .state()
+            .cfg
+            .schedules("automatic-backups")
+            .backup
+            .retention,
+        2
+    );
+    assert_eq!(
+        AppConfig::load()
+            .schedules("automatic-backups")
+            .backup
+            .retention,
+        2,
+        "the retention control must be persisted"
+    );
+
+    // Saving the older Settings draft must preserve the newer backup policy.
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    harness.get_by_label("Save runtime").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness
+            .state()
+            .cfg
+            .schedules("automatic-backups")
+            .backup
+            .interval_minutes,
+        15,
+        "Save runtime must not revert the Backups-tab policy"
+    );
+    assert_eq!(
+        harness
+            .state()
+            .cfg
+            .schedules("automatic-backups")
+            .backup
+            .retention,
+        2
+    );
+    assert_eq!(
+        AppConfig::load()
+            .schedules("automatic-backups")
+            .backup
+            .interval_minutes,
+        15,
+        "the saved config must keep the new policy"
+    );
+    assert_eq!(
+        AppConfig::load()
+            .schedules("automatic-backups")
+            .backup
+            .retention,
+        2
+    );
+    harness.get_by_label("Backups").click();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label(
+                "waiting for the server to be Running. Manual and pre-migration archives are never removed.",
+            )
+            .is_some(),
+        "an interval on a stopped server must wait for Running"
+    );
+    assert!(
+        harness
+            .state()
+            .cfg
+            .schedules("automatic-backups")
+            .backup
+            .next_run
+            .is_none(),
+        "a stopped server must not have a due automatic backup"
+    );
+
+    let runtime = harness.state_mut().runtime("automatic-backups");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    harness.run_steps(2);
+    let naturally_scheduled = harness
+        .state()
+        .cfg
+        .schedules("automatic-backups")
+        .backup
+        .next_run
+        .expect("a Running server should arm the interval timer");
+    assert!(
+        naturally_scheduled > harness.state().schedule_now,
+        "the first automatic run must wait for the interval"
+    );
+    assert!(
+        harness.state().jobs.is_empty(),
+        "arming the timer must not create a backup immediately"
+    );
+
+    // Fake clock: move exactly to the persisted due second and prove one run.
+    harness.state_mut().schedule_clock_fixed = true;
+    harness.state_mut().schedule_now = naturally_scheduled;
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 30_000);
+
+    let backups = crafthost::backup::list(&dir);
+    let automatic: Vec<_> = backups.iter().filter(|backup| backup.automatic).collect();
+    assert_eq!(
+        automatic.len(),
+        2,
+        "the new backup plus the newest old automatic archive should remain"
+    );
+    assert!(
+        backups
+            .iter()
+            .any(|backup| backup.name == "backup-20200101-000000.zip"),
+        "automatic retention must not delete manual backups"
+    );
+    for old in ["20200101-000000", "20200104-000000"] {
+        assert!(
+            !backup_dir.join(format!("auto-backup-{old}.zip")).exists(),
+            "archives beyond the configured keep count should be pruned"
+        );
+    }
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| !toast.error && toast.text.contains("Automatic backup saved")),
+        "the automatic run should report its result"
+    );
+    let next = harness
+        .state()
+        .cfg
+        .schedules("automatic-backups")
+        .backup
+        .next_run
+        .expect("the next automatic backup must be scheduled");
+    assert!(
+        next > harness.state().schedule_now,
+        "the next run must be in the future, not a busy loop"
+    );
+    let last = AppConfig::load()
+        .schedules("automatic-backups")
+        .backup
+        .last_run
+        .expect("the automatic run outcome must be persisted");
+    assert_eq!(last.outcome, crafthost::schedule::RunOutcome::Success);
+
+    let mut restored = App::with_config(&egui::Context::default(), AppConfig::load());
+    restored.schedule_clock_fixed = true;
+    restored.schedule_now = next - 1;
+    restored.tick(&egui::Context::default());
+    let restored_policy = restored.cfg.schedules("automatic-backups").backup;
+    assert_eq!(restored_policy.interval_minutes, 15);
+    assert_eq!(restored_policy.retention, 2);
+    assert_eq!(
+        restored_policy.next_run,
+        Some(next),
+        "a future next run must survive reconstruction and a stopped tick"
+    );
+    assert_eq!(
+        restored_policy.last_run.as_ref().map(|run| run.outcome),
+        Some(crafthost::schedule::RunOutcome::Success),
+        "interval, retention, next run and outcome must survive app reconstruction"
+    );
+    restored.schedule_now = next + 1;
+    restored.tick(&egui::Context::default());
+    assert_eq!(
+        restored.cfg.schedules("automatic-backups").backup.next_run,
+        None,
+        "a due time missed while stopped must clear instead of catching up"
+    );
+
+    // A short stop keeps a still-future timer. Starting and stopping are not
+    // backup-ready states, so once the due time is missed the timer is cleared
+    // and a later Running transition arms fresh instead of catching up.
+    let runtime = harness.state_mut().runtime("automatic-backups");
+    runtime.shared.lock().status = Status::Starting;
+    runtime.cache.status = Status::Starting;
+    harness.state_mut().schedule_now = next - 1;
+    harness.run_steps(2);
+    assert_eq!(
+        harness
+            .state()
+            .cfg
+            .schedules("automatic-backups")
+            .backup
+            .next_run,
+        Some(next),
+        "a short stop must preserve the future timer"
+    );
+    for status in [Status::Starting, Status::Stopped] {
+        harness.state_mut().schedule_now = next + 1;
+        let runtime = harness.state_mut().runtime("automatic-backups");
+        runtime.shared.lock().status = status;
+        runtime.cache.status = status;
+        harness.run_steps(2);
+        assert!(
+            harness
+                .state()
+                .cfg
+                .schedules("automatic-backups")
+                .backup
+                .next_run
+                .is_none(),
+            "{status:?} must clear a timer whose due time was missed"
+        );
+    }
+    let runtime = harness.state_mut().runtime("automatic-backups");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    harness.run_steps(2);
+    let rescheduled = harness
+        .state()
+        .cfg
+        .schedules("automatic-backups")
+        .backup
+        .next_run
+        .expect("Running must schedule a fresh backup after a stop");
+    assert!(rescheduled > harness.state().schedule_now);
+}
+
+#[test]
+fn delete_server_removes_files_backups_tunnel_jobs_and_config() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "delete-everything";
+    let dir = server_dir(id);
+    fs::create_dir_all(dir.join("logs")).unwrap();
+    fs::write(dir.join("logs/latest.log"), b"delete me").unwrap();
+    fs::create_dir_all(dir.join("plugins")).unwrap();
+    fs::write(dir.join("plugins/example.jar"), b"jar").unwrap();
+    fs::create_dir_all(dir.join("backups")).unwrap();
+    fs::write(dir.join("backups/backup.zip"), b"inside").unwrap();
+    let external = backup::external_backups_dir(id).expect("safe server id");
+    fs::create_dir_all(&external).unwrap();
+    fs::write(external.join("auto-backup.zip"), b"outside").unwrap();
+
+    let java = ui_root().join("delete-java/bin/java.exe");
+    fs::create_dir_all(java.parent().unwrap()).unwrap();
+    fs::write(&java, b"fake java").unwrap();
+    let mut cfg = server_config(id, "Delete Everything", &dir);
+    cfg.firewall_java_paths = vec![r"C:\Old Java\bin\java.exe".to_string()];
+    cfg.java_path = java.to_string_lossy().to_string();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    let firewall_calls = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let recorded = firewall_calls.clone();
+    app.firewall_remover = Arc::new(move |path| {
+        recorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(path.to_path_buf());
+        Ok(())
+    });
+    let mut schedules = ServerSchedules::default();
+    schedules.backup.interval_minutes = 30;
+    app.set_schedules(id, schedules);
+    app.jobs.push(running_job(
+        Some(id),
+        Some(&dir),
+        JobKind::Migration {
+            server_id: id.to_string(),
+            version: "1.21.4".to_string(),
+            software: "Paper".to_string(),
+            jar: "server.jar".to_string(),
+        },
+    ));
+    // A background worker must finish before hard delete may touch its
+    // folder; finished job bookkeeping is still removed here.
+    app.jobs.last_mut().unwrap().finished = true;
+
+    // Attach a real fake tunnel child, then delete while it is live. Its
+    // Stop path must close the child before the folder disappears.
+    let tunnel_pid = Arc::new(Mutex::new(None));
+    let tunnel_pid_slot = tunnel_pid.clone();
+    let launcher: tunnel::Launcher = Arc::new(move |_port| {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let child = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "Write-Output 'tcp://fake.a.pinggy.link:45678'; Start-Sleep -Seconds 30",
+                ])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|error| error.to_string())?;
+            *tunnel_pid_slot.lock().unwrap() = Some(child.id());
+            Ok(child)
+        }
+        #[cfg(not(windows))]
+        {
+            let child = std::process::Command::new("sh")
+                .args(["-c", "echo tcp://fake.a.pinggy.link:45678; sleep 30"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|error| error.to_string())?;
+            *tunnel_pid_slot.lock().unwrap() = Some(child.id());
+            Ok(child)
+        }
+    });
+    app.tunnels.insert(
+        id.to_string(),
+        tunnel::Tunnel::start(25565, &launcher).expect("fake tunnel starts"),
+    );
+
+    let mut harness = harness(app);
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    harness.get_by_label("Delete or remove server…").click();
+    harness.run_steps(2);
+    assert_inside(
+        "delete dialog",
+        "dialog title",
+        bounds(&harness, "Delete server"),
+        screen(),
+    );
+    harness.get_by_label("Delete server and files").click();
+    harness.run_steps(2);
+
+    assert!(!dir.exists(), "the server folder must be gone");
+    assert!(
+        !external.exists(),
+        "the external backup folder for this server must be gone"
+    );
+    let saved = AppConfig::load();
+    assert!(saved.servers.is_empty(), "the config entry must be gone");
+    assert_eq!(saved.schedules(id).backup.interval_minutes, 0);
+    assert!(saved.schedules(id).backup.next_run.is_none());
+    let state = harness.state();
+    assert!(state.jobs.is_empty(), "pending jobs must be gone");
+    assert!(state.tunnels.is_empty(), "the tunnel must be gone");
+    assert!(state.server_ui.is_empty());
+    assert!(state.selected.is_none());
+    assert_eq!(
+        *firewall_calls.lock().unwrap(),
+        vec![PathBuf::from(r"C:\Old Java\bin\java.exe"), java.clone()],
+        "both the rule history and the current runtime must be removed"
+    );
+    assert!(
+        state
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Deleted \"Delete Everything\"")),
+        "the delete result should be visible"
+    );
+    let tunnel_pid = tunnel_pid.lock().unwrap().expect("tunnel child pid");
+    assert!(!pid_alive(tunnel_pid), "the tunnel child must not survive");
+
+    // Nothing may reappear when the app is rebuilt from disk.
+    let reloaded = App::with_config(&ctx, AppConfig::load());
+    assert!(reloaded.cfg.find(id).is_none());
+    assert!(!dir.exists());
+}
+
+#[test]
+fn delete_cancels_and_awaits_real_folder_workers() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "delete-busy-job";
+    let dir = server_dir(id);
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Busy Job", &dir)]);
+
+    // One worker honours cancellation and writes one last marker before it
+    // exits. The other ignores cancellation for a while, emulating a backup or
+    // restore that must finish its current atomic step. Delete must join both
+    // before it removes the folder.
+    let cancellable = Arc::new(AtomicBool::new(false));
+    let cancellable_finished = Arc::new(AtomicBool::new(false));
+    let cancellable_started = Arc::new(AtomicBool::new(false));
+    let cancellable_dir = dir.clone();
+    let cancellable_cancel = cancellable.clone();
+    let cancellable_done = cancellable_finished.clone();
+    let cancellable_seen = cancellable_started.clone();
+    let cancellable_worker = std::thread::spawn(move || {
+        cancellable_seen.store(true, Ordering::SeqCst);
+        while !cancellable_cancel.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        fs::write(cancellable_dir.join("late-cancellable.txt"), b"late").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        cancellable_done.store(true, Ordering::SeqCst);
+    });
+    while !cancellable_started.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut cancellable_job = running_job(
+        Some(id),
+        Some(&dir),
+        JobKind::InstallFile {
+            server_id: id.to_string(),
+            relative: PathBuf::from("late-cancellable.txt"),
+            source: PathBuf::from("unused"),
+        },
+    );
+    cancellable_job.cancel = cancellable.clone();
+    cancellable_job.worker = Some(cancellable_worker);
+    app.jobs.push(cancellable_job);
+
+    let blocking_finished = Arc::new(AtomicBool::new(false));
+    let blocking_started = Arc::new(AtomicBool::new(false));
+    let blocking_dir = dir.clone();
+    let blocking_done = blocking_finished.clone();
+    let blocking_seen = blocking_started.clone();
+    let blocking_worker = std::thread::spawn(move || {
+        blocking_seen.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(120));
+        fs::write(blocking_dir.join("late-blocking.txt"), b"late").unwrap();
+        blocking_done.store(true, Ordering::SeqCst);
+    });
+    while !blocking_started.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut blocking_job = running_job(
+        Some(id),
+        Some(&dir),
+        JobKind::Migration {
+            server_id: id.to_string(),
+            version: "1.21.4".to_string(),
+            software: "Paper".to_string(),
+            jar: "server.jar".to_string(),
+        },
+    );
+    blocking_job.worker = Some(blocking_worker);
+    app.jobs.push(blocking_job);
+
+    let delete_started = Instant::now();
+    app.delete_server(id, false).expect("hard delete succeeds");
+    let delete_elapsed = delete_started.elapsed();
+
+    assert!(
+        delete_elapsed >= Duration::from_millis(80),
+        "delete must wait for the non-cancellable worker, took {delete_elapsed:?}"
+    );
+    assert!(cancellable.load(Ordering::SeqCst));
+    assert!(cancellable_finished.load(Ordering::SeqCst));
+    assert!(blocking_finished.load(Ordering::SeqCst));
+    assert!(app.cfg.find(id).is_none());
+    assert!(app.jobs.is_empty(), "all matching jobs must be removed");
+    assert!(!dir.exists(), "the server folder must be gone");
+
+    // A worker that was not joined could recreate the folder after deletion.
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!dir.exists(), "no worker may recreate the deleted folder");
+    assert!(AppConfig::load().find(id).is_none());
+}
+
+#[test]
+fn a_spawned_cancellable_folder_job_is_cancelled_and_joined() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "delete-spawned-job";
+    let dir = server_dir(id);
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Spawned Job", &dir)]);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(AtomicBool::new(false));
+    let worker_cancel = cancel.clone();
+    let worker_started = started.clone();
+    let worker_finished = finished.clone();
+    let worker_dir = dir.clone();
+    app.spawn_job(
+        "Spawned folder worker",
+        Some(id.to_string()),
+        Some(dir.clone()),
+        JobKind::ServerDownload {
+            server_id: id.to_string(),
+            version: "1.21.4".to_string(),
+            software: "Vanilla".to_string(),
+            initial: false,
+            cancel: Some(cancel.clone()),
+            created_dir: false,
+            geyser_port: None,
+        },
+        Box::new(move |_| {
+            worker_started.store(true, Ordering::SeqCst);
+            while !worker_cancel.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // Give delete time to remove the folder if it failed to join us.
+            std::thread::sleep(Duration::from_millis(30));
+            fs::write(worker_dir.join("spawned-late.txt"), b"late").unwrap();
+            worker_finished.store(true, Ordering::SeqCst);
+            Ok(())
+        }),
+    );
+    while !started.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    app.delete_server(id, false).expect("hard delete succeeds");
+
+    assert!(cancel.load(Ordering::SeqCst));
+    assert!(finished.load(Ordering::SeqCst));
+    assert!(app.cfg.find(id).is_none());
+    assert!(app.jobs.is_empty());
+    assert!(!dir.exists());
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        !dir.exists(),
+        "the spawned worker must not recreate the folder"
+    );
+}
+
+#[test]
+fn a_failed_config_save_leaves_the_server_and_folder_untouched() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "delete-save-failure";
+    let dir = server_dir(id);
+    let java = ui_root().join("save-failure-java/bin/java.exe");
+    fs::create_dir_all(java.parent().unwrap()).unwrap();
+    fs::write(&java, b"fake java").unwrap();
+    let ctx = egui::Context::default();
+    let mut config = server_config(id, "Save Failure", &dir);
+    config.java_path = java.to_string_lossy().to_string();
+    let mut app = make_app(&ctx, vec![config]);
+    let removed = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let recorded = removed.clone();
+    app.firewall_remover = Arc::new(move |path| {
+        recorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(path.to_path_buf());
+        Ok(())
+    });
+
+    let config = config_path();
+    let _ = fs::remove_file(&config);
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::create_dir(&config).unwrap();
+
+    let error = app.delete_server(id, false).unwrap_err();
+    assert!(error.contains("could not save"), "{error}");
+    assert!(dir.join("world/level.dat").is_file(), "files must survive");
+    assert!(
+        app.cfg.find(id).is_some(),
+        "the in-memory entry is rolled back"
+    );
+    assert!(
+        removed.lock().unwrap().is_empty(),
+        "the firewall rule must not be removed when the config save fails"
+    );
+
+    let _ = fs::remove_dir(&config);
+}
+
+#[test]
+fn deleting_one_server_keeps_a_shared_java_firewall_rule() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let java = ui_root().join("shared-java/bin/java.exe");
+    fs::create_dir_all(java.parent().unwrap()).unwrap();
+    fs::write(&java, b"fake java").unwrap();
+
+    let first_dir = server_dir("shared-java-first");
+    let second_dir = server_dir("shared-java-second");
+    let mut first = server_config("shared-java-first", "First", &first_dir);
+    first.java_path = java.to_string_lossy().to_string();
+    let mut second = server_config("shared-java-second", "Second", &second_dir);
+    second.java_path = first.java_path.clone();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![first, second]);
+    let firewall_calls = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let recorded = firewall_calls.clone();
+    app.firewall_remover = Arc::new(move |path| {
+        recorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(path.to_path_buf());
+        Ok(())
+    });
+
+    app.delete_server("shared-java-first", false)
+        .expect("first server delete");
+    assert!(!first_dir.exists());
+    assert!(
+        firewall_calls.lock().unwrap().is_empty(),
+        "the shared Java rule is still needed by the second server"
+    );
+    assert!(app.cfg.find("shared-java-second").is_some());
+
+    app.delete_server("shared-java-second", false)
+        .expect("second server delete");
+    assert!(!second_dir.exists());
+    assert_eq!(
+        *firewall_calls.lock().unwrap(),
+        vec![java.clone()],
+        "only the last server using that Java may remove its rule"
+    );
+}
+
+#[test]
+fn soft_remove_keeps_the_folder_backups_and_firewall_rule() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "soft-remove";
+    let dir = server_dir(id);
+    let external = backup::external_backups_dir(id).expect("safe server id");
+    fs::create_dir_all(&external).unwrap();
+    fs::write(external.join("keep.zip"), b"keep").unwrap();
+    let java = ui_root().join("soft-java/bin/java.exe");
+    fs::create_dir_all(java.parent().unwrap()).unwrap();
+    fs::write(&java, b"fake java").unwrap();
+    let mut cfg = server_config(id, "Soft Remove", &dir);
+    cfg.java_path = java.to_string_lossy().to_string();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    let firewall_calls = Arc::new(Mutex::new(0usize));
+    let recorded = firewall_calls.clone();
+    app.firewall_remover = Arc::new(move |_| {
+        *recorded.lock().unwrap() += 1;
+        Ok(())
+    });
+
+    let mut harness = harness(app);
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    harness.get_by_label("Delete or remove server…").click();
+    harness.run_steps(2);
+    harness.get_by_label("Remove from app, keep files").click();
+    harness.run_steps(2);
+
+    assert!(dir.join("world/level.dat").is_file(), "files must stay");
+    assert!(dir.join("server.jar").is_file());
+    assert!(external.join("keep.zip").is_file());
+    assert_eq!(*firewall_calls.lock().unwrap(), 0);
+    assert!(AppConfig::load().find(id).is_none());
+    assert!(harness.state().cfg.find(id).is_none());
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("left untouched")),
+        "the soft path should say the files were kept"
+    );
+}
+
+#[test]
+fn deleting_a_running_server_force_kills_the_process() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "delete-running";
+    let dir = server_dir(id);
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Delete Running", &dir)]);
+    let runtime = app.runtime(id);
+    #[cfg(windows)]
+    let child = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .expect("fake java process")
+    };
+    #[cfg(not(windows))]
+    let child = std::process::Command::new("sh")
+        .args(["-c", "sleep 30"])
+        .spawn()
+        .expect("fake java process");
+    let pid = child.id();
+    {
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.child = Some(child);
+        // No console: Stop reports Failed, so delete takes the force path
+        // immediately instead of waiting out the graceful deadline.
+        inner.stdin = None;
+    }
+    runtime.cache.status = Status::Running;
+    assert!(pid_alive(pid));
+    let kill_probe = runtime.shared.clone();
+
+    let outcome = app.delete_server(id, false).expect("hard delete succeeds");
+    assert!(
+        kill_probe.kill_count() > 0,
+        "the no-console path must take the force-kill branch"
+    );
+    assert!(outcome.warnings.is_empty());
+    assert!(!pid_alive(pid), "the fake Java process must be gone");
+    assert!(!dir.exists());
+    assert!(app.cfg.find(id).is_none());
+}
+
+#[test]
+fn deleting_a_running_server_uses_the_graceful_stop_path() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "delete-graceful";
+    let dir = server_dir(id);
+    let marker = ui_root().join("graceful-stop-marker.txt");
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Delete Graceful", &dir)]);
+    app.delete_grace = Duration::from_secs(3);
+
+    let runtime = app.runtime(id);
+    #[cfg(windows)]
+    let mut child = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "$line = [Console]::In.ReadLine(); if ($line -eq 'stop') { Set-Content -Path $env:CRAFTHOST_GRACEFUL_MARKER -Value 'graceful'; exit 0 }; Start-Sleep -Seconds 30",
+            ])
+            .env("CRAFTHOST_GRACEFUL_MARKER", &marker)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .expect("fake java process")
+    };
+    #[cfg(not(windows))]
+    let mut child = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "IFS= read -r line; if [ \"$line\" = stop ]; then printf graceful > \"$CRAFTHOST_GRACEFUL_MARKER\"; exit 0; fi; sleep 30",
+        ])
+        .env("CRAFTHOST_GRACEFUL_MARKER", &marker)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("fake java process");
+    let pid = child.id();
+    let stdin = child.stdin.take().expect("fake java stdin");
+    {
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.child = Some(child);
+        // This is the real console write path, unlike the force-kill test.
+        inner.stdin = Some(Box::new(stdin));
+    }
+    runtime.cache.status = Status::Running;
+    let kill_probe = runtime.shared.clone();
+
+    // Mimic Runtime's waiter thread: leave the child in Shared while it is
+    // alive so `stop()` still sees a process, then record its real exit.
+    let shared = runtime.shared.clone();
+    let watcher = std::thread::spawn(move || loop {
+        let exited = {
+            let mut inner = shared.lock();
+            inner
+                .child
+                .as_mut()
+                .map(|child| matches!(child.try_wait(), Ok(Some(_))))
+                .unwrap_or(true)
+        };
+        if exited {
+            let mut inner = shared.lock();
+            if let Some(mut child) = inner.child.take() {
+                let _ = child.wait();
+            }
+            inner.status = Status::Stopped;
+            inner.stopped_at = Some(Instant::now());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    });
+
+    let started = Instant::now();
+    let outcome = app.delete_server(id, false).expect("hard delete succeeds");
+    let elapsed = started.elapsed();
+    watcher.join().unwrap();
+
+    assert!(outcome.warnings.is_empty());
+    assert!(marker.is_file(), "the fake process must receive `stop`");
+    assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "graceful");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "graceful exit must not fall through to the force-kill deadline: {elapsed:?}"
+    );
+    assert!(!pid_alive(pid), "no java child may survive");
+    assert_eq!(
+        kill_probe.kill_count(),
+        0,
+        "a process that exited after `stop` must not be force-killed"
+    );
+    assert!(!dir.exists());
+    assert!(app.cfg.find(id).is_none());
+}
+
+#[test]
+fn deleting_a_running_server_waits_then_force_kills() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "delete-timeout-force";
+    let dir = server_dir(id);
+    let marker = ui_root().join("timeout-stop-marker.txt");
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Delete Timeout", &dir)]);
+    app.delete_grace = Duration::from_secs(2);
+
+    let runtime = app.runtime(id);
+    #[cfg(windows)]
+    let mut child = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "$line = [Console]::In.ReadLine(); if ($line -eq 'stop') { Set-Content -Path $env:CRAFTHOST_TIMEOUT_MARKER -Value 'stop-received'; Start-Sleep -Seconds 30 } else { Start-Sleep -Seconds 30 }",
+            ])
+            .env("CRAFTHOST_TIMEOUT_MARKER", &marker)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .expect("fake java process")
+    };
+    #[cfg(not(windows))]
+    let mut child = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "IFS= read -r line; if [ \"$line\" = stop ]; then printf stop-received > \"$CRAFTHOST_TIMEOUT_MARKER\"; fi; sleep 30",
+        ])
+        .env("CRAFTHOST_TIMEOUT_MARKER", &marker)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("fake java process");
+    let pid = child.id();
+    let stdin = child.stdin.take().expect("fake java stdin");
+    {
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.child = Some(child);
+        inner.stdin = Some(Box::new(stdin));
+    }
+    runtime.cache.status = Status::Running;
+    let kill_probe = runtime.shared.clone();
+
+    let started = Instant::now();
+    let outcome = app.delete_server(id, false).expect("hard delete succeeds");
+    let elapsed = started.elapsed();
+
+    assert!(outcome.warnings.is_empty());
+    assert!(marker.is_file(), "the process must receive `stop` first");
+    assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "stop-received");
+    assert!(
+        elapsed >= Duration::from_millis(1900),
+        "delete must wait out the graceful deadline: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "force-kill must not add a large extra delay: {elapsed:?}"
+    );
+    assert!(
+        kill_probe.kill_count() > 0,
+        "a process that ignores `stop` must be force-killed after the wait"
+    );
+    assert!(!pid_alive(pid), "no java child may survive");
+    assert!(!dir.exists());
+    assert!(app.cfg.find(id).is_none());
+}
+
+#[test]
+fn scheduled_restart_warns_then_stops_and_persists() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("scheduled-restart");
+    let id = "scheduled-restart";
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Scheduled Restart", &dir)]);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+    }
+
+    // A far-future clock keeps the persisted timestamp meaningful even if the
+    // test harness is later reconstructed through App::with_config.
+    let base = 4_000_000_000_i64;
+    app.schedule_clock_fixed = true;
+    app.schedule_now = base;
+
+    let mut harness = harness(app);
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("Scheduled restart").is_some(),
+        "Settings must show the restart schedule card"
+    );
+    assert!(
+        harness
+            .query_by_role_and_label(egui::accesskit::Role::ComboBox, "Restart schedule")
+            .is_some(),
+        "the restart schedule control must be visible"
+    );
+    // The schedule card is below the runtime/properties columns; scroll it into
+    // view before driving its real widgets.
+    scroll(&mut harness, egui::pos2(700.0, 500.0), -700.0);
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Restart schedule")
+        .click();
+    harness.run_steps(2);
+    harness.get_by_label("Every N hours").click();
+    harness.run_steps(2);
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Warn players at")
+        .click();
+    harness.run_steps(2);
+    harness.get_by_label("10 seconds").click();
+    harness.run_steps(2);
+    // Close the preset popup so the snapshot shows the card, not the menu.
+    harness.press_key(egui::Key::Escape);
+    harness.run_steps(2);
+
+    let configured = harness.state().cfg.schedules(id).restart;
+    assert_eq!(configured.mode, RestartMode::EveryHours { hours: 12 });
+    assert_eq!(configured.warn_seconds, vec![10]);
+    snapshot(&mut harness, "25-restart-schedule");
+
+    let next = configured
+        .next_run
+        .expect("Running should arm the restart schedule");
+    assert_eq!(next, base + 12 * 3600);
+    assert_eq!(
+        AppConfig::load().schedules(id).restart.next_run,
+        Some(next),
+        "the next restart must be persisted after arming"
+    );
+
+    // The configured lead time is a real `say` command, not a toast.
+    harness.state_mut().schedule_now = next - 10;
+    harness.run_steps(1);
+    assert_eq!(
+        String::from_utf8(sent.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap(),
+        "say Server restarting in 10 seconds\n"
+    );
+
+    harness.state_mut().schedule_now = next;
+    harness.run_steps(1);
+    let commands =
+        String::from_utf8(sent.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap();
+    assert!(
+        commands.ends_with("stop\n"),
+        "the due restart must write the real graceful stop command: {commands:?}"
+    );
+    assert!(
+        harness
+            .state()
+            .server_ui
+            .get(id)
+            .and_then(|state| state.restart_at)
+            .is_some(),
+        "the scheduled stop must enter the same relaunch path as Restart"
+    );
+    let persisted = AppConfig::load().schedules(id).restart;
+    let persisted_last = persisted
+        .last_run
+        .as_ref()
+        .expect("the executed restart must persist a resolved outcome");
+    assert_eq!(
+        persisted_last.outcome,
+        crafthost::schedule::RunOutcome::Success,
+        "the completed stop action must not remain stuck at Requested"
+    );
+    assert!(persisted_last.detail.contains("Relaunch not observed"));
+    assert_eq!(persisted.mode, RestartMode::EveryHours { hours: 12 });
+    assert_eq!(persisted.warn_seconds, vec![10]);
+    let fresh_next = persisted
+        .next_run
+        .expect("completion must leave a fresh future timer");
+    assert!(fresh_next > next);
+
+    // The stopped card still reveals the persisted next time and explains that
+    // it will fire once the server is Running again.
+    harness.run_steps(2);
+    snapshot(&mut harness, "26-restart-schedule-stopped");
+
+    // Reconstructing the app from disk proves the schedule was not only stored
+    // in an in-memory UI field. A stopped tick before the due time must keep the
+    // still-future timer rather than erasing it.
+    let restored = AppConfig::load();
+    let mut reloaded = App::with_config(&egui::Context::default(), restored);
+    reloaded.schedule_clock_fixed = true;
+    reloaded.schedule_now = next;
+    reloaded.tick(&egui::Context::default());
+    let reloaded_restart = reloaded.cfg.schedules(id).restart;
+    assert_eq!(reloaded_restart.mode, RestartMode::EveryHours { hours: 12 });
+    assert_eq!(
+        reloaded_restart.next_run,
+        Some(fresh_next),
+        "a future persisted next-run must survive an app restart and a stopped tick"
+    );
+    assert_eq!(
+        reloaded_restart.last_run.as_ref().map(|run| run.outcome),
+        Some(crafthost::schedule::RunOutcome::Success)
+    );
+}
+
+#[test]
+fn off_restart_schedule_still_shows_last_resolved_outcome() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("off-restart-outcome");
+    let id = "off-restart-outcome";
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config(id, "Off Restart Outcome", &dir)],
+    );
+    let mut schedules = ServerSchedules::default();
+    schedules.restart.mode = RestartMode::Off;
+    schedules.restart.last_run = Some(crafthost::schedule::LastRun {
+        at: 123,
+        outcome: crafthost::schedule::RunOutcome::Success,
+        detail: "Relaunch not observed".to_string(),
+    });
+    app.cfg.schedules.insert_loaded(id.to_string(), schedules);
+
+    let mut harness = harness(app);
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    scroll(&mut harness, egui::pos2(700.0, 500.0), -700.0);
+    let expected = format!(
+        "Last restart: {} · Stop accepted · Relaunch not observed",
+        crafthost::schedule::format_time(123)
+    );
+    assert!(
+        harness.query_by_label(&expected).is_some(),
+        "turning the schedule Off must not hide the last resolved outcome"
+    );
+}
+
+#[test]
+fn scheduled_restart_records_failed_outcome_when_stop_cannot_be_sent() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("failed-scheduled-restart");
+    let id = "failed-scheduled-restart";
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config(id, "Failed Scheduled Restart", &dir)],
+    );
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(FailingStdin));
+    }
+    let base = 5_000_000_000_i64;
+    app.schedule_clock_fixed = true;
+    app.schedule_now = base;
+    let mut schedules = ServerSchedules::default();
+    schedules.restart.mode = RestartMode::EveryHours { hours: 1 };
+    schedules.restart.warn_seconds.clear();
+    app.set_schedules(id, schedules);
+
+    let mut harness = harness(app);
+    harness.run_steps(1);
+    let next = harness
+        .state()
+        .cfg
+        .schedules(id)
+        .restart
+        .next_run
+        .expect("the Running tick must arm the restart");
+    assert_eq!(next, base + 3_600);
+
+    harness.state_mut().schedule_now = next;
+    harness.run_steps(1);
+
+    let persisted = AppConfig::load().schedules(id).restart;
+    let last = persisted
+        .last_run
+        .as_ref()
+        .expect("a failed restart action must persist its outcome");
+    assert_eq!(last.outcome, crafthost::schedule::RunOutcome::Failed);
+    assert!(
+        last.detail.contains("could not send stop"),
+        "the persisted detail must name the delivery failure: {}",
+        last.detail
+    );
+    assert!(
+        persisted.next_run.is_some_and(|fresh| fresh > next),
+        "a failed action must not stop the scheduler from re-arming"
+    );
+    assert_eq!(
+        harness.state().status_of(id),
+        Status::Running,
+        "a failed stop must leave the server Running so it can be retried"
+    );
+    assert!(
+        harness
+            .state()
+            .server_ui
+            .get(id)
+            .and_then(|state| state.restart_at)
+            .is_none(),
+        "a failed stop must not arm a relaunch"
+    );
+}
+
+#[test]
+fn automatic_backup_skipped_by_another_job_records_an_aborted_outcome() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("skipped-auto-backup");
+    let id = "skipped-auto-backup";
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config(id, "Skipped Auto Backup", &dir)],
+    );
+    {
+        let runtime = app.runtime(id);
+        runtime.shared.lock().status = Status::Running;
+        runtime.cache.status = Status::Running;
+    }
+    let base = 6_000_000_000_i64;
+    app.schedule_clock_fixed = true;
+    app.schedule_now = base;
+    let mut schedules = ServerSchedules::default();
+    schedules.backup.interval_minutes = 15;
+    app.set_schedules(id, schedules);
+    app.jobs.push(running_job(
+        Some(id),
+        Some(&dir),
+        JobKind::ServerDownload {
+            server_id: id.to_string(),
+            version: "1.21.4".to_string(),
+            software: "Vanilla".to_string(),
+            initial: false,
+            cancel: None,
+            created_dir: false,
+            geyser_port: None,
+        },
+    ));
+
+    let mut harness = harness(app);
+    harness.run_steps(1);
+    let next = harness
+        .state()
+        .cfg
+        .schedules(id)
+        .backup
+        .next_run
+        .expect("the Running tick must arm the backup");
+    assert_eq!(next, base + 15 * 60);
+
+    harness.state_mut().schedule_now = next;
+    harness.run_steps(1);
+
+    let persisted = AppConfig::load().schedules(id).backup;
+    let last = persisted
+        .last_run
+        .as_ref()
+        .expect("a skipped automatic backup must record its outcome");
+    assert_eq!(last.outcome, crafthost::schedule::RunOutcome::Aborted);
+    assert!(
+        last.detail.contains("Automatic backup skipped"),
+        "the outcome must say the run was skipped: {}",
+        last.detail
+    );
+    assert!(
+        persisted.next_run.is_some_and(|fresh| fresh > next),
+        "a skipped run still advances the schedule"
+    );
+}
+
+#[test]
+fn restart_reports_aborted_when_the_runtime_stopped_after_the_frame_cache() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("aborted-scheduled-restart");
+    let id = "aborted-scheduled-restart";
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config(id, "Aborted Scheduled Restart", &dir)],
+    );
+    {
+        let runtime = app.runtime(id);
+        // The frame cache still says Running, but the authoritative runtime has
+        // already stopped. This is the race the typed stop disposition covers.
+        runtime.cache.status = Status::Running;
+    }
+    let result = app.restart_server(id);
+    assert_eq!(
+        result,
+        crafthost::schedule::RestartResult::AbortedNotRunning
+    );
+    assert!(
+        app.server_ui
+            .get(id)
+            .and_then(|state| state.restart_at)
+            .is_none(),
+        "an aborted restart must not schedule a relaunch"
+    );
+    assert!(
+        app.toasts.is_empty(),
+        "the stopped check must not produce a success toast"
+    );
+}
+
+#[test]
+fn scheduled_restart_action_persists_aborted_when_running_disappears_after_status_snapshot() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("aborted-schedule-action");
+    let id = "aborted-schedule-action";
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config(id, "Aborted Schedule Action", &dir)],
+    );
+    let base = 7_000_000_000_i64;
+    app.schedule_clock_fixed = true;
+    app.schedule_now = base;
+    {
+        let runtime = app.runtime(id);
+        // The status snapshot used by the scheduler still says Running, while
+        // the authoritative runtime has already moved to Stopping. The
+        // scheduled action must abort and persist that fact, not claim a
+        // successful stop merely because Stopping is still "active".
+        runtime.cache.status = Status::Running;
+        runtime.shared.lock().status = Status::Stopping;
+    }
+    let mut schedules = ServerSchedules::default();
+    schedules.restart.mode = RestartMode::EveryHours { hours: 1 };
+    schedules.restart.warn_seconds.clear();
+    schedules.restart.next_run = Some(base);
+    app.cfg.schedules.insert_loaded(id.to_string(), schedules);
+
+    app.tick_schedules();
+
+    let persisted = AppConfig::load().schedules(id).restart;
+    let last = persisted
+        .last_run
+        .as_ref()
+        .expect("the aborted schedule action must persist an outcome");
+    assert_eq!(last.outcome, crafthost::schedule::RunOutcome::Aborted);
+    assert_eq!(last.detail, "Restart aborted: server was not Running");
+    assert_eq!(persisted.next_run, Some(base + 3_600));
+    assert!(
+        app.server_ui
+            .get(id)
+            .and_then(|state| state.restart_at)
+            .is_none(),
+        "an aborted scheduled restart must not arm a relaunch"
+    );
+    assert!(
+        app.toasts.is_empty(),
+        "an aborted scheduled restart must not show a success toast"
+    );
+}
+
+#[test]
+fn stale_schedules_are_not_caught_up_on_restart() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("stale-schedules");
+    let mut config = AppConfig {
+        servers: vec![server_config("stale-schedules", "Stale Schedules", &dir)],
+        schedules: Default::default(),
+    };
+    let mut schedules = ServerSchedules::default();
+    schedules.backup.interval_minutes = 15;
+    schedules.backup.next_run = Some(1);
+    schedules.backup.last_run = Some(crafthost::schedule::LastRun {
+        at: 0,
+        outcome: crafthost::schedule::RunOutcome::Success,
+        detail: "before restart".to_string(),
+    });
+    schedules.restart.mode = RestartMode::EveryHours { hours: 1 };
+    schedules.restart.next_run = Some(2);
+    schedules.restart.last_run = Some(crafthost::schedule::LastRun {
+        at: 0,
+        outcome: crafthost::schedule::RunOutcome::Requested,
+        detail: "Restart requested (Every hour)".to_string(),
+    });
+    config
+        .schedules
+        .insert_loaded("stale-schedules".to_string(), schedules);
+
+    let app = App::with_config(&egui::Context::default(), config);
+    let restored = app.cfg.schedules("stale-schedules");
+    assert_eq!(
+        restored.backup.next_run, None,
+        "a due backup from before the app restart must not run as a catch-up"
+    );
+    assert_eq!(
+        restored.restart.next_run, None,
+        "a due restart from before the app restart must not run as a catch-up"
+    );
+    assert_eq!(
+        restored.backup.last_run.as_ref().map(|run| run.outcome),
+        Some(crafthost::schedule::RunOutcome::Success),
+        "clearing a stale timer must preserve the historical outcome"
+    );
+    assert_eq!(
+        restored.restart.last_run.as_ref().map(|run| run.outcome),
+        Some(crafthost::schedule::RunOutcome::Unknown),
+        "a legacy Requested record must be resolved during load normalization"
+    );
+    let on_disk = AppConfig::load().schedules("stale-schedules");
+    assert_eq!(
+        on_disk.restart.last_run.as_ref().map(|run| run.outcome),
+        Some(crafthost::schedule::RunOutcome::Unknown),
+        "the resolved legacy outcome must be normalized on disk"
+    );
+    assert_eq!(
+        on_disk.backup.next_run, None,
+        "the expired timer must be normalized on disk, not only in memory"
+    );
+    assert_eq!(on_disk.restart.next_run, None);
+}
+
+#[test]
+fn stopped_lifecycle_controls_are_safe() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("stopped");
+    let app = make_app(
+        &egui::Context::default(),
+        vec![server_config("stopped", "Stopped Server", &dir)],
+    );
+    let mut harness = harness(app);
+
+    // A stopped server offers Start only: there is no Kill/Restart to mis-click.
+    assert!(harness.query_by_label("Start server").is_some());
+    assert!(
+        harness.query_by_label("Kill").is_none() && harness.query_by_label("Restart").is_none(),
+        "lifecycle stop controls must not be shown while stopped"
+    );
+
+    // The actions themselves are safe no-ops and keep the panel stopped.
+    harness.state_mut().kill_server("stopped");
+    harness.run_steps(2);
+    assert_eq!(harness.state().status_of("stopped"), Status::Stopped);
+    assert!(harness
+        .state()
+        .runtimes
+        .get("stopped")
+        .map(|runtime| runtime.pid().is_none())
+        .unwrap_or(true));
+    assert!(harness.query_by_label("Start server").is_some());
+    assert!(harness.query_by_label("Kill").is_none());
+
+    harness.state_mut().restart_server("stopped");
+    harness.run_steps(3);
+    assert_eq!(
+        harness.state().status_of("stopped"),
+        Status::Stopped,
+        "restarting a stopped server must not fake a running state"
+    );
+    assert!(
+        harness.state().jobs.is_empty(),
+        "restarting a stopped server must not start a background job"
+    );
+    assert!(
+        harness.state().toasts.is_empty(),
+        "Restart on a stopped server must not attempt a launch"
+    );
+    assert!(harness
+        .state()
+        .runtimes
+        .get("stopped")
+        .map(|runtime| runtime.pid().is_none())
+        .unwrap_or(true));
+    assert!(harness.query_by_label("Start server").is_some());
+
+    // An explicit Stop cancels a pending relaunch instead of letting it fire.
+    harness
+        .state_mut()
+        .server_ui
+        .entry("stopped".to_string())
+        .or_default()
+        .restart_at = Some(0.0);
+    harness.state_mut().stop_server("stopped");
+    assert!(
+        harness
+            .state()
+            .server_ui
+            .get("stopped")
+            .unwrap()
+            .restart_at
+            .is_none(),
+        "Stop should cancel a pending start"
+    );
+    harness.run_steps(2);
+    assert_eq!(harness.state().status_of("stopped"), Status::Stopped);
+    assert!(harness.state().toasts.is_empty());
+}
+
+#[test]
+fn crashed_server_schedules_and_attempts_auto_restart() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("auto");
+    let mut cfg = server_config("auto", "Auto Restart Server", &dir);
+    cfg.auto_restart = true;
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+
+    // The JVM is gone and the app saw an unexpected exit.
+    {
+        let runtime = app.runtime("auto");
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Stopped;
+        inner.crashed = true;
+        inner.user_stopped = false;
+        inner.exit_note = Some("boom".to_string());
+    }
+    {
+        let runtime = app.runtimes.get_mut("auto").unwrap();
+        runtime.cache.crashed = true;
+    }
+
+    let mut harness = harness(app);
+    harness.run_steps(3);
+
+    let scheduled = harness
+        .state()
+        .server_ui
+        .get("auto")
+        .and_then(|state| state.restart_at);
+    assert!(
+        scheduled.is_some(),
+        "a crash with auto-restart must schedule a relaunch"
+    );
+    assert!(
+        harness
+            .state()
+            .server_ui
+            .get("auto")
+            .unwrap()
+            .auto_restarted
+    );
+
+    // Pretend the delay elapsed: the relaunch must be attempted. There is no
+    // Java runtime in the harness, so it surfaces as a toast, not a process.
+    harness
+        .state_mut()
+        .server_ui
+        .get_mut("auto")
+        .unwrap()
+        .restart_at = Some(0.0);
+    harness.run_steps(3);
+    let state = harness.state();
+    assert!(state.server_ui.get("auto").unwrap().restart_at.is_none());
+    assert!(
+        state.toasts.iter().any(|toast| toast.text.contains("Java")),
+        "the due auto-restart should attempt a launch"
+    );
+    assert_eq!(state.status_of("auto"), Status::Stopped);
+    assert!(state.jobs.is_empty());
+}
+
+#[test]
+fn kill_after_crash_does_not_relaunch() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("crash-kill");
+    let mut cfg = server_config("crash-kill", "Crash Kill Server", &dir);
+    cfg.auto_restart = true;
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    {
+        let runtime = app.runtime("crash-kill");
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Stopped;
+        inner.crashed = true;
+        inner.user_stopped = false;
+        inner.exit_note = Some("boom".to_string());
+    }
+    {
+        let runtime = app.runtimes.get_mut("crash-kill").unwrap();
+        runtime.cache.crashed = true;
+    }
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(
+        harness
+            .state()
+            .server_ui
+            .get("crash-kill")
+            .and_then(|state| state.restart_at)
+            .is_some(),
+        "the crash should have scheduled a relaunch"
+    );
+
+    harness.state_mut().kill_server("crash-kill");
+    assert!(harness
+        .state()
+        .server_ui
+        .get("crash-kill")
+        .unwrap()
+        .restart_at
+        .is_none());
+    harness.run_steps(10);
+    assert!(
+        harness.state().toasts.is_empty(),
+        "Kill must cancel the pending automatic relaunch"
+    );
+    assert_eq!(harness.state().status_of("crash-kill"), Status::Stopped);
+    assert!(harness.state().jobs.is_empty());
+}
+
+#[test]
+fn disabling_auto_restart_cancels_pending_relaunch() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("crash-off");
+    let mut cfg = server_config("crash-off", "Crash Off Server", &dir);
+    cfg.auto_restart = true;
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    {
+        let runtime = app.runtime("crash-off");
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Stopped;
+        inner.crashed = true;
+        inner.user_stopped = false;
+        inner.exit_note = Some("boom".to_string());
+    }
+    {
+        let runtime = app.runtimes.get_mut("crash-off").unwrap();
+        runtime.cache.crashed = true;
+    }
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(harness
+        .state()
+        .server_ui
+        .get("crash-off")
+        .and_then(|state| state.restart_at)
+        .is_some());
+
+    // The user unchecks "Restart automatically after a crash" while the timer
+    // runs. The toggle is an unsaved settings draft at this point.
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    harness
+        .get_by_label("Restart automatically after a crash")
+        .click();
+    harness.run_steps(2);
+    assert!(
+        !harness
+            .state()
+            .server_ui
+            .get("crash-off")
+            .and_then(|state| state.draft.as_ref())
+            .map(|draft| draft.auto_restart)
+            .unwrap_or(true),
+        "the settings checkbox should hold the unsaved change"
+    );
+    harness
+        .state_mut()
+        .server_ui
+        .get_mut("crash-off")
+        .unwrap()
+        .restart_at = Some(0.0);
+    harness.run_steps(3);
+
+    assert!(harness
+        .state()
+        .server_ui
+        .get("crash-off")
+        .unwrap()
+        .restart_at
+        .is_none());
+    assert!(
+        harness.state().toasts.is_empty(),
+        "turning automatic restarts off must cancel the plan, not launch"
+    );
+    assert_eq!(harness.state().status_of("crash-off"), Status::Stopped);
+}
+
+#[test]
+fn stopped_schedules_do_not_wake_the_app_forever() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("stopped-schedule-wake");
+    let ctx = settled_ctx();
+    let mut config = AppConfig {
+        servers: vec![server_config(
+            "stopped-schedule-wake",
+            "Stopped Schedule",
+            &dir,
+        )],
+        schedules: Default::default(),
+    };
+    let mut schedules = ServerSchedules::default();
+    schedules.restart.mode = RestartMode::EveryHours { hours: 1 };
+    schedules.restart.next_run = Some(crafthost::schedule::unix_now() + 3600);
+    config
+        .schedules
+        .insert_loaded("stopped-schedule-wake".to_string(), schedules);
+    let mut app = App::with_config(&ctx, config);
+    app.tick(&ctx);
+    assert!(
+        !ctx.has_requested_repaint(),
+        "a future schedule on a stopped server must not poll at 600 ms forever"
+    );
+}
+
+#[test]
+fn pending_restart_requests_repaint() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("wake");
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, vec![server_config("wake", "Wake Server", &dir)]);
+    app.server_ui
+        .entry("wake".to_string())
+        .or_default()
+        .restart_at = Some(60.0);
+
+    app.tick(&ctx);
+    assert!(
+        ctx.has_requested_repaint(),
+        "a pending timed restart must wake an idle app"
+    );
+}
+
+#[test]
+fn toasts_and_settled_crashes_do_not_wake_forever() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("wake-state");
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, vec![server_config("wake-state", "Wake State", &dir)]);
+    app.toast("Saved.", false);
+    assert!(
+        ctx.has_requested_repaint(),
+        "a new toast must request the frame that will show it"
+    );
+    // Consume that frame; the toast should then keep the app waking until it
+    // expires, even when the user is not touching the window.
+    for _ in 0..2 {
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+    }
+    app.tick(&ctx);
+    assert!(
+        ctx.has_requested_repaint(),
+        "a visible toast must keep the app awake while it expires"
+    );
+
+    // A crash with automatic restarts off is fully reflected in the cache: no
+    // timer is pending, so the app must go back to sleep.
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, vec![server_config("wake-state", "Wake State", &dir)]);
+    {
+        let runtime = app.runtime("wake-state");
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Stopped;
+        inner.crashed = true;
+        inner.exit_note = Some("boom".to_string());
+    }
+    {
+        let runtime = app.runtimes.get_mut("wake-state").unwrap();
+        runtime.cache.crashed = true;
+    }
+    app.tick(&ctx);
+    assert!(
+        !ctx.has_requested_repaint(),
+        "a crashed server with no planned relaunch must not keep waking the app"
+    );
+}
+
+#[test]
+fn restart_commits_draft_and_header_shows_launched_settings() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("lifecycle");
+    let stored = server_config("lifecycle", "Lifecycle Server", &dir);
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![stored.clone()]);
+
+    // A process is online, launched with the stored settings (1.21.4, 2048 MB,
+    // port 25565).
+    {
+        let mut launched = stored.clone();
+        launched.memory_min_mb = 1024;
+        launched.memory_max_mb = 2048;
+        let runtime = app.runtime("lifecycle");
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.started_at = Some(Instant::now() - Duration::from_secs(10));
+        inner.started_with = Some(launched);
+    }
+    // The user then changed version, heap and port without saving: a draft.
+    let mut draft = stored.clone();
+    draft.memory_min_mb = 2048;
+    draft.memory_max_mb = 6144;
+    draft.version = "9.9.9".to_string();
+    draft.jar = "draft-only.jar".to_string();
+    {
+        let state = app.server_ui.entry("lifecycle".to_string()).or_default();
+        state.draft = Some(draft);
+        state.port = 25599;
+        state.started_port = Some(25565);
+    }
+
+    let mut harness = harness(app);
+
+    // Every header field describes the launched process, never the draft.
+    assert!(
+        harness.query_by_label("2048 MB").is_some(),
+        "the header should show the heap the process was started with"
+    );
+    assert!(
+        harness.query_by_label("6144 MB").is_none(),
+        "an unsaved draft must not masquerade as running memory"
+    );
+    assert!(harness.query_by_label("MC 1.21.4").is_some());
+    assert!(
+        harness.query_by_label("MC 9.9.9").is_none(),
+        "an unsaved version draft must not masquerade as the running version"
+    );
+    assert!(harness.query_by_label("port 25565").is_some());
+    assert!(
+        harness.query_by_label("port 25599").is_none(),
+        "an unsaved port draft must not masquerade as the running port"
+    );
+    assert!(harness.query_by_label("ready").is_some());
+    assert!(
+        harness.query_by_label("missing").is_none(),
+        "the running header must report the launched jar, not a draft jar name"
+    );
+
+    // Restart commits the pending draft before relaunching.
+    harness.get_by_label("Restart").click();
+    harness.run_steps(2);
+    let saved = AppConfig::load()
+        .find("lifecycle")
+        .cloned()
+        .expect("saved config");
+    assert_eq!(
+        saved.memory_max_mb, 6144,
+        "Restart should commit pending settings edits before launching"
+    );
+    assert_eq!(
+        harness.state().status_of("lifecycle"),
+        Status::Stopped,
+        "without a Java runtime the relaunch must fail cleanly"
+    );
+    assert!(harness.query_by_label("Start server").is_some());
+    assert!(harness.query_by_label("Kill").is_none());
+
+    // Once the restart timer elapses the start attempt fails (no Java) and the
+    // panel ends stopped, with the committed heap shown.
+    harness.run_steps(220);
+    assert_eq!(harness.state().status_of("lifecycle"), Status::Stopped);
+    assert!(harness.state().jobs.is_empty());
+    assert!(harness.query_by_label("6144 MB").is_some());
+}
+
+fn write_plugin_jar(path: &Path) {
+    let file = fs::File::create(path).unwrap();
+    let mut writer = zip::ZipWriter::new(file);
+    writer
+        .start_file("plugin.yml", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(b"name: Multiverse-Core").unwrap();
+    writer.finish().unwrap();
+}
+
+/// Serves one Mojang-style metadata document and one small jar over loopback.
+/// The migration UI test uses it to run the complete download/swap path without
+/// touching the network or a real Minecraft distribution.
+fn tiny_migration_server() -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let jar_url = format!("http://{address}/server.jar");
+    let metadata = format!("{{\"downloads\":{{\"server\":{{\"url\":\"{jar_url}\"}}}}}}");
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        writer
+            .start_file(
+                "META-INF/MANIFEST.MF",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+        writer.write_all(&vec![b'x'; 4096]).unwrap();
+        writer.finish().unwrap();
+    }
+    let jar = cursor.into_inner();
+    let handle = std::thread::spawn(move || {
+        for stream in listener.incoming().take(2) {
+            let mut stream = stream.unwrap();
+            let mut request = [0u8; 4096];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..read]);
+            let (content_type, body) = if request.starts_with("GET /meta ") {
+                ("application/json", metadata.as_bytes())
+            } else {
+                ("application/java-archive", jar.as_slice())
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+        }
+    });
+    (format!("http://{address}/meta"), handle)
+}
+
+/// Serves a minimal Paper v3 builds response plus a valid server jar, so the
+/// Paper direct-create branch runs without touching fill.papermc.io.
+fn tiny_paper_server() -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let jar_url = format!("http://{address}/paper.jar");
+    let builds = serde_json::json!([{
+        "channel": "STABLE",
+        "downloads": {
+            "server:default": {
+                "url": jar_url,
+                "checksums": { "sha256": "" }
+            }
+        }
+    }])
+    .to_string();
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        writer
+            .start_file(
+                "META-INF/MANIFEST.MF",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+        writer.write_all(&vec![b'x'; 4096]).unwrap();
+        writer.finish().unwrap();
+    }
+    let jar = cursor.into_inner();
+    let handle = std::thread::spawn(move || {
+        for stream in listener.incoming().take(2) {
+            let mut stream = stream.unwrap();
+            let mut request = [0u8; 4096];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..read]);
+            let (content_type, body) = if request.contains("/builds ") {
+                ("application/json", builds.as_bytes().to_vec())
+            } else {
+                ("application/java-archive", jar.clone())
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+        }
+    });
+    (format!("http://{address}/v3"), handle)
+}
+
+/// Serves metadata whose jar URL always answers 500, so the download failure
+/// path can be exercised without the network.
+fn failing_jar_server() -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let metadata =
+        format!("{{\"downloads\":{{\"server\":{{\"url\":\"http://{address}/broken\"}}}}}}");
+    let handle = std::thread::spawn(move || {
+        for stream in listener.incoming().take(2) {
+            let mut stream = stream.unwrap();
+            let mut request = [0u8; 4096];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..read]);
+            if request.starts_with("GET /meta ") {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    metadata.len(),
+                    metadata
+                )
+                .unwrap();
+            } else {
+                let body = b"blocked by the test server";
+                write!(
+                    stream,
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(body).unwrap();
+            }
+        }
+    });
+    (format!("http://{address}/meta"), handle)
+}
+
+/// Like `tiny_migration_server`, but the jar response waits a moment so the
+/// New Server dialog's live step can be observed while creation is running.
+fn slow_migration_server() -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let jar_url = format!("http://{address}/server.jar");
+    let metadata = format!("{{\"downloads\":{{\"server\":{{\"url\":\"{jar_url}\"}}}}}}");
+    let handle = std::thread::spawn(move || {
+        for stream in listener.incoming().take(2) {
+            let mut stream = stream.unwrap();
+            let mut request = [0u8; 4096];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..read]);
+            let (content_type, body) = if request.starts_with("GET /meta ") {
+                ("application/json", metadata.as_bytes().to_vec())
+            } else {
+                std::thread::sleep(Duration::from_millis(600));
+                ("application/java-archive", vec![b'x'; 1024])
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+        }
+    });
+    (format!("http://{address}/meta"), handle)
+}
+
+fn running_job(server: Option<&str>, dir: Option<&Path>, kind: JobKind) -> crafthost::app::Job {
+    crafthost::app::Job {
+        label: "test job".to_string(),
+        server: server.map(str::to_string),
+        dir: dir.map(Path::to_path_buf),
+        progress: std::sync::Arc::new(std::sync::Mutex::new(JobProgress {
+            fraction: 0.0,
+            message: "working".to_string(),
+            done: false,
+            error: None,
+        })),
+        kind,
+        finished: false,
+        cancel: Arc::new(AtomicBool::new(false)),
+        worker: None,
+    }
+}
+
+#[test]
+fn download_without_a_version_opens_settings_instead_of_new_server() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("no-version");
+    fs::remove_file(dir.join("server.jar")).unwrap();
+    let mut cfg = server_config("no-version", "No Version", &dir);
+    cfg.version.clear();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    // A loaded version list must not make a versionless server download the
+    // latest release behind the user's back.
+    app.version_list = vec![VersionEntry {
+        id: "1.21.4".to_string(),
+        kind: "release".to_string(),
+        url: String::new(),
+    }];
+    app.releases = vec!["1.21.4".to_string()];
+    let mut harness = harness(app);
+
+    assert!(
+        harness.query_by_label("Download jar").is_some(),
+        "a server without a jar should offer the download"
+    );
+    harness.get_by_label("Download jar").click();
+    harness.run_steps(3);
+
+    let state = harness.state();
+    assert_eq!(
+        state.tab,
+        Tab::Settings,
+        "picking a version belongs in Settings, not in the new-server form"
+    );
+    assert!(
+        !state.new.open,
+        "Download jar must not open the new-server dialog"
+    );
+    assert!(
+        state.jobs.is_empty(),
+        "no download may start before a version is chosen"
+    );
+    assert!(
+        harness
+            .query_by_label("Choose a Minecraft version in Settings, then press Download.")
+            .is_some(),
+        "the user should be told how to continue"
+    );
+
+    // The Settings Download button must require a chosen version too.
+    harness.get_by_label("Download").click();
+    harness.run_steps(2);
+    assert!(
+        harness.state().jobs.is_empty(),
+        "Settings must not download a release that was never chosen"
+    );
+    assert!(
+        harness
+            .query_by_label("Choose a Minecraft version first.")
+            .is_some(),
+        "Settings should ask for a version instead of guessing"
+    );
+}
+
+#[test]
+fn restore_is_refused_while_the_server_is_running() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("restore-running");
+    let archive = crafthost::backup::create(&dir, "world", true).unwrap();
+    fs::write(dir.join("world/level.dat"), b"changed after backup").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("restore-running", "Restore Running", &dir)],
+    );
+    {
+        // The panel reports Running even though no JVM exists behind it.
+        let runtime = app.runtime("restore-running");
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.started_at = Some(Instant::now());
+    }
+    {
+        let state = app
+            .server_ui
+            .entry("restore-running".to_string())
+            .or_default();
+        state.confirm_restore = Some(archive);
+    }
+    let mut harness = harness(app);
+
+    assert!(harness.query_by_label("Restore now").is_some());
+    harness.get_by_label("Restore now").click();
+    harness.run_steps(3);
+
+    assert_eq!(
+        fs::read(dir.join("world/level.dat")).unwrap(),
+        b"changed after backup",
+        "a running server's world must not be replaced"
+    );
+    assert!(
+        harness
+            .state()
+            .server_ui
+            .get("restore-running")
+            .unwrap()
+            .confirm_restore
+            .is_none(),
+        "the refused confirmation should close"
+    );
+    assert!(
+        harness
+            .query_by_label("Stop the server before restoring a backup.")
+            .is_some(),
+        "the refusal should be visible"
+    );
+}
+
+#[test]
+fn unsaved_properties_port_is_not_shown_as_launched() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("port-draft");
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, vec![server_config("port-draft", "Port Draft", &dir)]);
+    let mut harness = harness(app);
+
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+
+    // Edit the port in the properties editor without pressing Save.
+    {
+        let state = harness.state_mut().server_ui.get_mut("port-draft").unwrap();
+        state.props.set("server-port", "25566");
+    }
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("port 25565").is_some(),
+        "the stopped header must report the port that is on disk"
+    );
+    assert!(
+        harness.query_by_label("port 25566").is_none(),
+        "an unsaved properties edit must not look like the launch port"
+    );
+
+    harness.get_by_label("Save properties").click();
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("port 25566").is_some(),
+        "saving properties should update the reported port"
+    );
+    assert_eq!(Properties::load(&dir).port(), 25566);
+}
+
+#[test]
+fn a_jar_that_needs_java_25_refuses_to_launch_on_java_21() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("java25-required");
+    let file = fs::File::create(dir.join("server.jar")).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    zip.start_file(
+        "net/minecraft/bundler/Main.class",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    zip.write_all(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 69])
+        .unwrap();
+    zip.finish().unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("java25-required", "Needs 25", &dir)],
+    );
+    app.java_list = vec![JavaInstall {
+        path: r"C:\missing-java-21\bin\java.exe".to_string(),
+        version: Some("21.0.13".to_string()),
+    }];
+    let mut harness = harness(app);
+    harness.state_mut().start_server("java25-required");
+    harness.run_steps(2);
+
+    assert_eq!(
+        harness.state().status_of("java25-required"),
+        Status::Stopped,
+        "a Java 21 runtime must not be launched into a Java 25 jar"
+    );
+    assert!(
+        harness
+            .state()
+            .runtimes
+            .get("java25-required")
+            .and_then(|runtime| runtime.pid())
+            .is_none(),
+        "no Java process should be created before the Java check passes"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("needs Java 25")),
+        "the user should be told which Java is required: {:?}",
+        harness
+            .state()
+            .toasts
+            .iter()
+            .map(|toast| toast.text.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_java_25_jar_switches_to_an_installed_java_25() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("java25-switch");
+    let file = fs::File::create(dir.join("server.jar")).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    zip.start_file(
+        "net/minecraft/bundler/Main.class",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    zip.write_all(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 69])
+        .unwrap();
+    zip.finish().unwrap();
+
+    let java21 = ui_root().join("fake-java21/bin/java.exe");
+    let java25 = ui_root().join("fake-java25/bin/java.exe");
+    for path in [&java21, &java25] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"fake").unwrap();
+    }
+
+    let ctx = egui::Context::default();
+    let mut cfg = server_config("java25-switch", "Switches to 25", &dir);
+    cfg.java_path = java21.to_string_lossy().to_string();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.java_list = vec![
+        JavaInstall {
+            path: java25.to_string_lossy().to_string(),
+            version: Some("25.0.5".to_string()),
+        },
+        JavaInstall {
+            path: java21.to_string_lossy().to_string(),
+            version: Some("21.0.13".to_string()),
+        },
+    ];
+    let mut harness = harness(app);
+    assert!(
+        harness.query_by_label("Java 25").is_some(),
+        "the server header should show the runtime Start will use"
+    );
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("Start will use Java 25").is_some(),
+        "Settings should say Start will switch to Java 25"
+    );
+
+    harness.state_mut().start_server("java25-switch");
+    harness.run_steps(2);
+
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Using Java 25")),
+        "the selected Java 21 should be replaced by the installed Java 25: {:?}",
+        harness
+            .state()
+            .toasts
+            .iter()
+            .map(|toast| toast.text.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        harness
+            .state()
+            .cfg
+            .find("java25-switch")
+            .map(|cfg| cfg.java_path.clone()),
+        Some(java25.to_string_lossy().to_string()),
+        "the automatic switch should be committed, not just used for this launch"
+    );
+    assert!(
+        harness
+            .state()
+            .runtimes
+            .get("java25-switch")
+            .and_then(|runtime| runtime.pid())
+            .is_none(),
+        "the fake Java should not leave a process behind"
+    );
+}
+
+#[test]
+fn server_header_java_chip_fits_the_minimum_window() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("java-chip-min");
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config("java-chip-min", "Chip", &dir)]);
+    app.cfg.find_mut("java-chip-min").unwrap().version = "26.3".to_string();
+    app.java_list = vec![
+        JavaInstall {
+            path: r"C:\fake-java-25\bin\java.exe".to_string(),
+            version: Some("25.0.5".to_string()),
+        },
+        JavaInstall {
+            path: r"C:\fake-java-21\bin\java.exe".to_string(),
+            version: Some("21.0.13".to_string()),
+        },
+    ];
+    let harness = harness_sized(app, egui::vec2(1020.0, 640.0));
+    let chip = bounds(&harness, "Java 25");
+    let start = bounds(&harness, "Start server");
+    assert_inside(
+        "minimum header",
+        "selected Java chip",
+        chip,
+        (272.0, 0.0, 1020.0, 640.0),
+    );
+    assert!(
+        chip.2 < start.0,
+        "the Java chip {chip:?} overlaps Start {start:?}"
+    );
+}
+
+#[test]
+fn automatic_java_uses_the_lowest_compatible_runtime() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("java-lowest");
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config("java-lowest", "Lowest", &dir)]);
+    app.java_list = vec![
+        JavaInstall {
+            path: r"C:\fake-java-25\bin\java.exe".to_string(),
+            version: Some("25.0.5".to_string()),
+        },
+        JavaInstall {
+            path: r"C:\fake-java-21\bin\java.exe".to_string(),
+            version: Some("21.0.13".to_string()),
+        },
+    ];
+    let cfg = app.cfg.find("java-lowest").unwrap().clone();
+    assert_eq!(
+        app.java_for(&cfg, Some(21)),
+        Some(r"C:\fake-java-21\bin\java.exe".to_string()),
+        "an older server should not be pushed onto Java 25"
+    );
+    assert_eq!(
+        app.java_for(&cfg, Some(25)),
+        Some(r"C:\fake-java-25\bin\java.exe".to_string()),
+        "a Java 25 jar should still select Java 25"
+    );
+}
+
+#[test]
+fn loader_start_java_requirement_follows_the_game() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("loader-java-game");
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("loader-java-game", "Loader Java", &dir)],
+    );
+    if let Some(cfg) = app.cfg.find_mut("loader-java-game") {
+        cfg.software = "Fabric".to_string();
+    }
+    app.java_list = vec![
+        JavaInstall {
+            path: r"C:\fake-java-25\bin\java.exe".to_string(),
+            version: Some("25.0.5".to_string()),
+        },
+        JavaInstall {
+            path: r"C:\fake-java-21\bin\java.exe".to_string(),
+            version: Some("21.0.13".to_string()),
+        },
+        JavaInstall {
+            path: r"C:\fake-java-17\bin\java.exe".to_string(),
+            version: Some("17.0.12".to_string()),
+        },
+    ];
+    let jar = dir.join("fabric-server-launch.jar");
+    for (version, required) in [("1.20.1", 17), ("1.21.4", 21), ("26.3", 25)] {
+        app.cfg.find_mut("loader-java-game").unwrap().version = version.to_string();
+        assert_eq!(
+            app.required_java_for("loader-java-game", &jar),
+            Some(required),
+            "{version} should require Java {required} even though the launcher has no game classes"
+        );
+        let cfg = app.cfg.find("loader-java-game").unwrap().clone();
+        assert_eq!(
+            app.java_for(&cfg, Some(required)),
+            Some(format!(r"C:\fake-java-{required}\bin\java.exe")),
+            "the lowest compatible runtime should be selected for Java {required}"
+        );
+    }
+}
+
+#[test]
+fn header_offers_java_25_when_only_java_21_is_installed() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("java25-header");
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config("java25-header", "Header", &dir)]);
+    app.cfg.find_mut("java25-header").unwrap().version = "26.3".to_string();
+    app.java_list = vec![JavaInstall {
+        path: r"C:\missing-java-21\bin\java.exe".to_string(),
+        version: Some("21.0.13".to_string()),
+    }];
+    let harness = harness(app);
+    assert!(
+        harness.query_by_label("Java 21.0.13").is_some(),
+        "the detected Java 21 should be shown"
+    );
+    assert!(
+        harness.query_by_label("Install Java 25").is_some(),
+        "a Java 21-only user should get the Java 25 install action in the header"
+    );
+}
+
+#[test]
+fn a_jar_dropped_after_settings_were_opened_is_still_checked() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("java-late-jar");
+    fs::remove_file(dir.join("server.jar")).unwrap();
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, vec![server_config("java-late-jar", "Late jar", &dir)]);
+    let mut harness = harness(app);
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+
+    // Settings cached "no jar" for this path. Dropping a Java 25 jar there must
+    // invalidate that cache instead of launching the old Java 21.
+    let file = fs::File::create(dir.join("server.jar")).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    zip.start_file(
+        "net/minecraft/bundler/Main.class",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    zip.write_all(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 69])
+        .unwrap();
+    zip.finish().unwrap();
+    harness.state_mut().java_list = vec![JavaInstall {
+        path: r"C:\missing-java-21\bin\java.exe".to_string(),
+        version: Some("21.0.13".to_string()),
+    }];
+
+    harness.get_by_label("Start server").click();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("needs Java 25")),
+        "a jar that appears after the cache was filled must be checked: {:?}",
+        harness
+            .state()
+            .toasts
+            .iter()
+            .map(|toast| toast.text.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        harness
+            .state()
+            .runtimes
+            .get("java-late-jar")
+            .and_then(|runtime| runtime.pid())
+            .is_none(),
+        "no process should start for the incompatible jar"
+    );
+}
+
+#[test]
+fn duplicate_downloads_and_java_installs_are_refused() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("duplicate");
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config("duplicate", "Duplicate", &dir)]);
+
+    app.jobs.push(running_job(
+        Some("duplicate"),
+        Some(&dir),
+        JobKind::Backup {
+            server_id: "duplicate".to_string(),
+            automatic: false,
+            outcome: Arc::new(Mutex::new(None)),
+        },
+    ));
+    let before = app.jobs.len();
+    app.download_version("duplicate", "1.21.4".to_string());
+    assert_eq!(app.jobs.len(), before, "a second download must be refused");
+    assert!(
+        app.toasts.last().map(|toast| toast.error).unwrap_or(false),
+        "the refusal should be visible"
+    );
+
+    app.jobs.push(running_job(
+        None,
+        None,
+        JobKind::Java {
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            result: Arc::new(Mutex::new(None)),
+        },
+    ));
+    let before = app.jobs.len();
+    app.install_java(21);
+    assert_eq!(
+        app.jobs.len(),
+        before,
+        "a second Java install must be refused"
+    );
+
+    let harness = harness(app);
+    assert!(
+        harness.query_by_label("Installing Java…").is_some(),
+        "the header should show the running install"
+    );
+    assert!(
+        harness.query_by_label("Install Java 25").is_none(),
+        "a second install must not be offered while one is running"
+    );
+}
+
+#[test]
+fn settings_version_fetch_keeps_the_app_awake_and_shows_progress() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("versions-pending");
+    let ctx = settled_ctx();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("versions-pending", "Versions Pending", &dir)],
+    );
+    // An empty, pending catalog. It never touches the network in this test.
+    app.version_list.clear();
+    app.releases.clear();
+    app.versions_attempted = true;
+    app.versions.spawn(|| {
+        std::thread::sleep(Duration::from_secs(10));
+        Ok(Vec::new())
+    });
+    app.tick(&ctx);
+    assert!(
+        ctx.has_requested_repaint(),
+        "a pending version fetch must keep the app awake"
+    );
+
+    let mut harness = harness(app);
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label("Fetching versions from Mojang…")
+            .is_some(),
+        "Settings should show that the version list is loading"
+    );
+}
+
+#[test]
+fn download_is_refused_while_the_server_is_running() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("download-running");
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("download-running", "Download Running", &dir)],
+    );
+    app.runtime("download-running").cache.status = Status::Running;
+    app.download_version("download-running", "1.21.4".to_string());
+
+    assert!(
+        app.jobs.is_empty(),
+        "a running server's jar must not be replaced"
+    );
+    assert_eq!(
+        app.toasts.last().map(|toast| toast.text.as_str()),
+        Some("Stop the server before replacing its jar.")
+    );
+}
+
+#[test]
+fn delete_is_hidden_while_a_backup_job_owns_the_folder() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("backup-busy-delete");
+    let archive = crafthost::backup::create(&dir, "world", true).unwrap();
+    assert!(
+        archive.is_file(),
+        "the test needs a real archive row with its Delete button"
+    );
+    let ctx = settled_ctx();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config(
+            "backup-busy-delete",
+            "Backup Busy Delete",
+            &dir,
+        )],
+    );
+    app.refresh_backups("backup-busy-delete");
+    let job = running_job(
+        Some("backup-busy-delete"),
+        Some(&dir),
+        JobKind::Backup {
+            server_id: "backup-busy-delete".to_string(),
+            automatic: false,
+            outcome: Arc::new(Mutex::new(None)),
+        },
+    );
+    app.jobs.push(job);
+
+    let mut harness = harness(app);
+    harness.get_by_label("Backups").click();
+    harness.run_steps(2);
+    let archive_name = archive
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap();
+    assert!(
+        harness.query_by_label("World backups").is_some(),
+        "the Backups tab must render before its actions are checked"
+    );
+    assert!(
+        harness.query_by_label(&archive_name).is_some(),
+        "the archive row must render before its actions are checked"
+    );
+    assert!(
+        harness.query_by_label("Delete").is_none(),
+        "archive deletion must be unavailable while a backup job owns the folder"
+    );
+    assert!(
+        harness.query_by_label("Create backup").is_none(),
+        "backup creation must be unavailable while one is already running"
+    );
+
+    // A confirmation opened before the job started must not delete the archive
+    // while that job owns the folder.
+    {
+        let state = harness.state_mut();
+        state.jobs.clear();
+        state
+            .server_ui
+            .entry("backup-busy-delete".to_string())
+            .or_default()
+            .confirm_backup_delete = Some(archive.clone());
+        state.jobs.push(running_job(
+            Some("backup-busy-delete"),
+            Some(&dir),
+            JobKind::Backup {
+                server_id: "backup-busy-delete".to_string(),
+                automatic: false,
+                outcome: Arc::new(Mutex::new(None)),
+            },
+        ));
+    }
+    harness.run_steps(2);
+    harness
+        .get_all_by_label("Delete")
+        .last()
+        .expect("delete confirmation button")
+        .click();
+    harness.run_steps(2);
+    assert!(
+        archive.is_file(),
+        "a background job must prevent an already-confirmed delete"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("background job")),
+        "the refused delete should explain why: {:?}",
+        harness
+            .state()
+            .toasts
+            .iter()
+            .map(|toast| toast.text.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        harness
+            .state()
+            .server_ui
+            .get("backup-busy-delete")
+            .and_then(|state| state.confirm_backup_delete.as_ref())
+            .is_some(),
+        "the confirmation stays open so it can be retried after the job"
+    );
+
+    // Once the job is gone, the same confirmation deletes the archive.
+    harness.state_mut().jobs.clear();
+    harness
+        .get_all_by_label("Delete")
+        .last()
+        .expect("delete confirmation button")
+        .click();
+    harness.run_steps(2);
+    assert!(
+        !archive.exists(),
+        "the confirmation should delete once the folder is free"
+    );
+}
+
+#[test]
+fn starting_without_a_firewall_rule_offers_a_one_time_rule() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("firewall-prompt");
+    let fake_java = dir.join("fake-java.exe");
+    fs::write(&fake_java, b"not an executable").unwrap();
+    let ctx = settled_ctx();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("firewall-prompt", "Firewall Prompt", &dir)],
+    );
+    app.cfg.find_mut("firewall-prompt").unwrap().java_path =
+        fake_java.to_string_lossy().to_string();
+    app.java_list = vec![JavaInstall {
+        path: fake_java.to_string_lossy().to_string(),
+        version: Some("21.0.1".to_string()),
+    }];
+    app.firewall_override = Some(false);
+
+    app.start_server("firewall-prompt");
+    assert!(
+        app.firewall_prompt.is_some(),
+        "a missing firewall rule must ask before Java starts"
+    );
+    assert_eq!(
+        app.status_of("firewall-prompt"),
+        Status::Stopped,
+        "the server must not start until the firewall question is answered"
+    );
+
+    let mut harness = harness(app);
+    assert!(
+        harness
+            .query_by_label("Stop Windows Firewall from asking about Java?")
+            .is_some(),
+        "the choice should be explained in its own dialog"
+    );
+    harness.get_by_label("Start without rule").click();
+    harness.run_steps(2);
+    assert!(
+        harness.state().firewall_prompt.is_none(),
+        "starting without the rule should close the question"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("Could not launch Java")),
+        "starting without a rule still goes through the normal launch path"
+    );
+
+    // The same Java is not asked about again after choosing to start without a
+    // rule, until the app restarts or the user re-enables the question.
+    harness.state_mut().start_server("firewall-prompt");
+    assert!(
+        harness.state().firewall_prompt.is_none(),
+        "Start without rule should not re-ask for the same Java this session"
+    );
+    assert_eq!(
+        harness.state().status_of("firewall-prompt"),
+        Status::Stopped,
+        "the fake Java still fails to launch, but no prompt is involved"
+    );
+
+    // Cancelling leaves the server stopped, and a Java that already has a rule
+    // never opens the question at all.
+    harness.state_mut().firewall_skipped.clear();
+    harness.state_mut().start_server("firewall-prompt");
+    harness.run_steps(2);
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+    assert!(harness.state().firewall_prompt.is_none());
+    assert_eq!(
+        harness.state().status_of("firewall-prompt"),
+        Status::Stopped
+    );
+    harness.state_mut().firewall_override = Some(true);
+    harness.state_mut().start_server("firewall-prompt");
+    assert!(
+        harness.state().firewall_prompt.is_none(),
+        "an existing rule must not prompt again"
+    );
+
+    // A refused administrator prompt must leave the server stopped instead of
+    // launching Java into the Windows firewall question anyway.
+    harness.state_mut().toasts.clear();
+    harness.state_mut().firewall_override = Some(false);
+    harness.state_mut().firewall_skipped.clear();
+    harness.state_mut().start_server("firewall-prompt");
+    assert!(harness.state().firewall_prompt.is_some());
+    harness.state_mut().firewall_prompt = None;
+    harness
+        .state_mut()
+        .firewall_pending_start
+        .replace("firewall-prompt".to_string());
+    harness
+        .state_mut()
+        .firewall
+        .spawn(|| Err("Administrator approval was cancelled.".to_string()));
+    // Wait for the helper result instead of guessing a fixed delay, then let
+    // the frame consume it.
+    for _ in 0..200 {
+        if !harness.state().firewall.running() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    harness.step();
+    assert_eq!(
+        harness.state().status_of("firewall-prompt"),
+        Status::Stopped,
+        "a cancelled approval must not start the server"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("cancelled")),
+        "the cancelled approval should be reported: {:?}",
+        harness
+            .state()
+            .toasts
+            .iter()
+            .map(|toast| toast.text.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Could not launch Java")),
+        "a cancelled approval must not even attempt to launch Java"
+    );
+
+    // A successful approval records the exact Java path. Deleting the server
+    // later must be able to remove this rule even after an automatic runtime
+    // switch changed `java_path`.
+    harness.state_mut().firewall_override = Some(false);
+    harness.state_mut().firewall_skipped.clear();
+    harness.state_mut().start_server("firewall-prompt");
+    let prompt = harness
+        .state_mut()
+        .firewall_prompt
+        .take()
+        .expect("the one-time firewall prompt");
+    harness.state_mut().firewall_pending_start = Some(prompt.server_id.clone());
+    harness.state_mut().firewall_pending_java = Some(prompt.java.clone());
+    harness.state_mut().firewall.spawn(|| Ok(0));
+    for _ in 0..200 {
+        if !harness.state().firewall.running() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    harness.step();
+    assert!(
+        harness
+            .state()
+            .cfg
+            .find("firewall-prompt")
+            .is_some_and(|cfg| cfg
+                .firewall_java_paths
+                .iter()
+                .any(|java| java.eq_ignore_ascii_case(&prompt.java))),
+        "the successful rule must be remembered for deletion"
+    );
+    assert!(
+        AppConfig::load()
+            .find("firewall-prompt")
+            .is_some_and(|cfg| cfg
+                .firewall_java_paths
+                .iter()
+                .any(|java| java.eq_ignore_ascii_case(&prompt.java))),
+        "the rule history must survive a restart"
+    );
+}
+
+#[test]
+fn restore_job_blocks_other_work_and_shows_progress() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("restore-busy");
+    let archive = crafthost::backup::create(&dir, "world", true).unwrap();
+    let ctx = settled_ctx();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("restore-busy", "Restore Busy", &dir)],
+    );
+    let mut job = running_job(
+        Some("restore-busy"),
+        Some(&dir),
+        JobKind::Restore {
+            server_id: "restore-busy".to_string(),
+            archive_name: "backup-test.zip".to_string(),
+        },
+    );
+    job.label = "Restoring Restore Busy".to_string();
+    app.jobs.push(job);
+    app.tick(&ctx);
+    assert!(
+        ctx.has_requested_repaint(),
+        "a restore job must keep the app awake while it runs"
+    );
+    assert!(
+        !app.can_close(),
+        "closing mid-restore must wait for the swap to finish"
+    );
+
+    let mut harness = harness(app);
+    harness.get_by_label("Backups").click();
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("Restoring Restore Busy").is_some(),
+        "the panel should show the restore job"
+    );
+    assert!(
+        harness.query_by_label("from backup-test.zip").is_some(),
+        "the in-flight row should name the archive being restored"
+    );
+    assert!(
+        harness.query_by_label("working").is_some(),
+        "the restore progress text should be visible"
+    );
+    assert!(
+        harness.query_by_label("Create backup").is_none(),
+        "backup creation must be unavailable during a restore"
+    );
+    assert!(
+        harness.query_by_label("Delete").is_none(),
+        "archive deletion must be unavailable while a restore reads it"
+    );
+
+    harness
+        .input_mut()
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events = vec![egui::ViewportEvent::Close];
+    harness.run_steps(1);
+    fn cancel(harness: &Harness<'_, App>) -> bool {
+        harness
+            .output()
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .is_some_and(|output| {
+                output
+                    .commands
+                    .iter()
+                    .any(|command| matches!(command, egui::ViewportCommand::CancelClose))
+            })
+    }
+    assert!(
+        cancel(&harness),
+        "closing during a restore must cancel the close request"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("Wait for it to finish before closing")),
+        "the deferred close should be explained"
+    );
+    harness
+        .input_mut()
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .clear();
+
+    harness.get_by_label("Start server").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().status_of("restore-busy"),
+        Status::Stopped,
+        "a restore must block starting the server"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("restore is running")),
+        "the refused start should be explained"
+    );
+
+    let before = harness.state().jobs.len();
+    harness
+        .state_mut()
+        .download_version("restore-busy", "1.21.4".to_string());
+    assert_eq!(
+        harness.state().jobs.len(),
+        before,
+        "a restore must refuse a download"
+    );
+    harness.state_mut().create_backup("restore-busy");
+    assert_eq!(
+        harness.state().jobs.len(),
+        before,
+        "a restore must refuse a backup"
+    );
+    assert!(
+        !harness
+            .state_mut()
+            .request_restore("restore-busy", archive.clone()),
+        "a restore must refuse a second restore"
+    );
+    assert_eq!(harness.state().jobs.len(), before);
+
+    harness.state_mut().jobs.clear();
+    assert!(
+        harness.state().can_close(),
+        "the window may close once the restore is gone"
+    );
+    harness
+        .input_mut()
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events = vec![egui::ViewportEvent::Close];
+    harness.run_steps(1);
+    assert!(
+        !cancel(&harness),
+        "a normal close request must not be cancelled once the restore is gone"
+    );
+}
+
+#[test]
+fn restore_refuses_a_live_starting_runtime_even_with_a_stale_cache() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("restore-live-starting");
+    let archive = crafthost::backup::create(&dir, "world", true).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config(
+            "restore-live-starting",
+            "Restore Live Starting",
+            &dir,
+        )],
+    );
+    app.tick(&ctx);
+    assert_eq!(app.status_of("restore-live-starting"), Status::Stopped);
+
+    // The cache still says Stopped, but the runtime reports Starting.
+    app.runtime("restore-live-starting").shared.lock().status = Status::Starting;
+
+    assert!(
+        !app.request_restore("restore-live-starting", archive),
+        "confirmation must consult the live runtime status"
+    );
+    assert!(
+        app.jobs.is_empty(),
+        "no restore job may start under a launching server"
+    );
+    assert!(
+        app.toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("Stop the server")),
+        "the refusal should explain why"
+    );
+}
+
+#[test]
+fn request_restore_names_the_server_and_archive() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("restore-label");
+    let archive = crafthost::backup::create(&dir, "world", true).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("restore-label", "Restore Label", &dir)],
+    );
+
+    assert!(app.request_restore("restore-label", archive));
+    let job = app.jobs.first().expect("restore job should be enqueued");
+    assert_eq!(job.label, "Restoring Restore Label");
+    assert!(
+        matches!(&job.kind, JobKind::Restore { archive_name, .. } if archive_name.starts_with("backup-")),
+        "the job should carry the archive it restores"
+    );
+    assert!(!app.can_close());
+
+    let mut harness = harness(app);
+    wait_for_jobs(&mut harness, 30_000);
+    assert!(harness.state().can_close());
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| !toast.error && toast.text.starts_with("Restored world from backup-")),
+        "the production job should complete with its world and archive: {:?}",
+        harness
+            .state()
+            .toasts
+            .iter()
+            .map(|toast| toast.text.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn restore_guards_cover_a_duplicate_config_for_the_same_folder() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("restore-duplicate");
+    let archive = crafthost::backup::create(&dir, "world", true).unwrap();
+    let ctx = settled_ctx();
+    let mut app = make_app(
+        &ctx,
+        vec![
+            server_config("duplicate-a", "Duplicate A", &dir),
+            server_config("duplicate-b", "Duplicate B", &dir),
+        ],
+    );
+    let mut job = running_job(
+        Some("duplicate-a"),
+        Some(&dir),
+        JobKind::Restore {
+            server_id: "duplicate-a".to_string(),
+            archive_name: "backup-test.zip".to_string(),
+        },
+    );
+    job.label = "Restoring Duplicate A".to_string();
+    app.jobs.push(job);
+    app.tick(&ctx);
+
+    app.selected = Some("duplicate-b".to_string());
+    let mut harness = harness(app);
+    assert!(
+        harness.query_by_label("Restoring Duplicate A").is_some(),
+        "selecting the duplicate must still show the named restore row"
+    );
+    let app = harness.state_mut();
+
+    assert!(
+        !app.request_restore("duplicate-b", archive.clone()),
+        "a second config for the same folder must not start another restore"
+    );
+    app.start_server("duplicate-b");
+    assert_eq!(
+        app.status_of("duplicate-b"),
+        Status::Stopped,
+        "a restore in the shared folder must block Start for the duplicate"
+    );
+    let before = app.jobs.len();
+    app.download_version("duplicate-b", "1.21.4".to_string());
+    assert_eq!(app.jobs.len(), before, "download must be refused");
+    app.create_backup("duplicate-b");
+    assert_eq!(app.jobs.len(), before, "backup must be refused");
+
+    // A runtime reporting Running under the other config must also block
+    // confirmation, even when this config's cached status is still Stopped.
+    app.jobs.clear();
+    app.runtime("duplicate-a").shared.lock().status = Status::Running;
+    assert!(
+        !app.request_restore("duplicate-b", archive),
+        "the live status of every config in the folder must be checked"
+    );
+    assert!(app.jobs.is_empty());
+}
+
+#[test]
+fn a_job_keeps_its_folder_guard_after_its_config_is_removed() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("guard-orphan");
+    let archive = crafthost::backup::create(&dir, "world", true).unwrap();
+    let ctx = settled_ctx();
+    let mut app = make_app(
+        &ctx,
+        vec![
+            server_config("orphan-a", "Orphan A", &dir),
+            server_config("orphan-b", "Orphan B", &dir),
+        ],
+    );
+    let mut job = running_job(
+        Some("orphan-a"),
+        Some(&dir),
+        JobKind::Backup {
+            server_id: "orphan-a".to_string(),
+            automatic: false,
+            outcome: Arc::new(Mutex::new(None)),
+        },
+    );
+    job.label = "Backing up Orphan A".to_string();
+    app.jobs.push(job);
+
+    // The config that started the job is removed while the job still runs. A
+    // duplicate config for the same folder must inherit the folder guard from
+    // the job's captured directory, not from the vanished config.
+    app.cfg.servers.retain(|server| server.id != "orphan-a");
+
+    assert!(
+        !app.request_restore("orphan-b", archive),
+        "a duplicate config must still refuse a restore while the orphaned job runs"
+    );
+    assert_eq!(app.jobs.len(), 1, "no restore job may be added");
+    let before = app.jobs.len();
+    app.download_version("orphan-b", "1.21.4".to_string());
+    assert_eq!(
+        app.jobs.len(),
+        before,
+        "a download must be refused too: the orphaned job still owns the folder"
+    );
+    app.create_backup("orphan-b");
+    assert_eq!(
+        app.jobs.len(),
+        before,
+        "a backup must be refused while another job owns the folder"
+    );
+    assert!(
+        app.toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("background job")),
+        "the refusal should be visible: {:?}",
+        app.toasts
+            .iter()
+            .map(|toast| toast.text.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    // The same scope must still protect Start when the orphaned job is a restore.
+    app.jobs.clear();
+    let mut orphan_restore = running_job(
+        Some("orphan-a"),
+        Some(&dir),
+        JobKind::Restore {
+            server_id: "orphan-a".to_string(),
+            archive_name: "backup-orphan.zip".to_string(),
+        },
+    );
+    orphan_restore.label = "Restoring Orphan A".to_string();
+    app.jobs.push(orphan_restore);
+    app.start_server("orphan-b");
+    assert_eq!(
+        app.status_of("orphan-b"),
+        Status::Stopped,
+        "an orphaned restore must still block Start for a duplicate config"
+    );
+}
+
+#[test]
+fn panicked_restore_failure_says_where_the_old_world_may_be() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("restore-panic");
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("restore-panic", "Restore Panic", &dir)],
+    );
+    let job = running_job(
+        Some("restore-panic"),
+        Some(&dir),
+        JobKind::Restore {
+            server_id: "restore-panic".to_string(),
+            archive_name: "backup-panic.zip".to_string(),
+        },
+    );
+    {
+        let mut progress = job.progress.lock().unwrap_or_else(|e| e.into_inner());
+        progress.done = true;
+        progress.error = Some("background job panicked: injected".to_string());
+    }
+    app.jobs.push(job);
+    app.tick(&ctx);
+
+    let failure = app
+        .restore_failures
+        .first()
+        .expect("a panicked restore must open the failure dialog");
+    assert!(
+        failure.detail.contains(".crafthost-restore-old-"),
+        "the panic detail should name the possible recovery folder: {}",
+        failure.detail
+    );
+    let detail = failure.detail.clone();
+    let harness = harness(app);
+    assert!(
+        harness.query_by_label(&detail).is_some(),
+        "the dialog must show the recovery hint, not only the toast"
+    );
+}
+
+#[test]
+fn restore_failure_dialog_shows_the_full_rollback_detail() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("restore-detail");
+    let detail = concat!(
+        "could not install the restored worlds; rollback also failed: ",
+        "the previous world was kept in ",
+        r"C:\Users\Someone\servers\minecraft\crafthost-restore-old-12345: ",
+        "access denied"
+    )
+    .to_string();
+    assert!(detail.len() > 96, "the header toast would truncate this");
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("restore-detail", "Restore Detail", &dir)],
+    );
+    let job = running_job(
+        Some("restore-detail"),
+        Some(&dir),
+        JobKind::Restore {
+            server_id: "restore-detail".to_string(),
+            archive_name: "backup-broken.zip".to_string(),
+        },
+    );
+    {
+        let mut progress = job.progress.lock().unwrap_or_else(|e| e.into_inner());
+        progress.done = true;
+        progress.error = Some(detail.clone());
+    }
+    app.jobs.push(job);
+
+    // A second failure queues behind the first, and a later successful restore
+    // must not erase either unread failure.
+    let second_detail = "second restore failed: previous world kept in .crafthost-restore-old-2";
+    let second = running_job(
+        Some("restore-detail"),
+        Some(&dir),
+        JobKind::Restore {
+            server_id: "restore-detail".to_string(),
+            archive_name: "backup-second.zip".to_string(),
+        },
+    );
+    {
+        let mut progress = second.progress.lock().unwrap_or_else(|e| e.into_inner());
+        progress.done = true;
+        progress.error = Some(second_detail.to_string());
+    }
+    app.jobs.push(second);
+    let success = running_job(
+        Some("restore-detail"),
+        Some(&dir),
+        JobKind::Restore {
+            server_id: "restore-detail".to_string(),
+            archive_name: "backup-good.zip".to_string(),
+        },
+    );
+    {
+        let mut progress = success.progress.lock().unwrap_or_else(|e| e.into_inner());
+        progress.done = true;
+        progress.message = "world".to_string();
+    }
+    app.jobs.push(success);
+    app.tick(&ctx);
+    assert!(app.jobs.is_empty());
+    assert_eq!(
+        app.restore_failures.len(),
+        2,
+        "a later success must not clear unread failures"
+    );
+
+    let mut harness = harness(app);
+    assert!(
+        harness.query_by_label(&detail).is_some(),
+        "the failure dialog must show the whole rollback/recovery detail"
+    );
+    assert!(
+        harness.query_by_label(second_detail).is_none(),
+        "the second failure waits until the first dialog is closed"
+    );
+    assert!(
+        harness
+            .query_by_label("1 more failed restore queued.")
+            .is_some(),
+        "the dialog should say another failure is waiting"
+    );
+    harness
+        .get_all_by_label("Close")
+        .last()
+        .expect("failure dialog close button")
+        .click();
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label(second_detail).is_some(),
+        "closing the first dialog shows the queued failure"
+    );
+    harness
+        .get_all_by_label("Close")
+        .last()
+        .expect("second failure dialog close button")
+        .click();
+    harness.run_steps(2);
+    assert!(
+        harness.state().restore_failures.is_empty(),
+        "closing every failure dialog drains the queue"
+    );
+}
+
+#[test]
+fn failed_restore_reports_the_job_error_and_keeps_the_world() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("restore-failure-ui");
+    let backups = dir.join("backups");
+    fs::create_dir_all(&backups).unwrap();
+    let archive = backups.join("broken.zip");
+    {
+        use std::io::Write;
+        let file = fs::File::create(&archive).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("world/level.dat", opts).unwrap();
+        zip.write_all(b"backup world").unwrap();
+        zip.start_file("world/region", opts).unwrap();
+        zip.write_all(b"not a folder").unwrap();
+        zip.start_file("world/region/r.9.9.mca", opts).unwrap();
+        zip.write_all(b"cannot extract").unwrap();
+        zip.finish().unwrap();
+    }
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("restore-failure-ui", "Restore Failure", &dir)],
+    );
+    app.server_ui
+        .entry("restore-failure-ui".to_string())
+        .or_default()
+        .confirm_restore = Some(archive);
+    let mut harness = harness(app);
+
+    harness.get_by_label("Restore now").click();
+    wait_for_jobs(&mut harness, 30_000);
+
+    assert_eq!(
+        fs::read(dir.join("world/level.dat")).unwrap(),
+        b"original level",
+        "a failed restore must leave the current world untouched"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("Restore Failure failed")),
+        "the failure toast should reach the user: {:?}",
+        harness
+            .state()
+            .toasts
+            .iter()
+            .map(|toast| toast.text.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        harness
+            .query_by_label("Could not restore broken.zip.")
+            .is_some(),
+        "the failure dialog should open for the archive"
+    );
+    assert!(
+        harness
+            .state()
+            .restore_failures
+            .first()
+            .is_some_and(|failure| !failure.detail.trim().is_empty()),
+        "the failure dialog should carry the archive error"
+    );
+    assert!(
+        !harness.state().restore_failures.is_empty(),
+        "the failure should stay visible until closed"
+    );
+    harness
+        .get_all_by_label("Close")
+        .last()
+        .expect("failure dialog close button")
+        .click();
+    harness.run_steps(2);
+    assert!(
+        harness.state().restore_failures.is_empty(),
+        "Close should dismiss the failure dialog"
+    );
+    assert!(
+        harness
+            .query_by_label("Could not restore broken.zip.")
+            .is_none(),
+        "the closed failure dialog should be gone"
+    );
+    assert!(
+        harness.query_by_label("Restore now").is_none(),
+        "the confirmation should close when the job starts"
+    );
+    assert!(
+        fs::read_dir(&dir).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".crafthost-restore")),
+        "a failed background restore must clean up its staging folders"
+    );
+}
+
+#[test]
+fn preset_dialog_applies_gameplay_and_keeps_identity() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("presets");
+    fs::write(
+        dir.join("server.properties"),
+        "server-port=25666\nmotd=Keep me\nlevel-name=world\nlevel-seed=42\nwhite-list=true\n",
+    )
+    .unwrap();
+    let cfg = server_config("presets", "Presets", &dir);
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.tab = Tab::Settings;
+    let mut harness = harness(app);
+    assert!(
+        harness.query_by_label("Migrate version").is_some(),
+        "the Setup card is visible at the top of Settings"
+    );
+    harness.get_by_label("Server presets").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Apply SMP").is_some());
+    assert!(harness.query_by_label("Apply PvP").is_some());
+
+    harness.get_by_label("Apply PvP").click();
+    harness.run_steps(2);
+
+    let props = Properties::load(&dir);
+    assert_eq!(props.get_or("gamemode", ""), "survival");
+    assert_eq!(props.get_or("difficulty", ""), "hard");
+    assert_eq!(props.get_or("spawn-protection", ""), "0");
+    assert!(props.get_bool("enable-command-block", false));
+    assert_eq!(props.port(), 25666, "a preset must not change the port");
+    assert_eq!(props.get_or("motd", ""), "Keep me");
+    assert_eq!(props.get_or("level-name", ""), "world");
+    assert_eq!(props.get_or("level-seed", ""), "42");
+    assert!(props.get_bool("white-list", false));
+    assert!(!harness.state().show_presets, "applying closes the dialog");
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("PvP preset applied")),
+        "the applied preset should be confirmed"
+    );
+}
+
+#[test]
+fn preset_refuses_to_discard_unsaved_properties() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("preset-unsaved");
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("preset-unsaved", "Preset unsaved", &dir)],
+    );
+    app.server_ui
+        .entry("preset-unsaved".to_string())
+        .or_default()
+        .props
+        .set("motd", "Unsaved MOTD");
+    app.open_presets("preset-unsaved");
+    let mut harness = harness(app);
+
+    harness.get_by_label("Apply PvP").click();
+    harness.run_steps(2);
+
+    assert_eq!(
+        Properties::load(&dir).get_or("motd", ""),
+        "A Minecraft server",
+        "a refused preset must not write over the file"
+    );
+    assert_eq!(
+        harness
+            .state()
+            .server_ui
+            .get("preset-unsaved")
+            .unwrap()
+            .props
+            .get_or("motd", ""),
+        "Unsaved MOTD",
+        "the editor draft must be kept"
+    );
+    assert!(
+        harness.state().show_presets,
+        "the dialog must stay open so the user can save or reload first"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("unsaved server.properties")),
+        "the refusal must explain what to do: {:?}",
+        harness
+            .state()
+            .toasts
+            .iter()
+            .map(|toast| &toast.text)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn migration_dialog_offers_a_target_and_poll_updates_the_config() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("migration-ui");
+    let mut cfg = server_config("migration-ui", "Migration", &dir);
+    // An args-file Forge server has no single configured jar. Migration must
+    // install a normal jar and clear the old @args target on success.
+    cfg.jar.clear();
+    cfg.software = "Forge".to_string();
+    cfg.launch_args = "libraries/net/minecraftforge/forge/1.21.4-54.0.0/win_args.txt".into();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.version_list.push(VersionEntry {
+        id: "1.21.5".to_string(),
+        kind: "release".to_string(),
+        url: String::new(),
+    });
+    app.releases.push("1.21.5".to_string());
+    app.open_migration("migration-ui");
+    assert_eq!(app.migration.target_version, "1.21.5");
+    assert_eq!(
+        app.migration.software,
+        crafthost::migration::Software::Vanilla
+    );
+
+    // A finished migration is committed through poll_jobs, exactly like a real
+    // background download. No network or jar is needed to test the handoff.
+    let job = running_job(
+        Some("migration-ui"),
+        Some(&dir),
+        JobKind::Migration {
+            server_id: "migration-ui".to_string(),
+            version: "1.21.5".to_string(),
+            software: "Paper".to_string(),
+            jar: "server.jar".to_string(),
+        },
+    );
+    job.progress.lock().unwrap().message =
+        "1 worlds, 0 players, 0 plugins, 0 resource packs; backup pre-migration.zip".to_string();
+    job.progress.lock().unwrap().done = true;
+    app.jobs.push(job);
+    let mut harness = harness(app);
+
+    assert!(harness.query_by_label("Migrate server").is_some());
+    assert!(harness.query_by_label("Target Minecraft version").is_some());
+    assert!(harness.query_by_label("Migrate now").is_some());
+    wait_until(&mut harness, Duration::from_secs(3), |h| {
+        h.state().jobs.is_empty()
+    });
+    let saved = harness
+        .state()
+        .cfg
+        .find("migration-ui")
+        .expect("server still configured");
+    assert_eq!(saved.version, "1.21.5");
+    assert_eq!(saved.software, "Paper");
+    assert_eq!(saved.jar, "server.jar");
+    assert!(
+        saved.launch_args.is_empty(),
+        "migration must not keep a Forge args-file launch"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Migrated to Minecraft 1.21.5")),
+        "migration completion should name the new version"
+    );
+}
+
+#[test]
+fn saving_a_new_jar_clears_a_forge_args_launch() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("settings-jar-shape");
+    let mut cfg = server_config("settings-jar-shape", "Jar shape", &dir);
+    cfg.jar.clear();
+    cfg.software = "Forge".to_string();
+    cfg.launch_args = "libraries/net/minecraftforge/forge/1.21.4-54.0.0/win_args.txt".into();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    let mut edit = app
+        .cfg
+        .find("settings-jar-shape")
+        .expect("stored server")
+        .clone();
+    edit.jar = "server.jar".to_string();
+    edit.software = "Vanilla".to_string();
+    app.save_runtime_config("settings-jar-shape", &edit);
+    let saved = app.cfg.find("settings-jar-shape").expect("saved server");
+    assert_eq!(saved.jar, "server.jar");
+    assert_eq!(saved.software, "Vanilla");
+    assert!(
+        saved.launch_args.is_empty(),
+        "a normal jar must not keep the old Forge args-file launch"
+    );
+}
+
+#[test]
+fn migration_button_runs_the_real_backup_and_jar_swap() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("migration-live");
+    let cfg = server_config("migration-live", "Migration live", &dir);
+    let (url, server) = tiny_migration_server();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.version_list.push(VersionEntry {
+        id: "1.21.5".to_string(),
+        kind: "release".to_string(),
+        url,
+    });
+    app.releases = vec!["1.21.4".to_string(), "1.21.5".to_string()];
+    app.open_migration("migration-live");
+    let mut harness = harness(app);
+    assert_eq!(harness.state().migration.target_version, "1.21.5");
+
+    harness.get_by_label("Migrate now").click();
+    wait_for_jobs(&mut harness, 30_000);
+    server.join().unwrap();
+
+    let state = harness.state();
+    let saved = state.cfg.find("migration-live").expect("saved server");
+    assert_eq!(saved.version, "1.21.5");
+    assert_eq!(saved.software, "Vanilla");
+    let previous = dir.join("server.jar.previous-1.21.4");
+    assert_eq!(fs::read(&previous).unwrap(), b"placeholder jar");
+    assert!(
+        fs::metadata(dir.join("server.jar")).unwrap().len() > 4096,
+        "the target jar should be installed"
+    );
+    let backups = state
+        .server_ui
+        .get("migration-live")
+        .map(|ui| ui.backups.len())
+        .unwrap_or(0);
+    assert_eq!(backups, 1, "the pre-migration backup should be listed");
+    assert!(
+        state
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Migrated to Minecraft 1.21.5")),
+        "completion should be visible: {:?}",
+        state
+            .toasts
+            .iter()
+            .map(|toast| &toast.text)
+            .collect::<Vec<_>>()
+    );
+    assert!(state
+        .server_ui
+        .get("migration-live")
+        .unwrap()
+        .world_commands
+        .is_empty());
+    assert!(
+        !dir.join(".crafthost-migration-download.jar").exists(),
+        "the staging jar should be gone"
+    );
+}
+
+#[test]
+fn setup_dialogs_keep_the_server_they_were_opened_for() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir_a = server_dir("setup-target-a");
+    let dir_b = server_dir("setup-target-b");
+    fs::create_dir_all(dir_a.join("plugins")).unwrap();
+    write_plugin_jar(&dir_a.join("plugins/Multiverse-Core-5.8.2.jar"));
+    let mut a = server_config("setup-target-a", "Target A", &dir_a);
+    a.software = "Paper".to_string();
+    let b = server_config("setup-target-b", "Target B", &dir_b);
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![a, b]);
+    app.tab = Tab::Settings;
+    app.open_migration("setup-target-a");
+    let mut harness = harness(app);
+    harness.state_mut().selected = Some("setup-target-b".to_string());
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().migration_server.as_deref(),
+        Some("setup-target-a"),
+        "changing the sidebar must not retarget an open migration dialog"
+    );
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+
+    harness.state_mut().open_presets("setup-target-a");
+    harness.state_mut().selected = Some("setup-target-b".to_string());
+    harness.run_steps(2);
+    harness.get_by_label("Apply SMP").click();
+    harness.run_steps(2);
+    let props_a = Properties::load(&dir_a);
+    let props_b = Properties::load(&dir_b);
+    assert_eq!(props_a.get_or("gamemode", ""), "survival");
+    assert_eq!(props_b.get_or("gamemode", ""), "");
+
+    harness.state_mut().open_multiworld("setup-target-a");
+    harness.run_steps(2);
+    harness.get_by_label("Set up worlds").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness
+            .state()
+            .server_ui
+            .get("setup-target-a")
+            .map(|ui| ui.world_commands.len())
+            .unwrap_or(0),
+        2,
+        "the multiworld queue belongs to the dialog's server"
+    );
+    assert!(harness
+        .state()
+        .server_ui
+        .get("setup-target-b")
+        .map(|ui| ui.world_commands.is_empty())
+        .unwrap_or(true));
+}
+
+#[test]
+fn multiworld_uses_the_unsaved_settings_version() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("migration-draft");
+    fs::create_dir_all(dir.join("plugins")).unwrap();
+    write_plugin_jar(&dir.join("plugins/Multiverse-Core-5.8.2.jar"));
+    let mut cfg = server_config("migration-draft", "Draft Server", &dir);
+    cfg.software = "Paper".to_string();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg.clone()]);
+    let mut draft = cfg;
+    draft.version = "1.21.5".to_string();
+    app.server_ui
+        .entry("migration-draft".to_string())
+        .or_default()
+        .draft = Some(draft);
+    app.start_multiworld_setup(
+        "migration-draft",
+        vec![crafthost::multiworld::WorldSpec::new(
+            "arena",
+            crafthost::multiworld::WorldEnvironment::Normal,
+        )
+        .unwrap()],
+    );
+    assert_eq!(
+        app.cfg.find("migration-draft").unwrap().version,
+        "1.21.5",
+        "the job must use the version the user sees in Settings"
+    );
+    assert_eq!(
+        app.server_ui.get("migration-draft").map(|state| state
+            .world_commands
+            .iter()
+            .map(|command| command.command.clone())
+            .collect::<Vec<_>>()),
+        Some(vec!["mv create arena normal".to_string()])
+    );
+}
+
+#[test]
+fn unknown_loader_migration_requires_an_explicit_acknowledgement() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("unknown-loader");
+    let mut cfg = server_config("unknown-loader", "Forge server", &dir);
+    cfg.software = "Forge".to_string();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.open_migration("unknown-loader");
+    let mut harness = harness(app);
+
+    assert!(
+        harness.get_by_label("Migrate now").is_disabled(),
+        "an unsupported loader must not be migrated by default"
+    );
+    assert!(
+        harness
+            .query_by_label("I understand and want to replace the loader jar")
+            .is_some(),
+        "the dialog must require an explicit loader-replacement confirmation"
+    );
+    harness
+        .get_by_label("I understand and want to replace the loader jar")
+        .click();
+    harness.run_steps(2);
+    assert!(harness.state().migration.acknowledge_loader);
+    assert!(
+        !harness.get_by_label("Migrate now").is_disabled(),
+        "confirmation should enable migration"
+    );
+
+    // The same check is enforced outside the dialog: a programmatic call
+    // without the acknowledgement must not replace a Forge jar.
+    harness.state_mut().migration.acknowledge_loader = false;
+    let before = harness.state().jobs.len();
+    harness.state_mut().migrate_server(
+        "unknown-loader",
+        "1.21.4".to_string(),
+        crafthost::migration::Software::Vanilla,
+    );
+    assert_eq!(
+        harness.state().jobs.len(),
+        before,
+        "an unacknowledged loader migration must not start"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("Confirm the loader replacement")),
+        "the refusal should explain the missing confirmation"
+    );
+}
+
+#[test]
+fn properties_save_is_blocked_during_a_background_job() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("props-job");
+    let cfg = server_config("props-job", "Properties job", &dir);
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.jobs.push(running_job(
+        Some("props-job"),
+        Some(&dir),
+        JobKind::Migration {
+            server_id: "props-job".to_string(),
+            version: "1.21.4".to_string(),
+            software: "Vanilla".to_string(),
+            jar: "server.jar".to_string(),
+        },
+    ));
+    app.server_ui
+        .entry("props-job".to_string())
+        .or_default()
+        .props
+        .set("motd", "Draft during job");
+    app.tab = Tab::Settings;
+    let mut harness = harness(app);
+
+    harness.get_by_label("Save properties").click();
+    harness.run_steps(2);
+    assert_eq!(
+        Properties::load(&dir).get_or("motd", ""),
+        "A Minecraft server",
+        "a background job must prevent writing the properties draft"
+    );
+    assert!(harness
+        .state()
+        .toasts
+        .iter()
+        .any(|toast| toast.error && toast.text.contains("before saving server.properties")));
+}
+
+#[test]
+fn migration_is_refused_while_a_migration_job_is_running() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("migration-guard");
+    let cfg = server_config("migration-guard", "Migration guard", &dir);
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.version_list.push(VersionEntry {
+        id: "1.21.5".to_string(),
+        kind: "release".to_string(),
+        url: String::new(),
+    });
+    let job = running_job(
+        Some("migration-guard"),
+        Some(&dir),
+        JobKind::Migration {
+            server_id: "migration-guard".to_string(),
+            version: "1.21.5".to_string(),
+            software: "Paper".to_string(),
+            jar: "server.jar".to_string(),
+        },
+    );
+    app.jobs.push(job);
+    let before = app.jobs.len();
+    app.migrate_server(
+        "migration-guard",
+        "1.21.5".to_string(),
+        crafthost::migration::Software::Paper,
+    );
+    assert_eq!(app.jobs.len(), before, "no second migration may start");
+    assert!(
+        !app.can_close(),
+        "closing during a migration could interrupt the jar swap"
+    );
+    assert!(
+        app.toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("Wait for the running background job")),
+        "the refusal should explain why: {:?}",
+        app.toasts
+            .iter()
+            .map(|toast| &toast.text)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn multiworld_setup_queues_world_commands_for_a_paper_server() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("multiworld");
+    fs::create_dir_all(dir.join("plugins")).unwrap();
+    write_plugin_jar(&dir.join("plugins/Multiverse-Core-5.8.2.jar"));
+    let mut cfg = server_config("multiworld", "Paper Worlds", &dir);
+    cfg.software = "Paper".to_string();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.tab = Tab::Settings;
+    let mut harness = harness(app);
+    harness.get_by_label("Multiworld").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().multiworld.worlds.len(), 2);
+
+    assert!(harness.query_by_label("Multiworld setup").is_some());
+    assert!(harness.query_by_label("Worlds to create").is_some());
+    assert!(harness
+        .query_by_label("Multiverse-Core detected in plugins/.")
+        .is_some());
+    harness.get_by_label("Set up worlds").click();
+    harness.run_steps(2);
+
+    assert!(!harness.state().show_multiworld);
+    assert!(
+        harness.state().jobs.is_empty(),
+        "the plugin is already installed"
+    );
+    let pending: Vec<String> = harness
+        .state()
+        .server_ui
+        .get("multiworld")
+        .expect("server ui")
+        .world_commands
+        .iter()
+        .map(|command| command.command.clone())
+        .collect();
+    assert_eq!(
+        pending,
+        vec![
+            "mv create pvp normal".to_string(),
+            "mv create creative normal".to_string()
+        ]
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Crafthost will create pvp, creative")),
+        "the queued worlds should be confirmed"
+    );
+
+    // A second setup pass must append to the queue, not replace worlds that have
+    // not been created yet.
+    harness.state_mut().open_multiworld("multiworld");
+    harness.run_steps(2);
+    replace_text(&mut harness, "New world name", "arena");
+    harness.get_by_label("Add world").click();
+    harness.run_steps(2);
+    harness.get_by_label("Set up worlds").click();
+    harness.run_steps(2);
+    let pending: Vec<String> = harness
+        .state()
+        .server_ui
+        .get("multiworld")
+        .expect("server ui")
+        .world_commands
+        .iter()
+        .map(|command| command.command.clone())
+        .collect();
+    assert_eq!(
+        pending,
+        vec![
+            "mv create pvp normal".to_string(),
+            "mv create creative normal".to_string(),
+            "mv create arena normal".to_string()
+        ],
+        "a later setup must append new worlds instead of erasing the queue"
+    );
+}
+
+#[test]
+fn multiworld_confirms_world_results_and_retries_failures() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("multiworld-confirm");
+    fs::create_dir_all(dir.join("plugins")).unwrap();
+    write_plugin_jar(&dir.join("plugins/Multiverse-Core-5.8.2.jar"));
+    let mut cfg = server_config("multiworld-confirm", "Multiworld confirm", &dir);
+    cfg.software = "Paper".to_string();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.tab = Tab::Settings;
+    app.open_multiworld("multiworld-confirm");
+    let mut harness = harness(app);
+
+    harness.get_by_label("Set up worlds").click();
+    harness.run_steps(2);
+    // Fill the visible console cache first: the result cursor must still find a
+    // line that arrives after the cache has stopped growing.
+    let after_seq = {
+        let runtime = harness.state_mut().runtime("multiworld-confirm");
+        runtime.shared.lock().status = Status::Running;
+        runtime.shared.bump();
+        for i in 0..1_300 {
+            runtime
+                .shared
+                .push(LogKind::Info, format!("filler line {i}"));
+        }
+        runtime.last_log_seq()
+    };
+    {
+        let state = harness
+            .state_mut()
+            .server_ui
+            .get_mut("multiworld-confirm")
+            .expect("server ui");
+        assert_eq!(state.world_commands.len(), 2);
+        state.world_commands[0].state = WorldCommandState::Sent;
+        state.world_commands[0].sent_at = Some(0.0);
+        state.world_commands[0].after_seq = after_seq;
+    }
+    {
+        let runtime = harness.state_mut().runtime("multiworld-confirm");
+        runtime.shared.push(
+            LogKind::Info,
+            "[12:00:00] [Server thread/INFO]: [Multiverse-Core] World 'pvp' created!",
+        );
+    }
+    harness.run_steps(2);
+    let state = harness
+        .state()
+        .server_ui
+        .get("multiworld-confirm")
+        .expect("server ui");
+    assert_eq!(state.world_commands[0].state, WorldCommandState::Created);
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| !toast.error && toast.text.contains("created world 'pvp'")),
+        "successful world creation must be confirmed: {:?}",
+        harness
+            .state()
+            .toasts
+            .iter()
+            .map(|toast| &toast.text)
+            .collect::<Vec<_>>()
+    );
+
+    {
+        let state = harness
+            .state_mut()
+            .server_ui
+            .get_mut("multiworld-confirm")
+            .expect("server ui");
+        state.world_commands[1].state = WorldCommandState::Sent;
+        state.world_commands[1].sent_at = Some(0.0);
+        state.world_commands[1].after_seq = 0;
+    }
+    {
+        let runtime = harness.state_mut().runtime("multiworld-confirm");
+        runtime.shared.push(
+            LogKind::Warn,
+            "[12:00:01] [Server thread/INFO]: World 'creative' already exists!",
+        );
+    }
+    harness.run_steps(2);
+    let state = harness
+        .state()
+        .server_ui
+        .get("multiworld-confirm")
+        .expect("server ui");
+    assert_eq!(
+        state.world_commands[1].state,
+        WorldCommandState::AlreadyPresent,
+        "an existing world meets the setup goal and must not be a dead-end failure"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| !toast.error && toast.text.contains("already exists")),
+        "an existing world should be reported as an informational outcome"
+    );
+    assert!(
+        harness
+            .query_by_label(
+                "Multiworld: created: pvp · already present: creative. Commands run after the server reports ready."
+            )
+            .is_some(),
+        "the durable status must name both the created and already-present worlds"
+    );
+    assert!(
+        harness.query_by_label("Retry failed").is_none(),
+        "an already-present world must not offer a retry that can only fail again"
+    );
+
+    // No reply must become a visible failure instead of a forever-pending row.
+    let after_seq = harness
+        .state()
+        .runtimes
+        .get("multiworld-confirm")
+        .map(|runtime| runtime.last_log_seq())
+        .unwrap_or(0);
+    {
+        let state = harness
+            .state_mut()
+            .server_ui
+            .get_mut("multiworld-confirm")
+            .expect("server ui");
+        state.world_commands[1].state = WorldCommandState::Sent;
+        state.world_commands[1].sent_at = Some(-1000.0);
+        state.world_commands[1].after_seq = after_seq;
+    }
+    harness.run_steps(2);
+    let state = harness
+        .state()
+        .server_ui
+        .get("multiworld-confirm")
+        .expect("server ui");
+    assert!(
+        matches!(state.world_commands[1].state, WorldCommandState::Failed(_)),
+        "a command with no reply must time out visibly: {:?}",
+        state.world_commands[1].state
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("within 5 minutes")),
+        "the timeout should explain itself"
+    );
+    assert!(
+        harness
+            .query_by_label(
+                "Multiworld failed: creative (no response from Multiverse after 5 minutes)."
+            )
+            .is_some(),
+        "the timeout reason must remain visible after the toast expires"
+    );
+    harness.get_by_label("Retry failed").click();
+    harness.run_steps(2);
+    let state = harness
+        .state()
+        .server_ui
+        .get("multiworld-confirm")
+        .expect("server ui");
+    assert_eq!(
+        state.world_commands[1].state,
+        WorldCommandState::Queued,
+        "retry should put a timed-out world back in the queue"
+    );
+    assert!(harness.query_by_label("Retry failed").is_none());
+
+    // A stop while waiting must not leave a Sent row blocking later commands.
+    let after_seq = {
+        let runtime = harness.state_mut().runtime("multiworld-confirm");
+        let seq = runtime.last_log_seq();
+        runtime.shared.lock().status = Status::Stopped;
+        runtime.shared.bump();
+        seq
+    };
+    {
+        let state = harness
+            .state_mut()
+            .server_ui
+            .get_mut("multiworld-confirm")
+            .expect("server ui");
+        state.world_commands[1].state = WorldCommandState::Sent;
+        state.world_commands[1].sent_at = Some(0.0);
+        state.world_commands[1].after_seq = after_seq;
+    }
+    harness.run_steps(2);
+    let state = harness
+        .state()
+        .server_ui
+        .get("multiworld-confirm")
+        .expect("server ui");
+    match &state.world_commands[1].state {
+        WorldCommandState::Failed(reason) => assert!(reason.contains("server stopped")),
+        other => panic!("a stopped server must not leave a Sent command: {other:?}"),
+    }
+
+    // A result that arrived just before the stop must still win over the
+    // stopped-server fallback.
+    let after_seq = {
+        let runtime = harness.state_mut().runtime("multiworld-confirm");
+        let seq = runtime.last_log_seq();
+        // Make the echo line part of the command window even though this test
+        // does not exercise the real send path here.
+        runtime
+            .shared
+            .push(LogKind::Command, "> mv create creative normal");
+        seq
+    };
+    {
+        let state = harness
+            .state_mut()
+            .server_ui
+            .get_mut("multiworld-confirm")
+            .expect("server ui");
+        state.world_commands[1].state = WorldCommandState::Sent;
+        state.world_commands[1].sent_at = Some(0.0);
+        state.world_commands[1].after_seq = after_seq;
+    }
+    {
+        let runtime = harness.state_mut().runtime("multiworld-confirm");
+        runtime.shared.push(
+            LogKind::Info,
+            "[12:00:02] [Server thread/INFO]: [Multiverse-Core] World 'creative' created!",
+        );
+        runtime.shared.lock().status = Status::Stopped;
+        runtime.shared.bump();
+    }
+    harness.run_steps(2);
+    let state = harness
+        .state()
+        .server_ui
+        .get("multiworld-confirm")
+        .expect("server ui");
+    assert_eq!(
+        state.world_commands[1].state,
+        WorldCommandState::Created,
+        "a success already in the log must not be reported as a stop failure"
+    );
+}
+
+#[test]
+fn multiworld_send_path_records_the_command_and_result_window() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("multiworld-send");
+    fs::create_dir_all(dir.join("plugins")).unwrap();
+    write_plugin_jar(&dir.join("plugins/Multiverse-Core-5.8.2.jar"));
+    let mut cfg = server_config("multiworld-send", "Multiworld send", &dir);
+    cfg.software = "Paper".to_string();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.tab = Tab::Settings;
+    app.open_multiworld("multiworld-send");
+    let mut harness = harness(app);
+
+    harness.get_by_label("Set up worlds").click();
+    harness.run_steps(2);
+
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    {
+        let runtime = harness.state_mut().runtime("multiworld-send");
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+        drop(inner);
+        runtime.shared.bump();
+    }
+    harness.run_steps(2);
+
+    let state = harness
+        .state()
+        .server_ui
+        .get("multiworld-send")
+        .expect("server ui");
+    assert_eq!(
+        state.world_commands[0].state,
+        WorldCommandState::Sent,
+        "the first queued world should be delivered by the real flush path"
+    );
+    assert_eq!(
+        String::from_utf8(sent.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap(),
+        "mv create pvp normal\n"
+    );
+    let after_seq = state.world_commands[0].after_seq;
+    assert!(
+        after_seq
+            <= harness
+                .state_mut()
+                .runtime("multiworld-send")
+                .last_log_seq(),
+        "the result window must start at the send point"
+    );
+    // Age only the clock window: if the result is missed, the next tick must
+    // take the timeout branch, so Created also proves timeout was bypassed.
+    {
+        let state = harness
+            .state_mut()
+            .server_ui
+            .get_mut("multiworld-send")
+            .expect("server ui");
+        state.world_commands[0].sent_at = Some(-1000.0);
+    }
+
+    {
+        let runtime = harness.state_mut().runtime("multiworld-send");
+        // The result arrives only after the ordinary 6,000-line buffer has
+        // already discarded the echo and every line around it.
+        for i in 0..6_001 {
+            // Even result-shaped noise must not displace the reply that comes
+            // after the ordinary buffer bound.
+            runtime
+                .shared
+                .push(LogKind::Info, format!("World 'churn{i}' created!"));
+        }
+        runtime.shared.push(
+            LogKind::Info,
+            "[12:00:00] [Server thread/INFO]: [Multiverse-Core] World 'pvp' created!",
+        );
+        // Churn after the reply too: the ordinary buffer would now have
+        // evicted the created line, so the command capture is what saves it.
+        for i in 0..6_001 {
+            runtime
+                .shared
+                .push(LogKind::Info, format!("World 'after{i}' created!"));
+        }
+    }
+    harness.run_steps(2);
+    let state = harness
+        .state()
+        .server_ui
+        .get("multiworld-send")
+        .expect("server ui");
+    assert_eq!(
+        state.world_commands[0].state,
+        WorldCommandState::Created,
+        "a result read through the send path's window must create the world"
+    );
+    assert!(
+        harness
+            .query_by_label(
+                "Multiworld: 1 queued · created: pvp. Commands run after the server reports ready."
+            )
+            .is_some(),
+        "the durable status must name created worlds, not only count them"
+    );
+    assert!(
+        !harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("within 5 minutes")),
+        "a churned-away result must never surface as a timeout"
+    );
+
+    harness.get_by_label("Clear results").click();
+    harness.run_steps(2);
+    let state = harness
+        .state()
+        .server_ui
+        .get("multiworld-send")
+        .expect("server ui");
+    assert_eq!(
+        state.world_commands.len(),
+        1,
+        "clearing results must keep the still-queued world"
+    );
+    assert_eq!(state.world_commands[0].state, WorldCommandState::Queued);
+    assert!(
+        harness.query_by_label("Cancel queued").is_none(),
+        "queued worlds must not be discardable by one unconfirmed click"
+    );
+    let state = harness
+        .state()
+        .server_ui
+        .get("multiworld-send")
+        .expect("server ui");
+    assert_eq!(
+        state.world_commands.len(),
+        1,
+        "the remaining queued world must stay pending"
+    );
+}
+
+#[test]
+fn multiworld_command_missing_survives_an_intervening_console_command() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("multiworld-missing");
+    fs::create_dir_all(dir.join("plugins")).unwrap();
+    write_plugin_jar(&dir.join("plugins/Multiverse-Core-5.8.2.jar"));
+    let mut cfg = server_config("multiworld-missing", "Multiworld missing", &dir);
+    cfg.software = "Paper".to_string();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.tab = Tab::Settings;
+    app.open_multiworld("multiworld-missing");
+    let mut harness = harness(app);
+
+    harness.get_by_label("Set up worlds").click();
+    harness.run_steps(2);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    {
+        let runtime = harness.state_mut().runtime("multiworld-missing");
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+        drop(inner);
+        runtime.shared.bump();
+    }
+    harness.run_steps(2);
+
+    let sent_at = {
+        let state = harness
+            .state()
+            .server_ui
+            .get("multiworld-missing")
+            .expect("server ui");
+        assert_eq!(state.world_commands[0].state, WorldCommandState::Sent);
+        state.world_commands[0].sent_at.expect("send timestamp")
+    };
+
+    {
+        let runtime = harness.state_mut().runtime("multiworld-missing");
+        // The user's command echo lands after our /mv echo and before the
+        // server answers the /mv command.
+        runtime.shared.push(LogKind::Command, "> time set day");
+        runtime.shared.push(
+            LogKind::Warn,
+            "Unknown or incomplete command, see below for error",
+        );
+    }
+    harness.run_steps(2);
+
+    let state = harness
+        .state()
+        .server_ui
+        .get("multiworld-missing")
+        .expect("server ui");
+    match &state.world_commands[0].state {
+        WorldCommandState::Failed(reason) => assert!(
+            reason.contains("/mv command was not recognized"),
+            "the missing-command reason should be actionable: {reason}"
+        ),
+        other => panic!("the intervening command hid the missing /mv: {other:?}"),
+    }
+    assert!(
+        harness.state().now - sent_at < 5.0,
+        "the missing command must resolve before the five-minute timeout"
+    );
+    assert!(
+        !harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("within 5 minutes")),
+        "the bogus timeout must not be reported"
+    );
+}
+
+#[test]
+fn multiworld_command_missing_wins_after_plugin_banner() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("multiworld-loaded");
+    fs::create_dir_all(dir.join("plugins")).unwrap();
+    write_plugin_jar(&dir.join("plugins/Multiverse-Core-5.8.2.jar"));
+    let mut cfg = server_config("multiworld-loaded", "Multiworld loaded", &dir);
+    cfg.software = "Paper".to_string();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.tab = Tab::Settings;
+    app.open_multiworld("multiworld-loaded");
+    let mut harness = harness(app);
+
+    harness.get_by_label("Set up worlds").click();
+    harness.run_steps(2);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    {
+        let runtime = harness.state_mut().runtime("multiworld-loaded");
+        runtime.shared.push(
+            LogKind::Info,
+            "[Server thread/INFO]: [Multiverse-Core] Enabling Multiverse-Core v5",
+        );
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+        drop(inner);
+        runtime.shared.bump();
+    }
+    harness.run_steps(2);
+    let sent_at = {
+        let state = harness
+            .state()
+            .server_ui
+            .get("multiworld-loaded")
+            .expect("server ui");
+        assert_eq!(state.world_commands[0].state, WorldCommandState::Sent);
+        state.world_commands[0].sent_at.expect("send timestamp")
+    };
+
+    {
+        let runtime = harness.state_mut().runtime("multiworld-loaded");
+        runtime.shared.push(LogKind::Command, "> bad user command");
+        runtime.shared.push(
+            LogKind::Warn,
+            "Unknown or incomplete command, see below for error",
+        );
+    }
+    harness.run_steps(2);
+    let state = harness
+        .state()
+        .server_ui
+        .get("multiworld-loaded")
+        .expect("server ui");
+    match &state.world_commands[0].state {
+        WorldCommandState::Failed(reason) => assert!(
+            reason.contains("/mv command was not recognized"),
+            "the plugin banner must not hide the missing-command reason: {reason}"
+        ),
+        other => panic!("the plugin banner hid the missing /mv: {other:?}"),
+    }
+    assert!(
+        harness.state().now - sent_at < 5.0,
+        "the missing command must resolve before the five-minute timeout"
+    );
+    assert!(
+        !harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("within 5 minutes")),
+        "the bogus timeout must not be reported after the plugin banner"
+    );
+}
+
+#[test]
+fn multiworld_requires_paper_instead_of_queueing_vanilla_commands() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("multiworld-vanilla");
+    let cfg = server_config("multiworld-vanilla", "Vanilla multiworld", &dir);
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.open_multiworld("multiworld-vanilla");
+    let mut harness = harness(app);
+    assert!(harness
+        .query_by_label("Multiworld requires Paper so plugins can load. Switch the server with Version migration first.")
+        .is_some());
+    let button = harness.get_by_label("Set up worlds");
+    assert!(button.is_disabled(), "Vanilla setup must be disabled");
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .state()
+            .server_ui
+            .get("multiworld-vanilla")
+            .map(|ui| ui.world_commands.is_empty())
+            .unwrap_or(true),
+        "no Multiverse command may be queued for Vanilla"
+    );
+}
+
+#[test]
+fn join_server_launches_the_selected_prism_instance_and_remembers_it() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    struct EnvGuard(&'static str);
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var(self.0);
+        }
+    }
+
+    let dir = server_dir("join-test");
+    let mut props = Properties::load(&dir);
+    props.set("server-port", "25666");
+    props.set("server-ip", "192.168.1.20");
+    props.save(&dir).unwrap();
+    fs::write(dir.join("server.jar"), b"test server").unwrap();
+    fs::remove_file(dir.join("eula.txt")).unwrap();
+
+    let prism_root = ui_root().join("fake-prism-data");
+    let instance = prism_root.join("instances").join("Test 1.21.4");
+    fs::create_dir_all(&instance).unwrap();
+    fs::write(instance.join("instance.cfg"), "name=Test Instance\n").unwrap();
+    fs::write(
+        instance.join("mmc-pack.json"),
+        r#"{"components":[{"uid":"net.minecraft","version":"1.21.4"}]}"#,
+    )
+    .unwrap();
+    let prism_launcher = ui_root().join("fake-prism-launcher.exe");
+    fs::write(&prism_launcher, b"test launcher").unwrap();
+
+    let _prism_launcher = EnvGuard("CRAFTHOST_PRISM_LAUNCHER");
+    let _prism_data = EnvGuard("CRAFTHOST_PRISM_DATA");
+    let _multimc_launcher = EnvGuard("CRAFTHOST_MULTIMC_LAUNCHER");
+    let _multimc_data = EnvGuard("CRAFTHOST_MULTIMC_DATA");
+    std::env::set_var("CRAFTHOST_PRISM_LAUNCHER", &prism_launcher);
+    std::env::set_var("CRAFTHOST_PRISM_DATA", &prism_root);
+    std::env::set_var("CRAFTHOST_MULTIMC_LAUNCHER", &prism_launcher);
+    std::env::set_var("CRAFTHOST_MULTIMC_DATA", &prism_root);
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config("join-test", "Join test", &dir)]);
+    let runtime = app.runtime("join-test");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    let launched = Arc::new(Mutex::new(Vec::new()));
+    let recorded = launched.clone();
+    app.join_opener = Arc::new(move |plan| {
+        recorded.lock().unwrap().push(plan.clone());
+        Ok(())
+    });
+    let mut harness = harness(app);
+
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    assert!(harness.state().join.open, "join dialog should open");
+    assert!(
+        harness.query_by_label("192.168.1.20:25666").is_some(),
+        "the join dialog should show the address players can use"
+    );
+    assert!(
+        harness
+            .query_by_role_and_label(egui::accesskit::Role::ComboBox, "Launcher")
+            .is_some(),
+        "the launcher picker needs its visible label as its accessible name"
+    );
+    assert!(
+        harness
+            .query_by_role_and_label(egui::accesskit::Role::ComboBox, "Instance")
+            .is_some(),
+        "the instance picker needs its visible label as its accessible name"
+    );
+    snapshot(&mut harness, "16-join-dialog");
+
+    harness.get_by_label("Test join now").click();
+    harness.run_steps(1);
+    let plans = launched.lock().unwrap();
+    assert_eq!(plans.len(), 1, "one launcher process should be planned");
+    assert_eq!(
+        plans[0].args,
+        vec![
+            "--dir".to_string(),
+            prism_root.to_string_lossy().to_string(),
+            "--launch".to_string(),
+            "Test 1.21.4".to_string(),
+            "--server".to_string(),
+            "192.168.1.20:25666".to_string(),
+        ]
+    );
+    assert_eq!(
+        harness.state().cfg.find("join-test").unwrap().join_instance,
+        "Test 1.21.4"
+    );
+    assert_eq!(
+        harness.state().cfg.find("join-test").unwrap().join_launcher,
+        "prism"
+    );
+    let persisted = AppConfig::load();
+    let persisted = persisted.find("join-test").expect("saved join target");
+    assert_eq!(persisted.join_launcher, "prism");
+    assert_eq!(persisted.join_instance, "Test 1.21.4");
+    drop(plans);
+    launched.lock().unwrap().clear();
+
+    // The picker is only shown when several launchers are found, and choosing
+    // one must reach both the launch plan and the saved config.
+    harness.state_mut().open_join("join-test");
+    harness.run_steps(2);
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Launcher")
+        .click();
+    harness.run_steps(2);
+    harness
+        .get_all_by_label("MultiMC")
+        .last()
+        .expect("detected MultiMC should be offered")
+        .click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().join.selected_client,
+        1,
+        "the launcher picker should update the selected client"
+    );
+    harness.get_by_label("Test join now").click();
+    harness.run_steps(1);
+    assert_eq!(
+        harness.state().cfg.find("join-test").unwrap().join_launcher,
+        "multimc"
+    );
+    assert_eq!(launched.lock().unwrap().len(), 1);
+    launched.lock().unwrap().clear();
+
+    // Start & join goes through the real dialog button, asks for the EULA, and
+    // waits for Running instead of opening a client against a dead port.
+    {
+        let runtime = harness.state_mut().runtime("join-test");
+        runtime.shared.lock().status = Status::Stopped;
+        runtime.cache.status = Status::Stopped;
+    }
+    harness.state_mut().open_join("join-test");
+    harness.run_steps(2);
+    harness.get_by_label("Start & test join").click();
+    harness.run_steps(1);
+    assert_eq!(
+        harness.state().eula_prompt.as_deref(),
+        Some("join-test"),
+        "the first start should ask for the EULA"
+    );
+    assert!(
+        harness.state().join.pending,
+        "join should wait for readiness"
+    );
+    assert!(
+        launched.lock().unwrap().is_empty(),
+        "no client may open before the server is ready"
+    );
+    harness
+        .get_by_label("I have read and accept the Minecraft End User License Agreement")
+        .click();
+    harness.run_steps(1);
+    harness.get_by_label("Accept and start").click();
+    harness.run_steps(1);
+    assert!(harness.state().eula_prompt.is_none());
+    assert!(
+        dir.join("eula.txt").is_file(),
+        "accepting through the dialog should write eula.txt"
+    );
+    {
+        let runtime = harness.state_mut().runtime("join-test");
+        runtime.shared.lock().status = Status::Starting;
+        runtime.cache.status = Status::Starting;
+    }
+    harness.run_steps(1);
+    harness.state_mut().refresh_join();
+    assert!(
+        harness.state().join.pending,
+        "refreshing discovery must not cancel the pending join"
+    );
+    {
+        let runtime = harness.state_mut().runtime("join-test");
+        runtime.shared.lock().status = Status::Running;
+        runtime.cache.status = Status::Running;
+    }
+    harness.run_steps(1);
+    assert_eq!(launched.lock().unwrap().len(), 1);
+    assert!(
+        !harness.state().join.open,
+        "the dialog closes after joining"
+    );
+
+    // An EULA answer must not throw away the join intent. The client opens
+    // after the accepted server actually starts.
+    launched.lock().unwrap().clear();
+    {
+        let runtime = harness.state_mut().runtime("join-test");
+        runtime.shared.lock().status = Status::Stopped;
+        runtime.cache.status = Status::Stopped;
+    }
+    harness.state_mut().join.open = true;
+    harness.state_mut().eula_prompt = Some("join-test".to_string());
+    harness.state_mut().start_server_and_join("join-test");
+    assert!(
+        harness.state().join.pending,
+        "the join intent should survive the EULA prompt"
+    );
+    assert!(harness
+        .state()
+        .join
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("EULA")));
+    harness.state_mut().eula_prompt = None;
+    {
+        let runtime = harness.state_mut().runtime("join-test");
+        runtime.shared.lock().status = Status::Starting;
+        runtime.cache.status = Status::Starting;
+    }
+    harness.run_steps(1);
+    assert!(launched.lock().unwrap().is_empty());
+    {
+        let runtime = harness.state_mut().runtime("join-test");
+        runtime.shared.lock().status = Status::Running;
+        runtime.cache.status = Status::Running;
+    }
+    harness.run_steps(1);
+    assert_eq!(
+        launched.lock().unwrap().len(),
+        1,
+        "the client should open after the accepted server starts"
+    );
+
+    // The same real app path must bracket IPv6 and keep the configured port.
+    props.set("server-ip", "::1");
+    props.save(&dir).unwrap();
+    assert_eq!(
+        harness.state().join_address("join-test").as_deref(),
+        Some("[::1]:25666")
+    );
+}
+
+#[test]
+fn join_fallback_states_offer_truthful_actions_and_copy() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("join-fallback");
+    let mut props = Properties::load(&dir);
+    props.set("server-port", "25666");
+    props.save(&dir).unwrap();
+    let cfg = server_config("join-fallback", "Fallback test", &dir);
+    let official = ui_root().join("fake-official-launcher.exe");
+    fs::write(&official, b"test launcher").unwrap();
+    let prism = Client {
+        kind: ClientKind::Prism,
+        program: ui_root().join("fake-prism-launcher.exe"),
+        root: ui_root().join("fake-prism-data"),
+        instances: Vec::new(),
+        flatpak_app: None,
+    };
+
+    // Official launcher installed, but no client can be opened directly and
+    // the server has no usable port.
+    {
+        let ctx = egui::Context::default();
+        let mut app = make_app(&ctx, vec![cfg.clone()]);
+        let runtime = app.runtime(&cfg.id);
+        runtime.shared.lock().status = Status::Running;
+        runtime.cache.status = Status::Running;
+        app.open_join(&cfg.id);
+        app.join.detection = Detection {
+            clients: Vec::new(),
+            official: Some(official.clone()),
+        };
+        app.join.selected_instance.clear();
+        app.server_ui.get_mut(&cfg.id).unwrap().port = 0;
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_label(
+                    "Set server-port in Settings first; there is no join address to copy."
+                )
+                .is_some(),
+            "the missing-address fallback must say why there is no copyable address"
+        );
+        assert!(harness.query_by_label("Copy address").is_none());
+        assert!(harness.query_by_label("Open official launcher").is_none());
+        assert!(harness.query_by_label("Get Minecraft").is_none());
+        assert!(harness.query_by_label("Test join now").is_none());
+        assert!(harness.state().toasts.is_empty());
+    }
+
+    // A detected Prism install with no instances must offer the official
+    // fallback instead of a dead Test join button.
+    {
+        let ctx = egui::Context::default();
+        let mut app = make_app(&ctx, vec![cfg.clone()]);
+        let runtime = app.runtime(&cfg.id);
+        runtime.shared.lock().status = Status::Running;
+        runtime.cache.status = Status::Running;
+        app.open_join(&cfg.id);
+        app.join.detection = Detection {
+            clients: vec![prism.clone()],
+            official: Some(official.clone()),
+        };
+        app.join.selected_client = 0;
+        app.join.selected_instance.clear();
+        app.server_ui.get_mut(&cfg.id).unwrap().port = 25666;
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        assert!(harness
+            .query_by_label("Prism Launcher is installed, but it has no instances yet. Create one there, then refresh.")
+            .is_some());
+        assert!(harness.query_by_label("Open official launcher").is_some());
+        assert!(harness.query_by_label("Copy address").is_some());
+        assert!(harness.query_by_label("Test join now").is_none());
+        assert!(harness.query_by_label("Start & test join").is_none());
+        assert!(harness.state().toasts.is_empty());
+    }
+
+    // No client and no official launcher, with no address: the fallback must
+    // offer only Get Minecraft and must not tell the user to copy nothing.
+    {
+        let ctx = egui::Context::default();
+        let mut app = make_app(&ctx, vec![cfg.clone()]);
+        let runtime = app.runtime(&cfg.id);
+        runtime.shared.lock().status = Status::Running;
+        runtime.cache.status = Status::Running;
+        app.open_join(&cfg.id);
+        app.join.detection = Detection {
+            clients: Vec::new(),
+            official: None,
+        };
+        app.server_ui.get_mut(&cfg.id).unwrap().port = 0;
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        assert!(harness
+            .query_by_label("Set server-port in Settings first; there is no join address to copy.")
+            .is_some());
+        assert!(harness.query_by_label("Get Minecraft").is_some());
+        assert!(harness.query_by_label("Copy address").is_none());
+        assert!(harness.query_by_label("Open official launcher").is_none());
+        assert!(harness.query_by_label("Test join now").is_none());
+        #[cfg(windows)]
+        assert!(harness
+            .query_by_label(
+                "Using the Microsoft Store launcher? Open it from the Start menu; Crafthost cannot detect that package."
+            )
+            .is_some());
+        assert!(harness.state().toasts.is_empty());
+    }
+
+    // No Prism or MultiMC at all: the official launcher is the only fallback,
+    // and it must not pretend to provide a direct join.
+    {
+        let ctx = egui::Context::default();
+        let mut app = make_app(&ctx, vec![cfg.clone()]);
+        let runtime = app.runtime(&cfg.id);
+        runtime.shared.lock().status = Status::Running;
+        runtime.cache.status = Status::Running;
+        app.open_join(&cfg.id);
+        app.join.detection = Detection {
+            clients: Vec::new(),
+            official: Some(official.clone()),
+        };
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let recorded = opened.clone();
+        app.official_opener = Arc::new(move |path| {
+            recorded.lock().unwrap().push(path.to_path_buf());
+            Ok(())
+        });
+        app.server_ui.get_mut(&cfg.id).unwrap().port = 25666;
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        assert!(harness
+            .query_by_label("Crafthost can direct-join Prism Launcher and MultiMC. The official launcher has no supported server-launch command, so copy the address and use Multiplayer → Direct Connection.")
+            .is_some());
+        assert!(harness.query_by_label("Open official launcher").is_some());
+        assert!(harness.query_by_label("Copy address").is_some());
+        assert!(harness
+            .query_by_label("Opening the launcher also copies the address.")
+            .is_some());
+        assert!(harness.query_by_label("Test join now").is_none());
+        assert!(harness.query_by_label("Start & test join").is_none());
+        harness.get_by_label("Open official launcher").click();
+        harness.run_steps(1);
+        assert_eq!(opened.lock().unwrap().as_slice(), &[official]);
+        assert!(harness.state().toasts.iter().any(|toast| {
+            !toast.error
+                && toast.text
+                    == "Minecraft Launcher opened; the server address is copied. Use Multiplayer → Direct Connection."
+        }));
+    }
+}
+
+#[test]
+fn test_join_status_ping_shows_motd_version_and_players_without_launching() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let (port, server) = support::status_server(
+        r#"{"version":{"name":"1.21.4","protocol":769},"players":{"max":20,"online":3},"description":{"text":"Crafthost Test Server"}}"#,
+        2,
+    );
+    let dir = server_dir("join-status");
+    let mut props = Properties::load(&dir);
+    props.set("server-port", &port.to_string());
+    props.save(&dir).unwrap();
+
+    let mut seeded = AppConfig {
+        servers: vec![server_config("join-status", "Status test", &dir)],
+        schedules: Default::default(),
+    };
+    seeded.servers[0].join_launcher = "prism".to_string();
+    seeded.servers[0].join_instance = "existing-instance".to_string();
+    seeded.save();
+    let config_before = fs::read_to_string(config_path()).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, seeded.servers.clone());
+    let before_launcher = app.cfg.servers[0].join_launcher.clone();
+    let before_instance = app.cfg.servers[0].join_instance.clone();
+    assert_eq!(before_launcher, "prism");
+    assert_eq!(before_instance, "existing-instance");
+    let launches = Arc::new(Mutex::new(0usize));
+    let launches_seen = launches.clone();
+    app.join_opener = Arc::new(move |_| {
+        *launches_seen.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        Ok(())
+    });
+    let runtime = app.runtime("join-status");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    app.server_ui.get_mut("join-status").unwrap().port = port;
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    harness.get_by_label("Check status").click();
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.state().join.check.result().is_some()
+    });
+
+    let result = harness.state().join.check.result().cloned().unwrap();
+    let online = match result {
+        CheckResult::Online(status) => status,
+        other => panic!("expected an online status, got {other:?}"),
+    };
+    assert_eq!(online.motd, "Crafthost Test Server");
+    assert_eq!(online.version_name.as_deref(), Some("1.21.4"));
+    assert_eq!(online.protocol, Some(769));
+    assert_eq!(online.players_online, Some(3));
+    assert_eq!(online.players_max, Some(20));
+    assert!(online.latency_ms < 5_000);
+    assert_eq!(*launches.lock().unwrap_or_else(|e| e.into_inner()), 0);
+    assert_eq!(
+        harness.state().cfg.servers[0].join_launcher,
+        before_launcher
+    );
+    assert_eq!(
+        harness.state().cfg.servers[0].join_instance,
+        before_instance
+    );
+    assert_eq!(
+        fs::read_to_string(config_path()).unwrap(),
+        config_before,
+        "the status check must not write the config file"
+    );
+    let persisted = AppConfig::load();
+    assert_eq!(persisted.servers[0].join_launcher, "prism");
+    assert_eq!(persisted.servers[0].join_instance, "existing-instance");
+    assert!(harness.query_by_label("Status online").is_some());
+    assert!(harness
+        .query_by_label("MOTD · Crafthost Test Server")
+        .is_some());
+    assert!(harness
+        .query_by_label("Version · 1.21.4 (protocol 769)")
+        .is_some());
+    assert!(harness.query_by_label("Players · 3/20").is_some());
+
+    // A live status response remains valid while the JVM is still starting.
+    let runtime = harness.state_mut().runtime("join-status");
+    runtime.shared.lock().status = Status::Starting;
+    runtime.cache.status = Status::Starting;
+    harness.run_steps(2);
+    assert!(harness.state().join.check.result().is_some());
+
+    // Changing the address invalidates the old response immediately.
+    harness
+        .state_mut()
+        .server_ui
+        .get_mut("join-status")
+        .unwrap()
+        .port = port + 1;
+    harness.run_steps(2);
+    assert!(harness.state().join.check.result().is_none());
+
+    // A second real status request after restoring the address proves the
+    // result is not merely retained by the first response.
+    harness
+        .state_mut()
+        .server_ui
+        .get_mut("join-status")
+        .unwrap()
+        .port = port;
+    harness.run_steps(1);
+    harness.get_by_label("Check status").click();
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.state().join.check.result().is_some()
+    });
+    assert!(matches!(
+        harness.state().join.check.result(),
+        Some(CheckResult::Online(_))
+    ));
+
+    // Stopping clears the successful response.
+    let runtime = harness.state_mut().runtime("join-status");
+    runtime.shared.lock().status = Status::Stopped;
+    runtime.cache.status = Status::Stopped;
+    harness.run_steps(2);
+    assert!(harness.state().join.check.result().is_none());
+    assert!(harness.query_by_label("Check status").is_none());
+    assert!(harness
+        .query_by_label("Start the server to check its status.")
+        .is_some());
+    server.join().unwrap();
+}
+
+#[test]
+fn test_join_status_closed_port_shows_connection_error() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let port = support::closed_port();
+    let dir = server_dir("join-status-closed");
+    let mut props = Properties::load(&dir);
+    props.set("server-port", &port.to_string());
+    props.save(&dir).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("join-status-closed", "Status closed", &dir)],
+    );
+    let runtime = app.runtime("join-status-closed");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    app.server_ui.get_mut("join-status-closed").unwrap().port = port;
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    harness.get_by_label("Check status").click();
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.state().join.check.result().is_some()
+    });
+    let result = harness.state().join.check.result().cloned().unwrap();
+    match result {
+        CheckResult::Offline(error) => assert_eq!(error.kind, StatusErrorKind::Connection),
+        other => panic!("expected a connection error, got {other:?}"),
+    }
+    assert!(harness.query_by_label("Status offline").is_some());
+    assert!(harness
+        .query_by_label("Status check failed · Connection refused or timed out")
+        .is_some());
+}
+
+#[test]
+fn test_join_status_result_renders_in_the_dialog() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("join-status-snapshot");
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config(
+            "join-status-snapshot",
+            "Status snapshot",
+            &dir,
+        )],
+    );
+    let runtime = app.runtime("join-status-snapshot");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    harness.state_mut().join.check.set_checker(Arc::new(|_, _| {
+        Ok(ServerStatus {
+            motd: "Crafthost Test Server".to_string(),
+            version_name: Some("1.21.4".to_string()),
+            protocol: Some(769),
+            players_online: Some(3),
+            players_max: Some(20),
+            latency_ms: 7,
+        })
+    }));
+    harness.get_by_label("Check status").click();
+    wait_until(&mut harness, Duration::from_secs(2), |harness| {
+        harness.state().join.check.result().is_some()
+    });
+    snapshot(&mut harness, "17-join-status");
+}
+
+#[test]
+fn test_join_status_bare_listener_shows_handshake_error() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let (port, bare) = support::silent_server();
+    let dir = server_dir("join-status-bare");
+    let mut props = Properties::load(&dir);
+    props.set("server-port", &port.to_string());
+    props.save(&dir).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("join-status-bare", "Bare listener", &dir)],
+    );
+    let runtime = app.runtime("join-status-bare");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    app.server_ui.get_mut("join-status-bare").unwrap().port = port;
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    harness.get_by_label("Check status").click();
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.state().join.check.result().is_some()
+    });
+    let result = harness.state().join.check.result().cloned().unwrap();
+    match result {
+        CheckResult::Offline(error) => assert_eq!(error.kind, StatusErrorKind::Handshake),
+        other => panic!("a bare listener must not look online, got {other:?}"),
+    }
+    assert!(harness.query_by_label("Status offline").is_some());
+    assert!(harness
+        .query_by_label("Status check failed · Minecraft handshake rejected or timed out")
+        .is_some());
+    bare.join().unwrap();
+}
+
+#[test]
+fn test_join_status_malformed_response_shows_malformed_error() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let (port, server) = support::status_server("not json", 1);
+    let dir = server_dir("join-status-malformed");
+    let mut props = Properties::load(&dir);
+    props.set("server-port", &port.to_string());
+    props.save(&dir).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config(
+            "join-status-malformed",
+            "Malformed status",
+            &dir,
+        )],
+    );
+    let runtime = app.runtime("join-status-malformed");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    app.server_ui.get_mut("join-status-malformed").unwrap().port = port;
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    harness.get_by_label("Check status").click();
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.state().join.check.result().is_some()
+    });
+    let result = harness.state().join.check.result().cloned().unwrap();
+    match result {
+        CheckResult::Offline(error) => assert_eq!(error.kind, StatusErrorKind::Malformed),
+        other => panic!("a malformed response must not look online, got {other:?}"),
+    }
+    assert!(harness.query_by_label("Status offline").is_some());
+    assert!(harness
+        .query_by_label("Status check failed · Not a Minecraft status server (malformed response)")
+        .is_some());
+    server.join().unwrap();
+}
+
+#[test]
+fn test_join_status_from_an_old_dialog_is_discarded() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir_a = server_dir("status-stale-a");
+    let dir_b = server_dir("status-stale-b");
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![
+            server_config("status-stale-a", "Status A", &dir_a),
+            server_config("status-stale-b", "Status B", &dir_b),
+        ],
+    );
+    for id in ["status-stale-a", "status-stale-b"] {
+        let runtime = app.runtime(id);
+        runtime.shared.lock().status = Status::Running;
+        runtime.cache.status = Status::Running;
+    }
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    harness.state_mut().join.check.set_checker(Arc::new(|_, _| {
+        std::thread::sleep(Duration::from_millis(600));
+        Ok(ServerStatus {
+            motd: "old response".to_string(),
+            version_name: Some("1.21.4".to_string()),
+            protocol: Some(769),
+            players_online: Some(1),
+            players_max: Some(20),
+            latency_ms: 1,
+        })
+    }));
+    harness.get_by_label("Check status").click();
+    harness.run_steps(1);
+    assert!(
+        harness.state().join.check.is_running(),
+        "the old status check must actually be in flight before switching dialogs"
+    );
+    harness.state_mut().open_join("status-stale-b");
+    harness.run_steps(2);
+    assert_eq!(harness.state().join.check.server(), Some("status-stale-b"));
+    std::thread::sleep(Duration::from_millis(700));
+    harness.run_steps(2);
+    assert!(
+        harness.state().join.check.result().is_none(),
+        "an old status response must not land in the new dialog"
+    );
+}
+
+#[test]
+#[ignore = "downloads a Minecraft server jar, needs Java and ~2 GB RAM"]
+fn live_server_flow_through_ui() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    // A Java runtime inside the test data folder, so the app detects it itself.
+    let java = minecraft::install_java(21, &mut |_, _| {}).expect("install Java 21");
+    assert!(java.is_file(), "java executable should exist");
+
+    let versions = minecraft::fetch_versions().expect("version manifest");
+    let entry = versions
+        .iter()
+        .find(|v| v.id == "1.21.4")
+        .or_else(|| versions.iter().find(|v| v.kind == "release"))
+        .cloned()
+        .expect("a release version");
+
+    let dir = ui_root().join("servers").join("live");
+    let _ = fs::remove_dir_all(&dir);
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.version_list = versions.clone();
+    app.releases = vec![entry.id.clone()];
+    app.java_list = minecraft::detect_java();
+    let mut harness = harness(app);
+
+    // 1. Create a real server by typing into the dialog and picking its version.
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "Server name", "Live UI server");
+    let dir_text = dir.to_string_lossy().replace('\\', "/");
+    replace_text(&mut harness, "Server folder", &dir_text);
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Minecraft version")
+        .click();
+    harness.run_steps(2);
+    harness
+        .get_all_by_label(&entry.id)
+        .last()
+        .expect("version option in the combo")
+        .click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().new.version,
+        entry.id,
+        "the version combo should choose what gets downloaded"
+    );
+    harness.state_mut().new.ram = 2048;
+    harness.run_steps(1);
+    harness.get_by_label("Create server").click();
+    wait_for_jobs(&mut harness, 300_000);
+
+    let id = harness
+        .state()
+        .cfg
+        .servers
+        .first()
+        .map(|s| s.id.clone())
+        .expect("server created through the dialog");
+    assert!(
+        dir.join("server.jar").is_file(),
+        "the server jar should be downloaded"
+    );
+
+    // 1b. Downloading from Settings must persist only the version choice, never
+    // unsaved runtime edits sitting in the draft.
+    let saved_jvm = AppConfig::load()
+        .find(&id)
+        .map(|s| s.jvm_args.clone())
+        .expect("created server in the config");
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "JVM arguments", "-XX:+UseSerialGC");
+    harness.run_steps(2);
+    harness.get_by_label("Download").click();
+    wait_for_jobs(&mut harness, 300_000);
+    let persisted = AppConfig::load();
+    assert_eq!(
+        persisted.find(&id).map(|s| s.jvm_args.as_str()),
+        Some(saved_jvm.as_str()),
+        "Download must not save unsaved runtime edits"
+    );
+
+    // Keep the live server on loopback. Every run installs a fresh JRE under a
+    // new temp path, and a listener on all interfaces makes Windows Firewall
+    // add (and prompt for) a rule for each throw-away runtime.
+    let mut props = Properties::load(&dir);
+    props.set("server-ip", "127.0.0.1");
+    props.save(&dir).unwrap();
+
+    // 2. Start it and wait for the console to report readiness.
+    harness.get_by_label("Console").click();
+    harness.run_steps(2);
+    harness.get_by_label("Start server").click();
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while Instant::now() < deadline {
+        harness.step();
+        if harness.state().status_of(&id) == Status::Running {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(
+        harness.state().status_of(&id),
+        Status::Running,
+        "server did not come online.\n{}",
+        console_text(&harness, &id)
+    );
+
+    // 3. Send a command from the console input.
+    harness.get_by_label("Live console").type_text("list");
+    harness.run_steps(2);
+    harness.get_by_label("Send").click();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        harness.step();
+        if console_text(&harness, &id).contains("players online") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        console_text(&harness, &id).contains("players online"),
+        "the live console should show the answer to `list`:\n{}",
+        console_text(&harness, &id)
+    );
+    assert_inside(
+        "live console",
+        "command input",
+        bounds(&harness, "Live console"),
+        screen(),
+    );
+    assert_inside(
+        "live console",
+        "send button",
+        bounds(&harness, "Send"),
+        screen(),
+    );
+    snapshot_only(&mut harness, "16-live-console");
+
+    let pid1 = harness
+        .state()
+        .runtimes
+        .get(&id)
+        .and_then(|runtime| runtime.pid())
+        .expect("the running server should have a child process");
+
+    // 4. Restart through the header: the child is replaced and answers `list` again.
+    harness.get_by_label("Restart").click();
+    wait_until(&mut harness, Duration::from_secs(420), |h| {
+        h.state().status_of(&id) == Status::Running
+            && h.state()
+                .runtimes
+                .get(&id)
+                .and_then(|runtime| runtime.pid())
+                .map(|pid| pid != pid1)
+                .unwrap_or(false)
+    });
+    let pid2 = harness
+        .state()
+        .runtimes
+        .get(&id)
+        .and_then(|runtime| runtime.pid())
+        .expect("restarted server pid");
+    assert_ne!(pid2, pid1, "Restart must replace the child process");
+    assert!(
+        !pid_alive(pid1),
+        "the old server process should be gone after Restart"
+    );
+    assert!(
+        harness.query_by_label("Kill").is_some()
+            && harness.query_by_label("Start server").is_none(),
+        "the header should be back in its online state, not stuck transitional"
+    );
+    snapshot_only(&mut harness, "16b-live-restarted");
+
+    let lists_before = console_text(&harness, &id)
+        .matches("players online")
+        .count();
+    harness.get_by_label("Live console").type_text("list");
+    harness.run_steps(2);
+    harness.get_by_label("Send").click();
+    wait_until(&mut harness, Duration::from_secs(60), |h| {
+        console_text(h, &id).matches("players online").count() > lists_before
+    });
+
+    // 5. Stop gracefully, start again, then Kill and check the panel resets.
+    harness.get_by_label("Stop").click();
+    wait_until(&mut harness, Duration::from_secs(180), |h| {
+        h.state().status_of(&id) == Status::Stopped
+    });
+    assert!(!pid_alive(pid2), "Stop should end the restarted process");
+
+    harness.get_by_label("Start server").click();
+    wait_until(&mut harness, Duration::from_secs(300), |h| {
+        h.state().status_of(&id) == Status::Running
+    });
+    let pid3 = harness
+        .state()
+        .runtimes
+        .get(&id)
+        .and_then(|runtime| runtime.pid())
+        .expect("server pid after the second start");
+    assert_ne!(pid3, pid2, "a fresh start should have its own process");
+    snapshot_only(&mut harness, "16c-live-restarted-again");
+
+    harness.get_by_label("Kill").click();
+    wait_until(&mut harness, Duration::from_secs(30), |h| {
+        h.state().status_of(&id) == Status::Stopped
+    });
+    assert!(
+        harness
+            .state()
+            .runtimes
+            .get(&id)
+            .and_then(|runtime| runtime.pid())
+            .is_none(),
+        "Kill must reap the child process"
+    );
+    // Let the header redraw with the stopped state before reading the widget tree.
+    harness.run_steps(3);
+    assert_eq!(harness.state().status_of(&id), Status::Stopped);
+    assert!(
+        harness.query_by_label("Start server").is_some(),
+        "the stopped header should offer Start again"
+    );
+    assert!(
+        harness.query_by_label("Kill").is_none() && harness.query_by_label("Restart").is_none(),
+        "no stale running controls after Kill"
+    );
+    assert!(!pid_alive(pid3), "no server process should survive Kill");
+    snapshot_only(&mut harness, "16d-live-killed");
+
+    // 6. Back up the world from the Backups tab.
+    harness.get_by_label("Backups").click();
+    harness.run_steps(2);
+    harness.get_by_label("Create backup").click();
+    wait_for_jobs(&mut harness, 120_000);
+    assert_eq!(
+        harness
+            .state()
+            .server_ui
+            .get(&id)
+            .map(|u| u.backups.len())
+            .unwrap_or(0),
+        1,
+        "the backup should be listed"
+    );
+    snapshot_only(&mut harness, "17-live-backups");
+
+    // 7. Corrupt the world, then restore it through the confirmation dialog.
+    let level = dir.join("world/level.dat");
+    let original = fs::read(&level).expect("world level.dat");
+    fs::write(&level, b"corrupted").unwrap();
+
+    harness.get_by_label("Restore").click();
+    harness.run_steps(2);
+    snapshot_only(&mut harness, "18-live-restore-dialog");
+    harness.get_by_label("Restore now").click();
+    wait_for_jobs(&mut harness, 120_000);
+    assert_eq!(
+        fs::read(&level).unwrap(),
+        original,
+        "restore through the dialog should bring the world back"
+    );
+    assert_inside(
+        "live backups",
+        "restore button",
+        bounds(&harness, "Restore"),
+        (272.0, 0.0, WIDTH, HEIGHT),
+    );
+    snapshot_only(&mut harness, "19-live-restored");
+}
+
+#[test]
+#[ignore = "installs Java 21+25, downloads Minecraft 26.3 and needs ~2 GB RAM"]
+fn live_java_25_switch_through_start_button() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let java21 = minecraft::install_java(21, &mut |_, _| {}).expect("install Java 21");
+    let java25 = minecraft::install_java(25, &mut |_, _| {}).expect("install Java 25");
+    let versions = minecraft::fetch_versions().expect("version manifest");
+    let entry = versions
+        .iter()
+        .find(|v| v.id == "26.3")
+        .or_else(|| versions.iter().find(|v| v.kind == "release"))
+        .cloned()
+        .expect("a release version");
+
+    let dir = ui_root().join("servers").join("live-java25");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    minecraft::download_server(&dir, &entry, &mut |_, _| {}).expect("server jar");
+    minecraft::accept_eula(&dir).expect("eula");
+    let port = {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let mut props = Properties::load(&dir);
+    props.set("server-ip", "127.0.0.1");
+    props.set("server-port", port.to_string());
+    props.set_bool("online-mode", false);
+    props.set("level-type", "flat");
+    props.set("view-distance", "4");
+    props.set("simulation-distance", "4");
+    props.set_bool("enable-rcon", false);
+    props.set_bool("enable-query", false);
+    props.save(&dir).unwrap();
+
+    let mut cfg = server_config("live-java25", "Live Java 25", &dir);
+    cfg.version = entry.id.clone();
+    cfg.java_path = java21.to_string_lossy().to_string();
+    cfg.memory_min_mb = 1024;
+    cfg.memory_max_mb = 2048;
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.java_list = minecraft::detect_java();
+    let mut harness = harness(app);
+    assert!(
+        harness.query_by_label("Start server").is_some(),
+        "the existing server should offer Start"
+    );
+    harness.get_by_label("Start server").click();
+
+    let mut saw_switch = false;
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while Instant::now() < deadline {
+        harness.step();
+        saw_switch |= harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Using Java 25"));
+        if harness.state().status_of("live-java25") == Status::Running {
+            break;
+        }
+        if harness.state().status_of("live-java25") == Status::Stopped
+            && harness.state().runtimes.get("live-java25").is_some()
+        {
+            let logs = harness
+                .state()
+                .runtimes
+                .get("live-java25")
+                .map(|runtime| {
+                    runtime
+                        .cache
+                        .logs
+                        .iter()
+                        .map(|line| line.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            panic!("server exited before ready:\n{logs}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        saw_switch,
+        "Start should report switching from Java 21 to 25"
+    );
+    assert_eq!(
+        harness.state().status_of("live-java25"),
+        Status::Running,
+        "Minecraft 26.3 should run under the selected Java 25"
+    );
+    assert_eq!(
+        harness
+            .state()
+            .cfg
+            .find("live-java25")
+            .map(|cfg| cfg.java_path.clone()),
+        Some(java25.to_string_lossy().to_string()),
+        "the switch should be persisted"
+    );
+
+    harness.get_by_label("Stop").click();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while Instant::now() < deadline {
+        harness.step();
+        if harness.state().status_of("live-java25") == Status::Stopped {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        harness.state().status_of("live-java25"),
+        Status::Stopped,
+        "the server should stop gracefully"
+    );
+}
+
+/// End-to-end Windows Firewall proof. The first phase makes the real PowerShell
+/// helper exit 3 through a debug-only script, so it needs no UAC; the second
+/// phase opens the real UAC prompt and must be approved. It uses a copied JRE
+/// under the test's temp folder, so the two production Java rules are never
+/// touched. The created scratch rule must be removed afterwards with the manual
+/// elevated command documented in README.
+#[cfg(windows)]
+#[test]
+#[ignore = "needs real UAC approval, Java, and a downloaded Minecraft server"]
+fn live_firewall_failure_and_allow_path() {
+    use crafthost::firewall;
+    use std::net::{SocketAddr, TcpStream};
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const RULE_QUERY: &str = r#"$ErrorActionPreference = 'Stop'
+$java = $env:CRAFTHOST_JAVA
+$policy = New-Object -ComObject HNetCfg.FwPolicy2
+$active = [int]$policy.CurrentProfileTypes
+Write-Output ("ACTIVE=" + $active)
+$matching = @()
+foreach ($r in $policy.Rules) {
+    if ($r.ApplicationName -ieq $java -and
+        $r.Direction -eq 1 -and
+        $r.Action -eq 1 -and
+        $r.Enabled -and
+        $r.Protocol -eq 6 -and
+        (($r.Profiles -band $active) -ne 0)) {
+        $matching += $r
+    }
+}
+Write-Output ("COUNT=" + $matching.Count)
+foreach ($r in $matching) {
+    Write-Output ("RULE|" + $r.Name + "|" + $r.Enabled + "|" + $r.Direction + "|" + $r.Action + "|" + $r.Protocol + "|" + $r.Profiles + "|" + $r.LocalPorts + "|" + $r.ApplicationName)
+}
+"#;
+
+    fn copy_tree(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let target = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+    }
+
+    fn rule_report(java: &Path) -> (i64, Vec<String>) {
+        let output = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                RULE_QUERY,
+            ])
+            .env("CRAFTHOST_JAVA", java)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("PowerShell rule query");
+        assert!(
+            output.status.success(),
+            "rule query failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stdout);
+        let active = text
+            .lines()
+            .find_map(|line| line.strip_prefix("ACTIVE="))
+            .and_then(|value| value.trim().parse::<i64>().ok())
+            .expect("active profile bitmask");
+        let count = text
+            .lines()
+            .find_map(|line| line.strip_prefix("COUNT="))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .expect("matching rule count");
+        let rules = text
+            .lines()
+            .filter(|line| line.starts_with("RULE|"))
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(rules.len(), count, "every match should be reported: {text}");
+        (active, rules)
+    }
+
+    fn port_open() -> bool {
+        TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], 25565)),
+            Duration::from_millis(500),
+        )
+        .is_ok()
+    }
+
+    struct EnvGuard(&'static str);
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var(self.0);
+        }
+    }
+
+    let _guard = serial();
+    let _scratch = scratch();
+
+    // A fresh JRE under the test temp folder has no firewall rule. Copy it once
+    // more so the failure phase also starts from a rule-free path.
+    let java = minecraft::install_java(21, &mut |_, _| {}).expect("install Java 21");
+    assert!(java.is_file(), "scratch Java should exist");
+    let jre_root = java
+        .parent()
+        .expect("java bin folder")
+        .parent()
+        .expect("jre root");
+    let failure_jre = ui_root().join("java-failure");
+    copy_tree(jre_root, &failure_jre);
+    let failure_java = failure_jre
+        .join("bin")
+        .join(java.file_name().expect("java.exe"));
+    assert!(failure_java.is_file(), "failure Java copy should exist");
+    assert!(
+        !firewall::rule_installed(&java) && !firewall::rule_installed(&failure_java),
+        "scratch JREs must start without a firewall rule"
+    );
+    eprintln!(
+        "SCRATCH_JAVA={}\nFAILURE_JAVA={}\nRULE_NAME={}",
+        java.display(),
+        failure_java.display(),
+        firewall::rule_name(&java)
+    );
+
+    let versions = minecraft::fetch_versions().expect("version manifest");
+    let entry = versions
+        .iter()
+        .find(|v| v.id == "1.21.4")
+        .or_else(|| versions.iter().find(|v| v.kind == "release"))
+        .cloned()
+        .expect("a release version");
+    let dir = ui_root().join("servers").join("firewall-live");
+    let _ = fs::remove_dir_all(&dir);
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.firewall_override = None;
+    app.version_list = versions.clone();
+    app.releases = vec![entry.id.clone()];
+    app.java_list = minecraft::detect_java();
+    let mut harness = harness(app);
+
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "Server name", "Firewall live server");
+    let dir_text = dir.to_string_lossy().replace('\\', "/");
+    replace_text(&mut harness, "Server folder", &dir_text);
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Minecraft version")
+        .click();
+    harness.run_steps(2);
+    harness
+        .get_all_by_label(&entry.id)
+        .last()
+        .expect("version option in the combo")
+        .click();
+    harness.run_steps(2);
+    harness.state_mut().new.ram = 2048;
+    harness.run_steps(1);
+    harness.get_by_label("Create server").click();
+    wait_for_jobs(&mut harness, 300_000);
+    let id = harness
+        .state()
+        .cfg
+        .servers
+        .first()
+        .map(|s| s.id.clone())
+        .expect("server created through the dialog");
+    assert!(dir.join("server.jar").is_file(), "server jar downloaded");
+
+    // Listen on every interface: this is the path that would trigger Windows'
+    // own firewall prompt if the rule were missing or wrong.
+    let mut props = Properties::load(&dir);
+    props.set("server-ip", "");
+    props.set("server-port", "25565");
+    props.save(&dir).unwrap();
+    harness.get_by_label("Console").click();
+    harness.run_steps(2);
+
+    // Phase 1: the real PowerShell helper exits nonzero, as it does when an
+    // elevation is refused. Java must not start and the error must be visible.
+    let failure_env = EnvGuard("CRAFTHOST_TEST_FORCE_FIREWALL_FAILURE");
+    std::env::set_var("CRAFTHOST_TEST_FORCE_FIREWALL_FAILURE", "1");
+    harness.state_mut().cfg.find_mut(&id).unwrap().java_path =
+        failure_java.to_string_lossy().to_string();
+    harness.get_by_label("Start server").click();
+    wait_until(&mut harness, Duration::from_secs(20), |h| {
+        h.state().firewall_prompt.is_some()
+    });
+    assert_eq!(harness.state().status_of(&id), Status::Stopped);
+    assert!(
+        harness
+            .query_by_label("Stop Windows Firewall from asking about Java?")
+            .is_some(),
+        "the firewall dialog should be visible"
+    );
+    eprintln!("=== ELEVATION FAILURE INJECTED: no UAC prompt for this phase ===");
+    harness.get_by_label("Allow Java").click();
+    wait_until(&mut harness, Duration::from_secs(30), |h| {
+        !h.state().firewall.running()
+    });
+    harness.run_steps(2);
+    drop(failure_env);
+    assert!(
+        harness.state().firewall_helper_exit.is_none(),
+        "a failed helper must not record a successful exit code"
+    );
+    let failure_toasts = harness
+        .state()
+        .toasts
+        .iter()
+        .map(|toast| (toast.error, toast.text.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        harness.state().status_of(&id),
+        Status::Stopped,
+        "a failed elevation must leave the server stopped: {failure_toasts:?}"
+    );
+    assert!(harness.state().firewall_prompt.is_none());
+    assert!(
+        harness
+            .state()
+            .runtimes
+            .get(&id)
+            .and_then(|runtime| runtime.pid())
+            .is_none(),
+        "a failed elevation must not launch Java"
+    );
+    assert!(
+        failure_toasts
+            .iter()
+            .any(|(error, text)| *error && text.contains("helper exit 3")),
+        "the failed helper should surface its exit code: {failure_toasts:?}"
+    );
+    assert!(
+        !firewall::rule_installed(&failure_java),
+        "a failed elevation must not create a rule for the failure JRE"
+    );
+    eprintln!(
+        "ELEVATION_FAILURE_OK status=Stopped java_running=no error_visible=yes helper_exit=3"
+    );
+
+    // Phase 2: approve the real UAC prompt. The app should add the TCP rule and
+    // start the server; the second Start then sees the rule without a dialog.
+    harness.state_mut().toasts.clear();
+    harness.state_mut().firewall_skipped.clear();
+    harness.state_mut().cfg.find_mut(&id).unwrap().java_path = java.to_string_lossy().to_string();
+    harness.get_by_label("Start server").click();
+    wait_until(&mut harness, Duration::from_secs(20), |h| {
+        h.state().firewall_prompt.is_some()
+    });
+    assert_eq!(harness.state().status_of(&id), Status::Stopped);
+    eprintln!("=== UAC ALLOW: click Yes on the Windows UAC prompt now ===");
+    harness.get_by_label("Allow Java").click();
+    let deadline = Instant::now() + Duration::from_secs(240);
+    loop {
+        harness.step();
+        let status = harness.state().status_of(&id);
+        if status == Status::Running && !harness.state().firewall.running() {
+            break;
+        }
+        if !harness.state().firewall.running() && status == Status::Stopped {
+            let toasts = harness
+                .state()
+                .toasts
+                .iter()
+                .map(|toast| (toast.error, toast.text.clone()))
+                .collect::<Vec<_>>();
+            panic!(
+                "Allow Java did not start the server: {toasts:?}\n{}",
+                console_text(&harness, &id)
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the server did not come online after Allow Java; prompt_open={}, running={}\n{}",
+            harness.state().firewall_prompt.is_some(),
+            harness.state().firewall.running(),
+            console_text(&harness, &id)
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        harness.state().firewall_helper_exit,
+        Some(0),
+        "the Allow Java helper should have exited 0"
+    );
+    eprintln!(
+        "ALLOW_JAVA_HELPER_EXIT={} server_status=Running",
+        harness.state().firewall_helper_exit.unwrap()
+    );
+    assert!(harness.state().firewall_prompt.is_none());
+
+    let (active, rules) = rule_report(&java);
+    eprintln!("FIREWALL_RULE_REPORT active={active} rules={rules:?}");
+    assert_eq!(rules.len(), 1, "exactly one matching TCP rule: {rules:?}");
+    let fields = rules[0].split('|').collect::<Vec<_>>();
+    assert_eq!(fields.len(), 9, "rule report fields: {fields:?}");
+    assert_eq!(fields[0], "RULE");
+    assert!(fields[1].starts_with("Crafthost Java ("), "{fields:?}");
+    assert_eq!(fields[2], "True", "Enabled: {fields:?}");
+    assert_eq!(fields[3], "1", "Inbound: {fields:?}");
+    assert_eq!(fields[4], "1", "Allow: {fields:?}");
+    assert_eq!(fields[5], "6", "TCP: {fields:?}");
+    assert_eq!(fields[7], "*", "any local port: {fields:?}");
+    assert_eq!(
+        fields[8].to_lowercase(),
+        java.to_string_lossy().to_lowercase(),
+        "exact java.exe path: {fields:?}"
+    );
+    assert!(firewall::rule_installed(&java));
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !port_open() {
+        harness.step();
+        assert!(
+            Instant::now() < deadline,
+            "the running server should accept TCP on 127.0.0.1:25565"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let pid = harness
+        .state()
+        .runtimes
+        .get(&id)
+        .and_then(|runtime| runtime.pid())
+        .expect("running pid");
+
+    // The next Start must not open the Crafthost dialog again; this is the
+    // exact regression the request is about.
+    harness.get_by_label("Stop").click();
+    wait_until(&mut harness, Duration::from_secs(180), |h| {
+        h.state().status_of(&id) == Status::Stopped
+    });
+    assert!(!pid_alive(pid), "Stop should reap the server process");
+    assert!(
+        harness.state().firewall_prompt.is_none(),
+        "the rule already exists; no dialog on the next Start"
+    );
+    harness.get_by_label("Start server").click();
+    harness.run_steps(3);
+    assert!(
+        harness.state().firewall_prompt.is_none(),
+        "the next Start must see the rule and skip the dialog"
+    );
+    wait_until(&mut harness, Duration::from_secs(300), |h| {
+        h.state().status_of(&id) == Status::Running
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !port_open() {
+        harness.step();
+        assert!(
+            Instant::now() < deadline,
+            "the second Start should be reachable on 127.0.0.1:25565"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!("SECOND_START_OK status=Running firewall_dialog=no port_open=yes");
+    harness.get_by_label("Stop").click();
+    wait_until(&mut harness, Duration::from_secs(180), |h| {
+        h.state().status_of(&id) == Status::Stopped
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while port_open() {
+        harness.step();
+        assert!(
+            Instant::now() < deadline,
+            "the port should close after Stop"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!("FIREWALL_LIVE_ALLOW_AND_SILENT_RESTART_OK");
+}
+
+// ------------------------------------------------------- loader creation mocks
+
+/// A valid loader JAR with enough uncompressed padding to pass the server-JAR
+/// size check. Fabric's launcher also carries the live `install.properties`
+/// shape that Crafthost verifies.
+fn loader_jar(properties: Option<(&str, &str)>) -> Vec<u8> {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        if let Some((game, loader)) = properties {
+            writer
+                .start_file(
+                    "install.properties",
+                    zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Stored),
+                )
+                .unwrap();
+            writer
+                .write_all(
+                    format!("fabric-loader-version={loader}\ngame-version={game}\n").as_bytes(),
+                )
+                .unwrap();
+        }
+        writer
+            .start_file(
+                "META-INF/MANIFEST.MF",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+        writer
+            .write_all(b"Manifest-Version: 1.0\nMain-Class: test.Installer\n\n")
+            .unwrap();
+        writer
+            .start_file(
+                "padding.bin",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+        writer.write_all(&vec![b'x'; 2048]).unwrap();
+        writer.finish().unwrap();
+    }
+    cursor.into_inner()
+}
+
+/// Quilt's real generated launcher is a sub-1 KiB manifest-only JAR.
+fn tiny_launcher_jar() -> Vec<u8> {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        writer
+            .start_file(
+                "META-INF/MANIFEST.MF",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+        writer
+            .write_all(
+                b"Manifest-Version: 1.0\nMain-Class: org.quiltmc.loader.impl.launch.server.QuiltServerLauncher\n\n",
+            )
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    cursor.into_inner()
+}
+
+fn jar_entry_text(path: &Path, name: &str) -> String {
+    let mut archive = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+    let mut entry = archive.by_name(name).unwrap();
+    let mut text = String::new();
+    entry.read_to_string(&mut text).unwrap();
+    text
+}
+
+/// Serves the four official metadata shapes and their artifacts over loopback,
+/// including a Fabric launcher that can be made to fail.
+fn loader_http(fail_fabric_download: bool) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let port = address.port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    let fabric_launcher = loader_jar(Some(("1.21.4", "0.16.10")));
+    let generic_jar = loader_jar(None);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let read = stream.read(&mut chunk).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&request);
+            let path = text
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/")
+                .to_string();
+            recorded.lock().unwrap().push(path.clone());
+            let path = path.split('?').next().unwrap_or("/");
+            let host = format!("127.0.0.1:{port}");
+            let (status, content_type, body) = match path {
+                "/fabric/v2/versions/loader/1.21.4" => (
+                    "200 OK",
+                    "application/json",
+                    r#"[{"loader":{"version":"0.16.10","stable":true}}]"#.as_bytes().to_vec(),
+                ),
+                "/fabric/v2/versions/installer" => (
+                    "200 OK",
+                    "application/json",
+                    format!(
+                        r#"[{{"version":"1.1.2","url":"http://{host}/fabric-installer.jar","stable":true}}]"#
+                    )
+                    .into_bytes(),
+                ),
+                "/fabric/v2/versions/loader/1.21.4/0.16.10/1.1.2/server/jar" => {
+                    if fail_fabric_download {
+                        ("500 Internal Server Error", "text/plain", b"failed".to_vec())
+                    } else {
+                        (
+                            "200 OK",
+                            "application/java-archive",
+                            fabric_launcher.clone(),
+                        )
+                    }
+                }
+                "/quilt/v3/versions/loader/1.21.4" => (
+                    "200 OK",
+                    "application/json",
+                    r#"[{"loader":{"version":"0.26.0"}}]"#.as_bytes().to_vec(),
+                ),
+                "/quilt/v3/versions/installer" => (
+                    "200 OK",
+                    "application/json",
+                    format!(
+                        r#"[{{"version":"0.15.1","url":"http://{host}/quilt-installer.jar"}}]"#
+                    )
+                    .into_bytes(),
+                ),
+                "/quilt-installer.jar" | "/fabric-installer.jar" => {
+                    ("200 OK", "application/java-archive", generic_jar.clone())
+                }
+                "/forge/net/minecraftforge/forge/maven-metadata.xml" => (
+                    "200 OK",
+                    "application/xml",
+                    b"<metadata><versioning><versions><version>1.21.4-54.0.0</version></versions></versioning></metadata>".to_vec(),
+                ),
+                "/forge/net/minecraftforge/forge/1.21.4-54.0.0/forge-1.21.4-54.0.0-installer.jar" => {
+                    ("200 OK", "application/java-archive", generic_jar.clone())
+                }
+                "/neoforge/net/neoforged/neoforge/maven-metadata.xml" => (
+                    "200 OK",
+                    "application/xml",
+                    b"<metadata><versioning><versions><version>21.4.100</version></versions></versioning></metadata>".to_vec(),
+                ),
+                "/neoforge/net/neoforged/neoforge/21.4.100/neoforge-21.4.100-installer.jar" => {
+                    ("200 OK", "application/java-archive", generic_jar.clone())
+                }
+                "/project/geyser/version" => (
+                    "200 OK",
+                    "application/json",
+                    format!(
+                        r#"[{{"files":[{{"url":"http://{host}/geyser.jar","filename":"Geyser-Fabric.jar","primary":true,"hashes":{{}}}}]}}]"#
+                    )
+                    .into_bytes(),
+                ),
+                "/geyser.jar" => ("200 OK", "application/java-archive", generic_jar.clone()),
+                _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+        }
+    });
+    (port, requests)
+}
+
+/// Replaces the Java installer process boundary in widget tests. The closure
+/// still records the selected Java and exact installer arguments, and writes the
+/// same artifact layout the real installers produce.
+fn loader_installer_double(
+    quilt_launcher: Vec<u8>,
+    calls: Arc<Mutex<Vec<crafthost::loader::InstallerCall>>>,
+) -> crafthost::loader::InstallerRunner {
+    Arc::new(move |call| {
+        calls.lock().unwrap().push(call.clone());
+        assert!(
+            call.installer.is_file(),
+            "the installer should be downloaded"
+        );
+        assert!(
+            !call.installer.starts_with(&call.dir),
+            "the installer must live outside the empty install target"
+        );
+        assert!(
+            fs::read_dir(&call.dir).unwrap().next().is_none(),
+            "the official installer receives an empty staging directory"
+        );
+        match call.flavor {
+            crafthost::loader::ServerFlavor::Quilt => {
+                let nested = call.dir.join("server");
+                fs::create_dir_all(nested.join("libraries/test")).unwrap();
+                fs::write(nested.join("quilt-server-launch.jar"), &quilt_launcher).unwrap();
+                fs::write(nested.join("libraries/test/quilt.jar"), b"x").unwrap();
+            }
+            crafthost::loader::ServerFlavor::Forge => {
+                let args = call
+                    .dir
+                    .join("libraries/net/minecraftforge/forge/1.21.4-54.0.0");
+                fs::create_dir_all(&args).unwrap();
+                fs::write(
+                    args.join("win_args.txt"),
+                    b"-p libraries\nnet.minecraftforge.Main\n",
+                )
+                .unwrap();
+                fs::write(
+                    args.join("unix_args.txt"),
+                    b"-p libraries\nnet.minecraftforge.Main\n",
+                )
+                .unwrap();
+                fs::create_dir_all(
+                    call.dir
+                        .join("libraries/net/minecraftforge/forge/1.21.4-54.0.0"),
+                )
+                .unwrap();
+            }
+            crafthost::loader::ServerFlavor::NeoForge => {
+                let args = call.dir.join("libraries/net/neoforged/neoforge/21.4.100");
+                fs::create_dir_all(&args).unwrap();
+                fs::write(args.join("win_args.txt"), b"-p libraries\nneoforge.Main\n").unwrap();
+                fs::write(args.join("unix_args.txt"), b"-p libraries\nneoforge.Main\n").unwrap();
+                fs::create_dir_all(call.dir.join("libraries/net/neoforged/neoforge/21.4.100"))
+                    .unwrap();
+            }
+            crafthost::loader::ServerFlavor::Fabric => {
+                return Err("Fabric must not run a Java installer".to_string());
+            }
+            crafthost::loader::ServerFlavor::Vanilla | crafthost::loader::ServerFlavor::Paper => {
+                return Err("Vanilla and Paper must not run a Java installer".to_string());
+            }
+            _ => {
+                return Err(format!(
+                    "{} must not run a Java installer",
+                    call.flavor.label()
+                ))
+            }
+        }
+        Ok(())
+    })
+}
+
+fn choose_server_software(harness: &mut Harness<'_, App>, flavor: &str) {
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Server software")
+        .click();
+    harness.run_steps(2);
+    harness
+        .get_all_by_label(flavor)
+        .last()
+        .unwrap_or_else(|| panic!("{flavor} should be offered in Server software"))
+        .click();
+    harness.run_steps(2);
+}
+
+fn choose_minecraft_1_21_4(harness: &mut Harness<'_, App>) {
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Minecraft version")
+        .click();
+    harness.run_steps(2);
+    harness
+        .get_all_by_label("1.21.4")
+        .last()
+        .expect("1.21.4 release in the version popup")
+        .click();
+    harness.run_steps(2);
+}
+
+fn open_new_server_for_loader(harness: &mut Harness<'_, App>, name: &str, target: &Path) {
+    let _ = fs::remove_dir_all(target);
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    replace_text(harness, "Server name", name);
+    replace_text(
+        harness,
+        "Server folder",
+        &target.to_string_lossy().replace('\\', "/"),
+    );
+    choose_minecraft_1_21_4(harness);
+}
+
+fn wait_for_loader_list(harness: &mut Harness<'_, App>, flavor: &str) {
+    wait_until(harness, Duration::from_secs(8), |harness| {
+        harness
+            .query_by_role_and_label(egui::accesskit::Role::ComboBox, "Loader version")
+            .is_some()
+            && !harness.state().loader_catalog.versions.is_empty()
+    });
+    assert!(
+        harness
+            .state()
+            .loader_catalog
+            .versions
+            .iter()
+            .any(|version| version.game == "1.21.4"),
+        "{flavor} metadata should belong to the selected game version"
+    );
+    assert_eq!(
+        harness.state().new.loader_version,
+        harness.state().loader_catalog.versions[0].id,
+        "the recommended {flavor} build should be selected without opening the picker"
+    );
+}
+
+#[test]
+fn loader_creation_works_for_all_four_stacks_and_builds_the_right_launch_targets() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let (port, requests) = loader_http(false);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let quilt_launcher = tiny_launcher_jar();
+    let mut app = make_app(&egui::Context::default(), Vec::new());
+    app.loader_sources = crafthost::loader::Sources {
+        fabric: format!("http://127.0.0.1:{port}/fabric/v2"),
+        quilt: format!("http://127.0.0.1:{port}/quilt/v3"),
+        forge: format!("http://127.0.0.1:{port}/forge"),
+        neoforge: format!("http://127.0.0.1:{port}/neoforge"),
+    };
+    app.software_sources.modrinth = format!("http://127.0.0.1:{port}");
+    app.java_list = vec![JavaInstall {
+        path: "C:/fake/java.exe".to_string(),
+        version: Some("21.0.1".to_string()),
+    }];
+    app.installer_runner = loader_installer_double(quilt_launcher.clone(), calls.clone());
+    let mut harness = harness(app);
+
+    for (flavor, folder, software) in [
+        ("Fabric", "loader-fabric", "Fabric"),
+        ("Quilt", "loader-quilt", "Quilt"),
+        ("Forge", "loader-forge", "Forge"),
+        ("NeoForge", "loader-neoforge", "NeoForge"),
+    ] {
+        let target = ui_root().join("servers").join(folder);
+        let name = format!("{flavor} loader");
+        open_new_server_for_loader(&mut harness, &name, &target);
+        harness.state_mut().new.geyser = flavor == "Fabric";
+        choose_server_software(&mut harness, flavor);
+        wait_for_loader_list(&mut harness, flavor);
+        assert_inside(
+            "loader creation",
+            "Loader version",
+            combo_bounds(&harness, "Loader version"),
+            screen(),
+        );
+        assert_inside(
+            "loader creation",
+            "Create server",
+            bounds(&harness, "Create server"),
+            screen(),
+        );
+        harness.get_by_label("Create server").click();
+        wait_for_jobs(&mut harness, 10_000);
+        assert!(
+            harness.state().jobs.is_empty(),
+            "{flavor} creation should settle its job"
+        );
+
+        let cfg = harness
+            .state()
+            .cfg
+            .servers
+            .iter()
+            .find(|server| server.dir == target)
+            .unwrap_or_else(|| panic!("{flavor} creation should register a server"));
+        assert_eq!(cfg.name, name);
+        assert_eq!(cfg.software, software);
+        assert_eq!(cfg.version, "1.21.4");
+        assert_eq!(cfg.memory_max_mb, 4096);
+        assert!(
+            cfg.java_path.is_empty(),
+            "{flavor} must not persist a temporary installer runtime; the first Start resolves and copies one into the server folder"
+        );
+        assert!(fs::read_to_string(target.join("eula.txt"))
+            .unwrap()
+            .contains("eula=true"));
+        assert!(cfg.has_launch_target(), "{flavor} should be launchable");
+        if flavor == "Fabric" {
+            assert!(target.join("mods/Geyser-Fabric.jar").is_file());
+            assert!(target.join("config/Geyser-Fabric/config.yml").is_file());
+        }
+        assert!(
+            !target.read_dir().unwrap().flatten().any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".crafthost-")),
+            "{flavor} should leave no staging or installer files"
+        );
+        match flavor {
+            "Fabric" => {
+                assert_eq!(cfg.jar, "fabric-server-launch.jar");
+                assert!(cfg.launch_args.is_empty());
+                assert_eq!(
+                    jar_entry_text(
+                        &target.join("fabric-server-launch.jar"),
+                        "install.properties"
+                    ),
+                    "fabric-loader-version=0.16.10\ngame-version=1.21.4\n"
+                );
+            }
+            "Quilt" => {
+                assert_eq!(cfg.jar, "quilt-server-launch.jar");
+                assert!(cfg.launch_args.is_empty());
+                let quilt_launcher_bytes =
+                    fs::read(target.join("quilt-server-launch.jar")).unwrap();
+                assert_eq!(quilt_launcher_bytes, quilt_launcher);
+                assert!(
+                    quilt_launcher_bytes.len() < 1024,
+                    "the real Quilt launcher is a tiny manifest-only JAR"
+                );
+                assert!(target.join("libraries/test/quilt.jar").is_file());
+                assert!(!target.join("server").exists());
+                assert!(!target.join(".crafthost-quilt-installer.jar").exists());
+            }
+            "Forge" => {
+                assert!(cfg.jar.is_empty());
+                assert!(cfg
+                    .launch_args
+                    .contains("minecraftforge/forge/1.21.4-54.0.0"));
+                assert!(cfg.launch_args.ends_with(if cfg!(windows) {
+                    "win_args.txt"
+                } else {
+                    "unix_args.txt"
+                }));
+                assert!(target.join(&cfg.launch_args).is_file());
+                assert!(!target.join(".crafthost-installer.jar").exists());
+            }
+            "NeoForge" => {
+                assert!(cfg.jar.is_empty());
+                assert!(cfg.launch_args.contains("neoforged/neoforge/21.4.100"));
+                assert!(cfg.launch_args.ends_with(if cfg!(windows) {
+                    "win_args.txt"
+                } else {
+                    "unix_args.txt"
+                }));
+                assert!(target.join(&cfg.launch_args).is_file());
+                assert!(!target.join(".crafthost-installer.jar").exists());
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            !target
+                .parent()
+                .unwrap()
+                .read_dir()
+                .unwrap()
+                .flatten()
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".crafthost-create-")),
+            "{flavor} should remove its sibling staging folder"
+        );
+        assert!(
+            !target
+                .parent()
+                .unwrap()
+                .read_dir()
+                .unwrap()
+                .flatten()
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".crafthost-installer-")),
+            "{flavor} should remove its downloaded installer and logs"
+        );
+        harness.run_steps(2);
+    }
+
+    let calls = calls.lock().unwrap();
+    assert_eq!(
+        calls.len(),
+        3,
+        "Quilt, Forge and NeoForge each invoke Java once"
+    );
+    assert!(calls.iter().all(|call| call.java == "C:/fake/java.exe"));
+    assert!(calls.iter().any(|call| {
+        call.flavor == crafthost::loader::ServerFlavor::Quilt
+            && call.args.iter().any(|arg| arg == "--download-server")
+    }));
+    assert!(calls.iter().any(|call| {
+        call.flavor == crafthost::loader::ServerFlavor::Forge
+            && call.args.iter().any(|arg| arg == "--installServer")
+    }));
+    assert!(calls.iter().any(|call| {
+        call.flavor == crafthost::loader::ServerFlavor::NeoForge
+            && call.args.iter().any(|arg| arg == "--installServer")
+    }));
+    drop(calls);
+    let requests = requests.lock().unwrap();
+    for path in [
+        "/fabric/v2/versions/loader/1.21.4",
+        "/fabric/v2/versions/installer",
+        "/quilt/v3/versions/loader/1.21.4",
+        "/quilt/v3/versions/installer",
+        "/forge/net/minecraftforge/forge/maven-metadata.xml",
+        "/neoforge/net/neoforged/neoforge/maven-metadata.xml",
+    ] {
+        assert!(
+            requests.iter().any(|request| request == path),
+            "the live metadata request {path} should have been used"
+        );
+    }
+}
+
+#[test]
+fn java_17_is_refused_for_a_java_21_loader_game_before_downloading() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let (port, requests) = loader_http(false);
+    let mut app = make_app(&egui::Context::default(), Vec::new());
+    app.loader_sources = crafthost::loader::Sources {
+        fabric: format!("http://127.0.0.1:{port}/fabric/v2"),
+        quilt: format!("http://127.0.0.1:{port}/quilt/v3"),
+        forge: format!("http://127.0.0.1:{port}/forge"),
+        neoforge: format!("http://127.0.0.1:{port}/neoforge"),
+    };
+    app.java_list = vec![JavaInstall {
+        path: "C:/fake/java17.exe".to_string(),
+        version: Some("17.0.1".to_string()),
+    }];
+    let mut harness = harness(app);
+    let target = ui_root().join("servers").join("java17-forge");
+    let _ = fs::remove_dir_all(&target);
+    open_new_server_for_loader(&mut harness, "Old Java Forge", &target);
+    choose_server_software(&mut harness, "Forge");
+    wait_for_loader_list(&mut harness, "Forge");
+    harness.get_by_label("Create server").click();
+    harness.run_steps(2);
+    assert!(
+        !target.exists(),
+        "Java 17 must not create a 1.21.4 Forge folder"
+    );
+    assert!(
+        harness.state().toasts.iter().any(|toast| {
+            toast.error && toast.text.contains("Java 21") && toast.text.contains("Forge")
+        }),
+        "the refusal should name Java 21: {:?}",
+        harness
+            .state()
+            .toasts
+            .iter()
+            .map(|toast| &toast.text)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !harness
+            .state()
+            .jobs
+            .iter()
+            .any(|job| matches!(job.kind, JobKind::LoaderCreate { .. })),
+        "the Java refusal must happen before a creation job starts"
+    );
+    let requests = requests.lock().unwrap();
+    assert!(
+        !requests.iter().any(|path| path.ends_with("-installer.jar")),
+        "no installer artifact should be downloaded when Java is too old"
+    );
+}
+
+#[test]
+fn the_loader_form_fits_the_minimum_window() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let (port, _requests) = loader_http(false);
+    let mut app = make_app(&egui::Context::default(), Vec::new());
+    app.loader_sources = crafthost::loader::Sources {
+        fabric: format!("http://127.0.0.1:{port}/fabric/v2"),
+        quilt: format!("http://127.0.0.1:{port}/quilt/v3"),
+        forge: format!("http://127.0.0.1:{port}/forge"),
+        neoforge: format!("http://127.0.0.1:{port}/neoforge"),
+    };
+    app.version_list = vec![VersionEntry {
+        id: "1.21.4".to_string(),
+        kind: "release".to_string(),
+        url: String::new(),
+    }];
+    app.releases = vec!["1.21.4".to_string()];
+    let mut harness = harness_sized(app, egui::vec2(1020.0, 640.0));
+    let area = (0.0, 0.0, 1020.0, 640.0);
+    let target = ui_root().join("servers").join("loader-min-window");
+    open_new_server_for_loader(&mut harness, "Loader min", &target);
+    choose_server_software(&mut harness, "Forge");
+    wait_for_loader_list(&mut harness, "Forge");
+    for label in [
+        "Server software",
+        "Loader version",
+        "Gameplay preset",
+        "Create server",
+        "Cancel",
+    ] {
+        assert_inside(
+            "loader form at minimum size",
+            label,
+            if label == "Loader version" {
+                combo_bounds(&harness, label)
+            } else if matches!(label, "Server software" | "Gameplay preset") {
+                combo_bounds(&harness, label)
+            } else {
+                bounds(&harness, label)
+            },
+            area,
+        );
+    }
+}
+
+#[test]
+fn a_loader_download_failure_leaves_no_server_or_staging_folder() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let (port, _requests) = loader_http(true);
+    let target = ui_root().join("servers").join("loader-failed-download");
+    let _ = fs::remove_dir_all(&target);
+    let mut app = make_app(&egui::Context::default(), Vec::new());
+    app.loader_sources = crafthost::loader::Sources {
+        fabric: format!("http://127.0.0.1:{port}/fabric/v2"),
+        quilt: format!("http://127.0.0.1:{port}/quilt/v3"),
+        forge: format!("http://127.0.0.1:{port}/forge"),
+        neoforge: format!("http://127.0.0.1:{port}/neoforge"),
+    };
+    let mut harness = harness(app);
+    open_new_server_for_loader(&mut harness, "Broken Fabric", &target);
+    choose_server_software(&mut harness, "Fabric");
+    wait_for_loader_list(&mut harness, "Fabric");
+    harness.get_by_label("Create server").click();
+    wait_for_jobs(&mut harness, 10_000);
+
+    assert!(
+        !target.exists(),
+        "a failed download must not leave a server folder"
+    );
+    assert!(
+        harness.state().cfg.servers.is_empty(),
+        "a failed loader install must not register a server"
+    );
+    assert!(harness.state().new.pending.is_none());
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("failed") && toast.text.contains("Fabric")),
+        "the failed creation should be reported: {:?}",
+        harness
+            .state()
+            .toasts
+            .iter()
+            .map(|toast| &toast.text)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !target
+            .parent()
+            .unwrap()
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".crafthost-create-")),
+        "a failed loader download must remove its staging folder"
+    );
+}
+
+#[test]
+fn cancelling_a_loader_install_removes_staging_and_creates_no_server() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let (port, _requests) = loader_http(false);
+    let mut app = make_app(&egui::Context::default(), Vec::new());
+    app.loader_sources = crafthost::loader::Sources {
+        fabric: format!("http://127.0.0.1:{port}/fabric/v2"),
+        quilt: format!("http://127.0.0.1:{port}/quilt/v3"),
+        forge: format!("http://127.0.0.1:{port}/forge"),
+        neoforge: format!("http://127.0.0.1:{port}/neoforge"),
+    };
+    app.java_list = vec![JavaInstall {
+        path: "C:/fake/java.exe".to_string(),
+        version: Some("21.0.1".to_string()),
+    }];
+    let runner: crafthost::loader::InstallerRunner = Arc::new(|_| {
+        std::thread::sleep(Duration::from_secs(2));
+        Ok(())
+    });
+    app.installer_runner = runner;
+    let mut harness = harness(app);
+    let target = ui_root().join("servers").join("quilt-cancelled");
+    let _ = fs::remove_dir_all(&target);
+    open_new_server_for_loader(&mut harness, "Cancelled Quilt", &target);
+    choose_server_software(&mut harness, "Quilt");
+    wait_for_loader_list(&mut harness, "Quilt");
+    harness.get_by_label("Create server").click();
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("Cancel install").is_some(),
+        "the pending loader dialog should offer cancellation"
+    );
+    harness.get_by_label("Cancel install").click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 10_000);
+
+    assert!(
+        !target.exists(),
+        "a cancelled install must not leave a server folder"
+    );
+    assert!(harness.state().cfg.servers.is_empty());
+    assert!(harness.state().new.pending.is_none());
+    assert!(
+        !target
+            .parent()
+            .unwrap()
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".crafthost-create-")),
+        "cancellation must remove the sibling staging folder"
+    );
+    // A user-initiated cancel is reported as information, not as an error, but
+    // it is still never silent: the toast names it and the returned form keeps
+    // the full explanation.
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| { toast.text.contains("cancelled") && toast.text.contains("Quilt") }),
+        "cancellation should be reported honestly: {:?}",
+        harness
+            .state()
+            .toasts
+            .iter()
+            .map(|toast| &toast.text)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        harness
+            .state()
+            .new
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("cancelled")),
+        "the returned form must explain that nothing was created"
+    );
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+}
+
+#[test]
+fn every_java_loader_refuses_before_creating_anything_when_java_is_missing() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let (port, requests) = loader_http(false);
+    let mut app = make_app(&egui::Context::default(), Vec::new());
+    app.loader_sources = crafthost::loader::Sources {
+        fabric: format!("http://127.0.0.1:{port}/fabric/v2"),
+        quilt: format!("http://127.0.0.1:{port}/quilt/v3"),
+        forge: format!("http://127.0.0.1:{port}/forge"),
+        neoforge: format!("http://127.0.0.1:{port}/neoforge"),
+    };
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    app.installer_runner = loader_installer_double(tiny_launcher_jar(), calls.clone());
+    app.java_list.clear();
+    let mut harness = harness(app);
+
+    for (flavor, folder) in [
+        ("Quilt", "java-missing-quilt"),
+        ("Forge", "java-missing-forge"),
+        ("NeoForge", "java-missing-neo"),
+    ] {
+        let target = ui_root().join("servers").join(folder);
+        let _ = fs::remove_dir_all(&target);
+        open_new_server_for_loader(&mut harness, &format!("{flavor} needs Java"), &target);
+        choose_server_software(&mut harness, flavor);
+        wait_for_loader_list(&mut harness, flavor);
+        harness.get_by_label("Create server").click();
+        harness.run_steps(2);
+        assert!(
+            !target.exists(),
+            "{flavor} must not create a folder when Java is missing"
+        );
+        assert!(harness.state().cfg.servers.is_empty());
+        assert!(harness.state().new.pending.is_none());
+        assert!(
+            harness.state().toasts.iter().any(|toast| {
+                toast.error && toast.text.contains("Java 21") && toast.text.contains(flavor)
+            }),
+            "the refusal should name Java and {flavor}: {:?}",
+            harness
+                .state()
+                .toasts
+                .iter()
+                .map(|toast| &toast.text)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !harness
+                .state()
+                .jobs
+                .iter()
+                .any(|job| matches!(job.kind, JobKind::LoaderCreate { .. })),
+            "the Java refusal must happen before a creation job starts"
+        );
+        harness.get_by_label("Cancel").click();
+        harness.run_steps(2);
+    }
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "no installer may run without Java"
+    );
+    let requests = requests.lock().unwrap();
+    assert!(
+        !requests.iter().any(|path| path.ends_with("-installer.jar")),
+        "no installer artifact should be downloaded after the Java refusal"
+    );
+}
+
+#[test]
+fn new_server_auto_start_hands_java_resolution_to_start_instead_of_checking_shared_cache() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("auto-create-java");
+    let cache = java_runtime::shared_runtime_root(21);
+    fs::create_dir_all(cache.join("bin")).unwrap();
+    fs::write(
+        cache
+            .join("bin")
+            .join(if cfg!(windows) { "java.exe" } else { "java" }),
+        b"fake shared java",
+    )
+    .unwrap();
+    fs::write(cache.join("bin/release"), "JAVA_VERSION=\"21.0.5\"\n").unwrap();
+    java_runtime::write_manifest(&cache, 21, "21.0.5+11-LTS", "shared cache", None, None).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("auto-create-java", "Auto Create", &dir)],
+    );
+    app.java_auto_download = true;
+    app.java_list.clear();
+    app.firewall_override = Some(true);
+    app.pending_auto_start = Some("auto-create-java".to_string());
+    let job = running_job(
+        Some("auto-create-java"),
+        Some(&dir),
+        JobKind::ServerDownload {
+            server_id: "auto-create-java".to_string(),
+            version: "1.21.4".to_string(),
+            software: "Vanilla".to_string(),
+            initial: true,
+            cancel: None,
+            created_dir: false,
+            geyser_port: None,
+        },
+    );
+    if let Ok(mut progress) = job.progress.lock() {
+        progress.done = true;
+    }
+    app.jobs.push(job);
+    app.tick(&ctx);
+
+    assert!(
+        app.jobs
+            .iter()
+            .any(|job| matches!(&job.kind, JobKind::Java { .. }) && !job.finished),
+        "the New Server completion must let Start resolve Java, not stop on an empty server-folder path"
+    );
+    assert!(
+        app.pending_auto_start.is_none(),
+        "the creation auto-start flag must be consumed exactly once"
+    );
+    assert!(
+        app.pending_java_start.as_deref() == Some("auto-create-java"),
+        "Start must queue the launch after the shared cache has been copied"
+    );
+}
+
+#[test]
+fn start_replaces_a_tampered_server_runtime_from_the_shared_cache() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("tampered-own-java");
+    let root = java_runtime::runtime_root(&dir);
+    fs::create_dir_all(root.join("bin")).unwrap();
+    let own_java = root
+        .join("bin")
+        .join(if cfg!(windows) { "java.exe" } else { "java" });
+    fs::write(&own_java, b"original java").unwrap();
+    fs::write(root.join("bin/release"), "JAVA_VERSION=\"21.0.5\"\n").unwrap();
+    java_runtime::write_manifest(&root, 21, "21.0.5", "server folder", None, None).unwrap();
+    fs::write(&own_java, b"tampered java").unwrap();
+
+    let cache = java_runtime::shared_runtime_root(21);
+    fs::create_dir_all(cache.join("bin")).unwrap();
+    fs::write(
+        cache
+            .join("bin")
+            .join(if cfg!(windows) { "java.exe" } else { "java" }),
+        b"shared java",
+    )
+    .unwrap();
+    fs::write(cache.join("bin/release"), "JAVA_VERSION=\"21.0.5\"\n").unwrap();
+    java_runtime::write_manifest(&cache, 21, "21.0.5", "shared cache", None, None).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("tampered-own-java", "Tampered", &dir)],
+    );
+    app.java_auto_download = true;
+    app.java_list.clear();
+    app.firewall_override = Some(true);
+    app.start_server("tampered-own-java");
+    assert!(
+        app.jobs
+            .iter()
+            .any(|job| matches!(&job.kind, JobKind::Java { .. })),
+        "a modified java.exe must be replaced, not launched"
+    );
+
+    let mut harness = harness(app);
+    wait_for_jobs(&mut harness, 30_000);
+    let cfg = harness
+        .state()
+        .cfg
+        .find("tampered-own-java")
+        .expect("the server config");
+    let info = java_runtime::server_runtime(cfg).expect("the replacement runtime");
+    assert_eq!(fs::read(&info.java).unwrap(), b"shared java");
+    assert_eq!(info.manifest.source_server.as_deref(), Some("shared cache"));
+}
+
+#[test]
+fn removing_a_java_runtime_is_refused_while_its_job_is_running() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("remove-busy-java");
+    let root = java_runtime::runtime_root(&dir);
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::write(
+        root.join("bin")
+            .join(if cfg!(windows) { "java.exe" } else { "java" }),
+        b"fake java",
+    )
+    .unwrap();
+    java_runtime::write_manifest(&root, 21, "21.0.5", "server folder", None, None).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config("remove-busy-java", "Busy", &dir)]);
+    let job = running_job(
+        Some("remove-busy-java"),
+        Some(&dir),
+        JobKind::Java {
+            cancel: Arc::new(AtomicBool::new(false)),
+            result: Arc::new(Mutex::new(None)),
+        },
+    );
+    app.jobs.push(job);
+    app.remove_java_runtime("remove-busy-java");
+    assert!(
+        root.exists(),
+        "the runtime must survive an in-flight Java job"
+    );
+    assert!(
+        app.toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("background work")),
+        "the refusal must explain why removal is blocked: {:?}",
+        app.toasts
+            .iter()
+            .map(|toast| &toast.text)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn removing_a_runtime_is_refused_for_a_duplicate_config_in_the_same_folder() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("remove-duplicate-folder");
+    let root = java_runtime::runtime_root(&dir);
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::write(
+        root.join("bin")
+            .join(if cfg!(windows) { "java.exe" } else { "java" }),
+        b"fake java",
+    )
+    .unwrap();
+    java_runtime::write_manifest(&root, 21, "21.0.5", "server folder", None, None).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![
+            server_config("duplicate-a", "Duplicate A", &dir),
+            server_config("duplicate-b", "Duplicate B", &dir),
+        ],
+    );
+    app.remove_java_runtime("duplicate-a");
+    assert!(
+        root.exists(),
+        "a runtime shared by a second config must not be deleted"
+    );
+    assert!(
+        app.toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("still referenced")),
+        "the refusal must name the other config: {:?}",
+        app.toasts
+            .iter()
+            .map(|toast| &toast.text)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn duplicate_config_start_is_refused_while_the_shared_folder_is_running() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("duplicate-start");
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![
+            server_config("duplicate-start-a", "Duplicate A", &dir),
+            server_config("duplicate-start-b", "Duplicate B", &dir),
+        ],
+    );
+    let runtime = Runtime::new(&ctx);
+    runtime.shared.lock().status = Status::Running;
+    app.runtimes
+        .insert("duplicate-start-a".to_string(), runtime);
+    app.start_server("duplicate-start-b");
+    assert_eq!(
+        app.status_of("duplicate-start-b"),
+        Status::Stopped,
+        "a second config for the same folder must not start another JVM"
+    );
+    assert!(app.jobs.is_empty(), "nothing should have been launched");
+}
+
+#[test]
+fn start_is_refused_while_that_servers_java_is_being_replaced() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("java-replacing-start");
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("java-replacing-start", "Replacing", &dir)],
+    );
+    app.java_list = vec![JavaInstall {
+        path: dir.join("fake-java.exe").to_string_lossy().into_owned(),
+        version: Some("21".to_string()),
+    }];
+    let job = running_job(
+        Some("java-replacing-start"),
+        Some(&dir),
+        JobKind::Java {
+            cancel: Arc::new(AtomicBool::new(false)),
+            result: Arc::new(Mutex::new(None)),
+        },
+    );
+    app.jobs.push(job);
+    app.start_server("java-replacing-start");
+    assert_eq!(
+        app.jobs.len(),
+        1,
+        "Start must not add a launch while the runtime is being replaced"
+    );
+    assert!(
+        app.toasts
+            .iter()
+            .any(|toast| toast.text.contains("Java is being prepared")),
+        "the refusal should be explained: {:?}",
+        app.toasts
+            .iter()
+            .map(|toast| &toast.text)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn retry_java_install_keeps_the_server_that_started_the_install() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("retry-target");
+    let root = java_runtime::runtime_root(&dir);
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::write(
+        root.join("bin")
+            .join(if cfg!(windows) { "java.exe" } else { "java" }),
+        b"fake java",
+    )
+    .unwrap();
+    java_runtime::write_manifest(&root, 21, "21.0.5", "server folder", None, None).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config("retry-target", "Retry", &dir)]);
+    app.selected = Some("different-selection".to_string());
+    app.java_setup.server_id = Some("retry-target".to_string());
+    app.java_setup.major = 21;
+    app.retry_java_install(21);
+    let job = app.jobs.last().expect("the retried Java job");
+    assert_eq!(job.server.as_deref(), Some("retry-target"));
+    wait_for_jobs(&mut harness(app), 30_000);
+}
+
+#[test]
+fn start_reuses_a_verified_shared_java_cache_without_network_and_places_a_server_copy() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("auto-java-copy");
+    let cache = java_runtime::shared_runtime_root(21);
+    fs::create_dir_all(cache.join("bin")).unwrap();
+    let cache_java = cache
+        .join("bin")
+        .join(if cfg!(windows) { "java.exe" } else { "java" });
+    fs::write(&cache_java, b"fake shared java").unwrap();
+    fs::write(cache.join("bin/release"), "JAVA_VERSION=\"21.0.5\"\n").unwrap();
+    java_runtime::write_manifest(&cache, 21, "21.0.5+11-LTS", "shared cache", None, None).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("auto-java-copy", "Auto Java", &dir)],
+    );
+    app.java_auto_download = true;
+    app.java_list.clear();
+    app.firewall_override = Some(true);
+    app.start_server("auto-java-copy");
+    assert!(
+        app.jobs
+            .iter()
+            .any(|job| matches!(&job.kind, JobKind::Java { .. })),
+        "Start must resolve/download Java instead of stopping at a toast"
+    );
+
+    let mut harness = harness(app);
+    wait_for_jobs(&mut harness, 30_000);
+    let cfg = harness
+        .state()
+        .cfg
+        .find("auto-java-copy")
+        .expect("the server config");
+    let root = java_runtime::runtime_root(&dir);
+    assert!(
+        cfg.java_path.starts_with(root.to_string_lossy().as_ref()),
+        "the completed job must adopt the copy in the server folder: {}",
+        cfg.java_path
+    );
+    let info = java_runtime::server_runtime(cfg).expect("the server-folder runtime");
+    assert_eq!(info.manifest.major, 21);
+    assert_eq!(info.manifest.source_server.as_deref(), Some("shared cache"));
+    assert!(
+        java_runtime::shared_runtime_root(21).exists(),
+        "reuse from the cache must not delete the cache"
+    );
+
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("Remove cache…").is_some(),
+        "Settings must show the shared download cache and offer its removal"
+    );
+    harness.get_by_label("Remove cache…").click();
+    harness.run_steps(2);
+    harness.get_by_label("Remove cache").click();
+    harness.run_steps(2);
+    assert!(
+        !java_runtime::shared_runtime_root(21).exists(),
+        "the confirmed shared-cache removal must delete only that cache"
+    );
+    assert!(
+        java_runtime::server_runtime(
+            harness
+                .state()
+                .cfg
+                .find("auto-java-copy")
+                .expect("the server config")
+        )
+        .is_some(),
+        "removing the cache must not remove the server's own copy"
+    );
+}
+
+#[test]
+fn java_runtime_settings_show_provenance_disk_usage_and_removal_warning() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("java-runtime-settings");
+    let root = java_runtime::runtime_root(&dir);
+    fs::create_dir_all(root.join("bin")).unwrap();
+    let java = root
+        .join("bin")
+        .join(if cfg!(windows) { "java.exe" } else { "java" });
+    fs::write(&java, b"fake java executable").unwrap();
+    java_runtime::write_manifest(
+        &root,
+        21,
+        "21.0.5+11-LTS",
+        "reused from",
+        Some("Source Server".to_string()),
+        None,
+    )
+    .unwrap();
+
+    let ctx = egui::Context::default();
+    let mut cfg = server_config("java-runtime-settings", "Runtime settings", &dir);
+    cfg.java_path = java.to_string_lossy().into_owned();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.java_list = vec![JavaInstall {
+        path: java.to_string_lossy().into_owned(),
+        version: Some("21".to_string()),
+    }];
+    let mut harness = harness(app);
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+
+    harness.get_by_label("Java stored in this server folder");
+    harness.get_by_label("reused from (Source Server)");
+    assert!(
+        harness.query_by_label("Remove Java runtime…").is_some(),
+        "Settings must offer removal for the server-folder runtime"
+    );
+
+    harness.get_by_label("Remove Java runtime…").click();
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("Remove runtime").is_some(),
+        "removal must require a second, explicit click"
+    );
+    assert!(
+        root.exists(),
+        "nothing may be removed before the warning is confirmed"
+    );
+
+    harness.get_by_label("Remove runtime").click();
+    harness.run_steps(2);
+    assert!(!root.exists(), "the removed runtime folder must be gone");
+    assert!(
+        harness
+            .state()
+            .cfg
+            .find("java-runtime-settings")
+            .is_some_and(|cfg| cfg.java_path.is_empty()),
+        "the stored config must stop pointing at the deleted executable"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| { !toast.error && toast.text.contains("Removed the Java runtime") }),
+        "the removal should be reported: {:?}",
+        harness
+            .state()
+            .toasts
+            .iter()
+            .map(|toast| toast.text.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+fn update_test_manifest(
+    version: &str,
+    url: &str,
+    bytes: &[u8],
+) -> crafthost::update::UpdateManifest {
+    crafthost::update::UpdateManifest {
+        version: version.to_string(),
+        download_url: url.to_string(),
+        sha256: minecraft::sha256_hex(bytes),
+        size: bytes.len() as u64,
+        notes: "Test release notes for the in-app updater.".to_string(),
+    }
+}
+
+#[test]
+fn manual_update_check_finds_the_site_manifest_and_remembers_a_skip() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("update-check");
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config("update-check", "Updater", &dir)]);
+    let manifest_bytes = br#"{
+        "version": "9.9.9",
+        "download_url": "https://crafthost-ra09ml.freebuff.site/downloads/Crafthost-9.9.9.exe",
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "size": 1234,
+        "notes": "A newer test release."
+    }"#;
+    let (url, server) = serve_update(manifest_bytes.to_vec(), "application/json");
+    app.update_manifest_url = url;
+    app.check_for_updates(true);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.update.found.is_none() {
+        app.tick(&ctx);
+        assert!(
+            Instant::now() < deadline,
+            "manual update check did not finish: {:?}",
+            app.update.error
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        app.update
+            .found
+            .as_ref()
+            .map(|manifest| manifest.version.as_str()),
+        Some("9.9.9")
+    );
+    assert!(app.update.checked);
+    app.set_update_skipped(true);
+    assert_eq!(
+        update::load_preferences().skipped_version,
+        "9.9.9",
+        "the skipped version must survive a restart"
+    );
+    server.join().unwrap();
+
+    let reloaded = App::with_config(&ctx, AppConfig::load());
+    assert_eq!(reloaded.update.skipped, "9.9.9");
+}
+
+#[test]
+fn update_download_verifies_hash_and_exposes_a_ready_staged_file() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("update-download");
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("update-download", "Download", &dir)],
+    );
+    let bytes = b"verified app update payload";
+    let (url, server) = serve_update(bytes.to_vec(), "application/octet-stream");
+    let manifest = update_test_manifest("9.9.9", &url, bytes);
+    app.update.found = Some(manifest.clone());
+    app.begin_update_download();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.update.download.is_some() {
+        app.tick(&ctx);
+        assert!(
+            Instant::now() < deadline,
+            "update download did not finish: {:?}",
+            app.update.error
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let ready = app.update.ready.clone().expect("verified staged update");
+    assert_eq!(fs::read(&ready).unwrap(), bytes);
+    assert!(app.update.error.is_none());
+    assert_eq!(app.update.ready_manifest.as_ref(), Some(&manifest));
+    server.join().unwrap();
+}
+
+#[test]
+fn update_install_asks_before_restarting_a_running_server_and_can_wait_for_exit() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("update-running");
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("update-running", "Running Server", &dir)],
+    );
+    let runtime = Runtime::new(&ctx);
+    runtime.shared.lock().status = Status::Running;
+    app.runtimes.insert("update-running".to_string(), runtime);
+    let bytes = b"staged update";
+    let staged = java_runtime::runtime_root(&dir).join("unused");
+    let _ = staged;
+    let ready = update::staged_path("9.9.9");
+    fs::create_dir_all(ready.parent().unwrap()).unwrap();
+    fs::write(&ready, bytes).unwrap();
+    let manifest = update_test_manifest(
+        "9.9.9",
+        "https://crafthost-ra09ml.freebuff.site/downloads/Crafthost-9.9.9.exe",
+        bytes,
+    );
+    app.update.found = Some(manifest.clone());
+    app.update.ready = Some(ready);
+    app.update.ready_manifest = Some(manifest);
+    // Both card actions must go through the same named-server prompt.
+    app.request_update_on_exit();
+    assert!(
+        app.update.show_running_prompt,
+        "a running server must open a confirmation dialog, not restart silently"
+    );
+    assert_eq!(
+        app.update_running_server_names(),
+        vec!["Running Server".to_string()]
+    );
+    app.defer_update_to_exit();
+    assert!(app.update.pending_on_exit);
+    assert!(!app.update.show_running_prompt);
+    assert!(
+        app.toasts
+            .iter()
+            .any(|toast| toast.text.contains("when Crafthost closes")),
+        "the deferred install should be explained: {:?}",
+        app.toasts
+            .iter()
+            .map(|toast| &toast.text)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn update_install_is_refused_while_a_runtime_job_is_mid_flight() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("update-blocked");
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config("update-blocked", "Blocked", &dir)]);
+    let bytes = b"staged update";
+    let ready = update::staged_path("9.9.9");
+    fs::create_dir_all(ready.parent().unwrap()).unwrap();
+    fs::write(&ready, bytes).unwrap();
+    let manifest = update_test_manifest(
+        "9.9.9",
+        "https://crafthost-ra09ml.freebuff.site/downloads/Crafthost-9.9.9.exe",
+        bytes,
+    );
+    app.update.found = Some(manifest.clone());
+    app.update.ready = Some(ready);
+    app.update.ready_manifest = Some(manifest);
+    let job = running_job(
+        Some("update-blocked"),
+        Some(&dir),
+        JobKind::Java {
+            cancel: Arc::new(AtomicBool::new(false)),
+            result: Arc::new(Mutex::new(None)),
+        },
+    );
+    app.jobs.push(job);
+    app.request_update_install();
+    assert!(
+        !app.update.show_running_prompt,
+        "the running-server dialog must not hide a hard blocker"
+    );
+    assert!(
+        app.toasts
+            .iter()
+            .any(|toast| toast.text.contains("Java runtime install")),
+        "the blocker should be named: {:?}",
+        app.toasts
+            .iter()
+            .map(|toast| &toast.text)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn deferred_update_asks_again_if_a_server_started_before_close() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("update-deferred-close");
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config(
+            "update-deferred-close",
+            "Started Later",
+            &dir,
+        )],
+    );
+    app.update.pending_on_exit = true;
+    assert!(app.update_running_server_names().is_empty());
+
+    let runtime = Runtime::new(&ctx);
+    runtime.shared.lock().status = Status::Running;
+    app.runtimes
+        .insert("update-deferred-close".to_string(), runtime);
+
+    assert!(
+        !app.prepare_pending_update_for_close(),
+        "the close must be refused until the later-started server is named"
+    );
+    assert!(app.update.show_running_prompt);
+    assert!(app.update.close_after_defer);
+    assert_eq!(
+        app.update_running_server_names(),
+        vec!["Started Later".to_string()]
+    );
+}
+
+#[test]
+fn update_waits_for_the_named_server_to_reach_stopped() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("update-graceful-stop");
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("update-graceful-stop", "Saving Server", &dir)],
+    );
+    let runtime = Runtime::new(&ctx);
+    runtime.shared.lock().status = Status::Running;
+    app.runtimes
+        .insert("update-graceful-stop".to_string(), runtime);
+
+    app.confirm_update_install();
+
+    assert!(
+        app.update.stop_deadline.is_some(),
+        "the app must stay open while the server stops"
+    );
+    assert_eq!(
+        app.update.stop_ids,
+        vec!["update-graceful-stop".to_string()]
+    );
+    assert!(!app.update.show_running_prompt);
+    assert!(!app.update.close_after_defer);
+}
+
+#[test]
+fn settings_snapshot_shows_current_and_available_versions() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("update-settings");
+    let ctx = settled_ctx();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("update-settings", "Updater", &dir)],
+    );
+    app.update.checked = true;
+    app.update.found = Some(update_test_manifest(
+        "9.9.9",
+        "https://crafthost-ra09ml.freebuff.site/downloads/Crafthost-9.9.9.exe",
+        b"staged update",
+    ));
+    app.tab = Tab::Settings;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    snapshot(&mut harness, "30-update-available");
+}
+
+#[test]
+fn settings_shows_the_version_installed_by_the_update_helper() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("update-success");
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, vec![server_config("update-success", "Updated", &dir)]);
+    app.update.checked = true;
+    app.update.last_success = "9.9.9".to_string();
+    app.tab = Tab::Settings;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label("Updated to 9.9.9");
+}
+
+#[test]
+fn about_updates_is_available_without_creating_a_server() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, Vec::new());
+    app.update.about_open = true;
+    app.update.checked = true;
+    app.update.found = Some(update_test_manifest(
+        "9.9.9",
+        "https://crafthost-ra09ml.freebuff.site/downloads/Crafthost-9.9.9.exe",
+        b"staged update",
+    ));
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label("About Crafthost");
+    harness.get_by_label("Crafthost updates");
+    harness.get_by_label("Check for updates");
+    snapshot(&mut harness, "31-about-updates");
+}
+
+#[test]
+fn update_error_heading_distinguishes_download_from_check_failure() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("update-error-heading");
+    let ctx = settled_ctx();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("update-error-heading", "Error", &dir)],
+    );
+    app.update.checked = true;
+    app.update.error = Some("SHA-256 mismatch: expected aa, found bb".to_string());
+    app.update.error_title = "Update download failed".to_string();
+    app.tab = Tab::Settings;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label("Update download failed: SHA-256 mismatch: expected aa, found bb");
+}
+
+#[test]
+fn pro_mode_toggle_persists_and_raw_config_round_trips() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("pro-persist");
+    let cfg = server_config("pro-persist", "Pro Persist", &dir);
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.tab = Tab::Settings;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    // The Pro card follows the runtime/properties cards; bring it into view.
+    scroll(&mut harness, egui::pos2(640.0, 480.0), -900.0);
+
+    assert!(
+        harness
+            .query_by_label("Enable Pro manual server setup")
+            .is_some(),
+        "the Pro toggle is visible in Settings"
+    );
+    harness
+        .get_by_label("Enable Pro manual server setup")
+        .click();
+    harness.run_steps(2);
+    snapshot(&mut harness, "07b-settings-pro-mode");
+    harness.get_by_label("Save Pro & runtime").click();
+    harness.run_steps(2);
+
+    // The lower half of the Pro card shows the real command preview and the
+    // raw-config entry points without pretending to validate them.
+    scroll(&mut harness, egui::pos2(640.0, 480.0), -500.0);
+    assert!(
+        harness
+            .query_by_label("Command preview (display only; quoting is approximate)")
+            .is_some(),
+        "Pro mode shows the display-only launch preview"
+    );
+    assert!(
+        harness.query_by_label("Raw config editor").is_some(),
+        "Pro mode offers the raw config editor"
+    );
+    snapshot(&mut harness, "07c-settings-pro-command");
+
+    let saved = AppConfig::load();
+    let stored = saved.find("pro-persist").expect("saved server");
+    assert!(
+        stored.pro_mode,
+        "Pro mode must be persisted across restarts"
+    );
+
+    // Pro refuses the two operations that would replace its jar. Neither may
+    // create a background job or change the stored jar.
+    harness
+        .state_mut()
+        .download_version("pro-persist", "1.21.4".to_string());
+    assert!(
+        harness.state().jobs.is_empty(),
+        "Pro download must not start"
+    );
+    assert!(harness
+        .state()
+        .toasts
+        .iter()
+        .any(|toast| toast.text.contains("Turn Pro mode off")));
+    harness.state_mut().migrate_server(
+        "pro-persist",
+        "1.21.4".to_string(),
+        crafthost::migration::Software::Vanilla,
+    );
+    assert!(
+        harness.state().jobs.is_empty(),
+        "Pro migration must not start"
+    );
+    assert_eq!(
+        harness.state().cfg.find("pro-persist").unwrap().jar,
+        "server.jar"
+    );
+
+    // The Pro raw editor is the normal Files editor, opened at a known config.
+    harness
+        .state_mut()
+        .open_pro_config("pro-persist", "server.properties");
+    harness.run_steps(2);
+    assert_eq!(harness.state().tab, Tab::Files);
+    assert!(
+        harness.state().server_ui["pro-persist"]
+            .files
+            .editor
+            .as_ref()
+            .is_some(),
+        "server.properties opens in the raw editor"
+    );
+    replace_text(
+        &mut harness,
+        "File contents",
+        "server-port=25565\nmotd=Pro edited\n",
+    );
+    harness.get_by_label("Save file").click();
+    harness.run_steps(2);
+    assert_eq!(
+        fs::read_to_string(dir.join("server.properties")).unwrap(),
+        "server-port=25565\nmotd=Pro edited\n",
+        "raw config save writes exactly the typed text"
+    );
+}
+
+#[test]
+fn unsaved_pro_draft_blocks_download_and_migration_and_warns_in_files() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("pro-draft-guard");
+    let cfg = server_config("pro-draft-guard", "Pro Draft", &dir);
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    let mut draft = app.cfg.find("pro-draft-guard").unwrap().clone();
+    draft.pro_mode = true;
+    app.server_ui
+        .entry("pro-draft-guard".to_string())
+        .or_default()
+        .draft = Some(draft);
+
+    app.download_version("pro-draft-guard", "1.21.4".to_string());
+    assert!(
+        app.jobs.is_empty(),
+        "Download must not start for an unsaved Pro draft"
+    );
+    assert!(
+        !app.cfg.find("pro-draft-guard").unwrap().pro_mode,
+        "a refused Download must not silently save the Pro draft"
+    );
+
+    app.migrate_server(
+        "pro-draft-guard",
+        "1.21.4".to_string(),
+        crafthost::migration::Software::Vanilla,
+    );
+    assert!(
+        app.jobs.is_empty(),
+        "Migrate must not start for an unsaved Pro draft"
+    );
+    assert!(
+        !app.cfg.find("pro-draft-guard").unwrap().pro_mode,
+        "a refused Migrate must not persist the Pro draft"
+    );
+    assert_eq!(app.cfg.find("pro-draft-guard").unwrap().jar, "server.jar");
+    assert!(
+        app.server_ui["pro-draft-guard"]
+            .draft
+            .as_ref()
+            .unwrap()
+            .pro_mode,
+        "the Pro draft stays visible after the refusal"
+    );
+
+    // The raw-config warning follows the visible Pro draft too, not only the
+    // saved flag.
+    app.open_pro_config("pro-draft-guard", "server.properties");
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label(
+        "Pro raw config: saved exactly as typed. Crafthost does not validate this file, and it never runs its contents as a command.",
+    );
+}
+
+#[test]
+fn pro_raw_config_buttons_wait_for_a_new_folder_to_be_saved() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("pro-folder-draft");
+    let cfg = server_config("pro-folder-draft", "Pro Folder Draft", &dir);
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    let mut draft = app.cfg.find("pro-folder-draft").unwrap().clone();
+    draft.pro_mode = true;
+    draft.dir = dir.join("different-folder");
+    fs::create_dir_all(&draft.dir).unwrap();
+    app.server_ui
+        .entry("pro-folder-draft".to_string())
+        .or_default()
+        .draft = Some(draft);
+    app.tab = Tab::Settings;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    scroll(&mut harness, egui::pos2(640.0, 480.0), -900.0);
+    harness.get_by_label("Save Pro & runtime before opening config files for the new folder.");
+    assert!(
+        harness.query_by_label("Browse all files…").is_none(),
+        "raw config buttons must not point at the old saved folder"
+    );
+}
+
+#[test]
+fn pro_toggle_is_disabled_while_a_background_job_is_running() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("pro-busy");
+    let cfg = server_config("pro-busy", "Pro Busy", &dir);
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    app.jobs.push(running_job(
+        Some("pro-busy"),
+        Some(&dir),
+        JobKind::Migration {
+            server_id: "pro-busy".to_string(),
+            version: "1.21.4".to_string(),
+            software: "Paper".to_string(),
+            jar: "server.jar".to_string(),
+        },
+    ));
+    app.tab = Tab::Settings;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    scroll(&mut harness, egui::pos2(640.0, 480.0), -900.0);
+    assert!(
+        harness
+            .get_by_label("Enable Pro manual server setup")
+            .is_disabled(),
+        "Pro cannot be selected while a background job may replace files"
+    );
+    harness.get_by_label("Pro mode can be changed after the current background job finishes.");
+}
+
+#[test]
+fn completed_migration_does_not_adopt_into_an_unsaved_pro_draft() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("pro-migration-finish");
+    let mut cfg = server_config("pro-migration-finish", "Pro Migration", &dir);
+    cfg.jar = "my-custom-server.jar".to_string();
+    cfg.launch_args = "libraries/net/minecraftforge/forge/1/win_args.txt".to_string();
+    let original_version = cfg.version.clone();
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    let mut draft = app.cfg.find("pro-migration-finish").unwrap().clone();
+    draft.pro_mode = true;
+    app.server_ui
+        .entry("pro-migration-finish".to_string())
+        .or_default()
+        .draft = Some(draft);
+
+    let job = running_job(
+        Some("pro-migration-finish"),
+        Some(&dir),
+        JobKind::Migration {
+            server_id: "pro-migration-finish".to_string(),
+            version: "1.21.9".to_string(),
+            software: "Paper".to_string(),
+            jar: "server.jar".to_string(),
+        },
+    );
+    job.progress.lock().unwrap().message =
+        "1 worlds, 0 players, 0 plugins, 0 resource packs; backup pre-migration.zip".to_string();
+    job.progress.lock().unwrap().done = true;
+    app.jobs.push(job);
+    let mut harness = harness(app);
+    wait_until(&mut harness, Duration::from_secs(3), |h| {
+        h.state().jobs.is_empty()
+    });
+
+    let stored = harness.state().cfg.find("pro-migration-finish").unwrap();
+    assert!(
+        !stored.pro_mode,
+        "the refusal must not persist the Pro draft"
+    );
+    assert_eq!(stored.version, original_version);
+    assert_eq!(stored.jar, "my-custom-server.jar");
+    assert_eq!(
+        stored.launch_args,
+        "libraries/net/minecraftforge/forge/1/win_args.txt"
+    );
+    let draft = harness.state().server_ui["pro-migration-finish"]
+        .draft
+        .as_ref()
+        .expect("the visible Pro draft stays");
+    assert!(draft.pro_mode);
+    assert_eq!(draft.version, original_version);
+    assert_eq!(draft.jar, "my-custom-server.jar");
+    assert!(harness.state().toasts.iter().any(|toast| {
+        toast.error
+            && toast
+                .text
+                .contains("Pro mode kept the saved jar and launch")
+    }));
+}
+
+#[test]
+fn pro_start_never_replaces_the_chosen_jar_or_command() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("pro-start");
+    let custom = dir.join("my-custom-server.jar");
+    write_pro_server_jar(&custom);
+    let bytes = fs::read(&custom).unwrap();
+    fs::write(
+        dir.join("eula.txt"),
+        "eula=true
+",
+    )
+    .unwrap();
+    let helper_root = ui_root().join("pro-helper");
+    fs::create_dir_all(&helper_root).unwrap();
+    let java = compile_pro_fake_java(&helper_root);
+    let args_file = helper_root.join("args.txt");
+    std::env::set_var("CRAFTHOST_PRO_ARGS", &args_file);
+
+    let mut cfg = server_config("pro-start", "Pro Start", &dir);
+    cfg.pro_mode = true;
+    cfg.jar = "my-custom-server.jar".to_string();
+    cfg.pro_launch_override = "-Xmx1G -jar my-custom-server.jar nogui".to_string();
+    cfg.java_path = java.to_string_lossy().into_owned();
+
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    app.start_server("pro-start");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !args_file.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let recorded = fs::read_to_string(&args_file).expect("the Pro start helper received argv");
+    assert_eq!(
+        recorded.lines().collect::<Vec<_>>(),
+        vec!["-Xmx1G", "-jar", "my-custom-server.jar", "nogui"],
+        "the full Start path must pass the parsed Pro command to Java"
+    );
+    assert_eq!(
+        fs::read(&custom).unwrap(),
+        bytes,
+        "Start must not replace the Pro user's jar"
+    );
+    let stored = app.cfg.find("pro-start").unwrap();
+    assert!(stored.pro_mode);
+    assert_eq!(stored.jar, "my-custom-server.jar");
+    assert_eq!(
+        stored.pro_launch_override,
+        "-Xmx1G -jar my-custom-server.jar nogui"
+    );
+    let _ = std::env::remove_var("CRAFTHOST_PRO_ARGS");
+}
+
+#[test]
+fn pro_loader_folder_save_and_start_keeps_its_args_file() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("pro-loader");
+    let args_dir = dir.join("libraries/net/minecraftforge/forge/1.21.4-54.0.0");
+    fs::create_dir_all(&args_dir).unwrap();
+    let platform = if cfg!(windows) {
+        "win_args.txt"
+    } else {
+        "unix_args.txt"
+    };
+    let args_file = args_dir.join(platform);
+    fs::write(&args_file, "-cp libraries/forge-server.jar\n").unwrap();
+
+    let cfg = {
+        let mut cfg = server_config("pro-loader", "Pro Loader", &dir);
+        cfg.pro_mode = true;
+        cfg
+    };
+    let mut edited = cfg.clone();
+    crafthost::pro::apply_custom_folder(&mut edited, &dir).expect("the loader folder is detected");
+    assert!(edited.jar.is_empty());
+    assert!(edited.launch_args.ends_with(platform));
+
+    let helper_root = ui_root().join("pro-loader-helper");
+    fs::create_dir_all(&helper_root).unwrap();
+    let java = compile_pro_fake_java(&helper_root);
+    edited.java_path = java.to_string_lossy().into_owned();
+    let recorded_args = helper_root.join("args.txt");
+    std::env::set_var("CRAFTHOST_PRO_ARGS", &recorded_args);
+
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    app.save_runtime_config("pro-loader", &edited);
+    let saved_launch = app
+        .cfg
+        .find("pro-loader")
+        .expect("server")
+        .launch_args
+        .clone();
+    assert!(
+        saved_launch.ends_with(platform),
+        "saving a Pro loader server must keep its detected args file"
+    );
+    assert!(app.cfg.find("pro-loader").unwrap().jar.is_empty());
+
+    app.start_server("pro-loader");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !recorded_args.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let recorded =
+        fs::read_to_string(&recorded_args).expect("the loader start helper received argv");
+    assert!(
+        recorded
+            .lines()
+            .any(|arg| arg.starts_with('@') && arg.ends_with(platform)),
+        "the loader launch must pass its generated args file, got {recorded:?}"
+    );
+    assert_eq!(
+        app.cfg.find("pro-loader").unwrap().launch_args,
+        saved_launch,
+        "Start must not erase the Pro loader launch"
+    );
+    let _ = std::env::remove_var("CRAFTHOST_PRO_ARGS");
+}
+
+// ------------------------------------------------- create: no silent failures
+
+#[test]
+fn create_without_a_name_explains_why_in_the_dialog() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, Vec::new());
+    let mut harness = harness(app);
+
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    harness.state_mut().new.name = String::new();
+    harness.run_steps(1);
+    harness.get_by_label("Create server").click();
+    harness.run_steps(2);
+
+    let state = harness.state();
+    assert!(state.new.open, "the dialog must stay open after a refusal");
+    assert!(state.jobs.is_empty(), "nothing should start without a name");
+    assert!(state.cfg.servers.is_empty());
+    let error = state.new.error.clone().expect("inline explanation");
+    assert!(error.contains("Give the server a name"), "{error}");
+    assert!(
+        harness.get_all_by_label(&error).count() >= 1,
+        "the reason must be visible in the dialog, not just in state"
+    );
+}
+
+#[test]
+fn create_reports_an_unwritable_folder_in_the_dialog() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, Vec::new());
+    let mut harness = harness(app);
+
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    // A regular file used as the parent makes create_dir_all fail on every OS.
+    let blocker = ui_root().join("blocking-file");
+    fs::write(&blocker, b"not a folder").unwrap();
+    let target = blocker.join("server");
+    harness.state_mut().new.name = "Unwritable".to_string();
+    harness.state_mut().new.dir = target.to_string_lossy().to_string();
+    harness.run_steps(1);
+
+    harness.get_by_label("Create server").click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 10_000);
+
+    let state = harness.state();
+    assert!(
+        state.new.open,
+        "the dialog must stay open with the explanation"
+    );
+    assert!(state.new.pending.is_none());
+    assert!(state.cfg.servers.is_empty(), "no server may be added");
+    let error = state.new.error.clone().expect("inline error");
+    assert!(error.contains("could not create"), "{error}");
+    assert!(!target.exists(), "no partial folder may be left behind");
+    assert!(
+        state.action_error.is_some(),
+        "the persistent banner must carry the failure too"
+    );
+    assert!(harness.get_all_by_label(&error).count() >= 1);
+
+    // Dismiss must dismiss both surfaces, not resurrect the same text in the
+    // banner behind the dialog.
+    harness.get_by_label("Dismiss").click();
+    harness.run_steps(2);
+    assert!(harness.state().new.error.is_none());
+    assert!(harness.state().action_error.is_none());
+}
+
+#[test]
+fn create_reports_a_config_save_failure_and_rolls_back_the_folder() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, Vec::new());
+    let mut harness = harness(app);
+    let (metadata_url, server) = tiny_migration_server();
+    harness.state_mut().version_list = vec![VersionEntry {
+        id: "1.21.4".to_string(),
+        kind: "release".to_string(),
+        url: metadata_url,
+    }];
+    harness.state_mut().releases = vec!["1.21.4".to_string()];
+
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    let target = ui_root().join("servers").join("save-failure");
+    let _ = fs::remove_dir_all(&target);
+    harness.state_mut().new.name = "Save Failure".to_string();
+    harness.state_mut().new.dir = target.to_string_lossy().to_string();
+    harness.state_mut().new.start_after_create = false;
+    harness.run_steps(1);
+
+    // The atomic save renames config.json.tmp over config.json. A directory at
+    // that path makes the rename fail on every platform.
+    let config = crafthost::model::config_path();
+    let _ = fs::remove_file(&config);
+    fs::create_dir(&config).unwrap();
+
+    harness.get_by_label("Create server").click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 10_000);
+    server.join().unwrap();
+
+    let state = harness.state();
+    assert!(
+        state.cfg.servers.is_empty(),
+        "a server that was not written to config.json must not stay in memory"
+    );
+    assert!(
+        !target.exists(),
+        "the prepared folder must be rolled back when the list cannot be saved"
+    );
+    let error = state.new.error.clone().expect("save error in the dialog");
+    assert!(error.contains("could not save its server"), "{error}");
+    assert!(error.contains("config.json"), "{error}");
+    let banner = state.action_error.clone().expect("persistent save error");
+    assert!(
+        banner.contains("Nothing was added and the prepared folder was removed"),
+        "the banner must keep the cleanup facts: {banner}"
+    );
+    assert!(harness.get_all_by_label(&error).count() >= 1);
+
+    // After the dialog closes, the banner still has the full explanation.
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+    assert!(!harness.state().new.open);
+    let banner = harness.state().action_error.clone().expect("banner");
+    assert!(banner.contains("could not save its server"), "{banner}");
+    assert!(banner.contains("prepared folder was removed"), "{banner}");
+}
+
+#[test]
+fn create_failure_keeps_the_form_and_names_the_download_error() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, Vec::new());
+    let mut harness = harness(app);
+    let (metadata_url, server) = failing_jar_server();
+    harness.state_mut().version_list = vec![VersionEntry {
+        id: "1.21.4".to_string(),
+        kind: "release".to_string(),
+        url: metadata_url,
+    }];
+    harness.state_mut().releases = vec!["1.21.4".to_string()];
+
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    let target = ui_root().join("servers").join("failed-download");
+    let _ = fs::remove_dir_all(&target);
+    harness.state_mut().new.name = "Failed Download".to_string();
+    harness.state_mut().new.dir = target.to_string_lossy().to_string();
+    harness.state_mut().new.start_after_create = false;
+    harness.run_steps(1);
+
+    harness.get_by_label("Create server").click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 10_000);
+    server.join().unwrap();
+
+    let state = harness.state();
+    assert!(state.new.open, "the completed form must come back");
+    assert!(state.new.pending.is_none());
+    assert_eq!(state.new.name, "Failed Download", "typed values are kept");
+    assert!(state.cfg.servers.is_empty());
+    assert!(!target.exists(), "the incomplete folder must be removed");
+    let error = state.new.error.clone().expect("inline download error");
+    assert!(error.contains("500"), "the HTTP failure is named: {error}");
+    assert!(error.contains("Nothing was added"), "{error}");
+    assert!(state.action_error.is_some());
+    assert!(harness.get_all_by_label(&error).count() >= 1);
+}
+
+#[test]
+fn create_shows_a_live_step_while_it_runs() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, Vec::new());
+    let mut harness = harness(app);
+    let (metadata_url, server) = slow_migration_server();
+    harness.state_mut().version_list = vec![VersionEntry {
+        id: "1.21.4".to_string(),
+        kind: "release".to_string(),
+        url: metadata_url,
+    }];
+    harness.state_mut().releases = vec!["1.21.4".to_string()];
+
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    let target = ui_root().join("servers").join("progress-visible");
+    let _ = fs::remove_dir_all(&target);
+    harness.state_mut().new.name = "Progress Visible".to_string();
+    harness.state_mut().new.dir = target.to_string_lossy().to_string();
+    harness.state_mut().new.start_after_create = false;
+    harness.run_steps(1);
+
+    harness.get_by_label("Create server").click();
+    harness.run_steps(1);
+    std::thread::sleep(Duration::from_millis(80));
+    harness.run_steps(1);
+
+    let (label, message, fraction) = {
+        let state = harness.state();
+        let pending = state
+            .new
+            .pending
+            .as_ref()
+            .expect("the dialog must show a pending creation");
+        let progress = pending.progress.lock().unwrap();
+        (
+            pending.label.clone(),
+            progress.message.clone(),
+            progress.fraction,
+        )
+    };
+    assert!(label.contains("Creating Minecraft 1.21.4"));
+    assert!(fraction > 0.0, "the progress bar must have moved");
+    assert!(
+        message.contains("Creating the server folder")
+            || message.contains("Reading version metadata")
+            || message.contains("Downloading the Minecraft server jar")
+            || message.contains("Downloading server.jar"),
+        "the current step must be named, got {message:?}"
+    );
+    harness.get_by_label(&label);
+    assert!(
+        harness.query_by_label("Cancel install").is_some(),
+        "a pending creation must remain cancellable"
+    );
+    assert!(
+        harness
+            .query_by_label(
+                "Cancelling removes the files this attempt added and creates no server."
+            )
+            .is_some(),
+        "a direct create writes into the chosen folder, not a staging folder"
+    );
+    assert!(
+        harness
+            .query_by_label("Cancelling removes the staging folder and creates no server.")
+            .is_none(),
+        "the direct-create copy must not claim a staging folder"
+    );
+
+    wait_for_jobs(&mut harness, 10_000);
+    server.join().unwrap();
+}
+
+#[test]
+fn panicking_version_fetch_reports_the_reason_and_offers_retry() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.version_list.clear();
+    app.releases.clear();
+    let mut harness = harness(app);
+
+    harness
+        .state_mut()
+        .versions
+        .spawn(|| panic!("simulated version fetch crash"));
+    harness.run_steps(4);
+
+    let state = harness.state();
+    assert!(
+        !state.versions.running(),
+        "a panicked fetch must clear the running state"
+    );
+    let error = state
+        .versions_error
+        .clone()
+        .expect("the failure must be recorded");
+    assert!(error.contains("stopped unexpectedly"), "{error}");
+
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    assert!(harness
+        .query_by_label("Version list unavailable.")
+        .is_some());
+    assert!(
+        harness.get_all_by_label("Retry").count() >= 1,
+        "the dialog must offer a retry instead of a dead picker"
+    );
+    assert!(
+        harness
+            .query_by_label(
+                "Mojang's version list could not be loaded: the request stopped unexpectedly: simulated version fetch crash"
+            )
+            .is_some(),
+        "the exact reason must be on screen"
+    );
+}
+
+#[test]
+fn download_failure_leaves_a_persistent_explanation() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let dir = server_dir("download-fails");
+    let _ = fs::remove_file(dir.join("server.jar"));
+    let cfg = server_config("download-fails", "Download Fails", &dir);
+    let app = make_app(&ctx, vec![cfg]);
+    let mut harness = harness(app);
+    let (metadata_url, server) = failing_jar_server();
+
+    harness.state_mut().download_server_version(
+        "download-fails",
+        VersionEntry {
+            id: "1.21.4".to_string(),
+            kind: "release".to_string(),
+            url: metadata_url,
+        },
+        "Vanilla".to_string(),
+        false,
+        false,
+        None,
+        false,
+    );
+    wait_for_jobs(&mut harness, 10_000);
+    server.join().unwrap();
+
+    let state = harness.state();
+    assert!(
+        state.cfg.find("download-fails").is_some(),
+        "a failed download must not delete an existing server"
+    );
+    let error = state.action_error.clone().expect("persistent error");
+    assert!(error.contains("500"), "the cause is named: {error}");
+    assert!(state.jobs.is_empty(), "the job must not stay running");
+    assert_eq!(
+        harness.get_all_by_label(&error).count(),
+        1,
+        "the full error must be on screen exactly once"
+    );
+}
+
+#[test]
+fn persistent_error_banner_shows_the_full_message_and_dismisses() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, Vec::new());
+    let mut harness = harness(app);
+    let message = "Could not replace server.jar: the download was blocked by antivirus. Allow Crafthost in your antivirus, then press Download again.".to_string();
+
+    // A closed dialog can still hold an old inline error. Dismissing the banner
+    // must clear that too, or reopening the dialog resurrects the message.
+    harness.state_mut().new.error = Some("old inline failure".to_string());
+    harness.state_mut().toast(message.clone(), true);
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().action_error.as_deref(),
+        Some(message.as_str())
+    );
+    assert_eq!(
+        harness.get_all_by_label(&message).count(),
+        1,
+        "the banner shows the untruncated message once"
+    );
+
+    harness.get_by_label("Dismiss").click();
+    harness.run_steps(2);
+    assert!(harness.state().action_error.is_none());
+    assert!(harness.state().new.error.is_none());
+    assert!(harness.query_by_label(&message).is_none());
+}
+
+#[test]
+fn create_error_fits_the_minimum_window() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, Vec::new());
+    let mut harness = harness_sized(app, egui::vec2(1020.0, 640.0));
+    let screen = (0.0, 0.0, 1020.0, 640.0);
+
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    harness.state_mut().new.name = String::new();
+    harness.run_steps(1);
+    harness.get_by_label("Create server").click();
+    harness.run_steps(2);
+
+    assert!(
+        harness.state().new.error.is_some(),
+        "the refusal must be shown"
+    );
+    assert_inside(
+        "minimum window",
+        "error panel",
+        bounds(
+            &harness,
+            "Give the server a name, then press Create server.",
+        ),
+        screen,
+    );
+    assert_inside(
+        "minimum window",
+        "create button",
+        bounds(&harness, "Create server"),
+        screen,
+    );
+    assert_inside(
+        "minimum window",
+        "cancel button",
+        bounds(&harness, "Cancel"),
+        screen,
+    );
+}
+
+#[test]
+fn cancelling_a_direct_create_removes_its_files_and_explains_why() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, Vec::new());
+    let mut harness = harness(app);
+    // The handle is detached: the test cancels while the slow response is in
+    // flight, so the fixture thread may still be sleeping when the test ends.
+    let (metadata_url, _server) = slow_migration_server();
+    harness.state_mut().version_list = vec![VersionEntry {
+        id: "1.21.4".to_string(),
+        kind: "release".to_string(),
+        url: metadata_url,
+    }];
+    harness.state_mut().releases = vec!["1.21.4".to_string()];
+
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    let target = ui_root().join("servers").join("cancel-direct");
+    let _ = fs::remove_dir_all(&target);
+    harness.state_mut().new.name = "Cancel Direct".to_string();
+    harness.state_mut().new.dir = target.to_string_lossy().to_string();
+    harness.state_mut().new.start_after_create = false;
+    harness.run_steps(1);
+
+    harness.get_by_label("Create server").click();
+    harness.run_steps(1);
+    std::thread::sleep(Duration::from_millis(80));
+    harness.run_steps(1);
+    assert!(
+        harness.state().new.pending.is_some(),
+        "creation should still be running"
+    );
+    harness.get_by_label("Cancel install").click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 10_000);
+
+    let state = harness.state();
+    assert!(
+        !target.exists(),
+        "cancelling must remove the files this attempt added"
+    );
+    assert!(state.cfg.servers.is_empty(), "no server may be registered");
+    assert!(state.new.open, "the form comes back");
+    assert!(state.new.pending.is_none());
+    let error = state.new.error.clone().expect("cancel explanation");
+    assert!(error.contains("cancelled"), "{error}");
+    assert!(
+        state
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("cancelled")),
+        "the cancel must be reported: {:?}",
+        state
+            .toasts
+            .iter()
+            .map(|toast| &toast.text)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn retrying_the_version_list_clears_the_old_error_banner() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    // Keep retry_versions from launching a real network request: a fetch is
+    // already running, so the retry path only clears the stale failure.
+    app.versions.spawn(|| {
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(Vec::new())
+    });
+    app.toast(
+        "Version list failed: the request timed out".to_string(),
+        true,
+    );
+    assert!(app.action_error.is_some());
+    app.retry_versions();
+    assert!(
+        app.action_error.is_none(),
+        "a retry must not leave the old failure banner above a working picker"
+    );
+    std::thread::sleep(Duration::from_millis(350));
+}
+
+#[test]
+fn create_succeeds_when_the_data_directory_does_not_exist_yet() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, Vec::new());
+    let mut harness = harness(app);
+    let (metadata_url, server) = tiny_migration_server();
+    harness.state_mut().version_list = vec![VersionEntry {
+        id: "1.21.4".to_string(),
+        kind: "release".to_string(),
+        url: metadata_url,
+    }];
+    harness.state_mut().releases = vec!["1.21.4".to_string()];
+
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    let data = ui_root();
+    // First launch: no Crafthost data directory at all, not even config.json.
+    fs::remove_dir_all(&data).unwrap();
+    let target = data.join("servers").join("clean-first-run");
+    harness.state_mut().new.name = "Clean First Run".to_string();
+    harness.state_mut().new.dir = target.to_string_lossy().to_string();
+    harness.state_mut().new.start_after_create = false;
+    harness.run_steps(1);
+
+    harness.get_by_label("Create server").click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 10_000);
+    server.join().unwrap();
+
+    let state = harness.state();
+    assert_eq!(state.cfg.servers.len(), 1, "the server must be created");
+    assert!(
+        crafthost::model::config_path().is_file(),
+        "the missing data directory and config.json must be created"
+    );
+    assert!(target.join("server.jar").is_file());
+    assert!(target.join("eula.txt").is_file());
+    assert!(state.new.pending.is_none());
+}
+
+#[test]
+fn create_failure_keeps_a_user_chosen_empty_folder() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, Vec::new());
+    let mut harness = harness(app);
+    let (metadata_url, server) = failing_jar_server();
+    harness.state_mut().version_list = vec![VersionEntry {
+        id: "1.21.4".to_string(),
+        kind: "release".to_string(),
+        url: metadata_url,
+    }];
+    harness.state_mut().releases = vec!["1.21.4".to_string()];
+
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    let target = ui_root().join("servers").join("existing-empty");
+    let _ = fs::remove_dir_all(&target);
+    fs::create_dir_all(&target).unwrap();
+    harness.state_mut().new.name = "Existing Empty".to_string();
+    harness.state_mut().new.dir = target.to_string_lossy().to_string();
+    harness.state_mut().new.start_after_create = false;
+    harness.run_steps(1);
+
+    harness.get_by_label("Create server").click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 10_000);
+    server.join().unwrap();
+
+    let state = harness.state();
+    assert!(state.cfg.servers.is_empty());
+    assert!(
+        target.is_dir(),
+        "a folder the user chose must survive a failed create"
+    );
+    assert!(
+        fs::read_dir(&target).unwrap().next().is_none(),
+        "only the failed attempt's files are removed"
+    );
+    let error = state.new.error.clone().expect("inline error");
+    assert!(error.contains("500"), "{error}");
+}
+
+#[test]
+fn create_refuses_an_occupied_folder_without_touching_it() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, Vec::new());
+    let mut harness = harness(app);
+
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    let target = ui_root().join("servers").join("occupied");
+    let _ = fs::remove_dir_all(&target);
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("keep-me.txt"), b"user data").unwrap();
+    harness.state_mut().new.name = "Occupied".to_string();
+    harness.state_mut().new.dir = target.to_string_lossy().to_string();
+    harness.run_steps(1);
+
+    harness.get_by_label("Create server").click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 10_000);
+
+    let state = harness.state();
+    assert!(state.cfg.servers.is_empty());
+    assert_eq!(
+        fs::read_to_string(target.join("keep-me.txt")).unwrap(),
+        "user data",
+        "an occupied folder must not be modified"
+    );
+    let error = state.new.error.clone().expect("inline error");
+    assert!(error.contains("already has files"), "{error}");
+}
+
+#[test]
+fn migration_failure_names_the_cause_and_the_next_step() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let dir = server_dir("migration-fails");
+    let cfg = server_config("migration-fails", "Migration Fails", &dir);
+    let app = make_app(&ctx, vec![cfg]);
+    let mut harness = harness(app);
+    // Detached: if migration refuses before the network, the fixture thread is
+    // still waiting for a request and must not hang the test.
+    let (metadata_url, _server) = failing_jar_server();
+    harness.state_mut().version_list = vec![VersionEntry {
+        id: "1.21.4".to_string(),
+        kind: "release".to_string(),
+        url: metadata_url,
+    }];
+
+    harness.state_mut().migrate_server(
+        "migration-fails",
+        "1.21.4".to_string(),
+        crafthost::migration::Software::Vanilla,
+    );
+    wait_for_jobs(&mut harness, 10_000);
+
+    let state = harness.state();
+    assert!(
+        state.cfg.find("migration-fails").is_some(),
+        "a failed migration must not delete the server"
+    );
+    let error = state
+        .action_error
+        .clone()
+        .expect("persistent migration error");
+    assert!(error.contains("Migration"), "{error}");
+    assert!(
+        error.contains("try the migration again"),
+        "the failure must say what to do next: {error}"
+    );
+}
+
+#[test]
+fn save_failure_keeps_a_user_chosen_folder_and_says_so() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, Vec::new());
+    let mut harness = harness(app);
+    let (metadata_url, server) = tiny_migration_server();
+    harness.state_mut().version_list = vec![VersionEntry {
+        id: "1.21.4".to_string(),
+        kind: "release".to_string(),
+        url: metadata_url,
+    }];
+    harness.state_mut().releases = vec!["1.21.4".to_string()];
+
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    let target = ui_root().join("servers").join("save-failure-existing");
+    let _ = fs::remove_dir_all(&target);
+    fs::create_dir_all(&target).unwrap();
+    harness.state_mut().new.name = "Save Existing".to_string();
+    harness.state_mut().new.dir = target.to_string_lossy().to_string();
+    harness.state_mut().new.start_after_create = false;
+    harness.run_steps(1);
+
+    let config = crafthost::model::config_path();
+    let _ = fs::remove_file(&config);
+    fs::create_dir(&config).unwrap();
+
+    harness.get_by_label("Create server").click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 10_000);
+    server.join().unwrap();
+
+    let state = harness.state();
+    assert!(state.cfg.servers.is_empty());
+    assert!(
+        target.is_dir(),
+        "a folder the user chose must survive a save failure"
+    );
+    assert!(
+        fs::read_dir(&target).unwrap().next().is_none(),
+        "only the attempt's files are removed from the user's folder"
+    );
+    let error = state.new.error.clone().expect("inline save error");
+    assert!(error.contains("itself was kept"), "{error}");
+    assert!(
+        !error.contains("prepared folder was removed"),
+        "must not claim the user's folder was removed: {error}"
+    );
+}
+
+#[test]
+fn paper_direct_create_downloads_and_registers_the_server() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, Vec::new());
+    let mut harness = harness(app);
+    let (api_base, server) = tiny_paper_server();
+    harness.state_mut().software_sources.fill = api_base;
+
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Server software")
+        .click();
+    harness.run_steps(2);
+    harness.get_all_by_label("Paper").last().unwrap().click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().new.server_type, ServerFlavor::Paper);
+
+    let target = ui_root().join("servers").join("paper-direct");
+    let _ = fs::remove_dir_all(&target);
+    harness.state_mut().new.name = "Paper Direct".to_string();
+    harness.state_mut().new.dir = target.to_string_lossy().to_string();
+    harness.state_mut().new.version = "1.21.4".to_string();
+    harness.state_mut().new.start_after_create = false;
+    harness.run_steps(1);
+
+    harness.get_by_label("Create server").click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 10_000);
+    server.join().unwrap();
+
+    let state = harness.state();
+    assert_eq!(
+        state.cfg.servers.len(),
+        1,
+        "the Paper server must be created"
+    );
+    assert_eq!(state.cfg.servers[0].software, "Paper");
+    assert!(
+        target.join("server.jar").is_file(),
+        "the Paper jar must be published only after verification"
+    );
+    assert!(target.join("eula.txt").is_file());
+    assert!(state.new.pending.is_none());
+}

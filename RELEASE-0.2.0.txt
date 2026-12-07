@@ -1,0 +1,88 @@
+Crafthost 0.2.0 release record
+==============================
+
+Version:  0.2.0
+Built:    2026-12-06
+Platform: Windows x64 desktop (Rust/egui)
+
+Executable path (from the crafthost/ directory):
+  target/release/crafthost.exe
+
+Size in bytes:
+  12125184
+
+SHA-256:
+  996033ebca06849047cb8782abe8b31892a418015bc7b4cbc58683d25a06ff56
+
+Verify the artifact before publishing:
+  ./verify-release.sh
+  ./target/release/crafthost.exe --version
+  sha256sum target/release/crafthost.exe
+
+What's new in 0.2.0
+-------------------
+
+- All 14 server types: Vanilla, Paper, Spigot, Bukkit, Purpur, Pufferfish,
+  Leaf, Folia, Fabric, Quilt, Forge, NeoForge, Velocity and BungeeCord. The
+  server and loader version pickers are fed by those sources' live catalogs,
+  and offer only versions with a build Crafthost can install. Spigot and Bukkit
+  creation uses the official BuildTools, so it needs Git and a compatible JDK.
+  Velocity and BungeeCord use Crafthost's maintained proxy release lists.
+- Experimental versions: the snapshots/pre-releases toggle is shown for
+  Vanilla and Paper only, because those are the sources that actually publish
+  experimental server builds. Other sources stay on their stable lists.
+- playit.gg is the default tunnel for new servers. Minecraft Java uses playit's
+  free minecraft-java tunnel with a portless *.joinmc.link address. Raw TCP and
+  raw UDP are explicit opt-ins, may require playit Premium, and playit's own
+  refusal is shown instead of claiming they are free. A Java server with Geyser
+  can add the separate UDP Bedrock companion while keeping its Java address
+  primary. First use still requires a real playit.gg account claim.
+- Pinggy remains the quick tunnel through the system OpenSSH client. It needs no
+  account, lasts about an hour per free session, and Crafthost warns before
+  expiry and reconnects with the new address.
+- The spurious firewall prompt from port checks is gone: the busy-port check
+  reads Windows' TCP listener table in-process instead of launching a throwaway
+  helper executable. Allowing Java through Windows Firewall remains a deliberate
+  one-time UAC action. Delete server and files is a real permanent deletion:
+  it stops the server, closes its tunnels, removes its recorded Java firewall
+  rules, server folder, backups, schedules and config entry.
+- Per-server Java runtimes: when Crafthost installs Java, it places a verified
+  runtime in that server's <server>/.crafthost-java/, reused only after a
+  hash-verified copy from another Crafthost server or the shared download cache.
+  Crafthost does not install or launch a system-wide Java and does not search
+  JAVA_HOME, PATH, Program Files or the registry.
+- Pro mode: each server can be switched from one-click control to a manual
+  setup. Pro records a user-chosen jar or existing server folder (including
+  Forge/NeoForge loader folders that launch through generated args files),
+  shows a display-only command preview, opens raw config files for editing with
+  no validation or execution, and uses Start preflight plus Download and Migrate
+  guards to keep the app from replacing the user's setup. One-click remains the
+  default. Java remains managed and hash-verified; firewall, tunnel and deletion
+  guarantees are unchanged. Pro values persist across restarts.
+- In-app updater: Crafthost checks the Crafthost site release manifest, verifies
+  the download's size and SHA-256, stages it, and replaces the executable through
+  an atomic helper swap after the old process exits. It names running servers and
+  asks before restarting them; Update on exit waits for a normal stop. The site
+  endpoint must be published before a release can actually be offered.
+
+Version identity
+----------------
+
+The release number is declared once in Cargo.toml. The UI, updater, playit
+identity and all HTTP User-Agent strings derive it from CARGO_PKG_VERSION at
+compile time; there is no second hand-copied application version. The built
+release was checked with:
+
+  target/release/crafthost.exe --version
+  Crafthost 0.2.0
+
+Not yet proven on this machine
+------------------------------
+
+- The real Windows self-replace/relaunch needs a release-build run with a real
+  update manifest.
+- The live update endpoint is not published yet, so no production update check
+  has been exercised. This file does not invent a download URL or manifest entry.
+
+No commit or push was made. The website owner should use the size and SHA-256
+above for the real release artifact, not a guessed value.

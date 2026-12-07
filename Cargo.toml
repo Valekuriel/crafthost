@@ -1,0 +1,41 @@
+[package]
+name = "crafthost"
+version = "0.2.0"
+edition = "2021"
+description = "Native desktop manager for Minecraft servers"
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+dirs = "5"
+eframe = "=0.31.1"
+egui = "=0.31.1"
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+semver = "1"
+ureq = { version = "3", features = ["json"] }
+zip = "2"
+
+[target.'cfg(windows)'.dependencies]
+# Read the Windows TCP listener table directly. The old port check used a
+# throwaway helper executable in %TEMP%, which made Windows Firewall ask about a
+# fresh unsigned program on every run. This API reads the table in-process and
+# never opens a socket for a probe.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+]}
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true
+
+[dev-dependencies]
+egui_kittest = { version = "=0.31.1", features = ["wgpu", "snapshot"] }
+image = "0.25"
