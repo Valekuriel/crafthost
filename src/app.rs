@@ -982,20 +982,18 @@ struct PendingPropertiesSave {
     stop_attempted: bool,
 }
 
-/// The live command a running server needs for this save. Whichever value is
-/// off is always reconciled because the JVM can hold an old value even when the
-/// file already matches; turning it on is only needed when the file was off.
-fn whitelist_reconcile_command(status: Status, before: bool, after: bool) -> Option<&'static str> {
+/// The live command a running server needs for this save. The JVM can hold an
+/// old value even when the file already matches, in either direction, so every
+/// running save reconciles the whitelist instead of trusting the file.
+fn whitelist_reconcile_command(status: Status, after: bool) -> Option<&'static str> {
     if status != Status::Running {
         return None;
     }
-    if !after {
-        Some("whitelist off")
-    } else if !before {
-        Some("whitelist on")
+    Some(if after {
+        "whitelist on"
     } else {
-        None
-    }
+        "whitelist off"
+    })
 }
 
 /// Settings edits that change the jar or software also change the launch
@@ -2858,7 +2856,7 @@ impl App {
         // key without disturbing any other edited property.
         let mut persisted = props.clone();
         persisted.set_bool("white-list", after);
-        let command = whitelist_reconcile_command(status, before, after);
+        let command = whitelist_reconcile_command(status, after);
         let mut applied = false;
         if let Some(command) = command {
             let runtime_id = self.runtime_id_for_live_server(id);

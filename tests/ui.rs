@@ -5069,6 +5069,32 @@ fn whitelist_on_save_applies_live_and_persists() {
 }
 
 #[test]
+fn whitelist_on_save_reconciles_a_running_server_with_stale_memory() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let mut fixture = WhitelistFixture::new(
+        "whitelist-on-stale",
+        None,
+        "# test server\nserver-port=25565\nwhite-list=true\n",
+        Status::Running,
+        WhitelistReply::Normal,
+    );
+    fixture.save();
+    assert_eq!(
+        fixture.bytes(),
+        "whitelist on\n",
+        "an on save must reconcile a JVM that was turned off from the console"
+    );
+    assert!(fixture.props().get_bool("white-list", false));
+    assert!(
+        fixture.toast("whitelist on") && fixture.toast("applied"),
+        "the UI must say the stale on value was applied"
+    );
+    fixture.finish();
+}
+
+#[test]
 fn live_whitelist_reconcile_does_not_clobber_other_properties() {
     let _guard = serial();
     let _scratch = scratch();
