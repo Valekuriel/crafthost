@@ -900,7 +900,8 @@ impl App {
                         if ui.checkbox(&mut pvp, "PvP enabled").changed() {
                             props.set_bool("pvp", pvp);
                         }
-                        let mut whitelist = props.get_bool("white-list", false);
+                        let mut whitelist =
+                            props.get_bool("white-list", minecraft::whitelist_default(&cfg.version));
                         if ui.checkbox(&mut whitelist, "Whitelist enabled").changed() {
                             props.set_bool("white-list", whitelist);
                         }
@@ -1260,18 +1261,8 @@ impl App {
                     "Wait for the background job to finish before saving server.properties.",
                     true,
                 );
-            } else {
-                match props.save(&cfg.dir) {
-                    Ok(()) => {
-                        let port = props.port();
-                        if let Some(state) = self.server_ui.get_mut(id) {
-                            state.props = props.clone();
-                            state.port = port;
-                        }
-                        self.toast("server.properties saved.", false);
-                    }
-                    Err(err) => self.toast(format!("Could not save properties: {err}"), true),
-                }
+            } else if let Err(err) = self.save_server_properties(id, &props) {
+                self.toast(format!("Could not save properties: {err}"), true);
             }
         }
         if reload_props {

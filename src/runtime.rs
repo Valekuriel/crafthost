@@ -785,10 +785,10 @@ impl Runtime {
         Ok(())
     }
 
-    /// Returns whether the command reached a live server's stdin.
+    /// Returns whether the command reached a live server's stdin. The typed
+    /// text is written unchanged; only the display echo drops a leading slash.
     pub fn send(&self, command: &str) -> bool {
-        let command = command.trim().trim_start_matches('/');
-        if command.is_empty() {
+        if command.trim().is_empty() {
             return false;
         }
         let mut g = self.shared.lock();
@@ -800,7 +800,7 @@ impl Runtime {
         push_line(
             &mut g,
             LogLine {
-                text: format!("> {command}"),
+                text: format!("> {}", command.trim().trim_start_matches('/')),
                 kind: LogKind::Command,
                 seq: 0,
                 history: false,

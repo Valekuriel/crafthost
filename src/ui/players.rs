@@ -3,6 +3,12 @@ use egui::RichText;
 use crate::app::App;
 use crate::theme;
 
+/// A live player name is one token. This also keeps a rendered chat-style line
+/// from becoming the target of an Op or Kick command.
+fn single_player_name(name: &str) -> bool {
+    !name.is_empty() && !name.chars().any(char::is_whitespace)
+}
+
 impl App {
     pub fn players_tab(&mut self, ui: &mut egui::Ui, id: &str) {
         let (players, status) = {
@@ -62,31 +68,37 @@ impl App {
                         }
                         ui.end_row();
                         for player in &players {
+                            let actionable = single_player_name(&player.name);
+                            let hint = "This log line is not a single player name; use Player moderation below.";
                             ui.label(RichText::new(&player.name).size(13.0).color(theme::TEXT));
                             ui.label(
                                 RichText::new(&player.joined).size(12.0).color(theme::MUTED),
                             );
                             ui.horizontal(|ui| {
                                 if ui
-                                    .add(
+                                    .add_enabled(
+                                        actionable,
                                         egui::Button::new(
                                             RichText::new("Op").size(11.5).color(theme::MUTED),
                                         )
                                         .fill(egui::Color32::TRANSPARENT)
                                         .corner_radius(5),
                                     )
+                                    .on_disabled_hover_text(hint)
                                     .clicked()
                                 {
                                     command = Some(format!("op {}", player.name));
                                 }
                                 if ui
-                                    .add(
+                                    .add_enabled(
+                                        actionable,
                                         egui::Button::new(
                                             RichText::new("Kick").size(11.5).color(theme::RED),
                                         )
                                         .fill(egui::Color32::TRANSPARENT)
                                         .corner_radius(5),
                                     )
+                                    .on_disabled_hover_text(hint)
                                     .clicked()
                                 {
                                     command = Some(format!("kick {}", player.name));
@@ -114,7 +126,7 @@ impl App {
             let name = moderation_name.trim();
             // Minecraft names are one token. Do not build a command from a
             // multi-word value that the server would parse as extra arguments.
-            let one_name = !name.is_empty() && !name.chars().any(char::is_whitespace);
+            let one_name = single_player_name(name);
             let online = status == crate::runtime::Status::Running;
             let enabled = online && one_name;
             let hint = match status {

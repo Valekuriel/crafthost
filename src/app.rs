@@ -2787,6 +2787,61 @@ impl App {
         runtime.send(command);
     }
 
+    /// Saves server.properties and keeps the whitelist change in sync with a
+    /// running JVM. The server keeps its own copy of the property in memory, so
+    /// writing the file alone would not admit players until the next restart.
+    pub(crate) fn save_server_properties(
+        &mut self,
+        id: &str,
+        props: &Properties,
+    ) -> Result<(), String> {
+        let Some(cfg) = self.cfg.find(id).cloned() else {
+            return Err("that server is no longer in the list".to_string());
+        };
+        let default = minecraft::whitelist_default(&cfg.version);
+        let before = Properties::load(&cfg.dir).get_bool("white-list", default);
+        let after = props.get_bool("white-list", default);
+        let status = self.live_status_of(id);
+        if before != after && !matches!(status, Status::Stopped | Status::Running) {
+            return Err(
+                "wait for the server to finish starting or stopping before changing the whitelist"
+                    .to_string(),
+            );
+        }
+        props
+            .save(&cfg.dir)
+            .map_err(|error| format!("could not write server.properties: {error:#}"))?;
+        if let Some(state) = self.server_ui.get_mut(id) {
+            state.props = props.clone();
+            state.port = props.port();
+        }
+        if before != after && status == Status::Running {
+            let command = if after {
+                "whitelist on"
+            } else {
+                "whitelist off"
+            };
+            let delivered = self
+                .runtimes
+                .get(id)
+                .is_some_and(|runtime| runtime.send(command));
+            if delivered {
+                self.toast(
+                    format!("server.properties saved; `{command}` applied to the running server."),
+                    false,
+                );
+            } else {
+                self.toast(
+                    "server.properties saved, but the running server did not accept the whitelist command. Restart the server to apply it.",
+                    true,
+                );
+            }
+        } else {
+            self.toast("server.properties saved.", false);
+        }
+        Ok(())
+    }
+
     /// Appends the recent tail of the server's own `logs/latest.log` to the
     /// console. Minecraft writes that file even while Crafthost is closed, so
     /// this recovers output from before the current app session (and from a

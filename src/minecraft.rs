@@ -16,6 +16,15 @@ use crate::version::USER_AGENT as UA;
 const DOWNLOAD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const DOWNLOAD_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
+/// Java Edition 26.3 changed the server-side default for `white-list` from
+/// false to true. A missing key therefore does not always mean "off".
+pub fn whitelist_default(version: &str) -> bool {
+    let mut parts = version.split(|c| c == '.' || c == '-');
+    let major = parts.next().and_then(|part| part.parse::<u32>().ok());
+    let minor = parts.next().and_then(|part| part.parse::<u32>().ok());
+    matches!((major, minor), (Some(major), Some(minor)) if (major, minor) >= (26, 3))
+}
+
 pub fn command(exe: &str) -> Command {
     let mut cmd = Command::new(exe);
     #[cfg(windows)]
@@ -1588,6 +1597,16 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         Scratch(dir)
+    }
+
+    #[test]
+    fn whitelist_default_follows_the_26_3_change() {
+        assert!(!whitelist_default("1.21.4"));
+        assert!(!whitelist_default(""));
+        assert!(whitelist_default("26.3"));
+        assert!(whitelist_default("26.3.0"));
+        assert!(whitelist_default("26.3-rc-3"));
+        assert!(whitelist_default("27.0"));
     }
 
     #[test]

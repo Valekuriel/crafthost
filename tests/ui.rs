@@ -4804,6 +4804,304 @@ fn player_moderation_actions_send_live_server_commands() {
 }
 
 #[test]
+fn whitelist_26_3_default_is_visible_and_can_be_turned_off() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "whitelist-263";
+    let dir = server_dir(id);
+    fs::write(dir.join("server.properties"), "server-port=25565\n").unwrap();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Whitelist 26.3", &dir)]);
+    app.cfg.find_mut(id).unwrap().version = "26.3".to_string();
+    app.tab = Tab::Settings;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    // 26.3 defaults the missing key to true; one click turns it off.
+    harness.get_by_label("Whitelist enabled").click();
+    harness.run_steps(2);
+    harness.get_by_label("Save properties").click();
+    harness.run_steps(2);
+    assert!(
+        !Properties::load(&dir).get_bool("white-list", false),
+        "the visible 26.3 default must be saved as false when turned off"
+    );
+}
+
+#[test]
+fn whitelist_off_save_persists_false_for_the_next_start() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "whitelist-persist";
+    let dir = server_dir(id);
+    fs::write(
+        dir.join("server.properties"),
+        "# test server\nserver-port=25565\nwhite-list=true\nenforce-whitelist=true\n",
+    )
+    .unwrap();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Whitelist Persist", &dir)]);
+    app.tab = Tab::Settings;
+    let mut first = harness(app);
+    first.run_steps(2);
+
+    first.get_by_label("Whitelist enabled").click();
+    first.run_steps(2);
+    first.get_by_label("Save properties").click();
+    first.run_steps(2);
+
+    let props = Properties::load(&dir);
+    assert!(
+        !props.get_bool("white-list", true),
+        "saving the unchecked toggle must write white-list=false"
+    );
+    assert_eq!(
+        props.get("enforce-whitelist"),
+        Some("true"),
+        "an unrelated whitelist key must be preserved"
+    );
+
+    // Opening the app again reads the value a restart would use.
+    let mut restarted = make_app(&ctx, vec![server_config(id, "Whitelist Persist", &dir)]);
+    restarted.tab = Tab::Settings;
+    let mut restarted_harness = harness(restarted);
+    restarted_harness.run_steps(2);
+    let loaded = &restarted_harness
+        .state()
+        .server_ui
+        .get(id)
+        .expect("settings state")
+        .props;
+    assert!(
+        !loaded.get_bool("white-list", true),
+        "the next start must load the saved false value"
+    );
+}
+
+#[test]
+fn whitelist_off_save_applies_live_and_survives_reload() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "whitelist-live";
+    let dir = server_dir(id);
+    fs::write(
+        dir.join("server.properties"),
+        "# test server\nserver-port=25565\nwhite-list=true\nenforce-whitelist=true\n",
+    )
+    .unwrap();
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Whitelist Live", &dir)]);
+    app.tab = Tab::Settings;
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+    }
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    harness.get_by_label("Whitelist enabled").click();
+    harness.run_steps(2);
+    harness.get_by_label("Save properties").click();
+    harness.run_steps(2);
+
+    assert_eq!(
+        String::from_utf8(sent.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap(),
+        "whitelist off\n",
+        "the running server must receive the live whitelist command"
+    );
+    assert!(
+        !Properties::load(&dir).get_bool("white-list", true),
+        "the on-disk value must stay false after the live command"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("whitelist off") && toast.text.contains("applied")),
+        "the UI must say the change was applied to the running server"
+    );
+
+    // A server in a transitional state must not accept a whitelist edit that
+    // its in-memory copy could write back later.
+    {
+        let runtime = harness.state_mut().runtime(id);
+        runtime.shared.lock().status = Status::Starting;
+        runtime.cache.status = Status::Starting;
+    }
+    harness.run_steps(2);
+    harness.get_by_label("Whitelist enabled").click();
+    harness.run_steps(2);
+    harness.get_by_label("Save properties").click();
+    harness.run_steps(2);
+    assert!(
+        !Properties::load(&dir).get_bool("white-list", true),
+        "a save while starting must not turn the stored value back on"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("finish starting or stopping")),
+        "the UI must explain why the transitional save was refused"
+    );
+
+    // Reloading the server state, as the next start does, reads false.
+    {
+        let runtime = harness.state_mut().runtime(id);
+        runtime.shared.lock().status = Status::Stopped;
+        runtime.cache.status = Status::Stopped;
+    }
+    harness.state_mut().load_server(id);
+    assert!(
+        !harness
+            .state()
+            .server_ui
+            .get(id)
+            .expect("settings state")
+            .props
+            .get_bool("white-list", true),
+        "reloading for a restart must keep the whitelist off"
+    );
+}
+
+#[test]
+fn console_sends_the_exact_typed_command_and_arguments() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "console-exact";
+    let dir = server_dir(id);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Console Exact", &dir)]);
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+    }
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    for command in [
+        "op LittleNight_GHG",
+        "whitelist add LittleNight_GHG",
+        "say hello world",
+        "  say hello world  ",
+    ] {
+        harness.get_by_label("Live console").type_text(command);
+        harness.run_steps(2);
+        assert_eq!(harness.state().console_input, command);
+        harness.get_by_label("Send").click();
+        harness.run_steps(2);
+        assert!(harness.state().console_input.is_empty());
+    }
+    assert_eq!(
+        String::from_utf8(sent.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap(),
+        "op LittleNight_GHG\nwhitelist add LittleNight_GHG\nsay hello world\n  say hello world  \n",
+        "the exact typed commands and arguments must reach stdin"
+    );
+
+    let before = sent.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    harness.get_by_label("Send").click();
+    harness.run_steps(2);
+    assert_eq!(
+        *sent.lock().unwrap_or_else(|e| e.into_inner()),
+        before,
+        "an empty line must send nothing"
+    );
+}
+
+#[test]
+fn rendered_system_chat_never_becomes_console_input() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "console-system-chat";
+    let dir = server_dir(id);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Console Chat", &dir)]);
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+        drop(inner);
+        runtime
+            .shared
+            .push(LogKind::System, "System chat: LittleNight_GHG");
+    }
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(
+        console_text(&harness, id).contains("System chat: LittleNight_GHG"),
+        "the app's rendered system chat must remain visible"
+    );
+    assert!(
+        harness.state().console_input.is_empty(),
+        "a rendered system-chat line must not become the input"
+    );
+
+    harness
+        .get_by_label("Live console")
+        .type_text("op LittleNight_GHG");
+    harness.run_steps(2);
+    harness.get_by_label("Send").click();
+    harness.run_steps(2);
+    assert_eq!(
+        String::from_utf8(sent.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap(),
+        "op LittleNight_GHG\n",
+        "the rendered chat text must not prefix the typed command"
+    );
+}
+
+#[test]
+fn player_rows_with_chat_prefixes_cannot_build_commands() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "player-prefixed-row";
+    let dir = server_dir(id);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Prefixed Row", &dir)]);
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+        inner.players.push(Player {
+            name: "System chat: LittleNight_GHG".to_string(),
+            joined: "12:00:00".to_string(),
+        });
+    }
+    let mut harness = harness(app);
+    harness.get_by_label("Players").click();
+    harness.run_steps(2);
+    assert!(
+        harness.get_by_label("Op").is_disabled(),
+        "a multi-word log-derived name must not build an Op command"
+    );
+    assert!(
+        harness.get_by_label("Kick").is_disabled(),
+        "a multi-word log-derived name must not build a Kick command"
+    );
+    assert!(
+        sent.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+        "no command may be sent from a prefixed log row"
+    );
+}
+
+#[test]
 fn settings_edits_save_and_dialogs_render() {
     let _guard = serial();
     let _scratch = scratch();
