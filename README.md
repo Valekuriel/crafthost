@@ -10,7 +10,7 @@ License
 
 Crafthost is source-available, not open source. You may read and review the
 code; you may not reuse, modify, redistribute, re-license or sell it. See
-[LICENSE](LICENSE) for the full terms. Copyright LittleNightmareServices.
+[LICENSE](LICENSE) for the full terms. Copyright Valekuriel.
 
 Build & run
 -----------

@@ -2292,11 +2292,11 @@ mod tests {
         let code = random_claim_code();
         assert_eq!(code.len(), 10);
         assert!(code.chars().all(|ch| ch.is_ascii_hexdigit()));
-        let name = tunnel_name("s123456789", "LittleNightmareServices Wörld", false);
+        let name = tunnel_name("s123456789", "Valekuriel Wörld", false);
         assert!(name.is_ascii());
         assert!(name.len() <= 60);
         assert!(name.starts_with("Crafthost s1234567 "));
-        assert!(name.contains("LittleNightmareServices"));
+        assert!(name.contains("Valekuriel"));
         let fallback = tunnel_name("s123456789", "x", true);
         assert!(fallback.contains("fallback"));
         assert_eq!(agent_socket(7), "@crafthost-playit-7");
