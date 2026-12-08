@@ -239,6 +239,13 @@ pub struct AppConfig {
     /// Scheduling policy lives outside `ServerConfig`, so Settings drafts can
     /// never overwrite a schedule edited in another tab.
     pub schedules: Scheduler,
+    /// Optional executable used by Test join, for owners who want their own
+    /// signed-in client. Empty uses Crafthost's provisioned test client. This
+    /// is never guessed from another launcher's install folder.
+    pub join_client_path: String,
+    /// Arguments for `join_client_path`. Supports `{server}`, `{port}`,
+    /// `{address}`, `{version}` and `{player}`.
+    pub join_client_args: String,
 }
 
 #[derive(Deserialize)]

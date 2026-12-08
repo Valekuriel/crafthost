@@ -2,8 +2,9 @@ use std::path::{Path, PathBuf};
 
 use egui::{Align2, Color32, RichText};
 
-use crate::app::{suggested_dir, App, DirectCreateRequest};
+use crate::app::{suggested_dir, App, DirectCreateRequest, JoinSource};
 use crate::backup;
+use crate::client_provision;
 use crate::firewall;
 use crate::join;
 use crate::loader::ServerFlavor;
@@ -14,6 +15,18 @@ use crate::presets::{self, ServerPreset};
 use crate::runtime::Status;
 use crate::test_join::CheckResult;
 use crate::theme;
+
+/// A version choice states whether Crafthost must download it. Availability in
+/// a detected third-party launcher is shown too, but it never decides the list.
+fn join_version_label(version: &str, ready: bool, launcher: Option<&str>) -> String {
+    if ready {
+        format!("{version} · ready in Crafthost")
+    } else if let Some(launcher) = launcher {
+        format!("{version} · in {launcher}")
+    } else {
+        format!("{version} · download needed")
+    }
+}
 
 fn fallback_buttons(
     ui: &mut egui::Ui,
@@ -429,6 +442,14 @@ impl App {
             self.join.open = false;
             return;
         };
+        // The version catalog is loaded lazily: a status-only dialog never
+        // starts a Mojang request, and switching to the Crafthost client loads
+        // it on the next frame.
+        if self.join.source == JoinSource::Crafthost {
+            self.ensure_join_versions(
+                ServerFlavor::from_software(&cfg.software).unwrap_or_default(),
+            );
+        }
 
         let status = self.status_of(&id);
         let address = self.join_address(&id);
@@ -447,6 +468,32 @@ impl App {
         let error = self.join.error.clone();
         let check = self.join.check.result().cloned();
         let checking = self.join.check.is_running();
+        let mut source = self.join.source;
+        let mut version = self.join.version.clone();
+        let versions = self.join.versions.clone();
+        let versions_error = self.join_versions_error.clone();
+        let versions_loading = self.join_versions.running();
+        let job_running = self.join.job.running;
+        let job_step = self.join.job.step.clone();
+        let job_fraction = self.join.job.fraction;
+        let job_error = self.join.job.error.clone();
+        let launched = self.join.launched.clone();
+        let client_running = self.join.client.is_some();
+        let custom_set = !self.cfg.join_client_path.trim().is_empty();
+        let online_mode = self.join_requires_account(&cfg);
+        let proxy = ServerFlavor::from_software(&cfg.software)
+            .map(|flavor| flavor.is_proxy())
+            .unwrap_or(false);
+        let loader_flavor =
+            ServerFlavor::from_software(&cfg.software).filter(|flavor| flavor.needs_loader());
+        let client_root = client_provision::client_root();
+        let catalog_ready = !versions.is_empty();
+        let mut cancel_job = false;
+        let mut retry_job = false;
+        let mut stop_client = false;
+        let mut open_settings = false;
+        let mut retry_versions = false;
+        let mut delete_client = false;
         let mut selected_instance = self.join.selected_instance.clone();
         let mut open = self.join.open;
         let mut close = false;
@@ -516,7 +563,7 @@ impl App {
                 });
                 ui.label(
                     RichText::new(
-                        "Check status pings the Minecraft status endpoint only. Test join launches a client for verification; use your normal launcher for everyday play.",
+                        "Check status pings the Minecraft status endpoint only. Test join launches a client for verification. Crafthost can download its own test client for the version you choose, so it does not depend on another launcher.",
                     )
                     .size(10.5)
                     .color(theme::MUTED),
@@ -1126,6 +1173,249 @@ impl App {
                 }
                 ui.add_space(6.0);
 
+                ui.label(
+                    RichText::new("TEST CLIENT")
+                        .size(10.5)
+                        .strong()
+                        .color(theme::MUTED),
+                );
+                let source_label = match source {
+                    JoinSource::Crafthost => "Crafthost test client · offline, no account".to_string(),
+                    JoinSource::Custom if custom_set => "Your configured client".to_string(),
+                    JoinSource::Custom => "Your client · not configured".to_string(),
+                    JoinSource::Launcher => "Prism Launcher / MultiMC".to_string(),
+                };
+                ui.add_enabled_ui(!job_running, |ui| {
+                egui::ComboBox::from_label("Client")
+                    .selected_text(source_label)
+                    .width(420.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                source == JoinSource::Crafthost,
+                                "Crafthost test client · offline, no account",
+                            )
+                            .clicked()
+                        {
+                            source = JoinSource::Crafthost;
+                        }
+                        let custom = if custom_set {
+                            "Your configured client"
+                        } else {
+                            "Your client · set it in Crafthost settings"
+                        };
+                        if ui
+                            .selectable_label(source == JoinSource::Custom, custom)
+                            .clicked()
+                        {
+                            source = JoinSource::Custom;
+                        }
+                        if !clients.is_empty()
+                            && ui
+                                .selectable_label(
+                                    source == JoinSource::Launcher,
+                                    "Prism Launcher / MultiMC",
+                                )
+                                .clicked()
+                        {
+                            source = JoinSource::Launcher;
+                        }
+                    });
+                });
+
+                if source == JoinSource::Crafthost {
+                    ui.add_space(4.0);
+                    if proxy {
+                        ui.label(
+                            RichText::new(
+                                "This server is a proxy, so it has no client version. Join a backend server through it instead.",
+                            )
+                            .size(11.0)
+                            .color(theme::AMBER),
+                        );
+                    } else if versions.is_empty() {
+                        if versions_loading {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Loading the versions this server can run…")
+                                        .size(11.0)
+                                        .color(theme::MUTED),
+                                );
+                            });
+                        } else if let Some(version_error) = &versions_error {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Could not load this server's Minecraft version list: {version_error}"
+                                ))
+                                .size(11.0)
+                                .color(theme::RED),
+                            );
+                            if theme::ghost_button(ui, "Retry version list").clicked() {
+                                retry_versions = true;
+                            }
+                        }
+                    } else {
+                        let launcher_for = |candidate: &str| {
+                            clients.iter().find_map(|client| {
+                                client
+                                    .instances
+                                    .iter()
+                                    .any(|instance| instance.version.as_deref() == Some(candidate))
+                                    .then_some(client.label())
+                            })
+                        };
+                        let current_label = join_version_label(
+                            &version,
+                            client_provision::is_ready(&client_root, &version),
+                            launcher_for(&version),
+                        );
+                        ui.add_enabled_ui(!job_running, |ui| {
+                        egui::ComboBox::from_label("Minecraft version")
+                            .selected_text(current_label)
+                            .width(420.0)
+                            .show_ui(ui, |ui| {
+                                for candidate in &versions {
+                                    let label = join_version_label(
+                                        candidate,
+                                        client_provision::is_ready(&client_root, candidate),
+                                        launcher_for(candidate),
+                                    );
+                                    if ui
+                                        .selectable_label(version == *candidate, label)
+                                        .clicked()
+                                    {
+                                        version = candidate.clone();
+                                    }
+                                }
+                            });
+                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "Versions come from {} and Mojang, not from another launcher. A version marked ready is already downloaded in Crafthost.",
+                                ServerFlavor::from_software(&cfg.software)
+                                    .map(|flavor| flavor.label())
+                                    .unwrap_or("this server")
+                            ))
+                            .size(10.0)
+                            .color(theme::MUTED),
+                        );
+                        if !client_provision::launchable_version(&version) {
+                            ui.label(
+                                RichText::new(
+                                    "Minecraft versions older than 1.6 are not supported by Crafthost's test client. Choose 1.6 or newer, or set your own client command.",
+                                )
+                                .size(10.5)
+                                .color(theme::AMBER),
+                            );
+                        }
+                        if client_provision::is_ready(&client_root, &version) {
+                            ui.label(
+                                RichText::new(
+                                    "Already downloaded in Crafthost; the test starts without fetching it again.",
+                                )
+                                .size(10.0)
+                                .color(theme::ACCENT),
+                            );
+                        } else if catalog_ready {
+                            ui.label(
+                                RichText::new(
+                                    "Crafthost downloads this client jar, its libraries, natives and asset objects into its own test-clients folder, then reuses them.",
+                                )
+                                .size(10.0)
+                                .color(theme::MUTED),
+                            );
+                        }
+                    }
+                    // Offered even when the catalog could not load: a partial
+                    // or damaged download must always be removable.
+                    if !proxy
+                        && !version.trim().is_empty()
+                        && !job_running
+                        && client_provision::has_files(&client_root, &version)
+                        && theme::ghost_button(ui, "Delete downloaded client").clicked()
+                    {
+                        delete_client = true;
+                    }
+                    if !proxy && !version.trim().is_empty() {
+                        if let Some(flavor) = loader_flavor {
+                            ui.label(
+                                RichText::new(format!(
+                                    "This server runs {}. Crafthost's test client is the vanilla Mojang client, so a {} server that requires its loader will refuse it. Use your own signed-in client with the matching mods for an exact test.",
+                                    flavor.label(),
+                                    flavor.label()
+                                ))
+                                .size(10.5)
+                                .color(theme::AMBER),
+                            );
+                        }
+                        if online_mode {
+                            ui.label(
+                                RichText::new(
+                                    "This server has online-mode=true, so it only accepts a signed-in Microsoft account. Crafthost's offline test client cannot join it: use your own client command in settings, or turn online-mode off for a local test.",
+                                )
+                                .size(10.5)
+                                .color(theme::AMBER),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    "This server allows offline players (online-mode=false), so Crafthost joins as CrafthostTest without a Microsoft account.",
+                                )
+                                .size(10.5)
+                                .color(theme::MUTED),
+                            );
+                        }
+                    }
+                } else if source == JoinSource::Custom {
+                    ui.add_space(4.0);
+                    if custom_set {
+                        ui.label(
+                            RichText::new(&self.cfg.join_client_path)
+                                .monospace()
+                                .size(10.5)
+                                .color(theme::TEXT),
+                        );
+                        if !self.cfg.join_client_args.trim().is_empty() {
+                            ui.label(
+                                RichText::new(&self.cfg.join_client_args)
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(theme::MUTED),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(
+                                "Uses {server}, {port}, {address}, {version} and {player}. Crafthost does not sign in; that client owns the account and Minecraft version.",
+                            )
+                            .size(10.0)
+                            .color(theme::MUTED),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "No client executable is set. Crafthost does not guess another launcher's install location.",
+                            )
+                            .size(11.0)
+                            .color(theme::AMBER),
+                        );
+                    }
+                    if theme::ghost_button(ui, "Open Crafthost settings").clicked() {
+                        open_settings = true;
+                    }
+                    if let Some(official) = &official {
+                        ui.label(
+                            RichText::new(format!(
+                                "Detected the official Minecraft Launcher at {}. Crafthost does not read or write that folder and never uses it automatically.",
+                                official.display()
+                            ))
+                            .size(9.8)
+                            .color(theme::MUTED),
+                        );
+                    }
+                }
+
+                if source == JoinSource::Launcher {
                 if clients.len() > 1 {
                     egui::ComboBox::from_label("Launcher")
                         .selected_text(clients[selected_client].label())
@@ -1260,6 +1550,7 @@ impl App {
                         );
                     }
                 }
+                }
 
                 if let Some(error) = &error {
                     ui.add_space(6.0);
@@ -1268,6 +1559,67 @@ impl App {
                             .size(11.5)
                             .color(if pending { theme::AMBER } else { theme::RED }),
                     );
+                }
+                if job_running {
+                    ui.add_space(6.0);
+                    theme::inset().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(&job_step)
+                                    .size(11.0)
+                                    .color(theme::TEXT),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:.0}%",
+                                            (job_fraction * 100.0).clamp(0.0, 100.0)
+                                        ))
+                                        .size(10.5)
+                                        .color(theme::MUTED),
+                                    );
+                                },
+                            );
+                        });
+                        ui.add(
+                            egui::ProgressBar::new(job_fraction.clamp(0.0, 1.0))
+                                .desired_width(ui.available_width()),
+                        );
+                        if theme::ghost_button(ui, "Cancel download").clicked() {
+                            cancel_job = true;
+                        }
+                    });
+                } else if let Some(job_error) = &job_error {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(job_error)
+                            .size(11.0)
+                            .color(theme::RED),
+                    );
+                    if theme::ghost_button(ui, "Retry download").clicked() {
+                        retry_job = true;
+                    }
+                }
+                if let Some(launched) = &launched {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(launched)
+                            .size(11.0)
+                            .color(theme::ACCENT),
+                    );
+                }
+                if client_running {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        theme::chip(ui, "test client running", theme::ACCENT);
+                        if theme::ghost_button(ui, "Stop test client").clicked() {
+                            stop_client = true;
+                        }
+                    });
                 }
                 if pending {
                     ui.add_space(6.0);
@@ -1293,13 +1645,28 @@ impl App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let can_launch = !pending
+                            && !job_running
+                            && !client_running
                             && address.is_some()
-                            && client.as_ref().is_some_and(|client| {
-                                client
-                                    .instances
-                                    .iter()
-                                    .any(|instance| instance.id == selected_instance)
-                            });
+                            && match source {
+                                JoinSource::Crafthost => {
+                                    // A version already provisioned stays usable
+                                    // even when the catalog cannot be fetched.
+                                    !proxy
+                                        && (catalog_ready
+                                            || client_provision::is_ready(&client_root, &version))
+                                        && !version.trim().is_empty()
+                                        && !online_mode
+                                        && client_provision::launchable_version(&version)
+                                }
+                                JoinSource::Custom => custom_set,
+                                JoinSource::Launcher => client.as_ref().is_some_and(|client| {
+                                    client
+                                        .instances
+                                        .iter()
+                                        .any(|instance| instance.id == selected_instance)
+                                }),
+                            };
                         if status == Status::Running && can_launch {
                             if theme::ghost_button(ui, "Test join now").clicked() {
                                 launch = true;
@@ -1320,14 +1687,37 @@ impl App {
                                     .size(11.5)
                                     .color(theme::MUTED),
                             );
+                        } else if status == Status::Running
+                            && source == JoinSource::Crafthost
+                            && online_mode
+                        {
+                            ui.label(
+                                RichText::new("Account required for this server")
+                                    .size(11.0)
+                                    .color(theme::AMBER),
+                            );
                         }
                     });
                 });
             });
 
+        let version_changed = self.join.version != version;
+        let source_changed = self.join.source != source;
         self.join.open = open;
         self.join.selected_client = selected_client;
         self.join.selected_instance = selected_instance;
+        self.join.source = source;
+        self.join.version = version;
+        if version_changed || source_changed {
+            self.join.error = None;
+            self.join.job.error = None;
+            self.join.launched = None;
+            // The download belongs to the old choice; it must not launch a
+            // client after the owner selected something else.
+            if self.join.job.running {
+                self.cancel_join_provision();
+            }
+        }
         if check_status {
             self.check_join_status(&id);
             self.ctx.request_repaint();
@@ -1419,6 +1809,28 @@ impl App {
                 self.toast(format!("Copied {address}."), false);
             }
         }
+        if delete_client {
+            let version = self.join.version.clone();
+            if let Err(error) = self.delete_join_client(&version) {
+                self.join.error = Some(error);
+            }
+        }
+        if retry_versions {
+            self.retry_join_versions();
+        }
+        if cancel_job {
+            self.cancel_join_provision();
+        }
+        if retry_job {
+            self.retry_join_provision();
+        }
+        if stop_client {
+            self.stop_test_client();
+            self.join.launched = None;
+        }
+        if open_settings {
+            self.update.settings_open = true;
+        }
         if cancel_pending {
             self.join.pending = false;
             self.join.error = None;
@@ -1461,6 +1873,9 @@ impl App {
         }
         if !self.join.open {
             self.join.pending = false;
+            // Closing the dialog cancels a download. An already running client
+            // is not killed: the owner may still be playing on it.
+            self.cancel_join_provision();
         }
     }
 

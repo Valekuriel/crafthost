@@ -16,6 +16,25 @@ use crate::version::USER_AGENT as UA;
 const DOWNLOAD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const DOWNLOAD_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
+/// Fetches and parses JSON metadata with one shared implementation, so the
+/// client provisioner does not carry its own copy of the HTTP boilerplate.
+pub(crate) fn fetch_json<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T> {
+    let mut response = ureq::get(url)
+        .config()
+        .timeout_connect(Some(std::time::Duration::from_secs(20)))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
+        .timeout_recv_body(Some(std::time::Duration::from_secs(30)))
+        .timeout_global(Some(std::time::Duration::from_secs(60)))
+        .build()
+        .header("User-Agent", UA)
+        .call()
+        .with_context(|| format!("request failed: {url}"))?;
+    response
+        .body_mut()
+        .read_json()
+        .with_context(|| format!("unexpected response format from {url}"))
+}
+
 /// Java Edition 26.3 changed the server-side default for `white-list` from
 /// false to true. A missing key therefore does not always mean "off".
 pub fn whitelist_default(version: &str) -> bool {

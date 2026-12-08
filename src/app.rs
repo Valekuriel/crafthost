@@ -10,6 +10,7 @@ use egui::{Align, Color32, Layout, RichText};
 
 use crate::backup::{self, BackupInfo, BackupRunOutcome};
 use crate::catalog;
+use crate::client_provision;
 use crate::files::{self, FilesState};
 use crate::firewall;
 use crate::java_runtime;
@@ -311,12 +312,88 @@ impl Default for MultiworldForm {
     }
 }
 
+/// Where the test client comes from. Crafthost's own provisioned client is
+/// the default so Test join does not depend on another launcher's setup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JoinSource {
+    #[default]
+    Crafthost,
+    Custom,
+    Launcher,
+}
+
+#[derive(Debug)]
+pub enum ProvisionEvent {
+    Progress { fraction: f32, step: String },
+    Ready(Box<client_provision::Provisioned>),
+    Failed(String),
+}
+
+/// Progress and errors for the download/provision steps shown in the join
+/// dialog. The same card keeps the last error until a retry starts.
+pub struct ProvisionJob {
+    pub running: bool,
+    pub version: String,
+    pub step: String,
+    pub fraction: f32,
+    pub error: Option<String>,
+    pub cancel: Arc<AtomicBool>,
+    pub receiver: Option<std::sync::mpsc::Receiver<ProvisionEvent>>,
+    /// Test join asked for this download, so a successful provision launches
+    /// the client immediately instead of asking for a second click.
+    pub launch_when_ready: bool,
+}
+
+impl Default for ProvisionJob {
+    fn default() -> Self {
+        Self {
+            running: false,
+            version: String::new(),
+            step: String::new(),
+            fraction: 0.0,
+            error: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            receiver: None,
+            launch_when_ready: false,
+        }
+    }
+}
+
+impl ProvisionJob {
+    pub fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A client process Crafthost started for a test. Keeping the handle lets the
+/// app reap it, stop it on cancel, and kill it when Crafthost closes.
+pub struct TestClient {
+    pub child: std::process::Child,
+    pub log: PathBuf,
+    pub label: String,
+    pub version: String,
+}
+
 pub struct JoinForm {
     pub open: bool,
     pub server: Option<String>,
     pub detection: join::Detection,
     pub selected_client: usize,
     pub selected_instance: String,
+    /// Which client Test join uses. `Launcher` keeps the existing Prism/MultiMC
+    /// flow; `Custom` is the executable configured in Crafthost settings.
+    pub source: JoinSource,
+    /// Minecraft version for Crafthost's provisioned client. Chosen from the
+    /// server's own version catalog, never from another launcher's installs.
+    pub version: String,
+    /// The version the server itself runs. It is kept in the picker even when
+    /// the catalog filters snapshots or pre-releases out.
+    pub pinned_version: String,
+    pub versions: Vec<String>,
+    pub job: ProvisionJob,
+    /// Persistent description of the last launch: what was actually tested.
+    pub launched: Option<String>,
+    pub client: Option<TestClient>,
     /// A started server is still coming online; open the client once it is
     /// actually accepting connections.
     pub pending: bool,
@@ -335,6 +412,13 @@ impl Default for JoinForm {
             detection: join::Detection::default(),
             selected_client: 0,
             selected_instance: String::new(),
+            source: JoinSource::Crafthost,
+            version: String::new(),
+            pinned_version: String::new(),
+            versions: Vec::new(),
+            job: ProvisionJob::default(),
+            launched: None,
+            client: None,
             pending: false,
             pending_since: 0.0,
             pending_until: 0.0,
@@ -946,8 +1030,23 @@ pub struct App {
     pub multiworld: MultiworldForm,
     pub multiworld_server: Option<String>,
     pub join: JoinForm,
+    /// Versions Test join can provision for the current server software. The
+    /// keys are server flavors, so switching servers never shows another
+    /// loader's catalog.
+    pub join_versions: Async<Vec<String>>,
+    pub join_versions_key: Option<ServerFlavor>,
+    pub join_versions_request: Option<ServerFlavor>,
+    pub join_versions_cache: HashMap<ServerFlavor, Vec<String>>,
+    pub join_versions_error: Option<String>,
     /// Indirection for tests; production spawns the launcher process.
     pub join_opener: Arc<dyn Fn(&join::LaunchPlan) -> Result<(), String> + Send + Sync>,
+    /// Indirection for tests; production spawns and logs Crafthost's own test
+    /// client or the owner's custom client, returning the live child.
+    pub join_child_opener: Arc<
+        dyn Fn(&join::LaunchPlan, &Path) -> Result<(std::process::Child, PathBuf), String>
+            + Send
+            + Sync,
+    >,
     /// Indirection for tests; production opens the official launcher.
     pub official_opener: Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>,
     pub now: f64,
@@ -1123,7 +1222,13 @@ impl App {
             multiworld: MultiworldForm::default(),
             multiworld_server: None,
             join: JoinForm::default(),
+            join_versions: Async::new(),
+            join_versions_key: None,
+            join_versions_request: None,
+            join_versions_cache: HashMap::new(),
+            join_versions_error: None,
             join_opener: Arc::new(join::open),
+            join_child_opener: Arc::new(client_provision::spawn_client),
             official_opener: Arc::new(join::open_official),
             now: 0.0,
             schedule_now: now,
@@ -1892,6 +1997,21 @@ impl App {
     /// matches that manifest); shared-cache and other-server paths are copy
     /// sources, never launch choices. The test seam widens this to injected
     /// fake runtimes so headless tests can drive the preflight without a JVM.
+    /// The verified major version of an executable, when Crafthost knows it.
+    /// A configured path that is not in either list is left unknown rather than
+    /// guessed; the launch itself still checks the runtime it starts.
+    fn java_major_for(&self, cfg: &ServerConfig, path: &str) -> Option<u32> {
+        if let Some(info) = java_runtime::server_runtime(cfg) {
+            if info.java.to_string_lossy().eq_ignore_ascii_case(path) {
+                return Some(info.manifest.major);
+            }
+        }
+        self.java_list
+            .iter()
+            .find(|java| java.path.eq_ignore_ascii_case(path))
+            .and_then(|java| java.major())
+    }
+
     pub fn java_for(&self, cfg: &ServerConfig, required: Option<u32>) -> Option<String> {
         let configured = cfg.java_path.trim();
         if self.java_auto_download {
@@ -4206,11 +4326,29 @@ impl App {
     }
 
     /// Opens the join dialog and detects Prism/MultiMC afresh, so installing a
-    /// launcher while Crafthost is open does not require a restart.
+    /// launcher while Crafthost is open does not require a restart. A switch to
+    /// another server clears the previous launch, but reopening the same dialog
+    /// keeps its test client and download progress.
     pub fn open_join(&mut self, id: &str) {
         let Some(cfg) = self.cfg.find(id).cloned() else {
             return;
         };
+        if self.join.server.as_deref() != Some(id) {
+            self.stop_test_client();
+            // The worker may still be downloading for the old dialog. Cancel it
+            // before dropping the only receiver that could observe it.
+            self.join.job.request_cancel();
+            self.join.job = ProvisionJob::default();
+            self.join.launched = None;
+            self.join.error = None;
+            self.join.version.clear();
+            self.join.versions.clear();
+            self.join.source = if self.cfg.join_client_path.trim().is_empty() {
+                JoinSource::Crafthost
+            } else {
+                JoinSource::Custom
+            };
+        }
         let detection = join::detect();
         // Prefer the launcher last used for this server, but never let an empty
         // Prism install hide a working MultiMC install.
@@ -4224,15 +4362,156 @@ impl App {
                 join::choose_instance(&client.instances, &cfg.join_instance, &cfg.version)
             })
             .unwrap_or_default();
-        self.join = JoinForm {
-            open: true,
-            server: Some(id.to_string()),
-            detection,
-            selected_client,
-            selected_instance,
-            ..JoinForm::default()
-        };
+        if self.join.source == JoinSource::Custom && self.cfg.join_client_path.trim().is_empty() {
+            self.join.source = JoinSource::Crafthost;
+        }
+        if self.join.source == JoinSource::Launcher && detection.clients.is_empty() {
+            self.join.source = JoinSource::Crafthost;
+        }
+        self.join.open = true;
+        self.join.server = Some(id.to_string());
+        self.join.detection = detection;
+        self.join.selected_client = selected_client;
+        self.join.selected_instance = selected_instance;
+        self.join.pinned_version = cfg.version.clone();
+        if self.join.version.trim().is_empty() {
+            self.join.version = cfg.version.clone();
+        }
         self.ctx.request_repaint();
+    }
+
+    /// Loads the versions Test join can provision for `flavor`, using the same
+    /// catalogs as the create flow. Cached per flavor, so reopening the dialog
+    /// or switching back to a server does not refetch.
+    pub fn ensure_join_versions(&mut self, flavor: ServerFlavor) {
+        if flavor.is_proxy() {
+            self.join.versions.clear();
+            return;
+        }
+        if let Some(cached) = self.join_versions_cache.get(&flavor) {
+            self.join_versions_key = Some(flavor);
+            let mut versions = cached.clone();
+            self.merge_pinned_version(&mut versions);
+            self.join.versions = versions;
+            self.join_versions_error = None;
+            self.choose_join_version();
+            return;
+        }
+        if self.join_versions_key == Some(flavor)
+            && (self.join_versions.running() || self.join_versions_error.is_some())
+        {
+            return;
+        }
+        if self.join_versions.running() {
+            self.ctx.request_repaint();
+            return;
+        }
+        self.join_versions_key = Some(flavor);
+        self.join_versions_request = Some(flavor);
+        self.join_versions_error = None;
+        self.join.versions.clear();
+        let sources = self.software_sources.clone();
+        let loader_sources = self.loader_sources.clone();
+        self.join_versions.spawn(move || {
+            let versions = if flavor.needs_loader() {
+                loader::supported_games(flavor, &loader_sources)
+                    .map_err(|error| format!("{error:#}"))?
+            } else if flavor.needs_source_catalog() {
+                software::supported_versions(flavor, &sources)
+                    .map_err(|error| format!("{error:#}"))?
+                    .stable
+            } else {
+                minecraft::fetch_versions()
+                    .map_err(|error| format!("{error:#}"))?
+                    .into_iter()
+                    .filter(|entry| entry.kind == "release")
+                    .map(|entry| entry.id)
+                    .collect()
+            };
+            if versions.is_empty() {
+                return Err(format!(
+                    "{} publishes no Minecraft versions right now.",
+                    flavor.label()
+                ));
+            }
+            Ok(versions)
+        });
+        self.ctx.request_repaint();
+    }
+
+    pub fn retry_join_versions(&mut self) {
+        self.join_versions_error = None;
+        if let Some(flavor) = self.join_versions_key {
+            self.join_versions_request = None;
+            self.ensure_join_versions(flavor);
+        }
+    }
+
+    /// `versions` for a flavor can arrive after the dialog was reopened. The
+    /// configured server version wins when it is offered; otherwise the newest
+    /// catalog entry is the default.
+    /// Keeps the server's own version selectable even when the catalog only
+    /// lists stable releases (a snapshot or experimental Paper build).
+    fn merge_pinned_version(&self, versions: &mut Vec<String>) {
+        let pinned = self.join.pinned_version.trim();
+        if !pinned.is_empty() && !versions.iter().any(|version| version == pinned) {
+            versions.insert(0, pinned.to_string());
+        }
+    }
+
+    fn choose_join_version(&mut self) {
+        if self.join.versions.is_empty() {
+            return;
+        }
+        if self
+            .join
+            .versions
+            .iter()
+            .any(|version| version == &self.join.version)
+        {
+            return;
+        }
+        let configured = self
+            .join
+            .server
+            .as_ref()
+            .and_then(|id| self.cfg.find(id))
+            .map(|cfg| cfg.version.clone())
+            .unwrap_or_default();
+        self.join.version = if self.join.versions.contains(&configured) {
+            configured
+        } else {
+            self.join.versions[0].clone()
+        };
+    }
+
+    pub fn poll_join_versions(&mut self) {
+        let Some(result) = self.join_versions.take() else {
+            return;
+        };
+        let Some(flavor) = self.join_versions_request.take() else {
+            return;
+        };
+        if self.join_versions_key != Some(flavor) {
+            return;
+        }
+        match result {
+            Ok(versions) => {
+                self.join_versions_cache.insert(flavor, versions.clone());
+                let mut versions = versions;
+                self.merge_pinned_version(&mut versions);
+                self.join.versions = versions;
+                self.join_versions_error = None;
+                self.choose_join_version();
+            }
+            Err(error) => self.join_versions_error = Some(error),
+        }
+    }
+
+    /// The server version is what a client must match; `online-mode` decides
+    /// whether an offline test can possibly be accepted.
+    pub fn join_requires_account(&self, cfg: &ServerConfig) -> bool {
+        Properties::load(&cfg.dir).get_bool("online-mode", true)
     }
 
     pub fn refresh_join(&mut self) {
@@ -4337,11 +4616,38 @@ impl App {
             .sync(Some(&id), address.as_deref(), can_succeed);
     }
 
+    /// Starts the client chosen in the dialog. Returns whether the dialog can
+    /// close: Crafthost's own client stays open so the owner can read what was
+    /// actually tested and stop the process.
     pub(crate) fn launch_join(&mut self, id: &str) -> bool {
-        let Some(address) = self.join_address(id) else {
-            self.join.error = Some("This server has no usable port.".to_string());
+        if self.join.client.is_some() {
+            self.join.error = Some(
+                "A test client is already running. Stop it before starting another one."
+                    .to_string(),
+            );
             return false;
-        };
+        }
+        let address = self.join_address(id);
+        match self.join.source {
+            JoinSource::Launcher => {
+                let Some(address) = address else {
+                    self.join.error = Some("This server has no usable port.".to_string());
+                    return false;
+                };
+                self.launch_via_launcher(id, &address)
+            }
+            JoinSource::Custom => {
+                self.launch_custom_client(id);
+                false
+            }
+            JoinSource::Crafthost => {
+                self.start_or_launch_provisioned(id);
+                false
+            }
+        }
+    }
+
+    fn launch_via_launcher(&mut self, id: &str, address: &str) -> bool {
         let Some(client) = self
             .join
             .detection
@@ -4366,7 +4672,7 @@ impl App {
             ));
             return false;
         };
-        let plan = client.launch_plan(&instance.id, &address);
+        let plan = client.launch_plan(&instance.id, address);
         match (self.join_opener)(&plan) {
             Ok(()) => {
                 self.join.pending = false;
@@ -4384,6 +4690,460 @@ impl App {
                 self.toast(err, true);
                 false
             }
+        }
+    }
+
+    fn join_server_config(&self, id: &str) -> Option<ServerConfig> {
+        self.cfg.find(id).cloned()
+    }
+
+    /// Uses the owner's configured executable. Crafthost never guesses a
+    /// launcher path; the settings value is the whole contract.
+    fn launch_custom_client(&mut self, id: &str) {
+        let Some(cfg) = self.join_server_config(id) else {
+            return;
+        };
+        let Some(address) = self.join_address(id) else {
+            self.join.error = Some("This server has no usable port.".to_string());
+            return;
+        };
+        let values = self.join_placeholders(&cfg, &address);
+        let plan = match client_provision::custom_plan(
+            &self.cfg.join_client_path,
+            &self.cfg.join_client_args,
+            &values,
+        ) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.join.error = Some(error);
+                return;
+            }
+        };
+        let dir = crate::model::data_dir().join("test-clients").join("custom");
+        if let Err(error) = fs::create_dir_all(&dir) {
+            self.join.error = Some(format!("could not create {}: {error}", dir.display()));
+            return;
+        }
+        if plan.args.is_empty() {
+            self.join.error = Some(format!(
+                "Your configured client has no arguments, so nothing would join {address}. Add --server {{server}} --port {{port}} in Crafthost settings."
+            ));
+            return;
+        }
+        let args = plan.args.len();
+        match (self.join_child_opener)(&plan, &dir) {
+            Ok((child, log)) => {
+                self.join.error = None;
+                self.join.pending = false;
+                self.join.client = Some(TestClient {
+                    child,
+                    log,
+                    label: plan.label.clone(),
+                    version: String::new(),
+                });
+                self.join.launched = Some(format!(
+                    "Launched your configured client ({args} argument(s)) for {address}. Crafthost did not sign in; the account and the Minecraft version are whatever that client uses."
+                ));
+                self.join.job.running = false;
+            }
+            Err(error) => {
+                self.join.error = Some(error.clone());
+                self.toast(error, true);
+            }
+        }
+    }
+
+    fn join_placeholders(
+        &self,
+        cfg: &ServerConfig,
+        address: &str,
+    ) -> client_provision::Placeholders {
+        let (host, port) = address
+            .rsplit_once(':')
+            .and_then(|(host, port)| port.parse::<u16>().ok().map(|port| (host, port)))
+            .unwrap_or_else(|| {
+                let port = Properties::load(&cfg.dir).port();
+                (address, port)
+            });
+        client_provision::Placeholders::new(host, port, address, &cfg.version)
+    }
+
+    /// Crafthost's own client: reuse a ready version, otherwise provision it
+    /// and launch as soon as the download finishes.
+    fn start_or_launch_provisioned(&mut self, id: &str) {
+        let Some(cfg) = self.join_server_config(id) else {
+            return;
+        };
+        let Some(address) = self.join_address(id) else {
+            self.join.error = Some("This server has no usable port.".to_string());
+            return;
+        };
+        let flavor = ServerFlavor::from_software(&cfg.software).unwrap_or_default();
+        if flavor.is_proxy() {
+            self.join.error = Some(
+                "A proxy has no Minecraft client version. Join a backend server through it instead."
+                    .to_string(),
+            );
+            return;
+        }
+        if self.join_requires_account(&cfg) {
+            self.join.error = Some(
+                "This server has online-mode=true, so it requires a Microsoft account. Set a client command in Crafthost settings that is already signed in, or turn online-mode off to use Crafthost's offline test player."
+                    .to_string(),
+            );
+            return;
+        }
+        let version = self.join.version.trim().to_string();
+        if version.is_empty() {
+            self.join.error = Some("Choose a Minecraft version first.".to_string());
+            return;
+        }
+        if !client_provision::launchable_version(&version) {
+            self.join.error = Some(format!(
+                "Minecraft {version} is older than 1.6 and cannot run with Crafthost's test client arguments. Choose 1.6 or newer, or set your own client command in Crafthost settings."
+            ));
+            return;
+        }
+        let root = client_provision::client_root();
+        let dir = match client_provision::version_dir(&root, &version) {
+            Ok(dir) => dir,
+            Err(error) => {
+                self.join.error = Some(error);
+                return;
+            }
+        };
+        // The ready marker was written after a verified download, but the jar
+        // can be damaged afterwards. Refuse to start it and point at the
+        // delete action instead of failing with a JVM error later.
+        let ready = client_provision::read_ready(&dir);
+        if ready.is_some() && !client_provision::client_jar_valid(&dir) {
+            self.join.error = Some(format!(
+                "Crafthost's Minecraft {version} client jar is damaged and cannot be opened. Delete the downloaded client in this dialog, then test join again to download it."
+            ));
+            return;
+        }
+        // Check Java before a multi-hundred-megabyte download, not after it.
+        let required_java = crate::loader::required_java_for_game(&version);
+        let java = self.java_for(&cfg, Some(required_java));
+        let java_major = java
+            .as_deref()
+            .and_then(|path| self.java_major_for(&cfg, path));
+        if java.is_none() || java_major.is_some_and(|major| major < required_java) {
+            let found = java_major
+                .map(|major| format!("The selected runtime is Java {major}. "))
+                .unwrap_or_default();
+            self.join.error = Some(format!(
+                "Minecraft {version} needs Java {required_java}. {found}Install or select a compatible Java from the Java card in Settings, then test join."
+            ));
+            return;
+        }
+        if let Some(provisioned) = ready {
+            self.launch_provisioned(&cfg, &address, provisioned, &dir);
+            return;
+        }
+        self.start_provision_job(&version, &dir);
+    }
+
+    fn start_provision_job(&mut self, version: &str, dir: &Path) {
+        self.join.job.request_cancel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let version_owned = version.to_string();
+        let dir_owned = dir.to_path_buf();
+        let version_url = self
+            .version_list
+            .iter()
+            .find(|entry| entry.id == version)
+            .map(|entry| entry.url.clone());
+        let worker_cancel = cancel.clone();
+        std::thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let mut report = move |fraction: f32, step: &str| {
+                let _ = progress_tx.send(ProvisionEvent::Progress {
+                    fraction,
+                    step: step.to_string(),
+                });
+            };
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                client_provision::provision(
+                    &version_owned,
+                    version_url.as_deref(),
+                    &dir_owned,
+                    &worker_cancel,
+                    &mut report,
+                )
+            }))
+            .unwrap_or_else(|_| {
+                Err("The download stopped unexpectedly. Check the log and retry.".to_string())
+            });
+            match outcome {
+                Ok(provisioned) => {
+                    let _ = tx.send(ProvisionEvent::Ready(Box::new(provisioned)));
+                }
+                Err(error) => {
+                    let _ = tx.send(ProvisionEvent::Failed(error));
+                }
+            }
+        });
+        self.join.job = ProvisionJob {
+            running: true,
+            version: version.to_string(),
+            step: "Preparing the test client".to_string(),
+            fraction: 0.0,
+            error: None,
+            cancel,
+            receiver: Some(rx),
+            launch_when_ready: true,
+        };
+        self.join.error = None;
+        self.join.launched = None;
+        self.ctx.request_repaint();
+    }
+
+    pub fn poll_join_job(&mut self) {
+        let mut progress = None;
+        let mut finished: Option<Result<Box<client_provision::Provisioned>, String>> = None;
+        let mut disconnected = false;
+        if let Some(receiver) = &self.join.job.receiver {
+            loop {
+                match receiver.try_recv() {
+                    Ok(ProvisionEvent::Progress { fraction, step }) => {
+                        progress = Some((fraction, step));
+                    }
+                    Ok(ProvisionEvent::Ready(provisioned)) => finished = Some(Ok(provisioned)),
+                    Ok(ProvisionEvent::Failed(error)) => finished = Some(Err(error)),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((fraction, step)) = progress {
+            self.join.job.fraction = fraction;
+            self.join.job.step = step;
+        }
+        if let Some(outcome) = finished {
+            self.join.job.running = false;
+            self.join.job.receiver = None;
+            let launch_when_ready = self.join.job.launch_when_ready;
+            match outcome {
+                Ok(provisioned) => {
+                    self.join.job.fraction = 1.0;
+                    self.join.job.step = "Test client ready".to_string();
+                    self.join.job.error = None;
+                    // The owner may have closed the dialog, switched servers or
+                    // changed the version while the download ran. Only the exact
+                    // target that asked for this download may launch a client.
+                    let target_unchanged = self.join.open
+                        && self.join.source == JoinSource::Crafthost
+                        && self.join.version == provisioned.version
+                        && !self.join.job.cancel.load(Ordering::SeqCst);
+                    if launch_when_ready && target_unchanged {
+                        if let Some(id) = self.join.server.clone() {
+                            if let Some(cfg) = self.join_server_config(&id) {
+                                if let Some(address) = self.join_address(&id) {
+                                    let root = client_provision::client_root();
+                                    if let Ok(dir) =
+                                        client_provision::version_dir(&root, &provisioned.version)
+                                    {
+                                        self.launch_provisioned(&cfg, &address, *provisioned, &dir);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    if error.to_ascii_lowercase().contains("cancelled") {
+                        self.join.job.step = "Download cancelled.".to_string();
+                        self.join.job.fraction = 0.0;
+                        self.join.job.error = None;
+                        self.join.error = None;
+                    } else {
+                        self.join.job.error = Some(error.clone());
+                        self.join.error = Some(error);
+                    }
+                }
+            }
+            self.ctx.request_repaint();
+        } else if disconnected && self.join.job.running {
+            self.join.job.running = false;
+            self.join.job.receiver = None;
+            let error = "The download stopped unexpectedly. Check the log and retry.".to_string();
+            self.join.job.error = Some(error.clone());
+            self.join.error = Some(error);
+        }
+    }
+
+    fn launch_provisioned(
+        &mut self,
+        cfg: &ServerConfig,
+        address: &str,
+        provisioned: client_provision::Provisioned,
+        dir: &Path,
+    ) {
+        let java = self.java_for(cfg, Some(provisioned.java_major));
+        let Some(java) = java else {
+            self.join.error = Some(format!(
+                "Minecraft {} needs Java {}. Install it from the Java card in Settings, then retry.",
+                provisioned.version, provisioned.java_major
+            ));
+            return;
+        };
+        let plan = provisioned.launch_plan(
+            dir,
+            Path::new(&java),
+            address,
+            client_provision::PLAYER_NAME,
+        );
+        match (self.join_child_opener)(&plan, dir) {
+            Ok((child, log)) => {
+                self.join.pending = false;
+                self.join.error = None;
+                self.join.job.error = None;
+                self.join.client = Some(TestClient {
+                    child,
+                    log,
+                    label: plan.label.clone(),
+                    version: provisioned.version.clone(),
+                });
+                self.join.launched = Some(format!(
+                    "Launched Crafthost's own Minecraft {} client as the offline player {} for {address}. This tests a {} client against this server; no Microsoft account was used because online-mode is off.",
+                    provisioned.version,
+                    client_provision::PLAYER_NAME,
+                    provisioned.version
+                ));
+            }
+            Err(error) => {
+                self.join.error = Some(error.clone());
+                self.toast(error, true);
+            }
+        }
+    }
+
+    /// Reaps a client that has exited. A non-zero exit keeps the real log tail
+    /// as a persistent error instead of losing it with the process handle.
+    pub fn poll_test_client(&mut self) {
+        let outcome = match self.join.client.as_mut() {
+            Some(client) => match client.child.try_wait() {
+                Ok(Some(status)) => Some(Ok(status)),
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
+            },
+            None => None,
+        };
+        let Some(outcome) = outcome else {
+            return;
+        };
+        let client = self.join.client.take();
+        match outcome {
+            Ok(status) if status.success() => {
+                if let Some(client) = client {
+                    self.join.launched = Some(format!("{} exited normally.", client.label));
+                }
+            }
+            Ok(status) => {
+                let (label, log, version) = client
+                    .map(|client| (client.label, client.log, client.version))
+                    .unwrap_or_else(|| {
+                        ("The test client".to_string(), PathBuf::new(), String::new())
+                    });
+                let code = status
+                    .code()
+                    .map(|code| format!("exit code {code}"))
+                    .unwrap_or_else(|| "terminated".to_string());
+                let tail = client_provision::log_tail(&log).unwrap_or_default();
+                let detail = if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n{tail}")
+                };
+                let subject = if version.is_empty() {
+                    label
+                } else {
+                    format!("{label} for Minecraft {version}")
+                };
+                self.join.error = Some(format!("{subject} stopped with {code}.{detail}"));
+                self.join.launched = None;
+            }
+            Err(error) => {
+                self.join.error = Some(format!("Could not monitor the test client: {error}"));
+                self.join.launched = None;
+            }
+        }
+    }
+
+    pub fn stop_test_client(&mut self) {
+        if let Some(mut client) = self.join.client.take() {
+            let _ = client.child.kill();
+            let _ = client.child.wait();
+        }
+    }
+
+    /// Deletes only Crafthost's own copy of a provisioned version. The
+    /// official launcher and other launchers are never touched.
+    pub fn delete_join_client(&mut self, version: &str) -> Result<(), String> {
+        if self
+            .join
+            .client
+            .as_ref()
+            .is_some_and(|client| client.version == version)
+        {
+            return Err("Stop the test client before deleting its files.".to_string());
+        }
+        if self.join.job.running {
+            return Err("Cancel the download before deleting its files.".to_string());
+        }
+        let root = client_provision::client_root();
+        if client_provision::is_provisioning(&root, version) {
+            return Err(
+                "That download is still stopping. Try deleting it again in a moment.".to_string(),
+            );
+        }
+        let dir = client_provision::version_dir(&root, version)?;
+        if dir.is_dir() {
+            fs::remove_dir_all(&dir)
+                .map_err(|error| format!("could not delete {}: {error}", dir.display()))?;
+        }
+        if self.join.version == version {
+            self.join.job = ProvisionJob::default();
+            self.join.launched = None;
+            // A damaged-jar error pointed at this button; it is stale now.
+            self.join.error = None;
+            self.join.job.error = None;
+        }
+        Ok(())
+    }
+
+    pub fn cancel_join_provision(&mut self) {
+        if self.join.job.running {
+            self.join.job.request_cancel();
+            // Even a `Ready` message that was already in flight must not launch
+            // a client the owner cancelled.
+            self.join.job.launch_when_ready = false;
+            self.join.job.step = "Cancelling the download…".to_string();
+        }
+    }
+
+    pub fn retry_join_provision(&mut self) {
+        if self.join.server.is_none() {
+            return;
+        }
+        if self.join.version.trim().is_empty() {
+            self.join.error = Some("Choose a Minecraft version first.".to_string());
+            return;
+        }
+        let root = client_provision::client_root();
+        match client_provision::version_dir(&root, &self.join.version) {
+            Ok(dir) => {
+                self.join.job.error = None;
+                self.join.error = None;
+                let version = self.join.version.clone();
+                self.start_provision_job(&version, &dir);
+            }
+            Err(error) => self.join.error = Some(error),
         }
     }
 
@@ -6806,6 +7566,9 @@ impl App {
             self.check_for_updates(false);
         }
         self.poll_update();
+        self.poll_join_versions();
+        self.poll_join_job();
+        self.poll_test_client();
         if !self.schedule_clock_fixed {
             self.schedule_now = schedule::unix_now();
         }
@@ -7691,6 +8454,17 @@ pub fn sanitize(name: &str) -> String {
         "server".to_string()
     } else {
         trimmed.replace(' ', "-").to_lowercase()
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // A test client and an in-flight download must never outlive the app.
+        self.join.job.request_cancel();
+        if let Some(mut client) = self.join.client.take() {
+            let _ = client.child.kill();
+            let _ = client.child.wait();
+        }
     }
 }
 

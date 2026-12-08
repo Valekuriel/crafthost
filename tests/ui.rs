@@ -10,9 +10,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crafthost::app::{
-    App, JobKind, JobProgress, NewServerForm, PendingPlayit, Tab, WorldCommand, WorldCommandState,
+    App, JobKind, JobProgress, JoinSource, NewServerForm, PendingPlayit, ProvisionEvent,
+    ProvisionJob, Tab, TestClient, WorldCommand, WorldCommandState,
 };
 use crafthost::backup;
+use crafthost::client_provision::{self, Provisioned};
 use crafthost::files::InstallDestination;
 use crafthost::java_runtime;
 use crafthost::join::{Client, ClientKind, Detection};
@@ -374,7 +376,7 @@ fn make_app(ctx: &egui::Context, servers: Vec<ServerConfig>) -> App {
         ctx,
         AppConfig {
             servers,
-            schedules: Default::default(),
+            ..Default::default()
         },
     );
     // A missing-Java test must report the state, not start a real Adoptium
@@ -389,6 +391,12 @@ fn make_app(ctx: &egui::Context, servers: Vec<ServerConfig>) -> App {
     }];
     app.releases = vec!["1.21.4".to_string()];
     app.versions_attempted = true;
+    // Test join must never fetch a version catalog in a fast test. The Vanilla
+    // cache is what a newly opened dialog reads first.
+    app.join_versions_cache
+        .insert(ServerFlavor::Vanilla, vec!["1.21.4".to_string()]);
+    app.join_versions_key = Some(ServerFlavor::Vanilla);
+    app.join.versions = vec!["1.21.4".to_string()];
     // The dialog now asks each source for its published version catalog. Seed
     // the fixture versions so fast tests stay offline and deterministic; tests
     // that exercise catalog loading replace these explicitly.
@@ -7560,7 +7568,7 @@ fn stale_schedules_are_not_caught_up_on_restart() {
     let dir = server_dir("stale-schedules");
     let mut config = AppConfig {
         servers: vec![server_config("stale-schedules", "Stale Schedules", &dir)],
-        schedules: Default::default(),
+        ..Default::default()
     };
     let mut schedules = ServerSchedules::default();
     schedules.backup.interval_minutes = 15;
@@ -7894,7 +7902,7 @@ fn stopped_schedules_do_not_wake_the_app_forever() {
             "Stopped Schedule",
             &dir,
         )],
-        schedules: Default::default(),
+        ..Default::default()
     };
     let mut schedules = ServerSchedules::default();
     schedules.restart.mode = RestartMode::EveryHours { hours: 1 };
@@ -11036,6 +11044,10 @@ fn join_server_launches_the_selected_prism_instance_and_remembers_it() {
     harness.get_by_label("Test join").click();
     harness.run_steps(2);
     assert!(harness.state().join.open, "join dialog should open");
+    // This scenario is the explicit Prism/MultiMC path. Crafthost's own client
+    // is the default, so the test selects the detected launcher first.
+    harness.state_mut().join.source = JoinSource::Launcher;
+    harness.run_steps(1);
     assert!(
         harness.query_by_label("192.168.1.20:25666").is_some(),
         "the join dialog should show the address players can use"
@@ -11221,6 +11233,467 @@ fn join_server_launches_the_selected_prism_instance_and_remembers_it() {
 }
 
 #[test]
+fn test_join_offers_the_servers_versions_and_states_offline_mode_up_front() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("join-versions");
+    let mut props = Properties::load(&dir);
+    props.set("server-port", "25565");
+    props.set("online-mode", "false");
+    props.save(&dir).unwrap();
+    fs::write(dir.join("server.jar"), b"test server").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config("join-versions", "Versions", &dir)]);
+    let runtime = app.runtime("join-versions");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+
+    assert_eq!(
+        harness.state().join.version,
+        "1.21.4",
+        "the server's own version should be selected without another launcher"
+    );
+    assert!(
+        harness
+            .query_by_role_and_label(egui::accesskit::Role::ComboBox, "Minecraft version")
+            .is_some(),
+        "the version picker must exist even with no third-party launcher installed"
+    );
+    harness.get_by_label(
+        "This server allows offline players (online-mode=false), so Crafthost joins as CrafthostTest without a Microsoft account.",
+    );
+    harness.get_by_label("Test join now");
+    snapshot(&mut harness, "32-join-test-client");
+}
+
+#[test]
+fn test_join_states_an_account_requirement_before_launching() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("join-online-mode");
+    let mut props = Properties::load(&dir);
+    props.set("server-port", "25565");
+    props.set("online-mode", "true");
+    props.save(&dir).unwrap();
+    fs::write(dir.join("server.jar"), b"test server").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("join-online-mode", "Online", &dir)],
+    );
+    let runtime = app.runtime("join-online-mode");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+
+    harness.get_by_label(
+        "This server has online-mode=true, so it only accepts a signed-in Microsoft account. Crafthost's offline test client cannot join it: use your own client command in settings, or turn online-mode off for a local test.",
+    );
+    assert!(
+        harness.query_by_label("Test join now").is_none(),
+        "Crafthost must not offer a launch that cannot be accepted"
+    );
+}
+
+#[test]
+fn test_join_custom_client_uses_the_configured_command_and_placeholders() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("join-custom");
+    let mut props = Properties::load(&dir);
+    props.set("server-port", "25667");
+    props.set("server-ip", "127.0.0.1");
+    props.save(&dir).unwrap();
+    fs::write(dir.join("server.jar"), b"test server").unwrap();
+    let exe = ui_root().join("fake-test-client.exe");
+    fs::write(&exe, b"not a real executable").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config("join-custom", "Custom", &dir)]);
+    app.cfg.join_client_path = exe.to_string_lossy().to_string();
+    app.cfg.join_client_args =
+        "--server {server} --port {port} --version {version} --name {player}".to_string();
+    let runtime = app.runtime("join-custom");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    let launched = Arc::new(Mutex::new(Vec::new()));
+    let recorded = launched.clone();
+    app.join_child_opener = Arc::new(move |plan, dir| {
+        recorded.lock().unwrap().push(plan.clone());
+        let mut command = if cfg!(windows) {
+            let mut command = std::process::Command::new("cmd");
+            command.args(["/C", "exit", "0"]);
+            command
+        } else {
+            std::process::Command::new("true")
+        };
+        let child = command.spawn().expect("placeholder child");
+        Ok((child, dir.join("custom.log")))
+    });
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().join.source,
+        JoinSource::Custom,
+        "a configured client is used when Test join opens"
+    );
+    harness.get_by_label("Test join now").click();
+    harness.run_steps(1);
+    let plans = launched.lock().unwrap();
+    assert_eq!(
+        plans.len(),
+        1,
+        "the configured client should be started once"
+    );
+    assert_eq!(
+        plans[0].args,
+        vec![
+            "--server",
+            "127.0.0.1",
+            "--port",
+            "25667",
+            "--version",
+            "1.21.4",
+            "--name",
+            "CrafthostTest",
+        ]
+    );
+}
+
+#[test]
+fn a_downloaded_test_client_can_be_deleted_from_the_join_dialog() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("join-delete-client");
+    let mut props = Properties::load(&dir);
+    props.set("server-port", "25565");
+    props.set("online-mode", "false");
+    props.save(&dir).unwrap();
+    fs::write(dir.join("server.jar"), b"test server").unwrap();
+
+    let version_dir = crafthost::model::data_dir()
+        .join("test-clients")
+        .join("1.21.4");
+    let _ = fs::remove_dir_all(&version_dir);
+    fs::create_dir_all(&version_dir).unwrap();
+    fs::write(version_dir.join("client.jar"), b"test client").unwrap();
+    fs::write(
+        version_dir.join("ready.json"),
+        r#"{"version":"1.21.4","main_class":"Main","classpath":[],"asset_index":"17","java_major":21,"has_natives":false}"#,
+    )
+    .unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("join-delete-client", "Delete", &dir)],
+    );
+    let runtime = app.runtime("join-delete-client");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    harness.get_by_label(
+        "Already downloaded in Crafthost; the test starts without fetching it again.",
+    );
+    harness.get_by_label("Delete downloaded client").click();
+    harness.run_steps(2);
+    assert!(
+        !version_dir.exists(),
+        "the provisioned client must be deleted from Crafthost's own folder"
+    );
+    assert!(
+        harness.query_by_label("Delete downloaded client").is_none(),
+        "the delete action disappears with the files"
+    );
+    assert!(
+        harness.state().join.version == "1.21.4",
+        "deleting the files must not change the chosen version"
+    );
+}
+
+#[test]
+fn a_partial_client_can_be_deleted_even_when_the_version_catalog_failed() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("join-partial-delete");
+    let mut props = Properties::load(&dir);
+    props.set("server-port", "25565");
+    props.set("online-mode", "false");
+    props.save(&dir).unwrap();
+    fs::write(dir.join("server.jar"), b"test server").unwrap();
+
+    // A cancelled download leaves files but no ready marker. The delete action
+    // must not depend on the version catalog: this test forces it to fail.
+    let version_dir = crafthost::model::data_dir()
+        .join("test-clients")
+        .join("1.21.4");
+    let _ = fs::remove_dir_all(&version_dir);
+    fs::create_dir_all(version_dir.join("libraries")).unwrap();
+    fs::write(version_dir.join("client.jar"), b"half a client").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("join-partial-delete", "Partial", &dir)],
+    );
+    let runtime = app.runtime("join-partial-delete");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    app.open_join("join-partial-delete");
+    // Replace the in-flight request with a settled failure so the test does not
+    // depend on the network or on request timing.
+    app.join_versions = crafthost::app::Async::new();
+    app.join_versions_request = None;
+    app.join_versions_key = Some(crafthost::loader::ServerFlavor::Vanilla);
+    app.join_versions_error = Some("the test has no network".to_string());
+    app.join_versions_cache.clear();
+    app.join.versions.clear();
+    app.join.version = "1.21.4".to_string();
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label(
+        "Could not load this server's Minecraft version list: the test has no network",
+    );
+    harness.get_by_label("Delete downloaded client").click();
+    harness.run_steps(2);
+    assert!(
+        !version_dir.exists(),
+        "a partial download must be deletable without the catalog"
+    );
+    assert!(
+        harness.state().join.error.is_none(),
+        "a successful delete clears the stale error"
+    );
+}
+
+#[test]
+fn test_join_refuses_a_damaged_client_jar_instead_of_launching() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("join-damaged-client");
+    let mut props = Properties::load(&dir);
+    props.set("server-port", "25565");
+    props.set("online-mode", "false");
+    props.save(&dir).unwrap();
+    fs::write(dir.join("server.jar"), b"test server").unwrap();
+
+    // A marker plus a file with the recorded name is not proof the client can
+    // start. This jar was corrupted after provisioning and must not launch.
+    let version_dir = crafthost::model::data_dir()
+        .join("test-clients")
+        .join("1.21.4");
+    let _ = fs::remove_dir_all(&version_dir);
+    fs::create_dir_all(&version_dir).unwrap();
+    fs::write(version_dir.join("client.jar"), b"not a zip archive").unwrap();
+    fs::write(
+        version_dir.join("ready.json"),
+        r#"{"version":"1.21.4","main_class":"Main","classpath":[],"asset_index":"17","java_major":21,"has_natives":false}"#,
+    )
+    .unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("join-damaged-client", "Damaged", &dir)],
+    );
+    let runtime = app.runtime("join-damaged-client");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    let launched = Arc::new(Mutex::new(0usize));
+    let recorded = launched.clone();
+    app.join_child_opener = Arc::new(move |_plan, dir| {
+        *recorded.lock().unwrap() += 1;
+        let child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
+            .args(if cfg!(windows) {
+                &["/C", "exit", "0"][..]
+            } else {
+                &[][..]
+            })
+            .spawn()
+            .unwrap();
+        Ok((child, dir.join("client.log")))
+    });
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    harness.get_by_label("Test join now").click();
+    harness.run_steps(2);
+    assert_eq!(
+        *launched.lock().unwrap(),
+        0,
+        "a damaged client jar must never be launched"
+    );
+    let error = harness.state().join.error.clone().unwrap_or_default();
+    assert!(error.contains("damaged"), "unexpected error: {error}");
+    assert!(
+        harness.query_by_label("Delete downloaded client").is_some(),
+        "the dialog must offer the recovery action it names"
+    );
+}
+
+#[test]
+fn closing_the_join_dialog_does_not_launch_a_finished_download() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("join-close-download");
+    let mut props = Properties::load(&dir);
+    props.set("server-port", "25565");
+    props.set("online-mode", "false");
+    props.save(&dir).unwrap();
+    fs::write(dir.join("server.jar"), b"test server").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("join-close-download", "Close", &dir)],
+    );
+    let runtime = app.runtime("join-close-download");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    let launched = Arc::new(Mutex::new(0usize));
+    let recorded = launched.clone();
+    app.join_child_opener = Arc::new(move |_plan, dir| {
+        *recorded.lock().unwrap() += 1;
+        let child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
+            .args(if cfg!(windows) {
+                &["/C", "exit", "0"][..]
+            } else {
+                &[][..]
+            })
+            .spawn()
+            .unwrap();
+        Ok((child, dir.join("client.log")))
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    app.open_join("join-close-download");
+    app.join.job = ProvisionJob {
+        running: true,
+        version: "1.21.4".to_string(),
+        step: "Downloading assets (12/3000)".to_string(),
+        fraction: 0.4,
+        error: None,
+        cancel: cancel.clone(),
+        receiver: Some(rx),
+        launch_when_ready: true,
+    };
+    let mut harness = harness(app);
+    harness.run_steps(1);
+    harness.get_all_by_label("Close").last().unwrap().click();
+    harness.run_steps(2);
+    assert!(cancel.load(Ordering::SeqCst), "closing must cancel the job");
+    assert!(
+        !harness.state().join.job.launch_when_ready,
+        "a cancel must clear the pending launch"
+    );
+    tx.send(ProvisionEvent::Ready(Box::new(Provisioned {
+        version: "1.21.4".to_string(),
+        main_class: "net.minecraft.client.main.Main".to_string(),
+        classpath: Vec::new(),
+        asset_index: "17".to_string(),
+        java_major: 21,
+        has_natives: false,
+    })))
+    .unwrap();
+    harness.run_steps(3);
+    assert_eq!(
+        *launched.lock().unwrap(),
+        0,
+        "a closed dialog must not start Minecraft"
+    );
+}
+
+#[test]
+fn a_running_test_client_hides_the_launch_action_until_stopped() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("join-running-client");
+    let mut props = Properties::load(&dir);
+    props.set("server-port", "25565");
+    props.set("online-mode", "false");
+    props.save(&dir).unwrap();
+    fs::write(dir.join("server.jar"), b"test server").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("join-running-client", "Busy", &dir)],
+    );
+    let runtime = app.runtime("join-running-client");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    app.open_join("join-running-client");
+    let child = std::process::Command::new("cmd")
+        .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    app.join.client = Some(TestClient {
+        child,
+        log: dir.join("client.log"),
+        label: "Crafthost test client · 1.21.4".to_string(),
+        version: "1.21.4".to_string(),
+    });
+    let mut harness = harness(app);
+    harness.run_steps(1);
+    assert!(
+        harness.query_by_label("Test join now").is_none(),
+        "a second client must not be startable while one runs"
+    );
+    assert!(harness.query_by_label("Stop test client").is_some());
+    harness.get_by_label("Stop test client").click();
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("Test join now").is_some(),
+        "stopping the client makes the action available again"
+    );
+}
+
+#[test]
+fn the_servers_snapshot_version_stays_in_the_join_picker() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("join-pinned");
+    let mut props = Properties::load(&dir);
+    props.set("server-port", "25565");
+    props.save(&dir).unwrap();
+    fs::write(dir.join("server.jar"), b"test server").unwrap();
+    let mut cfg = server_config("join-pinned", "Pinned", &dir);
+    cfg.version = "1.21.4-pre1".to_string();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    let runtime = app.runtime("join-pinned");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().join.version, "1.21.4-pre1");
+    assert!(
+        harness
+            .state()
+            .join
+            .versions
+            .contains(&"1.21.4-pre1".to_string()),
+        "the server's own snapshot must stay selectable"
+    );
+    assert!(client_provision::launchable_version("1.21.4-pre1"));
+}
+
+#[test]
 fn join_fallback_states_offer_truthful_actions_and_copy() {
     let _guard = serial();
     let _scratch = scratch();
@@ -11252,6 +11725,9 @@ fn join_fallback_states_offer_truthful_actions_and_copy() {
             clients: Vec::new(),
             official: Some(official.clone()),
         };
+        // These scenarios describe the explicit launcher path; Crafthost's own
+        // client is the default and has no launcher fallback UI.
+        app.join.source = JoinSource::Launcher;
         app.join.selected_instance.clear();
         app.server_ui.get_mut(&cfg.id).unwrap().port = 0;
         let mut harness = harness(app);
@@ -11284,6 +11760,7 @@ fn join_fallback_states_offer_truthful_actions_and_copy() {
             clients: vec![prism.clone()],
             official: Some(official.clone()),
         };
+        app.join.source = JoinSource::Launcher;
         app.join.selected_client = 0;
         app.join.selected_instance.clear();
         app.server_ui.get_mut(&cfg.id).unwrap().port = 25666;
@@ -11312,6 +11789,7 @@ fn join_fallback_states_offer_truthful_actions_and_copy() {
             clients: Vec::new(),
             official: None,
         };
+        app.join.source = JoinSource::Launcher;
         app.server_ui.get_mut(&cfg.id).unwrap().port = 0;
         let mut harness = harness(app);
         harness.run_steps(2);
@@ -11344,6 +11822,7 @@ fn join_fallback_states_offer_truthful_actions_and_copy() {
             clients: Vec::new(),
             official: Some(official.clone()),
         };
+        app.join.source = JoinSource::Launcher;
         let opened = Arc::new(Mutex::new(Vec::new()));
         let recorded = opened.clone();
         app.official_opener = Arc::new(move |path| {
@@ -11389,7 +11868,7 @@ fn test_join_status_ping_shows_motd_version_and_players_without_launching() {
 
     let mut seeded = AppConfig {
         servers: vec![server_config("join-status", "Status test", &dir)],
-        schedules: Default::default(),
+        ..Default::default()
     };
     seeded.servers[0].join_launcher = "prism".to_string();
     seeded.servers[0].join_instance = "existing-instance".to_string();

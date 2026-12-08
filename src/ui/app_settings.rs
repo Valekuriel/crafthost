@@ -43,7 +43,11 @@ impl App {
                 egui::ScrollArea::vertical()
                     .max_height(430.0)
                     .auto_shrink([false, true])
-                    .show(ui, |ui| self.update_card(ui));
+                    .show(ui, |ui| {
+                        self.test_client_card(ui);
+                        ui.add_space(8.0);
+                        self.update_card(ui);
+                    });
                 ui.add_space(8.0);
                 if theme::ghost_button(ui, "Close").clicked() {
                     close = true;
@@ -51,6 +55,79 @@ impl App {
             });
         if close {
             self.update.settings_open = false;
+        }
+    }
+
+    /// One global client command for Test join. Leaving it empty keeps the
+    /// owner on Crafthost's own provisioned client; Crafthost never guesses a
+    /// third-party launcher path or touches another launcher's folder.
+    fn test_client_card(&mut self, ui: &mut egui::Ui) {
+        let mut browse = false;
+        let mut save = false;
+        let mut changed = false;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            card_header(
+                ui,
+                "Test join client",
+                "Optional: launch a client you already signed in to",
+                |ui| {
+                    if theme::ghost_button(ui, "Browse").clicked() {
+                        browse = true;
+                    }
+                },
+            );
+            ui.label(
+                RichText::new(
+                    "Leave both fields empty to use Crafthost's own downloaded test client. A path here is used exactly as given; Crafthost does not read, sign in to, or write another launcher's folder.",
+                )
+                .size(10.5)
+                .color(theme::MUTED),
+            );
+            ui.add_space(4.0);
+            changed |= theme::field(
+                ui,
+                "Client executable",
+                r"C:\path\to\your-launcher.exe",
+                &mut self.cfg.join_client_path,
+            )
+            .changed();
+            changed |= theme::field(
+                ui,
+                "Arguments",
+                "--launch {version} --server {server} --port {port}",
+                &mut self.cfg.join_client_args,
+            )
+            .changed();
+            ui.label(
+                RichText::new(
+                    "Placeholders: {server}, {port}, {address}, {version}, {player}. The command is split into arguments without a shell.",
+                )
+                .size(10.0)
+                .color(theme::MUTED),
+            );
+            ui.add_space(4.0);
+            if theme::primary_button(ui, "Save client settings").clicked() {
+                save = true;
+            }
+            ui.label(
+                RichText::new("Changes are saved automatically; this button just confirms them.")
+                    .size(9.8)
+                    .color(theme::MUTED),
+            );
+        });
+        if browse {
+            if let Some(file) = rfd::FileDialog::new().pick_file() {
+                self.cfg.join_client_path = file.display().to_string();
+                changed = true;
+            }
+        }
+        if save {
+            self.cfg.join_client_path = self.cfg.join_client_path.trim().to_string();
+            self.cfg.join_client_args = self.cfg.join_client_args.trim().to_string();
+        }
+        if changed || save {
+            self.cfg.save();
         }
     }
 
