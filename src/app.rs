@@ -1880,7 +1880,14 @@ impl App {
         self.close.show_prompt = false;
         let running = self.update_running_servers();
         if running.is_empty() {
-            self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            if self.can_close() {
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                self.toast(
+                    "Crafthost cannot close while background work is running. Wait for it to finish, then close again.",
+                    true,
+                );
+            }
             return;
         }
         self.close.stop_ids = running.iter().map(|(id, _)| id.clone()).collect();
@@ -8573,7 +8580,9 @@ impl App {
             if self.update.show_running_prompt {
                 // The update dialog owns this decision; a title-bar close must
                 // not dismiss it or exit behind it.
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if !self.update.close_after_defer {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
             } else if self.close.stop_deadline.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.toast(

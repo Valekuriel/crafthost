@@ -953,10 +953,8 @@ fn title_bar_close_reaches_the_close_path_without_servers() {
     request_viewport_close(&mut harness);
     let commands = viewport_commands(&harness);
     assert!(
-        !commands
-            .iter()
-            .any(|command| matches!(command, egui::ViewportCommand::CancelClose)),
-        "a close with no live server must not be cancelled: {commands:?}"
+        commands.is_empty(),
+        "a close with no live server must pass without extra viewport requests: {commands:?}"
     );
     assert!(!harness.state().close.show_prompt);
     assert!(!harness.state().update.show_running_prompt);
@@ -980,15 +978,10 @@ fn title_bar_close_with_a_running_server_asks_before_stopping_it() {
     );
     request_viewport_close(&mut harness);
     let commands = viewport_commands(&harness);
-    assert!(
-        commands
-            .iter()
-            .any(|command| matches!(command, egui::ViewportCommand::CancelClose)),
-        "the close must be cancelled while the server confirmation is shown: {commands:?}"
-    );
-    assert!(
-        !commands.contains(&egui::ViewportCommand::Close),
-        "the confirmation frame must not also request an unconditional close: {commands:?}"
+    assert_eq!(
+        commands,
+        vec![egui::ViewportCommand::CancelClose],
+        "the running-server confirmation must cancel and do nothing else"
     );
     assert!(harness.state().close.show_prompt);
     for label in [
@@ -1007,15 +1000,10 @@ fn title_bar_close_with_a_running_server_asks_before_stopping_it() {
     // A second X while the dialog is open must not slip past it.
     request_viewport_close(&mut harness);
     let commands = viewport_commands(&harness);
-    assert!(
-        commands
-            .iter()
-            .any(|command| matches!(command, egui::ViewportCommand::CancelClose)),
-        "a second close while the prompt is open must be cancelled: {commands:?}"
-    );
-    assert!(
-        !commands.contains(&egui::ViewportCommand::Close),
-        "a second close must not bypass the prompt: {commands:?}"
+    assert_eq!(
+        commands,
+        vec![egui::ViewportCommand::CancelClose],
+        "a second close while the prompt is open must cancel and do nothing else"
     );
     assert!(harness.state().close.show_prompt);
 
@@ -1049,15 +1037,10 @@ fn title_bar_close_with_a_running_server_asks_before_stopping_it() {
         .status = Status::Running;
     request_viewport_close(&mut harness);
     let commands = viewport_commands(&harness);
-    assert!(
-        commands
-            .iter()
-            .any(|command| matches!(command, egui::ViewportCommand::CancelClose)),
-        "a close while the server is stopping must be cancelled: {commands:?}"
-    );
-    assert!(
-        !commands.contains(&egui::ViewportCommand::Close),
-        "a close while the server is stopping must not request exit: {commands:?}"
+    assert_eq!(
+        commands,
+        vec![egui::ViewportCommand::CancelClose],
+        "a close while the server is stopping must cancel and do nothing else"
     );
     harness
         .state_mut()
@@ -1082,7 +1065,7 @@ fn title_bar_close_with_a_running_server_asks_before_stopping_it() {
 }
 
 #[test]
-fn running_server_close_prompt_can_be_kept_open() {
+fn running_server_close_prompt_fits_the_minimum_window_and_can_be_kept_open() {
     let _guard = serial();
     let _scratch = scratch();
     let dir = server_dir("close-keep-running");
@@ -1091,7 +1074,7 @@ fn running_server_close_prompt_can_be_kept_open() {
         vec![server_config("close-keep-running", "Keep Running", &dir)],
     );
     app.runtime("close-keep-running").shared.lock().status = Status::Running;
-    let mut harness = harness(app);
+    let mut harness = harness_sized(app, egui::vec2(1020.0, 640.0));
 
     assert_eq!(
         click_window_control(&mut harness, "Close window"),
@@ -1100,6 +1083,16 @@ fn running_server_close_prompt_can_be_kept_open() {
     request_viewport_close(&mut harness);
     harness.run_steps(2);
     assert!(harness.state().close.show_prompt);
+    let area = (0.0, 0.0, 1020.0, 640.0);
+    for label in [
+        "Close Crafthost?",
+        "Servers are still running",
+        "• Keep Running",
+        "Stop servers & quit",
+        "Keep running",
+    ] {
+        assert_inside("close prompt", label, bounds(&harness, label), area);
+    }
     click_window_control(&mut harness, "Keep running");
     assert!(!harness.state().close.show_prompt);
     assert!(harness.state().close.stop_ids.is_empty());
@@ -1158,15 +1151,10 @@ fn close_wait_times_out_without_exiting_when_a_job_blocks_can_close() {
     harness.state_mut().close.stop_deadline = Some(Instant::now() - Duration::from_secs(1));
     harness.run_steps(1);
     let commands = viewport_commands(&harness);
-    assert!(
-        commands
-            .iter()
-            .any(|command| matches!(command, egui::ViewportCommand::CancelClose)),
-        "the expired close wait must cancel the close: {commands:?}"
-    );
-    assert!(
-        !commands.contains(&egui::ViewportCommand::Close),
-        "the expired wait must not request an exit: {commands:?}"
+    assert_eq!(
+        commands,
+        vec![egui::ViewportCommand::CancelClose],
+        "the expired close wait must cancel and do nothing else"
     );
     assert!(harness.state().close.stop_ids.is_empty());
     assert!(!harness.state().close.show_prompt);
@@ -1177,6 +1165,59 @@ fn close_wait_times_out_without_exiting_when_a_job_blocks_can_close() {
             .iter()
             .any(|toast| toast.error && toast.text.contains("shutdown work did not finish")),
         "the timeout should explain why the app stayed open"
+    );
+}
+
+#[test]
+fn close_confirm_refuses_to_exit_when_a_blocking_job_appeared() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("close-race");
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config("close-race", "Close Race", &dir)],
+    );
+    app.runtime("close-race").shared.lock().status = Status::Running;
+    let mut harness = harness(app);
+
+    assert_eq!(
+        click_window_control(&mut harness, "Close window"),
+        vec![egui::ViewportCommand::Close]
+    );
+    request_viewport_close(&mut harness);
+    harness.run_steps(2);
+
+    // The server stops while the prompt is open, then a restore job starts.
+    harness
+        .state_mut()
+        .runtime("close-race")
+        .shared
+        .lock()
+        .status = Status::Stopped;
+    let job = running_job(
+        Some("close-race"),
+        Some(&dir),
+        JobKind::Restore {
+            server_id: "close-race".to_string(),
+            archive_name: "backup.zip".to_string(),
+        },
+    );
+    harness.state_mut().jobs.push(job);
+    harness.run_steps(2);
+    let commands = click_window_control(&mut harness, "Stop servers & quit");
+    assert!(
+        !commands.contains(&egui::ViewportCommand::Close),
+        "the empty-running branch must respect can_close: {commands:?}"
+    );
+    assert!(!harness.state().close.show_prompt);
+    assert!(harness.state().close.stop_ids.is_empty());
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("background work")),
+        "the refused close should explain the blocking job"
     );
 }
 
@@ -1199,15 +1240,10 @@ fn title_bar_close_with_a_pending_update_reopens_the_update_confirmation() {
     );
     request_viewport_close(&mut harness);
     let commands = viewport_commands(&harness);
-    assert!(
-        commands
-            .iter()
-            .any(|command| matches!(command, egui::ViewportCommand::CancelClose)),
-        "a pending update with a live server must cancel the close for its dialog: {commands:?}"
-    );
-    assert!(
-        !commands.contains(&egui::ViewportCommand::Close),
-        "the pending-update confirmation must not also request an exit: {commands:?}"
+    assert_eq!(
+        commands,
+        vec![egui::ViewportCommand::CancelClose],
+        "the pending-update confirmation must cancel exactly once and not exit"
     );
     assert!(harness.state().update.show_running_prompt);
     assert!(harness.state().update.close_after_defer);
@@ -1225,6 +1261,16 @@ fn title_bar_close_with_a_pending_update_reopens_the_update_confirmation() {
             "the pending-update confirmation should expose {label}"
         );
     }
+
+    // A second X while the update dialog is open must keep it open, not exit.
+    request_viewport_close(&mut harness);
+    assert_eq!(
+        viewport_commands(&harness),
+        vec![egui::ViewportCommand::CancelClose],
+        "a second close while the update dialog is open must cancel exactly once"
+    );
+    assert!(harness.state().update.show_running_prompt);
+    assert!(harness.state().update.close_after_defer);
 }
 
 #[test]
