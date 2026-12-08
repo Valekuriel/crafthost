@@ -7894,90 +7894,78 @@ impl App {
             self.required_java_for(&id, &jar)
         });
         let install_offer = selected_required.unwrap_or(25);
-        ui.horizontal(|ui| {
+        // The title bar owns the brand and window buttons. This content is
+        // rendered to their left in the same right-to-left layout.
+        if theme::ghost_button(ui, "Crafthost settings").clicked() {
+            self.update.settings_open = true;
+        }
+        ui.add_space(4.0);
+        let scanning = self.java.running() && self.java_list.is_empty();
+        if scanning {
+            ui.spinner();
             ui.label(
-                RichText::new("CRAFTHOST")
-                    .size(19.0)
-                    .strong()
-                    .color(theme::ACCENT),
-            );
-            ui.label(
-                RichText::new("Minecraft server manager")
+                RichText::new("Scanning for Java…")
                     .size(12.0)
                     .color(theme::MUTED),
             );
+        } else if let Some(java) = self.java_list.first().cloned() {
+            let text = match &java.version {
+                Some(v) => format!("Java {v}"),
+                None => "Java found".to_string(),
+            };
+            theme::chip(ui, &text, theme::ACCENT);
+            if self.java_list.len() > 1 {
+                theme::chip(
+                    ui,
+                    &format!("{} runtimes", self.java_list.len()),
+                    theme::MUTED,
+                );
+            }
+            let has_offer = self.java_list.iter().any(|install| {
+                install
+                    .major()
+                    .map(|major| major >= install_offer)
+                    .unwrap_or(false)
+            });
+            if installing {
+                ui.spinner();
+            } else if !has_offer
+                && theme::ghost_button(ui, &format!("Install Java {install_offer}")).clicked()
+            {
+                self.install_java(install_offer);
+            }
+        } else {
+            if installing {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Installing Java…")
+                        .size(12.0)
+                        .color(theme::MUTED),
+                );
+            } else if theme::ghost_button(ui, &format!("Install Java {install_offer}")).clicked() {
+                self.install_java(install_offer);
+            }
+            theme::chip(ui, "No Java installed", theme::RED);
+        }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::ghost_button(ui, "Crafthost settings").clicked() {
-                    self.update.settings_open = true;
-                }
-                ui.add_space(4.0);
-                let scanning = self.java.running() && self.java_list.is_empty();
-                if scanning {
-                    ui.spinner();
-                    ui.label(
-                        RichText::new("Scanning for Java…")
-                            .size(12.0)
-                            .color(theme::MUTED),
-                    );
-                } else if let Some(java) = self.java_list.first().cloned() {
-                    let text = match &java.version {
-                        Some(v) => format!("Java {v}"),
-                        None => "Java found".to_string(),
-                    };
-                    theme::chip(ui, &text, theme::ACCENT);
-                    if self.java_list.len() > 1 {
-                        theme::chip(
-                            ui,
-                            &format!("{} runtimes", self.java_list.len()),
-                            theme::MUTED,
-                        );
-                    }
-                    let has_offer = self.java_list.iter().any(|install| {
-                        install
-                            .major()
-                            .map(|major| major >= install_offer)
-                            .unwrap_or(false)
-                    });
-                    if installing {
-                        ui.spinner();
-                    } else if !has_offer
-                        && theme::ghost_button(ui, &format!("Install Java {install_offer}"))
-                            .clicked()
-                    {
-                        self.install_java(install_offer);
-                    }
-                } else {
-                    if installing {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new("Installing Java…")
-                                .size(12.0)
-                                .color(theme::MUTED),
-                        );
-                    } else if theme::ghost_button(ui, &format!("Install Java {install_offer}"))
-                        .clicked()
-                    {
-                        self.install_java(install_offer);
-                    }
-                    theme::chip(ui, "No Java installed", theme::RED);
-                }
-
-                // Transient messages live in the header so they never cover
-                // the console input or the action buttons.
-                // Errors are shown in full by the persistent action-error
-                // banner below the header; repeating a shortened copy here
-                // would make the same failure appear twice on screen.
-                if let Some(toast) = self.toasts.iter().rev().find(|toast| !toast.error) {
-                    ui.add_space(14.0);
-                    ui.label(
+        // Transient messages live in the header so they never cover the
+        // console input or the action buttons. Errors are shown in full by the
+        // persistent action-error banner below the header; repeating a
+        // shortened copy here would make the same failure appear twice.
+        if let Some(toast) = self.toasts.iter().rev().find(|toast| !toast.error) {
+            ui.add_space(14.0);
+            ui.scope(|ui| {
+                ui.set_max_width(300.0);
+                ui.add(
+                    egui::Label::new(
                         RichText::new(shorten(&toast.text, 96))
                             .size(11.5)
                             .color(theme::ACCENT),
-                    );
-                }
+                    )
+                    .truncate(),
+                );
             });
-        });
+        }
     }
 
     fn empty_state(&mut self, ui: &mut egui::Ui) {
@@ -8528,14 +8516,7 @@ impl App {
             );
         }
 
-        egui::TopBottomPanel::top("topbar")
-            .exact_height(58.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::PANEL)
-                    .inner_margin(egui::Margin::symmetric(18, 12)),
-            )
-            .show(ctx, |ui| self.top_bar(ui));
+        crate::ui::title_bar::show(ctx, |ui| self.top_bar(ui));
 
         // A failed action must stay readable after the five-second toast is
         // gone. This banner wraps the whole message (the toast is truncated)

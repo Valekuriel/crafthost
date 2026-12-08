@@ -10,6 +10,7 @@ chrono = "0.4"
 dirs = "5"
 eframe = "=0.31.1"
 egui = "=0.31.1"
+png = "0.18"
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -39,3 +40,6 @@ strip = true
 [dev-dependencies]
 egui_kittest = { version = "=0.31.1", features = ["wgpu", "snapshot"] }
 image = "0.25"
+
+[build-dependencies]
+winresource = "0.1"

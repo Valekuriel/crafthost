@@ -9,3 +9,4 @@ pub mod players;
 pub mod settings;
 pub mod setup;
 pub mod sidebar;
+pub mod title_bar;

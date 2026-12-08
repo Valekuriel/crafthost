@@ -23,16 +23,10 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1300.0, 840.0])
-            .with_min_inner_size([1020.0, 640.0])
-            .with_title("Crafthost"),
-        ..Default::default()
-    };
+    let options = crafthost::window::native_options();
 
     eframe::run_native(
-        "Crafthost",
+        crafthost::window::APP_NAME,
         options,
         Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))),
     )

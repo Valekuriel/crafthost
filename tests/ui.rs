@@ -832,6 +832,32 @@ fn console_text(harness: &Harness<'_, App>, id: &str) -> String {
 // ---------------------------------------------------------------------- tests
 
 #[test]
+fn title_bar_has_its_own_controls_without_stealing_header_buttons() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let mut harness = harness(make_app(&egui::Context::default(), Vec::new()));
+
+    for label in [
+        "CRAFTHOST",
+        "Minecraft server manager",
+        "Minimize window",
+        "Maximize window",
+        "Close window",
+    ] {
+        assert!(
+            harness.query_by_label(label).is_some(),
+            "the title bar should expose {label}"
+        );
+    }
+
+    // The drag surface covers the strip; a real header button must still win
+    // the click and open the app-level settings window.
+    harness.get_by_label("Crafthost settings").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Updates").is_some());
+}
+
+#[test]
 fn empty_state_and_new_server_dialog() {
     let _guard = serial();
     let _scratch = scratch();

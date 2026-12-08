@@ -1,0 +1,121 @@
+//! Native window setup shared by the executable and its icon resource.
+//!
+//! The app owns its title bar, so the native window is deliberately
+//! undecorated. The taskbar/Alt-Tab icon comes from the same 256px mark that
+//! `build.rs` embeds into the executable resource.
+
+use egui::{IconData, ViewportBuilder};
+
+pub const APP_NAME: &str = "Crafthost";
+pub const BRAND: &str = "CRAFTHOST";
+pub const INITIAL_SIZE: [f32; 2] = [1300.0, 840.0];
+pub const MINIMUM_SIZE: [f32; 2] = [1020.0, 640.0];
+
+const ICON_PNG: &[u8] = include_bytes!("../assets/crafthost-256.png");
+#[cfg(test)]
+const ICON_ICO: &[u8] = include_bytes!("../assets/crafthost.ico");
+
+pub fn native_options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_title(APP_NAME)
+            .with_inner_size(INITIAL_SIZE)
+            .with_min_inner_size(MINIMUM_SIZE)
+            .with_decorations(false)
+            .with_icon(icon()),
+        ..Default::default()
+    }
+}
+
+/// The window icon. `with_icon` is what winit gives the HWND, while the ICO
+/// in the executable resource covers Explorer, the taskbar and Alt-Tab even
+/// before the window exists.
+pub fn icon() -> IconData {
+    decode_png(ICON_PNG)
+}
+
+fn decode_png(bytes: &[u8]) -> IconData {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder
+        .read_info()
+        .expect("embedded Crafthost icon is a valid PNG");
+    let mut rgba = vec![0; reader.output_buffer_size().expect("bounded PNG size")];
+    let info = reader
+        .next_frame(&mut rgba)
+        .expect("embedded Crafthost icon decodes");
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    assert_eq!(info.bit_depth, png::BitDepth::Eight);
+    rgba.truncate(info.buffer_size());
+    IconData {
+        rgba,
+        width: info.width,
+        height: info.height,
+    }
+}
+
+#[cfg(test)]
+fn ico_entry(bytes: &[u8], size: u32) -> &[u8] {
+    let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    for index in 0..count {
+        let entry = 6 + index * 16;
+        let width = bytes[entry];
+        let entry_size = if width == 0 { 256 } else { width as u32 };
+        if entry_size == size {
+            let length = u32::from_le_bytes(bytes[entry + 8..entry + 12].try_into().unwrap());
+            let offset = u32::from_le_bytes(bytes[entry + 12..entry + 16].try_into().unwrap());
+            return &bytes[offset as usize..(offset + length) as usize];
+        }
+    }
+    panic!("ICO has no {size}px entry");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_icon_is_a_full_size_rgba_image() {
+        let icon = icon();
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        // The green body must be opaque and the outside corners transparent.
+        assert_eq!(&icon.rgba[..4], &[0, 0, 0, 0]);
+        let center = (128 * 256 + 128) * 4;
+        assert!(icon.rgba[center + 3] > 0);
+    }
+
+    #[test]
+    fn the_native_window_is_undecorated_and_has_a_minimum_size() {
+        let viewport = native_options().viewport;
+        assert_eq!(viewport.decorations, Some(false));
+        assert_eq!(viewport.inner_size, Some(INITIAL_SIZE.into()));
+        assert_eq!(viewport.min_inner_size, Some(MINIMUM_SIZE.into()));
+    }
+
+    #[test]
+    fn the_windows_icon_resource_has_small_and_large_entries() {
+        assert_eq!(&ICON_ICO[0..4], &[0, 0, 1, 0]);
+        let count = u16::from_le_bytes([ICON_ICO[4], ICON_ICO[5]]) as usize;
+        let sizes: Vec<u32> = (0..count)
+            .map(|index| {
+                let width = ICON_ICO[6 + index * 16];
+                if width == 0 {
+                    256
+                } else {
+                    width as u32
+                }
+            })
+            .collect();
+        assert_eq!(sizes, vec![16, 20, 24, 32, 40, 48, 64, 128, 256]);
+    }
+
+    #[test]
+    fn the_window_icon_matches_the_256px_executable_entry() {
+        let window_icon = icon();
+        let executable_icon = decode_png(ico_entry(ICON_ICO, 256));
+        assert_eq!(window_icon.width, executable_icon.width);
+        assert_eq!(window_icon.height, executable_icon.height);
+        assert_eq!(window_icon.rgba, executable_icon.rgba);
+    }
+}
