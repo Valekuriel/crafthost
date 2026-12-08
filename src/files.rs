@@ -100,6 +100,9 @@ pub struct FilesState {
     pub root: PathBuf,
     pub relative: PathBuf,
     pub entries: Vec<FileEntry>,
+    /// The file the toolbar acts on. Folders are opened with a click instead
+    /// of being selected, so only a file can be here.
+    pub selected: Option<PathBuf>,
     pub loaded: bool,
     pub error: Option<String>,
     pub editor: Option<FileEditor>,
@@ -144,11 +147,20 @@ impl FilesState {
                 self.error = Some(error);
             }
         }
+        if self.selected.as_ref().is_some_and(|selected| {
+            !self
+                .entries
+                .iter()
+                .any(|entry| entry.kind == EntryKind::File && &entry.relative == selected)
+        }) {
+            self.selected = None;
+        }
         self.loaded = true;
     }
 
     pub fn navigate(&mut self, relative: PathBuf) {
         self.relative = safe_relative(&relative).unwrap_or_default();
+        self.selected = None;
         self.editor = None;
         self.pending_delete = None;
         self.new_folder_open = false;

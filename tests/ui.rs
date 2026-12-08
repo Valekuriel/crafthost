@@ -492,8 +492,17 @@ fn snapshot_sized(
 
 /// Same, but for content that differs every run (live servers, timestamps).
 fn snapshot_only(harness: &mut Harness<'_, App>, name: &str) -> image::RgbaImage {
+    snapshot_only_sized(harness, name, WIDTH as u32, HEIGHT as u32)
+}
+
+fn snapshot_only_sized(
+    harness: &mut Harness<'_, App>,
+    name: &str,
+    width: u32,
+    height: u32,
+) -> image::RgbaImage {
     let image = render(harness);
-    byte_check(&image, name, WIDTH as u32, HEIGHT as u32);
+    byte_check(&image, name, width, height);
     save_png(&image, &snapshot_dir(), name);
     image
 }
@@ -2645,7 +2654,39 @@ fn files_tab_browses_edits_creates_and_deletes_server_files() {
         .entries
         .iter()
         .any(|entry| entry.name == "server.properties"));
-    assert!(harness.query_by_label("Open plugins").is_some());
+    let names: Vec<&str> = state
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "config",
+            "plugins",
+            "world",
+            "eula.txt",
+            "server.jar",
+            "server.properties",
+        ],
+        "folders first, then files, each alphabetical and case-insensitive"
+    );
+    for header in ["Name", "Size", "Last modified"] {
+        harness.get_by_label(header);
+    }
+    assert!(
+        harness.query_by_label("Open config").is_none(),
+        "rows must no longer be labelled as per-row buttons"
+    );
+    assert!(harness.query_by_label("plugins").is_some());
+    assert!(
+        harness.get_by_label("Open").is_disabled(),
+        "open needs a selected file"
+    );
+    assert!(
+        harness.get_by_label("Delete…").is_disabled(),
+        "delete needs a selected file"
+    );
     assert_inside(
         "files",
         "header",
@@ -2655,17 +2696,38 @@ fn files_tab_browses_edits_creates_and_deletes_server_files() {
     snapshot_only(&mut harness, "18-files-tab");
 
     // Open a real folder through its row.
-    harness.get_by_label("Open plugins").click();
+    harness.get_by_label("plugins").click();
     harness.run_steps(2);
     assert_eq!(
         harness.state().server_ui["files"].files.relative,
         PathBuf::from("plugins")
     );
-    assert!(harness.query_by_label("/plugins").is_some());
-    assert!(harness.query_by_label("Edit example.yml").is_some());
+    assert!(
+        harness.state().server_ui["files"].files.selected.is_none(),
+        "navigating clears the selected file"
+    );
+    assert!(harness.query_by_label("example.yml").is_some());
 
-    // The editor round-trips a real file on disk.
-    harness.get_by_label("Edit example.yml").click();
+    // A click selects a file; the toolbar then acts on that selection.
+    harness.get_by_label("example.yml").click();
+    harness.run_steps(1);
+    assert_eq!(
+        harness.state().server_ui["files"].files.selected,
+        Some(PathBuf::from("plugins/example.yml")),
+        "clicking a file row selects it"
+    );
+    snapshot_only(&mut harness, "18b-files-selected");
+    let (x0, y0, x1, y1) = bounds(&harness, "binary.dat");
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(
+            (x0 + x1) / 2.0,
+            (y0 + y1) / 2.0,
+        )));
+    harness.run_steps(2);
+    snapshot_only(&mut harness, "18b-files-hover");
+    harness.get_by_label("Open").click();
     harness.run_steps(2);
     assert!(
         harness.state().server_ui["files"]
@@ -2735,7 +2797,9 @@ fn files_tab_browses_edits_creates_and_deletes_server_files() {
     );
 
     // Binary files are refused instead of being pretend-edited.
-    harness.get_by_label("Edit binary.dat").click();
+    harness.get_by_label("binary.dat").click();
+    harness.run_steps(1);
+    harness.get_by_label("Open").click();
     harness.run_steps(2);
     assert!(harness.state().server_ui["files"].files.editor.is_none());
     assert!(
@@ -2754,15 +2818,17 @@ fn files_tab_browses_edits_creates_and_deletes_server_files() {
     harness.get_by_label("Create folder").click();
     harness.run_steps(2);
     assert!(dir.join("plugins/generated").is_dir());
-    assert!(harness.query_by_label("Open generated").is_some());
-    harness.get_by_label("Open generated").click();
+    assert!(harness.query_by_label("generated").is_some());
+    harness.get_by_label("generated").click();
     harness.run_steps(2);
     assert_eq!(
         harness.state().server_ui["files"].files.relative,
         PathBuf::from("plugins/generated")
     );
     assert!(harness.state().server_ui["files"].files.entries.is_empty());
-    harness.get_by_label("Up").click();
+    harness.get_by_label("This folder is empty.");
+    // The parent breadcrumb segment navigates, not only the Up button.
+    harness.get_by_label("plugins").click();
     harness.run_steps(2);
     assert_eq!(
         harness.state().server_ui["files"].files.relative,
@@ -2770,17 +2836,20 @@ fn files_tab_browses_edits_creates_and_deletes_server_files() {
     );
 
     // Delete a real file only after the inline confirmation.
-    harness.get_by_label("Delete binary.dat").click();
+    harness.get_by_label("binary.dat").click();
+    harness.run_steps(1);
+    harness.get_by_label("Delete…").click();
     harness.run_steps(2);
     assert!(harness.query_by_label("Cancel delete").is_some());
+    harness.get_by_label("Delete plugins/binary.dat? This cannot be undone.");
     assert!(
         harness.get_by_label("Delete").raw_bounds().is_some(),
-        "the confirmation should offer a Delete action"
+        "the confirmation should name the file and offer a Delete action"
     );
     harness.get_by_label("Delete").click();
     harness.run_steps(2);
     assert!(!dir.join("plugins/binary.dat").exists());
-    assert!(harness.query_by_label("Edit binary.dat").is_none());
+    assert!(harness.query_by_label("binary.dat").is_none());
     assert!(
         harness.state().toasts.last().map_or(false, |toast| toast
             .text
@@ -2796,7 +2865,35 @@ fn files_tab_browses_edits_creates_and_deletes_server_files() {
         .relative
         .as_os_str()
         .is_empty());
-    assert!(harness.query_by_label("Open plugins").is_some());
+    assert!(harness.query_by_label("plugins").is_some());
+
+    // Up returns to the parent folder without using a ".." row.
+    harness.get_by_label("plugins").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().server_ui["files"].files.relative,
+        PathBuf::from("plugins")
+    );
+    harness.get_by_label("Up").click();
+    harness.run_steps(2);
+    assert!(harness.state().server_ui["files"]
+        .files
+        .relative
+        .as_os_str()
+        .is_empty());
+    assert!(
+        harness.query_by_label("..").is_none(),
+        "parent navigation belongs in the breadcrumb, not the table"
+    );
+
+    // Refresh re-reads the folder without leaving the tab.
+    fs::write(dir.join("refreshed.txt"), "added while watching\n").unwrap();
+    harness.get_by_label("Refresh").click();
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("refreshed.txt").is_some(),
+        "Refresh should pick up a file added on disk"
+    );
 
     // Entering Files again re-reads a folder changed while another tab was open.
     fs::write(dir.join("while-away.txt"), "added elsewhere\n").unwrap();
@@ -2805,7 +2902,7 @@ fn files_tab_browses_edits_creates_and_deletes_server_files() {
     harness.get_by_label("Files").click();
     harness.run_steps(2);
     assert!(
-        harness.query_by_label("Edit while-away.txt").is_some(),
+        harness.query_by_label("while-away.txt").is_some(),
         "entering the Files tab should refresh the listing"
     );
 
@@ -2822,9 +2919,9 @@ fn files_tab_browses_edits_creates_and_deletes_server_files() {
     for label in [
         "Server files",
         "New folder",
-        "Refresh files",
-        "Open config",
-        "Edit eula.txt",
+        "Refresh",
+        "config",
+        "eula.txt",
     ] {
         assert_inside(
             "files at minimum size",
@@ -2833,7 +2930,10 @@ fn files_tab_browses_edits_creates_and_deletes_server_files() {
             (0.0, 0.0, 1020.0, 640.0),
         );
     }
-    small.get_by_label("Edit eula.txt").click();
+    snapshot_only_sized(&mut small, "18c-files-narrow", 1020, 640);
+    small.get_by_label("eula.txt").click();
+    small.run_steps(1);
+    small.get_by_label("Open").click();
     small.run_steps(2);
     for label in ["Save file", "Reload file", "Close editor"] {
         assert_inside(
@@ -2849,6 +2949,101 @@ fn files_tab_browses_edits_creates_and_deletes_server_files() {
         bounds(&small, "File contents"),
         (0.0, 0.0, 1020.0, 640.0),
     );
+}
+
+#[test]
+fn files_tab_keeps_columns_aligned_when_the_list_scrolls() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("files-scroll");
+    fs::create_dir_all(dir.join("folder")).unwrap();
+    for index in 0..40 {
+        fs::write(dir.join(format!("scroll-{index:02}.txt")), "row\n").unwrap();
+    }
+    let app = make_app(
+        &egui::Context::default(),
+        vec![server_config("files-scroll", "Files Scroll", &dir)],
+    );
+    let mut harness = harness(app);
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+    assert!(
+        harness.state().server_ui["files-scroll"]
+            .files
+            .entries
+            .len()
+            >= 40,
+        "the folder should be tall enough to scroll"
+    );
+
+    let header = bounds(&harness, "Last modified");
+    let row = bounds(&harness, "scroll-00.txt");
+    assert!(
+        (header.2 - row.2).abs() < 1.0,
+        "the modified column must not shrink away from its heading: \
+         header right {} vs row right {}",
+        header.2,
+        row.2
+    );
+    snapshot_only(&mut harness, "18d-files-scroll");
+}
+
+#[test]
+fn files_tab_names_the_reason_when_a_folder_cannot_be_read() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("files-error");
+    fs::create_dir_all(dir.join("plugins/vanishing")).unwrap();
+    let app = make_app(
+        &egui::Context::default(),
+        vec![server_config("files-error", "Files Error", &dir)],
+    );
+    let mut harness = harness(app);
+
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+    harness.get_by_label("plugins").click();
+    harness.run_steps(2);
+    harness.get_by_label("vanishing").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().server_ui["files-error"].files.relative,
+        PathBuf::from("plugins/vanishing")
+    );
+    harness.get_by_label("This folder is empty.");
+
+    // The folder disappears underneath the open browser; Refresh must report
+    // the real reason instead of showing a blank or empty table.
+    fs::remove_dir_all(dir.join("plugins/vanishing")).unwrap();
+    harness.get_by_label("Refresh").click();
+    harness.run_steps(2);
+    let error = harness.state().server_ui["files-error"]
+        .files
+        .error
+        .clone()
+        .expect("a missing folder should produce an error");
+    assert!(
+        error.contains("Could not open plugins/vanishing"),
+        "the error should name the folder: {error}"
+    );
+    harness.get_by_label(&error);
+    assert!(
+        harness.query_by_label("This folder is empty.").is_none(),
+        "an unreadable folder is an error, not an empty folder"
+    );
+
+    // Up recovers to the parent and clears the error.
+    harness.get_by_label("Up").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().server_ui["files-error"].files.relative,
+        PathBuf::from("plugins")
+    );
+    assert!(harness.state().server_ui["files-error"]
+        .files
+        .error
+        .is_none());
+    harness.get_by_label("This folder is empty.");
 }
 
 #[test]
@@ -2875,13 +3070,15 @@ fn files_tab_writes_wait_for_a_background_job() {
     harness.get_by_label("Files").click();
     harness.run_steps(2);
     assert!(harness.query_by_label("folder busy").is_some());
-    assert!(harness.query_by_label("New folder").is_none());
-    assert!(harness.query_by_label("Delete server.properties").is_none());
+    assert!(harness.get_by_label("New folder").is_disabled());
+    assert!(harness.get_by_label("Delete…").is_disabled());
 
-    harness.get_by_label("Open plugins").click();
+    harness.get_by_label("plugins").click();
     harness.run_steps(2);
     assert!(harness.query_by_label("Delete example.yml").is_none());
-    harness.get_by_label("Edit example.yml").click();
+    harness.get_by_label("example.yml").click();
+    harness.run_steps(1);
+    harness.get_by_label("Open").click();
     harness.run_steps(2);
     assert!(harness.get_by_label("Save file").is_disabled());
     assert!(harness
@@ -2914,10 +3111,13 @@ fn files_tab_writes_wait_for_a_background_job() {
     assert!(harness.query_by_label("folder busy").is_none());
     harness.get_by_label("Close editor").click();
     harness.run_steps(2);
-    assert!(harness.query_by_label("New folder").is_some());
-    assert!(harness.query_by_label("Delete example.yml").is_some());
+    assert!(!harness.get_by_label("New folder").is_disabled());
     assert!(
-        harness.query_by_label("Edit after.txt").is_some(),
+        !harness.get_by_label("Delete…").is_disabled(),
+        "the selected row unlocks the toolbar actions"
+    );
+    assert!(
+        harness.query_by_label("after.txt").is_some(),
         "finishing a folder-owning job should refresh the listing"
     );
 }
@@ -2941,7 +3141,9 @@ fn files_server_properties_save_refreshes_settings_and_refuses_a_dirty_draft() {
 
     harness.get_by_label("Files").click();
     harness.run_steps(2);
-    harness.get_by_label("Edit server.properties").click();
+    harness.get_by_label("server.properties").click();
+    harness.run_steps(1);
+    harness.get_by_label("Open").click();
     harness.run_steps(2);
     assert!(harness
         .query_by_label(
@@ -2970,7 +3172,9 @@ fn files_server_properties_save_refreshes_settings_and_refuses_a_dirty_draft() {
 
     // The same conflict blocks deleting server.properties, with copy that
     // does not point at the editor-only Reload file button.
-    harness.get_by_label("Delete server.properties").click();
+    harness.get_by_label("server.properties").click();
+    harness.run_steps(1);
+    harness.get_by_label("Delete…").click();
     harness.run_steps(2);
     assert!(harness
         .query_by_label(
@@ -2996,7 +3200,9 @@ fn files_server_properties_save_refreshes_settings_and_refuses_a_dirty_draft() {
     harness.run_steps(2);
     harness.get_by_label("Files").click();
     harness.run_steps(2);
-    harness.get_by_label("Edit server.properties").click();
+    harness.get_by_label("server.properties").click();
+    harness.run_steps(1);
+    harness.get_by_label("Open").click();
     harness.run_steps(2);
     replace_text(
         &mut harness,
@@ -3042,7 +3248,9 @@ fn files_editor_reload_recovers_a_file_settings_saved_underneath_it() {
 
     harness.get_by_label("Files").click();
     harness.run_steps(2);
-    harness.get_by_label("Edit server.properties").click();
+    harness.get_by_label("server.properties").click();
+    harness.run_steps(1);
+    harness.get_by_label("Open").click();
     harness.run_steps(2);
     replace_text(
         &mut harness,
@@ -3121,8 +3329,10 @@ fn files_case_variant_server_properties_refreshes_the_port() {
     ));
     harness.get_by_label("Files").click();
     harness.run_steps(2);
-    assert!(harness.query_by_label("Edit server.properties").is_none());
-    harness.get_by_label("Edit Server.properties").click();
+    assert!(harness.query_by_label("server.properties").is_none());
+    harness.get_by_label("Server.properties").click();
+    harness.run_steps(1);
+    harness.get_by_label("Open").click();
     harness.run_steps(2);
     replace_text(
         &mut harness,
@@ -3159,7 +3369,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
     ));
     harness.get_by_label("Files").click();
     harness.run_steps(2);
-    harness.get_by_label("Install file").click();
+    harness.get_by_label("Install file…").click();
     harness.run_steps(2);
     replace_text(&mut harness, "Source path", &source_text);
     for label in ["Source path", "Install file", "Cancel install"] {
@@ -3193,7 +3403,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
         .files;
     assert_eq!(files.relative, PathBuf::from("plugins"));
     assert!(
-        harness.query_by_label("Edit My Plugin.jar").is_some(),
+        harness.query_by_label("My Plugin.jar").is_some(),
         "the installed jar should be visible in the plugins listing"
     );
     assert!(
@@ -3209,7 +3419,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
 
     // A second install is refused until the user explicitly replaces the JAR.
     fs::write(&source, b"second-jar-bytes").unwrap();
-    harness.get_by_label("Install file").click();
+    harness.get_by_label("Install file…").click();
     harness.run_steps(2);
     replace_text(&mut harness, "Source path", &source_text);
     harness.get_by_label("Install file").click();
@@ -3249,7 +3459,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
     );
     mods.get_by_label("Files").click();
     mods.run_steps(2);
-    mods.get_by_label("Install file").click();
+    mods.get_by_label("Install file…").click();
     mods.run_steps(2);
     replace_text(&mut mods, "Source path", &mod_source_text);
     mods.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Install into")
@@ -3273,7 +3483,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
         .iter()
         .any(|toast| toast.text.contains("Installed Pack.zip into mods.")));
     assert!(
-        mods.query_by_label("Edit Pack.zip").is_some(),
+        mods.query_by_label("Pack.zip").is_some(),
         "the installed zip should be visible in the mods listing"
     );
 
@@ -3292,7 +3502,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
     );
     small.get_by_label("Files").click();
     small.run_steps(2);
-    small.get_by_label("Install file").click();
+    small.get_by_label("Install file…").click();
     small.run_steps(2);
     let small_screen = (0.0, 0.0, 1020.0, 640.0);
     for label in ["Source path", "Install file", "Cancel install"] {
@@ -3327,7 +3537,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
     let mut running = harness_sized(running_app, egui::vec2(WIDTH, HEIGHT));
     running.get_by_label("Files").click();
     running.run_steps(2);
-    running.get_by_label("Install file").click();
+    running.get_by_label("Install file…").click();
     running.run_steps(2);
     replace_text(&mut running, "Source path", &source_text);
     running.get_by_label("Install file").click();
@@ -3364,7 +3574,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
     let mut duplicate = harness_sized(duplicate_app, egui::vec2(WIDTH, HEIGHT));
     duplicate.get_by_label("Files").click();
     duplicate.run_steps(2);
-    duplicate.get_by_label("Install file").click();
+    duplicate.get_by_label("Install file…").click();
     duplicate.run_steps(2);
     replace_text(&mut duplicate, "Source path", &source_text);
     duplicate.get_by_label("Install file").click();
@@ -3401,7 +3611,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
     let mut busy = harness_sized(busy_app, egui::vec2(WIDTH, HEIGHT));
     busy.get_by_label("Files").click();
     busy.run_steps(2);
-    busy.get_by_label("Install file").click();
+    busy.get_by_label("Install file…").click();
     busy.run_steps(2);
     replace_text(&mut busy, "Source path", &source_text);
     busy.get_by_label("Install file").click();
@@ -3746,9 +3956,7 @@ fn files_modrinth_catalog_installs_replaces_and_refuses_a_busy_folder() {
             .relative,
         PathBuf::from("plugins")
     );
-    assert!(harness
-        .query_by_label("Edit TestPlugin-1.0.0.jar")
-        .is_some());
+    assert!(harness.query_by_label("TestPlugin-1.0.0.jar").is_some());
     assert!(
         fs::read_dir(dir.join("plugins")).unwrap().all(|entry| {
             !entry
@@ -3940,7 +4148,7 @@ fn files_modrinth_catalog_installs_a_fabric_mod_at_the_minimum_window() {
             .relative,
         PathBuf::from("mods")
     );
-    assert!(harness.query_by_label("Edit TestMod-1.0.0.jar").is_some());
+    assert!(harness.query_by_label("TestMod-1.0.0.jar").is_some());
 
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
@@ -5213,10 +5421,9 @@ fn explicit_files_save_takes_ownership_from_a_pending_repair() {
     // newer owner and must not be overwritten by that repair.
     fixture.harness.get_by_label("Files").click();
     fixture.harness.run_steps(2);
-    fixture
-        .harness
-        .get_by_label("Edit server.properties")
-        .click();
+    fixture.harness.get_by_label("server.properties").click();
+    fixture.harness.run_steps(1);
+    fixture.harness.get_by_label("Open").click();
     fixture.harness.run_steps(2);
     let manual = "server-port=25565\nmotd=Manual\nwhite-list=true\n";
     replace_text(&mut fixture.harness, "File contents", manual);
