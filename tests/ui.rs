@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crafthost::app::{
     App, JobKind, JobProgress, JoinSource, NewServerForm, PendingPlayit, ProvisionEvent,
-    ProvisionJob, Tab, TestClient, WorldCommand, WorldCommandState,
+    ProvisionJob, Tab, TestClient, Toast, WorldCommand, WorldCommandState,
 };
 use crafthost::backup;
 use crafthost::client_provision::{self, Provisioned};
@@ -855,6 +855,48 @@ fn title_bar_has_its_own_controls_without_stealing_header_buttons() {
     harness.get_by_label("Crafthost settings").click();
     harness.run_steps(2);
     assert!(harness.query_by_label("Updates").is_some());
+}
+
+#[test]
+fn a_crowded_minimum_title_bar_drops_the_toast_before_it_collides() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.java_list = vec![
+        JavaInstall {
+            path: "java21".to_string(),
+            version: Some("21.0.1".to_string()),
+        },
+        JavaInstall {
+            path: "java17".to_string(),
+            version: Some("17.0.1".to_string()),
+        },
+    ];
+    let toast_text =
+        "Backup completed with a deliberately long status message that must not overlap the brand"
+            .to_string();
+    app.toasts.push(Toast {
+        text: toast_text.clone(),
+        error: false,
+        until: f64::MAX,
+    });
+    let mut harness = harness_sized(app, egui::vec2(1020.0, 640.0));
+    harness.run_steps(3);
+
+    let brand = bounds(&harness, "CRAFTHOST");
+    let settings = bounds(&harness, "Crafthost settings");
+    assert!(
+        brand.2 <= settings.0,
+        "the crowded header must not overlap the brand: {brand:?} vs {settings:?}"
+    );
+    if let Some(toast) = harness.query_by_label(&toast_text) {
+        let toast = toast.raw_bounds().expect("toast bounds");
+        assert!(
+            toast.x0 as f32 >= brand.2,
+            "a shown toast must stay right of the brand: {toast:?} vs {brand:?}"
+        );
+    }
 }
 
 #[test]

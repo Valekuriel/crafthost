@@ -7952,19 +7952,21 @@ impl App {
         // console input or the action buttons. Errors are shown in full by the
         // persistent action-error banner below the header; repeating a
         // shortened copy here would make the same failure appear twice.
-        if let Some(toast) = self.toasts.iter().rev().find(|toast| !toast.error) {
-            ui.add_space(14.0);
-            ui.scope(|ui| {
-                ui.set_max_width(300.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(shorten(&toast.text, 96))
-                            .size(11.5)
-                            .color(theme::ACCENT),
-                    )
-                    .truncate(),
-                );
-            });
+        if ui.available_width() >= 320.0 {
+            if let Some(toast) = self.toasts.iter().rev().find(|toast| !toast.error) {
+                ui.add_space(14.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(300.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(shorten(&toast.text, 96))
+                                .size(11.5)
+                                .color(theme::ACCENT),
+                        )
+                        .truncate(),
+                    );
+                });
+            }
         }
     }
 
