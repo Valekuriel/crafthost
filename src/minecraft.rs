@@ -25,6 +25,35 @@ pub fn whitelist_default(version: &str) -> bool {
     matches!((major, minor), (Some(major), Some(minor)) if (major, minor) >= (26, 3))
 }
 
+/// Player names from the server's own `whitelist.json`. This is read-only.
+/// A missing file means an empty list; a present but unreadable or malformed
+/// file returns `None`, so callers keep the names they already know instead of
+/// treating a transient parse failure as an empty whitelist. Duplicates that
+/// differ only in case are collapsed.
+pub fn whitelist_names(dir: &Path) -> Option<Vec<String>> {
+    let text = match fs::read_to_string(dir.join("whitelist.json")) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let entries = serde_json::from_str::<Vec<serde_json::Value>>(&text).ok()?;
+    let mut names: Vec<String> = Vec::new();
+    for name in entries
+        .iter()
+        .filter_map(|entry| entry.get("name").and_then(|name| name.as_str()))
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && !name.chars().any(char::is_whitespace))
+    {
+        if !names
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            names.push(name.to_string());
+        }
+    }
+    Some(names)
+}
+
 pub fn command(exe: &str) -> Command {
     let mut cmd = Command::new(exe);
     #[cfg(windows)]
@@ -1607,6 +1636,36 @@ mod tests {
         assert!(whitelist_default("26.3.0"));
         assert!(whitelist_default("26.3-rc-3"));
         assert!(whitelist_default("27.0"));
+    }
+
+    #[test]
+    fn whitelist_names_reads_only_real_entries() {
+        let dir = scratch("whitelist-names");
+        fs::write(
+            dir.join("whitelist.json"),
+            r#"[
+                {"uuid":"11111111-1111-1111-1111-111111111111","name":"Steve"},
+                {"uuid":"22222222-2222-2222-2222-222222222222","name":"Alex"},
+                {"uuid":"33333333-3333-3333-3333-333333333333","name":"steve"},
+                {"uuid":"44444444-4444-4444-4444-444444444444"},
+                {"uuid":"55555555-5555-5555-5555-555555555555","name":"two words"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            whitelist_names(&dir),
+            Some(vec!["Steve".to_string(), "Alex".to_string()])
+        );
+
+        fs::write(dir.join("whitelist.json"), "not json").unwrap();
+        assert_eq!(
+            whitelist_names(&dir),
+            None,
+            "a malformed file is unknown, not an empty whitelist"
+        );
+
+        fs::remove_file(dir.join("whitelist.json")).unwrap();
+        assert_eq!(whitelist_names(&dir), Some(Vec::new()));
     }
 
     #[test]

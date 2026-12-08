@@ -15,6 +15,10 @@ pub const VISIBLE_LOGS: usize = 1200;
 /// A whitelist command rewrites server.properties from the server's own
 /// in-memory copy. A saved file must wait for that write to finish.
 const WHITELIST_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
+/// A whitelist add can need a Mojang profile lookup. The UI stays responsive
+/// and reports an unanswered request after this long instead of waiting in a
+/// blocked frame.
+const WHITELIST_ADD_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many lines "Load latest.log" appends to the console.
 pub const LOG_TAIL_LINES: usize = 1000;
 /// Only the final part of a server log is read, so a large or still-growing
@@ -80,16 +84,51 @@ pub struct Player {
     pub joined: String,
 }
 
+/// One join that the server refused because the player is not whitelisted.
+/// This is session data owned by the runtime: it is never written to
+/// config.json, survives tab switches and repaints, and disappears when the
+/// server entry is deleted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusedJoin {
+    pub name: String,
+    /// Only set when the server's own profile line carried a UUID.
+    pub uuid: Option<String>,
+    /// The server log time (HH:MM:SS) of the latest attempt.
+    pub at: String,
+    /// The exact refusal text the server wrote.
+    pub reason: String,
+    /// How many times this player was refused in this session.
+    pub attempts: u32,
+    /// The server's own rejection text for the last requested whitelist add.
+    pub error: Option<String>,
+}
+
+/// One in-flight `whitelist add`. The server's reply decides whether the
+/// refused entry moves to the whitelist list or keeps an error.
+#[derive(Clone, Debug)]
+pub struct PendingWhitelistAdd {
+    pub name: String,
+    pub since: Instant,
+}
+
 /// A live player name is one token. Chat prefixes and other rendered text must
 /// never be mistaken for a player that a command can target.
 pub fn one_token_player_name(name: &str) -> bool {
     !name.is_empty() && !name.chars().any(char::is_whitespace)
 }
 
+/// A name that can be sent from a one-click row as one literal player.
+/// Minecraft treats a leading `@` as a target selector, so `whitelist add @a`
+/// would add every online player. Such a name may be shown, but its buttons
+/// stay disabled.
+pub fn targetable_player_name(name: &str) -> bool {
+    one_token_player_name(name) && !name.trim_start().starts_with('@')
+}
+
 /// The exact server replies to `whitelist on/off`. Chat lines and plugin text
 /// can contain the same words, so they must not confirm the command.
 fn whitelist_reply(text: &str) -> bool {
-    let message = text.rsplit_once("]: ").map_or(text, |(_, message)| message);
+    let message = log_message(text);
     matches!(
         message.trim().to_ascii_lowercase().as_str(),
         "whitelist is now turned on"
@@ -99,6 +138,327 @@ fn whitelist_reply(text: &str) -> bool {
             | "turned on the whitelist"
             | "turned off the whitelist"
     )
+}
+
+/// The server's own message, without its `[time] [thread/INFO]:` prefix.
+fn log_message(text: &str) -> &str {
+    text.rsplit_once("]: ").map_or(text, |(_, message)| message)
+}
+
+/// Lower-cases and folds every `white-list` / `white list` spelling into the
+/// command's own `whitelist` word.
+fn normalize_whitelist_text(text: &str) -> String {
+    text.to_ascii_lowercase()
+        .replace("white-list", "whitelist")
+        .replace("white list", "whitelist")
+}
+
+/// Vanilla says "white-listed"; Spigot and Paper say "whitelisted" and may
+/// append their configured text. Normalising the separator covers every
+/// shipped wording without a flavour-specific pattern.
+fn whitelist_refusal(message: &str) -> bool {
+    normalize_whitelist_text(message).contains("not whitelisted on this server")
+}
+
+/// Reads the server's own refusal line. Vanilla logs a profile object
+/// (`Disconnecting com.mojang.authlib.GameProfile@…[id=…,name=…]`); Paper and
+/// offline servers can log the bare name (`Disconnecting Alex (…)`). The
+/// separate `… lost connection: …` echo deliberately does not match: it would
+/// count one attempt twice.
+pub fn parse_refused_join(text: &str) -> Option<RefusedJoin> {
+    let message = log_message(text);
+    if !whitelist_refusal(message) {
+        return None;
+    }
+    let rest = message.strip_prefix("Disconnecting ")?;
+    let (who, tail) = rest.split_once(" (")?;
+    let (_, reason) = tail.split_once("): ")?;
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return None;
+    }
+    let (name, uuid) = refused_identity(who)?;
+    Some(RefusedJoin {
+        name,
+        uuid,
+        at: log_time(text).unwrap_or_else(|| chrono::Local::now().format("%H:%M:%S").to_string()),
+        reason: reason.to_string(),
+        attempts: 1,
+        error: None,
+    })
+}
+
+fn refused_identity(who: &str) -> Option<(String, Option<String>)> {
+    if who.starts_with("com.mojang.authlib.GameProfile@") {
+        let name = profile_field(who, "name")?;
+        if !one_token_player_name(&name) {
+            return None;
+        }
+        let uuid = profile_field(who, "id").filter(|value| looks_like_uuid(value));
+        return Some((name, uuid));
+    }
+    if !one_token_player_name(who.trim()) {
+        return None;
+    }
+    Some((who.trim().to_string(), None))
+}
+
+/// Reads `key=value` from a `GameProfile[...]` rendering. The value ends at the
+/// next field separator, so `properties={…}` can safely contain commas inside
+/// its own braces only after the fields we need.
+fn profile_field(profile: &str, key: &str) -> Option<String> {
+    let marker = format!("{key}=");
+    let start = profile.find(&marker)? + marker.len();
+    let rest = &profile[start..];
+    let end = rest.find(|ch| ch == ',' || ch == ']').unwrap_or(rest.len());
+    let value = rest[..end].trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn looks_like_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => *byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+/// The leading `[HH:MM:SS]` every server line carries. Anything else falls
+/// back to the local clock, so a stripped or unusual log still gets a time.
+fn log_time(text: &str) -> Option<String> {
+    let inside = text.strip_prefix('[')?.split_once(']')?.0;
+    let bytes = inside.as_bytes();
+    let shaped = bytes.len() == 8
+        && bytes[2] == b':'
+        && bytes[5] == b':'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| matches!(index, 2 | 5) || byte.is_ascii_digit());
+    shaped.then(|| inside.to_string())
+}
+
+/// Keeps one row per player, with the latest attempt and an honest count.
+/// A player who is on the whitelist cannot be refused for being absent from
+/// it, so a stale refusal line must not create or update a row.
+fn record_refused_join(inner: &mut Inner, join: RefusedJoin) {
+    if inner
+        .whitelisted
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(&join.name))
+    {
+        return;
+    }
+    if let Some(existing) = inner
+        .refused
+        .iter_mut()
+        .find(|entry| entry.name.eq_ignore_ascii_case(&join.name))
+    {
+        existing.name = join.name;
+        if join.uuid.is_some() {
+            existing.uuid = join.uuid;
+        }
+        existing.at = join.at;
+        existing.reason = join.reason;
+        existing.attempts = existing.attempts.saturating_add(1);
+        existing.error = None;
+        return;
+    }
+    inner.refused.push(join);
+}
+
+/// Parses `Added <name> to the whitelist` and `Removed <name> from the
+/// whitelist`. Both vanilla and Paper answer in this shape. The name is sliced
+/// out of the original message, so its casing is preserved.
+fn whitelist_list_change(text: &str, verb: &str, preposition: &str) -> Option<String> {
+    let message = log_message(text).trim();
+    let lower = message.to_ascii_lowercase();
+    let prefix = format!("{verb} ");
+    let rest = lower.strip_prefix(&prefix)?;
+    let suffix = format!(" {preposition} the whitelist");
+    let other = format!(" {preposition} the white-list");
+    let name_len = rest
+        .strip_suffix(&suffix)
+        .or_else(|| rest.strip_suffix(&other))?
+        .len();
+    let name = message.get(prefix.len()..prefix.len() + name_len)?.trim();
+    one_token_player_name(name).then(|| name.to_string())
+}
+
+enum WhitelistAddReply {
+    AlreadyWhitelisted,
+    Rejected(String),
+}
+
+/// A success reply is handled by `whitelist_list_change`, which also carries
+/// the player's name. This helper only reads the replies that cannot be tied
+/// to the added name.
+fn whitelist_add_reply(text: &str) -> Option<WhitelistAddReply> {
+    let message = log_message(text).trim();
+    // Player chat and emotes can contain any of these words; they must never
+    // settle a console command.
+    if message.starts_with('<') || message.starts_with('*') || message.contains("System chat:") {
+        return None;
+    }
+    let lower = normalize_whitelist_text(message);
+    let reply = lower.trim_end_matches(['.', '!']).trim();
+    if matches!(
+        reply,
+        "player is already whitelisted"
+            | "that player is already whitelisted"
+            | "this player is already whitelisted"
+    ) {
+        return Some(WhitelistAddReply::AlreadyWhitelisted);
+    }
+    let does_not_exist = matches!(reply, "that player does not exist" | "no player was found")
+        || (reply.starts_with("player ") && reply.ends_with(" does not exist"));
+    if does_not_exist
+        || reply.starts_with("could not add ")
+        || reply.starts_with("unable to add ")
+        || reply.starts_with("failed to add ")
+        || reply == "you do not have permission to use this command"
+        || reply == "unknown command"
+        || reply.starts_with("unknown command. type")
+        || reply.starts_with("usage:")
+    {
+        return Some(WhitelistAddReply::Rejected(message.to_string()));
+    }
+    None
+}
+
+/// How long an unanswered add command stays in the ambiguity check. A stale
+/// entry must not block a later reply forever.
+const WHITELIST_ADD_TRACK_AGE: Duration = Duration::from_secs(15);
+
+fn remove_outstanding_whitelist_add(inner: &mut Inner, name: &str) {
+    inner
+        .outstanding_whitelist_adds
+        .retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+}
+
+/// Tracks every `whitelist add` sent through this runtime, including the ones
+/// typed in the console. Unnamed replies (`already whitelisted`, `does not
+/// exist`) cannot name their command, so they are only trusted when this is
+/// the single outstanding add.
+fn note_whitelist_add_command(inner: &mut Inner, command: &str) {
+    inner
+        .outstanding_whitelist_adds
+        .retain(|(_, since)| since.elapsed() < WHITELIST_ADD_TRACK_AGE);
+    let command = command.trim().trim_start_matches('/');
+    let lower = command.to_ascii_lowercase();
+    if !lower.starts_with("whitelist add ") {
+        return;
+    }
+    let name = command["whitelist add ".len()..].trim();
+    if !one_token_player_name(name)
+        || inner
+            .outstanding_whitelist_adds
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(name))
+    {
+        return;
+    }
+    inner
+        .outstanding_whitelist_adds
+        .push((name.to_string(), Instant::now()));
+}
+
+fn only_whitelist_add_outstanding(inner: &mut Inner, name: &str) -> bool {
+    inner
+        .outstanding_whitelist_adds
+        .retain(|(_, since)| since.elapsed() < WHITELIST_ADD_TRACK_AGE);
+    let mut names = inner
+        .outstanding_whitelist_adds
+        .iter()
+        .map(|(existing, _)| existing);
+    names
+        .next()
+        .is_some_and(|only| only.eq_ignore_ascii_case(name))
+        && names.next().is_none()
+}
+
+/// Marks a player as whitelisted, moves the refused row out of the list, and
+/// settles the in-flight request when it belongs to that player.
+fn settle_whitelist_add(inner: &mut Inner, name: &str) {
+    remove_outstanding_whitelist_add(inner, name);
+    if !inner
+        .whitelisted
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(name))
+    {
+        inner.whitelisted.push(name.to_string());
+        inner
+            .whitelisted
+            .sort_by_key(|existing| existing.to_ascii_lowercase());
+    }
+    inner
+        .refused
+        .retain(|entry| !entry.name.eq_ignore_ascii_case(name));
+    if inner
+        .whitelist_add
+        .as_ref()
+        .is_some_and(|pending| pending.name.eq_ignore_ascii_case(name))
+    {
+        inner.whitelist_add = None;
+    }
+}
+
+/// Keeps the refused row and stores the server's own error text.
+fn reject_whitelist_add(inner: &mut Inner, message: &str) {
+    let Some(pending) = inner.whitelist_add.take() else {
+        return;
+    };
+    remove_outstanding_whitelist_add(inner, &pending.name);
+    if let Some(entry) = inner
+        .refused
+        .iter_mut()
+        .find(|entry| entry.name.eq_ignore_ascii_case(&pending.name))
+    {
+        entry.error = Some(message.to_string());
+    }
+}
+
+/// Drops a request whose reply window was closed by another command. Without
+/// this, a later "already whitelisted" line for a different player could move
+/// the wrong row and hide the failure this feature exists to surface.
+fn cancel_pending_whitelist_add(inner: &mut Inner, reason: &str) {
+    let Some(pending) = inner.whitelist_add.take() else {
+        return;
+    };
+    remove_outstanding_whitelist_add(inner, &pending.name);
+    if let Some(entry) = inner
+        .refused
+        .iter_mut()
+        .find(|entry| entry.name.eq_ignore_ascii_case(&pending.name))
+    {
+        entry.error = Some(reason.to_string());
+    }
+}
+
+/// The whitelist file is authoritative. Re-read it before recording a refusal
+/// so a player added by hand while the server runs is not shown as refused.
+fn sync_whitelist_file(inner: &mut Inner) {
+    let Some(cfg) = inner.started_with.as_ref() else {
+        return;
+    };
+    let Some(names) = minecraft::whitelist_names(&cfg.dir) else {
+        // An unreadable or malformed file is not proof that the list is empty.
+        return;
+    };
+    if names != inner.whitelisted {
+        inner.whitelisted = names;
+        retain_unwhitelisted(inner);
+    }
+}
+
+fn retain_unwhitelisted(inner: &mut Inner) {
+    let whitelisted = inner.whitelisted.clone();
+    inner.refused.retain(|entry| {
+        !whitelisted
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&entry.name))
+    });
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,6 +480,15 @@ pub struct Inner {
     pub next_capture_id: u64,
     pub status: Status,
     pub players: Vec<Player>,
+    /// Join attempts refused by the whitelist in this session.
+    pub refused: Vec<RefusedJoin>,
+    /// Names known to be on the whitelist, seeded from whitelist.json.
+    pub whitelisted: Vec<String>,
+    /// A `whitelist add` whose reply has not arrived yet.
+    pub whitelist_add: Option<PendingWhitelistAdd>,
+    /// Whitelist add commands sent through this runtime whose reply has not
+    /// been seen. An unnamed reply is only trusted when exactly one is left.
+    pub outstanding_whitelist_adds: Vec<(String, Instant)>,
     pub crashed: bool,
     pub user_stopped: bool,
     pub exit_note: Option<String>,
@@ -144,6 +513,10 @@ impl Default for Inner {
             next_capture_id: 1,
             status: Status::Stopped,
             players: Vec::new(),
+            refused: Vec::new(),
+            whitelisted: Vec::new(),
+            whitelist_add: None,
+            outstanding_whitelist_adds: Vec::new(),
             crashed: false,
             user_stopped: false,
             exit_note: None,
@@ -223,7 +596,8 @@ impl Shared {
     }
 
     /// Appends output from the server process and reacts to the events it reports.
-    fn ingest(&self, raw: &str) {
+    /// It is public so tests can drive the same path a real JVM uses.
+    pub fn ingest(&self, raw: &str) {
         let text = strip_ansi(raw);
         let mut g = self.lock();
         let kind = classify(&text);
@@ -248,6 +622,35 @@ impl Shared {
             } else if let Some(name) = msg.strip_suffix(" left the game") {
                 let name = name.trim();
                 g.players.retain(|p| p.name != name);
+            }
+        }
+
+        if let Some(join) = parse_refused_join(&text) {
+            sync_whitelist_file(&mut g);
+            record_refused_join(&mut g, join);
+        }
+        // Successful add/remove replies also keep the visible whitelist list
+        // honest when the owner uses the console by hand.
+        if let Some(name) = whitelist_list_change(&text, "added", "to") {
+            settle_whitelist_add(&mut g, &name);
+        } else if let Some(name) = whitelist_list_change(&text, "removed", "from") {
+            g.whitelisted
+                .retain(|existing| !existing.eq_ignore_ascii_case(&name));
+        }
+        if let Some(pending) = g.whitelist_add.as_ref().map(|pending| pending.name.clone()) {
+            // These replies do not name their command. Trust one only when it
+            // is the sole outstanding add; otherwise a reply to an earlier
+            // console add could settle the wrong refused row.
+            if only_whitelist_add_outstanding(&mut g, &pending) {
+                match whitelist_add_reply(&text) {
+                    Some(WhitelistAddReply::AlreadyWhitelisted) => {
+                        settle_whitelist_add(&mut g, &pending);
+                    }
+                    Some(WhitelistAddReply::Rejected(message)) => {
+                        reject_whitelist_add(&mut g, &message);
+                    }
+                    None => {}
+                }
             }
         }
 
@@ -435,6 +838,9 @@ pub struct Cache {
     pub status: Status,
     pub logs: Vec<LogLine>,
     pub players: Vec<Player>,
+    pub refused: Vec<RefusedJoin>,
+    pub whitelisted: Vec<String>,
+    pub whitelist_add: Option<String>,
     pub crashed: bool,
     pub exit_note: Option<String>,
     pub started_at: Option<Instant>,
@@ -529,6 +935,9 @@ impl Default for Cache {
             status: Status::Stopped,
             logs: Vec::new(),
             players: Vec::new(),
+            refused: Vec::new(),
+            whitelisted: Vec::new(),
+            whitelist_add: None,
             crashed: false,
             exit_note: None,
             started_at: None,
@@ -549,6 +958,7 @@ impl Runtime {
     }
 
     pub fn refresh(&mut self) {
+        self.expire_whitelist_add();
         let rev = self.shared.rev();
         if rev == self.cached_rev {
             return;
@@ -557,6 +967,9 @@ impl Runtime {
         let g = self.shared.lock();
         self.cache.status = g.status;
         self.cache.players = g.players.clone();
+        self.cache.refused = g.refused.clone();
+        self.cache.whitelisted = g.whitelisted.clone();
+        self.cache.whitelist_add = g.whitelist_add.as_ref().map(|pending| pending.name.clone());
         self.cache.crashed = g.crashed;
         self.cache.exit_note = g.exit_note.clone();
         self.cache.started_at = g.started_at;
@@ -709,6 +1122,16 @@ impl Runtime {
             g.generation = g.generation.wrapping_add(1);
             generation = g.generation;
             g.players.clear();
+            // The whitelist file is the server's own source of truth. Read it
+            // on every launch so a player added while stopped is not offered
+            // for whitelisting again. A malformed file keeps the known list.
+            if let Some(names) = minecraft::whitelist_names(&cfg.dir) {
+                g.whitelisted = names;
+                retain_unwhitelisted(&mut g);
+            }
+            // A request from the previous process cannot be answered now.
+            g.whitelist_add = None;
+            g.outstanding_whitelist_adds.clear();
             // A new process replaces latest.log. Output left from the previous
             // run must not anchor the new run's file tail.
             for line in g.logs.iter_mut() {
@@ -764,6 +1187,8 @@ impl Runtime {
                     g.status = Status::Stopped;
                     g.stopped_at = Some(Instant::now());
                     g.players.clear();
+                    g.whitelist_add = None;
+                    g.outstanding_whitelist_adds.clear();
                     let crashed = !g.user_stopped && !status.success();
                     g.crashed = crashed;
                     g.exit_note = Some(match status.code() {
@@ -799,6 +1224,7 @@ impl Runtime {
                     g.child = None;
                     g.stdin = None;
                     g.status = Status::Stopped;
+                    g.outstanding_whitelist_adds.clear();
                     drop(g);
                     shared.bump();
                     break;
@@ -821,6 +1247,13 @@ impl Runtime {
     /// Writes the exact typed text and appends its display echo. The returned
     /// sequence is the echo's position, so a waiter can ignore older output.
     fn write_command(&self, command: &str) -> (bool, u64) {
+        self.write_command_inner(command, false)
+    }
+
+    /// `keep_whitelist_add` is true only for the add command itself. Every
+    /// other console command starts a new reply window, so a later line can
+    /// never be mistaken for the answer to an older whitelist request.
+    fn write_command_inner(&self, command: &str, keep_whitelist_add: bool) -> (bool, u64) {
         let mut g = self.shared.lock();
         let delivered = if let Some(stdin) = g.stdin.as_mut() {
             writeln!(stdin, "{command}").is_ok() && stdin.flush().is_ok()
@@ -837,6 +1270,17 @@ impl Runtime {
                 history: false,
             },
         );
+        if delivered {
+            // Only a command the server actually received can own the reply
+            // window. A failed write must leave an older request pending.
+            if !keep_whitelist_add {
+                cancel_pending_whitelist_add(
+                    &mut g,
+                    "Another console command was sent before the server answered the whitelist add.",
+                );
+            }
+            note_whitelist_add_command(&mut g, command);
+        }
         drop(g);
         self.shared.bump();
         if !delivered {
@@ -875,6 +1319,126 @@ impl Runtime {
         delivered.then_some(confirmed)
     }
 
+    /// Seeds the session view of the whitelist from the server's own
+    /// `whitelist.json` (read by the caller) and drops refused rows for names
+    /// that are already on it.
+    pub fn observe_whitelist(&self, names: Vec<String>) {
+        let mut g = self.shared.lock();
+        let changed = g.whitelisted != names;
+        g.whitelisted = names;
+        let refused = g.refused.len();
+        retain_unwhitelisted(&mut g);
+        let changed = changed || g.refused.len() != refused;
+        drop(g);
+        // Seeding at app startup must not wake an otherwise idle window.
+        if changed {
+            self.shared.bump();
+        }
+    }
+
+    /// Asks the live server to whitelist one player. The command goes through
+    /// the same console writer as `send`; the server's own reply, read by
+    /// `ingest`, decides whether the refused row moves to the whitelist list
+    /// or keeps the real rejection text. No file is edited directly and the
+    /// whitelist-enabled property is never touched.
+    pub fn request_whitelist_add(&self, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if !targetable_player_name(name) {
+            return Err("That name cannot be sent as one player command.".to_string());
+        }
+        let mut g = self.shared.lock();
+        if g.status != Status::Running {
+            return Err("Start the server before changing players.".to_string());
+        }
+        if g.whitelist_add.is_some() {
+            return Err("Wait for the previous whitelist add to finish.".to_string());
+        }
+        // Already on the list: no command is needed, only the stale refused
+        // row has to move.
+        if g.whitelisted
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            g.refused
+                .retain(|entry| !entry.name.eq_ignore_ascii_case(name));
+            drop(g);
+            self.shared.bump();
+            return Ok(());
+        }
+        if let Some(entry) = g
+            .refused
+            .iter_mut()
+            .find(|entry| entry.name.eq_ignore_ascii_case(name))
+        {
+            entry.error = None;
+        }
+        g.whitelist_add = Some(PendingWhitelistAdd {
+            name: name.to_string(),
+            since: Instant::now(),
+        });
+        drop(g);
+        if !self
+            .write_command_inner(&format!("whitelist add {name}"), true)
+            .0
+        {
+            let mut g = self.shared.lock();
+            if g.whitelist_add
+                .as_ref()
+                .is_some_and(|pending| pending.name.eq_ignore_ascii_case(name))
+            {
+                g.whitelist_add = None;
+            }
+            if let Some(entry) = g
+                .refused
+                .iter_mut()
+                .find(|entry| entry.name.eq_ignore_ascii_case(name))
+            {
+                entry.error = Some("No running server accepted that command.".to_string());
+            }
+            drop(g);
+            self.shared.bump();
+            return Err("No running server accepted that command.".to_string());
+        }
+        self.shared.bump();
+        Ok(())
+    }
+
+    /// A server that never answers must not leave the row stuck on "Adding".
+    /// The runtime owns this deadline, so a repaint or tab switch cannot lose
+    /// it and no frame blocks while waiting.
+    fn expire_whitelist_add(&self) {
+        let expired = {
+            let g = self.shared.lock();
+            g.whitelist_add
+                .as_ref()
+                .filter(|pending| pending.since.elapsed() >= WHITELIST_ADD_TIMEOUT)
+                .map(|pending| pending.name.clone())
+        };
+        let Some(name) = expired else {
+            return;
+        };
+        let mut g = self.shared.lock();
+        if !g
+            .whitelist_add
+            .as_ref()
+            .is_some_and(|pending| pending.name.eq_ignore_ascii_case(&name))
+        {
+            return;
+        }
+        g.whitelist_add = None;
+        remove_outstanding_whitelist_add(&mut g, &name);
+        if let Some(entry) = g
+            .refused
+            .iter_mut()
+            .find(|entry| entry.name.eq_ignore_ascii_case(&name))
+        {
+            entry.error =
+                Some("The server did not answer the whitelist add. Check the console.".to_string());
+        }
+        drop(g);
+        self.shared.bump();
+    }
+
     pub fn stop(&self) -> StopOutcome {
         let mut g = self.shared.lock();
         // This check is deliberately under the same lock as the write and
@@ -899,12 +1463,21 @@ impl Runtime {
         };
         if let Err(error) = write {
             g.user_stopped = false;
+            drop(g);
+            self.shared.bump();
             return StopOutcome::Failed(error);
         }
+        // Only a stop that was actually delivered closes the reply window.
+        cancel_pending_whitelist_add(
+            &mut g,
+            "The server is stopping before answering the whitelist add.",
+        );
+        g.outstanding_whitelist_adds.clear();
         if g.child.is_none() {
             // Nothing to signal: do not get stuck in "Stopping".
             g.status = Status::Stopped;
             g.stopped_at = Some(Instant::now());
+            g.whitelist_add = None;
             drop(g);
             self.shared.bump();
             return StopOutcome::Sent;
@@ -939,6 +1512,8 @@ impl Runtime {
             g.status = Status::Stopped;
             g.stopped_at = Some(Instant::now());
             g.players.clear();
+            g.whitelist_add = None;
+            g.outstanding_whitelist_adds.clear();
             push_line(
                 &mut g,
                 LogLine {
@@ -954,6 +1529,8 @@ impl Runtime {
         }
         // No process may leave a stale player list behind.
         g.players.clear();
+        g.whitelist_add = None;
+        g.outstanding_whitelist_adds.clear();
         drop(g);
         self.shared.bump();
     }
@@ -1193,6 +1770,358 @@ mod log_tests {
             "a player chat line must not confirm a console command"
         );
         assert!(!whitelist_reply("Someone said whitelist is now turned off"));
+    }
+
+    const VANILLA_REFUSAL: &str = "[20:52:25] [Server thread/INFO]: Disconnecting com.mojang.authlib.GameProfile@57dff0eb[id=6e2001c6-ae2c-4cb9-8508-bd7813fd3b72,name=dotMonkey,properties={textures=[com.mojang.authlib.properties.Property@4b79c5c4]},legacy=false] (/192.168.1.13:50343): You are not white-listed on this server!";
+    const VANILLA_ECHO: &str = "[20:52:25] [Server thread/INFO]: com.mojang.authlib.GameProfile@57dff0eb[id=6e2001c6-ae2c-4cb9-8508-bd7813fd3b72,name=dotMonkey,properties={textures=[com.mojang.authlib.properties.Property@4b79c5c4]},legacy=false] (/192.168.1.13:50343) lost connection: You are not white-listed on this server!";
+    const PAPER_REFUSAL: &str = "[17:21:19] [Server thread/INFO]: Disconnecting ServerSmoocher41 (/123.45.678.90:33292): You are not whitelisted on this server. Contact the server administrator if you believe this is in error.";
+
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "closed",
+            ))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct RecordingWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for RecordingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn running_runtime_with_refusal(name: &str) -> (Runtime, Arc<Mutex<Vec<u8>>>) {
+        let ctx = egui::Context::default();
+        let runtime = Runtime::new(&ctx);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut g = runtime.shared.lock();
+        g.status = Status::Running;
+        g.stdin = Some(Box::new(RecordingWriter(sent.clone())));
+        g.refused.push(RefusedJoin {
+            name: name.to_string(),
+            uuid: None,
+            at: "12:00:00".to_string(),
+            reason: "You are not whitelisted on this server!".to_string(),
+            attempts: 1,
+            error: None,
+        });
+        drop(g);
+        (runtime, sent)
+    }
+
+    #[test]
+    fn refused_join_reads_the_vanilla_profile_line() {
+        let join = parse_refused_join(VANILLA_REFUSAL).expect("vanilla refusal");
+        assert_eq!(join.name, "dotMonkey");
+        assert_eq!(
+            join.uuid.as_deref(),
+            Some("6e2001c6-ae2c-4cb9-8508-bd7813fd3b72"),
+            "the UUID comes from the server's own profile object"
+        );
+        assert_eq!(join.at, "20:52:25");
+        assert_eq!(join.reason, "You are not white-listed on this server!");
+        assert_eq!(join.attempts, 1);
+        assert!(join.error.is_none());
+    }
+
+    #[test]
+    fn refused_join_reads_the_paper_plain_name_line() {
+        let join = parse_refused_join(PAPER_REFUSAL).expect("paper refusal");
+        assert_eq!(join.name, "ServerSmoocher41");
+        assert!(
+            join.uuid.is_none(),
+            "a line without a profile object must not invent a UUID"
+        );
+        assert_eq!(join.at, "17:21:19");
+        assert!(join.reason.contains("Contact the server administrator"));
+    }
+
+    #[test]
+    fn refused_join_ignores_other_disconnects() {
+        assert!(parse_refused_join(
+            "[12:00:00] [Server thread/INFO]: Disconnecting Alex (/127.0.0.1:1): You are banned from this server!"
+        )
+        .is_none());
+        assert!(
+            parse_refused_join("[12:00:00] [Server thread/INFO]: Alex joined the game").is_none()
+        );
+    }
+
+    #[test]
+    fn the_lost_connection_echo_does_not_count_twice() {
+        let ctx = egui::Context::default();
+        let runtime = Runtime::new(&ctx);
+        runtime.shared.ingest(VANILLA_REFUSAL);
+        runtime.shared.ingest(VANILLA_ECHO);
+        let g = runtime.shared.lock();
+        assert_eq!(g.refused.len(), 1);
+        assert_eq!(g.refused[0].attempts, 1);
+    }
+
+    #[test]
+    fn repeated_refusals_keep_the_latest_attempt_and_a_count() {
+        let ctx = egui::Context::default();
+        let runtime = Runtime::new(&ctx);
+        runtime.shared.ingest(VANILLA_REFUSAL);
+        runtime
+            .shared
+            .ingest(&VANILLA_REFUSAL.replace("[20:52:25]", "[20:53:26]"));
+        let g = runtime.shared.lock();
+        assert_eq!(g.refused.len(), 1);
+        assert_eq!(g.refused[0].attempts, 2);
+        assert_eq!(g.refused[0].at, "20:53:26");
+        assert_eq!(
+            g.refused[0].uuid.as_deref(),
+            Some("6e2001c6-ae2c-4cb9-8508-bd7813fd3b72")
+        );
+    }
+
+    #[test]
+    fn a_refusal_for_an_already_whitelisted_player_is_ignored() {
+        let ctx = egui::Context::default();
+        let runtime = Runtime::new(&ctx);
+        runtime
+            .shared
+            .lock()
+            .whitelisted
+            .push("DOTMONKEY".to_string());
+        runtime.shared.ingest(VANILLA_REFUSAL);
+        assert!(
+            runtime.shared.lock().refused.is_empty(),
+            "names already on the whitelist must not create refused rows"
+        );
+    }
+
+    #[test]
+    fn a_confirmed_whitelist_add_moves_the_player_to_the_whitelist() {
+        let (mut runtime, sent) = running_runtime_with_refusal("Alex");
+        runtime.request_whitelist_add("Alex").expect("command sent");
+        assert_eq!(
+            String::from_utf8(sent.lock().unwrap().clone()).unwrap(),
+            "whitelist add Alex\n"
+        );
+        runtime
+            .shared
+            .ingest("[12:00:05] [Server thread/INFO]: Added Alex to the whitelist");
+        runtime.refresh();
+        assert!(runtime.cache.refused.is_empty());
+        assert_eq!(runtime.cache.whitelisted, vec!["Alex".to_string()]);
+        assert!(runtime.cache.whitelist_add.is_none());
+
+        runtime
+            .shared
+            .ingest("[12:00:06] [Server thread/INFO]: Removed Alex from the whitelist");
+        runtime.refresh();
+        assert!(runtime.cache.whitelisted.is_empty());
+    }
+
+    #[test]
+    fn a_rejected_whitelist_add_keeps_the_row_and_shows_the_server_error() {
+        let (mut runtime, _sent) = running_runtime_with_refusal("Ghost");
+        runtime
+            .request_whitelist_add("Ghost")
+            .expect("command sent");
+        runtime
+            .shared
+            .ingest("[12:00:05] [Server thread/INFO]: That player does not exist");
+        runtime.refresh();
+        assert_eq!(runtime.cache.refused.len(), 1);
+        assert_eq!(
+            runtime.cache.refused[0].error.as_deref(),
+            Some("That player does not exist")
+        );
+        assert!(runtime.cache.whitelist_add.is_none());
+        assert!(runtime.cache.whitelisted.is_empty());
+    }
+
+    #[test]
+    fn an_already_whitelisted_reply_still_moves_the_row() {
+        let (mut runtime, _sent) = running_runtime_with_refusal("Alex");
+        runtime.request_whitelist_add("Alex").expect("command sent");
+        runtime
+            .shared
+            .ingest("[12:00:05] [Server thread/INFO]: Player is already whitelisted");
+        runtime.refresh();
+        assert!(runtime.cache.refused.is_empty());
+        assert_eq!(runtime.cache.whitelisted, vec!["Alex".to_string()]);
+    }
+
+    #[test]
+    fn an_emote_cannot_settle_a_whitelist_add() {
+        let (mut runtime, _sent) = running_runtime_with_refusal("Alex");
+        runtime.request_whitelist_add("Alex").expect("command sent");
+        runtime
+            .shared
+            .ingest("[12:00:05] [Server thread/INFO]: * Alex Player is already whitelisted");
+        runtime.refresh();
+        assert_eq!(runtime.cache.refused.len(), 1);
+        assert!(runtime.cache.whitelisted.is_empty());
+        assert_eq!(runtime.cache.whitelist_add.as_deref(), Some("Alex"));
+    }
+
+    #[test]
+    fn a_reply_to_an_earlier_console_add_does_not_settle_a_new_row() {
+        let (mut runtime, _sent) = running_runtime_with_refusal("Ghost");
+        // Sent by hand before the row click; its unnamed reply is still in
+        // flight when the Ghost request starts.
+        runtime.send("whitelist add Alex");
+        runtime
+            .request_whitelist_add("Ghost")
+            .expect("command sent");
+        runtime
+            .shared
+            .ingest("[12:00:05] [Server thread/INFO]: Player is already whitelisted");
+        runtime.refresh();
+        assert_eq!(runtime.cache.refused.len(), 1);
+        assert!(runtime.cache.whitelisted.is_empty());
+        assert_eq!(
+            runtime.cache.whitelist_add.as_deref(),
+            Some("Ghost"),
+            "the reply belongs to Alex's command, not Ghost's"
+        );
+    }
+
+    #[test]
+    fn a_failed_competing_command_does_not_cancel_a_pending_whitelist_add() {
+        let ctx = egui::Context::default();
+        let runtime = Runtime::new(&ctx);
+        {
+            let mut g = runtime.shared.lock();
+            g.status = Status::Running;
+            g.stdin = Some(Box::new(FailingWriter));
+            g.whitelist_add = Some(PendingWhitelistAdd {
+                name: "Ghost".to_string(),
+                since: Instant::now(),
+            });
+        }
+        assert!(!runtime.send("list"));
+        assert!(
+            runtime.shared.lock().whitelist_add.is_some(),
+            "a command that never reached the server must not close the reply window"
+        );
+    }
+
+    #[test]
+    fn target_selectors_are_not_sent_from_one_click_rows() {
+        assert!(targetable_player_name("Alex"));
+        assert!(!targetable_player_name("@a"));
+        assert!(!targetable_player_name("@p"));
+        assert!(!targetable_player_name("two words"));
+        let (runtime, sent) = running_runtime_with_refusal("@a");
+        let error = runtime
+            .request_whitelist_add("@a")
+            .expect_err("selector must not be sent");
+        assert!(error.contains("cannot be sent"));
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_stop_keeps_a_pending_whitelist_add() {
+        let ctx = egui::Context::default();
+        let runtime = Runtime::new(&ctx);
+        {
+            let mut g = runtime.shared.lock();
+            g.status = Status::Running;
+            g.stdin = Some(Box::new(FailingWriter));
+            g.whitelist_add = Some(PendingWhitelistAdd {
+                name: "Ghost".to_string(),
+                since: Instant::now(),
+            });
+        }
+        assert!(matches!(runtime.stop(), StopOutcome::Failed(_)));
+        assert!(
+            runtime.shared.lock().whitelist_add.is_some(),
+            "a stop that never reached the server must not close the reply window"
+        );
+    }
+
+    #[test]
+    fn another_console_command_cancels_a_pending_whitelist_add() {
+        let (mut runtime, sent) = running_runtime_with_refusal("Ghost");
+        runtime
+            .request_whitelist_add("Ghost")
+            .expect("command sent");
+        runtime.send("list");
+        // The reply to the other command must not be read as Ghost's answer.
+        runtime
+            .shared
+            .ingest("[12:00:05] [Server thread/INFO]: Player is already whitelisted");
+        runtime.refresh();
+        assert_eq!(runtime.cache.refused.len(), 1);
+        assert!(runtime.cache.refused[0].error.is_some());
+        assert!(runtime.cache.whitelisted.is_empty());
+        assert!(runtime.cache.whitelist_add.is_none());
+        assert!(String::from_utf8(sent.lock().unwrap().clone())
+            .unwrap()
+            .contains("list\n"));
+    }
+
+    #[test]
+    fn a_refusal_rechecks_the_whitelist_file_before_recording() {
+        let dir =
+            std::env::temp_dir().join(format!("crafthost-refusal-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("whitelist.json"),
+            r#"[{"uuid":"6e2001c6-ae2c-4cb9-8508-bd7813fd3b72","name":"dotMonkey"}]"#,
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let runtime = Runtime::new(&ctx);
+        runtime.shared.lock().started_with = Some(ServerConfig::new("sync", dir.clone()));
+        runtime.shared.ingest(VANILLA_REFUSAL);
+        assert!(
+            runtime.shared.lock().refused.is_empty(),
+            "a player added by hand while the server runs must not appear refused"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_cannot_confirm_a_whitelist_add() {
+        let (mut runtime, _sent) = running_runtime_with_refusal("Alex");
+        runtime.request_whitelist_add("Alex").expect("command sent");
+        runtime
+            .shared
+            .ingest("[12:00:05] [Server thread/INFO]: <Alex> Added Alex to the whitelist");
+        runtime.refresh();
+        assert_eq!(runtime.cache.refused.len(), 1);
+        assert!(runtime.cache.whitelisted.is_empty());
+        assert_eq!(runtime.cache.whitelist_add.as_deref(), Some("Alex"));
+    }
+
+    #[test]
+    fn an_unanswered_whitelist_add_expires_with_a_clear_error() {
+        let (mut runtime, _sent) = running_runtime_with_refusal("Alex");
+        runtime.request_whitelist_add("Alex").expect("command sent");
+        runtime.shared.lock().whitelist_add.as_mut().unwrap().since =
+            Instant::now() - WHITELIST_ADD_TIMEOUT;
+        runtime.refresh();
+        assert!(runtime.cache.whitelist_add.is_none());
+        assert_eq!(runtime.cache.refused.len(), 1);
+        assert!(runtime.cache.refused[0]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("did not answer"));
     }
 
     #[test]

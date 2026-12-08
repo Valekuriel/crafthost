@@ -1,18 +1,63 @@
 use egui::RichText;
 
 use crate::app::App;
-use crate::runtime::one_token_player_name;
+use crate::runtime::{targetable_player_name, Status};
 use crate::theme;
+
+enum PlayersAction {
+    Command(String),
+    WhitelistAdd(String),
+}
+
+fn action_button(label: &str, color: egui::Color32) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(label).size(11.5).color(color))
+        .fill(egui::Color32::TRANSPARENT)
+        .corner_radius(5)
+}
+
+fn attempts_label(attempts: u32) -> String {
+    if attempts == 1 {
+        "1 attempt".to_string()
+    } else {
+        format!("{attempts} attempts")
+    }
+}
 
 impl App {
     pub fn players_tab(&mut self, ui: &mut egui::Ui, id: &str) {
-        let (players, status) = {
-            let runtime = self.runtime(id);
+        // A duplicate config for an already-running folder has no process of
+        // its own; show and command the runtime that owns the folder.
+        let runtime_id = self.players_runtime_id(id);
+        let (players, status, refused, whitelisted, adding) = {
+            let runtime = self.runtime(&runtime_id);
             runtime.refresh();
-            (runtime.cache.players.clone(), runtime.cache.status)
+            (
+                runtime.cache.players.clone(),
+                runtime.cache.status,
+                runtime.cache.refused.clone(),
+                runtime.cache.whitelisted.clone(),
+                runtime.cache.whitelist_add.clone(),
+            )
         };
+        // A refused player can still be let in another way (OP, or the
+        // whitelist turned off). Never label a name "not on the server" while
+        // it is online; the stored row returns if the player leaves.
+        let refused: Vec<_> = refused
+            .into_iter()
+            .filter(|entry| {
+                !players
+                    .iter()
+                    .any(|player| player.name.eq_ignore_ascii_case(&entry.name))
+            })
+            .collect();
+        // The add has a runtime-owned deadline; keep repainting so it can
+        // expire even when the server is silent.
+        if adding.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(1));
+        }
 
-        let mut command: Option<String> = None;
+        let mut action: Option<PlayersAction> = None;
         let mut moderation_name = self
             .server_ui
             .get(id)
@@ -33,7 +78,7 @@ impl App {
                     )
                     .clicked()
                 {
-                    command = Some("list".to_string());
+                    action = Some(PlayersAction::Command("list".to_string()));
                 }
             });
         });
@@ -63,40 +108,30 @@ impl App {
                         }
                         ui.end_row();
                         for player in &players {
-                            let actionable = one_token_player_name(&player.name);
-                            let hint = "This log line is not a single player name; use Player moderation below.";
+                            let actionable = targetable_player_name(&player.name);
+                            let hint = "This name cannot be sent as one player command.";
                             ui.label(RichText::new(&player.name).size(13.0).color(theme::TEXT));
                             ui.label(
                                 RichText::new(&player.joined).size(12.0).color(theme::MUTED),
                             );
                             ui.horizontal(|ui| {
                                 if ui
-                                    .add_enabled(
-                                        actionable,
-                                        egui::Button::new(
-                                            RichText::new("Op").size(11.5).color(theme::MUTED),
-                                        )
-                                        .fill(egui::Color32::TRANSPARENT)
-                                        .corner_radius(5),
-                                    )
+                                    .add_enabled(actionable, action_button("Op", theme::MUTED))
                                     .on_disabled_hover_text(hint)
                                     .clicked()
                                 {
-                                    command = Some(format!("op {}", player.name));
+                                    action =
+                                        Some(PlayersAction::Command(format!("op {}", player.name)));
                                 }
                                 if ui
-                                    .add_enabled(
-                                        actionable,
-                                        egui::Button::new(
-                                            RichText::new("Kick").size(11.5).color(theme::RED),
-                                        )
-                                        .fill(egui::Color32::TRANSPARENT)
-                                        .corner_radius(5),
-                                    )
+                                    .add_enabled(actionable, action_button("Kick", theme::RED))
                                     .on_disabled_hover_text(hint)
                                     .clicked()
                                 {
-                                    command = Some(format!("kick {}", player.name));
+                                    action = Some(PlayersAction::Command(format!(
+                                        "kick {}",
+                                        player.name
+                                    )));
                                 }
                             });
                             ui.end_row();
@@ -104,6 +139,139 @@ impl App {
                     });
             }
         });
+
+        if !refused.is_empty() {
+            ui.add_space(10.0);
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Refused joins").size(13.0).strong());
+                    theme::chip(ui, &refused.len().to_string(), theme::AMBER);
+                    ui.label(
+                        RichText::new("not on the server")
+                            .size(10.5)
+                            .color(theme::MUTED),
+                    );
+                    if let Some(name) = &adding {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("Adding {name}…"))
+                                    .size(10.5)
+                                    .color(theme::MUTED),
+                            );
+                        });
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "The server's own whitelist refused these joins. Nothing is whitelisted \
+                         automatically.",
+                    )
+                    .size(10.5)
+                    .color(theme::MUTED),
+                );
+                ui.add_space(4.0);
+                egui::Grid::new("refused_joins_grid")
+                    .num_columns(4)
+                    .spacing([24.0, 8.0])
+                    .show(ui, |ui| {
+                        for header in ["Player", "Tried", "Attempts", "Actions"] {
+                            ui.label(
+                                RichText::new(header)
+                                    .size(11.0)
+                                    .color(theme::MUTED)
+                                    .strong(),
+                            );
+                        }
+                        ui.end_row();
+                        for entry in &refused {
+                            let actionable = targetable_player_name(&entry.name);
+                            let running = status == Status::Running;
+                            let can_whitelist = actionable && running && adding.is_none();
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&entry.name).size(13.0).color(theme::TEXT));
+                                if let Some(error) = &entry.error {
+                                    ui.label(RichText::new(error).size(10.5).color(theme::RED));
+                                }
+                            });
+                            let mut hover = entry.reason.clone();
+                            if let Some(uuid) = &entry.uuid {
+                                hover.push_str(&format!("\nUUID: {uuid}"));
+                            }
+                            ui.label(RichText::new(&entry.at).size(12.0).color(theme::MUTED))
+                                .on_hover_text(hover);
+                            ui.label(
+                                RichText::new(attempts_label(entry.attempts))
+                                    .size(12.0)
+                                    .color(theme::MUTED),
+                            );
+                            ui.horizontal(|ui| {
+                                let whitelist_hint = if !actionable {
+                                    "This name cannot be sent as one player command."
+                                } else if !running {
+                                    "Start the server before changing players."
+                                } else {
+                                    "Wait for the previous whitelist add to finish."
+                                };
+                                let mut response = ui.add_enabled(
+                                    can_whitelist,
+                                    action_button("Whitelist", theme::ACCENT),
+                                );
+                                if !can_whitelist {
+                                    response = response.on_disabled_hover_text(whitelist_hint);
+                                }
+                                if response.clicked() {
+                                    action = Some(PlayersAction::WhitelistAdd(entry.name.clone()));
+                                }
+                                let can_op = actionable && running;
+                                let mut response =
+                                    ui.add_enabled(can_op, action_button("OP", theme::MUTED));
+                                if !can_op {
+                                    response = response.on_disabled_hover_text(if !actionable {
+                                        "This name cannot be sent as one player command."
+                                    } else {
+                                        "Start the server before changing players."
+                                    });
+                                }
+                                if response.clicked() {
+                                    action =
+                                        Some(PlayersAction::Command(format!("op {}", entry.name)));
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+                ui.label(
+                    RichText::new(
+                        "Whitelisting here adds only that name; it never turns the whitelist on.",
+                    )
+                    .size(10.5)
+                    .color(theme::MUTED),
+                );
+            });
+        }
+
+        if !whitelisted.is_empty() {
+            ui.add_space(10.0);
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Whitelisted").size(13.0).strong());
+                    theme::chip(ui, &whitelisted.len().to_string(), theme::ACCENT);
+                    ui.label(
+                        RichText::new("on the server's whitelist")
+                            .size(10.5)
+                            .color(theme::MUTED),
+                    );
+                });
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    for name in &whitelisted {
+                        theme::chip(ui, name, theme::MUTED);
+                    }
+                });
+            });
+        }
 
         ui.add_space(10.0);
         theme::card().show(ui, |ui| {
@@ -121,15 +289,17 @@ impl App {
             let name = moderation_name.trim();
             // Minecraft names are one token. Do not build a command from a
             // multi-word value that the server would parse as extra arguments.
-            let one_name = one_token_player_name(name);
-            let online = status == crate::runtime::Status::Running;
+            let one_name = targetable_player_name(name);
+            let online = status == Status::Running;
             let enabled = online && one_name;
-            let hint = match status {
-                crate::runtime::Status::Starting | crate::runtime::Status::Stopping => {
-                    "Wait until the server is Running."
+            let hint = if !one_name {
+                "That name cannot be sent as one player command."
+            } else {
+                match status {
+                    Status::Starting | Status::Stopping => "Wait until the server is Running.",
+                    Status::Running => "Enter one player name first.",
+                    _ => "Start the server before changing players.",
                 }
-                crate::runtime::Status::Running => "Enter one player name first.",
-                _ => "Start the server before changing players.",
             };
             ui.horizontal(|ui| {
                 for (label, verb, danger) in [
@@ -148,7 +318,8 @@ impl App {
                             .corner_radius(6),
                     );
                     if response.on_disabled_hover_text(hint).clicked() {
-                        command = Some(format!("{verb} {name}"));
+                        action =
+                            Some(PlayersAction::Command(format!("{verb} {name}")));
                     }
                 }
             });
@@ -166,8 +337,11 @@ impl App {
         if let Some(state) = self.server_ui.get_mut(id) {
             state.moderation_name = moderation_name;
         }
-        if let Some(command) = command {
-            self.send_command(id, &command);
+        if let Some(action) = action {
+            match action {
+                PlayersAction::Command(command) => self.send_players_command(id, &command),
+                PlayersAction::WhitelistAdd(name) => self.whitelist_refused_player(id, &name),
+            }
         }
     }
 }

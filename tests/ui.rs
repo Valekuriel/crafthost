@@ -15352,3 +15352,296 @@ fn server_settings_do_not_show_app_update_controls() {
     harness.get_by_label("Check for updates");
     harness.get_by_label("Skip this version");
 }
+
+const REFUSED_JOIN_LINE: &str = "[12:00:04] [Server thread/INFO]: Disconnecting com.mojang.authlib.GameProfile@57dff0eb[id=6e2001c6-ae2c-4cb9-8508-bd7813fd3b72,name=Alex,properties={},legacy=false] (/192.168.1.13:50343): You are not white-listed on this server!";
+
+#[test]
+fn refused_whitelist_joins_can_be_opped_and_whitelisted_from_the_players_tab() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "refused-whitelist";
+    let dir = server_dir(id);
+    let properties_before = fs::read(dir.join("server.properties")).unwrap();
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Whitelist Server", &dir)]);
+    let shared = app.runtime(id).shared.clone();
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+    }
+    // The server writes the attempt and then its own lost-connection echo.
+    shared.ingest(REFUSED_JOIN_LINE);
+    shared.ingest(
+        "[12:00:04] [Server thread/INFO]: com.mojang.authlib.GameProfile@57dff0eb[id=6e2001c6-ae2c-4cb9-8508-bd7813fd3b72,name=Alex,properties={},legacy=false] (/192.168.1.13:50343) lost connection: You are not white-listed on this server!",
+    );
+    app.tab = Tab::Players;
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    assert!(
+        harness.query_by_label("Refused joins").is_some(),
+        "the refused join must have its own section"
+    );
+    assert!(harness.query_by_label("1 attempt").is_some());
+    assert!(
+        sent.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty(),
+        "showing a refused join must not whitelist or op anyone"
+    );
+
+    // A tab switch must not lose the session row.
+    harness.get_by_label("Console").click();
+    harness.run_steps(2);
+    harness.get_by_label("Players").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("1 attempt").is_some());
+
+    harness.get_by_label("OP").click();
+    harness.run_steps(2);
+    assert_eq!(
+        String::from_utf8(
+            sent.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+        )
+        .unwrap(),
+        "op Alex\n"
+    );
+
+    harness.get_by_label("Whitelist").click();
+    harness.run_steps(2);
+    assert_eq!(
+        String::from_utf8(
+            sent.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+        )
+        .unwrap(),
+        "op Alex\nwhitelist add Alex\n",
+        "the one-click action must use the console command path"
+    );
+
+    let shared = harness.state_mut().runtime(id).shared.clone();
+    shared.ingest("[12:00:10] [Server thread/INFO]: Added Alex to the whitelist");
+    harness.run_steps(2);
+
+    let cache = &harness.state().runtimes.get(id).unwrap().cache;
+    assert!(cache.refused.is_empty(), "the refused row must move away");
+    assert_eq!(cache.whitelisted, vec!["Alex".to_string()]);
+    assert!(cache.players.is_empty(), "a refused player is not online");
+    assert!(harness.query_by_label("Refused joins").is_none());
+    assert!(harness.query_by_label("Whitelisted").is_some());
+    assert_eq!(
+        fs::read(dir.join("server.properties")).unwrap(),
+        properties_before,
+        "one-click whitelisting must not edit server.properties"
+    );
+}
+
+#[test]
+fn refused_joins_follow_the_runtime_that_owns_the_folder() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    // Two configs point at one folder; only the first config has the process.
+    let dir = server_dir("refused-duplicate");
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![
+            server_config("refused-duplicate-a", "Whitelist A", &dir),
+            server_config("refused-duplicate-b", "Whitelist B", &dir),
+        ],
+    );
+    let shared = app.runtime("refused-duplicate-a").shared.clone();
+    {
+        let runtime = app.runtime("refused-duplicate-a");
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+    }
+    shared.ingest(REFUSED_JOIN_LINE);
+    app.selected = Some("refused-duplicate-b".to_string());
+    app.tab = Tab::Players;
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    assert!(
+        harness.query_by_label("Refused joins").is_some(),
+        "the duplicate config must show the live runtime's refused joins"
+    );
+    harness.get_by_label("OP").click();
+    harness.run_steps(2);
+    assert_eq!(
+        String::from_utf8(
+            sent.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+        )
+        .unwrap(),
+        "op Alex\n",
+        "the OP action must reach the runtime that owns the folder"
+    );
+}
+
+#[test]
+fn a_refused_player_who_joins_is_not_shown_as_still_refused() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "refused-online";
+    let dir = server_dir(id);
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Refused Online", &dir)]);
+    let shared = app.runtime(id).shared.clone();
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(Arc::new(Mutex::new(Vec::new())))));
+    }
+    shared.ingest(REFUSED_JOIN_LINE);
+    app.tab = Tab::Players;
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Refused joins").is_some());
+
+    // The player is let in another way (for example an OP), so the refused
+    // row must not keep claiming they are not on the server.
+    let shared = harness.state_mut().runtime(id).shared.clone();
+    shared.ingest("[12:00:05] [Server thread/INFO]: Alex joined the game");
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Refused joins").is_none());
+    assert!(harness.query_by_label("Alex").is_some());
+    assert_eq!(
+        harness
+            .state()
+            .runtimes
+            .get(id)
+            .unwrap()
+            .cache
+            .refused
+            .len(),
+        1,
+        "the attempt is kept for when the player leaves"
+    );
+
+    shared.ingest("[12:00:10] [Server thread/INFO]: Alex left the game");
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("Refused joins").is_some(),
+        "once offline again the refused attempt is visible"
+    );
+}
+
+#[test]
+fn a_refused_target_selector_cannot_be_opped_from_the_players_tab() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "refused-selector";
+    let dir = server_dir(id);
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Refused Selector", &dir)]);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let shared = app.runtime(id).shared.clone();
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+    }
+    shared.ingest(&REFUSED_JOIN_LINE.replace("Alex", "@a"));
+    app.tab = Tab::Players;
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Refused joins").is_some());
+    assert!(harness.query_by_label("@a").is_some());
+    harness.get_by_label("OP").click();
+    harness.run_steps(2);
+    assert!(
+        sent.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty(),
+        "a selector must never reach the console as one clicked player"
+    );
+}
+
+#[test]
+fn a_rejected_whitelist_add_keeps_the_row_with_the_server_error() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "refused-error";
+    let dir = server_dir(id);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Refused Error", &dir)]);
+    let shared = app.runtime(id).shared.clone();
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent)));
+    }
+    shared.ingest(REFUSED_JOIN_LINE);
+    app.tab = Tab::Players;
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label("Whitelist").click();
+    harness.run_steps(2);
+
+    let shared = harness.state_mut().runtime(id).shared.clone();
+    shared.ingest("[12:00:10] [Server thread/INFO]: That player does not exist");
+    harness.run_steps(2);
+
+    let cache = &harness.state().runtimes.get(id).unwrap().cache;
+    assert_eq!(cache.refused.len(), 1, "a failed add must keep the row");
+    assert_eq!(
+        cache.refused[0].error.as_deref(),
+        Some("That player does not exist")
+    );
+    assert!(cache.whitelisted.is_empty());
+    assert!(harness.query_by_label("Refused joins").is_some());
+    assert!(
+        harness
+            .query_by_label("That player does not exist")
+            .is_some(),
+        "the server's own error must be visible on the row"
+    );
+}
+
+#[test]
+fn deleting_a_server_forgets_its_refused_joins() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "refused-delete";
+    let dir = server_dir(id);
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Refused Delete", &dir)]);
+    let shared = app.runtime(id).shared.clone();
+    shared.ingest(REFUSED_JOIN_LINE);
+    assert_eq!(
+        shared.lock().refused.len(),
+        1,
+        "the fixture must start with a refused join"
+    );
+
+    app.delete_server(id, true).expect("soft delete");
+    assert!(
+        app.runtimes.get(id).is_none(),
+        "deleting the server must drop its session-only refused joins"
+    );
+}

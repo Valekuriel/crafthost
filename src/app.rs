@@ -1207,7 +1207,12 @@ impl App {
         ui.props = props;
         ui.props_loaded = true;
         ui.port = port;
-        self.runtime(id);
+        // Session state starts from the server's own whitelist file, not from
+        // a second copy in config.json.
+        let runtime = self.runtime(id);
+        if let Some(whitelisted) = minecraft::whitelist_names(&cfg.dir) {
+            runtime.observe_whitelist(whitelisted);
+        }
     }
 
     /// Opens a raw Pro config file in the existing Files editor. The editor
@@ -2832,6 +2837,40 @@ impl App {
             return;
         };
         runtime.send(command);
+    }
+
+    /// Sends a Players-tab command to the runtime that owns the folder. Configs
+    /// can share a directory, and the one selected in the sidebar may not be
+    /// the one running the JVM.
+    pub(crate) fn send_players_command(&mut self, id: &str, command: &str) {
+        let runtime_id = self.runtime_id_for_live_server(id);
+        if let Some(runtime) = self.runtimes.get(&runtime_id) {
+            runtime.send(command);
+        }
+    }
+
+    /// The runtime whose session data the Players tab must show. A duplicate
+    /// config for an already-running folder has no process and no players of
+    /// its own.
+    pub(crate) fn players_runtime_id(&self, id: &str) -> String {
+        self.runtime_id_for_live_server(id)
+    }
+
+    /// Adds one refused player through the live server's own console. The
+    /// runtime reads the server's reply and either moves the row to the
+    /// whitelist list or keeps it with the server's error. This never edits
+    /// whitelist.json directly and never enables the whitelist.
+    pub(crate) fn whitelist_refused_player(&mut self, id: &str, name: &str) {
+        let runtime_id = self.runtime_id_for_live_server(id);
+        let result = self
+            .runtimes
+            .get(&runtime_id)
+            .map(|runtime| runtime.request_whitelist_add(name));
+        match result {
+            Some(Ok(())) => {}
+            Some(Err(error)) => self.toast(error, true),
+            None => self.toast("No running server accepted that command.", true),
+        }
     }
 
     /// Saves server.properties and keeps the whitelist change in sync with a
@@ -7317,7 +7356,11 @@ impl App {
         match self.tab {
             Tab::Console => self.console_tab(ui, &id),
             Tab::Settings => self.settings_tab(ui, &id),
-            Tab::Players => self.players_tab(ui, &id),
+            Tab::Players => {
+                // Refused joins and the whitelist can grow past the window;
+                // keep every card reachable without changing short tabs.
+                egui::ScrollArea::vertical().show(ui, |ui| self.players_tab(ui, &id));
+            }
             Tab::Files => self.files_tab(ui, &id),
             Tab::Backups => self.backups_tab(ui, &id),
         }
