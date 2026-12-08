@@ -324,8 +324,16 @@ pub enum JoinSource {
 
 #[derive(Debug)]
 pub enum ProvisionEvent {
-    Progress { fraction: f32, step: String },
-    Ready(Box<client_provision::Provisioned>),
+    Progress {
+        fraction: f32,
+        step: String,
+    },
+    /// The instance folder travels with the finished download so the launch
+    /// uses the exact folder provisioning wrote, not a second path resolution.
+    Ready {
+        provisioned: Box<client_provision::Provisioned>,
+        dir: PathBuf,
+    },
     Failed(String),
 }
 
@@ -4907,11 +4915,24 @@ impl App {
                 return;
             }
         };
-        // The ready marker was written after a verified download, but the jar
-        // can be damaged afterwards. Refuse to start it and point at the
-        // delete action instead of failing with a JVM error later.
-        let ready = client_provision::read_ready(&dir);
-        if ready.is_some() && !client_provision::client_jar_valid(&dir) {
+        // The ready marker was written after a verified download, but files
+        // can disappear or be damaged afterwards. Report the exact missing
+        // file instead of starting a JVM that would fail with a
+        // ClassNotFoundException, and point at the delete action.
+        let ready = match client_provision::ready_state(&dir) {
+            client_provision::ReadyState::Ready(provisioned) => Some(provisioned),
+            client_provision::ReadyState::Incomplete(error) => {
+                self.join.error = Some(format!(
+                    "Crafthost's Minecraft {version} install is incomplete: {error}. Delete the downloaded client in this dialog, then test join again to download it."
+                ));
+                return;
+            }
+            client_provision::ReadyState::NotProvisioned => None,
+        };
+        if ready
+            .as_ref()
+            .is_some_and(|provisioned| !provisioned.client_jar_valid(&dir))
+        {
             self.join.error = Some(format!(
                 "Crafthost's Minecraft {version} client jar is damaged and cannot be opened. Delete the downloaded client in this dialog, then test join again to download it."
             ));
@@ -4959,8 +4980,9 @@ impl App {
                     step: step.to_string(),
                 });
             };
+            let ready_dir = dir_owned.clone();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                client_provision::provision(
+                client_provision::provision_into(
                     &version_owned,
                     version_url.as_deref(),
                     &dir_owned,
@@ -4973,7 +4995,10 @@ impl App {
             });
             match outcome {
                 Ok(provisioned) => {
-                    let _ = tx.send(ProvisionEvent::Ready(Box::new(provisioned)));
+                    let _ = tx.send(ProvisionEvent::Ready {
+                        provisioned: Box::new(provisioned),
+                        dir: ready_dir,
+                    });
                 }
                 Err(error) => {
                     let _ = tx.send(ProvisionEvent::Failed(error));
@@ -4997,7 +5022,8 @@ impl App {
 
     pub fn poll_join_job(&mut self) {
         let mut progress = None;
-        let mut finished: Option<Result<Box<client_provision::Provisioned>, String>> = None;
+        let mut finished: Option<Result<(Box<client_provision::Provisioned>, PathBuf), String>> =
+            None;
         let mut disconnected = false;
         if let Some(receiver) = &self.join.job.receiver {
             loop {
@@ -5005,7 +5031,9 @@ impl App {
                     Ok(ProvisionEvent::Progress { fraction, step }) => {
                         progress = Some((fraction, step));
                     }
-                    Ok(ProvisionEvent::Ready(provisioned)) => finished = Some(Ok(provisioned)),
+                    Ok(ProvisionEvent::Ready { provisioned, dir }) => {
+                        finished = Some(Ok((provisioned, dir)))
+                    }
                     Ok(ProvisionEvent::Failed(error)) => finished = Some(Err(error)),
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -5024,7 +5052,7 @@ impl App {
             self.join.job.receiver = None;
             let launch_when_ready = self.join.job.launch_when_ready;
             match outcome {
-                Ok(provisioned) => {
+                Ok((provisioned, dir)) => {
                     self.join.job.fraction = 1.0;
                     self.join.job.step = "Test client ready".to_string();
                     self.join.job.error = None;
@@ -5039,12 +5067,7 @@ impl App {
                         if let Some(id) = self.join.server.clone() {
                             if let Some(cfg) = self.join_server_config(&id) {
                                 if let Some(address) = self.join_address(&id) {
-                                    let root = client_provision::client_root();
-                                    if let Ok(dir) =
-                                        client_provision::version_dir(&root, &provisioned.version)
-                                    {
-                                        self.launch_provisioned(&cfg, &address, *provisioned, &dir);
-                                    }
+                                    self.launch_provisioned(&cfg, &address, *provisioned, &dir);
                                 }
                             }
                         }
@@ -5087,12 +5110,20 @@ impl App {
             ));
             return;
         };
-        let plan = provisioned.launch_plan(
+        let plan = match provisioned.launch_plan(
             dir,
             Path::new(&java),
             address,
             client_provision::PLAYER_NAME,
-        );
+        ) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.join.pending = false;
+                self.join.error = Some(error.clone());
+                self.toast(error, true);
+                return;
+            }
+        };
         match (self.join_child_opener)(&plan, dir) {
             Ok((child, log)) => {
                 self.join.pending = false;

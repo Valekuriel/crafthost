@@ -12594,6 +12594,8 @@ fn a_downloaded_test_client_can_be_deleted_from_the_join_dialog() {
         r#"{"version":"1.21.4","main_class":"Main","classpath":[],"asset_index":"17","java_major":21,"has_natives":false}"#,
     )
     .unwrap();
+    fs::create_dir_all(version_dir.join("assets/indexes")).unwrap();
+    fs::write(version_dir.join("assets/indexes/17.json"), b"{}").unwrap();
 
     let ctx = egui::Context::default();
     let mut app = make_app(
@@ -12705,6 +12707,8 @@ fn test_join_refuses_a_damaged_client_jar_instead_of_launching() {
         r#"{"version":"1.21.4","main_class":"Main","classpath":[],"asset_index":"17","java_major":21,"has_natives":false}"#,
     )
     .unwrap();
+    fs::create_dir_all(version_dir.join("assets/indexes")).unwrap();
+    fs::write(version_dir.join("assets/indexes/17.json"), b"{}").unwrap();
 
     let ctx = egui::Context::default();
     let mut app = make_app(
@@ -12743,6 +12747,157 @@ fn test_join_refuses_a_damaged_client_jar_instead_of_launching() {
     assert!(
         harness.query_by_label("Delete downloaded client").is_some(),
         "the dialog must offer the recovery action it names"
+    );
+}
+
+#[test]
+fn test_join_reports_a_missing_client_jar_before_starting_the_jvm() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("join-missing-client");
+    let mut props = Properties::load(&dir);
+    props.set("server-port", "25565");
+    props.set("online-mode", "false");
+    props.save(&dir).unwrap();
+    fs::write(dir.join("server.jar"), b"test server").unwrap();
+
+    // A marker from a previously ready install remains, but its client jar
+    // was deleted. The app must name the missing file instead of launching.
+    let version_dir = crafthost::model::data_dir()
+        .join("test-clients")
+        .join("1.21.4");
+    let _ = fs::remove_dir_all(&version_dir);
+    fs::create_dir_all(&version_dir).unwrap();
+    fs::write(
+        version_dir.join("ready.json"),
+        r#"{"version":"1.21.4","main_class":"Main","classpath":[],"asset_index":"17","java_major":21,"has_natives":false}"#,
+    )
+    .unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("join-missing-client", "Missing", &dir)],
+    );
+    let runtime = app.runtime("join-missing-client");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    app.join_versions_cache
+        .insert(ServerFlavor::Vanilla, vec!["1.21.4".to_string()]);
+    let launched = Arc::new(Mutex::new(0usize));
+    let recorded = launched.clone();
+    app.join_child_opener = Arc::new(move |_plan, dir| {
+        *recorded.lock().unwrap() += 1;
+        let child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
+            .args(if cfg!(windows) {
+                &["/C", "exit", "0"][..]
+            } else {
+                &[][..]
+            })
+            .spawn()
+            .unwrap();
+        Ok((child, dir.join("client.log")))
+    });
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    harness.get_by_label("Test join now").click();
+    harness.run_steps(2);
+    assert_eq!(
+        *launched.lock().unwrap(),
+        0,
+        "a missing client jar must never be launched"
+    );
+    let error = harness.state().join.error.clone().unwrap_or_default();
+    assert!(
+        error.contains("client jar missing"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        harness.query_by_label("Delete downloaded client").is_some(),
+        "the dialog must offer the recovery action it names"
+    );
+}
+
+#[test]
+fn a_finished_download_launches_from_the_folder_in_its_event() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("join-ready-dir");
+    let mut props = Properties::load(&dir);
+    props.set("server-port", "25565");
+    props.set("online-mode", "false");
+    props.save(&dir).unwrap();
+    fs::write(dir.join("server.jar"), b"test server").unwrap();
+
+    let expected = crafthost::model::data_dir()
+        .join("test-clients")
+        .join("1.21.4-custom-folder");
+    let _ = fs::remove_dir_all(&expected);
+    fs::create_dir_all(expected.join("assets/indexes")).unwrap();
+    write_pro_server_jar(&expected.join("client.jar"));
+    fs::write(expected.join("assets/indexes/17.json"), b"{}").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut server = server_config("join-ready-dir", "Ready", &dir);
+    server.java_path = std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let mut app = make_app(&ctx, vec![server]);
+    let runtime = app.runtime("join-ready-dir");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    app.java_auto_download = false;
+    app.join_versions_cache
+        .insert(ServerFlavor::Vanilla, vec!["1.21.4".to_string()]);
+    let seen = Arc::new(Mutex::new(None::<PathBuf>));
+    let recorded = seen.clone();
+    app.join_child_opener = Arc::new(move |_plan, dir| {
+        *recorded.lock().unwrap() = Some(dir.to_path_buf());
+        let child = if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/C", "exit", "0"])
+                .spawn()
+        } else {
+            std::process::Command::new("true").spawn()
+        }
+        .unwrap();
+        Ok((child, dir.join("client.log")))
+    });
+
+    app.open_join("join-ready-dir");
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.join.job = ProvisionJob {
+        running: true,
+        version: "1.21.4".to_string(),
+        step: "Test client ready".to_string(),
+        fraction: 1.0,
+        error: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+        receiver: Some(rx),
+        launch_when_ready: true,
+    };
+    let mut harness = harness(app);
+    harness.run_steps(1);
+    tx.send(ProvisionEvent::Ready {
+        provisioned: Box::new(Provisioned {
+            version: "1.21.4".to_string(),
+            main_class: "net.minecraft.client.main.Main".to_string(),
+            classpath: Vec::new(),
+            client_jar: "client.jar".to_string(),
+            asset_index: "17".to_string(),
+            java_major: 21,
+            has_natives: false,
+        }),
+        dir: expected.clone(),
+    })
+    .unwrap();
+    harness.run_steps(3);
+    assert_eq!(
+        seen.lock().unwrap().clone(),
+        Some(expected),
+        "the opener must receive the folder carried by the Ready event"
     );
 }
 
@@ -12801,14 +12956,18 @@ fn closing_the_join_dialog_does_not_launch_a_finished_download() {
         !harness.state().join.job.launch_when_ready,
         "a cancel must clear the pending launch"
     );
-    tx.send(ProvisionEvent::Ready(Box::new(Provisioned {
-        version: "1.21.4".to_string(),
-        main_class: "net.minecraft.client.main.Main".to_string(),
-        classpath: Vec::new(),
-        asset_index: "17".to_string(),
-        java_major: 21,
-        has_natives: false,
-    })))
+    tx.send(ProvisionEvent::Ready {
+        provisioned: Box::new(Provisioned {
+            version: "1.21.4".to_string(),
+            main_class: "net.minecraft.client.main.Main".to_string(),
+            classpath: Vec::new(),
+            client_jar: "client.jar".to_string(),
+            asset_index: "17".to_string(),
+            java_major: 21,
+            has_natives: false,
+        }),
+        dir: PathBuf::from("unused"),
+    })
     .unwrap();
     harness.run_steps(3);
     assert_eq!(

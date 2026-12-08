@@ -6,8 +6,8 @@
 //! launch arguments for an offline test player. Nothing here reads or writes
 //! the official launcher's `.minecraft` tree.
 //!
-//! Network work is explicit: `provision` is the only downloading entry point,
-//! and every file is reused when its recorded size already matches.
+//! Network work is explicit: `provision_into` is the only downloading entry
+//! point, and every file is reused when its recorded size already matches.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -25,6 +25,7 @@ use crate::model;
 pub const CLIENT_ROOT_ENV: &str = "CRAFTHOST_CLIENT_ROOT";
 pub const PLAYER_NAME: &str = "CrafthostTest";
 const ASSET_BASE: &str = "https://resources.download.minecraft.net";
+const DEFAULT_CLIENT_JAR: &str = "client.jar";
 
 /// One download per version folder at a time. Cancelling a job only signals
 /// its worker; until that worker stops, a second job must not write the same
@@ -91,6 +92,21 @@ pub fn client_root() -> PathBuf {
     model::data_dir().join("test-clients")
 }
 
+/// A version id or a legacy `jar` name is a single path segment, never a path.
+fn safe_version_token(value: &str) -> bool {
+    if value.is_empty() || value == "." || value == ".." {
+        return false;
+    }
+    if value.contains('/') || value.contains('\\') || value.contains(':') {
+        return false;
+    }
+    let path = Path::new(value);
+    !path.is_absolute()
+        && path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+}
+
 /// Resolves `<root>/<version>`, refusing anything that could escape `root`.
 /// Minecraft version ids are simple tokens, so separators, drive prefixes and
 /// dot segments are always an error rather than something to sanitise.
@@ -99,20 +115,7 @@ pub fn version_dir(root: &Path, version: &str) -> Result<PathBuf, String> {
     if version.is_empty() {
         return Err("Choose a Minecraft version first.".to_string());
     }
-    if version == "." || version == ".." {
-        return Err(format!("'{version}' is not a usable Minecraft version."));
-    }
-    if version.contains('/') || version.contains('\\') || version.contains(':') {
-        return Err(format!(
-            "'{version}' is not a usable Minecraft version folder."
-        ));
-    }
-    let path = Path::new(version);
-    if path.is_absolute()
-        || path
-            .components()
-            .any(|component| !matches!(component, Component::Normal(_)))
-    {
+    if !safe_version_token(version) {
         return Err(format!(
             "'{version}' is not a usable Minecraft version folder."
         ));
@@ -120,12 +123,33 @@ pub fn version_dir(root: &Path, version: &str) -> Result<PathBuf, String> {
     Ok(root.join(version))
 }
 
+fn default_client_jar() -> String {
+    DEFAULT_CLIENT_JAR.to_string()
+}
+
+fn client_jar_file(dir: &Path, name: &str) -> PathBuf {
+    dir.join(name)
+}
+
+fn asset_index_file(dir: &Path, id: &str) -> PathBuf {
+    dir.join("assets")
+        .join("indexes")
+        .join(format!("{id}.json"))
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Provisioned {
     pub version: String,
     pub main_class: String,
-    /// Paths relative to the version folder, in classpath order.
+    /// Library paths relative to the version folder, in classpath order. The
+    /// client jar is added by `launch_plan`, so older ready markers that
+    /// already list it stay usable.
     pub classpath: Vec<String>,
+    /// File name of the downloaded client jar. Old version metadata can name a
+    /// jar different from the version id; ready markers written before this
+    /// field existed fall back to `client.jar`.
+    #[serde(default = "default_client_jar")]
+    pub client_jar: String,
     pub asset_index: String,
     pub java_major: u32,
     pub has_natives: bool,
@@ -136,9 +160,78 @@ impl Provisioned {
         dir.join("ready.json")
     }
 
+    pub fn client_jar_path(&self, dir: &Path) -> PathBuf {
+        client_jar_file(dir, &self.client_jar)
+    }
+
+    pub fn client_jar_valid(&self, dir: &Path) -> bool {
+        jar_is_valid(&self.client_jar_path(dir))
+    }
+
+    fn asset_index_path(&self, dir: &Path) -> PathBuf {
+        asset_index_file(dir, &self.asset_index)
+    }
+
+    /// Every file the JVM reads from this instance. This is the one list used
+    /// before writing the ready marker, before reuse, and before launch.
+    fn required_files(&self, dir: &Path) -> Vec<(&'static str, PathBuf)> {
+        let mut files = Vec::with_capacity(self.classpath.len() + 2);
+        files.push(("client jar", self.client_jar_path(dir)));
+        files.extend(
+            self.classpath
+                .iter()
+                .map(|entry| ("library", dir.join(entry))),
+        );
+        files.push(("asset index", self.asset_index_path(dir)));
+        files
+    }
+
+    fn missing_required_file(&self, dir: &Path) -> Option<String> {
+        if let Some((kind, path)) = self
+            .required_files(dir)
+            .into_iter()
+            .find(|(_, path)| !path.is_file())
+        {
+            return Some(format!("{kind} missing: {}", path.display()));
+        }
+        if self.has_natives && !dir.join("natives").is_dir() {
+            return Some(format!(
+                "natives missing: {}",
+                dir.join("natives").display()
+            ));
+        }
+        None
+    }
+
+    /// The complete classpath in launch order: the version jar first, then
+    /// every library the version metadata listed for this platform.
+    fn classpath_files(&self, dir: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::with_capacity(self.classpath.len() + 1);
+        files.push(self.client_jar_path(dir));
+        files.extend(self.classpath.iter().map(|entry| dir.join(entry)));
+        files
+    }
+
     /// The launch plan this instance describes. Java is supplied by the app so
-    /// a server's already-verified runtime can be reused.
-    pub fn launch_plan(&self, dir: &Path, java: &Path, address: &str, player: &str) -> LaunchPlan {
+    /// a server's already-verified runtime can be reused. Required files are
+    /// checked here so a missing client jar or library is a clear Crafthost
+    /// error instead of a JVM `ClassNotFoundException`.
+    pub fn launch_plan(
+        &self,
+        dir: &Path,
+        java: &Path,
+        address: &str,
+        player: &str,
+    ) -> Result<LaunchPlan, String> {
+        if let Some(missing) = self.missing_required_file(dir) {
+            return Err(missing);
+        }
+        if !self.client_jar_valid(dir) {
+            return Err(format!(
+                "client jar is damaged: {} is not a readable jar archive",
+                self.client_jar_path(dir).display()
+            ));
+        }
         let mut args = Vec::new();
         args.push("-Xms512M".to_string());
         args.push("-Xmx2G".to_string());
@@ -154,20 +247,7 @@ impl Provisioned {
             env!("CARGO_PKG_VERSION")
         ));
         args.push("-cp".to_string());
-        let mut classpath: Vec<PathBuf> =
-            self.classpath.iter().map(|entry| dir.join(entry)).collect();
-        classpath.push(dir.join("client.jar"));
-        args.push(
-            std::env::join_paths(classpath.iter())
-                .map(|joined| joined.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| {
-                    classpath
-                        .iter()
-                        .map(|path| path.to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                        .join(classpath_separator())
-                }),
-        );
+        args.push(join_classpath(&self.classpath_files(dir))?);
         args.push(self.main_class.clone());
         args.push("--username".to_string());
         args.push(player.to_string());
@@ -198,20 +278,22 @@ impl Provisioned {
             args.push("--port".to_string());
             args.push(port.to_string());
         }
-        LaunchPlan {
+        Ok(LaunchPlan {
             program: java.to_path_buf(),
             args,
             label: format!("Crafthost test client · {}", self.version),
-        }
+        })
     }
 }
 
-fn classpath_separator() -> &'static str {
-    if cfg!(windows) {
-        ";"
-    } else {
-        ":"
-    }
+/// One argument, joined with the platform separator. `Command` passes it to
+/// Java directly, so spaces in the data folder need no shell quoting; a path
+/// containing the separator itself is reported instead of producing a broken
+/// classpath.
+fn join_classpath(paths: &[PathBuf]) -> Result<String, String> {
+    std::env::join_paths(paths)
+        .map(|joined| joined.to_string_lossy().into_owned())
+        .map_err(|error| format!("could not build the client classpath: {error}"))
 }
 
 /// Crafthost's launch arguments target the modern client. Minecraft 1.6 is
@@ -263,11 +345,8 @@ pub fn cached_file(path: &Path, size: u64) -> bool {
     metadata.is_file() && (size == 0 || metadata.len() == size)
 }
 
-/// True when the instance's `client.jar` opens as a zip archive. A truncated
-/// download can keep the exact byte size Mojang advertised, so the size alone
-/// is not proof that the client can start.
-pub fn client_jar_valid(dir: &Path) -> bool {
-    let Ok(file) = fs::File::open(dir.join("client.jar")) else {
+fn jar_is_valid(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
         return false;
     };
     zip::ZipArchive::new(file)
@@ -275,6 +354,33 @@ pub fn client_jar_valid(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn read_marker(dir: &Path) -> Option<Provisioned> {
+    let text = fs::read_to_string(Provisioned::ready_path(dir)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The result of checking a ready marker. `Incomplete` keeps the install from
+/// looking ready while giving the owner the exact missing file to act on.
+#[derive(Debug)]
+pub enum ReadyState {
+    NotProvisioned,
+    Ready(Provisioned),
+    Incomplete(String),
+}
+
+pub fn ready_state(dir: &Path) -> ReadyState {
+    let Some(provisioned) = read_marker(dir) else {
+        return ReadyState::NotProvisioned;
+    };
+    match provisioned.missing_required_file(dir) {
+        Some(missing) => ReadyState::Incomplete(missing),
+        None => ReadyState::Ready(provisioned),
+    }
+}
+
+/// True only when the install is complete. Versions without a marker return
+/// immediately, so the picker does not stat libraries for the whole catalog;
+/// only the few versions actually downloaded pay the full check.
 pub fn is_ready(root: &Path, version: &str) -> bool {
     let Ok(dir) = version_dir(root, version) else {
         return false;
@@ -289,25 +395,21 @@ pub fn has_files(root: &Path, version: &str) -> bool {
     let Ok(dir) = version_dir(root, version) else {
         return false;
     };
-    [
-        "client.jar",
-        "assets",
-        "libraries",
-        "natives",
-        "game",
-        "ready.json",
-    ]
-    .iter()
-    .any(|name| dir.join(name).exists())
+    // Any content means a partial or damaged download the owner must be able to
+    // remove. This also catches an older release's nested version folder.
+    fs::read_dir(&dir)
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false)
 }
 
+/// Reads the marker only when every required file it names still exists. A
+/// deleted library or asset index turns a previously ready version back into
+/// not ready, so the marker cannot claim an install the JVM cannot use.
 pub fn read_ready(dir: &Path) -> Option<Provisioned> {
-    let text = fs::read_to_string(Provisioned::ready_path(dir)).ok()?;
-    let provisioned: Provisioned = serde_json::from_str(&text).ok()?;
-    if !dir.join("client.jar").is_file() {
-        return None;
+    match ready_state(dir) {
+        ReadyState::Ready(provisioned) => Some(provisioned),
+        ReadyState::NotProvisioned | ReadyState::Incomplete(_) => None,
     }
-    Some(provisioned)
 }
 
 /// Everything the referenced client version needs, as published by Mojang.
@@ -316,6 +418,7 @@ struct VersionMeta {
     asset_index: String,
     asset_index_url: Option<String>,
     client: Option<RemoteFile>,
+    client_jar: String,
     libraries: Vec<Library>,
     java_major: u32,
 }
@@ -326,6 +429,14 @@ struct VersionMetaJson {
     main_class: Option<String>,
     #[serde(rename = "assetIndex")]
     asset_index: Option<AssetIndexRef>,
+    /// Old version metadata names the client jar separately from the version
+    /// folder. The downloaded bytes are the same; only the local file name
+    /// differs.
+    #[serde(default)]
+    jar: Option<String>,
+    /// The pre-1.6 asset name. Modern metadata uses `assetIndex` instead.
+    #[serde(default)]
+    assets: Option<String>,
     #[serde(rename = "javaVersion")]
     java_version: Option<JavaVersion>,
     downloads: Option<ClientDownloads>,
@@ -467,9 +578,29 @@ fn native_classifier(natives: &HashMap<String, String>) -> Option<String> {
     Some(raw.replace("${arch}", arch))
 }
 
+/// The local name for the downloaded client jar. Vanilla metadata mostly uses
+/// `client.jar`; a legacy `jar` field selects the jar name the old launcher
+/// expects, and is kept as a single safe file name.
+fn client_jar_name(json: &VersionMetaJson) -> String {
+    let Some(jar) = json
+        .jar
+        .as_deref()
+        .map(str::trim)
+        .filter(|jar| safe_version_token(jar))
+    else {
+        return default_client_jar();
+    };
+    if jar.ends_with(".jar") {
+        jar.to_string()
+    } else {
+        format!("{jar}.jar")
+    }
+}
+
 /// Builds the downloadable plan from the version JSON. Kept pure so the rule
 /// handling can be tested without a network.
 fn plan_from_meta(json: &VersionMetaJson) -> VersionMeta {
+    let client_jar = client_jar_name(json);
     let mut libraries = Vec::new();
     for entry in &json.libraries {
         let allowed = rules_allow(&entry.rules);
@@ -528,6 +659,11 @@ fn plan_from_meta(json: &VersionMetaJson) -> VersionMeta {
             .asset_index
             .as_ref()
             .map(|index| index.id.clone())
+            .or_else(|| {
+                json.assets
+                    .clone()
+                    .filter(|assets| !assets.trim().is_empty())
+            })
             .unwrap_or_else(|| "legacy".to_string()),
         asset_index_url: json
             .asset_index
@@ -539,10 +675,11 @@ fn plan_from_meta(json: &VersionMetaJson) -> VersionMeta {
             .as_ref()
             .and_then(|downloads| downloads.client.as_ref())
             .map(|file| RemoteFile {
-                path: "client.jar".to_string(),
+                path: client_jar.clone(),
                 url: file.url.clone(),
                 size: file.size,
             }),
+        client_jar,
         libraries,
         java_major: json
             .java_version
@@ -615,23 +752,26 @@ struct AssetObjectJson {
     size: u64,
 }
 
-/// Downloads and installs one version into `root`. Every file is checked for
-/// an exact size first, so re-running after a cancel or a crash resumes without
-/// downloading the same content twice. The `ready.json` marker is written last,
-/// which makes `is_ready` a truthful answer.
-pub fn provision(
+/// Downloads and installs one version into the already-resolved instance
+/// folder. Every file is checked for an exact size first, so re-running after a
+/// cancel or a crash resumes without downloading the same content twice. The
+/// `ready.json` marker is removed while work is in progress and written last,
+/// only after every required file is present.
+pub fn provision_into(
     version: &str,
     version_url: Option<&str>,
-    root: &Path,
+    dir: &Path,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f32, &str),
 ) -> Result<Provisioned, String> {
-    let dir = version_dir(root, version)?;
-    let _slot = acquire_slot(&dir, cancel, progress)?;
-    fs::create_dir_all(&dir)
+    let _slot = acquire_slot(dir, cancel, progress)?;
+    fs::create_dir_all(dir)
         .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
     fs::create_dir_all(dir.join("game"))
         .map_err(|error| format!("could not create the game folder: {error}"))?;
+    // An old marker must not call this install ready while its files are being
+    // replaced. It is written again at the end only after validation.
+    let _ = fs::remove_file(Provisioned::ready_path(dir));
     progress(0.01, "Reading version metadata");
     let url = match version_url {
         Some(url) if !url.trim().is_empty() => url.to_string(),
@@ -641,11 +781,11 @@ pub fn provision(
     let meta = plan_from_meta(&json);
     check_cancel(cancel)?;
 
-    let client = meta
-        .client
-        .ok_or_else(|| format!("Minecraft {version} has no client download"))?;
+    let client = meta.client.clone().ok_or_else(|| {
+        format!("Minecraft {version} has no client jar download in its version metadata")
+    })?;
     progress(0.04, "Downloading the Minecraft client");
-    download_file(&client, &dir, cancel, &mut |fraction, detail| {
+    download_file(&client, dir, cancel, &mut |fraction, detail| {
         progress(
             0.04 + fraction * 0.10,
             &format!("Downloading the Minecraft client · {detail}"),
@@ -655,8 +795,9 @@ pub fn provision(
     // A saved error page can be exactly the recorded size only by coincidence,
     // but a truncated jar with a matching size is otherwise accepted forever.
     // Refuse to write the ready marker around a file the client cannot open.
-    if !client_jar_valid(&dir) {
-        let _ = fs::remove_file(dir.join("client.jar"));
+    let client_jar_path = client_jar_file(dir, &meta.client_jar);
+    if !jar_is_valid(&client_jar_path) {
+        let _ = fs::remove_file(&client_jar_path);
         return Err(format!(
             "the downloaded Minecraft {version} client jar is not a valid archive; retry the download"
         ));
@@ -670,21 +811,18 @@ pub fn provision(
         let step = format!("Checking libraries ({}/{})", index + 1, total_libraries);
         progress(0.15 + (index as f32 / total_libraries as f32) * 0.15, &step);
         if let Some(artifact) = &library.artifact {
-            download_file(artifact, &dir, cancel, &mut |_, _| {})?;
+            download_file(artifact, dir, cancel, &mut |_, _| {})?;
             classpath.push(artifact.path.clone());
         }
         for native in &library.natives {
-            download_file(native, &dir, cancel, &mut |_, _| {})?;
+            download_file(native, dir, cancel, &mut |_, _| {})?;
             natives.push((dir.join(&native.path), library.exclude.clone()));
         }
     }
     check_cancel(cancel)?;
 
     progress(0.31, "Reading the asset index");
-    let index_path = dir
-        .join("assets")
-        .join("indexes")
-        .join(format!("{}.json", meta.asset_index));
+    let index_path = asset_index_file(dir, &meta.asset_index);
     let index_url = meta
         .asset_index_url
         .clone()
@@ -738,14 +876,21 @@ pub fn provision(
         version: version.to_string(),
         main_class: meta.main_class,
         classpath,
+        client_jar: meta.client_jar,
         asset_index: meta.asset_index,
         java_major: meta.java_major,
         has_natives: !natives.is_empty(),
     };
+    // The marker is the install's promise. Check the same required-file list
+    // launch checks, so a successful download can never leave a marker that
+    // starts a JVM without its client jar or a library.
+    if let Some(missing) = provisioned.missing_required_file(dir) {
+        return Err(missing);
+    }
     progress(0.99, "Writing the launch metadata");
     let marker = serde_json::to_string_pretty(&provisioned)
         .map_err(|error| format!("could not describe the test client: {error}"))?;
-    fs::write(Provisioned::ready_path(&dir), marker)
+    fs::write(Provisioned::ready_path(dir), marker)
         .map_err(|error| format!("could not save the test client metadata: {error}"))?;
     progress(1.0, "Test client ready");
     Ok(provisioned)
@@ -1183,17 +1328,14 @@ mod tests {
     #[test]
     fn a_client_jar_that_is_not_a_real_archive_is_rejected() {
         let dir = temp_dir("bad-jar");
-        assert!(!client_jar_valid(&dir), "a missing jar is not valid");
-        fs::write(dir.join("client.jar"), b"not a zip archive").unwrap();
-        assert!(!client_jar_valid(&dir), "a truncated file must be refused");
-        fs::write(dir.join("client.jar"), zip_bytes(&[])).unwrap();
-        assert!(!client_jar_valid(&dir), "an empty archive has no client");
-        fs::write(
-            dir.join("client.jar"),
-            zip_bytes(&[("Main.class", b"main")]),
-        )
-        .unwrap();
-        assert!(client_jar_valid(&dir));
+        let jar = dir.join("client.jar");
+        assert!(!jar_is_valid(&jar), "a missing jar is not valid");
+        fs::write(&jar, b"not a zip archive").unwrap();
+        assert!(!jar_is_valid(&jar), "a truncated file must be refused");
+        fs::write(&jar, zip_bytes(&[])).unwrap();
+        assert!(!jar_is_valid(&jar), "an empty archive has no client");
+        fs::write(&jar, zip_bytes(&[("Main.class", b"main")])).unwrap();
+        assert!(jar_is_valid(&jar));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1207,6 +1349,7 @@ mod tests {
             version: "1.21.4".to_string(),
             main_class: "net.minecraft.client.main.Main".to_string(),
             classpath: Vec::new(),
+            client_jar: "client.jar".to_string(),
             asset_index: "17".to_string(),
             java_major: 21,
             has_natives: false,
@@ -1216,6 +1359,8 @@ mod tests {
             serde_json::to_string(&provisioned).unwrap(),
         )
         .unwrap();
+        fs::create_dir_all(dir.join("assets/indexes")).unwrap();
+        fs::write(dir.join("assets/indexes/17.json"), br#"{"objects":{}}"#).unwrap();
         assert!(!is_ready(&root, "1.21.4"), "no client jar means not ready");
         fs::write(dir.join("client.jar"), b"jar").unwrap();
         assert_eq!(read_ready(&dir), Some(provisioned));
@@ -1223,6 +1368,49 @@ mod tests {
         assert!(has_files(&root, "1.21.4"));
         assert!(!has_files(&root, "1.21.5"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_nested_stale_folder_is_still_deletable() {
+        let root = temp_dir("nested-stale");
+        let dir = version_dir(&root, "26.3").unwrap();
+        fs::create_dir_all(dir.join("26.3")).unwrap();
+        fs::write(dir.join("26.3/client.jar"), b"jar").unwrap();
+        assert!(
+            has_files(&root, "26.3"),
+            "the old release's nested folder must still expose the delete action"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ready_is_false_when_a_listed_library_is_missing() {
+        let dir = temp_dir("ready-missing-library");
+        let provisioned = Provisioned {
+            version: "1.21.4".to_string(),
+            main_class: "net.minecraft.client.main.Main".to_string(),
+            classpath: vec!["libraries/missing.jar".to_string()],
+            client_jar: "client.jar".to_string(),
+            asset_index: "17".to_string(),
+            java_major: 21,
+            has_natives: false,
+        };
+        fs::write(
+            Provisioned::ready_path(&dir),
+            serde_json::to_string(&provisioned).unwrap(),
+        )
+        .unwrap();
+        fs::write(dir.join("client.jar"), b"jar").unwrap();
+        fs::create_dir_all(dir.join("assets/indexes")).unwrap();
+        fs::write(dir.join("assets/indexes/17.json"), br#"{"objects":{}}"#).unwrap();
+        assert!(
+            read_ready(&dir).is_none(),
+            "a marker naming a missing library must not be ready"
+        );
+        fs::create_dir_all(dir.join("libraries")).unwrap();
+        fs::write(dir.join("libraries/missing.jar"), b"lib").unwrap();
+        assert_eq!(read_ready(&dir), Some(provisioned));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// End-to-end provisioning without the internet or a real Minecraft
@@ -1237,6 +1425,8 @@ mod tests {
 
         let root = temp_dir("full-install");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // Use the version from the real report so the fixture follows the
+        // modern folder and classpath shape that failed.
         let address = listener.local_addr().unwrap();
         let base = format!("http://{address}");
         let client_jar = zip_bytes(&[("Main.class", b"main")]);
@@ -1256,6 +1446,7 @@ mod tests {
             client_size = client_jar.len(),
             natives_size = natives_jar.len()
         );
+        let version = "26.3";
         let mut routes = HashMap::new();
         routes.insert("/version.json".to_string(), version_json.into_bytes());
         routes.insert("/client.jar".to_string(), client_jar);
@@ -1273,15 +1464,22 @@ mod tests {
         std::env::set_var("CRAFTHOST_ASSET_BASE", &base);
 
         let cancel = AtomicBool::new(false);
-        let provisioned = provision(
-            "1.21.4",
+        let dir = version_dir(&root, version).unwrap();
+        // This is the app's path: resolve the instance folder once and hand
+        // that exact folder to provisioning. It must not add another version
+        // folder underneath it.
+        let provisioned = provision_into(
+            version,
             Some(&format!("{base}/version.json")),
-            &root,
+            &dir,
             &cancel,
             &mut |_, _| {},
         )
         .expect("a complete provisioning run");
-        let dir = version_dir(&root, "1.21.4").unwrap();
+        assert!(
+            !dir.join(version).exists(),
+            "provisioning must not nest the version folder a second time"
+        );
         assert_eq!(provisioned.main_class, "net.minecraft.client.main.Main");
         assert_eq!(provisioned.asset_index, "17");
         assert!(provisioned
@@ -1294,16 +1492,16 @@ mod tests {
             .is_file());
         assert!(dir.join("assets/objects/ab/abcdef0123").is_file());
         assert_eq!(fs::read(dir.join("natives/lwjgl.dll")).unwrap(), b"native");
-        assert!(is_ready(&root, "1.21.4"));
+        assert!(is_ready(&root, version));
 
         // Delete only the asset object, then run again. The client jar, library
         // and natives must not be requested a second time; the missing object
         // must be.
         fs::remove_file(dir.join("assets/objects/ab/abcdef0123")).unwrap();
-        provision(
-            "1.21.4",
+        provision_into(
+            version,
             Some(&format!("{base}/version.json")),
-            &root,
+            &dir,
             &cancel,
             &mut |_, _| {},
         )
@@ -1508,16 +1706,16 @@ mod tests {
         };
 
         let cancel = AtomicBool::new(false);
-        let error = provision(
+        let dir = version_dir(&root, "1.21.4").unwrap();
+        let error = provision_into(
             "1.21.4",
             Some(&format!("{base}/version.json")),
-            &root,
+            &dir,
             &cancel,
             &mut |_, _| {},
         )
         .expect_err("a short client download must fail");
         assert!(error.contains("metadata says 100"), "{error}");
-        let dir = version_dir(&root, "1.21.4").unwrap();
         assert!(
             !dir.join("client.jar").exists(),
             "the short file must not be kept for reuse"
@@ -1587,20 +1785,33 @@ mod tests {
     }
 
     #[test]
-    fn launch_plan_uses_the_instance_folders_and_quick_play() {
-        let dir = PathBuf::from(r"C:\data\Crafthost\test-clients\1.21.4");
+    fn launch_plan_contains_the_client_jar_and_every_library() {
+        let dir = temp_dir("launch classpath with spaces");
         let provisioned = Provisioned {
-            version: "1.21.4".to_string(),
+            version: "1.20.4".to_string(),
             main_class: "net.minecraft.client.main.Main".to_string(),
             classpath: vec!["libraries/a.jar".to_string(), "libraries/b.jar".to_string()],
-            asset_index: "17".to_string(),
+            client_jar: "client.jar".to_string(),
+            asset_index: "12".to_string(),
             java_major: 21,
             has_natives: true,
         };
-        let plan =
-            provisioned.launch_plan(&dir, Path::new("javaw.exe"), "127.0.0.1:25566", PLAYER_NAME);
+        fs::write(
+            dir.join("client.jar"),
+            zip_bytes(&[("Main.class", b"main")]),
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("libraries")).unwrap();
+        fs::write(dir.join("libraries/a.jar"), b"a").unwrap();
+        fs::write(dir.join("libraries/b.jar"), b"b").unwrap();
+        fs::create_dir_all(dir.join("natives")).unwrap();
+        fs::create_dir_all(dir.join("assets/indexes")).unwrap();
+        fs::write(dir.join("assets/indexes/12.json"), br#"{"objects":{}}"#).unwrap();
+        let plan = provisioned
+            .launch_plan(&dir, Path::new("javaw.exe"), "127.0.0.1:25566", PLAYER_NAME)
+            .expect("a complete instance must launch");
         let args = plan.args.join(" ");
-        assert!(args.contains("--assetIndex 17"), "{args}");
+        assert!(args.contains("--assetIndex 12"), "{args}");
         assert!(
             args.contains("--quickPlayMultiplayer 127.0.0.1:25566"),
             "{args}"
@@ -1612,8 +1823,147 @@ mod tests {
         assert!(args.contains("--accessToken 0"), "{args}");
         assert!(args.contains("--username CrafthostTest"), "{args}");
         assert!(args.contains("-Djava.library.path="), "{args}");
-        assert!(plan.args.contains(&"libraries/a.jar".to_string()) || args.contains("a.jar"));
         assert_eq!(plan.program, PathBuf::from("javaw.exe"));
+
+        let cp_index = plan.args.iter().position(|arg| arg == "-cp").unwrap();
+        let classpath = &plan.args[cp_index + 1];
+        let separator = if cfg!(windows) { ';' } else { ':' };
+        let entries: Vec<PathBuf> = classpath.split(separator).map(PathBuf::from).collect();
+        assert_eq!(entries.len(), 3, "one jar and two libraries: {classpath}");
+        assert_eq!(entries[0], dir.join("client.jar"));
+        assert_eq!(entries[1], dir.join("libraries/a.jar"));
+        assert_eq!(entries[2], dir.join("libraries/b.jar"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_refuses_missing_client_or_library_before_the_jvm() {
+        let dir = temp_dir("launch-missing");
+        let mut provisioned = Provisioned {
+            version: "1.21.4".to_string(),
+            main_class: "net.minecraft.client.main.Main".to_string(),
+            classpath: Vec::new(),
+            client_jar: "client.jar".to_string(),
+            asset_index: "17".to_string(),
+            java_major: 21,
+            has_natives: false,
+        };
+        let error = provisioned
+            .launch_plan(&dir, Path::new("javaw.exe"), "127.0.0.1:25566", PLAYER_NAME)
+            .expect_err("a missing client jar must not produce a launch plan");
+        assert!(error.contains("client jar missing"), "{error}");
+
+        fs::write(
+            dir.join("client.jar"),
+            zip_bytes(&[("Main.class", b"main")]),
+        )
+        .unwrap();
+        provisioned.classpath = vec!["libraries/missing.jar".to_string()];
+        let error = provisioned
+            .launch_plan(&dir, Path::new("javaw.exe"), "127.0.0.1:25566", PLAYER_NAME)
+            .expect_err("a missing library must not produce a launch plan");
+        assert!(error.contains("library missing"), "{error}");
+        assert!(
+            !dir.join("client.log").exists(),
+            "launch validation must run before a JVM log is opened"
+        );
+
+        provisioned.classpath.clear();
+        fs::create_dir_all(dir.join("assets/indexes")).unwrap();
+        fs::write(dir.join("assets/indexes/17.json"), br#"{"objects":{}}"#).unwrap();
+        fs::write(dir.join("client.jar"), b"not a zip archive").unwrap();
+        let error = provisioned
+            .launch_plan(&dir, Path::new("javaw.exe"), "127.0.0.1:25566", PLAYER_NAME)
+            .expect_err("a corrupt client jar must not produce a launch plan");
+        assert!(error.contains("client jar is damaged"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_legacy_jar_name_and_asset_index_are_kept() {
+        let json: VersionMetaJson = serde_json::from_str(
+            r#"{"jar":"1.5.2","assets":"pre-1.6","mainClass":"net.minecraft.launchwrapper.Launch","assetIndex":{"id":"pre-1.6","url":"https://example.invalid/index.json"},"downloads":{"client":{"url":"https://example.invalid/client.jar","size":1}},"libraries":[]}"#,
+        )
+        .unwrap();
+        let meta = plan_from_meta(&json);
+        assert_eq!(meta.client_jar, "1.5.2.jar");
+        assert_eq!(meta.asset_index, "pre-1.6");
+        assert_eq!(meta.client.unwrap().path, "1.5.2.jar");
+    }
+
+    /// A legacy profile names its client jar separately from the version id.
+    /// Provisioning must download to that name and launch with it, while the
+    /// legacy asset index remains the one passed to the client.
+    #[test]
+    fn a_legacy_jar_name_is_provisioned_and_launched() {
+        use std::collections::HashMap;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+
+        let root = temp_dir("legacy-install");
+        let dir = version_dir(&root, "1.6.4").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://{address}");
+        let client_jar = zip_bytes(&[("Main.class", b"main")]);
+        let version_json = format!(
+            r#"{{
+                "jar":"1.5.2",
+                "assets":"legacy",
+                "mainClass":"net.minecraft.client.main.Main",
+                "assetIndex":{{"id":"legacy","url":"{base}/assets/legacy.json"}},
+                "downloads":{{"client":{{"url":"{base}/client.jar","size":{client_size}}}}},
+                "libraries":[
+                    {{"name":"org.example:lib:1.0","downloads":{{"artifact":{{"path":"org/example/lib/1.0/lib-1.0.jar","url":"{base}/lib.jar","size":3}}}}}}
+                ]
+            }}"#,
+            client_size = client_jar.len()
+        );
+        let mut routes = HashMap::new();
+        routes.insert("/version.json".to_string(), version_json.into_bytes());
+        routes.insert("/client.jar".to_string(), client_jar);
+        routes.insert("/lib.jar".to_string(), b"lib".to_vec());
+        routes.insert(
+            "/assets/legacy.json".to_string(),
+            br#"{"objects":{}}"#.to_vec(),
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server = {
+            let stop = stop.clone();
+            let hits = hits.clone();
+            std::thread::spawn(move || serve_http(listener, routes, stop, hits))
+        };
+
+        let cancel = AtomicBool::new(false);
+        let provisioned = provision_into(
+            "1.6.4",
+            Some(&format!("{base}/version.json")),
+            &dir,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .expect("a legacy layout install");
+        assert_eq!(provisioned.client_jar, "1.5.2.jar");
+        assert_eq!(provisioned.asset_index, "legacy");
+        assert!(dir.join("1.5.2.jar").is_file());
+        assert!(!dir.join("client.jar").exists());
+        assert!(!dir.join("1.6.4").exists(), "no nested version folder");
+        let plan = provisioned
+            .launch_plan(&dir, Path::new("java"), "127.0.0.1:25565", PLAYER_NAME)
+            .expect("the legacy install must launch");
+        let cp_index = plan.args.iter().position(|arg| arg == "-cp").unwrap();
+        let classpath = &plan.args[cp_index + 1];
+        let separator = if cfg!(windows) { ';' } else { ':' };
+        let entries: Vec<PathBuf> = classpath.split(separator).map(PathBuf::from).collect();
+        assert_eq!(entries[0], dir.join("1.5.2.jar"));
+        assert_eq!(entries[1], dir.join("org/example/lib/1.0/lib-1.0.jar"));
+        assert!(plan.args.contains(&"--assetIndex".to_string()));
+        assert!(plan.args.contains(&"legacy".to_string()));
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1632,23 +1982,29 @@ mod tests {
         assert!(supports_quick_play("1.20"));
         assert!(supports_quick_play("1.21.4"));
         assert!(!supports_quick_play("1.19.4"));
+        let dir = temp_dir("older-launch");
+        fs::write(
+            dir.join("client.jar"),
+            zip_bytes(&[("Main.class", b"main")]),
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("assets/indexes")).unwrap();
+        fs::write(dir.join("assets/indexes/1.12.json"), br#"{"objects":{}}"#).unwrap();
         let plan = Provisioned {
             version: "1.12.2".to_string(),
             main_class: "Main".to_string(),
             classpath: Vec::new(),
+            client_jar: "client.jar".to_string(),
             asset_index: "1.12".to_string(),
             java_major: 8,
             has_natives: false,
         }
-        .launch_plan(
-            Path::new("."),
-            Path::new("java"),
-            "127.0.0.1:25565",
-            PLAYER_NAME,
-        );
+        .launch_plan(&dir, Path::new("java"), "127.0.0.1:25565", PLAYER_NAME)
+        .unwrap();
         let args = plan.args.join(" ");
         assert!(args.contains("--server 127.0.0.1 --port 25565"), "{args}");
         assert!(!args.contains("--quickPlayMultiplayer"), "{args}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
