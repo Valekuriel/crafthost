@@ -677,6 +677,83 @@ fn replace_text(harness: &mut Harness<'_, App>, label: &str, text: &str) {
     harness.run_steps(2);
 }
 
+fn label_center(harness: &Harness<'_, App>, label: &str) -> egui::Pos2 {
+    let (x0, y0, x1, y1) = bounds(harness, label);
+    egui::pos2((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+}
+
+fn pointer_click(harness: &mut Harness<'_, App>, at: egui::Pos2, button: egui::PointerButton) {
+    for pressed in [true, false] {
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: at,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        });
+        harness.run_steps(1);
+    }
+}
+
+fn hover_label(harness: &mut Harness<'_, App>, label: &str) -> egui::Pos2 {
+    let at = label_center(harness, label);
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(at));
+    harness.run_steps(1);
+    at
+}
+
+fn click_label_with(harness: &mut Harness<'_, App>, label: &str, button: egui::PointerButton) {
+    let at = hover_label(harness, label);
+    pointer_click(harness, at, button);
+    harness.run_steps(2);
+}
+
+fn secondary_click_label(harness: &mut Harness<'_, App>, label: &str) {
+    click_label_with(harness, label, egui::PointerButton::Secondary);
+    harness.run_steps(2);
+}
+
+/// Context menus reuse the toolbar/header words. The menu is the matching node
+/// that renders at or below the row it belongs to.
+fn click_menu_item(harness: &mut Harness<'_, App>, label: &str, row: Bounds) {
+    let node = harness
+        .get_all_by_label(label)
+        .filter(|node| {
+            node.raw_bounds()
+                .is_some_and(|bounds| bounds.y0 as f32 >= row.1 - 1.0)
+        })
+        .max_by(|a, b| {
+            a.raw_bounds()
+                .map_or(0.0, |bounds| bounds.y0 as f32)
+                .total_cmp(&b.raw_bounds().map_or(0.0, |bounds| bounds.y0 as f32))
+        })
+        .unwrap_or_else(|| panic!("no menu item {label:?} below the row"));
+    node.click();
+    harness.run_steps(2);
+}
+
+fn double_click_label_with_gap(harness: &mut Harness<'_, App>, label: &str, gap_steps: usize) {
+    let at = hover_label(harness, label);
+    pointer_click(harness, at, egui::PointerButton::Primary);
+    harness.run_steps(gap_steps);
+    pointer_click(harness, at, egui::PointerButton::Primary);
+    harness.run_steps(2);
+}
+
+fn double_click_label(harness: &mut Harness<'_, App>, label: &str) {
+    double_click_label_with_gap(harness, label, 0);
+}
+
+fn triple_click_label(harness: &mut Harness<'_, App>, label: &str) {
+    let at = hover_label(harness, label);
+    for _ in 0..3 {
+        pointer_click(harness, at, egui::PointerButton::Primary);
+    }
+    harness.run_steps(2);
+}
+
 /// Wheel-scroll at a point, then let egui's smooth scrolling settle.
 fn scroll(harness: &mut Harness<'_, App>, at: egui::Pos2, delta_y: f32) {
     harness
@@ -2986,6 +3063,280 @@ fn files_tab_keeps_columns_aligned_when_the_list_scrolls() {
         row.2
     );
     snapshot_only(&mut harness, "18d-files-scroll");
+}
+
+#[test]
+fn files_tab_row_context_menu_opens_folders_and_files() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("files-context-menu");
+    fs::create_dir_all(dir.join("notes")).unwrap();
+    fs::write(dir.join("notes/todo.txt"), "todo\n").unwrap();
+    let app = make_app(
+        &egui::Context::default(),
+        vec![server_config("files-context-menu", "Files Menu", &dir)],
+    );
+    let mut harness = harness(app);
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+
+    // A folder's menu offers opening that folder and performs it.
+    let notes_row = bounds(&harness, "notes");
+    secondary_click_label(&mut harness, "notes");
+    click_menu_item(&mut harness, "Open folder", notes_row);
+    assert_eq!(
+        harness.state().server_ui["files-context-menu"]
+            .files
+            .relative,
+        PathBuf::from("notes")
+    );
+    assert!(harness.query_by_label("todo.txt").is_some());
+
+    // A file's menu offers opening and deleting that file.
+    harness.get_by_label("Root").click();
+    harness.run_steps(2);
+    let eula_row = bounds(&harness, "eula.txt");
+    secondary_click_label(&mut harness, "eula.txt");
+    click_menu_item(&mut harness, "Open", eula_row);
+    assert_eq!(
+        harness.state().server_ui["files-context-menu"]
+            .files
+            .editor
+            .as_ref()
+            .map(|editor| editor.relative.clone()),
+        Some(PathBuf::from("eula.txt")),
+        "the context menu opens the file it belongs to"
+    );
+    harness.get_by_label("Close editor").click();
+    harness.run_steps(2);
+
+    let eula_row = bounds(&harness, "eula.txt");
+    secondary_click_label(&mut harness, "eula.txt");
+    click_menu_item(&mut harness, "Delete…", eula_row);
+    assert_eq!(
+        harness.state().server_ui["files-context-menu"]
+            .files
+            .pending_delete,
+        Some(PathBuf::from("eula.txt")),
+        "the context menu asks for the usual confirmation"
+    );
+    harness.get_by_label("Delete eula.txt? This cannot be undone.");
+    harness.get_by_label("Cancel delete").click();
+    harness.run_steps(2);
+    assert!(harness.state().server_ui["files-context-menu"]
+        .files
+        .pending_delete
+        .is_none());
+
+    // Confirming the menu's delete performs the same real deletion.
+    let eula_row = bounds(&harness, "eula.txt");
+    secondary_click_label(&mut harness, "eula.txt");
+    click_menu_item(&mut harness, "Delete…", eula_row);
+    harness.get_by_label("Delete").click();
+    harness.run_steps(2);
+    assert!(!dir.join("eula.txt").exists());
+}
+
+#[test]
+fn files_tab_breadcrumb_navigation_ends_a_folder_click_gesture() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("files-guard-breadcrumb");
+    fs::create_dir_all(dir.join("alpha")).unwrap();
+    let app = make_app(
+        &egui::Context::default(),
+        vec![server_config("files-guard-breadcrumb", "Files Guard", &dir)],
+    );
+    let mut harness = harness(app);
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+
+    // Open alpha, go back to Root, then click alpha again quickly at the same
+    // screen position. The old gesture must not swallow the deliberate click.
+    click_label_with(&mut harness, "alpha", egui::PointerButton::Primary);
+    assert_eq!(
+        harness.state().server_ui["files-guard-breadcrumb"]
+            .files
+            .relative,
+        PathBuf::from("alpha")
+    );
+    click_label_with(&mut harness, "Root", egui::PointerButton::Primary);
+    assert!(harness.state().server_ui["files-guard-breadcrumb"]
+        .files
+        .relative
+        .as_os_str()
+        .is_empty());
+    click_label_with(&mut harness, "alpha", egui::PointerButton::Primary);
+    assert_eq!(
+        harness.state().server_ui["files-guard-breadcrumb"]
+            .files
+            .relative,
+        PathBuf::from("alpha"),
+        "a guard from the previous folder must not block this click"
+    );
+}
+
+#[test]
+fn files_tab_folder_double_click_does_not_open_the_next_folder() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("files-double-folder");
+    fs::create_dir_all(dir.join("alpha/beta")).unwrap();
+    let app = make_app(
+        &egui::Context::default(),
+        vec![server_config("files-double-folder", "Files Double", &dir)],
+    );
+    let mut harness = harness(app);
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+
+    double_click_label(&mut harness, "alpha");
+    assert_eq!(
+        harness.state().server_ui["files-double-folder"]
+            .files
+            .relative,
+        PathBuf::from("alpha"),
+        "the second click of a folder double-click must not open beta"
+    );
+    assert!(
+        harness.state().server_ui["files-double-folder"]
+            .files
+            .selected
+            .is_none(),
+        "the second click must not select a row in the opened folder"
+    );
+}
+
+#[test]
+fn files_tab_folder_double_click_does_not_open_the_file_under_the_cursor() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("files-double-file");
+    fs::create_dir_all(dir.join("alpha")).unwrap();
+    fs::write(dir.join("alpha/secret.txt"), "keep me closed\n").unwrap();
+    let app = make_app(
+        &egui::Context::default(),
+        vec![server_config("files-double-file", "Files Double", &dir)],
+    );
+    let mut harness = harness(app);
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+
+    double_click_label(&mut harness, "alpha");
+    assert_eq!(
+        harness.state().server_ui["files-double-file"]
+            .files
+            .relative,
+        PathBuf::from("alpha")
+    );
+    assert!(
+        harness.state().server_ui["files-double-file"]
+            .files
+            .editor
+            .is_none(),
+        "the second click must not open secret.txt"
+    );
+    assert!(
+        harness.state().server_ui["files-double-file"]
+            .files
+            .selected
+            .is_none(),
+        "the second click must not select secret.txt"
+    );
+}
+
+#[test]
+fn files_tab_slow_folder_double_click_does_not_open_the_file_under_the_cursor() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("files-slow-double");
+    fs::create_dir_all(dir.join("alpha")).unwrap();
+    fs::write(dir.join("alpha/secret.txt"), "keep me closed\n").unwrap();
+    let app = make_app(
+        &egui::Context::default(),
+        vec![server_config("files-slow-double", "Files Slow", &dir)],
+    );
+    let mut harness = harness(app);
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+
+    // A 0.4 s gap is slow for egui's double-click detector but still a normal
+    // double-click; the folder guard must cover it too.
+    double_click_label_with_gap(&mut harness, "alpha", 12);
+    assert_eq!(
+        harness.state().server_ui["files-slow-double"]
+            .files
+            .relative,
+        PathBuf::from("alpha")
+    );
+    assert!(harness.state().server_ui["files-slow-double"]
+        .files
+        .editor
+        .is_none());
+    assert!(harness.state().server_ui["files-slow-double"]
+        .files
+        .selected
+        .is_none());
+}
+
+#[test]
+fn files_tab_folder_triple_click_does_not_activate_the_next_row() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("files-triple");
+    fs::create_dir_all(dir.join("alpha")).unwrap();
+    fs::write(dir.join("alpha/secret.txt"), "keep me closed\n").unwrap();
+    let app = make_app(
+        &egui::Context::default(),
+        vec![server_config("files-triple", "Files Triple", &dir)],
+    );
+    let mut harness = harness(app);
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+
+    triple_click_label(&mut harness, "alpha");
+    assert_eq!(
+        harness.state().server_ui["files-triple"].files.relative,
+        PathBuf::from("alpha"),
+        "the third click must not reopen or navigate a row in alpha"
+    );
+    assert!(
+        harness.state().server_ui["files-triple"]
+            .files
+            .editor
+            .is_none(),
+        "the third click must not open secret.txt"
+    );
+    assert!(harness.state().server_ui["files-triple"]
+        .files
+        .selected
+        .is_none());
+}
+
+#[test]
+fn files_tab_file_double_click_still_opens_the_editor() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("files-double-open");
+    fs::write(dir.join("notes.txt"), "hello\n").unwrap();
+    let app = make_app(
+        &egui::Context::default(),
+        vec![server_config("files-double-open", "Files Double", &dir)],
+    );
+    let mut harness = harness(app);
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+
+    double_click_label(&mut harness, "notes.txt");
+    assert_eq!(
+        harness.state().server_ui["files-double-open"]
+            .files
+            .editor
+            .as_ref()
+            .map(|editor| editor.relative.clone()),
+        Some(PathBuf::from("notes.txt")),
+        "double-clicking a file should still open it"
+    );
 }
 
 #[test]

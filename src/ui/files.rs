@@ -1067,6 +1067,7 @@ fn request_delete(state: &mut FilesState, relative: PathBuf) {
 }
 
 fn file_table(ui: &mut egui::Ui, state: &FilesState, busy: bool) -> Option<FileRowAction> {
+    let guard_id = folder_click_guard_id(&state.root);
     let mut action = None;
     theme::inset().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1100,7 +1101,15 @@ fn file_table(ui: &mut egui::Ui, state: &FilesState, busy: bool) -> Option<FileR
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for entry in &state.entries {
                         let selected = state.selected.as_deref() == Some(entry.relative.as_path());
-                        if let Some(next) = file_row(ui, entry, columns, selected, busy) {
+                        if let Some(next) = file_row(
+                            ui,
+                            entry,
+                            columns,
+                            selected,
+                            busy,
+                            guard_id,
+                            &state.relative,
+                        ) {
                             action = Some(next);
                         }
                     }
@@ -1191,6 +1200,87 @@ fn table_header(ui: &mut egui::Ui, columns: FileColumns) {
     }
 }
 
+/// How long after a folder-opening click another click at the same spot is
+/// treated as part of that gesture. Covers common OS double-click settings and
+/// the extra frames a slow click can take.
+const FOLDER_CLICK_GUARD_SECS: f64 = 0.6;
+const FOLDER_CLICK_GUARD_SLOP: f32 = 8.0;
+
+#[derive(Clone)]
+struct FolderClickGuard {
+    at: egui::Pos2,
+    time: f64,
+    folder: PathBuf,
+}
+
+fn folder_click_guard_id(root: &Path) -> egui::Id {
+    egui::Id::new(("crafthost-files-folder-click-guard", root))
+}
+
+fn read_folder_click_guard(ui: &egui::Ui, id: egui::Id) -> Option<FolderClickGuard> {
+    ui.data(|data| data.get_temp::<Option<FolderClickGuard>>(id))
+        .flatten()
+}
+
+/// A folder opens on the first click. Without a guard, the remaining clicks of
+/// a double- or triple-click land on the *new* folder's first row and select,
+/// open, or navigate it. This consumes every matching click until the gesture
+/// window closes; it stays armed after blocking so a triple-click cannot leak
+/// through.
+fn folder_click_is_blocked(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    id: egui::Id,
+    current: &Path,
+) -> bool {
+    if !(response.clicked() || response.double_clicked()) {
+        return false;
+    }
+    let Some(guard) = read_folder_click_guard(ui, id) else {
+        return false;
+    };
+    let fresh = ui.input(|input| input.time) - guard.time <= FOLDER_CLICK_GUARD_SECS;
+    let near = response
+        .interact_pointer_pos()
+        .is_some_and(|pos| pos.distance(guard.at) <= FOLDER_CLICK_GUARD_SLOP);
+    // Only the folder the click opened may inherit the guard. Navigating away
+    // with Root, Up, or a toolbar action ends the gesture.
+    let same_folder = guard.folder == current;
+    if fresh && near && same_folder {
+        return true;
+    }
+    if !fresh || !near || !same_folder {
+        clear_folder_click_guard(ui, id);
+    }
+    false
+}
+
+fn arm_folder_click_guard(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    id: egui::Id,
+    destination: &Path,
+) {
+    let Some(at) = response.interact_pointer_pos() else {
+        return;
+    };
+    let time = ui.input(|input| input.time);
+    ui.data_mut(|data| {
+        data.insert_temp(
+            id,
+            Some(FolderClickGuard {
+                at,
+                time,
+                folder: destination.to_path_buf(),
+            }),
+        );
+    });
+}
+
+fn clear_folder_click_guard(ui: &egui::Ui, id: egui::Id) {
+    ui.data_mut(|data| data.insert_temp(id, None::<FolderClickGuard>));
+}
+
 /// One row is one target: the whole width is clickable, hovered and selected
 /// as a unit, and exposed to assistive technology as a button named after the
 /// entry. The cells are painted so the name can be elided before it reaches the
@@ -1201,6 +1291,8 @@ fn file_row(
     columns: FileColumns,
     selected: bool,
     busy: bool,
+    guard_id: egui::Id,
+    current_folder: &Path,
 ) -> Option<FileRowAction> {
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(columns.width, ROW_HEIGHT), Sense::click());
@@ -1279,14 +1371,18 @@ fn file_row(
         theme::MUTED,
     );
 
+    let blocked = folder_click_is_blocked(ui, &response, guard_id, current_folder);
     let mut action = None;
-    if response.clicked() {
+    if response.clicked() && !blocked {
         action = Some(match entry.kind {
-            EntryKind::Directory => FileRowAction::Navigate(entry.relative.clone()),
+            EntryKind::Directory => {
+                arm_folder_click_guard(ui, &response, guard_id, &entry.relative);
+                FileRowAction::Navigate(entry.relative.clone())
+            }
             EntryKind::File => FileRowAction::Select(entry.relative.clone()),
         });
     }
-    if response.double_clicked() && entry.kind == EntryKind::File {
+    if response.double_clicked() && !blocked && entry.kind == EntryKind::File {
         action = Some(FileRowAction::Open(entry.relative.clone()));
     }
     if response.secondary_clicked() && entry.kind == EntryKind::File {
