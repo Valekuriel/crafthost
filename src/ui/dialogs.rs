@@ -63,7 +63,58 @@ impl App {
         self.setup_dialogs(ctx);
         self.playit_setup_dialog(ctx);
         self.app_settings_dialog(ctx);
+        self.close_running_dialog(ctx);
         self.update_running_dialog(ctx);
+    }
+
+    fn close_running_dialog(&mut self, ctx: &egui::Context) {
+        if !self.close.show_prompt {
+            return;
+        }
+        let servers = self.running_server_names();
+        let mut stop_and_quit = false;
+        let mut keep_running = false;
+        egui::Window::new("Close Crafthost?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.label(RichText::new("Servers are still running").size(17.0).strong());
+                ui.label(
+                    RichText::new(
+                        "Crafthost can close safely only after these servers have stopped. Each one gets a normal Stop and the window waits for it to exit.",
+                    )
+                    .size(11.5)
+                    .color(theme::MUTED),
+                );
+                ui.add_space(4.0);
+                for name in &servers {
+                    ui.label(RichText::new(format!("• {name}")).size(12.0).color(theme::TEXT));
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Save your world before continuing. This can take a few seconds.")
+                        .size(10.5)
+                        .color(theme::MUTED),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if theme::primary_button(ui, "Stop servers & quit").clicked() {
+                        stop_and_quit = true;
+                    }
+                    if theme::ghost_button(ui, "Keep running").clicked() {
+                        keep_running = true;
+                    }
+                });
+            });
+        if stop_and_quit {
+            self.confirm_close_and_stop_servers();
+        }
+        if keep_running {
+            self.cancel_close_prompt();
+        }
     }
 
     fn update_running_dialog(&mut self, ctx: &egui::Context) {

@@ -710,6 +710,33 @@ fn click_label_with(harness: &mut Harness<'_, App>, label: &str, button: egui::P
     harness.run_steps(2);
 }
 
+fn viewport_commands(harness: &Harness<'_, App>) -> Vec<egui::ViewportCommand> {
+    harness
+        .output()
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|output| output.commands.clone())
+        .unwrap_or_default()
+}
+
+/// Click a title-bar control with the same pointer events the native backend
+/// delivers, not an accesskit action that could bypass hit-testing.
+fn click_window_control(harness: &mut Harness<'_, App>, label: &str) -> Vec<egui::ViewportCommand> {
+    let at = hover_label(harness, label);
+    pointer_click(harness, at, egui::PointerButton::Primary);
+    viewport_commands(harness)
+}
+
+fn request_viewport_close(harness: &mut Harness<'_, App>) {
+    harness
+        .input_mut()
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events = vec![egui::ViewportEvent::Close];
+    harness.run_steps(1);
+}
+
 fn secondary_click_label(harness: &mut Harness<'_, App>, label: &str) {
     click_label_with(harness, label, egui::PointerButton::Secondary);
     harness.run_steps(2);
@@ -852,9 +879,514 @@ fn title_bar_has_its_own_controls_without_stealing_header_buttons() {
 
     // The drag surface covers the strip; a real header button must still win
     // the click and open the app-level settings window.
-    harness.get_by_label("Crafthost settings").click();
+    let settings = hover_label(&mut harness, "Crafthost settings");
+    pointer_click(&mut harness, settings, egui::PointerButton::Primary);
     harness.run_steps(2);
     assert!(harness.query_by_label("Updates").is_some());
+}
+
+#[test]
+fn title_bar_controls_request_minimize_maximize_restore_and_close() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let mut harness = harness(make_app(&egui::Context::default(), Vec::new()));
+
+    let commands = click_window_control(&mut harness, "Minimize window");
+    assert_eq!(
+        commands,
+        vec![egui::ViewportCommand::Minimized(true)],
+        "the minimize button must request exactly a minimize"
+    );
+
+    let commands = click_window_control(&mut harness, "Maximize window");
+    assert_eq!(
+        commands,
+        vec![egui::ViewportCommand::Maximized(true)],
+        "the maximize button must request exactly maximize"
+    );
+
+    harness
+        .input_mut()
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .maximized = Some(true);
+    harness.run_steps(1);
+    let commands = click_window_control(&mut harness, "Restore window");
+    assert_eq!(
+        commands,
+        vec![egui::ViewportCommand::Maximized(false)],
+        "clicking maximize again must request exactly restore"
+    );
+    // The native backend applies the restore request; mirror that before the
+    // next frame so the control is tested in the restored state.
+    harness
+        .input_mut()
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .maximized = Some(false);
+    harness.run_steps(1);
+    assert!(
+        harness.query_by_label("Maximize window").is_some(),
+        "after restore the button must return to its maximize label"
+    );
+
+    let commands = click_window_control(&mut harness, "Close window");
+    assert_eq!(
+        commands,
+        vec![egui::ViewportCommand::Close],
+        "the close button must request the normal viewport close, not an exit"
+    );
+}
+
+#[test]
+fn title_bar_close_reaches_the_close_path_without_servers() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let mut harness = harness(make_app(&egui::Context::default(), Vec::new()));
+
+    assert_eq!(
+        click_window_control(&mut harness, "Close window"),
+        vec![egui::ViewportCommand::Close]
+    );
+    request_viewport_close(&mut harness);
+    let commands = viewport_commands(&harness);
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, egui::ViewportCommand::CancelClose)),
+        "a close with no live server must not be cancelled: {commands:?}"
+    );
+    assert!(!harness.state().close.show_prompt);
+    assert!(!harness.state().update.show_running_prompt);
+}
+
+#[test]
+fn title_bar_close_with_a_running_server_asks_before_stopping_it() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("close-running");
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config("close-running", "Close Running", &dir)],
+    );
+    app.runtime("close-running").shared.lock().status = Status::Running;
+    let mut harness = harness(app);
+
+    assert_eq!(
+        click_window_control(&mut harness, "Close window"),
+        vec![egui::ViewportCommand::Close]
+    );
+    request_viewport_close(&mut harness);
+    let commands = viewport_commands(&harness);
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, egui::ViewportCommand::CancelClose)),
+        "the close must be cancelled while the server confirmation is shown: {commands:?}"
+    );
+    assert!(
+        !commands.contains(&egui::ViewportCommand::Close),
+        "the confirmation frame must not also request an unconditional close: {commands:?}"
+    );
+    assert!(harness.state().close.show_prompt);
+    for label in [
+        "Close Crafthost?",
+        "Servers are still running",
+        "• Close Running",
+        "Stop servers & quit",
+        "Keep running",
+    ] {
+        assert!(
+            harness.query_by_label(label).is_some(),
+            "the running-server close prompt should expose {label}"
+        );
+    }
+
+    // A second X while the dialog is open must not slip past it.
+    request_viewport_close(&mut harness);
+    let commands = viewport_commands(&harness);
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, egui::ViewportCommand::CancelClose)),
+        "a second close while the prompt is open must be cancelled: {commands:?}"
+    );
+    assert!(
+        !commands.contains(&egui::ViewportCommand::Close),
+        "a second close must not bypass the prompt: {commands:?}"
+    );
+    assert!(harness.state().close.show_prompt);
+
+    // The centered window settles its height after the first layout pass.
+    harness.run_steps(2);
+    click_window_control(&mut harness, "Stop servers & quit");
+    assert!(!harness.state().close.show_prompt);
+    assert_eq!(
+        harness.state().live_status_of("close-running"),
+        Status::Stopped,
+        "confirming must actually send the runtime its normal Stop"
+    );
+    assert!(
+        harness.state().runtimes["close-running"]
+            .shared
+            .lock()
+            .user_stopped,
+        "the runtime must record an intentional stop, not a crash or kill"
+    );
+    assert_eq!(
+        harness.state().close.stop_ids,
+        vec!["close-running".to_string()]
+    );
+    // Simulate the real Stopping window: a close while the runtime is still
+    // active must be cancelled, not turned into a second close request.
+    harness
+        .state_mut()
+        .runtime("close-running")
+        .shared
+        .lock()
+        .status = Status::Running;
+    request_viewport_close(&mut harness);
+    let commands = viewport_commands(&harness);
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, egui::ViewportCommand::CancelClose)),
+        "a close while the server is stopping must be cancelled: {commands:?}"
+    );
+    assert!(
+        !commands.contains(&egui::ViewportCommand::Close),
+        "a close while the server is stopping must not request exit: {commands:?}"
+    );
+    harness
+        .state_mut()
+        .runtime("close-running")
+        .shared
+        .lock()
+        .status = Status::Stopped;
+    harness.run_steps(1);
+    let commands = viewport_commands(&harness);
+    assert_eq!(
+        commands,
+        vec![egui::ViewportCommand::Close],
+        "after the runtime reports stopped, the app must request close"
+    );
+    request_viewport_close(&mut harness);
+    assert!(
+        !viewport_commands(&harness)
+            .iter()
+            .any(|command| matches!(command, egui::ViewportCommand::CancelClose)),
+        "the confirmed close must now pass through the normal close path"
+    );
+}
+
+#[test]
+fn running_server_close_prompt_can_be_kept_open() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("close-keep-running");
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config("close-keep-running", "Keep Running", &dir)],
+    );
+    app.runtime("close-keep-running").shared.lock().status = Status::Running;
+    let mut harness = harness(app);
+
+    assert_eq!(
+        click_window_control(&mut harness, "Close window"),
+        vec![egui::ViewportCommand::Close]
+    );
+    request_viewport_close(&mut harness);
+    harness.run_steps(2);
+    assert!(harness.state().close.show_prompt);
+    click_window_control(&mut harness, "Keep running");
+    assert!(!harness.state().close.show_prompt);
+    assert!(harness.state().close.stop_ids.is_empty());
+    assert_eq!(
+        harness.state().status_of("close-keep-running"),
+        Status::Running,
+        "cancelling the close must leave the server alone"
+    );
+}
+
+#[test]
+fn close_wait_times_out_without_exiting_when_a_job_blocks_can_close() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("close-timeout");
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config("close-timeout", "Timeout Server", &dir)],
+    );
+    app.runtime("close-timeout").shared.lock().status = Status::Running;
+    let mut harness = harness(app);
+
+    assert_eq!(
+        click_window_control(&mut harness, "Close window"),
+        vec![egui::ViewportCommand::Close]
+    );
+    request_viewport_close(&mut harness);
+    harness.run_steps(2);
+    click_window_control(&mut harness, "Stop servers & quit");
+    assert_eq!(
+        harness.state().live_status_of("close-timeout"),
+        Status::Stopped
+    );
+
+    // The server is gone, but a restore job keeps can_close false. The close
+    // must wait rather than racing the worker that is touching the folder.
+    let job = running_job(
+        Some("close-timeout"),
+        Some(&dir),
+        JobKind::Restore {
+            server_id: "close-timeout".to_string(),
+            archive_name: "backup.zip".to_string(),
+        },
+    );
+    harness.state_mut().jobs.push(job);
+    harness.run_steps(1);
+    let commands = viewport_commands(&harness);
+    assert!(
+        !commands.contains(&egui::ViewportCommand::Close),
+        "a blocking job must keep the close from firing: {commands:?}"
+    );
+    assert!(harness.state().close.stop_deadline.is_some());
+
+    // Do not wait thirty real seconds in a UI test; move the safety deadline
+    // into the past and prove the timeout cancels instead of exiting.
+    harness.state_mut().close.stop_deadline = Some(Instant::now() - Duration::from_secs(1));
+    harness.run_steps(1);
+    let commands = viewport_commands(&harness);
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, egui::ViewportCommand::CancelClose)),
+        "the expired close wait must cancel the close: {commands:?}"
+    );
+    assert!(
+        !commands.contains(&egui::ViewportCommand::Close),
+        "the expired wait must not request an exit: {commands:?}"
+    );
+    assert!(harness.state().close.stop_ids.is_empty());
+    assert!(!harness.state().close.show_prompt);
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("shutdown work did not finish")),
+        "the timeout should explain why the app stayed open"
+    );
+}
+
+#[test]
+fn title_bar_close_with_a_pending_update_reopens_the_update_confirmation() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("close-update");
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config("close-update", "Update Running", &dir)],
+    );
+    app.runtime("close-update").shared.lock().status = Status::Running;
+    app.update.pending_on_exit = true;
+    let mut harness = harness(app);
+
+    assert_eq!(
+        click_window_control(&mut harness, "Close window"),
+        vec![egui::ViewportCommand::Close]
+    );
+    request_viewport_close(&mut harness);
+    let commands = viewport_commands(&harness);
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, egui::ViewportCommand::CancelClose)),
+        "a pending update with a live server must cancel the close for its dialog: {commands:?}"
+    );
+    assert!(
+        !commands.contains(&egui::ViewportCommand::Close),
+        "the pending-update confirmation must not also request an exit: {commands:?}"
+    );
+    assert!(harness.state().update.show_running_prompt);
+    assert!(harness.state().update.close_after_defer);
+    assert!(
+        !harness.state().close.show_prompt,
+        "the normal-close prompt must not stack behind the update prompt"
+    );
+    for label in [
+        "Install Crafthost update?",
+        "Update on exit",
+        "Stop servers & update now",
+    ] {
+        assert!(
+            harness.query_by_label(label).is_some(),
+            "the pending-update confirmation should expose {label}"
+        );
+    }
+}
+
+#[test]
+fn maximized_title_drag_and_double_click_request_the_expected_viewport_actions() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let mut harness = harness(make_app(&egui::Context::default(), Vec::new()));
+    harness
+        .input_mut()
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .maximized = Some(true);
+    harness.run_steps(1);
+
+    let start = egui::pos2(500.0, 40.0);
+    let end = egui::pos2(540.0, 40.0);
+    let mut commands = Vec::new();
+    for event in [
+        egui::Event::PointerMoved(start),
+        egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        },
+        egui::Event::PointerMoved(end),
+    ] {
+        harness.input_mut().events.push(event);
+        harness.run_steps(1);
+        commands.extend(viewport_commands(&harness));
+    }
+    assert!(
+        commands.contains(&egui::ViewportCommand::StartDrag),
+        "dragging a maximized title bar must request the OS restore-and-move path: {commands:?}"
+    );
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: end,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::default(),
+    });
+    harness.run_steps(1);
+
+    let mut commands = Vec::new();
+    for _ in 0..2 {
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(start));
+        harness.run_steps(1);
+        for pressed in [true, false] {
+            harness.input_mut().events.push(egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            });
+            harness.run_steps(1);
+        }
+        commands.extend(viewport_commands(&harness));
+    }
+    assert!(
+        commands.contains(&egui::ViewportCommand::Maximized(false)),
+        "double-clicking a maximized title bar must request restore: {commands:?}"
+    );
+}
+
+#[test]
+fn resize_edges_request_all_eight_directions_and_none_when_maximized() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let mut harness = harness(make_app(&egui::Context::default(), Vec::new()));
+    let rect = harness.ctx.screen_rect();
+    let cases = [
+        (
+            egui::pos2(rect.left() + 1.0, rect.center().y),
+            egui::viewport::ResizeDirection::West,
+        ),
+        (
+            egui::pos2(rect.right() - 1.0, rect.center().y),
+            egui::viewport::ResizeDirection::East,
+        ),
+        (
+            egui::pos2(rect.center().x, rect.top() + 1.0),
+            egui::viewport::ResizeDirection::North,
+        ),
+        (
+            egui::pos2(rect.center().x, rect.bottom() - 1.0),
+            egui::viewport::ResizeDirection::South,
+        ),
+        (
+            egui::pos2(rect.left() + 1.0, rect.top() + 1.0),
+            egui::viewport::ResizeDirection::NorthWest,
+        ),
+        (
+            egui::pos2(rect.right() - 1.0, rect.top() + 1.0),
+            egui::viewport::ResizeDirection::NorthEast,
+        ),
+        (
+            egui::pos2(rect.left() + 1.0, rect.bottom() - 1.0),
+            egui::viewport::ResizeDirection::SouthWest,
+        ),
+        (
+            egui::pos2(rect.right() - 1.0, rect.bottom() - 1.0),
+            egui::viewport::ResizeDirection::SouthEast,
+        ),
+    ];
+    for (at, direction) in cases {
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(at));
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        });
+        harness.run_steps(1);
+        assert_eq!(
+            viewport_commands(&harness),
+            vec![egui::ViewportCommand::BeginResize(direction)],
+            "the {direction:?} edge must request its matching resize"
+        );
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        });
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(rect.center()));
+        harness.run_steps(1);
+    }
+
+    harness
+        .input_mut()
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .maximized = Some(true);
+    harness.run_steps(1);
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(rect.left_top()));
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: rect.left_top(),
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::default(),
+    });
+    harness.run_steps(1);
+    assert!(
+        !viewport_commands(&harness)
+            .iter()
+            .any(|command| matches!(command, egui::ViewportCommand::BeginResize(_))),
+        "a maximized window must not start a resize from its edge"
+    );
 }
 
 #[test]
