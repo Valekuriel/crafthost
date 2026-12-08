@@ -3,7 +3,35 @@
 These are the release bodies for the Windows builds already published on the
 Crafthost website. The attached binaries are those published artifacts. The
 repository source is the current source tree and includes later fixes that are
-not part of the 0.2.0 binary.
+not part of the 0.2.1 binary.
+
+## v0.2.1 — 8 December 2026
+
+- **Test Join now provisions and launches Crafthost's own Minecraft client.**
+  Pick a version from the server catalog or Mojang's official list; downloads
+  resume after interruption, are checked for integrity, and can be deleted.
+  Join an offline server with a chosen player name.
+- **The Files tab is a real file browser.** Name, size and last-modified
+  columns with folders first; click a folder to open it, click a file to select
+  it and double-click to edit. Breadcrumb navigation with Up and Root, one
+  toolbar for open, delete, refresh, install and new folder, and a right-click
+  menu keep actions together. Empty and unreadable folders are shown honestly,
+  and a gesture guard prevents a folder double-click from activating the row
+  underneath.
+
+**Known limits**
+
+- Test Join works only with `online-mode=false`.
+- Test Join uses the vanilla Minecraft client only.
+- Minecraft versions below 1.6 are not supported.
+
+Asset: `crafthost-0.2.1-windows-x64.exe`
+
+- Size: 12,656,128 bytes
+- SHA-256: `d383e53e63843ca4c69bb6b5d5739a69b990aa91ccebbe2a1e2464a8b4229488`
+
+The attached binary is the published 0.2.1 artifact; the repository source may
+include later fixes that are not in this binary.
 
 ## v0.2.0 — 6 December 2026
 
