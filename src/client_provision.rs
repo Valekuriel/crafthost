@@ -781,7 +781,7 @@ pub fn provision_into(
     let meta = plan_from_meta(&json);
     check_cancel(cancel)?;
 
-    let client = meta.client.clone().ok_or_else(|| {
+    let client = meta.client.as_ref().ok_or_else(|| {
         format!("Minecraft {version} has no client jar download in its version metadata")
     })?;
     progress(0.04, "Downloading the Minecraft client");
@@ -1381,6 +1381,39 @@ mod tests {
             "the old release's nested folder must still expose the delete action"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ready_requires_the_asset_index_and_natives_folder() {
+        let dir = temp_dir("ready-missing-index-natives");
+        let provisioned = Provisioned {
+            version: "1.21.4".to_string(),
+            main_class: "net.minecraft.client.main.Main".to_string(),
+            classpath: Vec::new(),
+            client_jar: "client.jar".to_string(),
+            asset_index: "17".to_string(),
+            java_major: 21,
+            has_natives: true,
+        };
+        fs::write(dir.join("client.jar"), b"jar").unwrap();
+        fs::write(
+            Provisioned::ready_path(&dir),
+            serde_json::to_string(&provisioned).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            ready_state(&dir),
+            ReadyState::Incomplete(ref error) if error.contains("asset index missing")
+        ));
+        fs::create_dir_all(dir.join("assets/indexes")).unwrap();
+        fs::write(dir.join("assets/indexes/17.json"), b"{}").unwrap();
+        assert!(matches!(
+            ready_state(&dir),
+            ReadyState::Incomplete(ref error) if error.contains("natives missing")
+        ));
+        fs::create_dir_all(dir.join("natives")).unwrap();
+        assert!(matches!(ready_state(&dir), ReadyState::Ready(_)));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
