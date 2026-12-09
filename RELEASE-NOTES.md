@@ -34,8 +34,8 @@ repository source is the current source tree and is the 0.2.2 build.
 
 Asset: `crafthost-0.2.2-windows-x64.exe`
 
-- Size: 13,495,296 bytes
-- SHA-256: `3bfaf204aa09f1b3c281141a89bf84dec4e22362e96abd2a03fdf81356b2911a`
+- Size: 13,491,200 bytes
+- SHA-256: `c429be1e4bc394ac2e350d96c6d81ed41901c657b1fcfd0b380f7e60fe6cf79e`
 
 The attached binary is the published 0.2.2 artifact.
 
