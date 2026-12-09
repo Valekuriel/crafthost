@@ -1,6 +1,7 @@
 pub mod app;
 pub mod backup;
 pub mod catalog;
+pub mod changelog;
 pub mod client_provision;
 pub mod files;
 pub mod firewall;

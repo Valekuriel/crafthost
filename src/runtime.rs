@@ -850,7 +850,10 @@ pub struct Cache {
 /// The exact argument list handed to Java. Pro mode can replace the whole
 /// list; it is split into arguments, never passed to a shell. Forge/NeoForge
 /// use the installer-generated args file instead of `-jar` in normal mode.
-pub(crate) fn launch_arguments(cfg: &ServerConfig) -> Result<Vec<String>, String> {
+pub(crate) fn launch_arguments(
+    cfg: &ServerConfig,
+    java_major: Option<u32>,
+) -> Result<Vec<String>, String> {
     if cfg.pro_mode && !cfg.pro_launch_override.trim().is_empty() {
         let args = crate::pro::split_arguments(&cfg.pro_launch_override)?;
         if args.is_empty() {
@@ -863,6 +866,9 @@ pub(crate) fn launch_arguments(cfg: &ServerConfig) -> Result<Vec<String>, String
         format!("-Xmx{}M", cfg.memory_max_mb),
         "-Dfile.encoding=UTF-8".to_string(),
     ];
+    if minecraft::supports_native_access(java_major) {
+        args.push(minecraft::NATIVE_ACCESS_FLAG.to_string());
+    }
     args.extend(cfg.jvm_args.split_whitespace().map(str::to_string));
     if cfg.launch_args.trim().is_empty() {
         args.push("-jar".to_string());
@@ -879,8 +885,9 @@ pub(crate) fn launch_arguments(cfg: &ServerConfig) -> Result<Vec<String>, String
 pub(crate) fn launch_command(
     java: &str,
     cfg: &ServerConfig,
+    java_major: Option<u32>,
 ) -> Result<std::process::Command, String> {
-    let args = launch_arguments(cfg)?;
+    let args = launch_arguments(cfg, java_major)?;
     let mut cmd = minecraft::command(java);
     cmd.args(args).current_dir(&cfg.dir);
     Ok(cmd)
@@ -900,8 +907,12 @@ fn quote_for_display(arg: &str) -> String {
 /// The display preview users see in Pro settings. This is only a display
 /// string with approximate quoting; launching always uses the argument list
 /// above and never a shell string.
-pub fn command_preview(java: &str, cfg: &ServerConfig) -> Result<String, String> {
-    let args = launch_arguments(cfg)?;
+pub fn command_preview(
+    java: &str,
+    cfg: &ServerConfig,
+    java_major: Option<u32>,
+) -> Result<String, String> {
+    let args = launch_arguments(cfg, java_major)?;
     let mut text = quote_for_display(java);
     for arg in args {
         text.push(' ');
@@ -1072,7 +1083,12 @@ impl Runtime {
         }
     }
 
-    pub fn start(&self, cfg: &ServerConfig, java: &str) -> Result<(), String> {
+    pub fn start(
+        &self,
+        cfg: &ServerConfig,
+        java: &str,
+        java_major: Option<u32>,
+    ) -> Result<(), String> {
         {
             let g = self.shared.lock();
             if g.status.is_active() {
@@ -1092,7 +1108,7 @@ impl Runtime {
             ));
         }
 
-        let mut cmd = launch_command(java, cfg)?;
+        let mut cmd = launch_command(java, cfg, java_major)?;
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1137,7 +1153,7 @@ impl Runtime {
             for line in g.logs.iter_mut() {
                 line.history = true;
             }
-            let cmd_line = command_preview(java, cfg)
+            let cmd_line = command_preview(java, cfg, java_major)
                 .unwrap_or_else(|error| format!("Could not build the launch command: {error}"));
             push_line(
                 &mut g,
@@ -2322,7 +2338,7 @@ mod live_tests {
 
         let ctx = egui::Context::default();
         let mut runtime = Runtime::new(&ctx);
-        runtime.start(&cfg, &java).expect("start server");
+        runtime.start(&cfg, &java, Some(21)).expect("start server");
 
         let deadline = Instant::now() + Duration::from_secs(240);
         let mut ready = false;
@@ -2440,7 +2456,9 @@ mod live_tests {
 
         let ctx = egui::Context::default();
         let mut runtime = Runtime::new(&ctx);
-        runtime.start(&cfg, &java).expect("start Paper server");
+        runtime
+            .start(&cfg, &java, Some(21))
+            .expect("start Paper server");
         let deadline = Instant::now() + Duration::from_secs(300);
         let mut ready = false;
         while Instant::now() < deadline {
@@ -2553,7 +2571,7 @@ mod live_tests {
 
         let ctx = egui::Context::default();
         let mut runtime = Runtime::new(&ctx);
-        runtime.start(&cfg, &java).expect("start server");
+        runtime.start(&cfg, &java, Some(21)).expect("start server");
 
         let deadline = Instant::now() + Duration::from_secs(300);
         while Instant::now() < deadline {
@@ -2608,8 +2626,8 @@ mod launch_command_tests {
         }
     }
 
-    fn args(config: &ServerConfig) -> Vec<String> {
-        launch_command("java", config)
+    fn args(config: &ServerConfig, java_major: Option<u32>) -> Vec<String> {
+        launch_command("java", config, java_major)
             .unwrap()
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -2621,7 +2639,7 @@ mod launch_command_tests {
         let mut cfg = config();
         cfg.launch_args = "libraries/net/minecraftforge/forge/1.21.1-52.0.20/win_args.txt".into();
         cfg.jar.clear();
-        let args = args(&cfg);
+        let args = args(&cfg, Some(17));
         assert!(args.contains(&"-Xms1024M".to_string()));
         assert!(args.contains(&"-Xmx2048M".to_string()));
         assert!(args.contains(&"-XX:+UseG1GC".to_string()));
@@ -2633,9 +2651,28 @@ mod launch_command_tests {
     #[test]
     fn a_jar_server_still_uses_the_normal_launch_form() {
         let cfg = config();
-        let args = args(&cfg);
+        let args = args(&cfg, Some(17));
         let jar = args.iter().position(|arg| arg == "-jar").expect("-jar");
         assert_eq!(args.get(jar + 1).map(String::as_str), Some("server.jar"));
+    }
+
+    #[test]
+    fn native_access_is_added_only_for_java_21_and_newer() {
+        let cfg = config();
+        for (major, expected) in [
+            (Some(8), false),
+            (Some(17), false),
+            (Some(21), true),
+            (Some(25), true),
+            (None, false),
+        ] {
+            let args = args(&cfg, major);
+            assert_eq!(
+                args.contains(&minecraft::NATIVE_ACCESS_FLAG.to_string()),
+                expected,
+                "Java {major:?}"
+            );
+        }
     }
 
     #[test]
@@ -2644,7 +2681,7 @@ mod launch_command_tests {
         cfg.pro_mode = true;
         cfg.pro_launch_override =
             "-Xms2G -Xmx3G \"-Dname=My Pro Server\" -jar \"my server.jar\" nogui".to_string();
-        let args = args(&cfg);
+        let args = args(&cfg, Some(21));
         assert_eq!(
             args,
             vec![
@@ -2658,7 +2695,7 @@ mod launch_command_tests {
         );
         // The normal computed defaults are not added around a full override.
         assert!(!args.iter().any(|arg| arg == "-Dfile.encoding=UTF-8"));
-        let preview = command_preview("C:\\Java\\bin\\java.exe", &cfg).unwrap();
+        let preview = command_preview("C:\\Java\\bin\\java.exe", &cfg, Some(21)).unwrap();
         assert_eq!(
             preview,
             "C:\\Java\\bin\\java.exe -Xms2G -Xmx3G \"-Dname=My Pro Server\" -jar \"my server.jar\" nogui"
@@ -2722,7 +2759,7 @@ fn main() {
         let ctx = egui::Context::default();
         let runtime = Runtime::new(&ctx);
         runtime
-            .start(&cfg, &helper.to_string_lossy())
+            .start(&cfg, &helper.to_string_lossy(), None)
             .expect("the custom launch starts");
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2744,7 +2781,7 @@ fn main() {
         let mut cfg = config();
         cfg.pro_mode = true;
         cfg.pro_launch_override = "-jar \"unclosed".to_string();
-        assert!(launch_command("java", &cfg).is_err());
+        assert!(launch_command("java", &cfg, None).is_err());
     }
 
     #[test]

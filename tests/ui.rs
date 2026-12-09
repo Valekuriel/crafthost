@@ -14,6 +14,7 @@ use crafthost::app::{
     ProvisionJob, Tab, TestClient, Toast, WorldCommand, WorldCommandState,
 };
 use crafthost::backup;
+use crafthost::changelog;
 use crafthost::client_provision::{self, Provisioned};
 use crafthost::files::InstallDestination;
 use crafthost::java_runtime;
@@ -15929,6 +15930,37 @@ fn crafthost_settings_shows_the_version_installed_by_the_update_helper() {
     let mut harness = harness(app);
     harness.run_steps(2);
     harness.get_by_label("Updated to 9.9.9");
+}
+
+#[test]
+fn update_changelog_is_dismissed_once_and_stays_closed() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, Vec::new());
+    app.changelog.open = changelog::pending_version("0.2.2", "0.2.2", &[]);
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label("Crafthost 0.2.2");
+    harness.get_by_label("Got it").click();
+    harness.run_steps(2);
+
+    assert!(
+        harness.state().changelog.open.is_none(),
+        "the window must close after Got it"
+    );
+    let seen = changelog::seen_versions();
+    assert!(
+        seen.iter().any(|version| version == "0.2.2"),
+        "the dismissed version must be remembered: {seen:?}"
+    );
+    assert_eq!(
+        changelog::pending_version("0.2.2", "0.2.2", &seen),
+        None,
+        "the same version must not show its changelog again"
+    );
+    assert!(harness.query_by_label("Crafthost 0.2.2").is_none());
 }
 
 #[test]

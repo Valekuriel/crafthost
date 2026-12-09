@@ -20,6 +20,7 @@ use std::sync::{mpsc, Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 
 use crate::join::LaunchPlan;
+use crate::minecraft;
 use crate::model;
 
 pub const CLIENT_ROOT_ENV: &str = "CRAFTHOST_CLIENT_ROOT";
@@ -220,6 +221,7 @@ impl Provisioned {
         &self,
         dir: &Path,
         java: &Path,
+        java_major: Option<u32>,
         address: &str,
         player: &str,
     ) -> Result<LaunchPlan, String> {
@@ -235,6 +237,9 @@ impl Provisioned {
         let mut args = Vec::new();
         args.push("-Xms512M".to_string());
         args.push("-Xmx2G".to_string());
+        if minecraft::supports_native_access(java_major) {
+            args.push(minecraft::NATIVE_ACCESS_FLAG.to_string());
+        }
         if self.has_natives {
             args.push(format!(
                 "-Djava.library.path={}",
@@ -1841,7 +1846,13 @@ mod tests {
         fs::create_dir_all(dir.join("assets/indexes")).unwrap();
         fs::write(dir.join("assets/indexes/12.json"), br#"{"objects":{}}"#).unwrap();
         let plan = provisioned
-            .launch_plan(&dir, Path::new("javaw.exe"), "127.0.0.1:25566", PLAYER_NAME)
+            .launch_plan(
+                &dir,
+                Path::new("javaw.exe"),
+                Some(21),
+                "127.0.0.1:25566",
+                PLAYER_NAME,
+            )
             .expect("a complete instance must launch");
         let args = plan.args.join(" ");
         assert!(args.contains("--assetIndex 12"), "{args}");
@@ -1857,6 +1868,26 @@ mod tests {
         assert!(args.contains("--username CrafthostTest"), "{args}");
         assert!(args.contains("-Djava.library.path="), "{args}");
         assert_eq!(plan.program, PathBuf::from("javaw.exe"));
+        assert!(
+            args.contains(minecraft::NATIVE_ACCESS_FLAG),
+            "Java 21 must hide the native-access warning: {args}"
+        );
+        let java17 = provisioned
+            .launch_plan(
+                &dir,
+                Path::new("javaw.exe"),
+                Some(17),
+                "127.0.0.1:25566",
+                PLAYER_NAME,
+            )
+            .expect("a complete instance must launch");
+        assert!(
+            !java17
+                .args
+                .iter()
+                .any(|arg| arg == minecraft::NATIVE_ACCESS_FLAG),
+            "Java 17 rejects the flag"
+        );
 
         let cp_index = plan.args.iter().position(|arg| arg == "-cp").unwrap();
         let classpath = &plan.args[cp_index + 1];
@@ -1882,7 +1913,13 @@ mod tests {
             has_natives: false,
         };
         let error = provisioned
-            .launch_plan(&dir, Path::new("javaw.exe"), "127.0.0.1:25566", PLAYER_NAME)
+            .launch_plan(
+                &dir,
+                Path::new("javaw.exe"),
+                Some(21),
+                "127.0.0.1:25566",
+                PLAYER_NAME,
+            )
             .expect_err("a missing client jar must not produce a launch plan");
         assert!(error.contains("client jar missing"), "{error}");
 
@@ -1893,7 +1930,13 @@ mod tests {
         .unwrap();
         provisioned.classpath = vec!["libraries/missing.jar".to_string()];
         let error = provisioned
-            .launch_plan(&dir, Path::new("javaw.exe"), "127.0.0.1:25566", PLAYER_NAME)
+            .launch_plan(
+                &dir,
+                Path::new("javaw.exe"),
+                Some(21),
+                "127.0.0.1:25566",
+                PLAYER_NAME,
+            )
             .expect_err("a missing library must not produce a launch plan");
         assert!(error.contains("library missing"), "{error}");
         assert!(
@@ -1906,7 +1949,13 @@ mod tests {
         fs::write(dir.join("assets/indexes/17.json"), br#"{"objects":{}}"#).unwrap();
         fs::write(dir.join("client.jar"), b"not a zip archive").unwrap();
         let error = provisioned
-            .launch_plan(&dir, Path::new("javaw.exe"), "127.0.0.1:25566", PLAYER_NAME)
+            .launch_plan(
+                &dir,
+                Path::new("javaw.exe"),
+                Some(21),
+                "127.0.0.1:25566",
+                PLAYER_NAME,
+            )
             .expect_err("a corrupt client jar must not produce a launch plan");
         assert!(error.contains("client jar is damaged"), "{error}");
         let _ = fs::remove_dir_all(&dir);
@@ -1983,7 +2032,13 @@ mod tests {
         assert!(!dir.join("client.jar").exists());
         assert!(!dir.join("1.6.4").exists(), "no nested version folder");
         let plan = provisioned
-            .launch_plan(&dir, Path::new("java"), "127.0.0.1:25565", PLAYER_NAME)
+            .launch_plan(
+                &dir,
+                Path::new("java"),
+                Some(21),
+                "127.0.0.1:25565",
+                PLAYER_NAME,
+            )
             .expect("the legacy install must launch");
         let cp_index = plan.args.iter().position(|arg| arg == "-cp").unwrap();
         let classpath = &plan.args[cp_index + 1];
@@ -2032,7 +2087,13 @@ mod tests {
             java_major: 8,
             has_natives: false,
         }
-        .launch_plan(&dir, Path::new("java"), "127.0.0.1:25565", PLAYER_NAME)
+        .launch_plan(
+            &dir,
+            Path::new("java"),
+            Some(21),
+            "127.0.0.1:25565",
+            PLAYER_NAME,
+        )
         .unwrap();
         let args = plan.args.join(" ");
         assert!(args.contains("--server 127.0.0.1 --port 25565"), "{args}");

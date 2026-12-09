@@ -8,8 +8,9 @@
 //!
 //! Windows keeps a running `.exe` locked, so neither this process nor a helper
 //! that is itself the staged file can replace the target while it runs. The
-//! helper waits for this process by PID, then uses an atomic `ReplaceFileW`
-//! swap (with a retry) so the launch path always holds a complete executable.
+//! helper waits for this process by PID, then installs the verified copy as
+//! `crafthost-<version>-windows-x64.exe`. The old executable is removed after
+//! the new one starts, so one release EXE remains.
 
 use std::ffi::OsString;
 use std::fs;
@@ -230,8 +231,52 @@ fn safe_version(version: &str) -> String {
     }
 }
 
+const ASSET_SUFFIX: &str = "-windows-x64.exe";
+
+/// Release asset name. One function names both the saved download and the
+/// installed executable, so an updated app cannot keep an old version name.
+pub fn asset_name(version: &str) -> String {
+    format!("crafthost-{}{ASSET_SUFFIX}", safe_version(version))
+}
+
 pub fn staged_path_for(dir: &Path, version: &str) -> PathBuf {
-    dir.join(format!("Crafthost-{}.exe", safe_version(version)))
+    dir.join(asset_name(version))
+}
+
+/// Where a verified update is installed: beside the running executable, under
+/// the new release's name.
+fn installed_target(target: &Path, version: &str) -> PathBuf {
+    target.with_file_name(asset_name(version))
+}
+
+/// A file that belongs to a release or an interrupted helper run. The running
+/// executable is never passed here as a candidate.
+fn is_release_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".new")
+        .or_else(|| lower.strip_suffix(".old"))
+        .unwrap_or(&lower);
+    stem.strip_suffix(ASSET_SUFFIX)
+        .and_then(|stem| stem.strip_prefix("crafthost-"))
+        .is_some_and(|version| !version.is_empty())
+}
+
+/// Removes old release files and helper leftovers beside `keep`, so one EXE
+/// for the current version remains.
+fn cleanup_release_files(dir: &Path, keep: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path != keep && is_release_file(&path) {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 pub fn staged_path(version: &str) -> PathBuf {
@@ -247,7 +292,12 @@ pub fn cleanup_stale() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = fs::remove_file(temporary_target_path(&exe));
         let _ = fs::remove_file(backup_path(&exe));
+        if let Some(dir) = exe.parent() {
+            cleanup_release_files(dir, &exe);
+        }
     }
+    // A staged update from an earlier session has no pending install any more.
+    // Remove every saved exe and partial download so the folder stays clean.
     let dir = updates_dir();
     let Ok(entries) = fs::read_dir(&dir) else {
         return;
@@ -257,7 +307,7 @@ pub fn cleanup_stale() {
         if path
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| name.ends_with(".part"))
+            .is_some_and(|name| name.ends_with(".part") || name.ends_with(".exe"))
         {
             let _ = fs::remove_file(path);
         }
@@ -312,6 +362,7 @@ fn download_update_into(
         .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
     let staged = staged_path_for(dir, &manifest.version);
     if verify_file(&staged, manifest).is_ok() {
+        cleanup_release_files(dir, &staged);
         progress(1.0, "Using the already verified update");
         return Ok(staged);
     }
@@ -340,6 +391,7 @@ fn download_update_into(
         verify_file(&part, manifest)?;
         fs::rename(&part, &staged)
             .map_err(|error| format!("could not stage the update: {error}"))?;
+        cleanup_release_files(dir, &staged);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -368,8 +420,8 @@ pub fn download_update(
 }
 
 /// Start the staged executable in helper mode. It waits for this process to
-/// exit, verifies a copied sibling, atomically replaces the target while
-/// keeping the old exe as `.old`, and launches it with
+/// exit, verifies a copied sibling, installs it under the new release name,
+/// removes the old executable, and launches the new file with
 /// `--crafthost-updated <version>`.
 pub fn launch_helper(
     staged: &Path,
@@ -559,18 +611,35 @@ fn apply_update_helper(
     // Explicitly wait for the process that launched this helper. The atomic
     // replace below still retries briefly if Windows has not released the exe.
     wait_for_parent(parent_pid, Duration::from_secs(30))?;
-    let backup = backup_path(target);
-    let temporary = temporary_target_path(target);
+
+    // The new build gets the release name for the version it contains. An old
+    // executable with the previous name is removed after the swap.
+    let installed = installed_target(target, version);
+    let previous = (installed != target).then(|| target.to_path_buf());
+    let backup = backup_path(&installed);
+    let temporary = temporary_target_path(&installed);
     let _ = fs::remove_file(&temporary);
 
     let replace = (|| -> Result<(), String> {
-        // Never expose a partially copied executable at the real target path:
-        // copy and verify a sibling, then swap it in atomically.
+        // Never expose a partially copied executable at the launch path:
+        // copy and verify a sibling, then swap or rename it into place.
         fs::copy(staged, &temporary)
             .map_err(|error| format!("could not copy the verified update into place: {error}"))?;
         verify_file_parts(&temporary, sha256, size)?;
-        replace_executable_retry(target, &temporary, &backup)?;
-        Command::new(target)
+        if installed == target {
+            replace_executable_retry(target, &temporary, &backup)?;
+        } else {
+            // The new name is not the running file, so a plain rename cannot
+            // expose a partial executable. Remove only a leftover from an
+            // earlier attempt after the verified copy is ready.
+            if installed.exists() {
+                fs::remove_file(&installed)
+                    .map_err(|error| format!("could not remove the old update file: {error}"))?;
+            }
+            fs::rename(&temporary, &installed)
+                .map_err(|error| format!("could not install the verified update: {error}"))?;
+        }
+        Command::new(&installed)
             .arg(UPDATED_FLAG)
             .arg(version)
             .stdin(Stdio::null())
@@ -583,18 +652,30 @@ fn apply_update_helper(
 
     if let Err(error) = replace {
         let _ = fs::remove_file(&temporary);
-        // A failed launch still left a valid new target; restore the old one so
-        // the next manual start is the version the user was already running.
-        // Use the same atomic swap instead of remove-then-rename, which would
-        // reopen the empty-launch-path window during recovery.
-        if target.is_file() && backup.is_file() {
-            let failed = target.with_extension("failed");
-            let _ = replace_executable_retry(target, &backup, &failed);
-            let _ = fs::remove_file(&failed);
+        if installed == target {
+            // A failed launch still left a valid new target; restore the old
+            // one so the next manual start is the version the user was already
+            // running. The atomic swap avoids an empty launch-path window.
+            if target.is_file() && backup.is_file() {
+                let failed = target.with_extension("failed");
+                let _ = replace_executable_retry(target, &backup, &failed);
+                let _ = fs::remove_file(&failed);
+            }
+        } else {
+            // The old executable was never replaced; discard the new file so
+            // the next start is still the version that is installed.
+            let _ = fs::remove_file(&installed);
         }
         return Err(error);
     }
     let _ = fs::remove_file(backup);
+    let _ = fs::remove_file(staged);
+    if let Some(previous) = previous {
+        let _ = fs::remove_file(previous);
+    }
+    if let Some(dir) = installed.parent() {
+        cleanup_release_files(dir, &installed);
+    }
     Ok(())
 }
 
@@ -799,6 +880,55 @@ mod tests {
         assert!(error.contains("manifest says"), "{error}");
         server.join().unwrap();
         assert!(fs::read_dir(&dir).unwrap().flatten().next().is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_saved_and_installed_update_use_the_release_asset_name() {
+        let dir = scratch("asset-name");
+        assert_eq!(
+            asset_name("9.9.9"),
+            "crafthost-9.9.9-windows-x64.exe",
+            "one name for the download and the installed file"
+        );
+        assert_eq!(
+            staged_path_for(&dir, "9.9.9"),
+            dir.join("crafthost-9.9.9-windows-x64.exe")
+        );
+        assert_eq!(
+            installed_target(Path::new("crafthost-0.2.1-windows-x64.exe"), "0.2.2"),
+            PathBuf::from("crafthost-0.2.2-windows-x64.exe")
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn old_release_files_are_removed_but_the_current_exe_is_kept() {
+        let dir = scratch("release-cleanup");
+        let keep = dir.join("crafthost-0.2.2-windows-x64.exe");
+        fs::write(&keep, b"current").unwrap();
+        for old in [
+            "crafthost-0.2.0-windows-x64.exe",
+            "crafthost-0.2.1-windows-x64.exe.old",
+            "crafthost-0.2.2-windows-x64.exe.new",
+        ] {
+            fs::write(dir.join(old), b"old").unwrap();
+        }
+        fs::write(dir.join("readme.txt"), b"keep me").unwrap();
+
+        cleanup_release_files(&dir, &keep);
+
+        assert!(keep.is_file(), "the installed exe must stay");
+        assert!(
+            dir.join("readme.txt").is_file(),
+            "unrelated files must stay"
+        );
+        assert!(
+            !dir.join("crafthost-0.2.0-windows-x64.exe").exists(),
+            "an old release exe must be removed"
+        );
+        assert!(!dir.join("crafthost-0.2.1-windows-x64.exe.old").exists());
+        assert!(!dir.join("crafthost-0.2.2-windows-x64.exe.new").exists());
         let _ = fs::remove_dir_all(dir);
     }
 

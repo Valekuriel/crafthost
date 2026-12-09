@@ -65,6 +65,62 @@ impl App {
         self.app_settings_dialog(ctx);
         self.close_running_dialog(ctx);
         self.update_running_dialog(ctx);
+        self.changelog_dialog(ctx);
+    }
+
+    /// One short "what's new" window after the update helper installed and
+    /// launched this version. Dismissing it records the version so it never
+    /// returns; the app keeps working if that record cannot be written.
+    fn changelog_dialog(&mut self, ctx: &egui::Context) {
+        let Some(version) = self.changelog.open.clone() else {
+            return;
+        };
+        let Some(note) = crate::changelog::notes_for(&version) else {
+            self.changelog.open = None;
+            return;
+        };
+        let mut open = true;
+        let mut dismissed = false;
+        egui::Window::new("What's new in Crafthost")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(500.0)
+            .show(ctx, |ui| {
+                ui.set_width(480.0);
+                ui.label(
+                    RichText::new(format!("Crafthost {}", note.version))
+                        .size(17.0)
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new("What changed in this version")
+                        .size(11.5)
+                        .color(theme::MUTED),
+                );
+                ui.add_space(4.0);
+                for item in note.items {
+                    ui.label(
+                        RichText::new(format!("• {item}"))
+                            .size(12.0)
+                            .color(theme::TEXT),
+                    );
+                }
+                ui.add_space(8.0);
+                if theme::primary_button(ui, "Got it").clicked() {
+                    dismissed = true;
+                }
+            });
+        if dismissed || !open {
+            let (version, error) = (version.clone(), self.changelog.dismiss(&version).err());
+            if let Some(error) = error {
+                self.toast(
+                    format!("Crafthost {} was installed, but the changelog state could not be saved: {error}", version),
+                    true,
+                );
+            }
+        }
     }
 
     fn close_running_dialog(&mut self, ctx: &egui::Context) {

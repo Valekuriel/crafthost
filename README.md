@@ -161,7 +161,7 @@ The manifest is exactly:
 ```json
 {
   "version": "9.9.9",
-  "download_url": "https://crafthost-ra09ml.freebuff.site/downloads/Crafthost-9.9.9-windows-x64.exe",
+  "download_url": "https://crafthost-ra09ml.freebuff.site/downloads/crafthost-9.9.9-windows-x64.exe",
   "sha256": "64 hexadecimal characters",
   "size": 12345678,
   "notes": "optional release notes"
@@ -174,15 +174,19 @@ required, must be at most 64 MiB and must match the downloaded file. `sha256`
 is required and must match the file byte-for-byte. `download_url` must be HTTPS
 (loopback HTTP is accepted only by tests). The download is written to a `.part`
 file, checked, and only then renamed to a staged executable; a failed or
-cancelled download removes the part file. The verified update is installed
-through a helper mode of the staged executable: it explicitly waits for the old
-process id, copies the staged exe to a sibling, re-verifies its SHA-256, then
-uses Windows `ReplaceFileW` to swap it in atomically while keeping the old file
-as a `.old` backup, and relaunches it with `--crafthost-updated`. Because the
-swap is atomic, a crash cannot leave the launch path missing the executable.
-The old exe is never overwritten while running, and a helper failure is recorded
-for the next launch instead of being silent. This path is mock-tested here; a real Windows self-replace still needs
-a real release build and run.
+cancelled download removes the part file. The download and the installed file
+both use the release name `crafthost-<version>-windows-x64.exe`; the version is
+the one the manifest advertises. The verified update is installed through a
+helper mode of the staged executable: it explicitly waits for the old process
+id, copies the staged exe to a sibling, re-verifies its SHA-256, installs it
+under the new release name, removes the previous executable and any leftover
+temp or old-named release file, then relaunches it with `--crafthost-updated`.
+When the running file already has the new name, Windows `ReplaceFileW` swaps it
+atomically. The old exe is never overwritten while running, and a helper failure
+is recorded for the next launch instead of being silent. This path is
+mock-tested here; a real Windows self-replace still needs a real release build
+and run. A shortcut or taskbar pin that names the previous EXE must be updated
+once after the rename.
 
 If any server is running, **Install and restart** first names every affected
 server and asks. **Update on exit** is the safe choice: the verified update is
@@ -194,9 +198,12 @@ install while a Java/runtime or software install, restore, migration, backup,
 file/catalog install, playit.gg claim, or tunnel connection is still in flight.
 A skipped version is stored in `update-state.json` and is not offered
 automatically again; manual checks still show it. After a successful relaunch,
-Crafthost settings shows **Updated to** the new version. Relaunches are never silent with
-servers running, and a failed check or download is retryable from the same
-card.
+Crafthost settings shows **Updated to** the new version, and a short **What's
+new** window lists the changes for that version once. Its content is compiled
+into the app (no network call and no HTML); **Got it** or the window close
+button records the version in `changelog-seen.txt` so it does not open again.
+Relaunches are never silent with servers running, and a failed check or download
+is retryable from the same card.
 
 Pro mode
 --------
@@ -1192,6 +1199,7 @@ Layout
     src/minecraft.rs   server.properties, EULA, JDK downloads and jar checks
     src/java_runtime.rs per-server runtime manifest, verification, reuse and removal
     src/update.rs      release manifest, semver check, verified download, exe helper
+    src/changelog.rs   compiled one-time release notes and dismissed-version state
     src/loader.rs      Fabric/Quilt/Forge/NeoForge metadata, staged installs, launch args
     src/backup.rs      zip create/list/restore/delete, typed prune outcomes
     src/schedule.rs    schedule owner: normalization, policies, persistence, ticks, outcomes

@@ -1083,7 +1083,8 @@ impl App {
                         "java (unresolved until a runtime is installed)".to_string()
                     };
                     ui.add_space(6.0);
-                    match runtime::command_preview(&preview_java, &cfg) {
+                    let preview_major = self.java_major_for(&cfg, &preview_java);
+                    match runtime::command_preview(&preview_java, &cfg, preview_major) {
                         Ok(preview) => {
                             theme::inset().show(ui, |ui| {
                                 ui.set_width(ui.available_width());

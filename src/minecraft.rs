@@ -284,6 +284,15 @@ impl JavaInstall {
     }
 }
 
+/// The option that hides the JDK native-access warning on Java 21 and newer.
+pub const NATIVE_ACCESS_FLAG: &str = "--enable-native-access=ALL-UNNAMED";
+
+/// Java 8 and 17 reject `--enable-native-access`, so a launch adds it only
+/// for a selected runtime whose detected major is 21 or newer.
+pub fn supports_native_access(java_major: Option<u32>) -> bool {
+    java_major.is_some_and(|major| major >= 21)
+}
+
 fn exe_name() -> &'static str {
     if cfg!(windows) {
         "java.exe"
@@ -1710,6 +1719,29 @@ mod tests {
         assert_eq!(reloaded.port(), 25566);
         assert!(!reloaded.get_bool("online-mode", true));
         assert_eq!(reloaded.get_or("motd", ""), "Crafthost & friends");
+    }
+
+    #[test]
+    fn native_access_flag_is_only_for_java_21_and_newer() {
+        let cases = [
+            ("8", false),
+            ("17", false),
+            ("21", true),
+            ("25", true),
+            ("not-a-version", false),
+        ];
+        for (version, expected) in cases {
+            let java = JavaInstall {
+                path: String::new(),
+                version: Some(version.to_string()),
+            };
+            assert_eq!(
+                supports_native_access(java.major()),
+                expected,
+                "Java {version}"
+            );
+        }
+        assert!(!supports_native_access(None));
     }
 
     #[test]

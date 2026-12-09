@@ -10,6 +10,7 @@ use egui::{Align, Color32, Layout, RichText};
 
 use crate::backup::{self, BackupInfo, BackupRunOutcome};
 use crate::catalog;
+use crate::changelog;
 use crate::client_provision;
 use crate::files::{self, FilesState};
 use crate::firewall;
@@ -975,6 +976,8 @@ pub struct App {
     /// URL; production always uses the HTTPS constant in `update`.
     pub update_manifest_url: String,
     pub update: UpdateUi,
+    /// One-time "what's new" notes for a version that just replaced this exe.
+    pub changelog: changelog::Changelog,
     /// Close confirmation and graceful-stop state for live servers.
     pub close: CloseUi,
 
@@ -1133,6 +1136,7 @@ impl App {
         let mut app = Self::with_config(ctx, AppConfig::load());
         app.update.auto_check_pending = true;
         if let Some(version) = update::updated_notice() {
+            app.changelog = changelog::Changelog::after_update(&version);
             app.record_update_success(&version);
         }
         if let Some(error) = update::take_helper_error() {
@@ -1204,6 +1208,7 @@ impl App {
             catalog_base: "https://api.modrinth.com/v2".to_string(),
             update_manifest_url: update::MANIFEST_URL.to_string(),
             update: UpdateUi::default(),
+            changelog: changelog::Changelog::default(),
             close: CloseUi::default(),
             jobs: Vec::new(),
             delete_grace: Duration::from_secs(10),
@@ -2103,7 +2108,7 @@ impl App {
     /// The verified major version of an executable, when Crafthost knows it.
     /// A configured path that is not in either list is left unknown rather than
     /// guessed; the launch itself still checks the runtime it starts.
-    fn java_major_for(&self, cfg: &ServerConfig, path: &str) -> Option<u32> {
+    pub(crate) fn java_major_for(&self, cfg: &ServerConfig, path: &str) -> Option<u32> {
         if let Some(info) = java_runtime::server_runtime(cfg) {
             if info.java.to_string_lossy().eq_ignore_ascii_case(path) {
                 return Some(info.manifest.major);
@@ -2510,8 +2515,9 @@ impl App {
         }
         // The port the process will actually bind is the one on disk.
         let launch_port = Properties::load(&cfg.dir).port();
+        let java_major = self.java_major(selected_java);
         let runtime = self.runtime(id);
-        match runtime.start(&cfg, selected_java) {
+        match runtime.start(&cfg, selected_java, java_major) {
             Ok(()) => {
                 if let Some(ui) = self.server_ui.get_mut(id) {
                     ui.restart_at = None;
@@ -5110,9 +5116,11 @@ impl App {
             ));
             return;
         };
+        let java_major = self.java_major(&java);
         let plan = match provisioned.launch_plan(
             dir,
             Path::new(&java),
+            java_major,
             address,
             client_provision::PLAYER_NAME,
         ) {
