@@ -16690,6 +16690,43 @@ fn crafthost_settings_is_available_without_creating_a_server() {
 }
 
 #[test]
+fn about_area_shows_the_version_license_footer_and_both_legal_texts() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, Vec::new());
+    app.update.settings_open = true;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    // The About card is the last card in Crafthost settings.
+    scroll(&mut harness, egui::pos2(640.0, 480.0), -3000.0);
+    harness.run_steps(2);
+
+    harness.get_by_label("About Crafthost");
+    harness.get_by_label(&format!("Version {}", crafthost::version::VERSION));
+    harness.get_by_label("Public name: Valekuriel");
+    harness.get_by_label(crafthost::legal::LICENSE);
+    harness.get_by_label(crafthost::legal::FOOTER);
+
+    // Privacy is last, so it is still on screen when it opens; Terms is above
+    // it, so opening Terms afterwards cannot push the header out of view.
+    harness.get_by_label("Privacy Policy").click();
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label(crafthost::legal::PRIVACY).is_some(),
+        "the Privacy Policy must open in the app"
+    );
+    harness.get_by_label("Terms of Use").click();
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label(crafthost::legal::TERMS).is_some(),
+        "the Terms of Use must open in the app"
+    );
+    snapshot_only(&mut harness, "31b-crafthost-about");
+}
+
+#[test]
 fn update_error_heading_distinguishes_download_from_check_failure() {
     let _guard = serial();
     let _scratch = scratch();

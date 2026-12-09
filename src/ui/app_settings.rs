@@ -49,6 +49,8 @@ impl App {
                         self.update_card(ui);
                         ui.add_space(8.0);
                         self.curseforge_card(ui);
+                        ui.add_space(8.0);
+                        about_card(ui);
                     });
                 ui.add_space(8.0);
                 if theme::ghost_button(ui, "Close").clicked() {
@@ -427,4 +429,47 @@ impl App {
             self.set_update_skipped(skipped);
         }
     }
+}
+
+/// The About area. It uses the package version and the one module that owns
+/// the legal texts, so neither is copied into UI code. The terms open in this
+/// window, not in a browser.
+fn about_card(ui: &mut egui::Ui) {
+    use crate::legal;
+    use crate::version;
+
+    theme::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        card_header(
+            ui,
+            "About Crafthost",
+            "Version and the short legal texts",
+            |_ui| {},
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("Version {}", version::VERSION))
+                    .size(11.0)
+                    .color(theme::MUTED),
+            );
+            ui.label(
+                RichText::new(format!("Public name: {}", legal::PUBLIC_NAME))
+                    .size(11.0)
+                    .color(theme::MUTED),
+            );
+        });
+        ui.label(RichText::new(legal::LICENSE).size(10.5).color(theme::TEXT));
+        ui.label(RichText::new(legal::FOOTER).size(10.5).color(theme::MUTED));
+        ui.add_space(4.0);
+        for (title, text) in [
+            ("Terms of Use", legal::TERMS),
+            ("Privacy Policy", legal::PRIVACY),
+        ] {
+            egui::CollapsingHeader::new(RichText::new(title).size(12.0).strong())
+                .id_salt(title)
+                .show(ui, |ui| {
+                    ui.label(RichText::new(text).size(10.5).color(theme::MUTED));
+                });
+        }
+    });
 }

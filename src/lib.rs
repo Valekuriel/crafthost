@@ -9,6 +9,7 @@ pub mod firewall;
 pub mod icons;
 pub mod java_runtime;
 pub mod join;
+pub mod legal;
 pub mod loader;
 pub mod migration;
 pub mod minecraft;
