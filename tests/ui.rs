@@ -3785,6 +3785,221 @@ fn files_tab_row_context_menu_opens_folders_and_files() {
 }
 
 #[test]
+fn files_tab_renames_a_file_and_a_folder_in_place() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("files-rename");
+    fs::create_dir_all(dir.join("notes")).unwrap();
+    fs::write(dir.join("notes/keep.txt"), "keep\n").unwrap();
+    fs::write(dir.join("eula.txt"), "eula\n").unwrap();
+    fs::write(dir.join("taken.txt"), "taken\n").unwrap();
+    let app = make_app(
+        &egui::Context::default(),
+        vec![server_config("files-rename", "Files Rename", &dir)],
+    );
+    let mut harness = harness(app);
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+
+    // A file is renamed through the toolbar field. Enter keeps the new name.
+    harness.get_by_label("eula.txt").click();
+    harness.run_steps(1);
+    harness.get_by_label("Rename…").click();
+    harness.run_steps(2);
+    assert!(
+        harness.state().server_ui["files-rename"]
+            .files
+            .rename
+            .is_some(),
+        "Rename… must open the name field"
+    );
+    snapshot_only(&mut harness, "18e-files-rename");
+    // Type a replacement without selecting all first: the field opens with
+    // the old name selected, so this must replace it, not append to it.
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::Text("eula-renamed.txt".to_string()));
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().server_ui["files-rename"]
+            .files
+            .rename
+            .as_ref()
+            .map(|draft| draft.name.as_str()),
+        Some("eula-renamed.txt"),
+        "typing must replace the selected old name"
+    );
+    harness.press_key(egui::Key::Enter);
+    harness.run_steps(2);
+    assert!(dir.join("eula-renamed.txt").is_file());
+    assert!(!dir.join("eula.txt").exists());
+    assert_eq!(
+        fs::read_to_string(dir.join("eula-renamed.txt")).unwrap(),
+        "eula\n",
+        "a rename must not change the file contents"
+    );
+    assert!(harness.query_by_label("eula-renamed.txt").is_some());
+    assert!(harness.query_by_label("eula.txt").is_none());
+    assert!(
+        harness.state().server_ui["files-rename"]
+            .files
+            .rename
+            .is_none(),
+        "a successful rename closes the field"
+    );
+    assert!(
+        harness.state().toasts.last().map_or(false, |toast| toast
+            .text
+            .contains("Renamed eula.txt to eula-renamed.txt")),
+        "the rename should be reported"
+    );
+
+    // Escape cancels the field and leaves the file alone.
+    harness.get_by_label("eula-renamed.txt").click();
+    harness.run_steps(1);
+    harness.get_by_label("Rename…").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "New name", "discarded.txt");
+    harness.press_key(egui::Key::Escape);
+    harness.run_steps(2);
+    assert!(!dir.join("discarded.txt").exists());
+    assert!(dir.join("eula-renamed.txt").is_file());
+    assert!(harness.state().server_ui["files-rename"]
+        .files
+        .rename
+        .is_none());
+
+    // An existing target is refused, both files stay unchanged, and the
+    // field stays open so the name can be corrected.
+    harness.get_by_label("eula-renamed.txt").click();
+    harness.run_steps(1);
+    harness.get_by_label("Rename…").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "New name", "taken.txt");
+    harness.press_key(egui::Key::Enter);
+    harness.run_steps(2);
+    assert!(harness.state().server_ui["files-rename"]
+        .files
+        .rename
+        .is_some());
+    assert!(
+        harness
+            .state()
+            .toasts
+            .last()
+            .map_or(false, |toast| toast.error
+                && toast.text.contains("already exists")),
+        "an existing target must be a plain error, not a silent replace"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("eula-renamed.txt")).unwrap(),
+        "eula\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("taken.txt")).unwrap(),
+        "taken\n"
+    );
+    harness.press_key(egui::Key::Escape);
+    harness.run_steps(2);
+    assert!(harness.state().server_ui["files-rename"]
+        .files
+        .rename
+        .is_none());
+
+    // A folder is renamed through its row menu. The open folder stays root and
+    // its contents move with it.
+    let notes_row = bounds(&harness, "notes");
+    secondary_click_label(&mut harness, "notes");
+    click_menu_item(&mut harness, "Rename…", notes_row);
+    replace_text(&mut harness, "New name", "notes-renamed");
+    harness.press_key(egui::Key::Enter);
+    harness.run_steps(2);
+    assert!(dir.join("notes-renamed/keep.txt").is_file());
+    assert!(!dir.join("notes").exists());
+    assert!(harness.query_by_label("notes-renamed").is_some());
+    assert!(
+        harness.state().server_ui["files-rename"]
+            .files
+            .relative
+            .as_os_str()
+            .is_empty(),
+        "renaming a folder must not navigate away from the current folder"
+    );
+
+    // Renaming a file inside an open subfolder updates that row without
+    // closing the subfolder or reloading the listing.
+    harness.get_by_label("notes-renamed").click();
+    harness.run_steps(2);
+    harness.get_by_label("keep.txt").click();
+    harness.run_steps(1);
+    harness.get_by_label("Rename…").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "New name", "kept.txt");
+    // A new file appears on disk while the rename is open. A full reload on
+    // success would show it; an in-place row update must not.
+    fs::write(dir.join("notes-renamed/while-renaming.txt"), "new\n").unwrap();
+    harness.press_key(egui::Key::Enter);
+    harness.run_steps(2);
+    assert!(dir.join("notes-renamed/kept.txt").is_file());
+    assert!(!dir.join("notes-renamed/keep.txt").exists());
+    assert_eq!(
+        harness.state().server_ui["files-rename"].files.relative,
+        PathBuf::from("notes-renamed"),
+        "the open subfolder must stay open"
+    );
+    assert!(harness.query_by_label("kept.txt").is_some());
+    assert!(
+        harness.query_by_label("while-renaming.txt").is_none(),
+        "a rename must update the row in place, not reload the folder"
+    );
+}
+
+#[test]
+fn renaming_a_scrolled_file_keeps_its_row_in_place() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("files-rename-scroll");
+    for index in 0..40 {
+        fs::write(dir.join(format!("scroll-{index:02}.txt")), "row\n").unwrap();
+    }
+    let app = make_app(
+        &egui::Context::default(),
+        vec![server_config(
+            "files-rename-scroll",
+            "Files Rename Scroll",
+            &dir,
+        )],
+    );
+    let mut harness = harness(app);
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+    scroll(&mut harness, egui::pos2(700.0, 500.0), -2000.0);
+    harness.run_steps(2);
+
+    let before = bounds(&harness, "scroll-39.txt");
+    assert!(
+        before.1 > 300.0 && before.3 < 800.0,
+        "the last row should be visible after scrolling: {before:?}"
+    );
+    harness.get_by_label("scroll-39.txt").click();
+    harness.run_steps(1);
+    harness.get_by_label("Rename…").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "New name", "scroll-39-renamed.txt");
+    harness.press_key(egui::Key::Enter);
+    harness.run_steps(2);
+
+    let after = bounds(&harness, "scroll-39-renamed.txt");
+    assert!(
+        (after.1 - before.1).abs() < 1.0,
+        "the scrolled row moved from y={} to y={}",
+        before.1,
+        after.1
+    );
+}
+
+#[test]
 fn files_tab_breadcrumb_navigation_ends_a_folder_click_gesture() {
     let _guard = serial();
     let _scratch = scratch();

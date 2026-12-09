@@ -93,6 +93,17 @@ impl FileEditor {
     }
 }
 
+/// The entry being renamed, with the text field's current contents. The draft
+/// lives until Enter renames it, Escape cancels it, or a reload finds that the
+/// entry is gone.
+#[derive(Clone, Debug)]
+pub struct RenameDraft {
+    pub relative: PathBuf,
+    pub name: String,
+    /// Focus the field on the next frame, once the menu that opened it closed.
+    pub focus: bool,
+}
+
 /// Per-server state of the Files tab. It survives tab switches and resets when
 /// the server folder itself changes.
 #[derive(Clone, Debug, Default)]
@@ -108,6 +119,7 @@ pub struct FilesState {
     pub editor: Option<FileEditor>,
     pub new_folder_open: bool,
     pub folder_name: String,
+    pub rename: Option<RenameDraft>,
     pub pending_delete: Option<PathBuf>,
     /// The install form is open. Keeping its source text lets a refusal show a
     /// toast without making the user retype the path.
@@ -155,6 +167,14 @@ impl FilesState {
         }) {
             self.selected = None;
         }
+        if self.rename.as_ref().is_some_and(|draft| {
+            !self
+                .entries
+                .iter()
+                .any(|entry| entry.relative == draft.relative)
+        }) {
+            self.rename = None;
+        }
         self.loaded = true;
     }
 
@@ -162,11 +182,51 @@ impl FilesState {
         self.relative = safe_relative(&relative).unwrap_or_default();
         self.selected = None;
         self.editor = None;
+        self.rename = None;
         self.pending_delete = None;
         self.new_folder_open = false;
         self.folder_name.clear();
         self.close_install();
         self.reload();
+    }
+
+    /// Opens the rename field for one entry and closes every other pending
+    /// form, so two actions cannot change the same row.
+    pub fn begin_rename(&mut self, relative: PathBuf) {
+        let Some(name) = relative
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            return;
+        };
+        self.rename = Some(RenameDraft {
+            relative,
+            name,
+            focus: true,
+        });
+        self.pending_delete = None;
+        self.new_folder_open = false;
+        self.folder_name.clear();
+        self.close_install();
+    }
+
+    /// Updates the listing after a successful rename without re-reading the
+    /// folder, so the scroll offset and the open subfolder stay where they are.
+    pub fn apply_rename(&mut self, from: &Path, to: PathBuf) {
+        let Some(name) = to
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            return;
+        };
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.relative == from) {
+            entry.name = name;
+            entry.relative = to.clone();
+        }
+        sort_entries(&mut self.entries);
+        if self.selected.as_deref() == Some(from) {
+            self.selected = Some(to);
+        }
     }
 
     /// Closes the install form and clears its one-shot confirmation. The
@@ -369,6 +429,13 @@ pub fn list_directory(root: &Path, relative: &Path) -> Result<Vec<FileEntry>, St
         });
     }
 
+    sort_entries(&mut entries);
+    Ok(entries)
+}
+
+/// Folders first, then names case-insensitively. One order for a fresh
+/// listing and for a row renamed in place.
+fn sort_entries(entries: &mut [FileEntry]) {
     entries.sort_by(|a, b| {
         let a_directory = a.kind == EntryKind::Directory;
         let b_directory = b.kind == EntryKind::Directory;
@@ -377,7 +444,6 @@ pub fn list_directory(root: &Path, relative: &Path) -> Result<Vec<FileEntry>, St
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.name.cmp(&b.name))
     });
-    Ok(entries)
 }
 
 /// Reads an existing UTF-8 text file. Binary, invalid UTF-8 and oversized
@@ -477,6 +543,102 @@ pub fn create_directory(root: &Path, parent: &Path, name: &str) -> Result<PathBu
         return Err("That path is outside the server folder.".to_string());
     }
     Ok(relative)
+}
+
+/// Renames one existing file or folder in its own folder. Only the last path
+/// segment changes; the parent is resolved and checked first, so `..`, a
+/// separator, or an absolute name cannot move anything. An existing target is
+/// refused before the rename and again by the no-replace move.
+pub fn rename_entry(root: &Path, relative: &Path, new_name: &str) -> Result<PathBuf, String> {
+    let clean = safe_relative(relative)?;
+    let file_name = clean
+        .file_name()
+        .ok_or_else(|| "The server folder cannot be renamed here.".to_string())?;
+    let old_name = file_name.to_string_lossy().into_owned();
+    let new_name = new_name.trim();
+    if new_name.is_empty() {
+        return Err("Enter a new name.".to_string());
+    }
+    validate_name(new_name)?;
+    let parent = clean.parent().unwrap_or_else(|| Path::new(""));
+    let root = canonical_root(root)?;
+    let parent_path = resolve_existing(&root, parent)?;
+    // Follow the entry once to prove it does not point outside the server.
+    // The rename itself still acts on the name in its parent, so a link is
+    // renamed, never its target.
+    resolve_existing(&root, &clean)?;
+    if new_name == old_name {
+        return Ok(clean);
+    }
+    let source = parent_path.join(file_name);
+    let target = parent_path.join(new_name);
+    let mut renamed = parent.to_path_buf();
+    renamed.push(new_name);
+    if fs::symlink_metadata(&target).is_ok() {
+        // Windows compares names without case. Allow a case-only rename of
+        // this same entry, but never let one entry replace another.
+        let same_entry = matches!(
+            (fs::canonicalize(&source), fs::canonicalize(&target)),
+            (Ok(source), Ok(target)) if source == target
+        );
+        let case_only = old_name != new_name && old_name.eq_ignore_ascii_case(new_name);
+        if !(same_entry && case_only) {
+            return Err(name_exists_error(new_name));
+        }
+    }
+    match rename_no_replace(&source, &target) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(name_exists_error(new_name));
+        }
+        Err(error) => {
+            return Err(format!(
+                "Could not rename {}: {error}",
+                display_path(&clean)
+            ));
+        }
+    }
+    resolve_existing(&root, &renamed)?;
+    Ok(renamed)
+}
+
+fn name_exists_error(name: &str) -> String {
+    format!("\"{name}\" already exists in this folder. Choose another name.")
+}
+
+/// Moves a name without replacing anything. Windows exposes this directly;
+/// elsewhere the caller's existence check is repeated immediately before the
+/// rename, which is the strongest portable no-replace move for folders.
+#[cfg(windows)]
+fn rename_no_replace(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    let source = wide(source);
+    let target = wide(target);
+    // Omitting MOVEFILE_REPLACE_EXISTING makes Windows refuse an existing
+    // target instead of replacing it.
+    let moved = unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+    if moved == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn rename_no_replace(source: &Path, target: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(target).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "the target already exists",
+        ));
+    }
+    fs::rename(source, target)
 }
 
 /// Deletes one file. Folders are deliberately not recursive here.
@@ -1502,5 +1664,150 @@ mod tests {
         assert!(state.relative.as_os_str().is_empty());
         assert!(state.editor.is_none());
         assert!(state.folder_name.is_empty());
+    }
+
+    #[test]
+    fn renaming_changes_only_the_last_segment_and_keeps_contents() {
+        let (_scratch, root) = scratch("rename");
+        fs::create_dir(root.join("plugins")).unwrap();
+        fs::write(root.join("plugins/example.yml"), "enabled: true\n").unwrap();
+
+        let renamed = rename_entry(&root, Path::new("plugins/example.yml"), "renamed.yml").unwrap();
+        assert_eq!(renamed, PathBuf::from("plugins/renamed.yml"));
+        assert!(!root.join("plugins/example.yml").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("plugins/renamed.yml")).unwrap(),
+            "enabled: true\n",
+            "a rename must not change the file contents"
+        );
+
+        fs::create_dir_all(root.join("config/old")).unwrap();
+        fs::write(root.join("config/old/keep.txt"), "keep\n").unwrap();
+        let renamed = rename_entry(&root, Path::new("config/old"), "new").unwrap();
+        assert_eq!(renamed, PathBuf::from("config/new"));
+        assert!(root.join("config/new/keep.txt").is_file());
+        assert!(!root.join("config/old").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("config/new/keep.txt")).unwrap(),
+            "keep\n"
+        );
+
+        // The same name is a no-op, not a delete and recreate.
+        assert_eq!(
+            rename_entry(&root, Path::new("config/new"), "new").unwrap(),
+            PathBuf::from("config/new")
+        );
+    }
+
+    #[test]
+    fn rename_rejects_empty_reserved_separator_existing_and_outside_targets() {
+        let (_scratch, root) = scratch("rename-refusals");
+        fs::write(root.join("a.txt"), b"a").unwrap();
+        fs::write(root.join("b.txt"), b"b").unwrap();
+
+        for name in ["", "   ", ".", "..", "sub/a.txt", "sub\\a.txt", "../a.txt"] {
+            let error = rename_entry(&root, Path::new("a.txt"), name).unwrap_err();
+            assert!(!error.is_empty(), "{name:?} must explain the refusal");
+        }
+        let error = rename_entry(&root, Path::new("a.txt"), "b.txt").unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"a");
+        assert_eq!(
+            fs::read(root.join("b.txt")).unwrap(),
+            b"b",
+            "an existing target must keep its contents"
+        );
+
+        // A source outside the server folder is refused before any change.
+        assert!(rename_entry(&root, Path::new("../a.txt"), "c.txt").is_err());
+        assert!(root.join("a.txt").is_file());
+        // The server folder itself is not a row and cannot be renamed here.
+        assert!(rename_entry(&root, Path::new(""), "other").is_err());
+    }
+
+    #[test]
+    fn renaming_a_link_that_points_outside_is_refused() {
+        let (_scratch, root) = scratch("rename-symlink");
+        let (_outside_scratch, outside) = scratch("rename-symlink-outside");
+        fs::write(outside.join("secret.txt"), b"secret").unwrap();
+        let link = root.join("linked-folder");
+        #[cfg(windows)]
+        let created = {
+            let direct = std::os::windows::fs::symlink_dir(&outside, &link);
+            if direct.is_ok() {
+                Ok(())
+            } else {
+                // A junction needs neither developer mode nor elevation, so
+                // this check still runs on a locked-down Windows host.
+                match std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&link)
+                    .arg(&outside)
+                    .output()
+                {
+                    Ok(output) if output.status.success() => Ok(()),
+                    Ok(output) => Err(std::io::Error::other(
+                        String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                    )),
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&outside, &link);
+        #[cfg(not(any(windows, unix)))]
+        let created: std::io::Result<()> = Err(std::io::Error::other("symlinks unavailable"));
+        if created.is_err() {
+            eprintln!("skipping link rename test: this host cannot create a link");
+            return;
+        }
+
+        let error = rename_entry(&root, Path::new("linked-folder"), "moved-folder").unwrap_err();
+        assert!(error.contains("outside"), "{error}");
+        assert!(outside.join("secret.txt").exists());
+        assert!(!root.join("moved-folder").exists());
+        assert!(
+            fs::symlink_metadata(&link).is_ok(),
+            "a refused rename must leave the link in place"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_case_only_rename_keeps_the_same_file() {
+        let (_scratch, root) = scratch("rename-case");
+        fs::write(root.join("eula.txt"), b"eula").unwrap();
+
+        let renamed = rename_entry(&root, Path::new("eula.txt"), "EULA.txt").unwrap();
+        assert_eq!(renamed, PathBuf::from("EULA.txt"));
+        assert_eq!(fs::read_to_string(root.join("EULA.txt")).unwrap(), "eula");
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            1,
+            "a case-only rename must not leave two copies"
+        );
+    }
+
+    #[test]
+    fn a_rename_updates_the_row_without_reloading_the_folder() {
+        let (_scratch, root) = scratch("rename-state");
+        fs::create_dir(root.join("notes")).unwrap();
+        fs::write(root.join("notes/keep.txt"), b"keep").unwrap();
+        let mut state = FilesState::default();
+        state.ensure_root(&root);
+        state.navigate(PathBuf::from("notes"));
+        state.selected = Some(PathBuf::from("notes/keep.txt"));
+        state.begin_rename(PathBuf::from("notes/keep.txt"));
+        let draft = state.rename.take().expect("rename draft");
+        assert_eq!(draft.name, "keep.txt");
+
+        let to = rename_entry(&root, Path::new("notes/keep.txt"), "kept.txt").unwrap();
+        state.apply_rename(Path::new("notes/keep.txt"), to);
+        assert_eq!(state.relative, PathBuf::from("notes"));
+        assert_eq!(state.selected, Some(PathBuf::from("notes/kept.txt")));
+        assert!(state.rename.is_none());
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.entries[0].name, "kept.txt");
+        assert_eq!(state.entries[0].relative, PathBuf::from("notes/kept.txt"));
     }
 }

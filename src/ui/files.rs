@@ -22,6 +22,7 @@ const INSTALL_BUSY_WARNING: &str =
 enum FilesMutation {
     Saved(PathBuf),
     Deleted(PathBuf),
+    Renamed { from: PathBuf, to: PathBuf },
 }
 
 struct InstallIntent {
@@ -41,6 +42,7 @@ const MODIFIED_COLUMN_COMPACT: f32 = 104.0;
 /// folder or the selected file, never on a row's own button.
 enum FilesToolbarAction {
     Open,
+    Rename,
     Delete,
     Refresh,
     Install,
@@ -51,6 +53,7 @@ enum FileRowAction {
     Navigate(PathBuf),
     Select(PathBuf),
     Open(PathBuf),
+    Rename(PathBuf),
     Delete(PathBuf),
 }
 
@@ -113,6 +116,7 @@ impl App {
             // so a refusal does not make the user retype the path.
             state.new_folder_open = false;
             state.folder_name.clear();
+            state.rename = None;
             state.pending_delete = None;
             state.install_replace = None;
         }
@@ -156,10 +160,11 @@ impl App {
             self.tab = Tab::Mods;
         }
         if let Some(mutation) = mutation {
-            let relative = match mutation {
-                FilesMutation::Saved(path) | FilesMutation::Deleted(path) => path,
+            let (before, after) = match mutation {
+                FilesMutation::Saved(path) | FilesMutation::Deleted(path) => (path.clone(), path),
+                FilesMutation::Renamed { from, to } => (from, to),
             };
-            if files::is_server_properties(&relative) {
+            if files::is_server_properties(&before) || files::is_server_properties(&after) {
                 // Settings, the stopped header and Test join cache the parsed
                 // properties and port. A raw save or delete must refresh them.
                 // An explicit file edit is a newer owner of the file than a
@@ -249,9 +254,10 @@ fn render(
     }
     install_panel(ui, state, status, busy, install_request);
     new_folder_panel(ui, state, notice);
-    let mutation = delete_panel(ui, state, status, props_dirty, notice);
+    let renamed = rename_panel(ui, state, status, notice);
+    let deleted = delete_panel(ui, state, status, props_dirty, notice);
     listing(ui, state, busy, notice);
-    mutation
+    renamed.or(deleted)
 }
 
 fn header(ui: &mut egui::Ui, state: &FilesState, status: Status, busy: bool) {
@@ -474,6 +480,109 @@ fn new_folder_panel(
     }
 }
 
+fn rename_panel(
+    ui: &mut egui::Ui,
+    state: &mut FilesState,
+    status: Status,
+    notice: &mut Option<(String, bool)>,
+) -> Option<FilesMutation> {
+    let Some(mut draft) = state.rename.take() else {
+        return None;
+    };
+    let mut commit = false;
+    let mut cancel = false;
+    theme::inset().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Renaming").size(13.0).strong());
+            theme::chip(ui, &files::display_relative(&draft.relative), theme::MUTED);
+        });
+        ui.horizontal(|ui| {
+            let label = ui.label(RichText::new("New name").size(12.0).color(theme::MUTED));
+            let mut output = egui::TextEdit::singleline(&mut draft.name)
+                .hint_text("new name")
+                .desired_width(260.0)
+                .show(ui);
+            let response = output.response.labelled_by(label.id);
+            if draft.focus {
+                // Start with the whole name selected, so typing replaces it
+                // instead of appending to the old name.
+                response.request_focus();
+                output.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(draft.name.chars().count()),
+                )));
+                output.state.store(ui.ctx(), response.id);
+                draft.focus = false;
+            }
+            // Enter and Escape are read only while this field owns the
+            // keyboard, so a key meant for another widget cannot rename here.
+            let submitted = (response.has_focus() || response.lost_focus())
+                && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            let escaped = (response.has_focus() || response.lost_focus())
+                && ui.input(|input| input.key_pressed(egui::Key::Escape));
+            if submitted {
+                commit = true;
+            }
+            if escaped || theme::ghost_button(ui, "Cancel rename").clicked() {
+                cancel = true;
+            }
+        });
+        ui.label(
+            RichText::new(
+                "Only this name changes. The entry stays in this folder. Press Enter to rename it, or Escape to cancel.",
+            )
+            .size(10.5)
+            .color(theme::MUTED),
+        );
+        if status.is_active() {
+            ui.label(
+                RichText::new(
+                    "The server is running. Renaming a file it is using can break the \
+                     running server.",
+                )
+                .size(10.5)
+                .color(theme::AMBER),
+            );
+        }
+    });
+    if commit {
+        let current = draft
+            .relative
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if draft.name.trim() == current {
+            *notice = Some(("The name did not change.".to_string(), false));
+            return None;
+        }
+        match files::rename_entry(&state.root, &draft.relative, &draft.name) {
+            Ok(to) => {
+                let from = draft.relative.clone();
+                let label = files::display_relative(&to);
+                let previous = files::display_relative(&from);
+                state.apply_rename(&from, to.clone());
+                *notice = Some((format!("Renamed {previous} to {label}."), false));
+                Some(FilesMutation::Renamed { from, to })
+            }
+            Err(error) => {
+                // Keep the field open with the refused text, so the user can
+                // correct it instead of starting over, and give it the keyboard
+                // back after Enter took focus away.
+                *notice = Some((error, true));
+                draft.focus = true;
+                state.rename = Some(draft);
+                None
+            }
+        }
+    } else {
+        if !cancel {
+            state.rename = Some(draft);
+        }
+        None
+    }
+}
+
 fn delete_panel(
     ui: &mut egui::Ui,
     state: &mut FilesState,
@@ -596,6 +705,22 @@ fn files_toolbar(ui: &mut egui::Ui, state: &FilesState, busy: bool) -> Option<Fi
         }
         open.on_disabled_hover_text("Select a file first.");
 
+        let rename = ui
+            .add_enabled_ui(has_selection && !busy && state.rename.is_none(), |ui| {
+                theme::ghost_button(ui, "Rename…")
+            })
+            .inner;
+        if rename.clicked() {
+            action = Some(FilesToolbarAction::Rename);
+        }
+        rename.on_disabled_hover_text(if busy {
+            "Wait for the background job to finish."
+        } else if state.rename.is_some() {
+            "Finish the current rename first."
+        } else {
+            "Select a file first."
+        });
+
         let delete = ui
             .add_enabled_ui(has_selection && !busy, |ui| {
                 theme::danger_button(ui, "Delete…")
@@ -663,6 +788,11 @@ fn apply_toolbar_action(
                 open_editor(state, relative, notice);
             }
         }
+        FilesToolbarAction::Rename => {
+            if let Some(relative) = selected_file(state).map(|entry| entry.relative.clone()) {
+                state.begin_rename(relative);
+            }
+        }
         FilesToolbarAction::Delete => {
             if let Some(relative) = selected_file(state).map(|entry| entry.relative.clone()) {
                 request_delete(state, relative);
@@ -674,11 +804,13 @@ fn apply_toolbar_action(
             state.install_replace = None;
             state.new_folder_open = false;
             state.folder_name.clear();
+            state.rename = None;
             state.pending_delete = None;
         }
         FilesToolbarAction::NewFolder => {
             state.new_folder_open = !state.new_folder_open;
             state.folder_name.clear();
+            state.rename = None;
             if state.new_folder_open {
                 state.close_install();
                 state.pending_delete = None;
@@ -696,6 +828,7 @@ fn apply_row_action(
         FileRowAction::Navigate(path) => state.navigate(path),
         FileRowAction::Select(path) => state.selected = Some(path),
         FileRowAction::Open(path) => open_editor(state, path, notice),
+        FileRowAction::Rename(path) => state.begin_rename(path),
         FileRowAction::Delete(path) => request_delete(state, path),
     }
 }
@@ -704,6 +837,7 @@ fn request_delete(state: &mut FilesState, relative: PathBuf) {
     state.pending_delete = Some(relative);
     state.new_folder_open = false;
     state.folder_name.clear();
+    state.rename = None;
     state.close_install();
 }
 
@@ -1039,10 +1173,24 @@ fn file_row(
                     action = Some(FileRowAction::Navigate(entry.relative.clone()));
                     ui.close_menu();
                 }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Rename…"))
+                    .clicked()
+                {
+                    action = Some(FileRowAction::Rename(entry.relative.clone()));
+                    ui.close_menu();
+                }
             }
             EntryKind::File => {
                 if ui.button("Open").clicked() {
                     action = Some(FileRowAction::Open(entry.relative.clone()));
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Rename…"))
+                    .clicked()
+                {
+                    action = Some(FileRowAction::Rename(entry.relative.clone()));
                     ui.close_menu();
                 }
                 if ui
@@ -1116,6 +1264,7 @@ fn open_editor(state: &mut FilesState, relative: PathBuf, notice: &mut Option<(S
         Ok(text) => {
             state.editor = Some(FileEditor::new(relative, text));
             state.pending_delete = None;
+            state.rename = None;
             state.new_folder_open = false;
             state.folder_name.clear();
             state.close_install();
