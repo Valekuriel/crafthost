@@ -246,6 +246,10 @@ pub struct AppConfig {
     /// Arguments for `join_client_path`. Supports `{server}`, `{port}`,
     /// `{address}`, `{version}` and `{player}`.
     pub join_client_args: String,
+    /// Optional CurseForge API key entered by the owner. Empty by default and
+    /// never shipped. It is stored only in this local config file and is sent
+    /// only to the CurseForge API.
+    pub curseforge_api_key: String,
 }
 
 #[derive(Deserialize)]
@@ -426,6 +430,16 @@ mod tests {
         assert!(restored.pro_mode);
         assert_eq!(restored.pro_launch_override, config.pro_launch_override);
         assert_eq!(restored.jar_path().to_string_lossy(), config.jar);
+    }
+
+    #[test]
+    fn a_curseforge_key_stays_local_and_empty_by_default() {
+        assert!(AppConfig::default().curseforge_api_key.is_empty());
+        let mut config = AppConfig::default();
+        config.curseforge_api_key = "local-test-key".to_string();
+        let json = serde_json::to_string(&config).unwrap();
+        let restored: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.curseforge_api_key, "local-test-key");
     }
 
     #[test]

@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use chrono::{DateTime, Local};
 use egui::{Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Vec2};
 
-use crate::app::{App, CatalogUi};
+use crate::app::{App, Tab};
 use crate::backup::human_size;
 use crate::catalog::{self, CatalogMode};
 use crate::files::{self, EntryKind, FileEditor, FilesState, InstallDestination};
@@ -91,8 +91,7 @@ impl App {
         } else {
             CatalogMode::for_software(&cfg.software)
         };
-        let catalog_version = cfg.version.clone();
-        let catalog_base = self.catalog_base.clone();
+
         // Install, edit and delete warnings must see a JVM belonging to any
         // config for this exact folder, not only the selected config's cached
         // status.
@@ -100,8 +99,6 @@ impl App {
         let busy = self.job_in_flight(id);
         let mut state =
             std::mem::take(&mut self.server_ui.entry(id.to_string()).or_default().files);
-        let mut catalog =
-            std::mem::take(&mut self.server_ui.entry(id.to_string()).or_default().catalog);
         state.ensure_root(&root);
         let reload = !state.loaded || state.reload_requested || (!busy && state.was_busy);
         state.reload_requested = false;
@@ -137,30 +134,26 @@ impl App {
 
         let mut notice: Option<(String, bool)> = None;
         let mut install_request = None;
-        let mut catalog_install = None;
+        let mut browse_catalog = false;
         let mutation = render(
             ui,
             &mut state,
-            &mut catalog,
             catalog_mode,
-            &catalog_version,
-            &catalog_base,
             status,
             busy,
             props_dirty,
             pro_mode,
             &mut install_request,
-            &mut catalog_install,
+            &mut browse_catalog,
             &mut notice,
         );
 
         self.server_ui.entry(id.to_string()).or_default().files = state;
-        self.server_ui.entry(id.to_string()).or_default().catalog = catalog;
         if let Some(request) = install_request {
             self.handle_install_request(id, request);
         }
-        if let Some(request) = catalog_install {
-            self.handle_catalog_install(id, request);
+        if browse_catalog {
+            self.tab = Tab::Mods;
         }
         if let Some(mutation) = mutation {
             let relative = match mutation {
@@ -180,7 +173,7 @@ impl App {
         }
     }
 
-    fn handle_catalog_install(&mut self, id: &str, request: catalog::InstallRequest) {
+    pub(crate) fn handle_catalog_install(&mut self, id: &str, request: catalog::InstallRequest) {
         // The catalog writes into the same folder as the manual installer, so
         // it shares every guard and refusal instead of inventing a second path.
         if self.live_status_of(id).is_active() {
@@ -190,9 +183,6 @@ impl App {
         if self.job_in_flight(id) {
             self.toast(INSTALL_BUSY, true);
             return;
-        }
-        if let Some(state) = self.server_ui.get_mut(id) {
-            state.catalog.open = false;
         }
         self.start_catalog_install(id, request);
     }
@@ -236,16 +226,13 @@ impl App {
 fn render(
     ui: &mut egui::Ui,
     state: &mut FilesState,
-    catalog: &mut CatalogUi,
     catalog_mode: Option<CatalogMode>,
-    catalog_version: &str,
-    catalog_base: &str,
     status: Status,
     busy: bool,
     props_dirty: bool,
     pro_mode: bool,
     install_request: &mut Option<InstallIntent>,
-    catalog_install: &mut Option<catalog::InstallRequest>,
+    browse_catalog: &mut bool,
     notice: &mut Option<(String, bool)>,
 ) -> Option<FilesMutation> {
     header(ui, state, status, busy);
@@ -253,17 +240,13 @@ fn render(
         return editor_panel(ui, state, status, busy, props_dirty, pro_mode, notice);
     }
     breadcrumbs(ui, state);
-    catalog_section(
-        ui,
-        state,
-        catalog,
-        catalog_mode,
-        catalog_version,
-        catalog_base,
-        status,
-        busy,
-        catalog_install,
-    );
+    if let Some(mode) = catalog_mode {
+        // Catalog browsing lives in the Mods & Plugins tab now, where required
+        // dependencies are reviewed before a file is written.
+        if theme::ghost_button(ui, mode.browse_label()).clicked() {
+            *browse_catalog = true;
+        }
+    }
     install_panel(ui, state, status, busy, install_request);
     new_folder_panel(ui, state, notice);
     let mutation = delete_panel(ui, state, status, props_dirty, notice);
@@ -433,348 +416,6 @@ fn breadcrumbs(ui: &mut egui::Ui, state: &mut FilesState) {
         }
     });
     ui.add_space(2.0);
-}
-
-/// Modrinth search and one-file install entry. The panel owns its network
-/// state but delegates the actual write to the same guards and copy job as the
-/// manual installer.
-fn catalog_section(
-    ui: &mut egui::Ui,
-    state: &mut FilesState,
-    catalog: &mut CatalogUi,
-    mode: Option<CatalogMode>,
-    game_version: &str,
-    base: &str,
-    status: Status,
-    busy: bool,
-    install_request: &mut Option<catalog::InstallRequest>,
-) {
-    let Some(mode) = mode else {
-        return;
-    };
-    catalog.reset_for(mode, game_version);
-
-    // Poll the two background requests even while the panel is closed. A
-    // result is only accepted for the loader/version/project that asked for
-    // it, so changing server software cannot relabel a stale result.
-    if let Some(result) = catalog.search.take() {
-        let belongs = catalog.search_for.as_ref().is_some_and(
-            |(search_mode, search_version, search_query)| {
-                *search_mode == mode
-                    && search_version == game_version
-                    && search_query == catalog.query.trim()
-            },
-        );
-        if belongs {
-            match result {
-                Ok(projects) => {
-                    catalog.results = projects;
-                    catalog.error = None;
-                    catalog.searched = true;
-                }
-                Err(error) => {
-                    catalog.results.clear();
-                    catalog.error = Some(error);
-                    catalog.searched = true;
-                }
-            }
-        }
-        catalog.search_for = None;
-    }
-    if let Some(result) = catalog.versions.take() {
-        let expected_slug = catalog
-            .selected
-            .as_ref()
-            .map(|project| project.slug.clone());
-        let belongs = catalog.candidate_for.as_ref().is_some_and(
-            |(candidate_mode, candidate_version, slug)| {
-                *candidate_mode == mode
-                    && candidate_version == game_version
-                    && expected_slug.as_deref() == Some(slug.as_str())
-            },
-        );
-        if belongs {
-            match result {
-                Ok(candidate) if expected_slug.as_deref() == Some(candidate.slug.as_str()) => {
-                    catalog.candidate = Some(candidate);
-                    catalog.version_error = None;
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    catalog.candidate = None;
-                    catalog.version_error = Some(error);
-                }
-            }
-        }
-        catalog.candidate_for = None;
-    }
-    if catalog.search.running() || catalog.versions.running() {
-        ui.ctx().request_repaint_after(Duration::from_millis(100));
-    }
-
-    if !catalog.open {
-        if theme::ghost_button(ui, mode.browse_label()).clicked() {
-            catalog.open = true;
-        }
-        return;
-    }
-
-    let mut close = false;
-    let mut search = false;
-    let mut choose: Option<catalog::Project> = None;
-    let mut chosen_install: Option<catalog::InstallRequest> = None;
-    let mut clear_selection = false;
-
-    theme::inset().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(mode.heading()).size(13.0).strong());
-            theme::chip(ui, &format!("Minecraft {game_version}"), theme::MUTED);
-            theme::chip(ui, &mode.loader_label(), theme::MUTED);
-            if status.is_active() {
-                theme::chip(ui, "server running", theme::AMBER);
-            }
-            if busy {
-                theme::chip(ui, "folder busy", theme::AMBER);
-            }
-            if theme::ghost_button(ui, "Close catalog").clicked() {
-                close = true;
-            }
-        });
-        ui.horizontal(|ui| {
-            let label = ui.label(
-                RichText::new("Modrinth search")
-                    .size(12.0)
-                    .color(theme::MUTED),
-            );
-            let field = ui
-                .add(
-                    egui::TextEdit::singleline(&mut catalog.query)
-                        .hint_text("luckperms")
-                        .desired_width(280.0),
-                )
-                .labelled_by(label.id);
-            if field.changed() {
-                // Old results belong to the old text. Clear them instead of
-                // silently presenting them under a changed query; a late
-                // in-flight result is discarded by the request key below.
-                catalog.results.clear();
-                catalog.error = None;
-                catalog.searched = false;
-                catalog.selected = None;
-                catalog.candidate = None;
-                catalog.version_error = None;
-                catalog.candidate_for = None;
-            }
-            if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                search = true;
-            }
-            if !catalog.search.running() && theme::primary_button(ui, "Search Modrinth").clicked() {
-                search = true;
-            }
-        });
-        ui.label(
-            RichText::new(format!(
-                "Finds {}s for Minecraft {} on {}. Installs into {}/; no dependency \
-                 resolution.",
-                mode.noun(),
-                game_version,
-                mode.loader_label(),
-                mode.destination().folder()
-            ))
-            .size(10.5)
-            .color(theme::MUTED),
-        );
-        if catalog.search.running() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(
-                    RichText::new("Searching Modrinth…")
-                        .size(11.0)
-                        .color(theme::MUTED),
-                );
-            });
-        }
-        if let Some(error) = &catalog.error {
-            ui.label(RichText::new(error).size(11.0).color(theme::RED));
-        }
-        if catalog.searched
-            && !catalog.search.running()
-            && catalog.results.is_empty()
-            && catalog.error.is_none()
-        {
-            ui.label(
-                RichText::new("No projects matched that search for this server.")
-                    .size(11.0)
-                    .color(theme::MUTED),
-            );
-        }
-        for project in &catalog.results {
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&project.title).size(12.5).strong());
-                theme::chip(
-                    ui,
-                    &format!("{} downloads", project.downloads_label()),
-                    theme::MUTED,
-                );
-                if !catalog.versions.running()
-                    && theme::ghost_button(ui, &format!("Choose {}", project.title)).clicked()
-                {
-                    choose = Some(project.clone());
-                }
-            });
-            if !project.description.is_empty() {
-                ui.label(
-                    RichText::new(&project.description)
-                        .size(10.5)
-                        .color(theme::MUTED),
-                );
-            }
-        }
-        if let Some(selected) = &catalog.selected {
-            ui.separator();
-            ui.label(
-                RichText::new(format!("Selected: {}", selected.title))
-                    .size(12.0)
-                    .strong(),
-            );
-            if catalog.versions.running() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(
-                        RichText::new("Finding a compatible file…")
-                            .size(11.0)
-                            .color(theme::MUTED),
-                    );
-                });
-            }
-            if let Some(error) = &catalog.version_error {
-                ui.label(RichText::new(error).size(11.0).color(theme::RED));
-            }
-            if let Some(candidate) = &catalog.candidate {
-                match files::destination_relative(mode.destination(), &candidate.file_name) {
-                    Ok(relative) => {
-                        let target = state.root.join(&relative);
-                        let exists = target.exists();
-                        let folder_taken = exists && !target.is_file();
-                        ui.label(
-                            RichText::new(format!(
-                                "version {} · {} ({})",
-                                candidate.version,
-                                candidate.file_name,
-                                human_size(candidate.size)
-                            ))
-                            .size(11.0)
-                            .color(theme::MUTED),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "Destination: {}",
-                                files::display_relative(&relative)
-                            ))
-                            .size(10.5)
-                            .color(theme::MUTED),
-                        );
-                        if folder_taken {
-                            ui.label(
-                                RichText::new("A folder already uses this name.")
-                                    .size(11.0)
-                                    .color(theme::RED),
-                            );
-                        } else if exists {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} already exists. Replace it?",
-                                    files::display_relative(&relative)
-                                ))
-                                .size(11.0)
-                                .color(theme::AMBER),
-                            );
-                            if theme::danger_button(ui, &format!("Replace {}", candidate.file_name))
-                                .clicked()
-                            {
-                                chosen_install = Some(candidate.request(mode.destination(), true));
-                            }
-                        } else if theme::primary_button(
-                            ui,
-                            &format!("Install {}", candidate.file_name),
-                        )
-                        .clicked()
-                        {
-                            chosen_install = Some(candidate.request(mode.destination(), false));
-                        }
-                    }
-                    Err(error) => {
-                        ui.label(
-                            RichText::new(error.to_string())
-                                .size(11.0)
-                                .color(theme::RED),
-                        );
-                    }
-                }
-            }
-            if theme::ghost_button(ui, "Cancel selection").clicked() {
-                clear_selection = true;
-            }
-        }
-        if status.is_active() {
-            ui.label(
-                RichText::new(INSTALL_RUNNING)
-                    .size(10.5)
-                    .color(theme::AMBER),
-            );
-        }
-        if busy {
-            ui.label(
-                RichText::new(INSTALL_BUSY_WARNING)
-                    .size(10.5)
-                    .color(theme::AMBER),
-            );
-        }
-    });
-
-    if search && !catalog.search.running() {
-        let query = catalog.query.trim().to_string();
-        catalog.search_for = Some((mode, game_version.to_string(), query.clone()));
-        catalog.results.clear();
-        catalog.error = None;
-        catalog.searched = false;
-        catalog.selected = None;
-        catalog.candidate = None;
-        catalog.version_error = None;
-        catalog.candidate_for = None;
-        let base = base.to_string();
-        let game_version = game_version.to_string();
-        catalog.search.spawn(move || {
-            catalog::search(&base, &query, mode, &game_version)
-                .map_err(|error| format!("{error:#}"))
-        });
-    }
-    if let Some(project) = choose {
-        catalog.selected = Some(project.clone());
-        catalog.candidate = None;
-        catalog.version_error = None;
-        catalog.candidate_for = Some((mode, game_version.to_string(), project.slug.clone()));
-        let base = base.to_string();
-        let game_version = game_version.to_string();
-        catalog.versions.spawn(move || {
-            catalog::latest_candidate(&base, &project, mode, &game_version)
-                .map_err(|error| format!("{error:#}"))
-        });
-    }
-    if let Some(request) = chosen_install {
-        *install_request = Some(request);
-    }
-    if clear_selection {
-        catalog.selected = None;
-        catalog.candidate = None;
-        catalog.version_error = None;
-        catalog.candidate_for = None;
-    }
-    if close {
-        catalog.open = false;
-    }
 }
 
 fn new_folder_panel(

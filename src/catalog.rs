@@ -15,7 +15,7 @@ use serde::Deserialize;
 use crate::files::{self, InstallDestination};
 use crate::minecraft::human_bytes;
 
-use crate::version::USER_AGENT;
+use crate::version::MODRINTH_USER_AGENT as USER_AGENT;
 const SEARCH_LIMIT: usize = 8;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -52,7 +52,7 @@ impl CatalogMode {
     /// the selected kind. Vanilla and unknown jars get no catalog button.
     pub fn for_software(software: &str) -> Option<Self> {
         match software.trim().to_ascii_lowercase().as_str() {
-            "paper" | "spigot" | "bukkit" => Some(Self::Plugins),
+            "paper" | "spigot" | "bukkit" | "purpur" | "pufferfish" | "leaf" => Some(Self::Plugins),
             "fabric" => Some(Self::Mods(ModLoader::Fabric)),
             "forge" => Some(Self::Mods(ModLoader::Forge)),
             "quilt" => Some(Self::Mods(ModLoader::Quilt)),
@@ -117,12 +117,22 @@ impl CatalogMode {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Project {
+    /// Modrinth's stable project id. Dependencies point at this value. The
+    /// single-project endpoint names this field `id` instead of `project_id`.
+    #[serde(default, alias = "id")]
+    pub project_id: String,
     pub slug: String,
     pub title: String,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
     pub downloads: u64,
+    /// Display author from the search hit.
+    #[serde(default)]
+    pub author: String,
+    /// Small project icon URL, empty when the project has none.
+    #[serde(default)]
+    pub icon_url: String,
     /// Modrinth uses `unsupported` for client-only projects. Installing one on
     /// a server would put a file in `mods/` that can never load server-side.
     #[serde(default)]
@@ -160,6 +170,21 @@ pub struct Version {
     pub environment: String,
     #[serde(default)]
     pub files: Vec<VersionFile>,
+    #[serde(default)]
+    pub dependencies: Vec<Dependency>,
+}
+
+/// One dependency entry on a Modrinth version. `dependency_type` is `required`,
+/// `optional`, `incompatible` or `embedded`; only required entries are offered
+/// for install.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Dependency {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub version_id: Option<String>,
+    #[serde(default)]
+    pub dependency_type: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -175,36 +200,79 @@ pub struct VersionFile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
     pub project: String,
+    pub project_id: String,
     pub slug: String,
     pub version: String,
     pub file_name: String,
     pub download_url: String,
     pub size: u64,
+    pub dependencies: Vec<Dependency>,
 }
 
 impl Candidate {
     pub fn request(&self, destination: InstallDestination, overwrite: bool) -> InstallRequest {
         InstallRequest {
             project: self.project.clone(),
-            url: self.download_url.clone(),
-            file_name: self.file_name.clone(),
+            items: vec![InstallItem {
+                file_name: self.file_name.clone(),
+                url: self.download_url.clone(),
+                size: self.size,
+            }],
             destination,
             overwrite,
-            size: self.size,
         }
     }
 }
 
-/// Everything the install job needs. The file name is already sanitised by
-/// `Candidate`; `start_catalog_install` sanitises it once more defensively.
+/// One file in an install. A mod and its required dependencies share one
+/// request, so the folder sees one guarded job instead of parallel writers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallItem {
+    pub file_name: String,
+    pub url: String,
+    pub size: u64,
+}
+
+/// Everything the install job needs. File names are already sanitised by a
+/// `Candidate`; `start_catalog_install` sanitises them once more defensively.
 #[derive(Clone, Debug)]
 pub struct InstallRequest {
     pub project: String,
-    pub url: String,
-    pub file_name: String,
+    pub items: Vec<InstallItem>,
     pub destination: InstallDestination,
     pub overwrite: bool,
-    pub size: u64,
+}
+
+impl InstallRequest {
+    /// Adds the required dependencies whose own compatible file was found.
+    pub fn with_required(mut self, required: &[ResolvedDependency]) -> Self {
+        for dependency in required {
+            let Some(candidate) = &dependency.candidate else {
+                continue;
+            };
+            let item = InstallItem {
+                file_name: candidate.file_name.clone(),
+                url: candidate.download_url.clone(),
+                size: candidate.size,
+            };
+            if !self
+                .items
+                .iter()
+                .any(|existing| existing.file_name == item.file_name)
+            {
+                self.items.push(item);
+            }
+        }
+        self
+    }
+}
+
+/// A required dependency after its own compatible file was looked up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedDependency {
+    pub title: String,
+    pub candidate: Option<Candidate>,
+    pub error: Option<String>,
 }
 
 /// Searches Modrinth for projects of the requested kind that list this game
@@ -253,7 +321,7 @@ fn search_with_timeout(
         .build()
         .header("User-Agent", USER_AGENT)
         .call()
-        .context("could not reach Modrinth")?;
+        .map_err(|error| modrinth_request_error("could not reach Modrinth", error))?;
     let search: SearchResponse = response
         .body_mut()
         .read_json()
@@ -306,12 +374,27 @@ fn latest_candidate_with_timeout(
         .build()
         .header("User-Agent", USER_AGENT)
         .call()
-        .with_context(|| format!("could not read versions for {}", project.title))?;
+        .map_err(|error| {
+            modrinth_request_error(
+                &format!("could not read versions for {}", project.title),
+                error,
+            )
+        })?;
     let versions: Vec<Version> = response
         .body_mut()
         .read_json()
         .context("unexpected Modrinth version response")?;
     pick_candidate(project, &versions, mode, game_version)
+}
+
+/// Turns a Modrinth HTTP failure into words the owner can act on. A rate
+/// limit is not a network problem and must not read like one.
+fn modrinth_request_error(context: &str, error: ureq::Error) -> anyhow::Error {
+    if matches!(error, ureq::Error::StatusCode(429)) {
+        anyhow!("Modrinth is rate limiting Crafthost. Wait a minute and try again.")
+    } else {
+        anyhow!("{context}: {error}")
+    }
 }
 
 fn api_base(base: &str) -> Result<&str> {
@@ -422,6 +505,7 @@ pub fn pick_candidate(
             }
             return Ok(Candidate {
                 project: project.title.clone(),
+                project_id: project.project_id.clone(),
                 slug: project.slug.clone(),
                 version: if version.version_number.trim().is_empty() {
                     version.name.clone()
@@ -431,6 +515,7 @@ pub fn pick_candidate(
                 file_name,
                 download_url: file.url.clone(),
                 size: file.size,
+                dependencies: version.dependencies.clone(),
             });
         }
     }
@@ -456,43 +541,48 @@ pub fn pick_candidate(
 }
 
 fn version_supports(version: &Version, mode: CatalogMode, game_version: &str) -> bool {
-    if !version_supports_server(&version.environment) {
+    if !version_supports_server(&version.environment, mode) {
         return false;
     }
-    if !game_version.trim().is_empty()
-        && !version.game_versions.is_empty()
-        && !version
+    // A missing version or loader list is not proof of compatibility. The
+    // server must be named by the file itself, and the exact loader must be
+    // present. This is deliberately stricter than "unknown means maybe".
+    if game_version.trim().is_empty()
+        || !version
             .game_versions
             .iter()
             .any(|value| value == game_version.trim())
     {
         return false;
     }
-    if !version.loaders.is_empty()
-        && !version.loaders.iter().any(|loader| {
-            mode.loaders()
-                .iter()
-                .any(|wanted| loader.eq_ignore_ascii_case(wanted))
-        })
-    {
+    if !version.loaders.iter().any(|loader| {
+        mode.loaders()
+            .iter()
+            .any(|wanted| loader.eq_ignore_ascii_case(wanted))
+    }) {
         return false;
     }
     true
 }
 
 /// Modrinth's server-capable environments. `client_only_server_optional` is
-/// still client-only in practice, and `unknown`/missing is not proof of
-/// compatibility, so all four are refused for a server install.
-fn version_supports_server(environment: &str) -> bool {
-    matches!(
-        environment.to_ascii_lowercase().as_str(),
+/// still client-only in practice, so it is refused.
+///
+/// Most Bukkit plugins report `unknown`; they still name an exact plugin
+/// loader and the server's game version, which is what makes them safe for a
+/// plugin folder. A mod with `unknown` is refused, because a Fabric/Forge file
+/// can be client-only and must not land in `mods/`.
+fn version_supports_server(environment: &str, mode: CatalogMode) -> bool {
+    match environment.to_ascii_lowercase().as_str() {
         "client_and_server"
-            | "server_only"
-            | "server_only_client_optional"
-            | "dedicated_server_only"
-            | "client_or_server"
-            | "client_or_server_prefers_both"
-    )
+        | "server_only"
+        | "server_only_client_optional"
+        | "dedicated_server_only"
+        | "client_or_server"
+        | "client_or_server_prefers_both" => true,
+        "" | "unknown" => mode == CatalogMode::Plugins,
+        _ => false,
+    }
 }
 
 fn usable_jar(filename: &str) -> bool {
@@ -501,6 +591,91 @@ fn usable_jar(filename: &str) -> bool {
         && !lower.contains("-sources")
         && !lower.contains("-javadoc")
         && !lower.contains("-dev")
+}
+
+/// Fetches a project by its stable Modrinth id. Dependency entries carry only
+/// this id, not the title, so the UI resolves it before asking to install.
+fn project_by_id(base: &str, project_id: &str) -> Result<Project> {
+    let base = api_base(base)?;
+    if project_id.is_empty()
+        || !project_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric())
+    {
+        bail!("Modrinth returned an invalid dependency identifier.");
+    }
+    let url = format!("{base}/project/{project_id}");
+    let mut response = ureq::get(&url)
+        .config()
+        .timeout_global(Some(REQUEST_TIMEOUT))
+        .build()
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|error| {
+            modrinth_request_error(&format!("could not read dependency {project_id}"), error)
+        })?;
+    response
+        .body_mut()
+        .read_json()
+        .context("unexpected Modrinth project response")
+}
+
+/// Looks up one compatible file for every required dependency of `candidate`.
+/// Optional dependencies are deliberately not returned. This is one level deep:
+/// a dependency's own dependencies are not fetched during the same click.
+/// Failures stay per dependency so one unavailable library does not hide the
+/// rest of the list.
+pub fn resolve_required(
+    base: &str,
+    candidate: &Candidate,
+    mode: CatalogMode,
+    game_version: &str,
+) -> Vec<ResolvedDependency> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut resolved = Vec::new();
+    for dependency in &candidate.dependencies {
+        if !dependency.dependency_type.eq_ignore_ascii_case("required") {
+            continue;
+        }
+        let Some(project_id) = dependency.project_id.as_deref() else {
+            continue;
+        };
+        if seen.contains(&project_id) {
+            continue;
+        }
+        seen.push(project_id);
+        if seen.len() > 8 {
+            resolved.push(ResolvedDependency {
+                title: "Additional required dependencies".to_string(),
+                candidate: None,
+                error: Some(
+                    "More than eight required dependencies. Install this project from its Modrinth page instead."
+                        .to_string(),
+                ),
+            });
+            break;
+        }
+        resolved.push(match project_by_id(base, project_id) {
+            Ok(project) => match latest_candidate(base, &project, mode, game_version) {
+                Ok(dependency_candidate) => ResolvedDependency {
+                    title: project.title,
+                    candidate: Some(dependency_candidate),
+                    error: None,
+                },
+                Err(error) => ResolvedDependency {
+                    title: project.title,
+                    candidate: None,
+                    error: Some(format!("{error:#}")),
+                },
+            },
+            Err(error) => ResolvedDependency {
+                title: format!("Modrinth project {project_id}"),
+                candidate: None,
+                error: Some(format!("{error:#}")),
+            },
+        });
+    }
+    resolved
 }
 
 /// Verifies a downloaded catalog file before the copy job accepts it as a
@@ -518,10 +693,13 @@ mod tests {
 
     fn project() -> Project {
         Project {
+            project_id: "testpluginid".to_string(),
             slug: "test-plugin".to_string(),
             title: "Test Plugin".to_string(),
             description: "A plugin".to_string(),
             downloads: 12_345,
+            author: "Tester".to_string(),
+            icon_url: String::new(),
             server_side: Some("required".to_string()),
         }
     }
@@ -535,6 +713,7 @@ mod tests {
             loaders: vec!["paper".to_string()],
             environment: "server_only".to_string(),
             files,
+            dependencies: Vec::new(),
         }
     }
 
@@ -572,6 +751,11 @@ mod tests {
         assert_eq!(CatalogMode::for_software("Vanilla"), None);
         assert_eq!(CatalogMode::for_software("Unknown"), None);
         assert_eq!(
+            CatalogMode::for_software("Purpur"),
+            Some(CatalogMode::Plugins)
+        );
+        assert_eq!(CatalogMode::for_software("Folia"), None);
+        assert_eq!(
             CatalogMode::for_software("Paper").unwrap().destination(),
             InstallDestination::Plugins
         );
@@ -605,11 +789,24 @@ mod tests {
     }
 
     #[test]
-    fn unknown_version_environment_is_not_offered() {
+    fn a_plugin_with_an_unknown_environment_is_offered() {
+        // LuckPerms, WorldEdit and EssentialsX report `unknown` on Modrinth
+        // while naming paper/spigot and the exact game version.
         let mut unknown = version("release", "1.0.0", vec![file("Plugin.jar", true, 10)]);
         unknown.environment = "unknown".to_string();
-        let error =
-            pick_candidate(&project(), &[unknown], CatalogMode::Plugins, "1.21.4").unwrap_err();
+        let candidate: Candidate =
+            pick_candidate(&project(), &[unknown], CatalogMode::Plugins, "1.21.4")
+                .expect("a Bukkit plugin with an unknown environment is safe");
+        assert_eq!(candidate.file_name, "Plugin.jar");
+    }
+
+    #[test]
+    fn a_mod_with_an_unknown_environment_is_not_offered() {
+        let mut unknown = version("release", "1.0.0", vec![file("Mod.jar", true, 10)]);
+        unknown.environment = "unknown".to_string();
+        unknown.loaders = vec!["fabric".to_string()];
+        let fabric = CatalogMode::for_software("Fabric").expect("fabric");
+        let error = pick_candidate(&project(), &[unknown], fabric, "1.21.4").unwrap_err();
         assert!(error.to_string().contains("No compatible"));
     }
 
@@ -621,6 +818,37 @@ mod tests {
         let candidate = pick_candidate(&project(), &[fabric], quilt, "1.21.4")
             .expect("Quilt loads Fabric mods");
         assert_eq!(candidate.file_name, "Mod.jar");
+    }
+
+    #[test]
+    fn a_rate_limited_search_says_rate_limited() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let _server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            stream
+                .write_all(
+                    b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        });
+        let error = search_with_timeout(
+            &format!("http://{address}"),
+            "test",
+            CatalogMode::Plugins,
+            "1.21.4",
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("rate limiting"),
+            "a 429 must read as a rate limit, not a network failure: {error:#}"
+        );
     }
 
     #[test]
@@ -723,6 +951,35 @@ mod tests {
     }
 
     #[test]
+    fn a_file_without_a_named_game_version_or_loader_is_not_a_candidate() {
+        let mut unknown_version = version("release", "1.0.0", vec![file("Plugin.jar", true, 10)]);
+        unknown_version.game_versions.clear();
+        assert!(
+            pick_candidate(
+                &project(),
+                &[unknown_version],
+                CatalogMode::Plugins,
+                "1.21.4"
+            )
+            .is_err(),
+            "a file that does not name this Minecraft version must not be offered"
+        );
+
+        let mut unknown_loader = version("release", "1.0.0", vec![file("Plugin.jar", true, 10)]);
+        unknown_loader.loaders.clear();
+        assert!(
+            pick_candidate(
+                &project(),
+                &[unknown_loader],
+                CatalogMode::Plugins,
+                "1.21.4"
+            )
+            .is_err(),
+            "a file that does not name this loader must not be offered"
+        );
+    }
+
+    #[test]
     fn incompatible_game_or_loader_versions_are_not_installed() {
         let mut wrong_game = version("release", "1.0.0", vec![file("Plugin.jar", true, 10)]);
         wrong_game.game_versions = vec!["1.20.1".to_string()];
@@ -736,14 +993,50 @@ mod tests {
     }
 
     #[test]
+    fn only_a_jar_file_is_a_catalog_candidate() {
+        let versions = [version(
+            "release",
+            "1.0.0",
+            vec![file("Plugin.zip", true, 10), file("Plugin.jar", false, 10)],
+        )];
+        let candidate = pick_candidate(&project(), &versions, CatalogMode::Plugins, "1.21.4")
+            .expect("the jar file");
+        assert_eq!(candidate.file_name, "Plugin.jar");
+    }
+
+    #[test]
+    fn required_dependencies_travel_with_the_chosen_version() {
+        let mut chosen = version("release", "1.0.0", vec![file("Plugin.jar", true, 10)]);
+        chosen.dependencies = vec![
+            Dependency {
+                project_id: Some("fabric-api".to_string()),
+                version_id: None,
+                dependency_type: "required".to_string(),
+            },
+            Dependency {
+                project_id: Some("optional-lib".to_string()),
+                version_id: None,
+                dependency_type: "optional".to_string(),
+            },
+        ];
+        let candidate = pick_candidate(&project(), &[chosen], CatalogMode::Plugins, "1.21.4")
+            .expect("a candidate");
+        assert_eq!(candidate.dependencies.len(), 2);
+        assert_eq!(candidate.project_id, "testpluginid");
+        assert_eq!(candidate.dependencies[0].dependency_type, "required");
+    }
+
+    #[test]
     fn search_result_json_keeps_the_fields_the_ui_needs() {
         let parsed: SearchResponse = serde_json::from_str(
-            r#"{"hits":[{"slug":"luckperms","title":"LuckPerms","description":"Permissions","downloads":123,"project_type":"plugin","server_side":"required"}]}"#,
+            r#"{"hits":[{"project_id":"luckid","slug":"luckperms","title":"LuckPerms","description":"Permissions","downloads":123,"author":"Luck","icon_url":"https://cdn.example/icon.png","project_type":"plugin","server_side":"required"}]}"#,
         )
         .unwrap();
         assert_eq!(parsed.hits.len(), 1);
         assert_eq!(parsed.hits[0].title, "LuckPerms");
         assert_eq!(parsed.hits[0].downloads_label(), "123");
+        assert_eq!(parsed.hits[0].author, "Luck");
+        assert_eq!(parsed.hits[0].icon_url, "https://cdn.example/icon.png");
         assert!(!client_only(&parsed.hits[0]));
     }
 

@@ -47,6 +47,8 @@ impl App {
                         self.test_client_card(ui);
                         ui.add_space(8.0);
                         self.update_card(ui);
+                        ui.add_space(8.0);
+                        self.curseforge_card(ui);
                     });
                 ui.add_space(8.0);
                 if theme::ghost_button(ui, "Close").clicked() {
@@ -55,6 +57,68 @@ impl App {
             });
         if close {
             self.update.settings_open = false;
+        }
+    }
+
+    /// The owner's own CurseForge API key. CurseForge forbids an app from
+    /// downloading its files with an app-owned key, so each user brings a free
+    /// key of their own. The value lives only in this local config file.
+    fn curseforge_card(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        let mut open_key_page = false;
+        let mut clear = false;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            card_header(
+                ui,
+                "CurseForge (optional)",
+                "Your own free API key is needed for CurseForge files",
+                |ui| {
+                    if theme::ghost_button(ui, "Get a free key").clicked() {
+                        open_key_page = true;
+                    }
+                },
+            );
+            ui.label(
+                RichText::new(
+                    "CurseForge does not allow an app to download its files with the app's own key. Each user must get a free key from their own CurseForge account. The key stays on this computer and is sent only to the CurseForge API.",
+                )
+                .size(10.5)
+                .color(theme::MUTED),
+            );
+            ui.add_space(4.0);
+            changed |= theme::field(
+                ui,
+                "CurseForge API key",
+                "Paste the key from your CurseForge account",
+                &mut self.cfg.curseforge_api_key,
+            )
+            .changed();
+            ui.label(
+                RichText::new(
+                    "Stored only in Crafthost's own data folder. It is never written to a log, never shipped with the app, and never sent anywhere except api.curseforge.com.",
+                )
+                .size(10.0)
+                .color(theme::MUTED),
+            );
+            if !self.cfg.curseforge_api_key.trim().is_empty()
+                && theme::ghost_button(ui, "Remove saved key").clicked()
+            {
+                clear = true;
+            }
+        });
+        if clear {
+            self.cfg.curseforge_api_key.clear();
+            changed = true;
+        }
+        if changed {
+            self.cfg.curseforge_api_key = self.cfg.curseforge_api_key.trim().to_string();
+            self.cfg.save();
+        }
+        if open_key_page {
+            if let Err(error) = crate::join::open_url("https://console.curseforge.com/") {
+                self.toast(error, true);
+            }
         }
     }
 

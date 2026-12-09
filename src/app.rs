@@ -39,6 +39,7 @@ pub enum Tab {
     Players,
     Files,
     Backups,
+    Mods,
 }
 
 #[derive(Clone)]
@@ -182,8 +183,18 @@ impl Default for ServerUi {
 /// Per-server Modrinth catalog state. Network work runs on `Async` threads so
 /// the frame loop never waits for Modrinth.
 pub struct CatalogUi {
-    pub open: bool,
+    pub provider: crate::mods::Provider,
     pub query: String,
+    /// Search results already fetched for this exact server and query. The
+    /// Modrinth rules ask clients to cache; repeated searches do not request
+    /// the API again.
+    pub search_cache: HashMap<String, Vec<catalog::Project>>,
+    /// Required dependencies of the selected project, looked up before install.
+    pub dependencies: Vec<catalog::ResolvedDependency>,
+    pub dependencies_error: Option<String>,
+    pub dependencies_request: Async<Vec<catalog::ResolvedDependency>>,
+    pub dependencies_for: Option<(catalog::CatalogMode, String, String)>,
+    pub dependencies_loaded_for: Option<(catalog::CatalogMode, String, String)>,
     /// The server software/version this state was last prepared for. Results
     /// are cleared when either changes.
     pub mode: Option<catalog::CatalogMode>,
@@ -200,13 +211,25 @@ pub struct CatalogUi {
     pub version_error: Option<String>,
     pub candidate_for: Option<(catalog::CatalogMode, String, String)>,
     pub versions: Async<catalog::Candidate>,
+    /// Direct children of mods/ or plugins/ as last scanned.
+    pub installed: Vec<crate::mods::InstalledFile>,
+    pub installed_error: Option<String>,
+    pub installed_scanned: bool,
+    /// File name waiting for the delete confirmation.
+    pub pending_delete: Option<String>,
 }
 
 impl Default for CatalogUi {
     fn default() -> Self {
         Self {
-            open: false,
+            provider: crate::mods::Provider::Modrinth,
             query: String::new(),
+            search_cache: HashMap::new(),
+            dependencies: Vec::new(),
+            dependencies_error: None,
+            dependencies_request: Async::new(),
+            dependencies_for: None,
+            dependencies_loaded_for: None,
             mode: None,
             version: String::new(),
             results: Vec::new(),
@@ -219,11 +242,36 @@ impl Default for CatalogUi {
             version_error: None,
             candidate_for: None,
             versions: Async::new(),
+            installed: Vec::new(),
+            installed_error: None,
+            installed_scanned: false,
+            pending_delete: None,
         }
     }
 }
 
 impl CatalogUi {
+    /// Switches catalogs. Results from the other provider must never appear
+    /// under the new name, so they are cleared.
+    pub fn set_provider(&mut self, provider: crate::mods::Provider) {
+        if self.provider == provider {
+            return;
+        }
+        self.provider = provider;
+        self.results.clear();
+        self.error = None;
+        self.searched = false;
+        self.search_for = None;
+        self.selected = None;
+        self.candidate = None;
+        self.version_error = None;
+        self.candidate_for = None;
+        self.dependencies.clear();
+        self.dependencies_error = None;
+        self.dependencies_for = None;
+        self.dependencies_loaded_for = None;
+    }
+
     /// Resets the catalog when the server's loader/version changed. Keeping a
     /// stale Fabric result under a newly selected Forge server would be worse
     /// than losing the search.
@@ -241,6 +289,12 @@ impl CatalogUi {
         self.candidate = None;
         self.version_error = None;
         self.candidate_for = None;
+        self.dependencies.clear();
+        self.dependencies_error = None;
+        self.dependencies_for = None;
+        self.dependencies_loaded_for = None;
+        self.installed_scanned = false;
+        self.pending_delete = None;
     }
 }
 
@@ -793,13 +847,14 @@ pub enum JobKind {
         relative: PathBuf,
         source: PathBuf,
     },
-    /// A downloaded Modrinth file. The source is temporary and is removed by
-    /// the job; `relative` is the final server-relative destination.
+    /// A downloaded Modrinth project and its required files. The source is
+    /// temporary and is removed by the job; `relatives` are the final
+    /// server-relative destinations, one per installed file.
     CatalogInstall {
         server_id: String,
-        relative: PathBuf,
+        relatives: Vec<PathBuf>,
         project: String,
-        /// Cancels the bounded catalog download before it can touch the folder.
+        /// Cancels the bounded catalog downloads before they can touch the folder.
         cancel: Arc<AtomicBool>,
     },
     /// A staged Fabric/Quilt/Forge/NeoForge creation. The config slot is filled
@@ -976,6 +1031,8 @@ pub struct App {
     /// URL; production always uses the HTTPS constant in `update`.
     pub update_manifest_url: String,
     pub update: UpdateUi,
+    /// Project icons already downloaded for the Mods & Plugins tab.
+    pub icons: crate::icons::IconCache,
     /// One-time "what's new" notes for a version that just replaced this exe.
     pub changelog: changelog::Changelog,
     /// Close confirmation and graceful-stop state for live servers.
@@ -1208,6 +1265,7 @@ impl App {
             catalog_base: "https://api.modrinth.com/v2".to_string(),
             update_manifest_url: update::MANIFEST_URL.to_string(),
             update: UpdateUi::default(),
+            icons: crate::icons::IconCache::default(),
             changelog: changelog::Changelog::default(),
             close: CloseUi::default(),
             jobs: Vec::new(),
@@ -1511,7 +1569,7 @@ impl App {
                 JobKind::Restore { .. } => "a restore",
                 JobKind::Migration { .. } => "a migration",
                 JobKind::ServerDownload { .. } => "a server download",
-                JobKind::CatalogInstall { .. } => "a Modrinth install",
+                JobKind::CatalogInstall { .. } => "a mod or plugin install",
                 JobKind::InstallFile { .. } => "a file install",
                 JobKind::Backup { .. } => "a backup",
                 JobKind::Multiworld { .. } => "a Multiverse install",
@@ -3667,55 +3725,87 @@ impl App {
         );
     }
 
-    /// Downloads a Modrinth file to an isolated temp folder, verifies that it
-    /// is a real JAR, then hands it to the existing safe install plan/copy. The
-    /// caller owns the running-server and folder-job guards, exactly like the
-    /// manual install path.
+    /// Downloads one Modrinth project and its required files to an isolated
+    /// temp folder, verifies each file is a real JAR, then hands each one to
+    /// the existing safe install plan/copy. The caller owns the running-server
+    /// and folder-job guards, exactly like the manual install path. One job
+    /// writes the whole set, so two required files cannot race each other.
     pub(crate) fn start_catalog_install(
         &mut self,
         server_id: &str,
         request: catalog::InstallRequest,
     ) {
-        if request.size > files::MAX_INSTALL_BYTES {
-            self.toast(
-                format!(
-                    "That {} is larger than the {} MiB install limit.",
-                    request.project,
-                    files::MAX_INSTALL_BYTES / (1024 * 1024)
-                ),
-                true,
-            );
-            return;
-        }
         let Some(cfg) = self.cfg.find(server_id).cloned() else {
             return;
         };
-        let file_name = match files::sanitize_install_name(&request.file_name) {
-            Ok(name) => name,
-            Err(error) => {
-                self.toast(error.to_string(), true);
+        let mut planned: Vec<(catalog::InstallItem, PathBuf)> = Vec::new();
+        for item in &request.items {
+            if item.size > files::MAX_INSTALL_BYTES {
+                self.toast(
+                    format!(
+                        "That {} is larger than the {} MiB install limit.",
+                        request.project,
+                        files::MAX_INSTALL_BYTES / (1024 * 1024)
+                    ),
+                    true,
+                );
                 return;
             }
-        };
-        if !file_name.to_ascii_lowercase().ends_with(".jar") {
-            self.toast("Modrinth files must be plugin or mod JARs.", true);
+            let file_name = match files::sanitize_install_name(&item.file_name) {
+                Ok(name) => name,
+                Err(error) => {
+                    self.toast(error.to_string(), true);
+                    return;
+                }
+            };
+            if !file_name.to_ascii_lowercase().ends_with(".jar") {
+                self.toast("Modrinth files must be plugin or mod JARs.", true);
+                return;
+            }
+            let relative = match files::destination_relative(request.destination, &file_name) {
+                Ok(relative) => relative,
+                Err(error) => {
+                    self.toast(error.to_string(), true);
+                    return;
+                }
+            };
+            if planned.iter().any(|(_, existing)| *existing == relative) {
+                continue;
+            }
+            // Keep the sanitised name for the temp file too. The original API
+            // name is never used as a path.
+            let item = catalog::InstallItem {
+                file_name,
+                ..item.clone()
+            };
+            planned.push((item, relative));
+        }
+        if planned.is_empty() {
+            self.toast("The update contained no installable files.", true);
             return;
         }
-        let relative = match files::destination_relative(request.destination, &file_name) {
-            Ok(relative) => relative,
-            Err(error) => {
-                self.toast(error.to_string(), true);
-                return;
-            }
-        };
+        let relatives: Vec<PathBuf> = planned
+            .iter()
+            .map(|(_, relative)| relative.clone())
+            .collect();
+        let count = planned.len();
         let project = request.project.clone();
-        let label = format!("Installing {project} from Modrinth");
+        let label = if count == 1 {
+            format!("Installing {project} from Modrinth")
+        } else {
+            format!(
+                "Installing {project} and {} required files from Modrinth",
+                count - 1
+            )
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
+        let destination = request.destination;
+        let overwrite = request.overwrite;
         let kind = JobKind::CatalogInstall {
             server_id: server_id.to_string(),
-            relative,
-            project,
+            relatives: relatives.clone(),
+            project: project.clone(),
             cancel: cancel.clone(),
         };
         self.spawn_job(
@@ -3725,27 +3815,66 @@ impl App {
             kind,
             Box::new(move |progress| {
                 let temp = CatalogTempDir::new()?;
-                let source = temp.path.join(&file_name);
-                progress(0.01, "Downloading from Modrinth");
-                minecraft::download_to_limited_cancellable(
-                    &request.url,
-                    &source,
-                    Some(files::MAX_INSTALL_BYTES),
-                    &worker_cancel,
-                    &mut |fraction, note| progress(0.02 + fraction * 0.78, note),
-                )
-                .map_err(|error| format!("{error:#}"))?;
-                if !catalog::is_jar_archive(&source) {
-                    return Err("Modrinth did not return a valid plugin/mod JAR.".to_string());
+                // Download and verify every file before the first copy. A
+                // failed dependency download must not leave a mod without its
+                // library in the server folder.
+                let download_share = 0.7 / count as f32;
+                let mut sources = Vec::with_capacity(count);
+                for (index, (item, _relative)) in planned.iter().enumerate() {
+                    let base = index as f32 * download_share;
+                    progress(
+                        base,
+                        &format!("Downloading {} ({} of {count})", item.file_name, index + 1),
+                    );
+                    let source = temp.path.join(&item.file_name);
+                    minecraft::download_to_limited_cancellable(
+                        &item.url,
+                        &source,
+                        Some(files::MAX_INSTALL_BYTES),
+                        &worker_cancel,
+                        &mut |fraction, note| progress(base + fraction * download_share, note),
+                    )
+                    .map_err(|error| {
+                        format!("Download failed for {}: {error:#}", item.file_name)
+                    })?;
+                    if !catalog::is_jar_archive(&source) {
+                        return Err(format!(
+                            "Modrinth did not return a valid plugin/mod JAR for {}.",
+                            item.file_name
+                        ));
+                    }
+                    sources.push(source);
                 }
-                let plan =
-                    files::plan_install(&cfg.dir, &source, request.destination, request.overwrite)
+                if worker_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err("Install cancelled.".to_string());
+                }
+                // Plan every destination before writing any of them, so a
+                // rejected path cannot leave half of the set installed.
+                let mut plans = Vec::with_capacity(count);
+                for (source, (_item, _relative)) in sources.iter().zip(&planned) {
+                    let plan = files::plan_install(&cfg.dir, source, destination, overwrite)
                         .map_err(|error| error.to_string())?;
-                progress(0.82, "Installing into the server folder");
-                files::copy_install(&plan, &mut |fraction, note| {
-                    progress(0.82 + fraction * 0.18, note)
-                })
-                .map_err(|error| error.to_string())?;
+                    plans.push(plan);
+                }
+                let copy_share = 0.3 / count as f32;
+                for (index, plan) in plans.iter().enumerate() {
+                    if worker_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Err("Install cancelled.".to_string());
+                    }
+                    let base = 0.7 + index as f32 * copy_share;
+                    progress(
+                        base,
+                        &format!(
+                            "Installing {} ({} of {count})",
+                            planned[index].0.file_name,
+                            index + 1
+                        ),
+                    );
+                    files::copy_install(plan, &mut |fraction, note| {
+                        progress(base + fraction * copy_share, note)
+                    })
+                    .map_err(|error| error.to_string())?;
+                }
                 Ok(())
             }),
         );
@@ -7241,13 +7370,6 @@ impl App {
                     {
                         self.record_backup_failure(server_id, &err);
                     }
-                    if let JobKind::CatalogInstall { server_id, .. } = &kind {
-                        // Reopen the catalog so the chosen file is still in
-                        // front of the user after a download/install error.
-                        if let Some(state) = self.server_ui.get_mut(server_id) {
-                            state.catalog.open = true;
-                        }
-                    }
                     if let JobKind::DirectCreate { cleanup_error, .. } = &kind {
                         if let Some(note) = cleanup_error.lock().ok().and_then(|slot| slot.clone())
                         {
@@ -7488,23 +7610,31 @@ impl App {
                     }
                     JobKind::CatalogInstall {
                         server_id,
-                        relative,
+                        relatives,
                         project,
                         ..
                     } => {
-                        let folder = relative
-                            .parent()
+                        let folder = relatives
+                            .first()
+                            .and_then(|relative| relative.parent())
                             .map(files::display_relative)
                             .unwrap_or_default();
-                        self.toast(
-                            format!("Installed {project} from Modrinth into {folder}."),
-                            false,
-                        );
+                        let extra = relatives.len().saturating_sub(1);
+                        let note = if extra == 0 {
+                            format!("Installed {project} from Modrinth into {folder}.")
+                        } else {
+                            format!(
+                                "Installed {project} and {extra} required file(s) from Modrinth into {folder}."
+                            )
+                        };
+                        self.toast(note, false);
                         if let Some(state) = self.server_ui.get_mut(&server_id) {
-                            state.files.relative =
-                                relative.parent().map(Path::to_path_buf).unwrap_or_default();
+                            if let Some(relative) = relatives.first() {
+                                state.files.relative =
+                                    relative.parent().map(Path::to_path_buf).unwrap_or_default();
+                            }
                             state.files.reload_requested = true;
-                            state.catalog.open = false;
+                            state.catalog.installed_scanned = false;
                         }
                     }
                     JobKind::SoftwareCreate {
@@ -8251,6 +8381,11 @@ impl App {
             }
             Tab::Files => self.files_tab(ui, &id),
             Tab::Backups => self.backups_tab(ui, &id),
+            Tab::Mods => {
+                // Search results, the dependency review and the installed list
+                // can be taller than the window. Keep every action reachable.
+                egui::ScrollArea::vertical().show(ui, |ui| self.mods_tab(ui, &id));
+            }
         }
     }
 
@@ -8262,6 +8397,7 @@ impl App {
                 (Tab::Settings, "Settings"),
                 (Tab::Players, "Players"),
                 (Tab::Files, "Files"),
+                (Tab::Mods, "Mods & Plugins"),
                 (Tab::Backups, "Backups"),
             ];
             for (tab, label) in tabs {
@@ -8290,6 +8426,15 @@ impl App {
                         if let Some(selected) = &self.selected {
                             if let Some(ui) = self.server_ui.get_mut(selected) {
                                 ui.files.reload_requested = true;
+                            }
+                        }
+                    }
+                    if tab == Tab::Mods {
+                        // Mods can change outside this tab (another tool, the
+                        // old Files catalog). Re-read the folder on entry.
+                        if let Some(selected) = &self.selected {
+                            if let Some(ui) = self.server_ui.get_mut(selected) {
+                                ui.catalog.installed_scanned = false;
                             }
                         }
                     }

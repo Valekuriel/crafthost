@@ -596,8 +596,8 @@ pub fn open_official(path: &Path) -> Result<(), String> {
         .map_err(|err| format!("Could not open Minecraft Launcher: {err}"))
 }
 
-pub fn open_download_page() -> Result<(), String> {
-    let url = "https://www.minecraft.net/en-us/download";
+/// Opens one web link with the platform's own opener. No embedded browser.
+fn spawn_url(url: &str) -> std::io::Result<()> {
     #[cfg(windows)]
     let mut command = {
         let mut command = Command::new("explorer.exe");
@@ -616,10 +616,16 @@ pub fn open_download_page() -> Result<(), String> {
         command.arg(url);
         command
     };
-    command
-        .spawn()
-        .map(|_| ())
-        .map_err(|err| format!("Could not open the Minecraft download page: {err}"))
+    command.spawn().map(|_| ())
+}
+
+pub fn open_url(url: &str) -> Result<(), String> {
+    spawn_url(url).map_err(|error| format!("Could not open the link: {error}"))
+}
+
+pub fn open_download_page() -> Result<(), String> {
+    spawn_url("https://www.minecraft.net/en-us/download")
+        .map_err(|error| format!("Could not open the Minecraft download page: {error}"))
 }
 
 #[cfg(test)]

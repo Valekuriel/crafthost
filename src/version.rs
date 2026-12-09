@@ -6,11 +6,23 @@
 /// Bare application version, e.g. `0.2.1`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Public project page. Modrinth asks API clients to identify themselves with
+/// the app name and a place where the owner can be reached.
+pub const PROJECT_URL: &str = "https://github.com/Valekuriel/crafthost";
+
 /// User-Agent for Crafthost's catalog and metadata requests.
 pub const USER_AGENT: &str = concat!(
     "Crafthost/",
     env!("CARGO_PKG_VERSION"),
     " (Minecraft server manager)"
+);
+
+/// User-Agent for the Modrinth v2 API, as its rules ask: app name, version and
+/// the project URL.
+pub const MODRINTH_USER_AGENT: &str = concat!(
+    "Crafthost/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/Valekuriel/crafthost)"
 );
 
 /// User-Agent for browser-like server software endpoints (BuildTools, etc.).

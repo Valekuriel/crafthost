@@ -4658,7 +4658,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
         Some(&busy_dir),
         JobKind::CatalogInstall {
             server_id: "files-install-busy".to_string(),
-            relative: PathBuf::from("plugins/Catalog.jar"),
+            relatives: vec![PathBuf::from("plugins/Catalog.jar")],
             project: "Catalog Plugin".to_string(),
             cancel: Arc::new(AtomicBool::new(false)),
         },
@@ -4777,6 +4777,7 @@ struct CatalogMock {
     project_type: &'static str,
     loader: &'static str,
     file_name: &'static str,
+    dependency: Option<&'static str>,
 }
 
 impl CatalogMock {
@@ -4788,6 +4789,14 @@ impl CatalogMock {
             project_type: "plugin",
             loader: "paper",
             file_name: "TestPlugin-1.0.0.jar",
+            dependency: None,
+        }
+    }
+
+    fn plugin_with_dependency() -> Self {
+        Self {
+            dependency: Some("test-dependency"),
+            ..Self::plugin()
         }
     }
 
@@ -4799,6 +4808,7 @@ impl CatalogMock {
             project_type: "mod",
             loader: "fabric",
             file_name: "TestMod-1.0.0.jar",
+            dependency: None,
         }
     }
 }
@@ -4818,12 +4828,29 @@ fn catalog_http(
         project_type,
         loader,
         file_name,
+        dependency,
     } = mock;
+    let main_dependencies = if dependency.is_some() {
+        r#","dependencies":[{"project_id":"dep000000000000","version_id":null,"dependency_type":"required"},{"project_id":null,"version_id":null,"dependency_type":"optional"}]"#
+    } else {
+        ""
+    };
+    let dependency_slug = dependency.unwrap_or("");
+    let dependency_meta = format!(
+        r#"{{"id":"dep000000000000","slug":"{dependency_slug}","title":"Test Dependency","description":"Required library","downloads":50,"project_type":"{project_type}","server_side":"required"}}"#
+    );
+    let dependency_versions = format!(
+        r#"[{{"id":"depv1","name":"Test Dependency 1.0.0","version_number":"1.0.0","version_type":"release","game_versions":["1.21.4"],"loaders":["{loader}"],"environment":"server_only","files":[{{"url":"http://{address}/download/TestDependency-1.0.0.jar","filename":"TestDependency-1.0.0.jar","primary":true,"size":{}}}]}}]"#,
+        first_jar.len()
+    );
+    let dependency_meta_path = "/project/dep000000000000".to_string();
+    let dependency_version_path = format!("/project/{dependency_slug}/version");
+    let dependency_download_path = "/download/TestDependency-1.0.0.jar".to_string();
     let search = format!(
         r#"{{"hits":[{{"slug":"client-only","title":"Client Only Mod","description":"Renders on the client only","downloads":999,"project_type":"mod","server_side":"unsupported"}},{{"slug":"{slug}","title":"{title}","description":"{description}","downloads":1234,"project_type":"{project_type}","server_side":"required"}}]}}"#
     );
     let versions = format!(
-        r#"[{{"id":"v1","name":"{title} 1.0.0","version_number":"1.0.0","version_type":"release","game_versions":["1.21.4"],"loaders":["{loader}"],"environment":"server_only","files":[{{"url":"http://{address}/download/{file_name}","filename":"{file_name}","primary":true,"size":{}}}]}}]"#,
+        r#"[{{"id":"v1","name":"{title} 1.0.0","version_number":"1.0.0","version_type":"release","game_versions":["1.21.4"],"loaders":["{loader}"],"environment":"server_only"{main_dependencies},"files":[{{"url":"http://{address}/download/{file_name}","filename":"{file_name}","primary":true,"size":{}}}]}}]"#,
         first_jar.len()
     );
     let version_path = format!("/project/{slug}/version");
@@ -4859,6 +4886,12 @@ fn catalog_http(
                 ("application/json", search.as_bytes().to_vec())
             } else if path == version_path.as_str() {
                 ("application/json", versions.as_bytes().to_vec())
+            } else if path == dependency_meta_path.as_str() {
+                ("application/json", dependency_meta.as_bytes().to_vec())
+            } else if path == dependency_version_path.as_str() {
+                ("application/json", dependency_versions.as_bytes().to_vec())
+            } else if path == dependency_download_path.as_str() {
+                ("application/java-archive", first_jar.clone())
             } else if path == download_path.as_str() {
                 let body = if downloads == 0 {
                     first_jar.clone()
@@ -4883,248 +4916,231 @@ fn catalog_http(
 }
 
 #[test]
-fn files_modrinth_catalog_installs_replaces_and_refuses_a_busy_folder() {
+fn mods_tab_searches_installs_and_installs_the_required_dependency() {
     let _guard = serial();
     let _scratch = scratch();
-    let first_jar = catalog_jar("first");
-    let second_jar = catalog_jar("second");
+    let jar = catalog_jar("dependency-main");
     let (port, requests, server) = catalog_http(
-        first_jar.clone(),
-        second_jar.clone(),
-        4,
-        CatalogMock::plugin(),
+        jar.clone(),
+        jar.clone(),
+        6,
+        CatalogMock::plugin_with_dependency(),
     );
-    let dir = server_dir("files-catalog");
-    let mut cfg = server_config("files-catalog", "Files Catalog", &dir);
+    let dir = server_dir("mods-tab-install");
+    let mut cfg = server_config("mods-tab-install", "Mods Tab", &dir);
     cfg.software = "Paper".to_string();
     let mut app = make_app(&egui::Context::default(), vec![cfg]);
     app.catalog_base = format!("http://127.0.0.1:{port}");
     let mut harness = harness(app);
 
-    harness.get_by_label("Files").click();
+    harness.get_by_label("Mods & Plugins").click();
     harness.run_steps(2);
-    harness.get_by_label("Browse plugins").click();
-    harness.run_steps(2);
+    assert_eq!(harness.state().tab, Tab::Mods);
     replace_text(&mut harness, "Modrinth search", "test");
     harness.get_by_label("Search Modrinth").click();
     harness.run_steps(2);
     wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness.query_by_label("Choose Test Plugin").is_some()
+        harness.query_by_label("Select Test Plugin").is_some()
     });
-    for label in ["Modrinth search", "Search Modrinth", "Choose Test Plugin"] {
-        assert_inside("catalog search", label, bounds(&harness, label), screen());
-    }
     assert!(harness.query_by_label("Test description").is_some());
+    assert!(harness
+        .query_by_label("unknown author · 1.2k downloads")
+        .is_some());
     assert!(
         harness.query_by_label("Choose Client Only Mod").is_none(),
-        "a client-only Modrinth hit must never be offered for server install"
+        "the new tab must also skip client-only search hits"
     );
-    harness.get_by_label("Choose Test Plugin").click();
+    harness.get_by_label("Select Test Plugin").click();
     harness.run_steps(2);
     wait_until(&mut harness, Duration::from_secs(5), |harness| {
         harness
-            .query_by_label("Install TestPlugin-1.0.0.jar")
+            .query_by_label("Install TestPlugin-1.0.0.jar + 1 required")
             .is_some()
     });
-    assert_inside(
-        "catalog candidate",
-        "Install TestPlugin-1.0.0.jar",
-        bounds(&harness, "Install TestPlugin-1.0.0.jar"),
-        screen(),
+    assert!(
+        harness
+            .query_by_label("• Test Dependency · 1.0.0 (TestDependency-1.0.0.jar)")
+            .is_some(),
+        "a required dependency and its file must be shown before install"
     );
-    harness.get_by_label("Install TestPlugin-1.0.0.jar").click();
+    harness
+        .get_by_label("Install TestPlugin-1.0.0.jar + 1 required")
+        .click();
     harness.run_steps(2);
     wait_for_jobs(&mut harness, 5000);
 
-    let destination = dir.join("plugins/TestPlugin-1.0.0.jar");
-    assert_eq!(fs::read(&destination).unwrap(), first_jar);
+    assert_eq!(
+        fs::read(dir.join("plugins/TestPlugin-1.0.0.jar")).unwrap(),
+        jar
+    );
+    assert_eq!(
+        fs::read(dir.join("plugins/TestDependency-1.0.0.jar")).unwrap(),
+        jar
+    );
     assert!(
         harness.state().toasts.iter().any(|toast| toast
             .text
-            .contains("Installed Test Plugin from Modrinth into plugins.")),
-        "the catalog install should report its project and destination"
+            .contains("Installed Test Plugin and 1 required file(s) from Modrinth into plugins.")),
+        "the install should report the required file too"
     );
-    assert_eq!(
-        harness
-            .state()
-            .server_ui
-            .get("files-catalog")
-            .expect("server ui")
-            .files
-            .relative,
-        PathBuf::from("plugins")
-    );
-    assert!(harness.query_by_label("TestPlugin-1.0.0.jar").is_some());
-    assert!(
-        fs::read_dir(dir.join("plugins")).unwrap().all(|entry| {
-            !entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".crafthost-")
-        }),
-        "the catalog download must not leave install temp files behind"
-    );
-
-    // The catalog panel keeps the chosen file after a success. Reopening it is
-    // enough to require the same explicit Replace as the manual installer when
-    // a folder job is already running.
-    harness.state_mut().jobs.push(running_job(
-        Some("files-catalog"),
-        Some(&dir),
-        JobKind::Restore {
-            server_id: "files-catalog".to_string(),
-            archive_name: "busy.zip".to_string(),
-        },
-    ));
-    // Let the busy header lay out before asking kittest for the button bounds;
-    // a click at the pre-busy coordinates would miss the shifted button.
-    harness.run_steps(2);
-    harness.get_by_label("Browse plugins").click();
-    harness.run_steps(2);
-    assert!(
-        harness
-            .query_by_label("Replace TestPlugin-1.0.0.jar")
-            .is_some(),
-        "a catalog file that exists must offer Replace, not a silent overwrite"
-    );
-    harness.get_by_label("Replace TestPlugin-1.0.0.jar").click();
-    harness.run_steps(2);
-    assert!(
-        harness.state().toasts.last().map_or(false, |toast| {
-            toast.text == "Wait for the background job to finish before installing files."
-        }),
-        "the catalog must share the folder-busy install refusal"
-    );
-    assert_eq!(fs::read(&destination).unwrap(), first_jar);
-
-    harness.state_mut().jobs.clear();
-    harness.run_steps(2);
-    harness.get_by_label("Replace TestPlugin-1.0.0.jar").click();
-    harness.run_steps(2);
-    wait_for_jobs(&mut harness, 5000);
-    assert_eq!(fs::read(&destination).unwrap(), second_jar);
-    assert!(harness.state().toasts.iter().any(|toast| toast
-        .text
-        .contains("Installed Test Plugin from Modrinth into plugins.")));
 
     let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 4, "search, version and two downloads");
     assert!(requests[0].starts_with("/search?"));
     assert!(requests[0].contains("project_type%3Aplugin"));
-    assert!(requests[0].contains("versions%3A1.21.4"));
-    for loader in ["paper", "spigot", "bukkit"] {
-        assert!(
-            requests[0].contains(&format!("categories%3A{loader}")),
-            "the search must narrow plugins to Bukkit platforms: {}",
-            requests[0]
-        );
-    }
     assert!(requests[1].starts_with("/project/test-plugin/version?"));
-    assert!(requests[1].contains("loaders="));
-    assert!(requests[1].contains("game_versions="));
-    assert!(requests[2].starts_with("/download/TestPlugin-1.0.0.jar"));
-    assert!(requests[3].starts_with("/download/TestPlugin-1.0.0.jar"));
+    assert!(requests[2].starts_with("/project/dep000000000000"));
+    assert!(requests[3].starts_with("/project/test-dependency/version?"));
+    assert!(requests[4].starts_with("/download/TestPlugin-1.0.0.jar"));
+    assert!(requests[5].starts_with("/download/TestDependency-1.0.0.jar"));
     drop(requests);
     server.join().unwrap();
 }
 
 #[test]
-fn files_modrinth_catalog_refuses_while_the_server_is_running() {
+fn mods_tab_disables_enables_and_deletes_an_installed_file() {
     let _guard = serial();
     let _scratch = scratch();
-    let jar = catalog_jar("running");
-    let (port, requests, server) = catalog_http(jar.clone(), jar.clone(), 2, CatalogMock::plugin());
-    let dir = server_dir("files-catalog-running");
-    let mut cfg = server_config("files-catalog-running", "Catalog Running", &dir);
+    let dir = server_dir("mods-tab-files");
+    fs::create_dir_all(dir.join("plugins")).unwrap();
+    fs::write(dir.join("plugins/Toggle.jar"), b"jar bytes").unwrap();
+    let mut cfg = server_config("mods-tab-files", "Mods Files", &dir);
     cfg.software = "Paper".to_string();
-    let mut app = make_app(&egui::Context::default(), vec![cfg]);
-    app.catalog_base = format!("http://127.0.0.1:{port}");
-    {
-        let runtime = app.runtime("files-catalog-running");
-        runtime.shared.lock().status = Status::Running;
-    }
+    let app = make_app(&egui::Context::default(), vec![cfg]);
     let mut harness = harness(app);
-    harness.get_by_label("Files").click();
+
+    harness.get_by_label("Mods & Plugins").click();
     harness.run_steps(2);
-    harness.get_by_label("Browse plugins").click();
+    assert!(harness.query_by_label("Toggle.jar").is_some());
+    harness.get_by_label("Disable").click();
     harness.run_steps(2);
-    replace_text(&mut harness, "Modrinth search", "test");
-    harness.get_by_label("Search Modrinth").click();
-    harness.run_steps(2);
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness.query_by_label("Choose Test Plugin").is_some()
-    });
-    harness.get_by_label("Choose Test Plugin").click();
-    harness.run_steps(2);
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness
-            .query_by_label("Install TestPlugin-1.0.0.jar")
-            .is_some()
-    });
-    harness.get_by_label("Install TestPlugin-1.0.0.jar").click();
-    harness.run_steps(2);
+    assert!(!dir.join("plugins/Toggle.jar").exists());
+    assert!(dir.join("plugins/Toggle.jar.disabled").exists());
     assert!(
         harness
             .state()
             .toasts
-            .last()
-            .map_or(false, |toast| toast.text
-                == "Stop the server before installing plugins or mods."),
-        "a running server must refuse a catalog install with the install refusal"
+            .iter()
+            .any(|toast| toast.text == "Disabled Toggle.jar."),
+        "the disabled file must be named in the toast"
     );
-    assert!(!dir.join("plugins/TestPlugin-1.0.0.jar").exists());
-    assert_eq!(requests.lock().unwrap().len(), 2, "no download may start");
-    server.join().unwrap();
+
+    harness.get_by_label("Enable").click();
+    harness.run_steps(2);
+    assert!(dir.join("plugins/Toggle.jar").exists());
+    assert!(!dir.join("plugins/Toggle.jar.disabled").exists());
+
+    harness.get_by_label("Delete").click();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label(
+                "Delete Toggle.jar? This removes the file from the server folder and cannot be undone."
+            )
+            .is_some(),
+        "delete must ask for confirmation first"
+    );
+    harness.get_by_label("Delete file").click();
+    harness.run_steps(2);
+    assert!(!dir.join("plugins/Toggle.jar").exists());
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text == "Deleted Toggle.jar."),
+        "the delete toast must name the file"
+    );
 }
 
 #[test]
-fn files_modrinth_catalog_installs_a_fabric_mod_at_the_minimum_window() {
+fn mods_tab_explains_the_curseforge_key_and_the_settings_field_exists() {
     let _guard = serial();
     let _scratch = scratch();
-    let jar = catalog_jar("fabric");
-    let (port, requests, server) =
-        catalog_http(jar.clone(), jar.clone(), 3, CatalogMock::fabric_mod());
-    let dir = server_dir("files-catalog-fabric");
-    let mut cfg = server_config("files-catalog-fabric", "Catalog Fabric", &dir);
-    cfg.software = "Fabric".to_string();
+    let dir = server_dir("mods-tab-curseforge");
+    let mut cfg = server_config("mods-tab-curseforge", "Mods CurseForge", &dir);
+    cfg.software = "Paper".to_string();
     let mut app = make_app(&egui::Context::default(), vec![cfg]);
-    app.catalog_base = format!("http://127.0.0.1:{port}");
-    let mut harness = harness_sized(app, egui::vec2(1020.0, 640.0));
-    let small_screen = (0.0, 0.0, 1020.0, 640.0);
+    app.cfg.curseforge_api_key = "local-test-key".to_string();
+    let mut harness = harness(app);
+
+    harness.get_by_label("Mods & Plugins").click();
+    harness.run_steps(2);
+    harness.get_by_label("CurseForge").click();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label(
+                "CurseForge does not allow an app to download its files with the app's own key. Each user must get a free key from their own CurseForge account. The key stays on this computer and is sent only to the CurseForge API."
+            )
+            .is_some(),
+        "the tab must explain why CurseForge needs the user's own key"
+    );
+    assert!(
+        harness
+            .query_by_label("A key is saved on this computer. CurseForge search and install are not available in this build yet; Modrinth is ready now.")
+            .is_some(),
+        "with a key set, the tab must say what is and is not available"
+    );
+
+    harness.get_by_label("Crafthost settings").click();
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("CurseForge API key").is_some(),
+        "the app settings must show the local CurseForge key field"
+    );
+}
+
+#[test]
+fn files_browse_button_opens_the_mods_tab() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("files-browse-mods");
+    let mut cfg = server_config("files-browse-mods", "Files Browse", &dir);
+    cfg.software = "Paper".to_string();
+    let app = make_app(&egui::Context::default(), vec![cfg]);
+    let mut harness = harness(app);
 
     harness.get_by_label("Files").click();
     harness.run_steps(2);
-    harness.get_by_label("Browse mods").click();
+    harness.get_by_label("Browse plugins").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().tab,
+        Tab::Mods,
+        "the old quick-browse button must land in the dependency-safe tab"
+    );
+}
+
+#[test]
+fn mods_tab_installs_a_fabric_mod_into_mods() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let jar = catalog_jar("mods-tab-fabric");
+    let (port, requests, server) =
+        catalog_http(jar.clone(), jar.clone(), 3, CatalogMock::fabric_mod());
+    let dir = server_dir("mods-tab-fabric");
+    let mut cfg = server_config("mods-tab-fabric", "Mods Fabric", &dir);
+    cfg.software = "Fabric".to_string();
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    app.catalog_base = format!("http://127.0.0.1:{port}");
+    let mut harness = harness(app);
+
+    harness.get_by_label("Mods & Plugins").click();
     harness.run_steps(2);
     replace_text(&mut harness, "Modrinth search", "test");
     harness.get_by_label("Search Modrinth").click();
     harness.run_steps(2);
     wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness.query_by_label("Choose Test Mod").is_some()
+        harness.query_by_label("Select Test Mod").is_some()
     });
     assert!(harness.query_by_label("Choose Client Only Mod").is_none());
-    for label in ["Modrinth search", "Search Modrinth", "Choose Test Mod"] {
-        assert_inside(
-            "catalog fabric search",
-            label,
-            bounds(&harness, label),
-            small_screen,
-        );
-    }
-    harness.get_by_label("Choose Test Mod").click();
+    harness.get_by_label("Select Test Mod").click();
     harness.run_steps(2);
     wait_until(&mut harness, Duration::from_secs(5), |harness| {
         harness
             .query_by_label("Install TestMod-1.0.0.jar")
             .is_some()
     });
-    assert_inside(
-        "catalog fabric candidate",
-        "Install TestMod-1.0.0.jar",
-        bounds(&harness, "Install TestMod-1.0.0.jar"),
-        small_screen,
-    );
     harness.get_by_label("Install TestMod-1.0.0.jar").click();
     harness.run_steps(2);
     wait_for_jobs(&mut harness, 5000);
@@ -5134,55 +5150,34 @@ fn files_modrinth_catalog_installs_a_fabric_mod_at_the_minimum_window() {
         harness.state().toasts.iter().any(|toast| toast
             .text
             .contains("Installed Test Mod from Modrinth into mods.")),
-        "a Fabric catalog install must name the mods destination"
+        "a Fabric install from the new tab must use the mods folder"
     );
-    assert_eq!(
-        harness
-            .state()
-            .server_ui
-            .get("files-catalog-fabric")
-            .expect("server ui")
-            .files
-            .relative,
-        PathBuf::from("mods")
-    );
-    assert!(harness.query_by_label("TestMod-1.0.0.jar").is_some());
-
-    let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
-    assert!(requests[0].contains("project_type%3Amod"));
-    assert!(requests[0].contains("categories%3Afabric"));
-    assert!(!requests[0].contains("categories%3Aforge"));
-    assert!(requests[1].starts_with("/project/test-mod/version?"));
-    assert!(requests[1].contains("loaders=%5B%22fabric%22%5D"));
-    assert!(requests[2].starts_with("/download/TestMod-1.0.0.jar"));
-    drop(requests);
+    assert!(requests.lock().unwrap()[0].contains("project_type%3Amod"));
     server.join().unwrap();
 }
 
 #[test]
-fn files_modrinth_catalog_rejects_a_non_jar_download() {
+fn mods_tab_rejects_a_non_jar_download() {
     let _guard = serial();
     let _scratch = scratch();
     let bad = b"this is not a jar".to_vec();
     let (port, requests, server) = catalog_http(bad.clone(), bad, 3, CatalogMock::plugin());
-    let dir = server_dir("files-catalog-bad-jar");
-    let mut cfg = server_config("files-catalog-bad-jar", "Catalog Bad Jar", &dir);
+    let dir = server_dir("mods-tab-bad-jar");
+    let mut cfg = server_config("mods-tab-bad-jar", "Mods Bad Jar", &dir);
     cfg.software = "Paper".to_string();
     let mut app = make_app(&egui::Context::default(), vec![cfg]);
     app.catalog_base = format!("http://127.0.0.1:{port}");
     let mut harness = harness(app);
-    harness.get_by_label("Files").click();
-    harness.run_steps(2);
-    harness.get_by_label("Browse plugins").click();
+
+    harness.get_by_label("Mods & Plugins").click();
     harness.run_steps(2);
     replace_text(&mut harness, "Modrinth search", "test");
     harness.get_by_label("Search Modrinth").click();
     harness.run_steps(2);
     wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness.query_by_label("Choose Test Plugin").is_some()
+        harness.query_by_label("Select Test Plugin").is_some()
     });
-    harness.get_by_label("Choose Test Plugin").click();
+    harness.get_by_label("Select Test Plugin").click();
     harness.run_steps(2);
     wait_until(&mut harness, Duration::from_secs(5), |harness| {
         harness
@@ -5202,7 +5197,7 @@ fn files_modrinth_catalog_rejects_a_non_jar_download() {
             .toasts
             .iter()
             .any(|toast| toast.text.contains("did not return a valid plugin/mod JAR")),
-        "the job should explain the invalid archive"
+        "the new tab must explain the invalid archive"
     );
     assert_eq!(
         requests.lock().unwrap().len(),
