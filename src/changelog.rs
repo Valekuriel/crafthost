@@ -22,6 +22,8 @@ pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     items: &[
         "Updates are saved and installed as crafthost-<version>-windows-x64.exe, and the previous executable is removed.",
         "Java 21 and newer start with --enable-native-access=ALL-UNNAMED, so the JDK native-access warning no longer fills the console. Java 8 and 17 start unchanged.",
+        "Test Join opens the correct client jar and checks a missing asset index and the natives before it starts.",
+        "Mods & Plugins: search Modrinth for the server's Minecraft version and loader, and install a mod or plugin with its required dependencies, all or nothing.",
         "A short changelog appears once after an update. Dismiss it and it stays closed for that version.",
     ],
 }];

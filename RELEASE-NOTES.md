@@ -2,8 +2,42 @@
 
 These are the release bodies for the Windows builds already published on the
 Crafthost website. The attached binaries are those published artifacts. The
-repository source is the current source tree and includes later fixes that are
-not part of the 0.2.1 binary.
+repository source is the current source tree and is the 0.2.2 build.
+
+## v0.2.2 — 9 December 2026
+
+- **Updates install under their version name.** An update is saved and installed
+  as `crafthost-<version>-windows-x64.exe`, and the old executable is removed.
+  One release file stays in the folder.
+- **No more Java native-access warning.** The Test Join client and server
+  launches add `--enable-native-access=ALL-UNNAMED` only on Java 21 and newer.
+  Java 8 and 17 start unchanged.
+- **A short "What's new" window** opens once after an update. Dismiss it and it
+  stays closed for that version.
+- **Test Join opens the correct client.** The client jar path and the launch
+  check are fixed. A missing asset index and the natives readiness are checked
+  before the client starts.
+- **New Mods & Plugins tab.** Search Modrinth for a server's exact Minecraft
+  version and loader, then install a mod or plugin. Required dependencies
+  install with it, all or nothing. Each result shows the file version. A stale
+  search result is discarded, and a selection never hangs.
+- **CurseForge is not implemented yet.** Search and install are not part of this
+  release. The tab shows only a card that explains this.
+
+**Known limits**
+
+- Test Join works only with `online-mode=false`.
+- Test Join uses the vanilla Minecraft client only.
+- Test Join does not support Forge, NeoForge or Fabric clients.
+- CurseForge search and install are not available.
+- Minecraft versions below 1.6 are not supported.
+
+Asset: `crafthost-0.2.2-windows-x64.exe`
+
+- Size: 13,495,296 bytes
+- SHA-256: `3bfaf204aa09f1b3c281141a89bf84dec4e22362e96abd2a03fdf81356b2911a`
+
+The attached binary is the published 0.2.2 artifact.
 
 ## v0.2.1 — 8 December 2026
 

@@ -142,17 +142,15 @@ Vanilla/Paper server gets the same version minimum before its jar is read.
 In-app updates
 --------------
 
-The app version comes from `Cargo.toml` (`0.2.1`); there is no hard-coded
+The app version comes from `Cargo.toml` (`0.2.2`); there is no hard-coded
 "newest version" in the UI. One check runs after startup, and **Crafthost
 settings → Updates → Check for updates** always performs a manual check. The
 **Crafthost settings** button in the top bar opens it, with or without a
 server selected.
 The check uses the Crafthost site's release manifest at
 `https://crafthost-ra09ml.freebuff.site/updates.json` with a short timeout and a
-16 KiB response cap. **The live endpoint is not published yet (it returns HTTP
-404 at the time of writing).** Until the site deploys it with a real build and
-SHA-256, checks show an informational failure and no update can be offered; the
-loopback tests below prove the client path. A missing endpoint, offline network or malformed response
+16 KiB response cap. The live endpoint serves the published release, and the
+checks below prove the client path against a loopback server. A missing endpoint, offline network or malformed response
 only shows an informational message; it never blocks the app or prevents a
 manual retry.
 
