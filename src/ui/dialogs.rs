@@ -66,6 +66,149 @@ impl App {
         self.close_running_dialog(ctx);
         self.update_running_dialog(ctx);
         self.changelog_dialog(ctx);
+        self.java_runtimes_dialog(ctx);
+    }
+
+    /// The top-bar "N runtimes" panel. It shows only runtime folders that
+    /// passed inspection, names the servers that use each one, and allows a
+    /// shared cache with no users to be removed. A runtime in a server folder
+    /// belongs to that server and is never offered for deletion here.
+    fn java_runtimes_dialog(&mut self, ctx: &egui::Context) {
+        if !self.java_runtimes_open {
+            return;
+        }
+        let entries = self.java_runtimes.clone();
+        let mut open = true;
+        let mut close = false;
+        let mut delete_major = None;
+        egui::Window::new("Java runtimes")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                ui.set_width(540.0);
+                ui.label(
+                    RichText::new(
+                        "These are the Java runtimes that really exist in Crafthost's folders. \
+                         The count in the top bar is this list, not the number of servers.",
+                    )
+                    .size(11.5)
+                    .color(theme::MUTED),
+                );
+                ui.add_space(6.0);
+                if entries.is_empty() {
+                    ui.label(
+                        RichText::new("No Java runtime folders were found.")
+                            .size(12.0)
+                            .color(theme::MUTED),
+                    );
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(380.0)
+                    .show(ui, |ui| {
+                        for entry in &entries {
+                            egui::Frame::new()
+                                .fill(theme::CARD)
+                                .corner_radius(8)
+                                .inner_margin(10)
+                                .show(ui, |ui| {
+                                    ui.set_width(510.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("Java {}", entry.major()))
+                                                .size(13.5)
+                                                .strong(),
+                                        );
+                                        if entry.shared {
+                                            theme::chip(ui, "Shared cache", theme::BLUE);
+                                        } else {
+                                            theme::chip(ui, "Server folder", theme::ACCENT);
+                                        }
+                                        if !entry.users.is_empty() {
+                                            theme::chip(ui, "In use", theme::AMBER);
+                                        }
+                                    });
+                                    let release = entry.info.manifest.release.trim();
+                                    if !release.is_empty() {
+                                        ui.label(
+                                            RichText::new(release).size(11.0).color(theme::TEXT),
+                                        );
+                                    }
+                                    ui.label(
+                                        RichText::new(entry.display_path())
+                                            .size(10.5)
+                                            .color(theme::MUTED),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} on disk",
+                                                App::format_disk(entry.disk_bytes())
+                                            ))
+                                            .size(10.5)
+                                            .color(theme::MUTED),
+                                        );
+                                        if entry.users.is_empty() {
+                                            ui.label(
+                                                RichText::new("Not used by a server")
+                                                    .size(10.5)
+                                                    .color(theme::MUTED),
+                                            );
+                                        } else {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Used by {}",
+                                                    entry.users.join(", ")
+                                                ))
+                                                .size(10.5)
+                                                .color(theme::TEXT),
+                                            );
+                                        }
+                                    });
+                                    if entry.shared && entry.users.is_empty() {
+                                        if self.java_runtimes_remove_confirm == Some(entry.major())
+                                        {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Delete this shared cache? The next install \
+                                                     downloads it again.",
+                                                )
+                                                .size(10.5)
+                                                .color(theme::AMBER),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                if theme::danger_button(ui, "Delete cache")
+                                                    .clicked()
+                                                {
+                                                    delete_major = Some(entry.major());
+                                                }
+                                                if theme::ghost_button(ui, "Keep it").clicked() {
+                                                    self.java_runtimes_remove_confirm = None;
+                                                }
+                                            });
+                                        } else if theme::ghost_button(ui, "Delete…").clicked() {
+                                            self.java_runtimes_remove_confirm = Some(entry.major());
+                                        }
+                                    }
+                                });
+                            ui.add_space(6.0);
+                        }
+                    });
+                ui.add_space(4.0);
+                if theme::ghost_button(ui, "Close").clicked() {
+                    close = true;
+                }
+            });
+        if let Some(major) = delete_major {
+            self.java_runtimes_remove_confirm = None;
+            self.remove_java_cache(major);
+            self.refresh_java_runtimes();
+        }
+        if close || !open {
+            self.java_runtimes_open = false;
+        }
     }
 
     /// One short "what's new" window after the app starts a newer version.

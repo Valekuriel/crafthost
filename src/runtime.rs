@@ -313,6 +313,18 @@ fn whitelist_add_reply(text: &str) -> Option<WhitelistAddReply> {
     }
     let does_not_exist = matches!(reply, "that player does not exist" | "no player was found")
         || (reply.starts_with("player ") && reply.ends_with(" does not exist"));
+    // The server asks Mojang for a profile even when the console command is
+    // used on a server whose online mode is on. A name with no account gets
+    // this reply; the app must say what the user needs, not repeat the HTTP
+    // wording or wait for the add to time out.
+    let missing_profile = reply.starts_with("couldn't find any profile with name ")
+        || reply.starts_with("could not find any profile with name ");
+    if missing_profile {
+        return Some(WhitelistAddReply::Rejected(
+            "That name needs a real Minecraft account. Online mode cannot whitelist a name with no Minecraft profile."
+                .to_string(),
+        ));
+    }
     if does_not_exist
         || reply.starts_with("could not add ")
         || reply.starts_with("unable to add ")
@@ -409,6 +421,10 @@ fn reject_whitelist_add(inner: &mut Inner, message: &str) {
     let Some(pending) = inner.whitelist_add.take() else {
         return;
     };
+    let has_refused_row = inner
+        .refused
+        .iter()
+        .any(|entry| entry.name.eq_ignore_ascii_case(&pending.name));
     remove_outstanding_whitelist_add(inner, &pending.name);
     if let Some(entry) = inner
         .refused
@@ -416,6 +432,11 @@ fn reject_whitelist_add(inner: &mut Inner, message: &str) {
         .find(|entry| entry.name.eq_ignore_ascii_case(&pending.name))
     {
         entry.error = Some(message.to_string());
+    }
+    // A refused row already shows the error in place; only a moderation add
+    // with no such row needs the one-time toast.
+    if !has_refused_row {
+        inner.whitelist_error = Some(message.to_string());
     }
 }
 
@@ -486,6 +507,9 @@ pub struct Inner {
     pub whitelisted: Vec<String>,
     /// A `whitelist add` whose reply has not arrived yet.
     pub whitelist_add: Option<PendingWhitelistAdd>,
+    /// The latest rejected whitelist add, for a one-time toast. The refused
+    /// row also keeps its own error when that row exists.
+    pub whitelist_error: Option<String>,
     /// Whitelist add commands sent through this runtime whose reply has not
     /// been seen. An unnamed reply is only trusted when exactly one is left.
     pub outstanding_whitelist_adds: Vec<(String, Instant)>,
@@ -516,6 +540,7 @@ impl Default for Inner {
             refused: Vec::new(),
             whitelisted: Vec::new(),
             whitelist_add: None,
+            whitelist_error: None,
             outstanding_whitelist_adds: Vec::new(),
             crashed: false,
             user_stopped: false,
@@ -1335,6 +1360,12 @@ impl Runtime {
         delivered.then_some(confirmed)
     }
 
+    /// Takes the latest rejected whitelist add once, so the UI can show a
+    /// toast even when the name has no refused-join row.
+    pub fn take_whitelist_error(&self) -> Option<String> {
+        self.shared.lock().whitelist_error.take()
+    }
+
     /// Seeds the session view of the whitelist from the server's own
     /// `whitelist.json` (read by the caller) and drops refused rows for names
     /// that are already on it.
@@ -1404,12 +1435,19 @@ impl Runtime {
             {
                 g.whitelist_add = None;
             }
+            let has_refused_row = g
+                .refused
+                .iter()
+                .any(|entry| entry.name.eq_ignore_ascii_case(name));
             if let Some(entry) = g
                 .refused
                 .iter_mut()
                 .find(|entry| entry.name.eq_ignore_ascii_case(name))
             {
                 entry.error = Some("No running server accepted that command.".to_string());
+            }
+            if !has_refused_row {
+                g.whitelist_error = Some("No running server accepted that command.".to_string());
             }
             drop(g);
             self.shared.bump();
@@ -1443,12 +1481,20 @@ impl Runtime {
         }
         g.whitelist_add = None;
         remove_outstanding_whitelist_add(&mut g, &name);
+        let has_refused_row = g
+            .refused
+            .iter()
+            .any(|entry| entry.name.eq_ignore_ascii_case(&name));
         if let Some(entry) = g
             .refused
             .iter_mut()
             .find(|entry| entry.name.eq_ignore_ascii_case(&name))
         {
             entry.error =
+                Some("The server did not answer the whitelist add. Check the console.".to_string());
+        }
+        if !has_refused_row {
+            g.whitelist_error =
                 Some("The server did not answer the whitelist add. Check the console.".to_string());
         }
         drop(g);
@@ -1965,6 +2011,27 @@ mod log_tests {
         );
         assert!(runtime.cache.whitelist_add.is_none());
         assert!(runtime.cache.whitelisted.is_empty());
+    }
+
+    #[test]
+    fn a_missing_mojang_profile_gets_a_plain_account_error() {
+        let (mut runtime, _sent) = running_runtime_with_refusal("crafthosttest");
+        runtime.shared.lock().refused.clear();
+        runtime.shared.bump();
+        runtime
+            .request_whitelist_add("crafthosttest")
+            .expect("command sent");
+        runtime.shared.ingest(
+            "[12:00:05] [Server thread/WARN]: Couldn't find any profile with name crafthosttest",
+        );
+        runtime.refresh();
+        assert!(runtime.cache.refused.is_empty());
+        assert!(
+            runtime
+                .take_whitelist_error()
+                .is_some_and(|error| error.contains("real Minecraft account")),
+            "a moderation add with no refused row still needs a plain error"
+        );
     }
 
     #[test]

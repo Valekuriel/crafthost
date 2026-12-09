@@ -28,6 +28,9 @@ impl App {
         // A duplicate config for an already-running folder has no process of
         // its own; show and command the runtime that owns the folder.
         let runtime_id = self.players_runtime_id(id);
+        if let Some(error) = self.runtime(&runtime_id).take_whitelist_error() {
+            self.toast(error, true);
+        }
         let (players, status, refused, whitelisted, adding) = {
             let runtime = self.runtime(&runtime_id);
             runtime.refresh();
@@ -278,9 +281,11 @@ impl App {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("Player moderation").size(13.0).strong());
             ui.label(
-                RichText::new("Runs a live server command; no files are edited directly.")
-                    .size(11.0)
-                    .color(theme::MUTED),
+                RichText::new(
+                    "Whitelist add also works for offline-mode names; the other actions run a live server command.",
+                )
+                .size(11.0)
+                .color(theme::MUTED),
             );
             ui.add_space(4.0);
             theme::field(ui, "Player name", "Steve", &mut moderation_name);
@@ -318,16 +323,20 @@ impl App {
                             .corner_radius(6),
                     );
                     if response.on_disabled_hover_text(hint).clicked() {
-                        action =
-                            Some(PlayersAction::Command(format!("{verb} {name}")));
+                        action = Some(if verb == "whitelist add" {
+                            PlayersAction::WhitelistAdd(name.to_string())
+                        } else {
+                            PlayersAction::Command(format!("{verb} {name}"))
+                        });
                     }
                 }
             });
             ui.add_space(3.0);
             ui.label(
                 RichText::new(
-                    "The online list above is read from the server log; these actions are sent \
-                     to the running server so Mojang UUIDs, ops.json and whitelist.json stay consistent.",
+                    "The online list above is read from the server log. In offline mode, Whitelist \
+                     add writes the offline UUID to whitelist.json and reloads it; the other actions \
+                     are sent to the running server.",
                 )
                 .size(10.5)
                 .color(theme::MUTED),
@@ -340,7 +349,7 @@ impl App {
         if let Some(action) = action {
             match action {
                 PlayersAction::Command(command) => self.send_players_command(id, &command),
-                PlayersAction::WhitelistAdd(name) => self.whitelist_refused_player(id, &name),
+                PlayersAction::WhitelistAdd(name) => self.whitelist_player(id, &name),
             }
         }
     }

@@ -18158,6 +18158,195 @@ fn refused_whitelist_joins_can_be_opped_and_whitelisted_from_the_players_tab() {
 }
 
 #[test]
+fn offline_whitelist_add_writes_the_offline_uuid_and_reloads() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "offline-whitelist";
+    let dir = server_dir(id);
+    let mut props = Properties::load(&dir);
+    props.set_bool("online-mode", false);
+    props.save(&dir).unwrap();
+    let _ = fs::remove_file(dir.join("whitelist.json"));
+
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Offline Whitelist", &dir)]);
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+    }
+    app.tab = Tab::Players;
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    replace_text(&mut harness, "Player name", "crafthosttest");
+    harness.get_by_label("Whitelist add").click();
+    harness.run_steps(2);
+
+    assert_eq!(
+        String::from_utf8(
+            sent.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+        )
+        .unwrap(),
+        "whitelist reload\n",
+        "offline mode must write the file and reload it, not ask Mojang"
+    );
+    let entries: Vec<serde_json::Value> = serde_json::from_str(
+        &fs::read_to_string(dir.join("whitelist.json")).expect("whitelist.json"),
+    )
+    .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["name"], "crafthosttest");
+    assert_eq!(entries[0]["uuid"], "ce1f29e8-c50a-3e24-84a8-d8ba183930c3");
+    assert_eq!(entries[0].as_object().unwrap().len(), 2);
+    let cache = &harness.state().runtimes.get(id).unwrap().cache;
+    assert_eq!(cache.whitelisted, vec!["crafthosttest".to_string()]);
+    assert!(harness.query_by_label("crafthosttest").is_some());
+}
+
+#[test]
+fn online_whitelist_add_without_a_profile_gets_a_plain_error() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "online-missing-profile";
+    let dir = server_dir(id);
+    let mut props = Properties::load(&dir);
+    props.set_bool("online-mode", true);
+    props.save(&dir).unwrap();
+    let _ = fs::remove_file(dir.join("whitelist.json"));
+
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Online Whitelist", &dir)]);
+    let shared = app.runtime(id).shared.clone();
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+    }
+    app.tab = Tab::Players;
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    replace_text(&mut harness, "Player name", "crafthosttest");
+    harness.get_by_label("Whitelist add").click();
+    harness.run_steps(2);
+    assert_eq!(
+        String::from_utf8(
+            sent.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+        )
+        .unwrap(),
+        "whitelist add crafthosttest\n"
+    );
+    shared.ingest(
+        "[12:00:05] [Server thread/WARN]: Couldn't find any profile with name crafthosttest",
+    );
+    harness.run_steps(2);
+
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("real Minecraft account")),
+        "the plain account message must reach the owner"
+    );
+    assert!(
+        !dir.join("whitelist.json").exists(),
+        "online mode must write nothing when the profile is missing"
+    );
+}
+
+#[test]
+fn the_runtime_count_opens_a_panel_that_deletes_only_an_unused_runtime() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("runtime-panel");
+    let root = java_runtime::runtime_root(&dir);
+    fs::create_dir_all(root.join("bin")).unwrap();
+    let java = root
+        .join("bin")
+        .join(if cfg!(windows) { "java.exe" } else { "java" });
+    fs::write(&java, b"server java").unwrap();
+    fs::write(root.join("bin/release"), "JAVA_VERSION=\"21.0.5\"\n").unwrap();
+    java_runtime::write_manifest(&root, 21, "21.0.5", "server folder", None, None).unwrap();
+
+    let cache = java_runtime::shared_runtime_root(25);
+    fs::create_dir_all(cache.join("bin")).unwrap();
+    fs::write(
+        cache
+            .join("bin")
+            .join(if cfg!(windows) { "java.exe" } else { "java" }),
+        b"shared java",
+    )
+    .unwrap();
+    fs::write(cache.join("bin/release"), "JAVA_VERSION=\"25.0.1\"\n").unwrap();
+    java_runtime::write_manifest(&cache, 25, "25.0.1", "shared cache", None, None).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut cfg = server_config("runtime-panel", "Runtime panel server", &dir);
+    cfg.java_path = java.to_string_lossy().into_owned();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.java_list = java_runtime::scan_available(&app.cfg.servers);
+    app.java_list.push(JavaInstall {
+        path: java_runtime::shared_cache_dir()
+            .join("temurin-99/bin/java")
+            .to_string_lossy()
+            .into_owned(),
+        version: Some("99".to_string()),
+    });
+    app.java_runtimes = java_runtime::runtime_inventory(&app.cfg.servers);
+    assert_eq!(app.java_runtimes.len(), 2);
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("3 runtimes").is_none(),
+        "a stale java_list entry must not be counted"
+    );
+    harness.get_by_label("2 runtimes").click();
+    harness.run_steps(2);
+
+    assert!(
+        harness
+            .query_by_label("Used by Runtime panel server")
+            .is_some(),
+        "the panel must name the server that owns the runtime"
+    );
+    assert!(
+        harness.query_by_label("Not used by a server").is_some(),
+        "the unused shared cache must be named as unused"
+    );
+    harness.get_by_label("Delete…").click();
+    harness.run_steps(2);
+    harness.get_by_label("Delete cache").click();
+    harness.run_steps(2);
+
+    assert!(!cache.exists(), "the unused shared cache must be deleted");
+    assert!(root.exists(), "the server's own runtime must survive");
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Removed the shared Java 25 cache")),
+        "the delete must be reported"
+    );
+    assert!(harness.query_by_label("1 runtime").is_some());
+    assert!(harness.query_by_label("2 runtimes").is_none());
+}
+
+#[test]
 fn refused_joins_follow_the_runtime_that_owns_the_folder() {
     let _guard = serial();
     let _scratch = scratch();

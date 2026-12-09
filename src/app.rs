@@ -1023,6 +1023,13 @@ pub struct App {
     pub releases: Vec<String>,
     pub java: Async<Vec<JavaInstall>>,
     pub java_list: Vec<JavaInstall>,
+    /// Every usable runtime on disk, with its users. This is the truth behind
+    /// the top-bar count; `java_list` may also contain a just-downloaded path.
+    pub java_runtimes: Vec<java_runtime::RuntimeEntry>,
+    /// The non-modal panel opened from the top-bar runtime count.
+    pub java_runtimes_open: bool,
+    /// Shared-cache major awaiting the panel's inline delete warning.
+    pub java_runtimes_remove_confirm: Option<u32>,
     pub java_setup: JavaSetupState,
     /// Start asked for Java and should retry once the background install/copy
     /// has placed the verified runtime in this server's folder.
@@ -1271,6 +1278,9 @@ impl App {
             releases: Vec::new(),
             java: Async::new(),
             java_list: Vec::new(),
+            java_runtimes: Vec::new(),
+            java_runtimes_open: false,
+            java_runtimes_remove_confirm: None,
             java_setup: JavaSetupState::default(),
             pending_java_start: None,
             java_remove_confirm: None,
@@ -3164,11 +3174,46 @@ impl App {
         self.runtime_id_for_live_server(id)
     }
 
-    /// Adds one refused player through the live server's own console. The
-    /// runtime reads the server's reply and either moves the row to the
-    /// whitelist list or keeps it with the server's error. This never edits
-    /// whitelist.json directly and never enables the whitelist.
-    pub(crate) fn whitelist_refused_player(&mut self, id: &str, name: &str) {
+    /// Adds one name to the whitelist. Offline mode writes the file itself,
+    /// because the server's own command asks Mojang for a profile even when
+    /// online mode is off. Online mode keeps the live command and its reply,
+    /// so a name with no account gets the server's real error. Neither path
+    /// enables the whitelist.
+    pub(crate) fn whitelist_player(&mut self, id: &str, name: &str) {
+        let Some(cfg) = self.cfg.find(id).cloned() else {
+            self.toast("That server is no longer in the list.", true);
+            return;
+        };
+        if minecraft::Properties::load(&cfg.dir).get_bool("online-mode", true) {
+            self.whitelist_refused_player(id, name);
+            return;
+        }
+        match minecraft::whitelist_add_offline(&cfg.dir, name) {
+            Ok(added) => {
+                let runtime_id = self.runtime_id_for_live_server(id);
+                if let Some(runtime) = self.runtimes.get_mut(&runtime_id) {
+                    if let Some(names) = minecraft::whitelist_names(&cfg.dir) {
+                        runtime.observe_whitelist(names);
+                    }
+                }
+                if added {
+                    self.send_players_command(id, "whitelist reload");
+                    self.toast(
+                        format!("Added {name} to the whitelist with its offline UUID."),
+                        false,
+                    );
+                } else {
+                    self.toast(format!("{name} is already on the whitelist."), false);
+                }
+            }
+            Err(error) => self.toast(error, true),
+        }
+    }
+
+    /// Adds one player through the live server's own console. Used in online
+    /// mode, where the server's Mojang lookup is authoritative. The runtime
+    /// reads the reply and either moves the row or keeps the server's error.
+    fn whitelist_refused_player(&mut self, id: &str, name: &str) {
         let runtime_id = self.runtime_id_for_live_server(id);
         let result = self
             .runtimes
@@ -4104,6 +4149,7 @@ impl App {
                 "could not save the server list, so nothing was deleted: {error}"
             ));
         }
+        self.refresh_java_runtimes();
         Ok(())
     }
 
@@ -6185,7 +6231,14 @@ impl App {
         self.ctx.request_repaint();
     }
 
-    fn format_disk(bytes: u64) -> String {
+    /// Re-read the runtimes that really exist on disk. The top-bar count and
+    /// the runtime panel both use this, so a deleted server's stale runtime
+    /// cannot stay in the count.
+    pub(crate) fn refresh_java_runtimes(&mut self) {
+        self.java_runtimes = java_runtime::runtime_inventory(&self.cfg.servers);
+    }
+
+    pub(crate) fn format_disk(bytes: u64) -> String {
         if bytes >= 1024 * 1024 * 1024 {
             format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
         } else {
@@ -6245,6 +6298,7 @@ impl App {
                     ),
                     false,
                 );
+                self.refresh_java_runtimes();
                 let servers = self.cfg.servers.clone();
                 self.java
                     .spawn(move || Ok(java_runtime::scan_available(&servers)));
@@ -6330,6 +6384,7 @@ impl App {
                     ),
                     false,
                 );
+                self.refresh_java_runtimes();
                 let servers = self.cfg.servers.clone();
                 self.java
                     .spawn(move || Ok(java_runtime::scan_available(&servers)));
@@ -7190,6 +7245,7 @@ impl App {
                     Ok(mut list) => {
                         list.sort_by(|a, b| b.major().unwrap_or(0).cmp(&a.major().unwrap_or(0)));
                         self.java_list = list;
+                        self.refresh_java_runtimes();
                     }
                     Err(err) => self.toast(format!("Java scan failed: {err}"), true),
                 }
@@ -8183,6 +8239,7 @@ impl App {
             self.required_java_for(&id, &jar)
         });
         let install_offer = selected_required.unwrap_or(25);
+        let runtime_count = self.java_runtimes.len();
         // The title bar owns the brand and window buttons. This content is
         // rendered to their left in the same right-to-left layout.
         if theme::ghost_button(ui, "Crafthost settings").clicked() {
@@ -8203,13 +8260,6 @@ impl App {
                 None => "Java found".to_string(),
             };
             theme::chip(ui, &text, theme::ACCENT);
-            if self.java_list.len() > 1 {
-                theme::chip(
-                    ui,
-                    &format!("{} runtimes", self.java_list.len()),
-                    theme::MUTED,
-                );
-            }
             let has_offer = self.java_list.iter().any(|install| {
                 install
                     .major()
@@ -8235,6 +8285,20 @@ impl App {
                 self.install_java(install_offer);
             }
             theme::chip(ui, "No Java installed", theme::RED);
+        }
+        if runtime_count > 0 {
+            let label = if runtime_count == 1 {
+                "1 runtime".to_string()
+            } else {
+                format!("{runtime_count} runtimes")
+            };
+            if theme::chip_button(ui, &label)
+                .on_hover_text("Show the Java runtimes on this PC")
+                .clicked()
+            {
+                self.refresh_java_runtimes();
+                self.java_runtimes_open = true;
+            }
         }
 
         // Transient messages live in the header so they never cover the

@@ -17,7 +17,7 @@
 //! came from.  A runtime is only offered for reuse after that digest has been
 //! checked.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -808,6 +808,83 @@ pub fn all_server_runtimes(servers: &[ServerConfig]) -> Vec<(String, RuntimeInfo
     runtimes
 }
 
+/// One runtime that really exists on disk, with the servers that use it. A
+/// server-folder runtime is used by its server; a shared cache entry is a copy
+/// source and is unused until a start copies it into a server.
+#[derive(Clone, Debug)]
+pub struct RuntimeEntry {
+    pub info: RuntimeInfo,
+    pub users: Vec<String>,
+    pub shared: bool,
+}
+
+impl RuntimeEntry {
+    pub fn major(&self) -> u32 {
+        self.info.manifest.major
+    }
+
+    pub fn disk_bytes(&self) -> u64 {
+        disk_bytes(&self.info.root)
+    }
+
+    pub fn display_path(&self) -> String {
+        self.info.root.display().to_string()
+    }
+}
+
+/// Every usable Java runtime the app can point at: verified server-folder
+/// runtimes (deduplicated by folder, with every server that uses them) and the
+/// shared download caches. A runtime with no users can be removed; a runtime
+/// with users must not be.
+pub fn runtime_inventory(servers: &[ServerConfig]) -> Vec<RuntimeEntry> {
+    let mut entries: Vec<RuntimeEntry> = Vec::new();
+    let mut by_root: HashMap<PathBuf, usize> = HashMap::new();
+    for server in servers {
+        let Some(info) = server_runtime(server) else {
+            continue;
+        };
+        if let Some(index) = by_root.get(&info.root).copied() {
+            if !entries[index].users.contains(&server.name) {
+                entries[index].users.push(server.name.clone());
+            }
+        } else {
+            by_root.insert(info.root.clone(), entries.len());
+            entries.push(RuntimeEntry {
+                info,
+                users: vec![server.name.clone()],
+                shared: false,
+            });
+        }
+    }
+    for info in shared_runtimes() {
+        entries.push(RuntimeEntry {
+            info,
+            users: Vec::new(),
+            shared: true,
+        });
+    }
+    // A legacy config may point straight at a shared cache. Name that server
+    // too, so the panel does not offer to delete a runtime it is using.
+    for server in servers {
+        let path = server.java_path.trim();
+        if path.is_empty() {
+            continue;
+        }
+        for entry in &mut entries {
+            if Path::new(path).starts_with(&entry.info.root) && !entry.users.contains(&server.name)
+            {
+                entry.users.push(server.name.clone());
+            }
+        }
+    }
+    entries.sort_by(|a, b| {
+        b.major()
+            .cmp(&a.major())
+            .then_with(|| a.info.root.cmp(&b.info.root))
+    });
+    entries
+}
+
 /// The one shared download cache per major. It is a source for copies, never a
 /// launch location; Settings shows and can remove it without touching a server
 /// folder.
@@ -1260,5 +1337,38 @@ mod tests {
         assert_eq!(info.manifest.major, 25);
         assert_eq!(info.manifest.source_server.as_deref(), Some("shared cache"));
         assert!(info.java.starts_with(runtime_root(&cfg.dir)));
+    }
+
+    #[test]
+    fn runtime_inventory_counts_only_inspected_folders_and_names_their_users() {
+        let temp = temp("inventory");
+        let dir = temp.0.join("used");
+        let root = runtime_root(&dir);
+        fake_runtime(&root, 21, b"used java");
+        write_manifest(&root, 21, "21.0.1", "server folder", None, None).unwrap();
+
+        let stale_dir = temp.0.join("stale");
+        let stale_root = runtime_root(&stale_dir);
+        fs::create_dir_all(stale_root.join("bin")).unwrap();
+        fs::write(stale_root.join("bin").join(exe_name()), b"no manifest").unwrap();
+
+        let entries = runtime_inventory(&[
+            server("used-a", "Used A", &dir),
+            server("used-b", "Used B", &dir),
+            server("stale", "Stale", &stale_dir),
+        ]);
+
+        let used = entries
+            .iter()
+            .find(|entry| entry.info.root == root)
+            .expect("the used server runtime");
+        assert!(!used.shared);
+        assert_eq!(used.users, vec!["Used A".to_string(), "Used B".to_string()]);
+        assert_eq!(used.major(), 21);
+        assert!(used.disk_bytes() > 0);
+        assert!(
+            !entries.iter().any(|entry| entry.info.root == stale_root),
+            "a folder without a manifest is not a usable runtime"
+        );
     }
 }

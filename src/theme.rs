@@ -152,6 +152,18 @@ pub fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     )
 }
 
+/// A small, pill-shaped label that also acts as a button. Used by the top bar
+/// for the "N runtimes" count, which opens the Java runtimes panel.
+pub fn chip_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(text).size(10.5).color(MUTED))
+            .fill(Color32::from_rgb(32, 37, 43))
+            .stroke(Stroke::new(1.0_f32, LINE))
+            .corner_radius(255)
+            .min_size(egui::vec2(0.0, 22.0)),
+    )
+}
+
 pub fn section_title(ui: &mut egui::Ui, text: &str, note: &str) {
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(text).size(15.0).strong());
