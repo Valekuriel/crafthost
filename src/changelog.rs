@@ -1,13 +1,12 @@
-//! Short notes shown once after the app replaces itself with a new release.
+//! Short notes shown once after the app starts a newer version.
 //!
 //! The notes are compiled into the build, so showing them needs no network and
-//! no HTML. Only the set of versions the user has dismissed is stored in the
-//! app data folder.
+//! no HTML. The previous version the user ran is one field in `config.json`; a
+//! new version writes it once at startup. An empty value is normally a fresh
+//! install, which has no previous version and must not see the notes; the
+//! update helper's notice covers the first build that adds this field.
 
-use std::fs;
-use std::path::PathBuf;
-
-use crate::model;
+use crate::model::AppConfig;
 use crate::version::VERSION;
 
 pub struct ReleaseNote {
@@ -15,16 +14,15 @@ pub struct ReleaseNote {
     pub items: &'static [&'static str],
 }
 
-/// What changed in each release that ships these notes. The newest entry is
-/// shown after an in-app update to that exact version.
+/// What changed in each release that ships these notes. One constant owns the
+/// short list; the changelog window and tests read it from here.
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     version: "0.2.2",
     items: &[
-        "Updates are saved and installed as crafthost-<version>-windows-x64.exe, and the previous executable is removed.",
-        "Java 21 and newer start with --enable-native-access=ALL-UNNAMED, so the JDK native-access warning no longer fills the console. Java 8 and 17 start unchanged.",
-        "Test Join opens the correct client jar and checks a missing asset index and the natives before it starts.",
-        "Mods & Plugins: search Modrinth for the server's Minecraft version and loader, and install a mod or plugin with its required dependencies, all or nothing.",
-        "A short changelog appears once after an update. Dismiss it and it stays closed for that version.",
+        "Mods & Plugins searches Modrinth and installs a mod or plugin with its required dependencies, all or nothing.",
+        "Updates install under their version name.",
+        "The Java native-access warning is gone.",
+        "Test Join opens the correct client.",
     ],
 }];
 
@@ -40,49 +38,23 @@ pub fn notes_for(version: &str) -> Option<&'static ReleaseNote> {
     RELEASES.iter().find(|note| note.version == version)
 }
 
-/// The version whose notes must open now. The helper passes the version that
-/// it installed; the notes appear only when that is the running build, this
-/// build has notes for it, and the user has not dismissed it before.
-pub fn pending_version(installed: &str, running: &str, seen: &[String]) -> Option<String> {
-    let note = notes_for(installed)?;
-    if note.version != running || seen.iter().any(|version| version == note.version) {
-        return None;
+/// True when the stored version is older than the running build and the
+/// running build has notes. An empty value is a fresh install, and an equal
+/// value means this version already ran, so neither shows the notes.
+fn show_after_update(previous: &str, running: &str) -> bool {
+    let previous = previous.trim();
+    if previous.is_empty() || previous == running || notes_for(running).is_none() {
+        return false;
     }
-    Some(note.version.to_string())
+    crate::update::compare_versions(previous, running).unwrap_or(false)
 }
 
-fn state_path() -> PathBuf {
-    model::data_dir().join("changelog-seen.txt")
-}
-
-/// Versions whose notes were dismissed, one per line. An unreadable file is
-/// treated as empty: the user then sees the notes once and can dismiss them.
-pub fn seen_versions() -> Vec<String> {
-    fs::read_to_string(state_path())
-        .map(|text| {
-            text.lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn save_seen(seen: &[String]) -> Result<(), String> {
-    let path = state_path();
-    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    fs::create_dir_all(dir)
-        .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
-    let tmp = path.with_extension("txt.tmp");
-    let mut text = seen.join("\n");
-    text.push('\n');
-    if let Err(error) = fs::write(&tmp, text) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("could not write {}: {error}", tmp.display()));
-    }
-    fs::rename(&tmp, &path)
-        .map_err(|error| format!("could not replace {}: {error}", path.display()))
+/// The startup decision. `updated_now` is true only when the update helper
+/// relaunched this build. It covers the first update from a build that did not
+/// store `last_version` yet; a fresh install never has that notice.
+fn show_on_start(previous: &str, running: &str, updated_now: bool) -> bool {
+    show_after_update(previous, running)
+        || (updated_now && previous.trim().is_empty() && notes_for(running).is_some())
 }
 
 /// The one-time notes window. `open` holds the version whose notes are shown.
@@ -92,22 +64,19 @@ pub struct Changelog {
 }
 
 impl Changelog {
-    /// Reads the dismissed set and decides whether this launch must show notes.
-    pub fn after_update(installed: &str) -> Self {
-        let seen = seen_versions();
+    /// Reads the previous version from the app settings, records the running
+    /// version once, and returns the notes to show. Closing the window needs no
+    /// second write: the version is already current.
+    pub fn start(cfg: &mut AppConfig, updated_now: bool) -> Self {
+        let previous = cfg.last_version.trim().to_string();
+        let open = show_on_start(&previous, VERSION, updated_now);
+        if previous != VERSION {
+            cfg.last_version = VERSION.to_string();
+            cfg.save();
+        }
         Self {
-            open: pending_version(installed, VERSION, &seen),
+            open: open.then(|| VERSION.to_string()),
         }
-    }
-
-    /// Closes the window and remembers the version, so it never opens again.
-    pub fn dismiss(&mut self, version: &str) -> Result<(), String> {
-        self.open = None;
-        let mut seen = seen_versions();
-        if !seen.iter().any(|existing| existing == version) {
-            seen.push(version.to_string());
-        }
-        save_seen(&seen)
     }
 }
 
@@ -124,29 +93,46 @@ mod tests {
         );
         assert!(notes_for("9.9.9").is_none());
         assert!(notes_for("").is_none());
-        assert!(!RELEASES[0].items.is_empty());
     }
 
     #[test]
-    fn notes_open_only_for_the_running_version_and_only_once() {
-        assert_eq!(
-            pending_version("0.2.2", "0.2.2", &[]),
-            Some("0.2.2".to_string())
+    fn notes_open_only_after_a_move_to_a_newer_release() {
+        assert!(show_after_update("0.2.1", "0.2.2"));
+        assert!(show_after_update("v0.2.1", "0.2.2"));
+        assert!(!show_after_update("0.2.2", "0.2.2"));
+        assert!(!show_after_update("", "0.2.2"));
+        assert!(
+            !show_after_update("0.2.3", "0.2.2"),
+            "a downgrade has no newer notes"
         );
-        assert_eq!(
-            pending_version("0.2.2", "0.2.2", &["0.2.2".to_string()]),
-            None,
-            "a dismissed version must stay closed"
-        );
-        assert_eq!(
-            pending_version("0.2.2", "0.2.1", &[]),
-            None,
-            "notes must describe the build that is actually running"
-        );
-        assert_eq!(
-            pending_version("9.9.9", "9.9.9", &[]),
-            None,
+        assert!(
+            !show_after_update("0.2.1", "9.9.9"),
             "a version without compiled notes has nothing to show"
         );
+    }
+
+    #[test]
+    fn an_update_notice_covers_the_first_build_without_a_stored_version() {
+        assert!(show_on_start("", "0.2.2", true));
+        assert!(
+            !show_on_start("", "0.2.2", false),
+            "a fresh install has no previous version"
+        );
+        assert!(
+            !show_on_start("0.2.2", "0.2.2", true),
+            "the same version must not show its notes again"
+        );
+        assert!(show_on_start("0.2.1", "0.2.2", false));
+    }
+
+    #[test]
+    fn the_release_list_is_the_four_short_bullets() {
+        let note = notes_for("0.2.2").expect("0.2.2 notes");
+        assert_eq!(note.items.len(), 4);
+        assert!(note.items[0].contains("Modrinth"));
+        assert!(note.items[0].contains("all or nothing"));
+        assert!(note.items[1].contains("version name"));
+        assert!(note.items[2].contains("native-access"));
+        assert!(note.items[3].contains("Test Join"));
     }
 }

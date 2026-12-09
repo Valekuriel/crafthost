@@ -250,6 +250,10 @@ pub struct AppConfig {
     /// never shipped. It is stored only in this local config file and is sent
     /// only to the CurseForge API.
     pub curseforge_api_key: String,
+    /// The version the app last ran. Written once per version at startup, so a
+    /// first start after an update can show the new release notes once. Empty
+    /// on a fresh install, which has no previous version.
+    pub last_version: String,
 }
 
 #[derive(Deserialize)]

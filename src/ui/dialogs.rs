@@ -68,10 +68,13 @@ impl App {
         self.changelog_dialog(ctx);
     }
 
-    /// One short "what's new" window after the update helper installed and
-    /// launched this version. Dismissing it records the version so it never
-    /// returns; the app keeps working if that record cannot be written.
+    /// One short "what's new" window after the app starts a newer version.
+    /// The version was already written at startup, so closing this window needs
+    /// no second write. It waits while the first-run server form is open.
     fn changelog_dialog(&mut self, ctx: &egui::Context) {
+        if self.new.open {
+            return;
+        }
         let Some(version) = self.changelog.open.clone() else {
             return;
         };
@@ -81,7 +84,7 @@ impl App {
         };
         let mut open = true;
         let mut dismissed = false;
-        egui::Window::new("What's new in Crafthost")
+        egui::Window::new(format!("What's new in {}", note.version))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -89,11 +92,6 @@ impl App {
             .default_width(500.0)
             .show(ctx, |ui| {
                 ui.set_width(480.0);
-                ui.label(
-                    RichText::new(format!("Crafthost {}", note.version))
-                        .size(17.0)
-                        .strong(),
-                );
                 ui.label(
                     RichText::new("What changed in this version")
                         .size(11.5)
@@ -111,15 +109,12 @@ impl App {
                 if theme::primary_button(ui, "Got it").clicked() {
                     dismissed = true;
                 }
+                if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    dismissed = true;
+                }
             });
         if dismissed || !open {
-            let (version, error) = (version.clone(), self.changelog.dismiss(&version).err());
-            if let Some(error) = error {
-                self.toast(
-                    format!("Crafthost {} was installed, but the changelog state could not be saved: {error}", version),
-                    true,
-                );
-            }
+            self.changelog.open = None;
         }
     }
 

@@ -1047,7 +1047,7 @@ pub struct App {
     pub update: UpdateUi,
     /// Project icons already downloaded for the Mods & Plugins tab.
     pub icons: crate::icons::IconCache,
-    /// One-time "what's new" notes for a version that just replaced this exe.
+    /// One-time "what's new" notes for the first start on a newer version.
     pub changelog: changelog::Changelog,
     /// Close confirmation and graceful-stop state for live servers.
     pub close: CloseUi,
@@ -1205,9 +1205,10 @@ impl App {
     pub fn new(ctx: &egui::Context) -> Self {
         update::cleanup_stale();
         let mut app = Self::with_config(ctx, AppConfig::load());
+        let updated = update::updated_notice();
+        app.note_run_version(updated.is_some());
         app.update.auto_check_pending = true;
-        if let Some(version) = update::updated_notice() {
-            app.changelog = changelog::Changelog::after_update(&version);
+        if let Some(version) = updated {
             app.record_update_success(&version);
         }
         if let Some(error) = update::take_helper_error() {
@@ -1445,6 +1446,12 @@ impl App {
     }
 
     // ------------------------------------------------------------- app updates
+
+    /// Records the running version in the app settings once and opens the
+    /// one-time release notes when this start follows an update.
+    pub fn note_run_version(&mut self, updated_now: bool) {
+        self.changelog = changelog::Changelog::start(&mut self.cfg, updated_now);
+    }
 
     pub fn record_update_success(&mut self, version: &str) {
         self.update.last_success = version.to_string();

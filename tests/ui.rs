@@ -16633,34 +16633,136 @@ fn crafthost_settings_shows_the_version_installed_by_the_update_helper() {
 }
 
 #[test]
-fn update_changelog_is_dismissed_once_and_stays_closed() {
+fn whats_new_opens_once_after_an_update_and_not_on_a_fresh_install() {
     let _guard = serial();
     let _scratch = scratch();
-
     let ctx = settled_ctx();
-    let mut app = make_app(&ctx, Vec::new());
-    app.changelog.open = changelog::pending_version("0.2.2", "0.2.2", &[]);
-    let mut harness = harness(app);
-    harness.run_steps(2);
-    harness.get_by_label("Crafthost 0.2.2");
-    harness.get_by_label("Got it").click();
-    harness.run_steps(2);
 
+    // A fresh install has no previous version, so it must not show the panel.
+    let mut fresh = App::with_config(&ctx, AppConfig::default());
+    fresh.note_run_version(false);
     assert!(
-        harness.state().changelog.open.is_none(),
-        "the window must close after Got it"
+        fresh.changelog.open.is_none(),
+        "a fresh install has no previous version"
     );
-    let seen = changelog::seen_versions();
+    assert_eq!(fresh.cfg.last_version, crafthost::version::VERSION);
+    let mut fresh = harness(fresh);
+    fresh.run_steps(2);
+    assert!(fresh
+        .query_by_label("What changed in this version")
+        .is_none());
+    assert_eq!(
+        AppConfig::load().last_version,
+        crafthost::version::VERSION,
+        "the first start must record its version"
+    );
+    drop(fresh);
+
+    // First start after an update from 0.2.1.
+    let mut cfg = AppConfig::default();
+    cfg.last_version = "0.2.1".to_string();
+    cfg.save();
+    let mut updated = App::with_config(&ctx, AppConfig::load());
+    updated.note_run_version(false);
+    assert_eq!(
+        updated.changelog.open.as_deref(),
+        Some(crafthost::version::VERSION)
+    );
+    assert_eq!(updated.cfg.last_version, crafthost::version::VERSION);
+    let mut updated = harness(updated);
+    updated.run_steps(2);
+    updated.get_by_label("What changed in this version");
+    for item in changelog::notes_for("0.2.2").expect("0.2.2 notes").items {
+        updated.get_by_label(&format!("• {item}"));
+    }
+    snapshot_only(&mut updated, "32-whats-new");
+    updated.press_key(egui::Key::Escape);
+    updated.run_steps(2);
     assert!(
-        seen.iter().any(|version| version == "0.2.2"),
-        "the dismissed version must be remembered: {seen:?}"
+        updated.state().changelog.open.is_none(),
+        "Escape must close the panel"
     );
     assert_eq!(
-        changelog::pending_version("0.2.2", "0.2.2", &seen),
-        None,
-        "the same version must not show its changelog again"
+        AppConfig::load().last_version,
+        crafthost::version::VERSION,
+        "the version must be stored once and stay current"
     );
-    assert!(harness.query_by_label("Crafthost 0.2.2").is_none());
+    drop(updated);
+
+    // The second start of the same version must not show it again.
+    let mut second = App::with_config(&ctx, AppConfig::load());
+    second.note_run_version(false);
+    assert!(
+        second.changelog.open.is_none(),
+        "the panel must not open twice for one version"
+    );
+    let mut second = harness(second);
+    second.run_steps(2);
+    assert!(second
+        .query_by_label("What changed in this version")
+        .is_none());
+}
+
+#[test]
+fn real_startup_shows_whats_new_once_and_records_the_version() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+
+    // The real constructor reads config.json. No frame runs, so the armed
+    // automatic update check never starts a network request.
+    let mut cfg = AppConfig::default();
+    cfg.last_version = "0.2.1".to_string();
+    cfg.save();
+    let first = App::new(&ctx);
+    assert_eq!(
+        first.changelog.open.as_deref(),
+        Some(crafthost::version::VERSION),
+        "a real start after an update must open the notes"
+    );
+    assert_eq!(first.cfg.last_version, crafthost::version::VERSION);
+    drop(first);
+
+    let second = App::new(&ctx);
+    assert!(
+        second.changelog.open.is_none(),
+        "a real second start must not open the notes again"
+    );
+    drop(second);
+
+    fs::remove_file(config_path()).expect("remove the scratch config");
+    let fresh = App::new(&ctx);
+    assert!(
+        fresh.changelog.open.is_none(),
+        "a fresh install has no previous version"
+    );
+    assert_eq!(fresh.cfg.last_version, crafthost::version::VERSION);
+}
+
+#[test]
+fn whats_new_waits_for_the_first_run_server_form() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+
+    let mut app = App::with_config(&ctx, AppConfig::default());
+    app.changelog.open = Some(crafthost::version::VERSION.to_string());
+    app.new.open = true;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    harness.get_by_label("New Minecraft server");
+    assert!(
+        harness
+            .query_by_label("What changed in this version")
+            .is_none(),
+        "the notes must not open on top of the first-run form"
+    );
+    assert_eq!(
+        harness.state().changelog.open.as_deref(),
+        Some(crafthost::version::VERSION),
+        "the notes stay pending until the form closes"
+    );
 }
 
 #[test]
