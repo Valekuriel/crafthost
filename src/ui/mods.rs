@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use egui::{Align2, RichText};
 
-use crate::app::{App, CatalogUi};
+use crate::app::{App, Async, CatalogUi};
 use crate::catalog::{self, CatalogMode};
 use crate::files::{self, InstallDestination};
 use crate::icons::IconCache;
@@ -58,7 +58,9 @@ impl App {
         let destination = mode.destination();
         cat.reset_for(mode, &version);
 
-        poll_search(&mut cat);
+        poll_search(&mut cat, &base);
+        launch_pending_search(&mut cat, &base);
+        let row_activity = poll_row_requests(&mut cat);
         poll_candidate(&mut cat);
         poll_dependencies(&mut cat);
         ensure_candidate(&mut cat, mode, &version, &base);
@@ -66,7 +68,12 @@ impl App {
         if !cat.installed_scanned {
             refresh_installed(&mut cat, &root, destination);
         }
-        if cat.search.running() || cat.versions.running() || cat.dependencies_request.running() {
+        if cat.search.running()
+            || !cat.row_requests.is_empty()
+            || row_activity
+            || cat.versions.running()
+            || cat.dependencies_request.running()
+        {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
 
@@ -199,14 +206,20 @@ fn candidate_key(mode: CatalogMode, version: &str, slug: &str) -> (CatalogMode, 
     (mode, version.to_string(), slug.to_string())
 }
 
-fn poll_search(cat: &mut CatalogUi) {
+fn row_key(mode: CatalogMode, version: &str, slug: &str) -> String {
+    format!("{}|{}|{}", mode.loader_label(), version, slug)
+}
+
+/// Throws away a response that belongs to an older query. The owner may have
+/// pressed Enter for a newer query while this one was still in flight.
+fn poll_search(cat: &mut CatalogUi, base: &str) {
     let Some(result) = cat.search.take() else {
         return;
     };
     let Some((mode, version, query)) = cat.search_for.take() else {
         return;
     };
-    if query != cat.query.trim() {
+    if cat.search_pending.is_some() || query != cat.query.trim() {
         return;
     }
     match result {
@@ -219,11 +232,134 @@ fn poll_search(cat: &mut CatalogUi) {
             cat.results = projects;
             cat.error = None;
             cat.searched = true;
+            let projects = cat.results.clone();
+            start_row_lookup(cat, base, mode, &version, &projects);
         }
         Err(error) => {
             cat.results.clear();
             cat.error = Some(error);
             cat.searched = true;
+        }
+    }
+}
+
+/// Starts the newest pending query, but only when no older request is still in
+/// flight. A cached query is shown without a request.
+fn launch_pending_search(cat: &mut CatalogUi, base: &str) {
+    if cat.search.running() {
+        return;
+    }
+    let Some((mode, version, query)) = cat.search_pending.take() else {
+        return;
+    };
+    if let Some(cached) = cat.search_cache.get(&search_key(mode, &version, &query)) {
+        cat.results = cached.clone();
+        cat.error = None;
+        cat.searched = true;
+        cat.search_for = None;
+        let projects = cat.results.clone();
+        start_row_lookup(cat, base, mode, &version, &projects);
+        return;
+    }
+    cat.search_for = Some((mode, version.clone(), query.clone()));
+    let base = base.to_string();
+    cat.search.spawn(move || {
+        catalog::search(&base, &query, mode, &version).map_err(|error| format!("{error:#}"))
+    });
+}
+
+/// Starts one request per search row that has no known file yet. Each row
+/// finishes on its own, so a slow project cannot hide the versions of the
+/// other rows. Results are cached by mode/version/slug, so a late response
+/// can only fill the row it actually belongs to.
+fn start_row_lookup(
+    cat: &mut CatalogUi,
+    base: &str,
+    mode: CatalogMode,
+    version: &str,
+    projects: &[catalog::Project],
+) {
+    for project in projects {
+        let key = row_key(mode, version, &project.slug);
+        // A known file is reused. A previous failure is retried on a new search.
+        if matches!(cat.row_cache.get(&key), Some(Ok(_))) {
+            continue;
+        }
+        if cat.row_requests.contains_key(&key) {
+            continue;
+        }
+        let base = base.to_string();
+        let game_version = version.to_string();
+        let project = project.clone();
+        let request = Async::new();
+        request.spawn(move || {
+            let result = catalog::latest_candidate(&base, &project, mode, &game_version)
+                .map_err(|error| format!("{error:#}"));
+            Ok(catalog::RowCandidate {
+                mode,
+                game_version,
+                slug: project.slug,
+                result,
+            })
+        });
+        cat.row_requests.insert(key, request);
+    }
+}
+
+/// Applies every finished row request. Returns true when this frame changed
+/// something, so the UI asks for another frame after the last thread finishes.
+fn poll_row_requests(cat: &mut CatalogUi) -> bool {
+    let finished: Vec<(String, Result<catalog::RowCandidate, String>)> = cat
+        .row_requests
+        .iter()
+        .filter_map(|(key, request)| request.take().map(|result| (key.clone(), result)))
+        .collect();
+    if finished.is_empty() {
+        return false;
+    }
+    for (key, result) in finished {
+        cat.row_requests.remove(&key);
+        match result {
+            Ok(row) => apply_row(cat, row),
+            Err(error) => {
+                if cat.row_cache.len() > 240 {
+                    cat.row_cache.clear();
+                }
+                cat.row_cache.insert(key.clone(), Err(error.clone()));
+                let selected_key = cat.selected.as_ref().map(|project| {
+                    row_key(
+                        cat.mode.unwrap_or(CatalogMode::Plugins),
+                        &cat.version,
+                        &project.slug,
+                    )
+                });
+                if selected_key.as_deref() == Some(key.as_str()) && cat.candidate.is_none() {
+                    cat.version_error = Some(error);
+                }
+            }
+        }
+    }
+    true
+}
+
+fn apply_row(cat: &mut CatalogUi, row: catalog::RowCandidate) {
+    if cat.row_cache.len() > 240 {
+        cat.row_cache.clear();
+    }
+    let key = row_key(row.mode, &row.game_version, &row.slug);
+    cat.row_cache.insert(key, row.result.clone());
+    let selected = cat
+        .selected
+        .as_ref()
+        .is_some_and(|project| project.slug == row.slug);
+    let same_server = cat.mode == Some(row.mode) && cat.version == row.game_version;
+    if selected && same_server && cat.candidate.is_none() {
+        match row.result {
+            Ok(candidate) => {
+                cat.candidate = Some(candidate);
+                cat.version_error = None;
+            }
+            Err(error) => cat.version_error = Some(error),
         }
     }
 }
@@ -312,29 +448,29 @@ fn poll_dependencies(cat: &mut CatalogUi) {
 }
 
 fn start_search(cat: &mut CatalogUi, mode: CatalogMode, version: &str, base: &str) {
-    if cat.search.running() {
-        // One request at a time. The result belongs to the older query.
-        return;
-    }
     let query = cat.query.trim().to_string();
     if query.is_empty() {
         cat.results.clear();
         cat.error = None;
         cat.searched = false;
+        cat.search_pending = None;
         return;
     }
-    if let Some(cached) = cat.search_cache.get(&search_key(mode, version, &query)) {
-        cat.results = cached.clone();
-        cat.error = None;
-        cat.searched = true;
+    let key = (mode, version.to_string(), query);
+    if cat.search_pending.as_ref() == Some(&key)
+        || (cat.search.running() && cat.search_for.as_ref() == Some(&key))
+    {
         return;
     }
-    cat.search_for = Some((mode, version.to_string(), query.clone()));
-    let base = base.to_string();
-    let version = version.to_string();
-    cat.search.spawn(move || {
-        catalog::search(&base, &query, mode, &version).map_err(|error| format!("{error:#}"))
-    });
+    // The old rows belong to the old query. Do not show them under the new
+    // query while its request is in flight.
+    cat.results.clear();
+    cat.error = None;
+    cat.searched = false;
+    // This key supersedes any older in-flight search. The older response is
+    // thrown away by poll_search, then this key starts.
+    cat.search_pending = Some(key);
+    launch_pending_search(cat, base);
 }
 
 fn start_candidate(
@@ -345,7 +481,18 @@ fn start_candidate(
     project: catalog::Project,
 ) {
     clear_selection(cat);
-    cat.selected = Some(project);
+    cat.selected = Some(project.clone());
+    if let Some(cached) = cat
+        .row_cache
+        .get(&row_key(mode, version, &project.slug))
+        .cloned()
+    {
+        match cached {
+            Ok(candidate) => cat.candidate = Some(candidate),
+            Err(error) => cat.version_error = Some(error),
+        }
+        return;
+    }
     ensure_candidate(cat, mode, version, base);
 }
 
@@ -360,6 +507,9 @@ fn ensure_candidate(cat: &mut CatalogUi, mode: CatalogMode, version: &str, base:
         || cat.version_error.is_some()
         || cat.candidate_for.is_some()
         || cat.versions.running()
+        || cat
+            .row_requests
+            .contains_key(&row_key(mode, version, &project.slug))
     {
         return;
     }
@@ -427,7 +577,7 @@ fn render(
     ui.label(RichText::new("Mods & Plugins").size(15.0).strong());
     ui.horizontal_wrapped(|ui| {
         theme::chip(ui, &format!("Minecraft {version}"), theme::MUTED);
-        theme::chip(ui, mode.loader_label().as_str(), theme::MUTED);
+        theme::chip(ui, mode.loader_title(), theme::MUTED);
         theme::chip(ui, destination.folder(), theme::MUTED);
         if status.is_active() {
             theme::chip(ui, "server running", theme::AMBER);
@@ -440,7 +590,7 @@ fn render(
         RichText::new(format!(
             "Search {}s that match this server, then install the file Crafthost chooses. Only files for Minecraft {version} on {} are offered.",
             mode.noun(),
-            mode.loader_label()
+            mode.loader_title()
         ))
         .size(10.5)
         .color(theme::MUTED),
@@ -520,13 +670,19 @@ fn render_search(
         cat.results.clear();
         cat.error = None;
         cat.searched = false;
+        // A query typed after Enter was pressed replaces that pending search.
+        cat.search_pending = None;
         clear_selection(cat);
     }
     ui.horizontal(|ui| {
         if !cat.search.running() && theme::primary_button(ui, "Search Modrinth").clicked() {
             actions.push(ModsAction::Search);
         }
-        if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+        if (field.has_focus() || field.lost_focus())
+            && ui.input(|input| input.key_pressed(egui::Key::Enter))
+        {
+            // This also works while an older search is still in flight. The
+            // older response is discarded and this query starts next.
             actions.push(ModsAction::Search);
         }
         ui.label(
@@ -615,7 +771,22 @@ fn render_search(
                     }
                     ui.horizontal(|ui| {
                         theme::chip(ui, &format!("Minecraft {version}"), theme::MUTED);
-                        theme::chip(ui, mode.loader_label().as_str(), theme::MUTED);
+                        theme::chip(ui, mode.loader_title(), theme::MUTED);
+                        match cat.row_cache.get(&row_key(mode, version, &project.slug)) {
+                            Some(Ok(candidate)) => {
+                                theme::chip(ui, &candidate.version, theme::BLUE);
+                            }
+                            Some(Err(_)) => {
+                                theme::chip(ui, "file unavailable", theme::AMBER);
+                            }
+                            None => {
+                                ui.label(
+                                    RichText::new("file version…")
+                                        .size(10.0)
+                                        .color(theme::MUTED),
+                                );
+                            }
+                        }
                     });
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -649,7 +820,17 @@ fn render_selection(
                 actions.push(ModsAction::ClearSelection);
             }
         });
-        if cat.versions.running() {
+        let still_looking = (cat.versions.running()
+            || cat.selected.as_ref().is_some_and(|project| {
+                cat.row_requests.contains_key(&row_key(
+                    cat.mode.unwrap_or(CatalogMode::Plugins),
+                    &cat.version,
+                    &project.slug,
+                ))
+            }))
+            && cat.candidate.is_none()
+            && cat.version_error.is_none();
+        if still_looking {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(

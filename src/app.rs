@@ -206,6 +206,15 @@ pub struct CatalogUi {
     /// The mode/version/query a search belongs to, so a late result cannot
     /// appear under a different loader, Minecraft version or search text.
     pub search_for: Option<(catalog::CatalogMode, String, String)>,
+    /// The newest query the owner asked for while an older search was still in
+    /// flight. It starts when the older response is thrown away.
+    pub search_pending: Option<(catalog::CatalogMode, String, String)>,
+    /// Per-row file versions. The key is mode/version/slug, so an old lookup
+    /// can only fill a row it actually belongs to.
+    pub row_cache: HashMap<String, Result<catalog::Candidate, String>>,
+    /// One request per row, keyed by mode/version/slug. A slow project cannot
+    /// hold back the file version of the other rows.
+    pub row_requests: HashMap<String, Async<catalog::RowCandidate>>,
     pub selected: Option<catalog::Project>,
     pub candidate: Option<catalog::Candidate>,
     pub version_error: Option<String>,
@@ -237,6 +246,9 @@ impl Default for CatalogUi {
             searched: false,
             search: Async::new(),
             search_for: None,
+            search_pending: None,
+            row_cache: HashMap::new(),
+            row_requests: HashMap::new(),
             selected: None,
             candidate: None,
             version_error: None,
@@ -262,6 +274,7 @@ impl CatalogUi {
         self.error = None;
         self.searched = false;
         self.search_for = None;
+        self.search_pending = None;
         self.selected = None;
         self.candidate = None;
         self.version_error = None;
@@ -285,6 +298,7 @@ impl CatalogUi {
         self.error = None;
         self.searched = false;
         self.search_for = None;
+        self.search_pending = None;
         self.selected = None;
         self.candidate = None;
         self.version_error = None;
@@ -3857,7 +3871,10 @@ impl App {
                     plans.push(plan);
                 }
                 let copy_share = 0.3 / count as f32;
-                for (index, plan) in plans.iter().enumerate() {
+                if worker_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err("Install cancelled.".to_string());
+                }
+                crate::catalog_install::copy_with_rollback(&plans, &temp.path, |index, plan| {
                     if worker_cancel.load(std::sync::atomic::Ordering::Relaxed) {
                         return Err("Install cancelled.".to_string());
                     }
@@ -3873,8 +3890,8 @@ impl App {
                     files::copy_install(plan, &mut |fraction, note| {
                         progress(base + fraction * copy_share, note)
                     })
-                    .map_err(|error| error.to_string())?;
-                }
+                    .map_err(|error| error.to_string())
+                })?;
                 Ok(())
             }),
         );

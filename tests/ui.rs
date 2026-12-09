@@ -6,7 +6,7 @@ use std::io::{Cursor, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crafthost::app::{
@@ -4778,6 +4778,8 @@ struct CatalogMock {
     loader: &'static str,
     file_name: &'static str,
     dependency: Option<&'static str>,
+    fail_dependency_download: bool,
+    corrupt_dependency: bool,
 }
 
 impl CatalogMock {
@@ -4790,6 +4792,8 @@ impl CatalogMock {
             loader: "paper",
             file_name: "TestPlugin-1.0.0.jar",
             dependency: None,
+            fail_dependency_download: false,
+            corrupt_dependency: false,
         }
     }
 
@@ -4797,6 +4801,20 @@ impl CatalogMock {
         Self {
             dependency: Some("test-dependency"),
             ..Self::plugin()
+        }
+    }
+
+    fn plugin_with_dependency_failing_download() -> Self {
+        Self {
+            fail_dependency_download: true,
+            ..Self::plugin_with_dependency()
+        }
+    }
+
+    fn plugin_with_dependency_corrupt() -> Self {
+        Self {
+            corrupt_dependency: true,
+            ..Self::plugin_with_dependency()
         }
     }
 
@@ -4809,6 +4827,8 @@ impl CatalogMock {
             loader: "fabric",
             file_name: "TestMod-1.0.0.jar",
             dependency: None,
+            fail_dependency_download: false,
+            corrupt_dependency: false,
         }
     }
 }
@@ -4829,6 +4849,8 @@ fn catalog_http(
         loader,
         file_name,
         dependency,
+        fail_dependency_download,
+        corrupt_dependency,
     } = mock;
     let main_dependencies = if dependency.is_some() {
         r#","dependencies":[{"project_id":"dep000000000000","version_id":null,"dependency_type":"required"},{"project_id":null,"version_id":null,"dependency_type":"optional"}]"#
@@ -4861,37 +4883,41 @@ fn catalog_http(
         let mut downloads = 0usize;
         for stream in listener.incoming().take(connections) {
             let mut stream = stream.unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0u8; 1024];
-            loop {
-                let read = stream.read(&mut chunk).unwrap_or(0);
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&chunk[..read]);
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let text = String::from_utf8_lossy(&request);
-            let path = text
-                .lines()
-                .next()
-                .and_then(|line| line.split_whitespace().nth(1))
-                .unwrap_or("/")
-                .to_string();
+            let path = read_request_path(&mut stream);
             recorded.lock().unwrap().push(path.clone());
             let path = path.split('?').next().unwrap_or("/");
-            let (content_type, body) = if path == "/search" {
-                ("application/json", search.as_bytes().to_vec())
+            let (status, content_type, body) = if path == "/search" {
+                ("200 OK", "application/json", search.as_bytes().to_vec())
             } else if path == version_path.as_str() {
-                ("application/json", versions.as_bytes().to_vec())
+                ("200 OK", "application/json", versions.as_bytes().to_vec())
             } else if path == dependency_meta_path.as_str() {
-                ("application/json", dependency_meta.as_bytes().to_vec())
+                (
+                    "200 OK",
+                    "application/json",
+                    dependency_meta.as_bytes().to_vec(),
+                )
             } else if path == dependency_version_path.as_str() {
-                ("application/json", dependency_versions.as_bytes().to_vec())
+                (
+                    "200 OK",
+                    "application/json",
+                    dependency_versions.as_bytes().to_vec(),
+                )
             } else if path == dependency_download_path.as_str() {
-                ("application/java-archive", first_jar.clone())
+                if fail_dependency_download {
+                    (
+                        "500 Internal Server Error",
+                        "text/plain",
+                        b"download failed".to_vec(),
+                    )
+                } else if corrupt_dependency {
+                    (
+                        "200 OK",
+                        "application/java-archive",
+                        b"this is not a jar".to_vec(),
+                    )
+                } else {
+                    ("200 OK", "application/java-archive", first_jar.clone())
+                }
             } else if path == download_path.as_str() {
                 let body = if downloads == 0 {
                     first_jar.clone()
@@ -4899,17 +4925,11 @@ fn catalog_http(
                     second_jar.clone()
                 };
                 downloads += 1;
-                ("application/java-archive", body)
+                ("200 OK", "application/java-archive", body)
             } else {
-                ("text/plain", b"not found".to_vec())
+                ("404 Not Found", "text/plain", b"not found".to_vec())
             };
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            )
-            .unwrap();
-            stream.write_all(&body).unwrap();
+            write_response(&mut stream, status, content_type, &body);
         }
     });
     (address.port(), requests, handle)
@@ -4956,6 +4976,9 @@ fn mods_tab_searches_installs_and_installs_the_required_dependency() {
         harness
             .query_by_label("Install TestPlugin-1.0.0.jar + 1 required")
             .is_some()
+    });
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.query_by_label("1.0.0").is_some()
     });
     assert!(
         harness
@@ -5090,6 +5113,192 @@ fn mods_tab_explains_the_curseforge_key_and_the_settings_field_exists() {
     );
 }
 
+fn read_request_path(stream: &mut std::net::TcpStream) -> String {
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let read = stream.read(&mut chunk).unwrap_or(0);
+        if read == 0 {
+            break;
+        }
+        request.extend_from_slice(&chunk[..read]);
+        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&request)
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/")
+        .to_string()
+}
+
+fn write_response(stream: &mut std::net::TcpStream, status: &str, content_type: &str, body: &[u8]) {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .unwrap();
+    stream.write_all(body).unwrap();
+}
+
+fn one_hit(slug: &str, title: &str) -> String {
+    format!(
+        r#"{{"hits":[{{"slug":"{slug}","title":"{title}","description":"Test description","downloads":10,"project_type":"plugin","server_side":"required"}}]}}"#
+    )
+}
+
+fn one_file_version(
+    address: std::net::SocketAddr,
+    title: &str,
+    number: &str,
+    file_name: &str,
+    size: usize,
+) -> String {
+    format!(
+        r#"[{{"id":"v1","name":"{title} {number}","version_number":"{number}","version_type":"release","game_versions":["1.21.4"],"loaders":["paper"],"environment":"server_only","files":[{{"url":"http://{address}/download/{file_name}","filename":"{file_name}","primary":true,"size":{size}}}]}}]"#
+    )
+}
+
+/// Holds the older `alpha` search open until the test releases it. The newer
+/// `beta` search must only run after the old response is thrown away.
+fn catalog_http_stale_search(
+    jar: Vec<u8>,
+) -> (
+    u16,
+    Arc<Mutex<Vec<String>>>,
+    mpsc::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (release, wait_for_release) = mpsc::channel();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    let alpha = one_hit("alpha-project", "Alpha Project");
+    let beta = one_hit("beta-project", "Beta Project");
+    let beta_version = one_file_version(
+        address,
+        "Beta Project",
+        "2.0.0",
+        "Beta-2.0.0.jar",
+        jar.len(),
+    );
+    let handle = std::thread::spawn(move || {
+        for stream in listener.incoming().take(3) {
+            let mut stream = stream.unwrap();
+            let path = read_request_path(&mut stream);
+            recorded.lock().unwrap().push(path.clone());
+            if path.starts_with("/search") && path.contains("query=alpha") {
+                let _ = wait_for_release.recv();
+                write_response(&mut stream, "200 OK", "application/json", alpha.as_bytes());
+            } else if path.starts_with("/search") {
+                write_response(&mut stream, "200 OK", "application/json", beta.as_bytes());
+            } else if path.starts_with("/project/beta-project/version") {
+                write_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    beta_version.as_bytes(),
+                );
+            } else if path == "/download/Beta-2.0.0.jar" {
+                write_response(&mut stream, "200 OK", "application/java-archive", &jar);
+            } else {
+                write_response(&mut stream, "404 Not Found", "text/plain", b"not found");
+            }
+        }
+    });
+    (address.port(), requests, release, handle)
+}
+
+/// Returns to search hits whose versions are fetched one after the other. The
+/// alpha version is held open until the test releases it, so the beta select
+/// happens while that lookup is still running.
+fn catalog_http_select_race(
+    jar: Vec<u8>,
+    beta_has_file: bool,
+) -> (
+    u16,
+    Arc<Mutex<Vec<String>>>,
+    mpsc::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (release, wait_for_release) = mpsc::channel();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    let search = format!(
+        r#"{{"hits":[{{"slug":"alpha-project","title":"Alpha Project","description":"Alpha description","downloads":10,"project_type":"plugin","server_side":"required"}},{{"slug":"beta-project","title":"Beta Project","description":"Beta description","downloads":20,"project_type":"plugin","server_side":"required"}}]}}"#
+    );
+    let alpha_version = one_file_version(
+        address,
+        "Alpha Project",
+        "1.0.0",
+        "Alpha-1.0.0.jar",
+        jar.len(),
+    );
+    let beta_version = if beta_has_file {
+        one_file_version(
+            address,
+            "Beta Project",
+            "2.0.0",
+            "Beta-2.0.0.jar",
+            jar.len(),
+        )
+    } else {
+        "[]".to_string()
+    };
+    // Each connection gets its own worker. The held alpha row must not stop
+    // the selected project's own request from being accepted and answered.
+    let connections = if beta_has_file { 4 } else { 3 };
+    let wait_for_release = Arc::new(Mutex::new(wait_for_release));
+    let handle = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        for stream in listener.incoming().take(connections) {
+            let mut stream = stream.unwrap();
+            let path = read_request_path(&mut stream);
+            recorded.lock().unwrap().push(path.clone());
+            let search = search.clone();
+            let alpha_version = alpha_version.clone();
+            let beta_version = beta_version.clone();
+            let jar = jar.clone();
+            let wait = wait_for_release.clone();
+            workers.push(std::thread::spawn(move || {
+                if path.starts_with("/search") {
+                    write_response(&mut stream, "200 OK", "application/json", search.as_bytes());
+                } else if path.starts_with("/project/alpha-project/version") {
+                    let receiver = wait.lock().unwrap();
+                    let _ = receiver.recv();
+                    write_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        alpha_version.as_bytes(),
+                    );
+                } else if path.starts_with("/project/beta-project/version") {
+                    write_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        beta_version.as_bytes(),
+                    );
+                } else if path == "/download/Beta-2.0.0.jar" {
+                    write_response(&mut stream, "200 OK", "application/java-archive", &jar);
+                } else {
+                    write_response(&mut stream, "404 Not Found", "text/plain", b"not found");
+                }
+            }));
+        }
+        for worker in workers {
+            let _ = worker.join();
+        }
+    });
+    (address.port(), requests, release, handle)
+}
+
 #[test]
 fn files_browse_button_opens_the_mods_tab() {
     let _guard = serial();
@@ -5109,6 +5318,281 @@ fn files_browse_button_opens_the_mods_tab() {
         Tab::Mods,
         "the old quick-browse button must land in the dependency-safe tab"
     );
+}
+
+#[test]
+fn a_stale_search_is_discarded_when_enter_starts_a_new_query() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let jar = catalog_jar("stale-beta");
+    let (port, requests, release, server) = catalog_http_stale_search(jar.clone());
+    let dir = server_dir("mods-stale-search");
+    let mut cfg = server_config("mods-stale-search", "Mods Stale", &dir);
+    cfg.software = "Paper".to_string();
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    app.catalog_base = format!("http://127.0.0.1:{port}");
+    let mut harness = harness(app);
+
+    harness.get_by_label("Mods & Plugins").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "Modrinth search", "alpha");
+    harness.get_by_label("Search Modrinth").click();
+    wait_until(&mut harness, Duration::from_secs(5), |_| {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path.contains("query=alpha"))
+    });
+
+    // The older response is still open. Enter must supersede it, not be
+    // swallowed until the older request ends.
+    replace_text(&mut harness, "Modrinth search", "beta");
+    harness.press_key(egui::Key::Enter);
+    harness.run_steps(2);
+    release.send(()).unwrap();
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.query_by_label("Select Beta Project").is_some()
+    });
+    assert!(
+        harness.query_by_label("Select Alpha Project").is_none(),
+        "the alpha response belongs to the replaced query and must not be displayed"
+    );
+    let catalog = &harness.state().server_ui["mods-stale-search"].catalog;
+    assert_eq!(catalog.results.len(), 1);
+    assert_eq!(catalog.results[0].slug, "beta-project");
+    assert_eq!(
+        catalog.search_cache.len(),
+        1,
+        "the alpha result must not be cached under the beta query"
+    );
+
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.query_by_label("2.0.0").is_some()
+    });
+    assert!(
+        !requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path.starts_with("/project/alpha-project/version")),
+        "a discarded search must not start a version lookup for its row"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn selecting_while_an_older_version_lookup_runs_still_gets_a_file() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let jar = catalog_jar("select-race");
+    let (port, requests, release, server) = catalog_http_select_race(jar.clone(), true);
+    let dir = server_dir("mods-select-race");
+    let mut cfg = server_config("mods-select-race", "Mods Race", &dir);
+    cfg.software = "Paper".to_string();
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    app.catalog_base = format!("http://127.0.0.1:{port}");
+    let mut harness = harness(app);
+
+    harness.get_by_label("Mods & Plugins").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "Modrinth search", "test");
+    harness.get_by_label("Search Modrinth").click();
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.query_by_label("Select Alpha Project").is_some()
+            && harness.query_by_label("Select Beta Project").is_some()
+    });
+    wait_until(&mut harness, Duration::from_secs(5), |_| {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path.starts_with("/project/alpha-project/version"))
+    });
+
+    harness.get_by_label("Select Beta Project").click();
+    harness.run_steps(2);
+    // The alpha row is still held. The selected project's file version must
+    // arrive now, not wait for that unrelated row.
+    wait_until(&mut harness, Duration::from_secs(5), |_| {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path.starts_with("/project/beta-project/version"))
+    });
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.query_by_label("Install Beta-2.0.0.jar").is_some()
+    });
+    harness.get_by_label("Install Beta-2.0.0.jar").click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 5000);
+    assert_eq!(fs::read(dir.join("plugins/Beta-2.0.0.jar")).unwrap(), jar);
+    release.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn selecting_a_project_with_no_compatible_file_shows_a_plain_error() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let jar = catalog_jar("select-empty");
+    let (port, requests, release, server) = catalog_http_select_race(jar, false);
+    let dir = server_dir("mods-select-empty");
+    let mut cfg = server_config("mods-select-empty", "Mods Empty", &dir);
+    cfg.software = "Paper".to_string();
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    app.catalog_base = format!("http://127.0.0.1:{port}");
+    let mut harness = harness(app);
+
+    harness.get_by_label("Mods & Plugins").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "Modrinth search", "test");
+    harness.get_by_label("Search Modrinth").click();
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.query_by_label("Select Beta Project").is_some()
+    });
+    wait_until(&mut harness, Duration::from_secs(5), |_| {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path.starts_with("/project/alpha-project/version"))
+    });
+    harness.get_by_label("Select Beta Project").click();
+    harness.run_steps(2);
+    wait_until(&mut harness, Duration::from_secs(5), |_| {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path.starts_with("/project/beta-project/version"))
+    });
+    // The plain error must arrive while the older alpha row is still held,
+    // not only after that unrelated row finishes.
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness
+            .query_by_label("Beta Project has no files for Minecraft 1.21.4 (paper/spigot/bukkit).")
+            .is_some()
+    });
+    assert!(
+        harness.query_by_label("Install Beta-2.0.0.jar").is_none(),
+        "a project with no compatible file must not offer an install"
+    );
+    release.send(()).unwrap();
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.query_by_label("file unavailable").is_some()
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn a_failed_dependency_download_leaves_no_files_in_the_server_folder() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let jar = catalog_jar("dependency-fail");
+    let (port, requests, server) = catalog_http(
+        jar.clone(),
+        jar.clone(),
+        6,
+        CatalogMock::plugin_with_dependency_failing_download(),
+    );
+    let dir = server_dir("mods-dependency-fail");
+    let mut cfg = server_config("mods-dependency-fail", "Mods Dependency Fail", &dir);
+    cfg.software = "Paper".to_string();
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    app.catalog_base = format!("http://127.0.0.1:{port}");
+    let mut harness = harness(app);
+
+    harness.get_by_label("Mods & Plugins").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "Modrinth search", "test");
+    harness.get_by_label("Search Modrinth").click();
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.query_by_label("Select Test Plugin").is_some()
+    });
+    harness.get_by_label("Select Test Plugin").click();
+    harness.run_steps(2);
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness
+            .query_by_label("Install TestPlugin-1.0.0.jar + 1 required")
+            .is_some()
+    });
+    harness
+        .get_by_label("Install TestPlugin-1.0.0.jar + 1 required")
+        .click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 5000);
+
+    assert!(
+        !dir.join("plugins/TestPlugin-1.0.0.jar").exists(),
+        "the main file must not stay when a required download fails"
+    );
+    assert!(
+        !dir.join("plugins/TestDependency-1.0.0.jar").exists(),
+        "the failed dependency must not be written"
+    );
+    assert!(
+        harness.state().toasts.iter().any(|toast| toast
+            .text
+            .contains("Download failed for TestDependency-1.0.0.jar")),
+        "the job must name the failed dependency download"
+    );
+    assert_eq!(requests.lock().unwrap().len(), 6);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_corrupt_dependency_jar_leaves_no_files_in_the_server_folder() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let jar = catalog_jar("dependency-corrupt");
+    let (port, requests, server) = catalog_http(
+        jar.clone(),
+        jar.clone(),
+        6,
+        CatalogMock::plugin_with_dependency_corrupt(),
+    );
+    let dir = server_dir("mods-dependency-corrupt");
+    let mut cfg = server_config("mods-dependency-corrupt", "Mods Dependency Corrupt", &dir);
+    cfg.software = "Paper".to_string();
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    app.catalog_base = format!("http://127.0.0.1:{port}");
+    let mut harness = harness(app);
+
+    harness.get_by_label("Mods & Plugins").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "Modrinth search", "test");
+    harness.get_by_label("Search Modrinth").click();
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.query_by_label("Select Test Plugin").is_some()
+    });
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.query_by_label("1.0.0").is_some()
+    });
+    harness.get_by_label("Select Test Plugin").click();
+    harness.run_steps(2);
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness
+            .query_by_label("Install TestPlugin-1.0.0.jar + 1 required")
+            .is_some()
+    });
+    harness
+        .get_by_label("Install TestPlugin-1.0.0.jar + 1 required")
+        .click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 5000);
+
+    assert!(!dir.join("plugins/TestPlugin-1.0.0.jar").exists());
+    assert!(!dir.join("plugins/TestDependency-1.0.0.jar").exists());
+    assert!(
+        harness.state().toasts.iter().any(|toast| toast
+            .text
+            .contains("did not return a valid plugin/mod JAR for TestDependency-1.0.0.jar")),
+        "a corrupt dependency must fail before anything is copied"
+    );
+    assert_eq!(requests.lock().unwrap().len(), 6);
+    server.join().unwrap();
 }
 
 #[test]
@@ -5132,6 +5616,9 @@ fn mods_tab_installs_a_fabric_mod_into_mods() {
     harness.run_steps(2);
     wait_until(&mut harness, Duration::from_secs(5), |harness| {
         harness.query_by_label("Select Test Mod").is_some()
+    });
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.query_by_label("1.0.0").is_some()
     });
     assert!(harness.query_by_label("Choose Client Only Mod").is_none());
     harness.get_by_label("Select Test Mod").click();
@@ -5176,6 +5663,9 @@ fn mods_tab_rejects_a_non_jar_download() {
     harness.run_steps(2);
     wait_until(&mut harness, Duration::from_secs(5), |harness| {
         harness.query_by_label("Select Test Plugin").is_some()
+    });
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.query_by_label("1.0.0").is_some()
     });
     harness.get_by_label("Select Test Plugin").click();
     harness.run_steps(2);

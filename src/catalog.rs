@@ -113,6 +113,18 @@ impl CatalogMode {
     pub fn loader_label(self) -> String {
         self.loaders().join("/")
     }
+
+    /// The loader name for the owner-facing UI. `loader_label` stays exact for
+    /// API facets and technical messages.
+    pub fn loader_title(self) -> &'static str {
+        match self {
+            Self::Plugins => "Paper / Spigot / Bukkit",
+            Self::Mods(ModLoader::Fabric) => "Fabric",
+            Self::Mods(ModLoader::Forge) => "Forge",
+            Self::Mods(ModLoader::Quilt) => "Quilt",
+            Self::Mods(ModLoader::NeoForge) => "NeoForge",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -195,6 +207,17 @@ pub struct VersionFile {
     pub primary: bool,
     #[serde(default)]
     pub size: u64,
+}
+
+/// One search row's resolved file. The UI shows `result` under the project so
+/// the row can name the exact version that will be installed, not only the
+/// server's Minecraft version and loader.
+#[derive(Clone, Debug)]
+pub struct RowCandidate {
+    pub mode: CatalogMode,
+    pub game_version: String,
+    pub slug: String,
+    pub result: Result<Candidate, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1,6 +1,7 @@
 pub mod app;
 pub mod backup;
 pub mod catalog;
+pub(crate) mod catalog_install;
 pub mod changelog;
 pub mod client_provision;
 pub mod files;
