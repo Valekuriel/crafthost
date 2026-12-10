@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use egui::{Align2, Color32, RichText};
 
+use super::common::card_header;
+
 use crate::app::{suggested_dir, App, DirectCreateRequest, JoinSource};
 use crate::backup;
 use crate::client_provision;
@@ -15,12 +17,6 @@ use crate::presets::{self, ServerPreset};
 use crate::runtime::Status;
 use crate::test_join::CheckResult;
 use crate::theme;
-
-use super::common::card_header;
-
-/// Height reserved for a card head when its action depends on the body it
-/// heads. The body runs first, then the head paints into this rect.
-const JOIN_HEADER_HEIGHT: f32 = 42.0;
 
 /// A version choice states whether Crafthost must download it. Availability in
 /// a detected third-party launcher is shown too, but it never decides the list.
@@ -786,8 +782,7 @@ impl App {
                     ui,
                     column_width,
                     "Server address",
-                    "the address friends use",
-                    |_| {},
+                    |_| "the address friends use".to_string(),
                     |ui| {
                         match &address {
                             Some(address) => {
@@ -920,11 +915,17 @@ impl App {
                             });
                         }
                     },
+                    None::<fn(&mut egui::Ui, ())>,
                 );
             }
             {
                 let ui = &mut cols[1];
-                join_card(ui, column_width, "Invite friends", invite_note, |_| {}, |ui| {
+                join_card(
+                    ui,
+                    column_width,
+                    "Invite friends",
+                    |_| invite_note.to_string(),
+                    |ui| {
                     ui.checkbox(&mut tunnel_toggle, "Invite friends without port forwarding");
                     if tunnel_toggle {
                         ui.horizontal_wrapped(|ui| {
@@ -1258,13 +1259,12 @@ impl App {
                             }
                         }
                     }
-                });
+                }, None::<fn(&mut egui::Ui, ())>);
                 join_card(
                     ui,
                     column_width,
                     "Manual path",
-                    "always available",
-                    |_| {},
+                    |_| "always available".to_string(),
                     |ui| {
                     ui.label(
                         RichText::new(format!(
@@ -1302,18 +1302,24 @@ impl App {
                             .color(theme::MUTED),
                         );
                     }
-                });
+                }, None::<fn(&mut egui::Ui, ())>);
             }
             {
                 let ui = &mut cols[0];
-                join_card_deferred(
+                join_card(
                     ui,
                     column_width,
                     "Test client",
+                    |state| match state.source {
+                        JoinSource::Crafthost => "Crafthost test client",
+                        JoinSource::Custom => "your client",
+                        JoinSource::Launcher => "Prism / MultiMC",
+                    }
+                    .to_string(),
                     |ui| {
-                    // The card now sits in one column, so the pickers take the column
-                    // width instead of a width that would overlap the other column.
-                    let combo_width = (column_width - 160.0).max(180.0);
+                    // The card now sits in one column, so the pickers take the
+                    // measured body width instead of a fixed slice.
+                    let combo_width = join_picker_width(ui, "Minecraft version");
                     let source_label = match source {
                         JoinSource::Crafthost => "Crafthost test client · offline, no account".to_string(),
                         JoinSource::Custom if custom_set => "Your configured client".to_string(),
@@ -1766,22 +1772,16 @@ impl App {
                         custom_set,
                         online_mode,
                     );
-                    let source_note = match source {
-                        JoinSource::Crafthost => "Crafthost test client",
-                        JoinSource::Custom => "your client",
-                        JoinSource::Launcher => "Prism / MultiMC",
-                    };
-                    (
-                        source_note.to_string(),
-                        JoinLaunchState {
-                            status,
-                            source,
-                            online_mode,
-                            can_launch,
-                        },
-                    )
+                    JoinLaunchState {
+                        status,
+                        source,
+                        online_mode,
+                        can_launch,
+                    }
                 },
-                |ui, state| join_launch_action(ui, state, &mut launch, &mut start_and_join),
+                Some(|ui: &mut egui::Ui, state: JoinLaunchState| {
+                    join_launch_action(ui, state, &mut launch, &mut start_and_join)
+                }),
             );
             }
         });
@@ -4095,6 +4095,17 @@ fn join_card_content_width(width: f32) -> f32 {
     (width - f32::from(theme::CARD_MARGIN) * 2.0).max(120.0)
 }
 
+/// The picker and its visible label share the card body. Measure the longest
+/// label instead of reserving a fixed slice of the column.
+fn join_picker_width(ui: &egui::Ui, label: &str) -> f32 {
+    let label = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::TextStyle::Body.resolve(ui.style()),
+        theme::TEXT,
+    );
+    (ui.available_width() - label.size().x - ui.spacing().item_spacing.x).max(180.0)
+}
+
 #[derive(Clone, Copy)]
 struct JoinLaunchState {
     status: Status,
@@ -4141,52 +4152,41 @@ fn join_can_launch(
     }
 }
 
-/// One card in the Test join tab. Settings and the app settings use the same
-/// header; the body stays with the caller so no join control is copied.
-fn join_card(
+/// One card in the Test join tab. This wrapper owns the frame, the column width
+/// and the spacing. The header slot owns the note and the optional action. Its
+/// row is reserved first, the body runs, then the whole header paints into that
+/// saved rect. The Test client action therefore uses this frame's selection
+/// without a fixed header height.
+fn join_card<State>(
     ui: &mut egui::Ui,
     width: f32,
     title: &str,
-    note: &str,
-    buttons: impl FnOnce(&mut egui::Ui),
-    body: impl FnOnce(&mut egui::Ui),
+    note: impl FnOnce(&State) -> String,
+    body: impl FnOnce(&mut egui::Ui) -> State,
+    head: Option<impl FnOnce(&mut egui::Ui, State)>,
 ) {
     let content_width = join_card_content_width(width);
     theme::card().show(ui, |ui| {
         ui.set_width(content_width);
         ui.set_max_width(content_width);
-        card_header(ui, title, note, buttons);
-        body(ui);
-    });
-    ui.add_space(10.0);
-}
 
-/// The Test client head action depends on the pickers in the body. Reserve
-/// the head space, run the body, then paint the head with the state the body
-/// returned. The action therefore uses this frame's selection, not the last
-/// frame's, and cannot be clicked with stale enablement.
-fn join_card_deferred<Head>(
-    ui: &mut egui::Ui,
-    width: f32,
-    title: &str,
-    body: impl FnOnce(&mut egui::Ui) -> (String, Head),
-    head: impl FnOnce(&mut egui::Ui, Head),
-) {
-    let content_width = join_card_content_width(width);
-    theme::card().show(ui, |ui| {
-        ui.set_width(content_width);
-        ui.set_max_width(content_width);
-        let (header_rect, _) = ui.allocate_exact_size(
-            egui::vec2(content_width, JOIN_HEADER_HEIGHT),
-            egui::Sense::hover(),
-        );
-        let (note, head_state) = body(ui);
-        let mut head_ui = ui.new_child(
+        let header_height = ui.spacing().interact_size.y + ui.spacing().button_padding.y;
+        let header_rect =
+            egui::Rect::from_min_size(ui.cursor().min, egui::vec2(content_width, header_height));
+        ui.add_space(header_height + 6.0);
+
+        let state = body(ui);
+        let note = note(&state);
+        let mut header_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(header_rect)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
-        card_header(&mut head_ui, title, &note, |ui| head(ui, head_state));
+        card_header(&mut header_ui, title, &note, |ui| {
+            if let Some(head) = head {
+                head(ui, state);
+            }
+        });
     });
     ui.add_space(10.0);
 }

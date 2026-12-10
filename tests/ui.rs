@@ -13568,6 +13568,7 @@ fn test_join_two_column_layout_keeps_cards_and_launch_action_in_place() {
         start.3 < client.1,
         "Start & test join must sit above the client picker: {start:?} vs {client:?}"
     );
+    snapshot(&mut harness, "36-join-stopped");
 
     // The same split and in-card action must fit the app's minimum window.
     let mut small_app = make_app(
@@ -13581,7 +13582,16 @@ fn test_join_two_column_layout_keeps_cards_and_launch_action_in_place() {
     small.get_by_label("Test join").click();
     small.run_steps(2);
     assert_join_two_column_layout(&small);
-    let image = render(&mut small);
+    let version_label = small
+        .get_by_role_and_label(egui::accesskit::Role::Label, "Minecraft version")
+        .raw_bounds()
+        .expect("version label bounds");
+    let invite = bounds(&small, "Invite friends");
+    assert!(
+        (version_label.x1 as f32) < invite.0,
+        "the version label must stay in the left card at 1020: {version_label:?} vs {invite:?}"
+    );
+    let image = snapshot_sized(&mut small, "35-join-min", 1020, 640);
     assert_two_card_columns(&image, 460, 1020);
     let edge = rightmost_card_pixel(&image, 460);
     assert!(
@@ -16359,17 +16369,19 @@ fn cancelling_a_loader_install_removes_staging_and_creates_no_server() {
     );
     assert!(harness.state().cfg.servers.is_empty());
     assert!(harness.state().new.pending.is_none());
+    let staging_parent = target.parent().unwrap();
+    let has_staging = fs::read_dir(staging_parent)
+        .map(|entries| {
+            entries.flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".crafthost-create-")
+            })
+        })
+        .unwrap_or(false);
     assert!(
-        !target
-            .parent()
-            .unwrap()
-            .read_dir()
-            .unwrap()
-            .flatten()
-            .any(|entry| entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".crafthost-create-")),
+        !has_staging,
         "cancellation must remove the sibling staging folder"
     );
     // A user-initiated cancel is reported as information, not as an error, but
