@@ -58,15 +58,19 @@
       <a class="nav-home" href="#/servers" data-nav="home">
         <svg class="icon" aria-hidden="true"><use href="#i-grid"/></svg>
         <span>All servers</span>
-        <span class="nav-count">1</span>
+        <span class="nav-count">2</span>
       </a>
 
-      <div class="side-label"><span>Servers</span><span class="side-count">1</span></div>
+      <div class="side-label"><span>Servers</span><span class="side-count">2</span></div>
       <nav class="server-nav" aria-label="Servers">
         <a class="server-tab" href="#/server/console">
           <span class="dot online" aria-hidden="true"></span>
           <span class="server-tab-text"><strong>Valekuriel</strong><small>Paper · 1.21.11</small></span>
           <span class="server-tab-count" title="3 players online">3</span>
+        </a>
+        <a class="server-tab" href="#/servers" data-focus-offline title="LittleNightmareServices is stopped. This mockup shows its card in the servers list.">
+          <span class="dot offline" aria-hidden="true"></span>
+          <span class="server-tab-text"><strong>LittleNightmareServices</strong><small>Fabric · 1.21.11</small></span>
         </a>
       </nav>
       <div class="side-empty">No servers yet.<br>Create one below.</div>
@@ -88,41 +92,71 @@
           <div>
             <p class="eyebrow">Your library</p>
             <h1>Servers</h1>
-            <p class="lead">One server on this computer. Open it to see the console, players, files and backups.</p>
+            <p class="lead">Two servers on this computer. Valekuriel is online; LittleNightmareServices is stopped. Open Valekuriel to see the console, players, files and backups.</p>
           </div>
           <div class="page-actions">
             <button class="btn btn-primary" type="button" data-open-new>+ New server</button>
           </div>
         </div>
 
-        <article class="library-card">
-          <div class="library-thumb">
-            <img src="assets/hero.jpg" alt="Voxel castle under a blue aurora">
-            <span class="library-status"><i></i>Online</span>
-          </div>
-          <div class="library-body">
-            <div class="chip-row">
-              <span class="chip chip-blue">Paper</span>
-              <span class="chip">Minecraft 1.21.11</span>
-              <span class="chip chip-muted">port 25565</span>
+        <div class="server-cards">
+          <article class="library-card is-online">
+            <div class="library-thumb">
+              <img src="assets/hero.jpg" alt="Voxel castle under a blue aurora">
+              <span class="library-status online"><i></i>Online</span>
             </div>
-            <h2>Valekuriel</h2>
-            <p class="path">C:\Users\Public\Documents\Crafthost servers\valekuriel</p>
-            <div class="library-stats">
-              <div><span>Players</span><strong>3 / 20</strong></div>
-              <div><span>Uptime</span><strong>7m</strong></div>
-              <div><span>Memory</span><strong>4096 MB</strong></div>
-              <div><span>Java</span><strong>21</strong></div>
+            <div class="library-body">
+              <div class="chip-row">
+                <span class="chip chip-blue">Paper</span>
+                <span class="chip">Minecraft 1.21.11</span>
+                <span class="chip chip-muted">port 25565</span>
+              </div>
+              <h2>Valekuriel</h2>
+              <p class="path">C:\Users\Public\Documents\Crafthost servers\valekuriel</p>
+              <div class="library-stats">
+                <div><span>Players</span><strong>3 / 20</strong></div>
+                <div><span>Uptime</span><strong>7m</strong></div>
+                <div><span>Memory</span><strong>4096 MB</strong></div>
+                <div><span>Java</span><strong>21</strong></div>
+              </div>
+              <div class="library-actions">
+                <button class="btn btn-primary" type="button" data-mock="The desktop app opens this running server's live console. No server is started or changed in this mockup.">
+                  <svg class="icon" aria-hidden="true"><use href="#i-play"/></svg> Play
+                </button>
+                <button class="btn btn-ghost" type="button" data-open-server>Open console</button>
+                <button class="btn btn-quiet" type="button" data-mock="The desktop app sends a graceful stop command and waits for the server to exit.">Stop</button>
+              </div>
             </div>
-            <div class="library-actions">
-              <button class="btn btn-primary" type="button" data-open-server>
-                <svg class="icon" aria-hidden="true"><use href="#i-play"/></svg> Play
-              </button>
-              <button class="btn btn-ghost" type="button" data-mock="The desktop app sends a graceful stop command and waits for the server to exit.">Stop</button>
-              <span class="muted tiny">Play opens the live console.</span>
+          </article>
+
+          <article class="library-card is-offline">
+            <div class="library-thumb">
+              <img src="assets/hero.jpg" alt="Voxel castle under a blue aurora, dimmed for the offline server">
+              <span class="library-status offline"><i></i>Offline</span>
             </div>
-          </div>
-        </article>
+            <div class="library-body">
+              <div class="chip-row">
+                <span class="chip chip-muted">Fabric</span>
+                <span class="chip">Minecraft 1.21.11</span>
+                <span class="chip chip-muted">port 25567</span>
+              </div>
+              <h2>LittleNightmareServices</h2>
+              <p class="path">C:\Users\Public\Documents\Crafthost servers\littlenightmareservices</p>
+              <div class="library-stats">
+                <div><span>Players</span><strong>0 / 10</strong></div>
+                <div><span>Uptime</span><strong>—</strong></div>
+                <div><span>Memory</span><strong>2048 MB</strong></div>
+                <div><span>Java</span><strong>21</strong></div>
+              </div>
+              <div class="library-actions">
+                <button class="btn btn-primary" type="button" data-mock="The desktop app starts this Fabric server, resolves Java if needed, and opens its live console. No server is started in this mockup.">
+                  <svg class="icon" aria-hidden="true"><use href="#i-play"/></svg> Start
+                </button>
+                <span class="muted tiny">Stopped · no Java process is running.</span>
+              </div>
+            </div>
+          </article>
+        </div>
 
         <button class="new-server-tile" type="button" data-open-new>
           <span class="plus-orb"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></span>

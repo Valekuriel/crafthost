@@ -44,8 +44,8 @@
     $("#screen-empty").classList.toggle("is-active", empty);
     $("#screen-servers").classList.toggle("is-active", !serverView && !empty);
     document.body.classList.toggle("is-empty", empty);
-    $(".side-count").textContent = empty ? "0" : "1";
-    $(".nav-count").textContent = empty ? "0" : "1";
+    $(".side-count").textContent = empty ? "0" : "2";
+    $(".nav-count").textContent = empty ? "0" : "2";
 
     if (serverView) {
       const tab = parts[1];
@@ -118,6 +118,14 @@
 
   function closeNewServer() {
     location.hash = newReturn || "#/servers";
+  }
+
+  function focusOfflineCard() {
+    const card = $(".library-card.is-offline");
+    if (!card) return;
+    card.scrollIntoView({ block: "center", behavior: "smooth" });
+    card.classList.add("is-focused");
+    window.setTimeout(() => card.classList.remove("is-focused"), 1400);
   }
 
   let toastTimer = 0;
@@ -221,6 +229,17 @@
 
     if (event.target.closest("[data-close-app-settings]")) {
       closeAppSettings();
+      return;
+    }
+
+    if (event.target.closest("[data-focus-offline]")) {
+      event.preventDefault();
+      if (location.hash !== "#/servers") {
+        location.hash = "#/servers";
+        window.setTimeout(focusOfflineCard, 80);
+      } else {
+        focusOfflineCard();
+      }
       return;
     }
 

@@ -19,6 +19,16 @@ OUT = ROOT / "screens"
 WIDTH = 1440
 HEIGHT = 960
 
+
+def normalized_rust_legal(name: str) -> str:
+    """Return one legal constant as it is written in src/legal.rs."""
+    source = (ROOT.parent / "src" / "legal.rs").read_text(encoding="utf-8")
+    marker = f'pub const {name}: &str = r#"'
+    start = source.index(marker) + len(marker)
+    end = source.index('"#;', start)
+    return " ".join(source[start:end].split())
+
+
 SHOTS = [
     ("01-servers.png", "#/servers"),
     ("02-server-console.png", "#/server/console"),
@@ -38,6 +48,7 @@ def main() -> int:
     OUT.mkdir(exist_ok=True)
     url = (ROOT / "index.html").as_uri()
     problems: list[str] = []
+    requests: list[str] = []
 
     with sync_playwright() as p:
         browser = p.chromium.launch()
@@ -52,6 +63,7 @@ def main() -> int:
             else None,
         )
         page.on("pageerror", lambda error: problems.append(f"page error: {error}"))
+        page.on("request", lambda request: requests.append(request.url))
 
         def open_route(route: str) -> None:
             # A blank page first forces a fresh load for every screenshot, so
@@ -122,6 +134,52 @@ def main() -> int:
         if page.locator("#newServerOverlay").is_visible():
             problems.append("new server dialog did not close on Escape")
 
+        open_route("#/servers")
+        online_card = page.locator(".library-card.is-online")
+        offline_card = page.locator(".library-card.is-offline")
+        if online_card.locator(".library-status").inner_text().strip() != "Online":
+            problems.append("online card does not show Online")
+        if offline_card.locator(".library-status").inner_text().strip() != "Offline":
+            problems.append("offline card does not show Offline")
+        if online_card.locator(".library-actions .btn-primary").inner_text().strip() != "Play":
+            problems.append("online card does not offer Play")
+        if offline_card.locator(".library-actions .btn-primary").inner_text().strip() != "Start":
+            problems.append("offline card does not offer Start")
+
+        page.click(".library-card.is-online .btn-primary")
+        page.wait_for_timeout(120)
+        toast_text = page.locator(".toast").inner_text()
+        if page.evaluate("location.hash") != "#/servers":
+            problems.append("Play changed the route")
+        if "Mockup only" not in toast_text or "running server's live console" not in toast_text:
+            problems.append("Play did not show its mockup-only notice")
+        if online_card.locator(".library-status").inner_text().strip() != "Online":
+            problems.append("Play changed the online card status")
+
+        page.click(".library-card.is-offline .btn-primary")
+        page.wait_for_timeout(120)
+        toast_text = page.locator(".toast").inner_text()
+        if page.evaluate("location.hash") != "#/servers":
+            problems.append("Start changed the route")
+        if "Mockup only" not in toast_text or "starts this Fabric server" not in toast_text:
+            problems.append("Start did not show its mockup-only notice")
+        if offline_card.locator(".library-status").inner_text().strip() != "Offline":
+            problems.append("Start changed the offline card status")
+
+        page.click("[data-focus-offline]")
+        page.wait_for_timeout(250)
+        if page.evaluate("location.hash") != "#/servers":
+            problems.append("stopped server sidebar link did not open the list")
+        if not page.locator(".library-card.is-offline").evaluate(
+            "el => el.classList.contains('is-focused')"
+        ):
+            problems.append("stopped server sidebar link did not highlight its card")
+
+        page.click(".library-card.is-online .library-actions .btn-ghost")
+        page.wait_for_timeout(150)
+        if page.evaluate("location.hash") != "#/server/console":
+            problems.append("Open console did not open the server view")
+
         open_route("#/server/settings")
         page.check("#proModeSwitch", force=True)
         if not page.locator("#proDetails").is_visible():
@@ -136,6 +194,51 @@ def main() -> int:
         open_route("#/app-settings")
         if not page.locator("#appSettingsOverlay").is_visible():
             problems.append("app settings window did not open")
+
+        legal_from_html = page.evaluate(
+            """() => Array.from(document.querySelectorAll(".about-links .legal-text")).map((el) => Array.from(el.querySelectorAll("p")).map((p) => p.textContent.trim()).join(" "))"""
+        )
+        try:
+            expected_terms = normalized_rust_legal("TERMS")
+            expected_privacy = normalized_rust_legal("PRIVACY")
+        except (OSError, ValueError) as error:
+            problems.append(f"could not read src/legal.rs: {error}")
+        else:
+            if len(legal_from_html) != 2:
+                problems.append("About does not show exactly two legal texts")
+            else:
+                for name, actual, expected in (
+                    ("Terms", legal_from_html[0], expected_terms),
+                    ("Privacy", legal_from_html[1], expected_privacy),
+                ):
+                    if " ".join(actual.split()) != expected:
+                        problems.append(f"About {name} text differs from src/legal.rs")
+
+        page.set_viewport_size({"width": 900, "height": 960})
+        for route in (
+            "#/servers",
+            "#/server/console",
+            "#/server/players",
+            "#/server/mods",
+            "#/server/files",
+            "#/server/backups",
+            "#/server/settings",
+            "#/server/join",
+            "#/app-settings",
+            "#/new-server",
+            "#/empty",
+        ):
+            open_route(route)
+            width = page.evaluate("document.documentElement.scrollWidth")
+            if width > 900:
+                problems.append(f"900px {route}: page is {width}px wide")
+        page.set_viewport_size({"width": WIDTH, "height": HEIGHT})
+
+        external_requests = sorted(
+            {url for url in requests if url.startswith(("http://", "https://"))}
+        )
+        if external_requests:
+            problems.append("external requests: " + ", ".join(external_requests[:3]))
 
         browser.close()
 
