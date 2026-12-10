@@ -13237,6 +13237,104 @@ fn test_join_offers_the_servers_versions_and_states_offline_mode_up_front() {
     snapshot(&mut harness, "32-join-test-client");
 }
 
+fn assert_join_two_column_layout(harness: &Harness<'_, App>) {
+    let address = bounds(harness, "Server address");
+    let test_client = bounds(harness, "Test client");
+    let invite = bounds(harness, "Invite friends");
+    let manual = bounds(harness, "Manual path");
+    let action = bounds(harness, "Test join now");
+    let client = combo_bounds(harness, "Client");
+
+    assert!(
+        address.1 < test_client.1,
+        "Test client must sit under Server address: {address:?} vs {test_client:?}"
+    );
+    assert!(
+        invite.1 < manual.1,
+        "Manual path must sit under Invite friends: {invite:?} vs {manual:?}"
+    );
+    assert!(
+        address.0 < invite.0,
+        "Server address must stay in the left column: {address:?} vs {invite:?}"
+    );
+    assert!(
+        test_client.0 < manual.0,
+        "Test client must stay in the left column: {test_client:?} vs {manual:?}"
+    );
+    assert!(
+        action.2 < invite.0,
+        "the launch action must not overlap the right column: {action:?} vs {invite:?}"
+    );
+    assert!(
+        client.2 < invite.0,
+        "the client picker must not overlap the right column: {client:?} vs {invite:?}"
+    );
+    assert!(
+        action.0 > test_client.0 && action.3 < client.1,
+        "the launch action must sit in the Test client card head above its picker: \
+         action {action:?}, header {test_client:?}, picker {client:?}"
+    );
+}
+
+#[test]
+fn test_join_two_column_layout_keeps_cards_and_launch_action_in_place() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("join-two-column");
+    let mut props = Properties::load(&dir);
+    props.set("server-port", "25565");
+    props.set("online-mode", "false");
+    props.save(&dir).unwrap();
+    fs::write(dir.join("server.jar"), b"test server").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("join-two-column", "Two columns", &dir)],
+    );
+    let runtime = app.runtime("join-two-column");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    assert_join_two_column_layout(&harness);
+    assert_inside(
+        "join",
+        "launch action",
+        bounds(&harness, "Test join now"),
+        screen(),
+    );
+
+    // The stopped-state action uses the same card head.
+    {
+        let runtime = harness.state_mut().runtime("join-two-column");
+        runtime.shared.lock().status = Status::Stopped;
+        runtime.cache.status = Status::Stopped;
+    }
+    harness.state_mut().open_join("join-two-column");
+    harness.run_steps(2);
+    let start = bounds(&harness, "Start & test join");
+    let client = combo_bounds(&harness, "Client");
+    assert!(
+        start.3 < client.1,
+        "Start & test join must sit above the client picker: {start:?} vs {client:?}"
+    );
+
+    // The same split and in-card action must fit the app's minimum window.
+    let mut small_app = make_app(
+        &egui::Context::default(),
+        vec![server_config("join-two-column", "Two columns", &dir)],
+    );
+    let runtime = small_app.runtime("join-two-column");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    let mut small = harness_sized(small_app, egui::vec2(1020.0, 640.0));
+    small.get_by_label("Test join").click();
+    small.run_steps(2);
+    assert_join_two_column_layout(&small);
+}
+
 #[test]
 fn test_join_states_an_account_requirement_before_launching() {
     let _guard = serial();
