@@ -18,7 +18,7 @@ use crafthost::changelog;
 use crafthost::client_provision::{self, Provisioned};
 use crafthost::files::InstallDestination;
 use crafthost::java_runtime;
-use crafthost::join::{Client, ClientKind, Detection};
+use crafthost::join::{Client, ClientKind, Detection, Instance};
 use crafthost::loader::ServerFlavor;
 use crafthost::minecraft::{self, JavaInstall, Properties, VersionEntry};
 use crafthost::model::{config_path, AppConfig, ServerConfig, TunnelProvider};
@@ -620,6 +620,46 @@ fn rightmost_card_pixel(image: &image::RgbaImage, y: u32) -> u32 {
         }
     }
     0
+}
+
+/// Card fills at one row, so the test can prove the two columns have a real
+/// gap instead of only comparing label bounds.
+fn card_runs(image: &image::RgbaImage, y: u32) -> Vec<(u32, u32)> {
+    let card = theme::CARD.to_array();
+    let mut runs = Vec::new();
+    let mut start = None;
+    for x in 0..image.width() {
+        let pixel = image.get_pixel(x, y).0;
+        let is_card = pixel[0] == card[0] && pixel[1] == card[1] && pixel[2] == card[2];
+        match (is_card, start) {
+            (true, None) => start = Some(x),
+            (false, Some(from)) => {
+                if x - from > 40 {
+                    runs.push((from, x - 1));
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(from) = start {
+        if image.width() - from > 40 {
+            runs.push((from, image.width() - 1));
+        }
+    }
+    runs
+}
+
+fn assert_two_card_columns(image: &image::RgbaImage, y: u32, width: u32) {
+    let runs = card_runs(image, y);
+    assert!(
+        runs.len() >= 2,
+        "expected two card columns at {width}px, found {runs:?}"
+    );
+    assert!(
+        runs[0].1 < runs[1].0,
+        "the card columns must not overlap at {width}px: {runs:?}"
+    );
 }
 
 fn pixel_at(image: &image::RgbaImage, x: f32, y: f32) -> [u8; 4] {
@@ -2354,6 +2394,35 @@ fn invite_tunnel_follows_the_server_lifecycle() {
     let mut harness = harness(app);
     harness.run_steps(2);
     harness.get_by_label("PUBLIC · fake.a.pinggy.link:45678");
+
+    // The Pinggy branch uses the same invite-first public box, below the
+    // provider radio and ahead of the relay warning.
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    let radio = bounds(&harness, "Pinggy quick tunnel — 60 minutes");
+    let public = bounds(&harness, "fake.a.pinggy.link:45678");
+    let copy = bounds(&harness, "Copy Pinggy address");
+    assert!(
+        radio.1 < public.1,
+        "the Pinggy address must follow the provider radio: {radio:?} vs {public:?}"
+    );
+    assert!(
+        public.1 < copy.1,
+        "the Pinggy copy action must follow the address: {public:?} vs {copy:?}"
+    );
+    assert_inside("pinggy invite", "address", public, screen());
+    assert_inside("pinggy invite", "copy", copy, screen());
+    harness.get_by_label("Copy Pinggy address").click();
+    harness.run_steps(1);
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text == "Copied fake.a.pinggy.link:45678."),
+        "the Pinggy copy action must copy the tunnel address"
+    );
+
     harness
         .state_mut()
         .tunnels
@@ -2451,10 +2520,76 @@ fn new_servers_default_to_playit_and_playit_shows_primary_and_fallback() {
     );
     snapshot(&mut harness, "27-playit-addresses");
 
+    harness.get_by_label("Copy playit address").click();
+    harness.run_steps(1);
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text == "Copied quiet-forest.joinmc.link."),
+        "the moved primary copy button must copy the public address"
+    );
+    harness.get_by_label("Copy fallback address").click();
+    harness.run_steps(1);
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text == "Copied fallback quiet-forest-2.joinmc.link."),
+        "the fallback copy button must keep copying the fallback address"
+    );
+
     let new = ServerConfig::new("new", PathBuf::from("new"));
     assert_eq!(new.tunnel_provider, TunnelProvider::Playit);
     let legacy: ServerConfig = serde_json::from_value(serde_json::json!({"id":"old"})).unwrap();
     assert_eq!(legacy.tunnel_provider, TunnelProvider::Pinggy);
+}
+
+#[test]
+fn playit_raw_tcp_keeps_the_public_address_ahead_of_the_raw_controls() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("playit-raw-tcp");
+    let mut cfg = server_config("playit-raw-tcp", "Raw TCP", &dir);
+    cfg.tunnel_enabled = true;
+    cfg.tunnel_provider = TunnelProvider::Playit;
+    cfg.playit_tunnel = crafthost::model::PlayitTunnel::RawTcp;
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.playit_servers.insert(
+        "playit-raw-tcp".to_string(),
+        playit::ServerTunnels {
+            primary: Some(playit::PublicTunnel {
+                id: "tcp-primary".to_string(),
+                address: "calm-tcp.joinmc.link:25566".to_string(),
+            }),
+            fallback: None,
+            bedrock: None,
+            warning: None,
+        },
+    );
+    app.server_ui
+        .entry("playit-raw-tcp".to_string())
+        .or_default()
+        .started_port = Some(25565);
+    app.runtime("playit-raw-tcp").shared.lock().status = Status::Running;
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    harness.get_by_label("PLAYIT ADDRESS");
+    harness.get_by_label("calm-tcp.joinmc.link:25566");
+    let copy = bounds(&harness, "Copy playit address");
+    let raw = bounds(
+        &harness,
+        "Use raw TCP instead (Premium; for a custom non-Java TCP port)",
+    );
+    assert!(
+        copy.1 < raw.1,
+        "the raw TCP public address must precede the raw controls: {copy:?} vs {raw:?}"
+    );
+    assert_inside("join invite", "raw TCP copy", copy, screen());
 }
 
 #[test]
@@ -2608,6 +2743,63 @@ fn a_geyser_invite_warns_that_bedrock_udp_is_not_tunneled() {
 }
 
 #[test]
+fn playit_raw_udp_keeps_the_public_address_ahead_of_the_raw_controls() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("playit-raw-udp");
+    let mut cfg = server_config("playit-raw-udp", "Raw UDP", &dir);
+    cfg.software = "Paper".to_string();
+    cfg.geyser = true;
+    cfg.tunnel_enabled = true;
+    cfg.tunnel_provider = TunnelProvider::Playit;
+    cfg.playit_tunnel = crafthost::model::PlayitTunnel::RawUdp;
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.playit_servers.insert(
+        "playit-raw-udp".to_string(),
+        playit::ServerTunnels {
+            primary: Some(playit::PublicTunnel {
+                id: "udp-primary".to_string(),
+                address: "calm-bedrock.joinmc.link:24566".to_string(),
+            }),
+            fallback: None,
+            bedrock: None,
+            warning: None,
+        },
+    );
+    app.server_ui
+        .entry("playit-raw-udp".to_string())
+        .or_default()
+        .started_port = Some(25565);
+    app.runtime("playit-raw-udp").shared.lock().status = Status::Running;
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+    harness.get_by_label("PLAYIT UDP ADDRESS");
+    harness.get_by_label("calm-bedrock.joinmc.link:24566");
+    let copy = bounds(&harness, "Copy playit address");
+    let raw = bounds(
+        &harness,
+        "Use raw UDP instead (plan-checked by playit; Bedrock/Geyser or another UDP port)",
+    );
+    assert!(
+        copy.1 < raw.1,
+        "the raw UDP public address must precede the raw controls: {copy:?} vs {raw:?}"
+    );
+    assert_inside("join invite", "raw UDP copy", copy, screen());
+    harness.get_by_label("Copy playit address").click();
+    harness.run_steps(1);
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text == "Copied calm-bedrock.joinmc.link:24566."),
+        "the raw UDP public copy action must copy the tunnel address"
+    );
+}
+
+#[test]
 fn a_geyser_java_server_can_expose_bedrock_with_raw_udp() {
     let _guard = serial();
     let _scratch = scratch();
@@ -2712,6 +2904,14 @@ fn the_bedrock_companion_address_is_shown_with_the_java_address() {
     harness.get_by_label("BEDROCK UDP ADDRESS · calm-bedrock.joinmc.link:24566");
     harness.get_by_label("MINECRAFT JAVA ADDRESS");
     harness.get_by_label("quiet-forest.joinmc.link");
+    harness.get_by_label("Copy Bedrock address").click();
+    harness.run_steps(1);
+    assert!(
+        harness.state().toasts.iter().any(|toast| {
+            toast.text == "Copied Bedrock address calm-bedrock.joinmc.link:24566."
+        }),
+        "the Bedrock copy action must copy the companion address"
+    );
 }
 
 #[test]
@@ -13382,6 +13582,7 @@ fn test_join_two_column_layout_keeps_cards_and_launch_action_in_place() {
     small.run_steps(2);
     assert_join_two_column_layout(&small);
     let image = render(&mut small);
+    assert_two_card_columns(&image, 460, 1020);
     let edge = rightmost_card_pixel(&image, 460);
     assert!(
         edge as f32 >= 1020.0 - 25.0,
@@ -13429,6 +13630,44 @@ fn assert_action_leaves_on_source_change(harness: &mut Harness<'_, App>, label: 
     );
 }
 
+fn assert_action_leaves_on_version_change(harness: &mut Harness<'_, App>, label: &str) {
+    assert!(
+        harness.query_by_label(label).is_some(),
+        "{label} must start shown for the launchable version"
+    );
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Minecraft version")
+        .click();
+    harness.run_steps(2);
+    harness.get_by_label("1.5.2 · download needed").click();
+    harness.run_steps(1);
+    assert!(
+        harness.query_by_label(label).is_none(),
+        "{label} must use this frame's version, not the previous frame's"
+    );
+}
+
+fn assert_action_leaves_on_launcher_change(harness: &mut Harness<'_, App>, label: &str) {
+    assert!(
+        harness.query_by_label(label).is_some(),
+        "{label} must start shown for a launchable instance"
+    );
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Launcher")
+        .click();
+    harness.run_steps(2);
+    harness
+        .get_all_by_label("MultiMC")
+        .last()
+        .expect("the launcher popup must offer MultiMC")
+        .click();
+    harness.run_steps(1);
+    assert!(
+        harness.query_by_label(label).is_none(),
+        "{label} must use this frame's launcher, not the previous frame's"
+    );
+}
+
 #[test]
 fn test_join_launch_action_follows_the_client_selection_in_the_same_frame() {
     let _guard = serial();
@@ -13468,6 +13707,63 @@ fn test_join_launch_action_follows_the_client_selection_in_the_same_frame() {
     let mut stopped = harness(stopped_app);
     stopped.run_steps(2);
     assert_action_leaves_on_source_change(&mut stopped, "Start & test join");
+
+    // The same ownership must hold when the version makes the action invalid.
+    let mut version_app = make_app(
+        &ctx,
+        vec![server_config("join-same-frame-action", "Same frame", &dir)],
+    );
+    version_app.cfg.join_client_path.clear();
+    version_app.join_versions_cache.insert(
+        ServerFlavor::Vanilla,
+        vec!["1.21.4".to_string(), "1.5.2".to_string()],
+    );
+    let runtime = version_app.runtime("join-same-frame-action");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    version_app.open_join("join-same-frame-action");
+    let mut version = harness(version_app);
+    version.run_steps(2);
+    assert_action_leaves_on_version_change(&mut version, "Test join now");
+
+    // And when switching to a launcher with no instance for the action.
+    let mut launcher_app = make_app(
+        &ctx,
+        vec![server_config("join-same-frame-action", "Same frame", &dir)],
+    );
+    launcher_app.open_join("join-same-frame-action");
+    launcher_app.join.detection = Detection {
+        clients: vec![
+            Client {
+                kind: ClientKind::Prism,
+                program: ui_root().join("fake-prism-launcher.exe"),
+                root: ui_root().join("fake-prism-data"),
+                instances: vec![Instance {
+                    id: "Test 1.21.4".to_string(),
+                    name: "Test".to_string(),
+                    version: Some("1.21.4".to_string()),
+                }],
+                flatpak_app: None,
+            },
+            Client {
+                kind: ClientKind::MultiMc,
+                program: ui_root().join("fake-multimc.exe"),
+                root: ui_root().join("fake-multimc-data"),
+                instances: Vec::new(),
+                flatpak_app: None,
+            },
+        ],
+        official: None,
+    };
+    launcher_app.join.source = JoinSource::Launcher;
+    launcher_app.join.selected_client = 0;
+    launcher_app.join.selected_instance = "Test 1.21.4".to_string();
+    let runtime = launcher_app.runtime("join-same-frame-action");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    let mut launcher = harness(launcher_app);
+    launcher.run_steps(2);
+    assert_action_leaves_on_launcher_change(&mut launcher, "Test join now");
 }
 
 #[test]
