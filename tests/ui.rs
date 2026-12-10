@@ -29,6 +29,7 @@ use crafthost::schedule::{RestartMode, ServerSchedules};
 use crafthost::software::SourceCatalog;
 use crafthost::status::{ServerStatus, StatusErrorKind};
 use crafthost::test_join::CheckResult;
+use crafthost::theme;
 use crafthost::tunnel;
 use crafthost::update;
 use egui_kittest::kittest::Queryable;
@@ -606,6 +607,19 @@ fn assert_inside(name: &str, what: &str, rect: Bounds, area: Bounds) {
 
 fn screen() -> Bounds {
     (0.0, 0.0, WIDTH, HEIGHT)
+}
+
+/// Finds the right edge of the right-hand join card by its fill colour. The
+/// card must reach the panel edge, not stop at an arbitrary inner cap.
+fn rightmost_card_pixel(image: &image::RgbaImage, y: u32) -> u32 {
+    let card = theme::CARD.to_array();
+    for x in (0..image.width()).rev() {
+        let pixel = image.get_pixel(x, y).0;
+        if pixel[0] == card[0] && pixel[1] == card[1] && pixel[2] == card[2] {
+            return x;
+        }
+    }
+    0
 }
 
 fn pixel_at(image: &image::RgbaImage, x: f32, y: f32) -> [u8; 4] {
@@ -2405,9 +2419,36 @@ fn new_servers_default_to_playit_and_playit_shows_primary_and_fallback() {
     let mut harness = harness(app);
     harness.get_by_label("Test join").click();
     harness.run_steps(2);
-    harness.get_by_label("MINECRAFT JAVA ADDRESS · quiet-forest.joinmc.link");
+    harness.get_by_label("MINECRAFT JAVA ADDRESS");
+    harness.get_by_label("quiet-forest.joinmc.link");
     harness.get_by_label("FALLBACK ADDRESS · quiet-forest-2.joinmc.link");
     assert!(harness.query_by_label("Copy fallback address").is_some());
+
+    // The primary invite information comes before the raw tunnel controls and
+    // is visible without scrolling, as in the approved screen.
+    let eyebrow = bounds(&harness, "MINECRAFT JAVA ADDRESS");
+    let address = bounds(&harness, "quiet-forest.joinmc.link");
+    let copy = bounds(&harness, "Copy playit address");
+    let raw_tcp = bounds(
+        &harness,
+        "Use raw TCP instead (Premium; for a custom non-Java TCP port)",
+    );
+    let fallback = bounds(&harness, "FALLBACK ADDRESS · quiet-forest-2.joinmc.link");
+    for (what, rect) in [
+        ("invite eyebrow", eyebrow),
+        ("public address", address),
+        ("copy playit address", copy),
+    ] {
+        assert!(
+            rect.1 < raw_tcp.1,
+            "{what} must precede the raw tunnel controls: {rect:?} vs {raw_tcp:?}"
+        );
+        assert_inside("join invite", what, rect, screen());
+    }
+    assert!(
+        fallback.1 < raw_tcp.1,
+        "the fallback address must precede the raw tunnel controls: {fallback:?} vs {raw_tcp:?}"
+    );
     snapshot(&mut harness, "27-playit-addresses");
 
     let new = ServerConfig::new("new", PathBuf::from("new"));
@@ -2669,7 +2710,8 @@ fn the_bedrock_companion_address_is_shown_with_the_java_address() {
     harness.get_by_label("Test join").click();
     harness.run_steps(2);
     harness.get_by_label("BEDROCK UDP ADDRESS · calm-bedrock.joinmc.link:24566");
-    harness.get_by_label("MINECRAFT JAVA ADDRESS · quiet-forest.joinmc.link");
+    harness.get_by_label("MINECRAFT JAVA ADDRESS");
+    harness.get_by_label("quiet-forest.joinmc.link");
 }
 
 #[test]
@@ -13305,6 +13347,12 @@ fn test_join_two_column_layout_keeps_cards_and_launch_action_in_place() {
         bounds(&harness, "Test join now"),
         screen(),
     );
+    let image = render(&mut harness);
+    let edge = rightmost_card_pixel(&image, 460);
+    assert!(
+        edge as f32 >= WIDTH - 25.0,
+        "the right card must fill the panel at 1280: edge {edge}, window {WIDTH}"
+    );
 
     // The stopped-state action uses the same card head.
     {
@@ -13333,6 +13381,93 @@ fn test_join_two_column_layout_keeps_cards_and_launch_action_in_place() {
     small.get_by_label("Test join").click();
     small.run_steps(2);
     assert_join_two_column_layout(&small);
+    let image = render(&mut small);
+    let edge = rightmost_card_pixel(&image, 460);
+    assert!(
+        edge as f32 >= 1020.0 - 25.0,
+        "the right card must fill the panel at the minimum window: edge {edge}, window 1020"
+    );
+
+    // The widest supported layout must use the panel as well.
+    let mut wide_app = make_app(
+        &egui::Context::default(),
+        vec![server_config("join-two-column", "Two columns", &dir)],
+    );
+    let runtime = wide_app.runtime("join-two-column");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    let mut wide = harness_sized(wide_app, egui::vec2(1440.0, 900.0));
+    wide.get_by_label("Test join").click();
+    wide.run_steps(2);
+    assert_join_two_column_layout(&wide);
+    let image = snapshot_sized(&mut wide, "34-join-wide", 1440, 900);
+    let edge = rightmost_card_pixel(&image, 460);
+    assert!(
+        edge as f32 >= 1440.0 - 25.0,
+        "the right card must fill the panel at 1440: edge {edge}, window 1440"
+    );
+}
+
+fn assert_action_leaves_on_source_change(harness: &mut Harness<'_, App>, label: &str) {
+    assert!(
+        harness.query_by_label(label).is_some(),
+        "{label} must start shown"
+    );
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Client")
+        .click();
+    harness.run_steps(2);
+    let custom = harness
+        .query_by_label("Your client · set it in Crafthost settings")
+        .or_else(|| harness.query_by_label("Your configured client"))
+        .expect("the Client popup must offer a non-launchable custom client");
+    custom.click();
+    harness.run_steps(1);
+    assert!(
+        harness.query_by_label(label).is_none(),
+        "{label} must use this frame's source selection, not the previous frame's"
+    );
+}
+
+#[test]
+fn test_join_launch_action_follows_the_client_selection_in_the_same_frame() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("join-same-frame-action");
+    let mut props = Properties::load(&dir);
+    props.set("server-port", "25565");
+    props.set("online-mode", "false");
+    props.save(&dir).unwrap();
+    fs::write(dir.join("server.jar"), b"test server").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("join-same-frame-action", "Same frame", &dir)],
+    );
+    app.cfg.join_client_path.clear();
+    let runtime = app.runtime("join-same-frame-action");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    app.open_join("join-same-frame-action");
+    let mut running = harness(app);
+    running.run_steps(2);
+    assert_action_leaves_on_source_change(&mut running, "Test join now");
+
+    // A fresh app avoids carrying the first popup's focus into the stopped
+    // case, so both server states prove the same-frame rule independently.
+    let mut stopped_app = make_app(
+        &ctx,
+        vec![server_config("join-same-frame-action", "Same frame", &dir)],
+    );
+    stopped_app.cfg.join_client_path.clear();
+    let runtime = stopped_app.runtime("join-same-frame-action");
+    runtime.shared.lock().status = Status::Stopped;
+    runtime.cache.status = Status::Stopped;
+    stopped_app.open_join("join-same-frame-action");
+    let mut stopped = harness(stopped_app);
+    stopped.run_steps(2);
+    assert_action_leaves_on_source_change(&mut stopped, "Start & test join");
 }
 
 #[test]

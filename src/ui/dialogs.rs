@@ -18,9 +18,9 @@ use crate::theme;
 
 use super::common::card_header;
 
-/// The two-column join body is capped so long tunnel controls stay readable
-/// without stretching either card over its neighbour.
-const JOIN_BODY_MAX_WIDTH: f32 = 940.0;
+/// Height reserved for a card head when its action depends on the body it
+/// heads. The body runs first, then the head paints into this rect.
+const JOIN_HEADER_HEIGHT: f32 = 42.0;
 
 /// A version choice states whether Crafthost must download it. Availability in
 /// a detected third-party launcher is shown too, but it never decides the list.
@@ -749,33 +749,6 @@ impl App {
             .unwrap_or_else(|| "No LAN address detected".to_string());
         let required_java = crate::loader::required_java_for_game(&cfg.version);
         let firewall_java = self.java_for(&cfg, Some(required_java));
-        let can_launch = !pending
-            && !job_running
-            && !client_running
-            && address.is_some()
-            && match source {
-                JoinSource::Crafthost => {
-                    // A version already provisioned stays usable even when the
-                    // catalog cannot be fetched.
-                    !proxy
-                        && (catalog_ready || client_provision::is_ready(&client_root, &version))
-                        && !version.trim().is_empty()
-                        && !online_mode
-                        && client_provision::launchable_version(&version)
-                }
-                JoinSource::Custom => custom_set,
-                JoinSource::Launcher => client.as_ref().is_some_and(|client| {
-                    client
-                        .instances
-                        .iter()
-                        .any(|instance| instance.id == selected_instance)
-                }),
-            };
-        let source_note = match source {
-            JoinSource::Crafthost => "Crafthost test client",
-            JoinSource::Custom => "your client",
-            JoinSource::Launcher => "Prism / MultiMC",
-        };
         let invite_note = if !cfg.tunnel_enabled {
             "off"
         } else {
@@ -805,15 +778,10 @@ impl App {
                 );
         ui.add_space(4.0);
 
-        // Keep the join form at a readable width; the column split then gives
-        // both cards the same width and no card can grow over its neighbour.
-        let body_width = ui.available_width().min(JOIN_BODY_MAX_WIDTH);
-        ui.set_max_width(body_width);
-        let column_width = ((body_width - ui.spacing().item_spacing.x * 3.0) / 2.0).max(260.0);
+        let column_width = join_column_width(ui);
         ui.columns(2, |cols| {
             {
                 let ui = &mut cols[0];
-                ui.set_max_width(column_width);
                 join_card(
                     ui,
                     column_width,
@@ -956,7 +924,6 @@ impl App {
             }
             {
                 let ui = &mut cols[1];
-                ui.set_max_width(column_width);
                 join_card(ui, column_width, "Invite friends", invite_note, |_| {}, |ui| {
                     ui.checkbox(&mut tunnel_toggle, "Invite friends without port forwarding");
                     if tunnel_toggle {
@@ -972,6 +939,21 @@ impl App {
                                 "Pinggy quick tunnel — 60 minutes",
                             );
                         });
+                        let invite_info = JoinInviteAddress {
+                            provider: tunnel_provider,
+                            playit: playit_server.as_ref(),
+                            tunnel_address: tunnel_address.as_deref(),
+                            status,
+                            java_server,
+                            playit_tunnel,
+                        };
+                        join_invite_address(
+                            ui,
+                            &invite_info,
+                            &mut copy_tunnel,
+                            &mut copy_playit_fallback,
+                            &mut copy_playit_bedrock,
+                        );
                         match tunnel_provider {
                             crate::model::TunnelProvider::Playit => {
                                 if !playit_linked || !playit_installed {
@@ -1189,91 +1171,6 @@ impl App {
                                 } else {
                                     tunnel_fallback = false;
                                 }
-                                if let Some(server) = &playit_server {
-                                    if let Some(primary) = &server.primary {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} · {}",
-                                                    if java_server && !raw_tcp && !raw_udp {
-                                                        "MINECRAFT JAVA ADDRESS"
-                                                    } else if raw_udp {
-                                                        "PLAYIT UDP ADDRESS"
-                                                    } else {
-                                                        "PLAYIT ADDRESS"
-                                                    },
-                                                    primary.address
-                                                ))
-                                                .monospace()
-                                                .size(12.5)
-                                                .strong()
-                                                .color(theme::ACCENT),
-                                            );
-                                            if theme::ghost_button(ui, "Copy playit address").clicked() {
-                                                copy_tunnel = true;
-                                            }
-                                        });
-                                    }
-                                    if let Some(fallback) = &server.fallback {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "FALLBACK ADDRESS · {}",
-                                                    fallback.address
-                                                ))
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(theme::TEXT),
-                                            );
-                                            if theme::ghost_button(ui, "Copy fallback address").clicked() {
-                                                copy_playit_fallback = true;
-                                            }
-                                        });
-                                    }
-                                    if let Some(bedrock) = &server.bedrock {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "BEDROCK UDP ADDRESS · {}",
-                                                    bedrock.address
-                                                ))
-                                                .monospace()
-                                                .size(11.5)
-                                                .strong()
-                                                .color(theme::ACCENT),
-                                            );
-                                            if theme::ghost_button(ui, "Copy Bedrock address").clicked() {
-                                                copy_playit_bedrock = true;
-                                            }
-                                        });
-                                    }
-                                    if let Some(warning) = &server.warning {
-                                        ui.label(RichText::new(warning).size(9.8).color(theme::AMBER));
-                                        if playit_bedrock
-                                            && warning.contains("Bedrock UDP tunnel")
-                                            && theme::ghost_button(ui, "Turn off Bedrock companion").clicked()
-                                        {
-                                            playit_bedrock = false;
-                                        }
-                                    }
-                                } else if status.is_active() {
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.label(
-                                            RichText::new(
-                                                "playit.gg is creating the tunnel and waiting for an address…",
-                                            )
-                                            .size(10.5)
-                                            .color(theme::MUTED),
-                                        );
-                                    });
-                                } else {
-                                    ui.label(
-                                        RichText::new("The playit.gg address appears when the server starts.")
-                                            .size(10.5)
-                                            .color(theme::MUTED),
-                                    );
-                                }
                             }
                             crate::model::TunnelProvider::Pinggy => {
                                 ui.label(
@@ -1292,35 +1189,6 @@ impl App {
                                                 .size(10.0)
                                                 .color(theme::AMBER),
                                             );
-                                }
-                                if let Some(public) = &tunnel_address {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format!("PINGGY ADDRESS · {public}"))
-                                                .monospace()
-                                                .size(12.5)
-                                                .strong()
-                                                .color(theme::ACCENT),
-                                        );
-                                        if theme::ghost_button(ui, "Copy Pinggy address").clicked() {
-                                            copy_tunnel = true;
-                                        }
-                                    });
-                                } else if status.is_active() {
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.label(
-                                            RichText::new("Connecting the 60-minute Pinggy tunnel…")
-                                                .size(10.5)
-                                                .color(theme::MUTED),
-                                        );
-                                    });
-                                } else {
-                                    ui.label(
-                                        RichText::new("The Pinggy address appears when the server starts.")
-                                            .size(10.5)
-                                            .color(theme::MUTED),
-                                    );
                                 }
                             }
                         }
@@ -1382,10 +1250,15 @@ impl App {
                         }
                         if let Some(warning) = playit_server.as_ref().and_then(|s| s.warning.as_ref()) {
                             ui.label(RichText::new(warning).size(10.0).color(theme::AMBER));
+                            if playit_bedrock
+                                && warning.contains("Bedrock UDP tunnel")
+                                && theme::ghost_button(ui, "Turn off Bedrock companion").clicked()
+                            {
+                                playit_bedrock = false;
+                            }
                         }
                     }
                 });
-                ui.set_max_width(column_width);
                 join_card(
                     ui,
                     column_width,
@@ -1433,27 +1306,10 @@ impl App {
             }
             {
                 let ui = &mut cols[0];
-                ui.set_max_width(column_width);
-                let head_status = status;
-                let head_can_launch = can_launch;
-                let head_source = source;
-                let head_online_mode = online_mode;
-                join_card(
+                join_card_deferred(
                     ui,
                     column_width,
                     "Test client",
-                    source_note,
-                    |ui| {
-                        join_launch_action(
-                            ui,
-                            head_status,
-                            head_can_launch,
-                            head_source,
-                            head_online_mode,
-                            &mut launch,
-                            &mut start_and_join,
-                        )
-                    },
                     |ui| {
                     // The card now sits in one column, so the pickers take the column
                     // width instead of a width that would overlap the other column.
@@ -1894,7 +1750,39 @@ impl App {
                         });
                     }
 
-                });
+                    let action_client = clients.get(selected_client);
+                    let can_launch = join_can_launch(
+                        pending,
+                        job_running,
+                        client_running,
+                        address.is_some(),
+                        source,
+                        &version,
+                        &selected_instance,
+                        action_client,
+                        proxy,
+                        catalog_ready,
+                        &client_root,
+                        custom_set,
+                        online_mode,
+                    );
+                    let source_note = match source {
+                        JoinSource::Crafthost => "Crafthost test client",
+                        JoinSource::Custom => "your client",
+                        JoinSource::Launcher => "Prism / MultiMC",
+                    };
+                    (
+                        source_note.to_string(),
+                        JoinLaunchState {
+                            status,
+                            source,
+                            online_mode,
+                            can_launch,
+                        },
+                    )
+                },
+                |ui, state| join_launch_action(ui, state, &mut launch, &mut start_and_join),
+            );
             }
         });
 
@@ -4051,6 +3939,208 @@ impl App {
     }
 }
 
+struct JoinInviteAddress<'a> {
+    provider: crate::model::TunnelProvider,
+    playit: Option<&'a playit::ServerTunnels>,
+    tunnel_address: Option<&'a str>,
+    status: Status,
+    java_server: bool,
+    playit_tunnel: crate::model::PlayitTunnel,
+}
+
+fn join_public_box(
+    ui: &mut egui::Ui,
+    eyebrow: &str,
+    address: &str,
+    copy_label: &str,
+    copy: &mut bool,
+) {
+    theme::inset().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new(eyebrow)
+                .size(10.0)
+                .strong()
+                .color(theme::MUTED),
+        );
+        ui.label(
+            RichText::new(address)
+                .monospace()
+                .size(17.0)
+                .strong()
+                .color(theme::ACCENT),
+        );
+        ui.horizontal(|ui| {
+            if theme::ghost_button(ui, copy_label).clicked() {
+                *copy = true;
+            }
+        });
+    });
+}
+
+fn join_public_row(ui: &mut egui::Ui, label: String, copy_label: &str, copy: &mut bool) {
+    ui.label(
+        RichText::new(label)
+            .monospace()
+            .size(11.5)
+            .color(theme::TEXT),
+    );
+    ui.horizontal(|ui| {
+        if theme::ghost_button(ui, copy_label).clicked() {
+            *copy = true;
+        }
+    });
+}
+
+/// The invite address is the primary content, so it comes before the raw
+/// tunnel controls. The provider radios stay above it, as in the mockup.
+fn join_invite_address(
+    ui: &mut egui::Ui,
+    info: &JoinInviteAddress<'_>,
+    copy_primary: &mut bool,
+    copy_fallback: &mut bool,
+    copy_bedrock: &mut bool,
+) {
+    match info.provider {
+        crate::model::TunnelProvider::Playit => {
+            let raw_tcp = info.playit_tunnel == crate::model::PlayitTunnel::RawTcp;
+            let raw_udp = info.playit_tunnel == crate::model::PlayitTunnel::RawUdp;
+            if let Some(primary) = info.playit.and_then(|server| server.primary.as_ref()) {
+                let eyebrow = if info.java_server && !raw_tcp && !raw_udp {
+                    "MINECRAFT JAVA ADDRESS"
+                } else if raw_udp {
+                    "PLAYIT UDP ADDRESS"
+                } else {
+                    "PLAYIT ADDRESS"
+                };
+                join_public_box(
+                    ui,
+                    eyebrow,
+                    &primary.address,
+                    "Copy playit address",
+                    copy_primary,
+                );
+                if let Some(fallback) = info.playit.and_then(|server| server.fallback.as_ref()) {
+                    join_public_row(
+                        ui,
+                        format!("FALLBACK ADDRESS · {}", fallback.address),
+                        "Copy fallback address",
+                        copy_fallback,
+                    );
+                }
+                if let Some(bedrock) = info.playit.and_then(|server| server.bedrock.as_ref()) {
+                    join_public_row(
+                        ui,
+                        format!("BEDROCK UDP ADDRESS · {}", bedrock.address),
+                        "Copy Bedrock address",
+                        copy_bedrock,
+                    );
+                }
+            } else if info.status.is_active() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(
+                            "playit.gg is creating the tunnel and waiting for an address…",
+                        )
+                        .size(10.5)
+                        .color(theme::MUTED),
+                    );
+                });
+            } else {
+                ui.label(
+                    RichText::new("The playit.gg address appears when the server starts.")
+                        .size(10.5)
+                        .color(theme::MUTED),
+                );
+            }
+        }
+        crate::model::TunnelProvider::Pinggy => {
+            if let Some(public) = info.tunnel_address {
+                join_public_box(
+                    ui,
+                    "PINGGY ADDRESS",
+                    public,
+                    "Copy Pinggy address",
+                    copy_primary,
+                );
+            } else if info.status.is_active() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("Connecting the 60-minute Pinggy tunnel…")
+                            .size(10.5)
+                            .color(theme::MUTED),
+                    );
+                });
+            } else {
+                ui.label(
+                    RichText::new("The Pinggy address appears when the server starts.")
+                        .size(10.5)
+                        .color(theme::MUTED),
+                );
+            }
+        }
+    }
+}
+
+/// The join body owns one column split. Every card uses this width, so the
+/// columns fill the panel without a cap or per-call maximum-width calls.
+fn join_column_width(ui: &egui::Ui) -> f32 {
+    let gap = ui.spacing().item_spacing.x;
+    ((ui.available_width() - gap) / 2.0).max(260.0)
+}
+
+fn join_card_content_width(width: f32) -> f32 {
+    (width - f32::from(theme::CARD_MARGIN) * 2.0).max(120.0)
+}
+
+#[derive(Clone, Copy)]
+struct JoinLaunchState {
+    status: Status,
+    source: JoinSource,
+    online_mode: bool,
+    can_launch: bool,
+}
+
+fn join_can_launch(
+    pending: bool,
+    job_running: bool,
+    client_running: bool,
+    address_available: bool,
+    source: JoinSource,
+    version: &str,
+    selected_instance: &str,
+    client: Option<&join::Client>,
+    proxy: bool,
+    catalog_ready: bool,
+    client_root: &Path,
+    custom_set: bool,
+    online_mode: bool,
+) -> bool {
+    if pending || job_running || client_running || !address_available {
+        return false;
+    }
+    match source {
+        JoinSource::Crafthost => {
+            // A version already provisioned stays usable even when the catalog
+            // cannot be fetched.
+            !proxy
+                && (catalog_ready || client_provision::is_ready(client_root, version))
+                && !version.trim().is_empty()
+                && !online_mode
+                && client_provision::launchable_version(version)
+        }
+        JoinSource::Custom => custom_set,
+        JoinSource::Launcher => client.is_some_and(|client| {
+            client
+                .instances
+                .iter()
+                .any(|instance| instance.id == selected_instance)
+        }),
+    }
+}
+
 /// One card in the Test join tab. Settings and the app settings use the same
 /// header; the body stays with the caller so no join control is copied.
 fn join_card(
@@ -4061,10 +4151,7 @@ fn join_card(
     buttons: impl FnOnce(&mut egui::Ui),
     body: impl FnOnce(&mut egui::Ui),
 ) {
-    // The caller passes the outer card width; the frame adds an inner margin
-    // on each side, and sizing the inner UI to the outer width would make
-    // adjacent cards overlap.
-    let content_width = (width - f32::from(theme::CARD_MARGIN) * 2.0).max(120.0);
+    let content_width = join_card_content_width(width);
     theme::card().show(ui, |ui| {
         ui.set_width(content_width);
         ui.set_max_width(content_width);
@@ -4074,39 +4161,69 @@ fn join_card(
     ui.add_space(10.0);
 }
 
+/// The Test client head action depends on the pickers in the body. Reserve
+/// the head space, run the body, then paint the head with the state the body
+/// returned. The action therefore uses this frame's selection, not the last
+/// frame's, and cannot be clicked with stale enablement.
+fn join_card_deferred<Head>(
+    ui: &mut egui::Ui,
+    width: f32,
+    title: &str,
+    body: impl FnOnce(&mut egui::Ui) -> (String, Head),
+    head: impl FnOnce(&mut egui::Ui, Head),
+) {
+    let content_width = join_card_content_width(width);
+    theme::card().show(ui, |ui| {
+        ui.set_width(content_width);
+        ui.set_max_width(content_width);
+        let (header_rect, _) = ui.allocate_exact_size(
+            egui::vec2(content_width, JOIN_HEADER_HEIGHT),
+            egui::Sense::hover(),
+        );
+        let (note, head_state) = body(ui);
+        let mut head_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(header_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        card_header(&mut head_ui, title, &note, |ui| head(ui, head_state));
+    });
+    ui.add_space(10.0);
+}
+
 /// The launch action lives in the Test client card head, as in the approved
 /// layout. Keeping the state rules here means the button and its status labels
 /// cannot drift from the launch path.
 fn join_launch_action(
     ui: &mut egui::Ui,
-    status: Status,
-    can_launch: bool,
-    source: JoinSource,
-    online_mode: bool,
+    state: JoinLaunchState,
     launch: &mut bool,
     start_and_join: &mut bool,
 ) {
-    if status == Status::Running && can_launch {
+    if state.status == Status::Running && state.can_launch {
         if theme::ghost_button(ui, "Test join now").clicked() {
             *launch = true;
         }
-    } else if status == Status::Stopped && can_launch {
+    } else if state.status == Status::Stopped && state.can_launch {
         if theme::primary_button(ui, "Start & test join").clicked() {
             *start_and_join = true;
         }
-    } else if status == Status::Starting && can_launch {
+    } else if state.status == Status::Starting && state.can_launch {
         ui.label(
             RichText::new("Server is starting…")
                 .size(11.5)
                 .color(theme::AMBER),
         );
-    } else if status == Status::Stopping {
+    } else if state.status == Status::Stopping {
         ui.label(
             RichText::new("Wait for the server to stop.")
                 .size(11.5)
                 .color(theme::MUTED),
         );
-    } else if status == Status::Running && source == JoinSource::Crafthost && online_mode {
+    } else if state.status == Status::Running
+        && state.source == JoinSource::Crafthost
+        && state.online_mode
+    {
         ui.label(
             RichText::new("Account required for this server")
                 .size(11.0)
