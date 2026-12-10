@@ -1,0 +1,714 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Crafthost — UI mockup</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 3 28 9.5v13L16 29 4 22.5v-13Z' fill='%232f6fe4' stroke='%237fb0ff' stroke-width='1.4'/%3E%3Cpath d='M4 9.5 16 16l12-6.5M16 16v13' fill='none' stroke='%23b9d4ff' stroke-width='1.2'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<svg class="sprite" aria-hidden="true" width="0" height="0">
+  <symbol id="i-logo" viewBox="0 0 32 32">
+    <path d="M16 3.2 27.6 9.4v12.4L16 28 4.4 21.8V9.4Z" fill="#132a52" stroke="#5f9bff" stroke-width="1.3"/>
+    <path d="M4.8 9.6 16 15.8l11.2-6.2M16 15.8v11.8" fill="none" stroke="#77acff" stroke-width="1.1" opacity=".9"/>
+    <path d="m16 3.6 11.2 6-11.2 6.2L4.8 9.6Z" fill="#2f6fe4" opacity=".55"/>
+  </symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.4"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.4"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.4"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.4"/></symbol>
+  <symbol id="i-console" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.4"/><path d="m7 9 3 3-3 3M12.5 15H17"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19.5c0-3 2.5-5 5.5-5s5.5 2 5.5 5M16 5.4a3 3 0 0 1 0 5.8M17.5 14.8c1.8.5 3 2 3 4.2"/></symbol>
+  <symbol id="i-puzzle" viewBox="0 0 24 24"><path d="M9.5 4.5h5v3a2 2 0 1 0 4 0h1v5h-3a2 2 0 1 0 0 4h3v3.5h-5v-3a2 2 0 1 0-4 0v3H4.5v-5h3a2 2 0 1 0 0-4h-3v-5h5v-3a2 2 0 1 1 0 0Z"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2Z"/></symbol>
+  <symbol id="i-archive" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="5" rx="1.4"/><path d="M5 9.5v8a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-8M10 13.5h4"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.6v12.8L19 12Z"/></symbol>
+  <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3.5v4M15 3.5v4M7 7.5h10v4a5 5 0 0 1-10 0ZM12 16.5v4"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9 7V4.5h6V7M6.5 7l1 12.5h9L17.5 7M10 11v5M14 11v5"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3.5v11M7.5 10.5 12 15l4.5-4.5M4 18.5v1a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-1"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3.5h7l5 5v12H6Z"/><path d="M13 3.5v5h5"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3.5 19 6v5.5c0 4.3-2.8 7.4-7 9-4.2-1.6-7-4.7-7-9V6Z"/></symbol>
+</svg>
+
+<div class="app">
+  <header class="titlebar">
+    <a class="brand" href="#/servers" aria-label="Crafthost — all servers">
+      <svg class="logo-cube" viewBox="0 0 32 32" aria-hidden="true"><use href="#i-logo"/></svg>
+      <span class="brand-name">Crafthost</span>
+      <span class="brand-sub">Minecraft server manager</span>
+    </a>
+    <div class="titlebar-actions">
+      <button class="top-link" id="openAppSettings" type="button">Crafthost settings</button>
+      <span class="chip chip-blue" title="Java used by the selected server">Java 21</span>
+      <button class="chip chip-muted chip-button" id="runtimesChip" type="button" title="Show the Java runtimes on this PC">3 runtimes</button>
+      <div class="win-controls" aria-hidden="true"><span>–</span><span>▢</span><span class="close">×</span></div>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="nav-home" href="#/servers" data-nav="home">
+        <svg class="icon" aria-hidden="true"><use href="#i-grid"/></svg>
+        <span>All servers</span>
+        <span class="nav-count">1</span>
+      </a>
+
+      <div class="side-label"><span>Servers</span><span class="side-count">1</span></div>
+      <nav class="server-nav" aria-label="Servers">
+        <a class="server-tab" href="#/server/console">
+          <span class="dot online" aria-hidden="true"></span>
+          <span class="server-tab-text"><strong>Valekuriel</strong><small>Paper · 1.21.11</small></span>
+          <span class="server-tab-count" title="3 players online">3</span>
+        </a>
+      </nav>
+      <div class="side-empty">No servers yet.<br>Create one below.</div>
+
+      <div class="side-spacer"></div>
+      <button class="btn btn-primary btn-block" id="newServerButton" type="button">+ New server</button>
+      <button class="btn btn-ghost btn-block" id="importButton" type="button">Import existing folder</button>
+      <div class="mock-note">
+        <span>Mockup</span>
+        <a href="#/empty">Preview empty state</a>
+      </div>
+    </aside>
+
+    <main class="stage" id="stage">
+
+      <!-- ============================ SERVERS ============================ -->
+      <section class="screen servers-screen" id="screen-servers">
+        <div class="page-head">
+          <div>
+            <p class="eyebrow">Your library</p>
+            <h1>Servers</h1>
+            <p class="lead">One server on this computer. Open it to see the console, players, files and backups.</p>
+          </div>
+          <div class="page-actions">
+            <button class="btn btn-primary" type="button" data-open-new>+ New server</button>
+          </div>
+        </div>
+
+        <article class="library-card">
+          <div class="library-thumb">
+            <img src="assets/hero.jpg" alt="Voxel castle under a blue aurora">
+            <span class="library-status"><i></i>Online</span>
+          </div>
+          <div class="library-body">
+            <div class="chip-row">
+              <span class="chip chip-blue">Paper</span>
+              <span class="chip">Minecraft 1.21.11</span>
+              <span class="chip chip-muted">port 25565</span>
+            </div>
+            <h2>Valekuriel</h2>
+            <p class="path">C:\Users\Public\Documents\Crafthost servers\valekuriel</p>
+            <div class="library-stats">
+              <div><span>Players</span><strong>3 / 20</strong></div>
+              <div><span>Uptime</span><strong>7m</strong></div>
+              <div><span>Memory</span><strong>4096 MB</strong></div>
+              <div><span>Java</span><strong>21</strong></div>
+            </div>
+            <div class="library-actions">
+              <button class="btn btn-primary" type="button" data-open-server>
+                <svg class="icon" aria-hidden="true"><use href="#i-play"/></svg> Play
+              </button>
+              <button class="btn btn-ghost" type="button" data-mock="The desktop app sends a graceful stop command and waits for the server to exit.">Stop</button>
+              <span class="muted tiny">Play opens the live console.</span>
+            </div>
+          </div>
+        </article>
+
+        <button class="new-server-tile" type="button" data-open-new>
+          <span class="plus-orb"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></span>
+          <span class="new-server-tile-text">
+            <strong>New server</strong>
+            <small>Vanilla, Paper, Fabric, Forge and more. Crafthost downloads and verifies the jar.</small>
+          </span>
+          <span class="tile-arrow"><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></span>
+        </button>
+      </section>
+
+      <!-- ============================= EMPTY ============================= -->
+      <section class="screen empty-screen" id="screen-empty">
+        <div class="empty-wrap">
+          <div class="empty-glyph"><svg viewBox="0 0 32 32" aria-hidden="true"><use href="#i-logo"/></svg></div>
+          <p class="eyebrow">Crafthost</p>
+          <h1>No servers yet</h1>
+          <p class="empty-copy">Create a server with one click, or add an existing server folder.<br>Crafthost downloads the vanilla jar, keeps the console live and backs up your worlds.</p>
+          <div class="empty-actions">
+            <button class="btn btn-primary btn-lg" type="button" data-open-new>Create a server</button>
+            <button class="btn btn-ghost btn-lg" type="button" data-mock="The desktop app opens a folder picker and detects the server jar inside.">Import folder</button>
+          </div>
+          <p class="empty-note">Mockup preview · <a href="#/servers">back to the server list</a></p>
+        </div>
+      </section>
+
+      <!-- ============================= SERVER ============================ -->
+      <section class="screen server-screen" id="screen-server">
+        <div class="hero">
+          <img class="hero-img" src="assets/hero.jpg" alt="Voxel castle under a blue aurora">
+          <div class="hero-overlay"></div>
+          <div class="hero-top">
+            <a class="crumbs" href="#/servers"><svg class="icon" aria-hidden="true"><use href="#i-grid"/></svg>Servers<span>/</span><b>Valekuriel</b></a>
+            <span class="hero-world">WORLD · world</span>
+          </div>
+          <div class="hero-content">
+            <div class="hero-name">
+              <div class="hero-title-row">
+                <h1>Valekuriel</h1>
+                <span class="status-pill"><i></i>Online</span>
+              </div>
+              <p class="hero-path">C:\Users\Public\Documents\Crafthost servers\valekuriel</p>
+              <div class="hero-meta">
+                <span class="chip chip-glass">Paper 1.21.11</span>
+                <span class="chip chip-glass">port 25565</span>
+                <span class="chip chip-glass">Java 21</span>
+                <button class="public-address" type="button" data-copy="quiet-forest.joinmc.link" title="Copy the public address">
+                  <span>PUBLIC</span> quiet-forest.joinmc.link
+                  <svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="hero-actions">
+              <button class="btn btn-danger-ghost" type="button" data-mock="Kill ends the Java process at once. The desktop app waits until nothing is left running.">Kill</button>
+              <button class="btn btn-glass" type="button" data-mock="The desktop app stops the server, waits six seconds, then starts it again.">Restart</button>
+              <button class="btn btn-primary" type="button" data-mock="The desktop app sends a graceful stop command and waits for the server to exit.">Stop</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="overview">
+          <div class="stat"><span>Uptime</span><strong>7m</strong></div>
+          <div class="stat"><span>Online</span><strong>3</strong></div>
+          <div class="stat"><span>Memory</span><strong>4096 MB</strong></div>
+          <div class="stat"><span>Jar</span><strong class="ok">ready</strong></div>
+          <div class="overview-actions">
+            <button class="btn btn-quiet btn-sm" type="button" data-open-join><svg class="icon" aria-hidden="true"><use href="#i-plug"/></svg>Test join</button>
+            <button class="btn btn-quiet btn-sm" type="button" data-mock="The desktop app opens this server folder in Explorer.">Open folder</button>
+          </div>
+        </div>
+
+        <nav class="tabs" aria-label="Server sections">
+          <button class="tab" type="button" data-tab="console"><svg class="icon" aria-hidden="true"><use href="#i-console"/></svg><strong>Console</strong><small>Live output</small></button>
+          <button class="tab" type="button" data-tab="players"><svg class="icon" aria-hidden="true"><use href="#i-users"/></svg><strong>Players</strong><small>Whitelist &amp; ops</small></button>
+          <button class="tab" type="button" data-tab="mods"><svg class="icon" aria-hidden="true"><use href="#i-puzzle"/></svg><strong>Mods &amp; Plugins</strong><small>Search &amp; install</small></button>
+          <button class="tab" type="button" data-tab="files"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><strong>Files</strong><small>Browse &amp; edit</small></button>
+          <button class="tab" type="button" data-tab="backups"><svg class="icon" aria-hidden="true"><use href="#i-archive"/></svg><strong>Backups</strong><small>World archives</small></button>
+          <button class="tab" type="button" data-tab="settings"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg><strong>Settings</strong><small>Runtime &amp; config</small></button>
+          <button class="tab" type="button" data-tab="join"><svg class="icon" aria-hidden="true"><use href="#i-plug"/></svg><strong>Test join</strong><small>Ping &amp; launch</small></button>
+        </nav>
+
+        <div class="panels">
+
+          <!-- Console -->
+          <section class="panel" data-panel="console" aria-label="Console">
+            <div class="panel-head">
+              <div class="title-line"><h2>Live console</h2><span class="muted tiny" id="consoleLineCount">16 lines</span></div>
+              <div class="inline-tools">
+                <label class="switch-line"><input type="checkbox" class="sr-only" checked><span class="switch"></span><span>Follow output</span></label>
+                <button class="btn btn-quiet btn-sm" type="button" data-mock="The desktop app appends the last 1,000 lines of logs/latest.log.">Load latest.log</button>
+                <button class="btn btn-quiet btn-sm" type="button" data-copy-console>Copy</button>
+                <button class="btn btn-quiet btn-sm" type="button" id="clearConsole">Clear</button>
+              </div>
+            </div>
+            <div class="console" id="consoleLog" role="log">
+              <div class="log"><span class="time">12:04:11</span><span class="lvl system">SYSTEM</span><span class="msg">Launching "Valekuriel" ...</span></div>
+              <div class="log"><span class="time">12:04:12</span><span class="lvl info">INFO</span><span class="msg">Starting minecraft server version 1.21.11</span></div>
+              <div class="log"><span class="time">12:04:12</span><span class="lvl info">INFO</span><span class="msg">Loading properties</span></div>
+              <div class="log"><span class="time">12:04:13</span><span class="lvl info">INFO</span><span class="msg">Default game type: SURVIVAL</span></div>
+              <div class="log"><span class="time">12:04:13</span><span class="lvl info">INFO</span><span class="msg">Preparing level "world"</span></div>
+              <div class="log"><span class="time">12:04:17</span><span class="lvl info">INFO</span><span class="msg">Preparing spawn area: 97%</span></div>
+              <div class="log"><span class="time">12:04:19</span><span class="lvl info">INFO</span><span class="msg">Done (6.412s)! For help, type "help"</span></div>
+              <div class="log"><span class="time">12:05:01</span><span class="lvl info">INFO</span><span class="msg">PlayerOne joined the game</span></div>
+              <div class="log"><span class="time">12:05:12</span><span class="lvl info">INFO</span><span class="msg">&lt;PlayerOne&gt; this castle took way too long</span></div>
+              <div class="log"><span class="time">12:07:02</span><span class="lvl info">INFO</span><span class="msg">EnderFox joined the game</span></div>
+              <div class="log"><span class="time">12:07:08</span><span class="lvl info">INFO</span><span class="msg">&lt;EnderFox&gt; worth it</span></div>
+              <div class="log"><span class="time">12:08:10</span><span class="lvl info">INFO</span><span class="msg">Saving the game (fsync)</span></div>
+              <div class="log"><span class="time">12:08:14</span><span class="lvl info">INFO</span><span class="msg">Saved the game</span></div>
+              <div class="log"><span class="time">12:09:40</span><span class="lvl warn">WARN</span><span class="msg">Can't keep up! Is the server overloaded? Running 2034ms behind</span></div>
+              <div class="log"><span class="time">12:11:09</span><span class="lvl cmd">CMD</span><span class="msg">&gt; say Server restart in 10 minutes</span></div>
+              <div class="log"><span class="time">12:11:09</span><span class="lvl info">INFO</span><span class="msg">[Server] Server restart in 10 minutes</span></div>
+            </div>
+            <div class="command-row">
+              <span class="prompt">›</span>
+              <input id="consoleInput" type="text" autocomplete="off" placeholder="Command, e.g. say hello · list · op PlayerOne" aria-label="Server command">
+              <button class="btn btn-primary" id="consoleSend" type="button">Send</button>
+            </div>
+            <div class="quick-row">
+              <span>Quick:</span>
+              <button type="button" data-command="list">list</button>
+              <button type="button" data-command="save-all">save-all</button>
+              <button type="button" data-command="time set day">time set day</button>
+            </div>
+          </section>
+
+          <!-- Players -->
+          <section class="panel" data-panel="players" aria-label="Players">
+            <div class="panel-head">
+              <div class="title-line"><h2>Online players</h2><span class="chip chip-green">3 online</span><span class="chip chip-muted">server running</span></div>
+              <button class="btn btn-quiet btn-sm" type="button" data-mock="The desktop app sends the list command and reads the server reply.">Refresh</button>
+            </div>
+            <div class="table-card players-table-card">
+              <table class="data-table">
+                <thead><tr><th>Player</th><th>Joined</th><th class="right">Actions</th></tr></thead>
+                <tbody>
+                  <tr><td class="player-cell"><span class="avatar a1">P</span>PlayerOne</td><td class="muted">12:05</td><td class="right"><button class="row-action" type="button" data-mock="The desktop app sends: op PlayerOne">Op</button><button class="row-action danger" type="button" data-mock="The desktop app sends: kick PlayerOne">Kick</button></td></tr>
+                  <tr><td class="player-cell"><span class="avatar a2">E</span>EnderFox</td><td class="muted">12:07</td><td class="right"><button class="row-action" type="button" data-mock="The desktop app sends: op EnderFox">Op</button><button class="row-action danger" type="button" data-mock="The desktop app sends: kick EnderFox">Kick</button></td></tr>
+                  <tr><td class="player-cell"><span class="avatar a3">B</span>BlockMiner</td><td class="muted">12:10</td><td class="right"><button class="row-action" type="button" data-mock="The desktop app sends: op BlockMiner">Op</button><button class="row-action danger" type="button" data-mock="The desktop app sends: kick BlockMiner">Kick</button></td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="two-col">
+              <section class="card">
+                <div class="card-head"><h3>Whitelisted <span class="chip chip-blue">4</span></h3><span class="muted tiny">on the server's whitelist</span></div>
+                <ul class="whitelist">
+                  <li><span><b>PlayerOne</b><small>offline UUID</small></span><span class="row-buttons"><button class="row-action" type="button" data-mock="The desktop app sends: op PlayerOne">OP</button><button class="row-action danger" type="button" data-mock="The desktop app writes whitelist.json without this name and reloads it.">Remove</button></span></li>
+                  <li><span><b>EnderFox</b><small>offline UUID</small></span><span class="row-buttons"><button class="row-action" type="button" data-mock="The desktop app sends: op EnderFox">OP</button><button class="row-action danger" type="button" data-mock="The desktop app writes whitelist.json without this name and reloads it.">Remove</button></span></li>
+                  <li><span><b>BlockMiner</b><small>offline UUID</small></span><span class="row-buttons"><button class="row-action" type="button" data-mock="The desktop app sends: op BlockMiner">OP</button><button class="row-action danger" type="button" data-mock="The desktop app writes whitelist.json without this name and reloads it.">Remove</button></span></li>
+                  <li><span><b>BuilderBee</b><small>offline UUID</small></span><span class="row-buttons"><button class="row-action" type="button" data-mock="The desktop app sends: op BuilderBee">OP</button><button class="row-action danger" type="button" data-mock="The desktop app writes whitelist.json without this name and reloads it.">Remove</button></span></li>
+                </ul>
+              </section>
+
+              <section class="card">
+                <div class="card-head"><h3>Refused joins <span class="chip chip-amber">1</span></h3><span class="muted tiny">not on the server</span></div>
+                <div class="refused-row">
+                  <div class="refused-main">
+                    <b>LateJoiner</b>
+                    <small>You are not white-listed on this server!</small>
+                  </div>
+                  <div class="refused-meta"><span>12:02</span><span>2 attempts</span></div>
+                  <div class="row-buttons">
+                    <button class="btn btn-primary btn-xs" type="button" data-mock="Offline mode: the desktop app writes the offline UUID to whitelist.json, then sends whitelist reload.">Whitelist</button>
+                    <button class="row-action" type="button" data-mock="The desktop app sends: op LateJoiner">OP</button>
+                  </div>
+                </div>
+                <p class="hint">The server's own whitelist refused these joins. Nothing is whitelisted automatically. Whitelisting here adds only that name; it never turns the whitelist on.</p>
+              </section>
+            </div>
+
+            <section class="card moderation">
+              <div class="card-head"><h3>Player moderation</h3><span class="muted tiny">Whitelist add also works for offline-mode names.</span></div>
+              <div class="moderation-row">
+                <input type="text" value="PlayerOne" aria-label="Player name" placeholder="Player name">
+                <button class="btn btn-soft btn-sm" type="button" data-mock="Offline mode: adds the offline UUID to whitelist.json and sends whitelist reload. Online mode still checks Mojang first.">Whitelist add</button>
+                <button class="btn btn-soft btn-sm" type="button" data-mock="The desktop app sends: whitelist remove PlayerOne">Whitelist remove</button>
+                <button class="btn btn-soft btn-sm" type="button" data-mock="The desktop app sends: op PlayerOne">Make op</button>
+                <button class="btn btn-soft btn-sm" type="button" data-mock="The desktop app sends: deop PlayerOne">Remove op</button>
+                <button class="btn btn-danger-ghost btn-sm" type="button" data-mock="The desktop app sends: ban PlayerOne">Ban</button>
+                <button class="btn btn-soft btn-sm" type="button" data-mock="The desktop app sends: pardon PlayerOne">Pardon</button>
+              </div>
+              <p class="hint">The online list above is read from the server log. In offline mode, Whitelist add writes the offline UUID to whitelist.json and reloads it; the other actions are sent to the running server.</p>
+            </section>
+          </section>
+
+          <!-- Mods & Plugins -->
+          <section class="panel" data-panel="mods" aria-label="Mods and plugins">
+            <div class="panel-head">
+              <div>
+                <div class="title-line"><h2>Mods &amp; Plugins</h2><span class="chip chip-muted">Minecraft 1.21.11</span><span class="chip chip-muted">Paper</span><span class="chip chip-muted">plugins/</span></div>
+                <p class="hint">Search plugins that match this server, then install the file Crafthost chooses.</p>
+              </div>
+              <span class="chip chip-amber">server running</span>
+            </div>
+            <div class="mods-grid">
+              <section class="card mods-browse">
+                <div class="segmented" role="tablist" aria-label="Catalog provider">
+                  <button class="is-active" type="button" role="tab" aria-selected="true">Modrinth</button>
+                  <button type="button" role="tab" aria-selected="false" data-mock="CurseForge needs your own free API key. Search and install are not available in this build yet.">CurseForge</button>
+                </div>
+                <div class="search-row">
+                  <div class="search-field"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input id="modSearch" type="search" autocomplete="off" placeholder="Filter installed plugins, or search Modrinth by name" aria-label="Filter mods and plugins"></div>
+                  <button class="btn btn-primary btn-sm" type="button" data-mock="The desktop app searches Modrinth for this server's version and loader.">Search Modrinth</button>
+                </div>
+                <div class="filter-row">
+                  <label>Minecraft version<select disabled><option>1.21.11</option></select></label>
+                  <label>Loader<select disabled><option>Paper</option></select></label>
+                  <span class="lock-note"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>Set by this server</span>
+                </div>
+                <p class="eyebrow results-label">Search results</p>
+                <div class="result-list" id="searchResults">
+                  <div class="mod-result" data-result data-name="dynmap web map">
+                    <span class="mod-icon mi1">D</span>
+                    <span class="mod-result-text"><b>Dynmap</b><small>Web map for your world · Modrinth</small></span>
+                    <button class="btn btn-soft btn-xs" type="button" data-mock="The desktop app reviews the chosen file and its required dependencies before writing anything.">Install</button>
+                  </div>
+                  <div class="mod-result" data-result data-name="coreprotect block logging rollback">
+                    <span class="mod-icon mi2">C</span>
+                    <span class="mod-result-text"><b>CoreProtect</b><small>Block logging and rollback · Modrinth</small></span>
+                    <button class="btn btn-soft btn-xs" type="button" data-mock="The desktop app reviews the chosen file and its required dependencies before writing anything.">Install</button>
+                  </div>
+                  <div class="mod-result" data-result data-name="spark profiler performance">
+                    <span class="mod-icon mi3">S</span>
+                    <span class="mod-result-text"><b>spark</b><small>Performance profiler · Modrinth</small></span>
+                    <button class="btn btn-soft btn-xs" type="button" data-mock="The desktop app reviews the chosen file and its required dependencies before writing anything.">Install</button>
+                  </div>
+                  <p class="empty-filter" id="resultsEmpty" hidden>No search result matches that text.</p>
+                </div>
+              </section>
+
+              <section class="card installed">
+                <div class="card-head"><h3>Installed <span class="chip chip-blue" id="installedCount">3</span></h3><span class="muted tiny">plugins/</span></div>
+                <p class="hint">Stop the server before changing plugins or mods.</p>
+                <div class="installed-list" id="installedList">
+                  <div class="installed-row" data-mod-row data-name="viaversion via version">
+                    <span class="mod-icon mi4">V</span>
+                    <span class="installed-text"><b>ViaVersion</b><small>5.3.0 · ViaVersion-5.3.0.jar</small></span>
+                    <label class="mini-switch" title="Enabled"><input type="checkbox" checked aria-label="Enable ViaVersion"><span></span></label>
+                    <button class="icon-btn danger" type="button" aria-label="Delete ViaVersion" data-mock="Stop the server before deleting plugins or mods."><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg></button>
+                  </div>
+                  <div class="installed-row" data-mod-row data-name="chunky pre-generation">
+                    <span class="mod-icon mi5">C</span>
+                    <span class="installed-text"><b>Chunky</b><small>1.4.36 · Chunky-1.4.36.jar</small></span>
+                    <label class="mini-switch" title="Enabled"><input type="checkbox" checked aria-label="Enable Chunky"><span></span></label>
+                    <button class="icon-btn danger" type="button" aria-label="Delete Chunky" data-mock="Stop the server before deleting plugins or mods."><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg></button>
+                  </div>
+                  <div class="installed-row" data-mod-row data-name="luckperms permissions">
+                    <span class="mod-icon mi6">L</span>
+                    <span class="installed-text"><b>LuckPerms</b><small>5.4.150 · LuckPerms-5.4.150.jar</small></span>
+                    <label class="mini-switch" title="Disabled"><input type="checkbox" aria-label="Enable LuckPerms"><span></span></label>
+                    <button class="icon-btn danger" type="button" aria-label="Delete LuckPerms" data-mock="Stop the server before deleting plugins or mods."><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg></button>
+                  </div>
+                  <p class="empty-filter" id="installedEmpty" hidden>No installed plugin matches that text.</p>
+                </div>
+                <div class="installed-note"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span>Only files for Minecraft 1.21.11 on Paper are offered. Disabled files stay on disk as <code>.jar.disabled</code>.</span></div>
+              </section>
+            </div>
+          </section>
+
+          <!-- Files -->
+          <section class="panel" data-panel="files" aria-label="Files">
+            <div class="panel-head">
+              <div class="title-line"><h2>Server files</h2><span class="chip chip-muted">14 items</span><span class="chip chip-amber">server running</span></div>
+              <span class="muted tiny">Select a row to use the toolbar.</span>
+            </div>
+            <div class="breadcrumbs">
+              <button class="crumb is-current" type="button" title="The server folder is the root of this browser"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>Root</button>
+            </div>
+            <div class="file-toolbar">
+              <button class="btn btn-quiet btn-sm needs-selection" type="button" data-mock="The desktop app opens this file in its built-in UTF-8 text editor.">Open</button>
+              <button class="btn btn-quiet btn-sm needs-selection" type="button" data-mock="The desktop app renames only this entry inside the current folder.">Rename…</button>
+              <button class="btn btn-quiet btn-sm needs-selection danger-text" type="button" data-mock="The desktop app asks once, then deletes only files. Folders are left alone.">Delete…</button>
+              <span class="toolbar-sep"></span>
+              <button class="btn btn-quiet btn-sm" type="button" data-mock="The desktop app reads the folder again."><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh</button>
+              <button class="btn btn-quiet btn-sm" type="button" data-mock="The desktop app copies a jar or zip into plugins/ or mods/ after checking it.">Install file…</button>
+              <button class="btn btn-quiet btn-sm" type="button" data-mock="The desktop app creates one new folder directly inside Root.">New folder</button>
+              <span class="toolbar-selection">Selected: <b id="selectionLabel">server.properties</b></span>
+            </div>
+            <div class="table-card file-card">
+              <table class="data-table files-table">
+                <thead><tr><th>Name</th><th>Size</th><th>Modified</th></tr></thead>
+                <tbody id="fileRows">
+                  <tr data-name="world"><td><span class="ficon folder"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg></span><b>world</b></td><td class="muted">—</td><td class="muted">Today 11:52</td></tr>
+                  <tr data-name="world_nether"><td><span class="ficon folder"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg></span><b>world_nether</b></td><td class="muted">—</td><td class="muted">Today 11:52</td></tr>
+                  <tr data-name="world_the_end"><td><span class="ficon folder"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg></span><b>world_the_end</b></td><td class="muted">—</td><td class="muted">Today 10:31</td></tr>
+                  <tr data-name="plugins"><td><span class="ficon folder"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg></span><b>plugins</b></td><td class="muted">—</td><td class="muted">Today 12:01</td></tr>
+                  <tr data-name="logs"><td><span class="ficon folder"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg></span><b>logs</b></td><td class="muted">—</td><td class="muted">Today 12:11</td></tr>
+                  <tr data-name="backups"><td><span class="ficon folder"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg></span><b>backups</b></td><td class="muted">—</td><td class="muted">Today 12:00</td></tr>
+                  <tr data-name="libraries"><td><span class="ficon folder"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg></span><b>libraries</b></td><td class="muted">—</td><td class="muted">Dec 8 18:04</td></tr>
+                  <tr data-name="server.jar"><td><span class="ficon jar"><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg></span><b>server.jar</b></td><td class="muted">52.1 MB</td><td class="muted">Today 09:14</td></tr>
+                  <tr data-name="server.properties" class="is-selected"><td><span class="ficon txt"><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg></span><b>server.properties</b></td><td class="muted">1.2 KB</td><td class="muted">Today 11:52</td></tr>
+                  <tr data-name="eula.txt"><td><span class="ficon txt"><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg></span><b>eula.txt</b></td><td class="muted">0.2 KB</td><td class="muted">Dec 8 18:02</td></tr>
+                  <tr data-name="ops.json"><td><span class="ficon json"><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg></span><b>ops.json</b></td><td class="muted">0.3 KB</td><td class="muted">Today 10:41</td></tr>
+                  <tr data-name="whitelist.json"><td><span class="ficon json"><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg></span><b>whitelist.json</b></td><td class="muted">0.4 KB</td><td class="muted">Today 10:39</td></tr>
+                  <tr data-name="banned-ips.json"><td><span class="ficon json"><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg></span><b>banned-ips.json</b></td><td class="muted">0.1 KB</td><td class="muted">Dec 8 18:02</td></tr>
+                  <tr data-name="banned-players.json"><td><span class="ficon json"><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg></span><b>banned-players.json</b></td><td class="muted">0.1 KB</td><td class="muted">Dec 8 18:02</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="hint">Click a row to select it. Only files can be deleted here; folders are left alone.</p>
+          </section>
+
+          <!-- Backups -->
+          <section class="panel" data-panel="backups" aria-label="Backups">
+            <div class="panel-head">
+              <div class="title-line"><h2>World backups</h2><span class="chip chip-blue">3 saved</span></div>
+              <div class="inline-tools">
+                <button class="btn btn-quiet btn-sm" type="button" data-mock="The desktop app reads the server's backups folder again.">Refresh</button>
+                <button class="btn btn-quiet btn-sm" type="button" data-mock="The desktop app opens the backups folder in Explorer.">Open folder</button>
+                <button class="btn btn-primary btn-sm" type="button" data-mock="The desktop app zips the world folders into the server's backups folder in the background.">Create backup</button>
+              </div>
+            </div>
+            <div class="backup-policy">
+              <label>Automatic backups<select aria-label="Automatic backup interval"><option>Every 6 hours</option><option>Off</option><option>Every hour</option><option>Every 12 hours</option><option>Every day</option></select></label>
+              <label>Keep automatic backups<select aria-label="Automatic backup retention"><option>10 backups</option><option>5 backups</option><option>20 backups</option></select></label>
+              <span class="next-backup"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>Next backup 18:00 (in 5h 49m). Manual and pre-migration archives are never removed.</span>
+            </div>
+            <p class="run-note">The server is running — a backup copies the world while it changes. Stop the server first for a guaranteed clean snapshot.</p>
+            <div class="backup-list">
+              <div class="backup-row">
+                <span class="archive-icon"><svg class="icon" aria-hidden="true"><use href="#i-archive"/></svg></span>
+                <div class="backup-main"><div class="backup-name">backup-2026-12-10-1200.zip <span class="chip chip-blue">auto</span></div><small>Today 12:00 · 248 MB</small></div>
+                <div class="backup-actions"><button class="btn btn-soft btn-sm" type="button" disabled title="Stop the server before restoring a world.">Restore</button><button class="btn btn-quiet btn-sm danger-text" type="button" data-mock="The desktop app asks once, then deletes this backup archive.">Delete</button></div>
+              </div>
+              <div class="backup-row">
+                <span class="archive-icon"><svg class="icon" aria-hidden="true"><use href="#i-archive"/></svg></span>
+                <div class="backup-main"><div class="backup-name">backup-2026-12-10-0600.zip <span class="chip chip-blue">auto</span></div><small>Today 06:00 · 241 MB</small></div>
+                <div class="backup-actions"><button class="btn btn-soft btn-sm" type="button" disabled title="Stop the server before restoring a world.">Restore</button><button class="btn btn-quiet btn-sm danger-text" type="button" data-mock="The desktop app asks once, then deletes this backup archive.">Delete</button></div>
+              </div>
+              <div class="backup-row">
+                <span class="archive-icon manual"><svg class="icon" aria-hidden="true"><use href="#i-archive"/></svg></span>
+                <div class="backup-main"><div class="backup-name">pre-migration-1.21.10.zip <span class="chip chip-muted">manual</span></div><small>Dec 9 20:14 · 196 MB</small></div>
+                <div class="backup-actions"><button class="btn btn-soft btn-sm" type="button" disabled title="Stop the server before restoring a world.">Restore</button><button class="btn btn-quiet btn-sm danger-text" type="button" data-mock="The desktop app asks once, then deletes this backup archive.">Delete</button></div>
+              </div>
+            </div>
+            <p class="hint">Restore is available while the server is stopped. A restore asks once and names the archive.</p>
+          </section>
+
+          <!-- Settings -->
+          <section class="panel" data-panel="settings" aria-label="Settings">
+            <div class="panel-head">
+              <div class="title-line"><h2>Settings</h2><span class="chip chip-muted">Paper 1.21.11</span><span class="chip chip-green">EULA accepted</span></div>
+              <span class="muted tiny">Edits stay a draft until Save runtime.</span>
+            </div>
+            <div class="settings-grid">
+              <div class="settings-col">
+                <section class="card">
+                  <div class="card-head">
+                    <h3>Runtime</h3>
+                    <span class="muted tiny">how Java is launched</span>
+                    <button class="btn btn-primary btn-sm push-right" type="button" data-mock="The desktop app saves this server's runtime draft and fills the Java path it will really launch.">Save runtime</button>
+                  </div>
+
+                  <label class="field">Server jar
+                    <span class="input-with-button"><input type="text" value="server.jar" aria-label="Server jar"><button class="btn btn-soft btn-sm" type="button" data-mock="The desktop app downloads the selected Paper build into the server folder, with progress.">Download</button></span>
+                  </label>
+                  <div class="form-inline">
+                    <label class="field">Version
+                      <select aria-label="Minecraft version"><option>1.21.11</option><option>1.21.10</option><option>1.21.9</option></select>
+                    </label>
+                    <span class="chip chip-blue">Server jar needs Java 21</span>
+                  </div>
+
+                  <div class="range-field"><div class="range-head"><span>Maximum memory</span><b id="maxMemLabel">4096 MB</b></div><input id="maxMem" type="range" min="512" max="16384" step="256" value="4096" aria-label="Maximum memory"></div>
+                  <div class="range-field"><div class="range-head"><span>Initial memory</span><b id="initMemLabel">1024 MB</b></div><input id="initMem" type="range" min="256" max="4096" step="256" value="1024" aria-label="Initial memory"></div>
+
+                  <label class="field">Java runtime
+                    <select aria-label="Java runtime"><option>Java 21 · this server folder</option></select>
+                  </label>
+
+                  <div class="runtime-box">
+                    <div class="runtime-top"><span class="chip chip-blue">Java 21</span><span class="chip chip-muted">188 MB</span><span class="muted tiny">downloaded from Adoptium</span></div>
+                    <code>C:\Users\Public\Documents\Crafthost servers\valekuriel\.crafthost-java\bin\java.exe</code>
+                    <div class="runtime-bottom"><span class="tiny muted">This runtime belongs to Valekuriel. The next start reuses it.</span><button class="link-danger" type="button" data-mock="The desktop app asks once, then deletes only this server's .crafthost-java folder.">Remove Java runtime…</button></div>
+                  </div>
+
+                  <div class="two-fields">
+                    <label class="field">JVM arguments<input type="text" value="-XX:+UseG1GC" aria-label="JVM arguments"></label>
+                    <label class="field">Server arguments<input type="text" value="--nogui" aria-label="Server arguments"></label>
+                  </div>
+                  <label class="check"><input type="checkbox" checked> Restart automatically after a crash</label>
+                </section>
+              </div>
+
+              <div class="settings-col">
+                <section class="card">
+                  <div class="card-head"><h3>Pro mode</h3><span class="chip chip-muted">manual setup; Java stays managed</span></div>
+                  <label class="switch-line pro-switch"><input type="checkbox" class="sr-only" id="proModeSwitch"><span class="switch"></span><span>Enable Pro manual server setup</span></label>
+                  <p class="hint">Pro mode stops Crafthost from choosing or replacing this server's jar, folder or launch command, and from making config edits on its own. Start, stop, files, logs and the tunnel keep working.</p>
+                  <div class="pro-details" id="proDetails" hidden>
+                    <p class="pro-path">Server folder: <code>C:\Users\Public\Documents\Crafthost servers\valekuriel</code></p>
+                    <div class="button-row"><button class="btn btn-soft btn-sm" type="button" data-mock="The desktop app accepts a folder with a launchable root jar or a generated loader args file.">Choose existing folder…</button><button class="btn btn-soft btn-sm" type="button" data-mock="The desktop app accepts a readable jar with a known server entry point.">Choose custom jar…</button></div>
+                    <p class="tiny muted">Launch target: server.jar · detected: Paper</p>
+                    <label class="field">Full custom launch (advanced)<textarea rows="2" placeholder="Leave empty for the normal launch, or e.g. -Xmx4G -jar my-server.jar nogui"></textarea></label>
+                    <div class="button-row"><button class="btn btn-quiet btn-sm" type="button" data-mock="The desktop app clears the custom launch and restores its normal memory, JVM and jar arguments.">Reset launch to Crafthost defaults</button></div>
+                    <p class="tiny muted">Java stays Crafthost-managed and hash-verified in Pro mode.</p>
+                  </div>
+                </section>
+
+                <section class="card">
+                  <div class="card-head"><h3>Server properties</h3><span class="muted tiny">server.properties</span><button class="btn btn-quiet btn-sm push-right" type="button" data-mock="The desktop app writes server.properties as UTF-8 text.">Save properties</button></div>
+                  <div class="two-fields">
+                    <label class="field">Port<input type="text" value="25565" aria-label="Server port"></label>
+                    <label class="field">Max players<input type="text" value="20" aria-label="Max players"></label>
+                  </div>
+                  <label class="field">MOTD<input type="text" value="Valekuriel · hosted by Crafthost" aria-label="MOTD"></label>
+                  <div class="two-fields">
+                    <label class="field">Game mode<select aria-label="Game mode"><option>survival</option><option>creative</option><option>adventure</option><option>spectator</option></select></label>
+                    <label class="field">Difficulty<select aria-label="Difficulty"><option>normal</option><option>easy</option><option>hard</option><option>peaceful</option></select></label>
+                  </div>
+                  <p class="tiny muted">Most properties apply after Save properties and a restart.</p>
+                </section>
+
+                <section class="card">
+                  <div class="card-head"><h3>Scheduled restart</h3><span class="muted tiny">warns players, then stops and starts</span></div>
+                  <div class="form-inline">
+                    <label class="field">Restart schedule<select aria-label="Restart schedule"><option>Off</option><option>Every N hours</option><option>Daily at a local time</option></select></label>
+                    <label class="field">Warn players at<select aria-label="Restart warning"><option>1 min, 10 sec</option><option>5 min, 1 min, 10 sec</option><option>No warning</option></select></label>
+                  </div>
+                  <p class="hint">Off. Turn the schedule on before saving a runtime or properties change; the server itself is not restarted while Stopped.</p>
+                </section>
+
+                <div class="danger-row">
+                  <button class="btn btn-quiet btn-sm" type="button" data-mock="The desktop app opens this server folder in Explorer.">Open folder</button>
+                  <button class="btn btn-danger-ghost btn-sm" type="button" data-mock="The desktop app offers two choices: delete the server and its files, or forget it here and keep the folder.">Delete or remove server…</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Test join -->
+          <section class="panel" data-panel="join" aria-label="Test join">
+            <div class="panel-head">
+              <div class="title-line"><h2>Test join</h2><span class="chip chip-green">Online</span><span class="chip chip-blue">ready for players</span></div>
+              <span class="muted tiny">Valekuriel</span>
+            </div>
+            <p class="hint join-intro">Check status pings the Minecraft status endpoint. Test join launches a client for verification; Crafthost can download its own test client for the chosen version.</p>
+            <div class="join-grid">
+              <div class="join-col">
+                <section class="card address-card">
+                  <span class="eyebrow">Server address</span>
+                  <div class="big-address">192.168.1.24:25565</div>
+                  <div class="button-row"><button class="btn btn-soft btn-sm" type="button" data-copy="192.168.1.24:25565">Copy address</button><button class="btn btn-ghost btn-sm" type="button" data-mock="The desktop app performs a Minecraft Server List Ping and status request.">Check status</button></div>
+                  <div class="status-result">
+                    <div class="status-result-head"><span class="chip chip-green">Status online</span><span class="muted tiny">Minecraft responded in 23 ms</span></div>
+                    <p><span>MOTD</span> Valekuriel · hosted by Crafthost</p>
+                    <p><span>Version</span> 1.21.11 (Paper)</p>
+                    <p><span>Players</span> 3 / 20</p>
+                  </div>
+                </section>
+
+                <section class="card">
+                  <div class="card-head"><h3>Test client</h3><span class="chip chip-muted">Crafthost test client</span><button class="btn btn-primary btn-sm push-right" type="button" data-mock="The desktop app downloads the chosen client into its own test-clients folder, then launches it with the server address.">Test join now</button></div>
+                  <label class="field">Client<select aria-label="Test client"><option>Crafthost test client · offline, no account</option><option>Your configured client</option><option>Prism Launcher / MultiMC</option></select></label>
+                  <label class="field">Minecraft version<select aria-label="Test client version"><option>1.21.11 · not downloaded</option><option>1.21.10 · ready</option><option>1.21.9 · ready</option></select></label>
+                  <p class="hint">Versions come from Paper and Mojang, not from another launcher. This server allows offline players (online-mode=false), so Crafthost joins as CrafthostTest without a Microsoft account.</p>
+                </section>
+              </div>
+
+              <div class="join-col">
+                <section class="card">
+                  <div class="card-head"><h3>Invite friends</h3><span class="chip chip-green">playit.gg linked</span></div>
+                  <label class="switch-line"><input type="checkbox" class="sr-only" checked id="inviteJoinToggle"><span class="switch"></span><span>Invite friends without port forwarding</span></label>
+                  <div class="radio-row">
+                    <label><input type="radio" name="join-tunnel" checked> playit.gg — stays up</label>
+                    <label><input type="radio" name="join-tunnel"> Pinggy quick tunnel — 60 minutes</label>
+                  </div>
+                  <div class="public-box">
+                    <span class="eyebrow">Minecraft Java address</span>
+                    <div class="big-address small">quiet-forest.joinmc.link</div>
+                    <button class="btn btn-quiet btn-sm" type="button" data-copy="quiet-forest.joinmc.link"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg>Copy playit address</button>
+                  </div>
+                  <p class="hint">Tunnel type: Minecraft Java (free). It gives a name.joinmc.link address without a public port; Crafthost gives playit the local server port.</p>
+                </section>
+
+                <section class="card">
+                  <div class="card-head"><h3>Manual path</h3><span class="chip chip-muted">always available</span></div>
+                  <p class="hint">Friends on this network use <b class="mono">192.168.1.24:25565</b>. For friends outside it, forward TCP port 25565 on your router to this computer and allow Java through the firewall; never forward a port you do not need.</p>
+                  <div class="button-row"><button class="btn btn-soft btn-sm" type="button" data-mock="The desktop app adds one Windows Firewall rule for this exact java.exe after one approval.">Allow Java through Windows Firewall</button></div>
+                  <p class="tiny muted">Anyone with a tunnel address can reach the server while it runs. It is not a private VPN. Minecraft's own online-mode and whitelist still apply.</p>
+                </section>
+              </div>
+            </div>
+          </section>
+
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ======================= APP SETTINGS / ABOUT ======================= -->
+  <div class="overlay" id="appSettingsOverlay" aria-hidden="true">
+    <div class="overlay-backdrop" data-close-app-settings></div>
+    <section class="window app-settings-window" role="dialog" aria-modal="true" aria-labelledby="appSettingsTitle">
+      <header class="window-head">
+        <div><h2 id="appSettingsTitle">Crafthost settings</h2><p>These settings apply to the whole app, not to any one server.</p></div>
+        <button class="icon-btn" type="button" aria-label="Close" data-close-app-settings><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </header>
+      <div class="window-body">
+        <section class="card compact">
+          <div class="card-head"><h3>Test join client</h3><span class="muted tiny">optional: launch a client you already signed in to</span><button class="btn btn-quiet btn-sm push-right" type="button" data-mock="The desktop app opens a file picker for a launcher executable.">Browse</button></div>
+          <label class="field">Client executable<input type="text" placeholder="C:\path\to\your-launcher.exe" aria-label="Client executable"></label>
+          <label class="field">Arguments<input type="text" value="--launch {version} --server {server} --port {port}" aria-label="Client arguments"></label>
+          <p class="tiny muted">Placeholders: {server}, {port}, {address}, {version}, {player}. Leave both empty to use Crafthost's own downloaded test client.</p>
+        </section>
+
+        <section class="card compact">
+          <div class="card-head"><h3>Updates</h3><span class="muted tiny">Crafthost app updates, checked from the Crafthost site</span><button class="btn btn-ghost btn-sm push-right" type="button" data-mock="The desktop app checks the Crafthost release manifest, sends no server data and never blocks on failure.">Check for updates</button></div>
+          <div class="update-line"><span class="muted tiny">Current version</span><span class="chip chip-blue">0.2.2</span><span class="ok-text">You're up to date.</span></div>
+          <p class="hint">The update comes from the Crafthost site. Crafthost verifies the download's SHA-256 before offering it and never replaces this executable while it is running.</p>
+        </section>
+
+        <section class="card compact">
+          <div class="card-head"><h3>CurseForge (optional)</h3><span class="muted tiny">your own free API key is needed for CurseForge files</span><button class="btn btn-quiet btn-sm push-right" type="button" data-mock="The desktop app opens the CurseForge key page in your browser.">Get a free key</button></div>
+          <label class="field">CurseForge API key<input type="text" placeholder="Paste the key from your CurseForge account" aria-label="CurseForge API key"></label>
+          <p class="tiny muted">Stored only in Crafthost's own data folder. Never written to a log, never shipped with the app, and never sent anywhere except api.curseforge.com.</p>
+        </section>
+
+        <section class="card compact about-card">
+          <div class="card-head"><h3>About Crafthost</h3><span class="muted tiny">version and the short legal texts</span></div>
+          <p class="about-line">Version 0.2.2 · Public name: Valekuriel</p>
+          <p class="about-license">Source-available. You may read the source code, but reuse, modification and redistribution are not allowed.</p>
+          <p class="tiny muted">Private project. Free to use, no ads, no income.</p>
+          <div class="about-links">
+            <details><summary>Terms of Use</summary><div class="legal-text"><p>Crafthost is a free desktop tool by Valekuriel for setting up and running Minecraft servers on your own computer. By using Crafthost, you agree to these terms.</p><p>Crafthost is provided as it is. Valekuriel does not promise that it will work without errors, that a server will stay online, or that no data will be lost. Keep backups of your worlds and configuration.</p><p>You are responsible for your server, its players and its content. You must follow the Minecraft EULA and the rules of the mods, plugins and server software you install. Do not use Crafthost to break the law or to harm other people or their computers.</p><p>Crafthost is source-available. You may read the source code. You may not reuse, modify or redistribute the code or the app. No other license is granted.</p><p>Crafthost is free. There are no ads and no income from it. The app may check for updates; installing an update is your choice.</p><p>These terms may change when a new version is released. If you do not agree with them, do not use Crafthost.</p></div></details>
+            <details><summary>Privacy Policy</summary><div class="legal-text"><p>Crafthost collects nothing. There is no telemetry, no analytics, no crash reports and no account. You do not sign in, and the app does not build a profile of you.</p><p>Your server files and data stay on your own computer. Crafthost does not upload them, and it does not send them to Valekuriel or to anyone else.</p><p>The only network calls Crafthost makes on its own are the version check against the Crafthost update feed and the Modrinth catalog you open. The version check asks for the current release. The Modrinth catalog is used only when you look for mods or plugins. Downloads and connections you start use the network only because you asked for them.</p><p>The Crafthost website stores the feedback you send on purpose, and nothing else. It does not store your server files or data.</p><p>Crafthost has no ads and no income. The public name for this project is Valekuriel. This text may change with a new version of the app.</p></div></details>
+            <details open><summary>What's new in 0.2.2</summary><ul><li>Mods &amp; Plugins searches Modrinth and installs a mod or plugin with its required dependencies, all or nothing.</li><li>Updates install under their version name.</li><li>The Java native-access warning is gone.</li><li>Test Join opens the correct client.</li></ul></details>
+          </div>
+        </section>
+      </div>
+      <footer class="window-foot"><button class="btn btn-ghost" type="button" data-close-app-settings>Close</button><span class="tiny muted">Crafthost 0.2.2 · Windows desktop app</span></footer>
+    </section>
+  </div>
+
+  <!-- ========================= NEW SERVER DIALOG ======================== -->
+  <div class="overlay" id="newServerOverlay" aria-hidden="true">
+    <div class="overlay-backdrop" data-close-new-server></div>
+    <section class="window new-server-window" role="dialog" aria-modal="true" aria-labelledby="newServerTitle">
+      <header class="window-head">
+        <div><p class="eyebrow">New server</p><h2 id="newServerTitle">New Minecraft server</h2><p>Pick a software and version. Crafthost downloads and verifies the jar.</p></div>
+        <button class="icon-btn" type="button" aria-label="Close" data-close-new-server><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </header>
+      <form id="newServerForm" novalidate>
+        <div class="window-body new-server-body">
+          <div class="form-grid">
+            <label class="field span2">Server name<input type="text" value="My Minecraft server" aria-label="Server name"></label>
+            <label class="field span2">Server folder<span class="input-with-button"><input type="text" value="C:\Users\Public\Documents\Crafthost servers\my-minecraft-server" aria-label="Server folder"><button class="btn btn-soft btn-sm" type="button" data-mock="The desktop app opens a folder picker.">Browse</button></span></label>
+            <label class="field">Minecraft version<select aria-label="Minecraft version"><option>1.21.11 (latest release)</option><option>1.21.10</option><option>1.21.9</option><option>1.21.8</option></select></label>
+            <label class="field">Server software<select aria-label="Server software"><option>Paper</option><option>Vanilla</option><option>Purpur</option><option>Pufferfish</option><option>Leaf</option><option>Folia</option><option>Fabric</option><option>Quilt</option><option>Forge</option><option>NeoForge</option><option>Spigot</option><option>Bukkit</option><option>Velocity (proxy)</option><option>BungeeCord (proxy)</option></select><small>Plugins and a verified Paper build.</small></label>
+            <label class="field">Gameplay preset<select aria-label="Gameplay preset"><option>Vanilla defaults</option><option>SMP — survival with friends</option><option>PvP — combat focused</option><option>Creative — build without limits</option><option>Hardcore — one life</option></select></label>
+            <label class="field">Port<span class="input-with-button"><input type="text" value="25566" aria-label="Port"><button class="btn btn-quiet btn-sm" type="button" data-mock="The desktop app picks the next free port that no configured server uses.">Find free port</button></span><small class="ok-text">Port 25566 is free.</small></label>
+            <label class="field">Players<input type="number" value="20" min="1" max="200" aria-label="Players"><small>4096 MB recommended for 20 players.</small></label>
+            <div class="field span2">
+              <div class="range-head"><span>Memory</span><b id="newMemLabel">4096 MB</b><span class="tiny muted">Your choice is saved as the server's -Xmx.</span></div>
+              <input id="newMem" type="range" min="1024" max="16384" step="512" value="4096" aria-label="Memory">
+            </div>
+          </div>
+
+          <div class="invite-box">
+            <label class="switch-line"><input type="checkbox" class="sr-only" checked id="newInviteToggle"><span class="switch"></span><span>Invite friends without port forwarding</span></label>
+            <div class="invite-options" id="newInviteOptions">
+              <div class="radio-row">
+                <label><input type="radio" name="new-tunnel" checked> playit.gg (recommended, stays up)</label>
+                <label><input type="radio" name="new-tunnel"> Pinggy quick tunnel (60 minutes)</label>
+              </div>
+              <p class="hint">Tunnel type: Minecraft Java (free). It uses playit's name.joinmc.link address and needs no public port. Linking playit.gg is a one-time browser claim.</p>
+            </div>
+          </div>
+
+          <div class="check-list">
+            <label class="check"><input type="checkbox" checked> Start the server automatically when it is ready</label>
+            <label class="check"><input type="checkbox"> Add Geyser for Bedrock clients (plugin or mod)</label>
+            <label class="check"><input type="checkbox" checked> I accept the Minecraft EULA (https://aka.ms/MinecraftEULA)</label>
+          </div>
+          <p class="form-note" id="newServerNote" hidden>This mockup does not create a server. The desktop app downloads and verifies the jar first.</p>
+        </div>
+        <footer class="window-foot">
+          <span class="tiny muted">Java is provided by the runtime Crafthost manages for this server.</span>
+          <div class="foot-actions"><button class="btn btn-ghost" type="button" data-close-new-server>Cancel</button><button class="btn btn-primary" type="submit">Create server</button></div>
+        </footer>
+      </form>
+    </section>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>
