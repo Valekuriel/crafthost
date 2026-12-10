@@ -16,6 +16,12 @@ use crate::runtime::Status;
 use crate::test_join::CheckResult;
 use crate::theme;
 
+use super::common::card_header;
+
+/// The two-column join body is capped so long tunnel controls stay readable
+/// without stretching either card over its neighbour.
+const JOIN_BODY_MAX_WIDTH: f32 = 940.0;
+
 /// A version choice states whether Crafthost must download it. Availability in
 /// a detected third-party launcher is shown too, but it never decides the list.
 fn join_version_label(version: &str, ready: bool, launcher: Option<&str>) -> String {
@@ -743,6 +749,42 @@ impl App {
             .unwrap_or_else(|| "No LAN address detected".to_string());
         let required_java = crate::loader::required_java_for_game(&cfg.version);
         let firewall_java = self.java_for(&cfg, Some(required_java));
+        let can_launch = !pending
+            && !job_running
+            && !client_running
+            && address.is_some()
+            && match source {
+                JoinSource::Crafthost => {
+                    // A version already provisioned stays usable even when the
+                    // catalog cannot be fetched.
+                    !proxy
+                        && (catalog_ready || client_provision::is_ready(&client_root, &version))
+                        && !version.trim().is_empty()
+                        && !online_mode
+                        && client_provision::launchable_version(&version)
+                }
+                JoinSource::Custom => custom_set,
+                JoinSource::Launcher => client.as_ref().is_some_and(|client| {
+                    client
+                        .instances
+                        .iter()
+                        .any(|instance| instance.id == selected_instance)
+                }),
+            };
+        let source_note = match source {
+            JoinSource::Crafthost => "Crafthost test client",
+            JoinSource::Custom => "your client",
+            JoinSource::Launcher => "Prism / MultiMC",
+        };
+        let invite_note = if !cfg.tunnel_enabled {
+            "off"
+        } else {
+            match cfg.tunnel_provider {
+                crate::model::TunnelProvider::Playit if playit_linked => "playit.gg linked",
+                crate::model::TunnelProvider::Playit => "playit.gg not linked",
+                crate::model::TunnelProvider::Pinggy => "Pinggy quick tunnel",
+            }
+        };
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("Test join").size(18.0).strong());
@@ -750,6 +792,9 @@ impl App {
             if status == Status::Running {
                 theme::chip(ui, "ready for players", theme::ACCENT);
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(&cfg.name).size(10.5).color(theme::MUTED));
+            });
         });
         ui.label(
                     RichText::new(
@@ -760,1086 +805,1097 @@ impl App {
                 );
         ui.add_space(4.0);
 
-        theme::inset().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("SERVER ADDRESS")
-                            .size(10.5)
-                            .strong()
-                            .color(theme::MUTED),
-                    );
-                    match &address {
-                        Some(address) => {
-                            ui.label(
-                                RichText::new(address)
-                                    .monospace()
-                                    .size(17.0)
-                                    .strong()
-                                    .color(theme::TEXT),
-                            );
-                        }
-                        None => {
-                            ui.label(
-                                RichText::new("Set server-port in Settings first.")
-                                    .size(12.0)
-                                    .color(theme::AMBER),
-                            );
-                        }
-                    }
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if address.is_some() {
-                        let copy_button = if no_launchable_instances {
-                            theme::primary_button(ui, "Copy address")
-                        } else {
-                            theme::ghost_button(ui, "Copy address")
-                        };
-                        if copy_button.clicked() {
-                            copy = true;
-                        }
-                        if can_check_status {
-                            if theme::ghost_button(ui, "Check status").clicked() {
-                                check_status = true;
-                            }
-                        }
-                    }
-                });
-            });
-            if address.is_some() && !can_check_status {
-                ui.label(
-                    RichText::new("Start the server to check its status.")
-                        .size(10.5)
-                        .color(theme::MUTED),
-                );
-            }
-            if checking && address.is_some() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(
-                        RichText::new("Pinging the Minecraft status endpoint…")
-                            .size(11.0)
-                            .color(theme::MUTED),
-                    );
-                });
-            } else if let Some(result) = &check {
-                match result {
-                    CheckResult::Online(status) => {
-                        ui.horizontal(|ui| {
-                            theme::chip(ui, "Status online", theme::ACCENT);
-                            ui.label(
-                                RichText::new(format!(
-                                    "Minecraft responded in {} ms",
-                                    status.latency_ms
-                                ))
-                                .size(11.0)
-                                .color(theme::MUTED),
-                            );
-                        });
-                        ui.label(
-                            RichText::new(format!("MOTD · {}", status.motd))
-                                .size(11.0)
-                                .color(theme::TEXT),
-                        );
-                        let version = status.version_name.as_deref().unwrap_or("unknown version");
-                        let protocol = status
-                            .protocol
-                            .map(|protocol| format!("protocol {protocol}"))
-                            .unwrap_or_else(|| "protocol unknown".to_string());
-                        ui.label(
-                            RichText::new(format!("Version · {version} ({protocol})"))
-                                .size(11.0)
-                                .color(theme::MUTED),
-                        );
-                        let players = match (status.players_online, status.players_max) {
-                            (Some(online), Some(max)) => {
-                                format!("Players · {online}/{max}")
-                            }
-                            (Some(online), None) => format!("Players · {online}"),
-                            _ => "Players · unknown".to_string(),
-                        };
-                        ui.label(RichText::new(players).size(11.0).color(theme::MUTED));
-                    }
-                    CheckResult::Offline(error) => {
-                        theme::chip(ui, "Status offline", theme::AMBER);
-                        ui.label(
-                            RichText::new(format!("Status check failed · {}", error.label()))
-                                .size(10.5)
-                                .color(theme::MUTED),
-                        );
-                        ui.label(RichText::new(&error.detail).size(10.5).color(theme::MUTED));
-                    }
-                }
-            }
-        });
-        ui.add_space(8.0);
-
-        ui.checkbox(&mut tunnel_toggle, "Invite friends without port forwarding");
-        if tunnel_toggle {
-            ui.horizontal(|ui| {
-                ui.radio_value(
-                    &mut tunnel_provider,
-                    crate::model::TunnelProvider::Playit,
-                    "playit.gg — stays up",
-                );
-                ui.radio_value(
-                    &mut tunnel_provider,
-                    crate::model::TunnelProvider::Pinggy,
-                    "Pinggy quick tunnel — 60 minutes",
-                );
-            });
-            match tunnel_provider {
-                crate::model::TunnelProvider::Playit => {
-                    if !playit_linked || !playit_installed {
-                        ui.label(
-                                    RichText::new(
-                                        if playit_linked {
-                                            "The playit.gg agent is missing. Re-run setup to reinstall the official agent for this Windows user."
-                                        } else {
-                                            "playit.gg is not linked yet. Setup opens a claim page once for this Windows user; there is no config file to edit."
-                                        },
-                                    )
-                                    .size(9.8)
-                                    .color(theme::AMBER),
+        // Keep the join form at a readable width; the column split then gives
+        // both cards the same width and no card can grow over its neighbour.
+        let body_width = ui.available_width().min(JOIN_BODY_MAX_WIDTH);
+        ui.set_max_width(body_width);
+        let column_width = ((body_width - ui.spacing().item_spacing.x * 3.0) / 2.0).max(260.0);
+        ui.columns(2, |cols| {
+            {
+                let ui = &mut cols[0];
+                ui.set_max_width(column_width);
+                join_card(
+                    ui,
+                    column_width,
+                    "Server address",
+                    "the address friends use",
+                    |_| {},
+                    |ui| {
+                        match &address {
+                            Some(address) => {
+                                ui.label(
+                                    RichText::new(address)
+                                        .monospace()
+                                        .size(20.0)
+                                        .strong()
+                                        .color(theme::TEXT),
                                 );
-                        if theme::ghost_button(ui, "Set up playit.gg").clicked() {
-                            open_playit_setup = true;
-                        }
-                    }
-                    if playit_linked
-                        && playit_installed
-                        && theme::ghost_button(ui, "Re-link playit.gg").clicked()
-                    {
-                        relink_playit = true;
-                    }
-                    let mut raw_tcp = playit_tunnel == crate::model::PlayitTunnel::RawTcp;
-                    let mut raw_udp = playit_tunnel == crate::model::PlayitTunnel::RawUdp;
-                    let raw_udp_port_label = if java_server {
-                        "UDP service or Geyser Bedrock port"
-                    } else {
-                        "UDP port"
-                    };
-                    if java_server {
-                        ui.label(
-                                    RichText::new(if raw_udp {
-                                        "Tunnel type: Raw UDP (plan-checked by playit). It gives a name.joinmc.link:port address for one UDP listener; the Java address is not exposed while this is selected."
-                                    } else if raw_tcp {
-                                        "Tunnel type: Raw TCP (Premium). It gives a name.joinmc.link:port address for a non-Java TCP service; the free Minecraft Java tunnel is normally a better fit for a Java game server."
-                                    } else {
-                                        "Tunnel type: Minecraft Java (free). It gives a name.joinmc.link address without a public port; Crafthost gives playit the local server port."
-                                    })
-                                    .size(9.8)
-                                    .color(theme::MUTED),
-                                );
-                        if !raw_udp {
-                            ui.checkbox(
-                                        &mut playit_bedrock,
-                                        "Also expose a Bedrock/Geyser UDP port with a raw UDP companion (plan-checked by playit)",
-                                    );
-                            ui.label(
-                                        RichText::new(if playit_bedrock {
-                                            if raw_tcp {
-                                                "The raw TCP address stays primary; the raw UDP companion exposes the Bedrock port. If playit refuses it, the TCP address stays live and the exact answer is shown here."
-                                            } else {
-                                                "The free Java address stays primary; the raw UDP companion exposes the Bedrock port. If playit refuses it, Java stays live and the exact answer is shown here."
-                                            }
-                                        } else {
-                                            if cfg.geyser {
-                                                "Geyser is installed. Bedrock players need a UDP address: tick the companion above to keep Java and add Bedrock, or select raw UDP to replace Java with one UDP address."
-                                            } else {
-                                                "If this server has Geyser or another UDP listener, tick the companion above to keep Java and add UDP, or select raw UDP to replace Java with one UDP address."
-                                            }
-                                        })
-                                        .size(9.8)
+                            }
+                            None => {
+                                ui.label(
+                                    RichText::new("Set server-port in Settings first.")
+                                        .size(12.0)
                                         .color(theme::AMBER),
-                                    );
-                        }
-                        if ui
-                            .checkbox(
-                                &mut raw_tcp,
-                                "Use raw TCP instead (Premium; for a custom non-Java TCP port)",
-                            )
-                            .changed()
-                        {
-                            playit_tunnel = if raw_tcp {
-                                crate::model::PlayitTunnel::RawTcp
-                            } else {
-                                crate::model::PlayitTunnel::Auto
-                            };
-                            raw_udp = false;
-                        }
-                        if ui
-                                    .checkbox(
-                                        &mut raw_udp,
-                                        "Use raw UDP instead (plan-checked by playit; Bedrock/Geyser or another UDP port)",
-                                    )
-                                    .changed()
-                                {
-                                    playit_tunnel = if raw_udp {
-                                        crate::model::PlayitTunnel::RawUdp
-                                    } else {
-                                        crate::model::PlayitTunnel::Auto
-                                    };
-                                    raw_tcp = false;
-                                    if raw_udp {
-                                        playit_bedrock = false;
-                                    }
-                                }
-                    } else if bedrock_server {
-                        ui.label(
-                                    RichText::new(
-                                        "Bedrock uses UDP. Choose raw UDP to expose its server port; the free Minecraft Java tunnel cannot carry it.",
-                                    )
-                                    .size(9.8)
-                                    .color(theme::AMBER),
                                 );
-                        ui.checkbox(
-                            &mut raw_udp,
-                            "Use raw UDP (plan-checked by playit) for Bedrock's UDP port",
-                        );
-                        if raw_udp {
-                            playit_tunnel = crate::model::PlayitTunnel::RawUdp;
-                        } else if playit_tunnel == crate::model::PlayitTunnel::RawUdp {
-                            playit_tunnel = crate::model::PlayitTunnel::Auto;
-                        }
-                        tunnel_fallback = false;
-                    } else {
-                        ui.label(
-                                    RichText::new(
-                                        "This server is not a standard Minecraft Java game server (it is a proxy or an unknown type), so playit's free Java tunnel would expose the wrong protocol. Choose the raw protocol this port needs.",
-                                    )
-                                    .size(9.8)
-                                    .color(theme::AMBER),
-                                );
-                        if ui
-                            .checkbox(
-                                &mut raw_tcp,
-                                "Use raw TCP (Premium) for this server's TCP port",
-                            )
-                            .changed()
-                        {
-                            playit_tunnel = if raw_tcp {
-                                crate::model::PlayitTunnel::RawTcp
-                            } else {
-                                crate::model::PlayitTunnel::Auto
-                            };
-                            raw_udp = false;
-                        }
-                        if ui
-                            .checkbox(
-                                &mut raw_udp,
-                                "Use raw UDP (plan-checked by playit) for this server's UDP port",
-                            )
-                            .changed()
-                        {
-                            playit_tunnel = if raw_udp {
-                                crate::model::PlayitTunnel::RawUdp
-                            } else {
-                                crate::model::PlayitTunnel::Auto
-                            };
-                            raw_tcp = false;
-                        }
-                        if !raw_tcp && !raw_udp {
-                            ui.label(
-                                        RichText::new(
-                                            "Choose raw TCP, raw UDP, or use Pinggy. Crafthost will not silently downgrade this server to a Java tunnel.",
-                                        )
-                                        .size(9.8)
-                                        .color(theme::AMBER),
-                                    );
-                            if theme::ghost_button(ui, "Use Pinggy quick tunnel").clicked() {
-                                use_pinggy = true;
                             }
                         }
-                    }
-                    if raw_udp || playit_bedrock {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(if raw_udp {
-                                    raw_udp_port_label
+                        if address.is_some() {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let copy_button = if no_launchable_instances {
+                                    theme::primary_button(ui, "Copy address")
                                 } else {
-                                    "Geyser Bedrock port for the companion"
-                                })
-                                .size(10.0)
-                                .color(theme::MUTED),
-                            );
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut bedrock_port)
-                                        .range(1024..=65535)
-                                        .speed(1.0),
-                                )
-                                .changed()
-                            {
-                                bedrock_port_changed = true;
-                            }
-                        });
-                        ui.label(
-                                    RichText::new(if raw_udp {
-                                        "This sends playit's documented raw-ports UDP request as the server's primary tunnel. Selecting it replaces the Java address while active; a free-account refusal is shown with a switch to Java or Pinggy."
-                                    } else {
-                                        "This adds playit's documented raw-ports UDP request alongside the Java tunnel. A free-account refusal is shown with a switch to disable the companion or use Pinggy; the Java address stays live."
-                                    })
-                                    .size(9.8)
-                                    .color(theme::MUTED),
-                                );
-                    }
-                    if java_server || raw_tcp || raw_udp {
-                        ui.checkbox(
-                            &mut tunnel_fallback,
-                            if java_server && !raw_tcp && !raw_udp {
-                                "Add a second Minecraft Java address (same agent and network)"
-                            } else {
-                                "Add a second raw address (same agent and network)"
-                            },
-                        );
-                        ui.label(
-                                    RichText::new(if java_server && !raw_tcp && !raw_udp {
-                                        "Both addresses use the same playit agent and network; the second is another tunnel, not an independent route. Playit may refuse it when no allocation is left, and the primary address stays live."
-                                    } else {
-                                        "Both addresses use the same playit agent and network; the fallback only helps if one address allocation breaks. Raw tunnels can require Premium, and a fallback uses a second port allocation; if playit refuses it the primary stays live."
-                                    })
-                                    .size(9.8)
-                                    .color(theme::MUTED),
-                                );
-                    } else {
-                        tunnel_fallback = false;
-                    }
-                    if let Some(server) = &playit_server {
-                        if let Some(primary) = &server.primary {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} · {}",
-                                        if java_server && !raw_tcp && !raw_udp {
-                                            "MINECRAFT JAVA ADDRESS"
-                                        } else if raw_udp {
-                                            "PLAYIT UDP ADDRESS"
-                                        } else {
-                                            "PLAYIT ADDRESS"
-                                        },
-                                        primary.address
-                                    ))
-                                    .monospace()
-                                    .size(12.5)
-                                    .strong()
-                                    .color(theme::ACCENT),
-                                );
-                                if theme::ghost_button(ui, "Copy playit address").clicked() {
-                                    copy_tunnel = true;
+                                    theme::ghost_button(ui, "Copy address")
+                                };
+                                if copy_button.clicked() {
+                                    copy = true;
+                                }
+                                if can_check_status
+                                    && theme::ghost_button(ui, "Check status").clicked()
+                                {
+                                    check_status = true;
                                 }
                             });
                         }
-                        if let Some(fallback) = &server.fallback {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "FALLBACK ADDRESS · {}",
-                                        fallback.address
-                                    ))
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(theme::TEXT),
-                                );
-                                if theme::ghost_button(ui, "Copy fallback address").clicked() {
-                                    copy_playit_fallback = true;
-                                }
-                            });
-                        }
-                        if let Some(bedrock) = &server.bedrock {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "BEDROCK UDP ADDRESS · {}",
-                                        bedrock.address
-                                    ))
-                                    .monospace()
-                                    .size(11.5)
-                                    .strong()
-                                    .color(theme::ACCENT),
-                                );
-                                if theme::ghost_button(ui, "Copy Bedrock address").clicked() {
-                                    copy_playit_bedrock = true;
-                                }
-                            });
-                        }
-                        if let Some(warning) = &server.warning {
-                            ui.label(RichText::new(warning).size(9.8).color(theme::AMBER));
-                            if playit_bedrock
-                                && warning.contains("Bedrock UDP tunnel")
-                                && theme::ghost_button(ui, "Turn off Bedrock companion").clicked()
-                            {
-                                playit_bedrock = false;
-                            }
-                        }
-                    } else if status.is_active() {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
+                        if address.is_some() && !can_check_status {
                             ui.label(
-                                RichText::new(
-                                    "playit.gg is creating the tunnel and waiting for an address…",
-                                )
-                                .size(10.5)
-                                .color(theme::MUTED),
-                            );
-                        });
-                    } else {
-                        ui.label(
-                            RichText::new("The playit.gg address appears when the server starts.")
-                                .size(10.5)
-                                .color(theme::MUTED),
-                        );
-                    }
-                }
-                crate::model::TunnelProvider::Pinggy => {
-                    ui.label(
-                                RichText::new(
-                                    "Pinggy's free relay forwards the Minecraft TCP stream over SSH and expires after about 60 minutes. Crafthost reconnects automatically and shows the new address. Anyone with the address can reach the server; it is not a private VPN.",
-                                )
-                                .size(9.8)
-                                .color(theme::AMBER),
-                            );
-                    if let Some(left) = pinggy_expiry {
-                        ui.label(
-                                    RichText::new(format!(
-                                        "This session expires in about {} minutes; a fresh address will be shown after the automatic reconnect.",
-                                        left.as_secs() / 60
-                                    ))
-                                    .size(10.0)
-                                    .color(theme::AMBER),
-                                );
-                    }
-                    if let Some(public) = &tunnel_address {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("PINGGY ADDRESS · {public}"))
-                                    .monospace()
-                                    .size(12.5)
-                                    .strong()
-                                    .color(theme::ACCENT),
-                            );
-                            if theme::ghost_button(ui, "Copy Pinggy address").clicked() {
-                                copy_tunnel = true;
-                            }
-                        });
-                    } else if status.is_active() {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(
-                                RichText::new("Connecting the 60-minute Pinggy tunnel…")
+                                RichText::new("Start the server to check its status.")
                                     .size(10.5)
                                     .color(theme::MUTED),
                             );
+                        }
+                        if checking || check.is_some() {
+                            ui.add_space(4.0);
+                            theme::inset().show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                if checking && address.is_some() {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new(
+                                                "Pinging the Minecraft status endpoint…",
+                                            )
+                                            .size(11.0)
+                                            .color(theme::MUTED),
+                                        );
+                                    });
+                                } else if let Some(result) = &check {
+                                    match result {
+                                        CheckResult::Online(status) => {
+                                            ui.horizontal(|ui| {
+                                                theme::chip(ui, "Status online", theme::ACCENT);
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Minecraft responded in {} ms",
+                                                        status.latency_ms
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(theme::MUTED),
+                                                );
+                                            });
+                                            ui.label(
+                                                RichText::new(format!("MOTD · {}", status.motd))
+                                                    .size(11.0)
+                                                    .color(theme::TEXT),
+                                            );
+                                            let version = status
+                                                .version_name
+                                                .as_deref()
+                                                .unwrap_or("unknown version");
+                                            let protocol = status
+                                                .protocol
+                                                .map(|protocol| format!("protocol {protocol}"))
+                                                .unwrap_or_else(|| "protocol unknown".to_string());
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Version · {version} ({protocol})"
+                                                ))
+                                                .size(11.0)
+                                                .color(theme::MUTED),
+                                            );
+                                            let players = match (
+                                                status.players_online,
+                                                status.players_max,
+                                            ) {
+                                                (Some(online), Some(max)) => {
+                                                    format!("Players · {online}/{max}")
+                                                }
+                                                (Some(online), None) => {
+                                                    format!("Players · {online}")
+                                                }
+                                                _ => "Players · unknown".to_string(),
+                                            };
+                                            ui.label(
+                                                RichText::new(players)
+                                                    .size(11.0)
+                                                    .color(theme::MUTED),
+                                            );
+                                        }
+                                        CheckResult::Offline(error) => {
+                                            theme::chip(ui, "Status offline", theme::AMBER);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Status check failed · {}",
+                                                    error.label()
+                                                ))
+                                                .size(10.5)
+                                                .color(theme::MUTED),
+                                            );
+                                            ui.label(
+                                                RichText::new(&error.detail)
+                                                    .size(10.5)
+                                                    .color(theme::MUTED),
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    },
+                );
+            }
+            {
+                let ui = &mut cols[1];
+                ui.set_max_width(column_width);
+                join_card(ui, column_width, "Invite friends", invite_note, |_| {}, |ui| {
+                    ui.checkbox(&mut tunnel_toggle, "Invite friends without port forwarding");
+                    if tunnel_toggle {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.radio_value(
+                                &mut tunnel_provider,
+                                crate::model::TunnelProvider::Playit,
+                                "playit.gg — stays up",
+                            );
+                            ui.radio_value(
+                                &mut tunnel_provider,
+                                crate::model::TunnelProvider::Pinggy,
+                                "Pinggy quick tunnel — 60 minutes",
+                            );
                         });
-                    } else {
-                        ui.label(
-                            RichText::new("The Pinggy address appears when the server starts.")
-                                .size(10.5)
-                                .color(theme::MUTED),
-                        );
-                    }
-                }
-            }
-            if let Some(error) = &tunnel_error {
-                ui.label(RichText::new(error).size(10.5).color(theme::RED));
-                let raw_tcp_paywall = error.contains("RequiresPlayitPremium")
-                    || error.contains("Raw TCP is a Premium tunnel type")
-                    || error.contains("Raw tunnels such as raw TCP");
-                let needs_tunnel_choice = error.contains("free Minecraft Java tunnel cannot serve");
-                if status.is_active()
-                    && !raw_tcp_paywall
-                    && !needs_tunnel_choice
-                    && theme::ghost_button(ui, "Retry tunnel").clicked()
-                {
-                    retry_tunnel = true;
-                }
-                if raw_tcp_paywall
-                    && java_server
-                    && matches!(
-                        playit_tunnel,
-                        crate::model::PlayitTunnel::RawTcp | crate::model::PlayitTunnel::RawUdp
-                    )
-                {
-                    if theme::ghost_button(ui, "Use Minecraft Java tunnel (free)").clicked() {
-                        use_minecraft_java = true;
-                    }
-                }
-                if raw_tcp_paywall {
-                    ui.label(
-                                RichText::new(
-                                    "Pinggy is a TCP relay and cannot carry a Bedrock UDP listener; it only gives Java TCP clients an address.",
-                                )
-                                .size(9.8)
-                                .color(theme::MUTED),
-                            );
-                }
-                if raw_tcp_paywall
-                    && (java_server || playit_tunnel != crate::model::PlayitTunnel::RawUdp)
-                    && !bedrock_server
-                    && theme::ghost_button(ui, "Use Pinggy quick tunnel").clicked()
-                {
-                    use_pinggy = true;
-                }
-                if raw_tcp_paywall
-                    && (bedrock_server
-                        || (!java_server && playit_tunnel == crate::model::PlayitTunnel::RawUdp))
-                {
-                    ui.label(
-                                RichText::new(
-                                    "A Bedrock/UDP listener needs a playit plan or provider that can carry UDP; Pinggy and the free Java tunnel cannot. Check playit's plan options, then retry raw UDP.",
-                                )
-                                .size(9.8)
-                                .color(theme::MUTED),
-                            );
-                    if theme::ghost_button(ui, "Open playit.gg plan options").clicked() {
-                        open_playit_plans = true;
-                    }
-                }
-            }
-            if let Some(warning) = playit_server.as_ref().and_then(|s| s.warning.as_ref()) {
-                ui.label(RichText::new(warning).size(10.0).color(theme::AMBER));
-            }
-        }
-        ui.label(
-                    RichText::new(format!(
-                        "Manual path (always available): friends on this network use the LAN address above. For friends \
-                         outside it, forward TCP port {port} on your router to this computer and allow \
-                         Java through the firewall; never forward a port you do not need."
-                    ))
-                    .size(10.0)
-                    .color(theme::MUTED),
-                );
-        ui.label(
-            RichText::new(format!("LAN · {lan}"))
-                .size(10.0)
-                .color(theme::MUTED),
-        );
-        if cfg!(windows) {
-            if firewall_java.is_some() {
-                if theme::ghost_button(ui, "Allow Java through Windows Firewall").clicked() {
-                    allow_firewall = true;
-                }
-            } else {
-                ui.label(
-                    RichText::new("Install Java first to add the one-click firewall rule.")
-                        .size(10.0)
-                        .color(theme::MUTED),
-                );
-            }
-        } else {
-            ui.label(
-                RichText::new(
-                    "Automatic firewall rules are Windows-only here; allow Java in your system \
-                             firewall on macOS/Linux if needed.",
-                )
-                .size(10.0)
-                .color(theme::MUTED),
-            );
-        }
-        ui.add_space(6.0);
-
-        ui.label(
-            RichText::new("TEST CLIENT")
-                .size(10.5)
-                .strong()
-                .color(theme::MUTED),
-        );
-        let source_label = match source {
-            JoinSource::Crafthost => "Crafthost test client · offline, no account".to_string(),
-            JoinSource::Custom if custom_set => "Your configured client".to_string(),
-            JoinSource::Custom => "Your client · not configured".to_string(),
-            JoinSource::Launcher => "Prism Launcher / MultiMC".to_string(),
-        };
-        ui.add_enabled_ui(!job_running, |ui| {
-            egui::ComboBox::from_label("Client")
-                .selected_text(source_label)
-                .width(420.0)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(
-                            source == JoinSource::Crafthost,
-                            "Crafthost test client · offline, no account",
-                        )
-                        .clicked()
-                    {
-                        source = JoinSource::Crafthost;
-                    }
-                    let custom = if custom_set {
-                        "Your configured client"
-                    } else {
-                        "Your client · set it in Crafthost settings"
-                    };
-                    if ui
-                        .selectable_label(source == JoinSource::Custom, custom)
-                        .clicked()
-                    {
-                        source = JoinSource::Custom;
-                    }
-                    if !clients.is_empty()
-                        && ui
-                            .selectable_label(
-                                source == JoinSource::Launcher,
-                                "Prism Launcher / MultiMC",
-                            )
-                            .clicked()
-                    {
-                        source = JoinSource::Launcher;
-                    }
-                });
-        });
-
-        if source == JoinSource::Crafthost {
-            ui.add_space(4.0);
-            if proxy {
-                ui.label(
-                            RichText::new(
-                                "This server is a proxy, so it has no client version. Join a backend server through it instead.",
-                            )
-                            .size(11.0)
-                            .color(theme::AMBER),
-                        );
-            } else if versions.is_empty() {
-                if versions_loading {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new("Loading the versions this server can run…")
-                                .size(11.0)
-                                .color(theme::MUTED),
-                        );
-                    });
-                } else if let Some(version_error) = &versions_error {
-                    ui.label(
-                        RichText::new(format!(
-                            "Could not load this server's Minecraft version list: {version_error}"
-                        ))
-                        .size(11.0)
-                        .color(theme::RED),
-                    );
-                    if theme::ghost_button(ui, "Retry version list").clicked() {
-                        retry_versions = true;
-                    }
-                }
-            } else {
-                let launcher_for = |candidate: &str| {
-                    clients.iter().find_map(|client| {
-                        client
-                            .instances
-                            .iter()
-                            .any(|instance| instance.version.as_deref() == Some(candidate))
-                            .then_some(client.label())
-                    })
-                };
-                let current_label = join_version_label(
-                    &version,
-                    client_provision::is_ready(&client_root, &version),
-                    launcher_for(&version),
-                );
-                ui.add_enabled_ui(!job_running, |ui| {
-                    egui::ComboBox::from_label("Minecraft version")
-                        .selected_text(current_label)
-                        .width(420.0)
-                        .show_ui(ui, |ui| {
-                            for candidate in &versions {
-                                let label = join_version_label(
-                                    candidate,
-                                    client_provision::is_ready(&client_root, candidate),
-                                    launcher_for(candidate),
-                                );
-                                if ui.selectable_label(version == *candidate, label).clicked() {
-                                    version = candidate.clone();
+                        match tunnel_provider {
+                            crate::model::TunnelProvider::Playit => {
+                                if !playit_linked || !playit_installed {
+                                    ui.label(
+                                                RichText::new(
+                                                    if playit_linked {
+                                                        "The playit.gg agent is missing. Re-run setup to reinstall the official agent for this Windows user."
+                                                    } else {
+                                                        "playit.gg is not linked yet. Setup opens a claim page once for this Windows user; there is no config file to edit."
+                                                    },
+                                                )
+                                                .size(9.8)
+                                                .color(theme::AMBER),
+                                            );
+                                    if theme::ghost_button(ui, "Set up playit.gg").clicked() {
+                                        open_playit_setup = true;
+                                    }
+                                }
+                                if playit_linked
+                                    && playit_installed
+                                    && theme::ghost_button(ui, "Re-link playit.gg").clicked()
+                                {
+                                    relink_playit = true;
+                                }
+                                let mut raw_tcp = playit_tunnel == crate::model::PlayitTunnel::RawTcp;
+                                let mut raw_udp = playit_tunnel == crate::model::PlayitTunnel::RawUdp;
+                                let raw_udp_port_label = if java_server {
+                                    "UDP service or Geyser Bedrock port"
+                                } else {
+                                    "UDP port"
+                                };
+                                if java_server {
+                                    ui.label(
+                                                RichText::new(if raw_udp {
+                                                    "Tunnel type: Raw UDP (plan-checked by playit). It gives a name.joinmc.link:port address for one UDP listener; the Java address is not exposed while this is selected."
+                                                } else if raw_tcp {
+                                                    "Tunnel type: Raw TCP (Premium). It gives a name.joinmc.link:port address for a non-Java TCP service; the free Minecraft Java tunnel is normally a better fit for a Java game server."
+                                                } else {
+                                                    "Tunnel type: Minecraft Java (free). It gives a name.joinmc.link address without a public port; Crafthost gives playit the local server port."
+                                                })
+                                                .size(9.8)
+                                                .color(theme::MUTED),
+                                            );
+                                    if !raw_udp {
+                                        ui.checkbox(
+                                                    &mut playit_bedrock,
+                                                    "Also expose a Bedrock/Geyser UDP port with a raw UDP companion (plan-checked by playit)",
+                                                );
+                                        ui.label(
+                                                    RichText::new(if playit_bedrock {
+                                                        if raw_tcp {
+                                                            "The raw TCP address stays primary; the raw UDP companion exposes the Bedrock port. If playit refuses it, the TCP address stays live and the exact answer is shown here."
+                                                        } else {
+                                                            "The free Java address stays primary; the raw UDP companion exposes the Bedrock port. If playit refuses it, Java stays live and the exact answer is shown here."
+                                                        }
+                                                    } else {
+                                                        if cfg.geyser {
+                                                            "Geyser is installed. Bedrock players need a UDP address: tick the companion above to keep Java and add Bedrock, or select raw UDP to replace Java with one UDP address."
+                                                        } else {
+                                                            "If this server has Geyser or another UDP listener, tick the companion above to keep Java and add UDP, or select raw UDP to replace Java with one UDP address."
+                                                        }
+                                                    })
+                                                    .size(9.8)
+                                                    .color(theme::AMBER),
+                                                );
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut raw_tcp,
+                                            "Use raw TCP instead (Premium; for a custom non-Java TCP port)",
+                                        )
+                                        .changed()
+                                    {
+                                        playit_tunnel = if raw_tcp {
+                                            crate::model::PlayitTunnel::RawTcp
+                                        } else {
+                                            crate::model::PlayitTunnel::Auto
+                                        };
+                                        raw_udp = false;
+                                    }
+                                    if ui
+                                                .checkbox(
+                                                    &mut raw_udp,
+                                                    "Use raw UDP instead (plan-checked by playit; Bedrock/Geyser or another UDP port)",
+                                                )
+                                                .changed()
+                                            {
+                                                playit_tunnel = if raw_udp {
+                                                    crate::model::PlayitTunnel::RawUdp
+                                                } else {
+                                                    crate::model::PlayitTunnel::Auto
+                                                };
+                                                raw_tcp = false;
+                                                if raw_udp {
+                                                    playit_bedrock = false;
+                                                }
+                                            }
+                                } else if bedrock_server {
+                                    ui.label(
+                                                RichText::new(
+                                                    "Bedrock uses UDP. Choose raw UDP to expose its server port; the free Minecraft Java tunnel cannot carry it.",
+                                                )
+                                                .size(9.8)
+                                                .color(theme::AMBER),
+                                            );
+                                    ui.checkbox(
+                                        &mut raw_udp,
+                                        "Use raw UDP (plan-checked by playit) for Bedrock's UDP port",
+                                    );
+                                    if raw_udp {
+                                        playit_tunnel = crate::model::PlayitTunnel::RawUdp;
+                                    } else if playit_tunnel == crate::model::PlayitTunnel::RawUdp {
+                                        playit_tunnel = crate::model::PlayitTunnel::Auto;
+                                    }
+                                    tunnel_fallback = false;
+                                } else {
+                                    ui.label(
+                                                RichText::new(
+                                                    "This server is not a standard Minecraft Java game server (it is a proxy or an unknown type), so playit's free Java tunnel would expose the wrong protocol. Choose the raw protocol this port needs.",
+                                                )
+                                                .size(9.8)
+                                                .color(theme::AMBER),
+                                            );
+                                    if ui
+                                        .checkbox(
+                                            &mut raw_tcp,
+                                            "Use raw TCP (Premium) for this server's TCP port",
+                                        )
+                                        .changed()
+                                    {
+                                        playit_tunnel = if raw_tcp {
+                                            crate::model::PlayitTunnel::RawTcp
+                                        } else {
+                                            crate::model::PlayitTunnel::Auto
+                                        };
+                                        raw_udp = false;
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut raw_udp,
+                                            "Use raw UDP (plan-checked by playit) for this server's UDP port",
+                                        )
+                                        .changed()
+                                    {
+                                        playit_tunnel = if raw_udp {
+                                            crate::model::PlayitTunnel::RawUdp
+                                        } else {
+                                            crate::model::PlayitTunnel::Auto
+                                        };
+                                        raw_tcp = false;
+                                    }
+                                    if !raw_tcp && !raw_udp {
+                                        ui.label(
+                                                    RichText::new(
+                                                        "Choose raw TCP, raw UDP, or use Pinggy. Crafthost will not silently downgrade this server to a Java tunnel.",
+                                                    )
+                                                    .size(9.8)
+                                                    .color(theme::AMBER),
+                                                );
+                                        if theme::ghost_button(ui, "Use Pinggy quick tunnel").clicked() {
+                                            use_pinggy = true;
+                                        }
+                                    }
+                                }
+                                if raw_udp || playit_bedrock {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(if raw_udp {
+                                                raw_udp_port_label
+                                            } else {
+                                                "Geyser Bedrock port for the companion"
+                                            })
+                                            .size(10.0)
+                                            .color(theme::MUTED),
+                                        );
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut bedrock_port)
+                                                    .range(1024..=65535)
+                                                    .speed(1.0),
+                                            )
+                                            .changed()
+                                        {
+                                            bedrock_port_changed = true;
+                                        }
+                                    });
+                                    ui.label(
+                                                RichText::new(if raw_udp {
+                                                    "This sends playit's documented raw-ports UDP request as the server's primary tunnel. Selecting it replaces the Java address while active; a free-account refusal is shown with a switch to Java or Pinggy."
+                                                } else {
+                                                    "This adds playit's documented raw-ports UDP request alongside the Java tunnel. A free-account refusal is shown with a switch to disable the companion or use Pinggy; the Java address stays live."
+                                                })
+                                                .size(9.8)
+                                                .color(theme::MUTED),
+                                            );
+                                }
+                                if java_server || raw_tcp || raw_udp {
+                                    ui.checkbox(
+                                        &mut tunnel_fallback,
+                                        if java_server && !raw_tcp && !raw_udp {
+                                            "Add a second Minecraft Java address (same agent and network)"
+                                        } else {
+                                            "Add a second raw address (same agent and network)"
+                                        },
+                                    );
+                                    ui.label(
+                                                RichText::new(if java_server && !raw_tcp && !raw_udp {
+                                                    "Both addresses use the same playit agent and network; the second is another tunnel, not an independent route. Playit may refuse it when no allocation is left, and the primary address stays live."
+                                                } else {
+                                                    "Both addresses use the same playit agent and network; the fallback only helps if one address allocation breaks. Raw tunnels can require Premium, and a fallback uses a second port allocation; if playit refuses it the primary stays live."
+                                                })
+                                                .size(9.8)
+                                                .color(theme::MUTED),
+                                            );
+                                } else {
+                                    tunnel_fallback = false;
+                                }
+                                if let Some(server) = &playit_server {
+                                    if let Some(primary) = &server.primary {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} · {}",
+                                                    if java_server && !raw_tcp && !raw_udp {
+                                                        "MINECRAFT JAVA ADDRESS"
+                                                    } else if raw_udp {
+                                                        "PLAYIT UDP ADDRESS"
+                                                    } else {
+                                                        "PLAYIT ADDRESS"
+                                                    },
+                                                    primary.address
+                                                ))
+                                                .monospace()
+                                                .size(12.5)
+                                                .strong()
+                                                .color(theme::ACCENT),
+                                            );
+                                            if theme::ghost_button(ui, "Copy playit address").clicked() {
+                                                copy_tunnel = true;
+                                            }
+                                        });
+                                    }
+                                    if let Some(fallback) = &server.fallback {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "FALLBACK ADDRESS · {}",
+                                                    fallback.address
+                                                ))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(theme::TEXT),
+                                            );
+                                            if theme::ghost_button(ui, "Copy fallback address").clicked() {
+                                                copy_playit_fallback = true;
+                                            }
+                                        });
+                                    }
+                                    if let Some(bedrock) = &server.bedrock {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "BEDROCK UDP ADDRESS · {}",
+                                                    bedrock.address
+                                                ))
+                                                .monospace()
+                                                .size(11.5)
+                                                .strong()
+                                                .color(theme::ACCENT),
+                                            );
+                                            if theme::ghost_button(ui, "Copy Bedrock address").clicked() {
+                                                copy_playit_bedrock = true;
+                                            }
+                                        });
+                                    }
+                                    if let Some(warning) = &server.warning {
+                                        ui.label(RichText::new(warning).size(9.8).color(theme::AMBER));
+                                        if playit_bedrock
+                                            && warning.contains("Bedrock UDP tunnel")
+                                            && theme::ghost_button(ui, "Turn off Bedrock companion").clicked()
+                                        {
+                                            playit_bedrock = false;
+                                        }
+                                    }
+                                } else if status.is_active() {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new(
+                                                "playit.gg is creating the tunnel and waiting for an address…",
+                                            )
+                                            .size(10.5)
+                                            .color(theme::MUTED),
+                                        );
+                                    });
+                                } else {
+                                    ui.label(
+                                        RichText::new("The playit.gg address appears when the server starts.")
+                                            .size(10.5)
+                                            .color(theme::MUTED),
+                                    );
                                 }
                             }
-                        });
-                });
-                ui.label(
-                            RichText::new(format!(
-                                "Versions come from {} and Mojang, not from another launcher. A version marked ready is already downloaded in Crafthost.",
-                                ServerFlavor::from_software(&cfg.software)
-                                    .map(|flavor| flavor.label())
-                                    .unwrap_or("this server")
-                            ))
-                            .size(10.0)
-                            .color(theme::MUTED),
-                        );
-                if !client_provision::launchable_version(&version) {
-                    ui.label(
-                                RichText::new(
-                                    "Minecraft versions older than 1.6 are not supported by Crafthost's test client. Choose 1.6 or newer, or set your own client command.",
-                                )
-                                .size(10.5)
-                                .color(theme::AMBER),
-                            );
-                }
-                if client_provision::is_ready(&client_root, &version) {
-                    ui.label(
-                                RichText::new(
-                                    "Already downloaded in Crafthost; the test starts without fetching it again.",
-                                )
-                                .size(10.0)
-                                .color(theme::ACCENT),
-                            );
-                } else if catalog_ready {
-                    ui.label(
-                                RichText::new(
-                                    "Crafthost downloads this client jar, its libraries, natives and asset objects into its own test-clients folder, then reuses them.",
-                                )
-                                .size(10.0)
-                                .color(theme::MUTED),
-                            );
-                }
-            }
-            // Offered even when the catalog could not load: a partial
-            // or damaged download must always be removable.
-            if !proxy
-                && !version.trim().is_empty()
-                && !job_running
-                && client_provision::has_files(&client_root, &version)
-                && theme::ghost_button(ui, "Delete downloaded client").clicked()
-            {
-                delete_client = true;
-            }
-            if !proxy && !version.trim().is_empty() {
-                if let Some(flavor) = loader_flavor {
-                    ui.label(
-                                RichText::new(format!(
-                                    "This server runs {}. Crafthost's test client is the vanilla Mojang client, so a {} server that requires its loader will refuse it. Use your own signed-in client with the matching mods for an exact test.",
-                                    flavor.label(),
-                                    flavor.label()
-                                ))
-                                .size(10.5)
-                                .color(theme::AMBER),
-                            );
-                }
-                if online_mode {
-                    ui.label(
-                                RichText::new(
-                                    "This server has online-mode=true, so it only accepts a signed-in Microsoft account. Crafthost's offline test client cannot join it: use your own client command in settings, or turn online-mode off for a local test.",
-                                )
-                                .size(10.5)
-                                .color(theme::AMBER),
-                            );
-                } else {
-                    ui.label(
-                                RichText::new(
-                                    "This server allows offline players (online-mode=false), so Crafthost joins as CrafthostTest without a Microsoft account.",
-                                )
-                                .size(10.5)
-                                .color(theme::MUTED),
-                            );
-                }
-            }
-        } else if source == JoinSource::Custom {
-            ui.add_space(4.0);
-            if custom_set {
-                ui.label(
-                    RichText::new(&self.cfg.join_client_path)
-                        .monospace()
-                        .size(10.5)
-                        .color(theme::TEXT),
-                );
-                if !self.cfg.join_client_args.trim().is_empty() {
-                    ui.label(
-                        RichText::new(&self.cfg.join_client_args)
-                            .monospace()
-                            .size(10.0)
-                            .color(theme::MUTED),
-                    );
-                }
-                ui.label(
-                            RichText::new(
-                                "Uses {server}, {port}, {address}, {version} and {player}. Crafthost does not sign in; that client owns the account and Minecraft version.",
-                            )
-                            .size(10.0)
-                            .color(theme::MUTED),
-                        );
-            } else {
-                ui.label(
-                            RichText::new(
-                                "No client executable is set. Crafthost does not guess another launcher's install location.",
-                            )
-                            .size(11.0)
-                            .color(theme::AMBER),
-                        );
-            }
-            if theme::ghost_button(ui, "Open Crafthost settings").clicked() {
-                open_settings = true;
-            }
-            if let Some(official) = &official {
-                ui.label(
-                            RichText::new(format!(
-                                "Detected the official Minecraft Launcher at {}. Crafthost does not read or write that folder and never uses it automatically.",
-                                official.display()
-                            ))
-                            .size(9.8)
-                            .color(theme::MUTED),
-                        );
-            }
-        }
-
-        if source == JoinSource::Launcher {
-            if clients.len() > 1 {
-                egui::ComboBox::from_label("Launcher")
-                    .selected_text(clients[selected_client].label())
-                    .width(420.0)
-                    .show_ui(ui, |ui| {
-                        for (index, choice) in clients.iter().enumerate() {
-                            if ui
-                                .selectable_label(selected_client == index, choice.label())
-                                .clicked()
-                            {
-                                selected_client = index;
-                                selected_instance =
-                                    join::choose_instance(&choice.instances, "", &cfg.version)
-                                        .unwrap_or_default();
-                                client_changed = true;
+                            crate::model::TunnelProvider::Pinggy => {
+                                ui.label(
+                                            RichText::new(
+                                                "Pinggy's free relay forwards the Minecraft TCP stream over SSH and expires after about 60 minutes. Crafthost reconnects automatically and shows the new address. Anyone with the address can reach the server; it is not a private VPN.",
+                                            )
+                                            .size(9.8)
+                                            .color(theme::AMBER),
+                                        );
+                                if let Some(left) = pinggy_expiry {
+                                    ui.label(
+                                                RichText::new(format!(
+                                                    "This session expires in about {} minutes; a fresh address will be shown after the automatic reconnect.",
+                                                    left.as_secs() / 60
+                                                ))
+                                                .size(10.0)
+                                                .color(theme::AMBER),
+                                            );
+                                }
+                                if let Some(public) = &tunnel_address {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("PINGGY ADDRESS · {public}"))
+                                                .monospace()
+                                                .size(12.5)
+                                                .strong()
+                                                .color(theme::ACCENT),
+                                        );
+                                        if theme::ghost_button(ui, "Copy Pinggy address").clicked() {
+                                            copy_tunnel = true;
+                                        }
+                                    });
+                                } else if status.is_active() {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new("Connecting the 60-minute Pinggy tunnel…")
+                                                .size(10.5)
+                                                .color(theme::MUTED),
+                                        );
+                                    });
+                                } else {
+                                    ui.label(
+                                        RichText::new("The Pinggy address appears when the server starts.")
+                                            .size(10.5)
+                                            .color(theme::MUTED),
+                                    );
+                                }
                             }
                         }
-                    });
-                ui.add_space(2.0);
-            }
-
-            if let Some(client) = &client {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Minecraft client").size(13.0).strong());
-                    if clients.len() <= 1 {
-                        theme::chip(ui, client.label(), theme::BLUE);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::ghost_button(ui, "Refresh").clicked() {
-                            refresh = true;
+                        if let Some(error) = &tunnel_error {
+                            ui.label(RichText::new(error).size(10.5).color(theme::RED));
+                            let raw_tcp_paywall = error.contains("RequiresPlayitPremium")
+                                || error.contains("Raw TCP is a Premium tunnel type")
+                                || error.contains("Raw tunnels such as raw TCP");
+                            let needs_tunnel_choice = error.contains("free Minecraft Java tunnel cannot serve");
+                            if status.is_active()
+                                && !raw_tcp_paywall
+                                && !needs_tunnel_choice
+                                && theme::ghost_button(ui, "Retry tunnel").clicked()
+                            {
+                                retry_tunnel = true;
+                            }
+                            if raw_tcp_paywall
+                                && java_server
+                                && matches!(
+                                    playit_tunnel,
+                                    crate::model::PlayitTunnel::RawTcp | crate::model::PlayitTunnel::RawUdp
+                                )
+                            {
+                                if theme::ghost_button(ui, "Use Minecraft Java tunnel (free)").clicked() {
+                                    use_minecraft_java = true;
+                                }
+                            }
+                            if raw_tcp_paywall {
+                                ui.label(
+                                            RichText::new(
+                                                "Pinggy is a TCP relay and cannot carry a Bedrock UDP listener; it only gives Java TCP clients an address.",
+                                            )
+                                            .size(9.8)
+                                            .color(theme::MUTED),
+                                        );
+                            }
+                            if raw_tcp_paywall
+                                && (java_server || playit_tunnel != crate::model::PlayitTunnel::RawUdp)
+                                && !bedrock_server
+                                && theme::ghost_button(ui, "Use Pinggy quick tunnel").clicked()
+                            {
+                                use_pinggy = true;
+                            }
+                            if raw_tcp_paywall
+                                && (bedrock_server
+                                    || (!java_server && playit_tunnel == crate::model::PlayitTunnel::RawUdp))
+                            {
+                                ui.label(
+                                            RichText::new(
+                                                "A Bedrock/UDP listener needs a playit plan or provider that can carry UDP; Pinggy and the free Java tunnel cannot. Check playit's plan options, then retry raw UDP.",
+                                            )
+                                            .size(9.8)
+                                            .color(theme::MUTED),
+                                        );
+                                if theme::ghost_button(ui, "Open playit.gg plan options").clicked() {
+                                    open_playit_plans = true;
+                                }
+                            }
                         }
-                    });
+                        if let Some(warning) = playit_server.as_ref().and_then(|s| s.warning.as_ref()) {
+                            ui.label(RichText::new(warning).size(10.0).color(theme::AMBER));
+                        }
+                    }
                 });
-                ui.add_space(2.0);
-                if client.instances.is_empty() {
+                ui.set_max_width(column_width);
+                join_card(
+                    ui,
+                    column_width,
+                    "Manual path",
+                    "always available",
+                    |_| {},
+                    |ui| {
                     ui.label(
-                            RichText::new(format!(
-                                "{} is installed, but it has no instances yet. Create one there, then refresh.",
-                                client.label()
-                            ))
-                            .size(11.5)
-                            .color(theme::AMBER),
-                        );
-                    ui.add_space(4.0);
-                    fallback_buttons(
-                        ui,
-                        official.as_deref(),
-                        address.is_some(),
-                        &mut open_official,
-                        &mut open_download,
+                        RichText::new(format!(
+                            "Friends on this network use the LAN address above. For friends outside it, forward TCP port {port} on your router to this computer and allow Java through the firewall; never forward a port you do not need."
+                        ))
+                        .size(10.0)
+                        .color(theme::MUTED),
                     );
-                } else {
-                    // The launcher picker above can change the detected
-                    // client, so the instance selection is resolved from the
-                    // current client rather than a stale id.
-                    let current = client
-                        .instances
-                        .iter()
-                        .find(|instance| instance.id == selected_instance)
-                        .map(|instance| instance.label())
-                        .unwrap_or_else(|| "Choose an instance".to_string());
-                    egui::ComboBox::from_label("Instance")
-                        .selected_text(current)
-                        .width(420.0)
-                        .show_ui(ui, |ui| {
-                            for instance in &client.instances {
+                    ui.label(
+                        RichText::new(format!("LAN · {lan}"))
+                            .size(10.0)
+                            .color(theme::MUTED),
+                    );
+                    if cfg!(windows) {
+                        if firewall_java.is_some() {
+                            if theme::ghost_button(ui, "Allow Java through Windows Firewall").clicked()
+                            {
+                                allow_firewall = true;
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    "Install Java first to add the one-click firewall rule.",
+                                )
+                                .size(10.0)
+                                .color(theme::MUTED),
+                            );
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "Automatic firewall rules are Windows-only here; allow Java in your system firewall on macOS/Linux if needed.",
+                            )
+                            .size(10.0)
+                            .color(theme::MUTED),
+                        );
+                    }
+                });
+            }
+            {
+                let ui = &mut cols[0];
+                ui.set_max_width(column_width);
+                let head_status = status;
+                let head_can_launch = can_launch;
+                let head_source = source;
+                let head_online_mode = online_mode;
+                join_card(
+                    ui,
+                    column_width,
+                    "Test client",
+                    source_note,
+                    |ui| {
+                        join_launch_action(
+                            ui,
+                            head_status,
+                            head_can_launch,
+                            head_source,
+                            head_online_mode,
+                            &mut launch,
+                            &mut start_and_join,
+                        )
+                    },
+                    |ui| {
+                    // The card now sits in one column, so the pickers take the column
+                    // width instead of a width that would overlap the other column.
+                    let combo_width = (column_width - 160.0).max(180.0);
+                    let source_label = match source {
+                        JoinSource::Crafthost => "Crafthost test client · offline, no account".to_string(),
+                        JoinSource::Custom if custom_set => "Your configured client".to_string(),
+                        JoinSource::Custom => "Your client · not configured".to_string(),
+                        JoinSource::Launcher => "Prism Launcher / MultiMC".to_string(),
+                    };
+                    ui.add_enabled_ui(!job_running, |ui| {
+                        egui::ComboBox::from_label("Client")
+                            .selected_text(source_label)
+                            .width(combo_width)
+                            .show_ui(ui, |ui| {
                                 if ui
                                     .selectable_label(
-                                        selected_instance == instance.id,
-                                        instance.label(),
+                                        source == JoinSource::Crafthost,
+                                        "Crafthost test client · offline, no account",
                                     )
                                     .clicked()
                                 {
-                                    selected_instance = instance.id.clone();
+                                    source = JoinSource::Crafthost;
+                                }
+                                let custom = if custom_set {
+                                    "Your configured client"
+                                } else {
+                                    "Your client · set it in Crafthost settings"
+                                };
+                                if ui
+                                    .selectable_label(source == JoinSource::Custom, custom)
+                                    .clicked()
+                                {
+                                    source = JoinSource::Custom;
+                                }
+                                if !clients.is_empty()
+                                    && ui
+                                        .selectable_label(
+                                            source == JoinSource::Launcher,
+                                            "Prism Launcher / MultiMC",
+                                        )
+                                        .clicked()
+                                {
+                                    source = JoinSource::Launcher;
+                                }
+                            });
+                    });
+
+                    if source == JoinSource::Crafthost {
+                        ui.add_space(4.0);
+                        if proxy {
+                            ui.label(
+                                        RichText::new(
+                                            "This server is a proxy, so it has no client version. Join a backend server through it instead.",
+                                        )
+                                        .size(11.0)
+                                        .color(theme::AMBER),
+                                    );
+                        } else if versions.is_empty() {
+                            if versions_loading {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new("Loading the versions this server can run…")
+                                            .size(11.0)
+                                            .color(theme::MUTED),
+                                    );
+                                });
+                            } else if let Some(version_error) = &versions_error {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Could not load this server's Minecraft version list: {version_error}"
+                                    ))
+                                    .size(11.0)
+                                    .color(theme::RED),
+                                );
+                                if theme::ghost_button(ui, "Retry version list").clicked() {
+                                    retry_versions = true;
                                 }
                             }
+                        } else {
+                            let launcher_for = |candidate: &str| {
+                                clients.iter().find_map(|client| {
+                                    client
+                                        .instances
+                                        .iter()
+                                        .any(|instance| instance.version.as_deref() == Some(candidate))
+                                        .then_some(client.label())
+                                })
+                            };
+                            let current_label = join_version_label(
+                                &version,
+                                client_provision::is_ready(&client_root, &version),
+                                launcher_for(&version),
+                            );
+                            ui.add_enabled_ui(!job_running, |ui| {
+                                egui::ComboBox::from_label("Minecraft version")
+                                    .selected_text(current_label)
+                                    .width(combo_width)
+                                    .show_ui(ui, |ui| {
+                                        for candidate in &versions {
+                                            let label = join_version_label(
+                                                candidate,
+                                                client_provision::is_ready(&client_root, candidate),
+                                                launcher_for(candidate),
+                                            );
+                                            if ui.selectable_label(version == *candidate, label).clicked() {
+                                                version = candidate.clone();
+                                            }
+                                        }
+                                    });
+                            });
+                            ui.label(
+                                        RichText::new(format!(
+                                            "Versions come from {} and Mojang, not from another launcher. A version marked ready is already downloaded in Crafthost.",
+                                            ServerFlavor::from_software(&cfg.software)
+                                                .map(|flavor| flavor.label())
+                                                .unwrap_or("this server")
+                                        ))
+                                        .size(10.0)
+                                        .color(theme::MUTED),
+                                    );
+                            if !client_provision::launchable_version(&version) {
+                                ui.label(
+                                            RichText::new(
+                                                "Minecraft versions older than 1.6 are not supported by Crafthost's test client. Choose 1.6 or newer, or set your own client command.",
+                                            )
+                                            .size(10.5)
+                                            .color(theme::AMBER),
+                                        );
+                            }
+                            if client_provision::is_ready(&client_root, &version) {
+                                ui.label(
+                                            RichText::new(
+                                                "Already downloaded in Crafthost; the test starts without fetching it again.",
+                                            )
+                                            .size(10.0)
+                                            .color(theme::ACCENT),
+                                        );
+                            } else if catalog_ready {
+                                ui.label(
+                                            RichText::new(
+                                                "Crafthost downloads this client jar, its libraries, natives and asset objects into its own test-clients folder, then reuses them.",
+                                            )
+                                            .size(10.0)
+                                            .color(theme::MUTED),
+                                        );
+                            }
+                        }
+                        // Offered even when the catalog could not load: a partial
+                        // or damaged download must always be removable.
+                        if !proxy
+                            && !version.trim().is_empty()
+                            && !job_running
+                            && client_provision::has_files(&client_root, &version)
+                            && theme::ghost_button(ui, "Delete downloaded client").clicked()
+                        {
+                            delete_client = true;
+                        }
+                        if !proxy && !version.trim().is_empty() {
+                            if let Some(flavor) = loader_flavor {
+                                ui.label(
+                                            RichText::new(format!(
+                                                "This server runs {}. Crafthost's test client is the vanilla Mojang client, so a {} server that requires its loader will refuse it. Use your own signed-in client with the matching mods for an exact test.",
+                                                flavor.label(),
+                                                flavor.label()
+                                            ))
+                                            .size(10.5)
+                                            .color(theme::AMBER),
+                                        );
+                            }
+                            if online_mode {
+                                ui.label(
+                                            RichText::new(
+                                                "This server has online-mode=true, so it only accepts a signed-in Microsoft account. Crafthost's offline test client cannot join it: use your own client command in settings, or turn online-mode off for a local test.",
+                                            )
+                                            .size(10.5)
+                                            .color(theme::AMBER),
+                                        );
+                            } else {
+                                ui.label(
+                                            RichText::new(
+                                                "This server allows offline players (online-mode=false), so Crafthost joins as CrafthostTest without a Microsoft account.",
+                                            )
+                                            .size(10.5)
+                                            .color(theme::MUTED),
+                                        );
+                            }
+                        }
+                    } else if source == JoinSource::Custom {
+                        ui.add_space(4.0);
+                        if custom_set {
+                            ui.label(
+                                RichText::new(&self.cfg.join_client_path)
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(theme::TEXT),
+                            );
+                            if !self.cfg.join_client_args.trim().is_empty() {
+                                ui.label(
+                                    RichText::new(&self.cfg.join_client_args)
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(theme::MUTED),
+                                );
+                            }
+                            ui.label(
+                                        RichText::new(
+                                            "Uses {server}, {port}, {address}, {version} and {player}. Crafthost does not sign in; that client owns the account and Minecraft version.",
+                                        )
+                                        .size(10.0)
+                                        .color(theme::MUTED),
+                                    );
+                        } else {
+                            ui.label(
+                                        RichText::new(
+                                            "No client executable is set. Crafthost does not guess another launcher's install location.",
+                                        )
+                                        .size(11.0)
+                                        .color(theme::AMBER),
+                                    );
+                        }
+                        if theme::ghost_button(ui, "Open Crafthost settings").clicked() {
+                            open_settings = true;
+                        }
+                        if let Some(official) = &official {
+                            ui.label(
+                                        RichText::new(format!(
+                                            "Detected the official Minecraft Launcher at {}. Crafthost does not read or write that folder and never uses it automatically.",
+                                            official.display()
+                                        ))
+                                        .size(9.8)
+                                        .color(theme::MUTED),
+                                    );
+                        }
+                    }
+
+                    if source == JoinSource::Launcher {
+                        if clients.len() > 1 {
+                            egui::ComboBox::from_label("Launcher")
+                                .selected_text(clients[selected_client].label())
+                                .width(combo_width)
+                                .show_ui(ui, |ui| {
+                                    for (index, choice) in clients.iter().enumerate() {
+                                        if ui
+                                            .selectable_label(selected_client == index, choice.label())
+                                            .clicked()
+                                        {
+                                            selected_client = index;
+                                            selected_instance =
+                                                join::choose_instance(&choice.instances, "", &cfg.version)
+                                                    .unwrap_or_default();
+                                            client_changed = true;
+                                        }
+                                    }
+                                });
+                            ui.add_space(2.0);
+                        }
+
+                        if let Some(client) = &client {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Minecraft client").size(13.0).strong());
+                                if clients.len() <= 1 {
+                                    theme::chip(ui, client.label(), theme::BLUE);
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if theme::ghost_button(ui, "Refresh").clicked() {
+                                        refresh = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(2.0);
+                            if client.instances.is_empty() {
+                                ui.label(
+                                        RichText::new(format!(
+                                            "{} is installed, but it has no instances yet. Create one there, then refresh.",
+                                            client.label()
+                                        ))
+                                        .size(11.5)
+                                        .color(theme::AMBER),
+                                    );
+                                ui.add_space(4.0);
+                                fallback_buttons(
+                                    ui,
+                                    official.as_deref(),
+                                    address.is_some(),
+                                    &mut open_official,
+                                    &mut open_download,
+                                );
+                            } else {
+                                // The launcher picker above can change the detected
+                                // client, so the instance selection is resolved from the
+                                // current client rather than a stale id.
+                                let current = client
+                                    .instances
+                                    .iter()
+                                    .find(|instance| instance.id == selected_instance)
+                                    .map(|instance| instance.label())
+                                    .unwrap_or_else(|| "Choose an instance".to_string());
+                                egui::ComboBox::from_label("Instance")
+                                    .selected_text(current)
+                                    .width(combo_width)
+                                    .show_ui(ui, |ui| {
+                                        for instance in &client.instances {
+                                            if ui
+                                                .selectable_label(
+                                                    selected_instance == instance.id,
+                                                    instance.label(),
+                                                )
+                                                .clicked()
+                                            {
+                                                selected_instance = instance.id.clone();
+                                            }
+                                        }
+                                    });
+                                ui.label(
+                                        RichText::new(
+                                            "Launches this instance and joins the address above using Minecraft's Quick Play support.",
+                                        )
+                                        .size(10.5)
+                                        .color(theme::MUTED),
+                                    );
+                            }
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Minecraft client").size(13.0).strong());
+                                theme::chip(ui, "official launcher", theme::MUTED);
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if theme::ghost_button(ui, "Refresh").clicked() {
+                                        refresh = true;
+                                    }
+                                });
+                            });
+                            ui.label(
+                                    RichText::new(
+                                        "Crafthost can direct-join Prism Launcher and MultiMC. The official launcher has no supported server-launch command, so copy the address and use Multiplayer → Direct Connection.",
+                                    )
+                                    .size(11.5)
+                                    .color(theme::MUTED),
+                                );
+                            ui.add_space(3.0);
+                            fallback_buttons(
+                                ui,
+                                official.as_deref(),
+                                address.is_some(),
+                                &mut open_official,
+                                &mut open_download,
+                            );
+                            ui.label(
+                                RichText::new(if official.is_some() && address.is_some() {
+                                    "Opening the launcher also copies the address."
+                                } else if official.is_some() || address.is_none() {
+                                    "Set server-port in Settings first; there is no join address to copy."
+                                } else {
+                                    "Copy the address and paste it into Minecraft's Direct Connection screen."
+                                })
+                                .size(10.5)
+                                .color(theme::MUTED),
+                            );
+                            if official.is_none() && cfg!(windows) {
+                                ui.label(
+                                        RichText::new(
+                                            "Using the Microsoft Store launcher? Open it from the Start menu; Crafthost cannot detect that package.",
+                                        )
+                                        .size(10.5)
+                                        .color(theme::MUTED),
+                                    );
+                            }
+                        }
+                    }
+
+                    if let Some(error) = &error {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(error).size(11.5).color(if pending {
+                            theme::AMBER
+                        } else {
+                            theme::RED
+                        }));
+                    }
+                    if job_running {
+                        ui.add_space(6.0);
+                        theme::inset().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new(&job_step).size(11.0).color(theme::TEXT));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:.0}%",
+                                            (job_fraction * 100.0).clamp(0.0, 100.0)
+                                        ))
+                                        .size(10.5)
+                                        .color(theme::MUTED),
+                                    );
+                                });
+                            });
+                            ui.add(
+                                egui::ProgressBar::new(job_fraction.clamp(0.0, 1.0))
+                                    .desired_width(ui.available_width()),
+                            );
+                            if theme::ghost_button(ui, "Cancel download").clicked() {
+                                cancel_job = true;
+                            }
                         });
-                    ui.label(
-                            RichText::new(
-                                "Launches this instance and joins the address above using Minecraft's Quick Play support.",
-                            )
-                            .size(10.5)
-                            .color(theme::MUTED),
-                        );
-                }
-            } else {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Minecraft client").size(13.0).strong());
-                    theme::chip(ui, "official launcher", theme::MUTED);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::ghost_button(ui, "Refresh").clicked() {
-                            refresh = true;
+                    } else if let Some(job_error) = &job_error {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(job_error).size(11.0).color(theme::RED));
+                        if theme::ghost_button(ui, "Retry download").clicked() {
+                            retry_job = true;
                         }
-                    });
-                });
-                ui.label(
-                        RichText::new(
-                            "Crafthost can direct-join Prism Launcher and MultiMC. The official launcher has no supported server-launch command, so copy the address and use Multiplayer → Direct Connection.",
-                        )
-                        .size(11.5)
-                        .color(theme::MUTED),
-                    );
-                ui.add_space(3.0);
-                fallback_buttons(
-                    ui,
-                    official.as_deref(),
-                    address.is_some(),
-                    &mut open_official,
-                    &mut open_download,
-                );
-                ui.label(
-                    RichText::new(if official.is_some() && address.is_some() {
-                        "Opening the launcher also copies the address."
-                    } else if official.is_some() || address.is_none() {
-                        "Set server-port in Settings first; there is no join address to copy."
-                    } else {
-                        "Copy the address and paste it into Minecraft's Direct Connection screen."
-                    })
-                    .size(10.5)
-                    .color(theme::MUTED),
-                );
-                if official.is_none() && cfg!(windows) {
-                    ui.label(
-                            RichText::new(
-                                "Using the Microsoft Store launcher? Open it from the Start menu; Crafthost cannot detect that package.",
-                            )
-                            .size(10.5)
-                            .color(theme::MUTED),
-                        );
-                }
-            }
-        }
-
-        if let Some(error) = &error {
-            ui.add_space(6.0);
-            ui.label(RichText::new(error).size(11.5).color(if pending {
-                theme::AMBER
-            } else {
-                theme::RED
-            }));
-        }
-        if job_running {
-            ui.add_space(6.0);
-            theme::inset().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new(&job_step).size(11.0).color(theme::TEXT));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "{:.0}%",
-                                (job_fraction * 100.0).clamp(0.0, 100.0)
-                            ))
-                            .size(10.5)
-                            .color(theme::MUTED),
-                        );
-                    });
-                });
-                ui.add(
-                    egui::ProgressBar::new(job_fraction.clamp(0.0, 1.0))
-                        .desired_width(ui.available_width()),
-                );
-                if theme::ghost_button(ui, "Cancel download").clicked() {
-                    cancel_job = true;
-                }
-            });
-        } else if let Some(job_error) = &job_error {
-            ui.add_space(6.0);
-            ui.label(RichText::new(job_error).size(11.0).color(theme::RED));
-            if theme::ghost_button(ui, "Retry download").clicked() {
-                retry_job = true;
-            }
-        }
-        if let Some(launched) = &launched {
-            ui.add_space(6.0);
-            ui.label(RichText::new(launched).size(11.0).color(theme::ACCENT));
-        }
-        if client_running {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                theme::chip(ui, "test client running", theme::ACCENT);
-                if theme::ghost_button(ui, "Stop test client").clicked() {
-                    stop_client = true;
-                }
-            });
-        }
-        if pending {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(
-                    RichText::new("Starting the server; the test client opens when it is ready…")
-                        .size(11.5)
-                        .color(theme::AMBER),
-                );
-                if theme::ghost_button(ui, "Cancel").clicked() {
-                    cancel_pending = true;
-                }
-            });
-        }
-
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let can_launch = !pending
-                    && !job_running
-                    && !client_running
-                    && address.is_some()
-                    && match source {
-                        JoinSource::Crafthost => {
-                            // A version already provisioned stays usable
-                            // even when the catalog cannot be fetched.
-                            !proxy
-                                && (catalog_ready
-                                    || client_provision::is_ready(&client_root, &version))
-                                && !version.trim().is_empty()
-                                && !online_mode
-                                && client_provision::launchable_version(&version)
-                        }
-                        JoinSource::Custom => custom_set,
-                        JoinSource::Launcher => client.as_ref().is_some_and(|client| {
-                            client
-                                .instances
-                                .iter()
-                                .any(|instance| instance.id == selected_instance)
-                        }),
-                    };
-                if status == Status::Running && can_launch {
-                    if theme::ghost_button(ui, "Test join now").clicked() {
-                        launch = true;
                     }
-                } else if status == Status::Stopped && can_launch {
-                    if theme::primary_button(ui, "Start & test join").clicked() {
-                        start_and_join = true;
+                    if let Some(launched) = &launched {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(launched).size(11.0).color(theme::ACCENT));
                     }
-                } else if status == Status::Starting && can_launch {
-                    ui.label(
-                        RichText::new("Server is starting…")
-                            .size(11.5)
-                            .color(theme::AMBER),
-                    );
-                } else if status == Status::Stopping {
-                    ui.label(
-                        RichText::new("Wait for the server to stop.")
-                            .size(11.5)
-                            .color(theme::MUTED),
-                    );
-                } else if status == Status::Running
-                    && source == JoinSource::Crafthost
-                    && online_mode
-                {
-                    ui.label(
-                        RichText::new("Account required for this server")
-                            .size(11.0)
-                            .color(theme::AMBER),
-                    );
-                }
-            });
+                    if client_running {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            theme::chip(ui, "test client running", theme::ACCENT);
+                            if theme::ghost_button(ui, "Stop test client").clicked() {
+                                stop_client = true;
+                            }
+                        });
+                    }
+                    if pending {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Starting the server; the test client opens when it is ready…")
+                                    .size(11.5)
+                                    .color(theme::AMBER),
+                            );
+                            if theme::ghost_button(ui, "Cancel").clicked() {
+                                cancel_pending = true;
+                            }
+                        });
+                    }
+
+                });
+            }
         });
 
         let version_changed = self.join.version != version;
@@ -3992,5 +4048,69 @@ impl App {
                 state.confirm_backup_delete = None;
             }
         }
+    }
+}
+
+/// One card in the Test join tab. Settings and the app settings use the same
+/// header; the body stays with the caller so no join control is copied.
+fn join_card(
+    ui: &mut egui::Ui,
+    width: f32,
+    title: &str,
+    note: &str,
+    buttons: impl FnOnce(&mut egui::Ui),
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    // The caller passes the outer card width; the frame adds an inner margin
+    // on each side, and sizing the inner UI to the outer width would make
+    // adjacent cards overlap.
+    let content_width = (width - f32::from(theme::CARD_MARGIN) * 2.0).max(120.0);
+    theme::card().show(ui, |ui| {
+        ui.set_width(content_width);
+        ui.set_max_width(content_width);
+        card_header(ui, title, note, buttons);
+        body(ui);
+    });
+    ui.add_space(10.0);
+}
+
+/// The launch action lives in the Test client card head, as in the approved
+/// layout. Keeping the state rules here means the button and its status labels
+/// cannot drift from the launch path.
+fn join_launch_action(
+    ui: &mut egui::Ui,
+    status: Status,
+    can_launch: bool,
+    source: JoinSource,
+    online_mode: bool,
+    launch: &mut bool,
+    start_and_join: &mut bool,
+) {
+    if status == Status::Running && can_launch {
+        if theme::ghost_button(ui, "Test join now").clicked() {
+            *launch = true;
+        }
+    } else if status == Status::Stopped && can_launch {
+        if theme::primary_button(ui, "Start & test join").clicked() {
+            *start_and_join = true;
+        }
+    } else if status == Status::Starting && can_launch {
+        ui.label(
+            RichText::new("Server is starting…")
+                .size(11.5)
+                .color(theme::AMBER),
+        );
+    } else if status == Status::Stopping {
+        ui.label(
+            RichText::new("Wait for the server to stop.")
+                .size(11.5)
+                .color(theme::MUTED),
+        );
+    } else if status == Status::Running && source == JoinSource::Crafthost && online_mode {
+        ui.label(
+            RichText::new("Account required for this server")
+                .size(11.0)
+                .color(theme::AMBER),
+        );
     }
 }

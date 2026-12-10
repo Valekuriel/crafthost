@@ -3,6 +3,7 @@ use egui::{Color32, FontFamily, FontId, Stroke, TextStyle};
 pub const BG: Color32 = Color32::from_rgb(16, 18, 21);
 pub const PANEL: Color32 = Color32::from_rgb(22, 25, 29);
 pub const CARD: Color32 = Color32::from_rgb(30, 34, 39);
+pub const CARD_MARGIN: i8 = 14;
 pub const CARD_HOVER: Color32 = Color32::from_rgb(37, 42, 48);
 pub const CARD_SELECTED: Color32 = Color32::from_rgb(40, 54, 44);
 pub const INPUT: Color32 = Color32::from_rgb(20, 23, 27);
@@ -87,7 +88,7 @@ pub fn card() -> egui::Frame {
         .fill(CARD)
         .stroke(Stroke::new(1.0_f32, LINE))
         .corner_radius(10)
-        .inner_margin(egui::Margin::same(14))
+        .inner_margin(egui::Margin::same(CARD_MARGIN))
 }
 
 pub fn inset() -> egui::Frame {
