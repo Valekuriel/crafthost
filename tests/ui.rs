@@ -373,6 +373,7 @@ fn server_config(id: &str, name: &str, dir: &Path) -> ServerConfig {
 }
 
 fn make_app(ctx: &egui::Context, servers: Vec<ServerConfig>) -> App {
+    let has_servers = !servers.is_empty();
     let mut app = App::with_config(
         ctx,
         AppConfig {
@@ -380,6 +381,9 @@ fn make_app(ctx: &egui::Context, servers: Vec<ServerConfig>) -> App {
             ..Default::default()
         },
     );
+    // Most tests exercise the server view. The separate server-list screen has
+    // its own test; production starts on the list.
+    app.show_server_list = !has_servers;
     // A missing-Java test must report the state, not start a real Adoptium
     // download in the background. Production defaults this to on.
     app.java_auto_download = false;
@@ -527,12 +531,12 @@ fn save_png(image: &image::RgbaImage, dir: &Path, name: &str) {
 
 fn compare_with_baseline(image: &image::RgbaImage, name: &str) {
     let path = baseline_dir().join(format!("{name}.png"));
+    if std::env::var_os("CRAFTHOST_UPDATE_SNAPSHOTS").is_some() {
+        save_png(image, &baseline_dir(), name);
+        eprintln!("ui: wrote baseline {name}.png");
+        return;
+    }
     if !path.exists() {
-        if std::env::var_os("CRAFTHOST_UPDATE_SNAPSHOTS").is_some() {
-            save_png(image, &baseline_dir(), name);
-            eprintln!("ui: wrote baseline {name}.png");
-            return;
-        }
         panic!(
             "{name}: no baseline in tests/ui_snapshots. Run with \
              CRAFTHOST_UPDATE_SNAPSHOTS=1 to write it, then inspect the PNG."
@@ -3974,7 +3978,9 @@ fn renaming_a_scrolled_file_keeps_its_row_in_place() {
     let mut harness = harness(app);
     harness.get_by_label("Files").click();
     harness.run_steps(2);
-    scroll(&mut harness, egui::pos2(700.0, 500.0), -2000.0);
+    // The tab content starts below the taller hero, so scroll inside the file
+    // table itself rather than the page above it.
+    scroll(&mut harness, egui::pos2(700.0, 620.0), -2000.0);
     harness.run_steps(2);
 
     let before = bounds(&harness, "scroll-39.txt");
@@ -7730,6 +7736,62 @@ fn settings_edits_save_and_dialogs_render() {
         draft.jvm_args, "-XX:+UseSerialGC",
         "the saved draft should match what was typed"
     );
+}
+
+#[test]
+fn server_list_opens_a_server_and_returns_to_the_list() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let alpha = server_dir("list-alpha");
+    let beta = server_dir("list-beta");
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![
+            server_config("list-alpha", "Alpha", &alpha),
+            server_config("list-beta", "Beta", &beta),
+        ],
+    );
+    app.show_server_list = true;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    harness.get_by_label("YOUR LIBRARY");
+    assert_eq!(
+        harness.get_all_by_label("Alpha").count(),
+        2,
+        "the sidebar and the card both name Alpha"
+    );
+    assert_eq!(harness.get_all_by_label("Beta").count(), 2);
+    snapshot(&mut harness, "33-server-list");
+
+    // The cards have the real actions; the first card belongs to Alpha.
+    harness
+        .get_all_by_label("Open console")
+        .next()
+        .expect("Alpha's card action")
+        .click();
+    harness.run_steps(2);
+    assert!(!harness.state().show_server_list);
+    assert_eq!(harness.state().selected.as_deref(), Some("list-alpha"));
+
+    harness.get_by_label("All servers").click();
+    harness.run_steps(2);
+    assert!(harness.state().show_server_list);
+
+    harness
+        .get_all_by_label("Open console")
+        .last()
+        .expect("Beta's card action")
+        .click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().selected.as_deref(), Some("list-beta"));
+
+    harness.get_by_label("All servers").click();
+    harness.run_steps(2);
+    harness.get_by_label("New server").click();
+    harness.run_steps(2);
+    assert!(harness.state().new.open, "the list's action opens the form");
 }
 
 #[test]
@@ -13083,8 +13145,8 @@ fn join_server_launches_the_selected_prism_instance_and_remembers_it() {
     harness.run_steps(1);
     assert_eq!(launched.lock().unwrap().len(), 1);
     assert!(
-        !harness.state().join.open,
-        "the dialog closes after joining"
+        harness.state().join.open,
+        "the Test join tab stays open after joining"
     );
 
     // An EULA answer must not throw away the join intent. The client opens
@@ -13650,9 +13712,13 @@ fn closing_the_join_dialog_does_not_launch_a_finished_download() {
     };
     let mut harness = harness(app);
     harness.run_steps(1);
-    harness.get_all_by_label("Close").last().unwrap().click();
+    // Leaving Test join is the tab equivalent of closing the old window.
+    harness.get_by_label("Console").click();
     harness.run_steps(2);
-    assert!(cancel.load(Ordering::SeqCst), "closing must cancel the job");
+    assert!(
+        cancel.load(Ordering::SeqCst),
+        "leaving the tab must cancel the job"
+    );
     assert!(
         !harness.state().join.job.launch_when_ready,
         "a cancel must clear the pending launch"
@@ -16633,78 +16699,7 @@ fn crafthost_settings_shows_the_version_installed_by_the_update_helper() {
 }
 
 #[test]
-fn whats_new_opens_once_after_an_update_and_not_on_a_fresh_install() {
-    let _guard = serial();
-    let _scratch = scratch();
-    let ctx = settled_ctx();
-
-    // A fresh install has no previous version, so it must not show the panel.
-    let mut fresh = App::with_config(&ctx, AppConfig::default());
-    fresh.note_run_version(false);
-    assert!(
-        fresh.changelog.open.is_none(),
-        "a fresh install has no previous version"
-    );
-    assert_eq!(fresh.cfg.last_version, crafthost::version::VERSION);
-    let mut fresh = harness(fresh);
-    fresh.run_steps(2);
-    assert!(fresh
-        .query_by_label("What changed in this version")
-        .is_none());
-    assert_eq!(
-        AppConfig::load().last_version,
-        crafthost::version::VERSION,
-        "the first start must record its version"
-    );
-    drop(fresh);
-
-    // First start after an update from 0.2.1.
-    let mut cfg = AppConfig::default();
-    cfg.last_version = "0.2.1".to_string();
-    cfg.save();
-    let mut updated = App::with_config(&ctx, AppConfig::load());
-    updated.note_run_version(false);
-    assert_eq!(
-        updated.changelog.open.as_deref(),
-        Some(crafthost::version::VERSION)
-    );
-    assert_eq!(updated.cfg.last_version, crafthost::version::VERSION);
-    let mut updated = harness(updated);
-    updated.run_steps(2);
-    updated.get_by_label("What changed in this version");
-    for item in changelog::notes_for("0.2.2").expect("0.2.2 notes").items {
-        updated.get_by_label(&format!("• {item}"));
-    }
-    snapshot_only(&mut updated, "32-whats-new");
-    updated.press_key(egui::Key::Escape);
-    updated.run_steps(2);
-    assert!(
-        updated.state().changelog.open.is_none(),
-        "Escape must close the panel"
-    );
-    assert_eq!(
-        AppConfig::load().last_version,
-        crafthost::version::VERSION,
-        "the version must be stored once and stay current"
-    );
-    drop(updated);
-
-    // The second start of the same version must not show it again.
-    let mut second = App::with_config(&ctx, AppConfig::load());
-    second.note_run_version(false);
-    assert!(
-        second.changelog.open.is_none(),
-        "the panel must not open twice for one version"
-    );
-    let mut second = harness(second);
-    second.run_steps(2);
-    assert!(second
-        .query_by_label("What changed in this version")
-        .is_none());
-}
-
-#[test]
-fn real_startup_shows_whats_new_once_and_records_the_version() {
+fn real_startup_records_the_version_once() {
     let _guard = serial();
     let _scratch = scratch();
     let ctx = settled_ctx();
@@ -16715,54 +16710,16 @@ fn real_startup_shows_whats_new_once_and_records_the_version() {
     cfg.last_version = "0.2.1".to_string();
     cfg.save();
     let first = App::new(&ctx);
-    assert_eq!(
-        first.changelog.open.as_deref(),
-        Some(crafthost::version::VERSION),
-        "a real start after an update must open the notes"
-    );
     assert_eq!(first.cfg.last_version, crafthost::version::VERSION);
     drop(first);
 
     let second = App::new(&ctx);
-    assert!(
-        second.changelog.open.is_none(),
-        "a real second start must not open the notes again"
-    );
+    assert_eq!(second.cfg.last_version, crafthost::version::VERSION);
     drop(second);
 
     fs::remove_file(config_path()).expect("remove the scratch config");
     let fresh = App::new(&ctx);
-    assert!(
-        fresh.changelog.open.is_none(),
-        "a fresh install has no previous version"
-    );
     assert_eq!(fresh.cfg.last_version, crafthost::version::VERSION);
-}
-
-#[test]
-fn whats_new_waits_for_the_first_run_server_form() {
-    let _guard = serial();
-    let _scratch = scratch();
-    let ctx = settled_ctx();
-
-    let mut app = App::with_config(&ctx, AppConfig::default());
-    app.changelog.open = Some(crafthost::version::VERSION.to_string());
-    app.new.open = true;
-    let mut harness = harness(app);
-    harness.run_steps(2);
-
-    harness.get_by_label("New Minecraft server");
-    assert!(
-        harness
-            .query_by_label("What changed in this version")
-            .is_none(),
-        "the notes must not open on top of the first-run form"
-    );
-    assert_eq!(
-        harness.state().changelog.open.as_deref(),
-        Some(crafthost::version::VERSION),
-        "the notes stay pending until the form closes"
-    );
 }
 
 #[test]
@@ -16807,6 +16764,19 @@ fn about_area_shows_the_version_license_footer_and_both_legal_texts() {
 
     harness.get_by_label("About Crafthost");
     harness.get_by_label(&format!("Version {}", crafthost::version::VERSION));
+    harness.get_by_label(&format!("What's new in {}", crafthost::version::VERSION));
+    for item in changelog::notes_for(crafthost::version::VERSION)
+        .expect("release notes for the running version")
+        .items
+    {
+        harness.get_by_label(&format!("• {item}"));
+    }
+    assert!(
+        harness
+            .query_by_label("What changed in this version")
+            .is_none(),
+        "the one-time notes window must not exist"
+    );
     harness.get_by_label("Public name: Valekuriel");
     harness.get_by_label(crafthost::legal::LICENSE);
     harness.get_by_label(crafthost::legal::FOOTER);

@@ -85,8 +85,14 @@ pub fn show(ctx: &egui::Context, content: impl FnOnce(&mut Ui)) {
 }
 
 fn logo(ui: &mut Ui) {
-    let texture = logo_texture(ui.ctx());
     let (_, rect) = ui.allocate_space(Vec2::splat(24.0));
+    paint_logo(ui, rect);
+}
+
+/// Draws the branded mark into an existing rectangle. The empty state uses it
+/// inside a rounded tile without allocating a second row.
+pub(crate) fn paint_logo(ui: &Ui, rect: Rect) {
+    let texture = logo_texture(ui.ctx());
     ui.painter().image(
         texture.id(),
         rect,

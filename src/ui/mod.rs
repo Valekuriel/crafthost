@@ -7,6 +7,7 @@ pub mod dialogs;
 pub mod files;
 pub mod mods;
 pub mod players;
+pub mod server_list;
 pub mod settings;
 pub mod setup;
 pub mod sidebar;

@@ -461,15 +461,40 @@ fn about_card(ui: &mut egui::Ui) {
         ui.label(RichText::new(legal::LICENSE).size(10.5).color(theme::TEXT));
         ui.label(RichText::new(legal::FOOTER).size(10.5).color(theme::MUTED));
         ui.add_space(4.0);
-        for (title, text) in [
-            ("Terms of Use", legal::TERMS),
-            ("Privacy Policy", legal::PRIVACY),
-        ] {
-            egui::CollapsingHeader::new(RichText::new(title).size(12.0).strong())
-                .id_salt(title)
-                .show(ui, |ui| {
-                    ui.label(RichText::new(text).size(10.5).color(theme::MUTED));
+        // The three short cards sit side by side like the approved layout. The
+        // legal texts stay collapsed; the notes for this version start open.
+        ui.columns(3, |columns| {
+            for (index, (title, text)) in [
+                ("Terms of Use", legal::TERMS),
+                ("Privacy Policy", legal::PRIVACY),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                egui::CollapsingHeader::new(RichText::new(title).size(12.0).strong())
+                    .id_salt(title)
+                    .show(&mut columns[index], |ui| {
+                        ui.label(RichText::new(text).size(10.5).color(theme::MUTED));
+                    });
+            }
+            if let Some(note) = crate::changelog::notes_for(crate::version::VERSION) {
+                egui::CollapsingHeader::new(
+                    RichText::new(format!("What's new in {}", note.version))
+                        .size(12.0)
+                        .strong(),
+                )
+                .id_salt("whats-new")
+                .default_open(true)
+                .show(&mut columns[2], |ui| {
+                    for item in note.items {
+                        ui.label(
+                            RichText::new(format!("• {item}"))
+                                .size(10.5)
+                                .color(theme::MUTED),
+                        );
+                    }
                 });
-        }
+            }
+        });
     });
 }

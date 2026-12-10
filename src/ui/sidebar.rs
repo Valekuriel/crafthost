@@ -1,11 +1,64 @@
 use egui::{Align, Layout, RichText};
 
-use crate::app::{App, Tab};
+use crate::app::App;
 use crate::runtime::Status;
 use crate::theme;
 
 impl App {
     pub fn sidebar(&mut self, ui: &mut egui::Ui) {
+        let show_list = self.show_server_list;
+        let mut go_list = false;
+        let all = egui::Frame::new()
+            .fill(if show_list {
+                theme::CARD_SELECTED
+            } else {
+                theme::CARD
+            })
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                if show_list {
+                    theme::ACCENT.gamma_multiply(0.6)
+                } else {
+                    theme::LINE
+                },
+            ))
+            .corner_radius(9)
+            .inner_margin(egui::Margin::symmetric(11, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    // A real button owns the accessible name, so the row can be
+                    // reached with the keyboard and by label-driven tests.
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("All servers")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(theme::TEXT),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        go_list = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(self.cfg.servers.len().to_string())
+                                .size(11.0)
+                                .color(theme::MUTED),
+                        );
+                    });
+                });
+            })
+            .response
+            .interact(egui::Sense::click());
+        if all.clicked() || go_list {
+            self.show_server_list = true;
+        }
+        ui.add_space(8.0);
+
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("SERVERS")
@@ -23,11 +76,30 @@ impl App {
         });
         ui.add_space(6.0);
 
-        let rows: Vec<(String, String, Status)> = self
+        let rows: Vec<(String, String, Status, String, usize)> = self
             .cfg
             .servers
             .iter()
-            .map(|s| (s.id.clone(), s.name.clone(), self.status_of(&s.id)))
+            .map(|server| {
+                let status = self.status_of(&server.id);
+                let players = self
+                    .runtimes
+                    .get(&server.id)
+                    .map(|runtime| runtime.cache.players.len())
+                    .unwrap_or(0);
+                let meta = if server.software.is_empty() || server.version.is_empty() {
+                    status.label().to_string()
+                } else {
+                    format!("{} · {}", server.software, server.version)
+                };
+                (
+                    server.id.clone(),
+                    server.name.clone(),
+                    status,
+                    meta,
+                    players,
+                )
+            })
             .collect();
 
         let mut pick: Option<String> = None;
@@ -44,8 +116,9 @@ impl App {
                             .color(theme::MUTED),
                     );
                 }
-                for (id, name, status) in &rows {
-                    let selected = self.selected.as_deref() == Some(id.as_str());
+                for (id, name, status, meta, players) in &rows {
+                    let selected =
+                        !self.show_server_list && self.selected.as_deref() == Some(id.as_str());
                     let fill = if selected {
                         theme::CARD_SELECTED
                     } else {
@@ -79,8 +152,13 @@ impl App {
                                     ui.label(
                                         RichText::new(name).size(13.5).strong().color(theme::TEXT),
                                     );
-                                    ui.label(RichText::new(status.label()).size(11.0).color(color));
+                                    ui.label(RichText::new(meta).size(10.5).color(theme::MUTED));
                                 });
+                                if *players > 0 {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        theme::chip(ui, &players.to_string(), theme::ACCENT);
+                                    });
+                                }
                             });
                         })
                         .response;
@@ -101,11 +179,7 @@ impl App {
             });
 
         if let Some(id) = pick {
-            self.selected = Some(id.clone());
-            if !self.server_ui.contains_key(&id) {
-                self.load_server(&id);
-            }
-            self.tab = Tab::Console;
+            self.open_server(&id);
         }
 
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {

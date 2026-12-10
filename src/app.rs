@@ -10,7 +10,6 @@ use egui::{Align, Color32, Layout, RichText};
 
 use crate::backup::{self, BackupInfo, BackupRunOutcome};
 use crate::catalog;
-use crate::changelog;
 use crate::client_provision;
 use crate::files::{self, FilesState};
 use crate::firewall;
@@ -35,11 +34,12 @@ use crate::update;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Console,
-    Settings,
     Players,
+    Mods,
     Files,
     Backups,
-    Mods,
+    Settings,
+    Join,
 }
 
 #[derive(Clone)]
@@ -982,6 +982,9 @@ pub struct App {
     pending_properties: HashMap<String, PendingPropertiesSave>,
     pub selected: Option<String>,
     pub tab: Tab,
+    /// True while the separate server-list screen is shown. The server view is
+    /// shown when a server is opened from the list or the sidebar.
+    pub show_server_list: bool,
 
     pub new: NewServerForm,
     pub versions: Async<Vec<VersionEntry>>,
@@ -1054,8 +1057,6 @@ pub struct App {
     pub update: UpdateUi,
     /// Project icons already downloaded for the Mods & Plugins tab.
     pub icons: crate::icons::IconCache,
-    /// One-time "what's new" notes for the first start on a newer version.
-    pub changelog: changelog::Changelog,
     /// Close confirmation and graceful-stop state for live servers.
     pub close: CloseUi,
 
@@ -1213,7 +1214,7 @@ impl App {
         update::cleanup_stale();
         let mut app = Self::with_config(ctx, AppConfig::load());
         let updated = update::updated_notice();
-        app.note_run_version(updated.is_some());
+        app.note_run_version();
         app.update.auto_check_pending = true;
         if let Some(version) = updated {
             app.record_update_success(&version);
@@ -1253,6 +1254,7 @@ impl App {
             server_ui: HashMap::new(),
             pending_properties: HashMap::new(),
             tab: Tab::Console,
+            show_server_list: true,
             new: NewServerForm::default(),
             versions: Async::new(),
             version_list: Vec::new(),
@@ -1291,7 +1293,6 @@ impl App {
             update_manifest_url: update::MANIFEST_URL.to_string(),
             update: UpdateUi::default(),
             icons: crate::icons::IconCache::default(),
-            changelog: changelog::Changelog::default(),
             close: CloseUi::default(),
             jobs: Vec::new(),
             delete_grace: Duration::from_secs(10),
@@ -1457,10 +1458,14 @@ impl App {
 
     // ------------------------------------------------------------- app updates
 
-    /// Records the running version in the app settings once and opens the
-    /// one-time release notes when this start follows an update.
-    pub fn note_run_version(&mut self, updated_now: bool) {
-        self.changelog = changelog::Changelog::start(&mut self.cfg, updated_now);
+    /// Records the running version in the app settings once. The release notes
+    /// for that version are always available in Crafthost settings, so startup
+    /// has no one-time panel to open.
+    pub fn note_run_version(&mut self) {
+        if self.cfg.last_version.trim() != crate::version::VERSION {
+            self.cfg.last_version = crate::version::VERSION.to_string();
+            self.cfg.save();
+        }
     }
 
     pub fn record_update_success(&mut self, version: &str) {
@@ -4633,14 +4638,38 @@ impl App {
         }
     }
 
-    /// Opens the join dialog and detects Prism/MultiMC afresh, so installing a
-    /// launcher while Crafthost is open does not require a restart. A switch to
-    /// another server clears the previous launch, but reopening the same dialog
+    /// Opens one server's view from the server list or the sidebar.
+    pub fn open_server(&mut self, id: &str) {
+        self.selected = Some(id.to_string());
+        self.show_server_list = false;
+        self.tab = Tab::Console;
+        if !self.server_ui.contains_key(id) {
+            self.load_server(id);
+        }
+    }
+
+    /// Leaving the Test join tab is the tab equivalent of closing the old join
+    /// window: a pending download is cancelled, but a client already running is
+    /// left alone.
+    fn leave_join_tab(&mut self) {
+        self.join.open = false;
+        self.join.pending = false;
+        self.cancel_join_provision();
+    }
+
+    /// Opens the Test join tab and detects Prism/MultiMC afresh, so installing
+    /// a launcher while Crafthost is open does not require a restart. A switch
+    /// to another server clears the previous launch, but reopening the same tab
     /// keeps its test client and download progress.
     pub fn open_join(&mut self, id: &str) {
         let Some(cfg) = self.cfg.find(id).cloned() else {
             return;
         };
+        // The tab belongs to the selected server, so opening it for another
+        // server also switches the view instead of fighting the tab next frame.
+        self.selected = Some(id.to_string());
+        self.show_server_list = false;
+        self.tab = Tab::Join;
         if self.join.server.as_deref() != Some(id) {
             self.stop_test_client();
             // The worker may still be downloading for the old dialog. Cancel it
@@ -4685,6 +4714,7 @@ impl App {
         if self.join.version.trim().is_empty() {
             self.join.version = cfg.version.clone();
         }
+        self.tab = Tab::Join;
         self.ctx.request_repaint();
     }
 
@@ -5514,9 +5544,9 @@ impl App {
         }
         match self.live_status_of(id) {
             Status::Running => {
-                if self.launch_join(id) {
-                    self.join.open = false;
-                }
+                // The Test join tab stays open after the client starts; the
+                // running client and its Stop action are shown there.
+                self.launch_join(id);
             }
             Status::Starting => {
                 self.join.pending = true;
@@ -5574,9 +5604,7 @@ impl App {
         };
         let status = self.live_status_of(&id);
         if status == Status::Running {
-            if self.launch_join(&id) {
-                self.join.open = false;
-            } else {
+            if !self.launch_join(&id) {
                 // A missing address or instance should show its error once, not
                 // retry every frame while the server stays Running.
                 self.join.pending = false;
@@ -7378,6 +7406,7 @@ impl App {
             return;
         }
         self.selected = Some(config.id.clone());
+        self.show_server_list = false;
         self.load_server(&config.id);
         self.tab = Tab::Console;
         self.new = NewServerForm::default();
@@ -8326,6 +8355,29 @@ impl App {
     fn empty_state(&mut self, ui: &mut egui::Ui) {
         ui.add_space(60.0);
         ui.vertical_centered(|ui| {
+            let (tile, _) =
+                ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
+            ui.painter().rect_filled(tile, 18.0, theme::CARD);
+            ui.painter().rect_stroke(
+                tile,
+                18.0,
+                egui::Stroke::new(1.0_f32, theme::LINE),
+                egui::StrokeKind::Inside,
+            );
+            crate::ui::title_bar::paint_logo(ui, tile.shrink(20.0));
+            ui.add_space(6.0);
+            // A painted eyebrow keeps the brand in the title bar the only
+            // accessible "CRAFTHOST" label on the empty screen.
+            let (eyebrow, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.0), egui::Sense::hover());
+            ui.painter().text(
+                eyebrow.center(),
+                egui::Align2::CENTER_CENTER,
+                "CRAFTHOST",
+                egui::FontId::proportional(10.0),
+                theme::ACCENT,
+            );
+            ui.add_space(2.0);
             ui.label(RichText::new("No servers yet").size(24.0).strong());
             ui.add_space(6.0);
             ui.label(
@@ -8405,6 +8457,7 @@ impl App {
         self.cfg.servers.push(cfg);
         self.cfg.save();
         self.selected = self.cfg.servers.last().map(|s| s.id.clone());
+        self.show_server_list = false;
         let id = self.selected.clone().unwrap_or_default();
         self.load_server(&id);
         self.tab = Tab::Console;
@@ -8412,14 +8465,27 @@ impl App {
     }
 
     fn main_panel(&mut self, ui: &mut egui::Ui) {
-        let Some(id) = self.selected.clone() else {
+        if self.cfg.servers.is_empty() {
             self.empty_state(ui);
+            return;
+        }
+        if self.show_server_list {
+            self.server_list(ui);
+            return;
+        }
+        let Some(id) = self.selected.clone() else {
+            self.show_server_list = true;
+            self.server_list(ui);
             return;
         };
         if self.cfg.find(&id).is_none() {
             self.selected = self.cfg.servers.first().map(|s| s.id.clone());
-            self.empty_state(ui);
+            self.show_server_list = true;
+            self.server_list(ui);
             return;
+        }
+        if self.tab != Tab::Join && self.join.open {
+            self.leave_join_tab();
         }
         if !self.server_ui.contains_key(&id) {
             self.load_server(&id);
@@ -8474,61 +8540,56 @@ impl App {
                 // can be taller than the window. Keep every action reachable.
                 egui::ScrollArea::vertical().show(ui, |ui| self.mods_tab(ui, &id));
             }
+            Tab::Join => self.join_tab(ui, &id),
         }
     }
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let tabs = [
-                (Tab::Console, "Console"),
-                (Tab::Settings, "Settings"),
-                (Tab::Players, "Players"),
-                (Tab::Files, "Files"),
-                (Tab::Mods, "Mods & Plugins"),
-                (Tab::Backups, "Backups"),
-            ];
-            for (tab, label) in tabs {
-                let selected = self.tab == tab;
-                let text = RichText::new(label)
-                    .size(13.0)
-                    .color(if selected {
-                        Color32::WHITE
-                    } else {
-                        theme::MUTED
-                    })
-                    .strong();
-                let button = egui::Button::new(text)
-                    .fill(if selected {
-                        theme::CARD
-                    } else {
-                        Color32::TRANSPARENT
-                    })
-                    .corner_radius(7)
-                    .min_size(egui::vec2(92.0, 30.0));
-                if ui.add(button).clicked() {
-                    self.tab = tab;
-                    if tab == Tab::Files {
-                        // Entering Files must not show a listing from before a
-                        // restore or migration changed the folder.
-                        if let Some(selected) = &self.selected {
-                            if let Some(ui) = self.server_ui.get_mut(selected) {
-                                ui.files.reload_requested = true;
-                            }
+        let tabs = [
+            (Tab::Console, "Console", "Live output"),
+            (Tab::Players, "Players", "Whitelist & ops"),
+            (Tab::Mods, "Mods & Plugins", "Search & install"),
+            (Tab::Files, "Files", "Browse & edit"),
+            (Tab::Backups, "Backups", "World archives"),
+            (Tab::Settings, "Settings", "Runtime & config"),
+            (Tab::Join, "Test join", "Ping & launch"),
+        ];
+        let mut chosen: Option<Tab> = None;
+        ui.columns(7, |cols| {
+            for (index, (tab, label, subtitle)) in tabs.iter().enumerate() {
+                if tab_tile(&mut cols[index], label, subtitle, self.tab == *tab).clicked() {
+                    chosen = Some(*tab);
+                }
+            }
+        });
+        if let Some(tab) = chosen {
+            if tab == Tab::Join {
+                if let Some(id) = self.selected.clone() {
+                    self.open_join(&id);
+                }
+            } else {
+                self.tab = tab;
+                if tab == Tab::Files {
+                    // Entering Files must not show a listing from before a
+                    // restore or migration changed the folder.
+                    if let Some(selected) = &self.selected {
+                        if let Some(ui) = self.server_ui.get_mut(selected) {
+                            ui.files.reload_requested = true;
                         }
                     }
-                    if tab == Tab::Mods {
-                        // Mods can change outside this tab (another tool, the
-                        // old Files catalog). Re-read the folder on entry.
-                        if let Some(selected) = &self.selected {
-                            if let Some(ui) = self.server_ui.get_mut(selected) {
-                                ui.catalog.installed_scanned = false;
-                            }
+                }
+                if tab == Tab::Mods {
+                    // Mods can change outside this tab (another tool, the old
+                    // Files catalog). Re-read the folder on entry.
+                    if let Some(selected) = &self.selected {
+                        if let Some(ui) = self.server_ui.get_mut(selected) {
+                            ui.catalog.installed_scanned = false;
                         }
                     }
                 }
             }
-        });
+        }
         ui.add_space(6.0);
     }
 
@@ -8608,6 +8669,7 @@ impl App {
         });
 
         let mut action: Option<&str> = None;
+        let mut open_list = false;
         egui::Frame::new()
             .fill(theme::CARD)
             .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
@@ -8615,10 +8677,39 @@ impl App {
             .inner_margin(egui::Margin::symmetric(16, 14))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                let rect = ui.max_rect();
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 2.0)),
+                    0,
+                    theme::ACCENT,
+                );
+                ui.painter().text(
+                    rect.right_top() + egui::vec2(-18.0, 10.0),
+                    egui::Align2::RIGHT_TOP,
+                    cfg.name.chars().next().unwrap_or('C').to_string(),
+                    egui::FontId::proportional(92.0),
+                    theme::ACCENT.gamma_multiply(0.06),
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Servers").size(10.5).color(theme::MUTED),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        open_list = true;
+                    }
+                    ui.label(RichText::new("/").size(10.5).color(theme::MUTED));
+                    ui.label(RichText::new(&cfg.name).size(10.5).color(theme::TEXT));
+                });
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&cfg.name).size(22.0).strong());
+                            ui.label(RichText::new(&cfg.name).size(26.0).strong());
                             theme::chip(ui, status.label(), status.color());
                             // A start/stop is not a background job, so give the
                             // status chip a moving indicator of its own instead
@@ -8698,71 +8789,72 @@ impl App {
                             if theme::ghost_button(ui, "Stop").clicked() {
                                 action = Some("stop");
                             }
-                        } else {
-                            if theme::primary_button(ui, "Start server").clicked() {
-                                action = Some("start");
-                            }
-                        }
-                    });
-                });
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let uptime_text = match uptime {
-                        Some(secs) => format_duration(secs),
-                        None => "—".to_string(),
-                    };
-                    small_stat(ui, "Uptime", &uptime_text);
-                    small_stat(ui, "Online", &players.to_string());
-                    small_stat(ui, "Memory", &format!("{} MB", cfg.memory_max_mb));
-                    let jar_ready = cfg.has_launch_target();
-                    let jar_state = if jar_ready { "ready" } else { "missing" };
-                    let color = if jar_ready { theme::MUTED } else { theme::AMBER };
-                    ui.label(
-                        RichText::new(if cfg.launch_args.trim().is_empty() {
-                            "Jar"
-                        } else {
-                            "Launch"
-                        })
-                        .size(11.0)
-                        .color(theme::MUTED),
-                    );
-                    ui.label(RichText::new(jar_state).size(11.0).color(color));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // Testing is a diagnostic action; it never displaces
-                        // the normal Start/Stop controls as the primary path.
-                        let join = theme::ghost_button(ui, "Test join");
-                        if join.clicked() {
-                            action = Some("join");
-                        }
-                        if theme::ghost_button(ui, "Open folder").clicked() {
-                            minecraft::reveal_dir(&cfg.dir);
-                        }
-                        if !cfg.has_launch_target()
-                            && !self.jobs.iter().any(|j| j.server.as_deref() == Some(id))
-                        {
-                            if theme::ghost_button(ui, "Download jar").clicked() {
-                                let wanted = cfg.version.clone();
-                                if wanted.is_empty() {
-                                    // A fresh import has no version yet. There is
-                                    // nothing to download until one is picked, and
-                                    // the new-server form is not the place to pick
-                                    // it: send the user to the version picker.
-                                    self.tab = Tab::Settings;
-                                    self.ensure_versions();
-                                    self.toast(
-                                        "Choose a Minecraft version in Settings, then press Download.",
-                                        false,
-                                    );
-                                } else {
-                                    self.download_version(id, wanted);
-                                }
-                            }
+                        } else if theme::primary_button(ui, "Start server").clicked() {
+                            action = Some("start");
                         }
                     });
                 });
             });
 
+        theme::inset().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let uptime_text = match uptime {
+                    Some(secs) => format_duration(secs),
+                    None => "—".to_string(),
+                };
+                small_stat(ui, "Uptime", &uptime_text);
+                small_stat(ui, "Online", &players.to_string());
+                small_stat(ui, "Memory", &format!("{} MB", cfg.memory_max_mb));
+                let jar_ready = cfg.has_launch_target();
+                let jar_state = if jar_ready { "ready" } else { "missing" };
+                let color = if jar_ready {
+                    theme::MUTED
+                } else {
+                    theme::AMBER
+                };
+                ui.label(
+                    RichText::new(if cfg.launch_args.trim().is_empty() {
+                        "Jar"
+                    } else {
+                        "Launch"
+                    })
+                    .size(11.0)
+                    .color(theme::MUTED),
+                );
+                ui.label(RichText::new(jar_state).size(11.0).color(color));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::ghost_button(ui, "Open folder").clicked() {
+                        minecraft::reveal_dir(&cfg.dir);
+                    }
+                    if !cfg.has_launch_target()
+                        && !self.jobs.iter().any(|j| j.server.as_deref() == Some(id))
+                    {
+                        if theme::ghost_button(ui, "Download jar").clicked() {
+                            let wanted = cfg.version.clone();
+                            if wanted.is_empty() {
+                                // A fresh import has no version yet. There is
+                                // nothing to download until one is picked, and
+                                // the new-server form is not the place to pick
+                                // it: send the user to the version picker.
+                                self.tab = Tab::Settings;
+                                self.ensure_versions();
+                                self.toast(
+                                    "Choose a Minecraft version in Settings, then press Download.",
+                                    false,
+                                );
+                            } else {
+                                self.download_version(id, wanted);
+                            }
+                        }
+                    }
+                });
+            });
+        });
+
+        if open_list {
+            self.show_server_list = true;
+        }
         match action {
             Some("start") => self.start_server(id),
             Some("stop") => self.stop_server(id),
@@ -8770,7 +8862,6 @@ impl App {
             Some("restart") => {
                 self.restart_server(id);
             }
-            Some("join") => self.open_join(id),
             _ => {}
         }
         ui.add_space(6.0);
@@ -8781,6 +8872,44 @@ fn small_stat(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.label(RichText::new(label).size(11.0).color(theme::MUTED));
     ui.label(RichText::new(value).size(11.0).color(theme::TEXT).strong());
     ui.add_space(10.0);
+}
+
+/// One tile in the server view's section bar. The button owns the click and
+/// the accessible name; the frame only supplies the selected tile look.
+fn tab_tile(ui: &mut egui::Ui, label: &str, subtitle: &str, selected: bool) -> egui::Response {
+    let frame = egui::Frame::new()
+        .fill(if selected {
+            theme::CARD_SELECTED
+        } else {
+            theme::CARD
+        })
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            if selected { theme::ACCENT } else { theme::LINE },
+        ))
+        .corner_radius(9)
+        .inner_margin(egui::Margin::symmetric(8, 7));
+    frame
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                let response = ui.add(
+                    egui::Button::new(RichText::new(label).size(12.0).strong().color(
+                        if selected {
+                            Color32::WHITE
+                        } else {
+                            theme::TEXT
+                        },
+                    ))
+                    .frame(false)
+                    .min_size(egui::vec2(ui.available_width(), 18.0)),
+                );
+                ui.label(RichText::new(subtitle).size(9.0).color(theme::MUTED));
+                response
+            })
+            .inner
+        })
+        .inner
 }
 
 pub fn format_duration(secs: u64) -> String {
