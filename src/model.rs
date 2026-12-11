@@ -254,6 +254,10 @@ pub struct AppConfig {
     /// first start after an update can show the new release notes once. Empty
     /// on a fresh install, which has no previous version.
     pub last_version: String,
+    /// The app version whose automatic Java cleanup finished. Kept separate
+    /// from `last_version` so a cleanup interrupted by closing the app runs
+    /// again on the next start, and a manual run also counts as done.
+    pub java_cleanup_version: String,
 }
 
 #[derive(Deserialize)]

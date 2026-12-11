@@ -17789,6 +17789,142 @@ fn start_replaces_a_tampered_server_runtime_from_the_shared_cache() {
 }
 
 #[test]
+fn automatic_java_cleanup_runs_once_after_a_new_version_and_shows_its_log() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("auto-java-cleanup");
+    let root = java_runtime::runtime_root(&dir);
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::write(
+        root.join("bin")
+            .join(if cfg!(windows) { "java.exe" } else { "java" }),
+        b"server java",
+    )
+    .unwrap();
+    fs::write(root.join("bin/release"), "JAVA_VERSION=\"21.0.5\"\n").unwrap();
+    java_runtime::write_manifest(&root, 21, "21.0.5", "server folder", None, None).unwrap();
+
+    let cache17 = java_runtime::shared_runtime_root(17);
+    fs::create_dir_all(cache17.join("bin")).unwrap();
+    fs::write(
+        cache17
+            .join("bin")
+            .join(if cfg!(windows) { "java.exe" } else { "java" }),
+        b"unused cache java",
+    )
+    .unwrap();
+    java_runtime::write_manifest(&cache17, 17, "17.0.13", "shared cache", None, None).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("auto-java-cleanup", "Auto cleanup", &dir)],
+    );
+    app.java_cleanup.pending_auto = true;
+    app.java_runtimes_open = true;
+    let mut harness = harness(app);
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        !harness.state().java_cleanup.is_running() && harness.state().java_cleanup.report.is_some()
+    });
+    harness.run_steps(3);
+
+    let report = harness
+        .state()
+        .java_cleanup
+        .report
+        .clone()
+        .expect("the automatic cleanup report");
+    assert!(report.automatic, "startup cleanup must be marked automatic");
+    assert!(
+        report.removed().any(|entry| entry.copy.path == cache17),
+        "the unused Java 17 cache must be in the removed list"
+    );
+    assert!(
+        report.kept().any(|entry| entry.copy.path == root),
+        "the server's Java 21 copy must be in the kept list"
+    );
+    assert!(!cache17.exists(), "the unused cache must be deleted");
+    assert!(root.exists(), "the server's Java must stay");
+    assert_eq!(
+        harness.state().cfg.java_cleanup_version,
+        crafthost::version::VERSION,
+        "finishing the cleanup must record the app version"
+    );
+    harness.get_by_label("Cleanup log (2 copies)");
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("Java cleanup freed")),
+        "the automatic result must be visible as a toast"
+    );
+}
+
+#[test]
+fn java_cleanup_panel_button_runs_the_same_check() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("manual-java-cleanup");
+    let root = java_runtime::runtime_root(&dir);
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::write(
+        root.join("bin")
+            .join(if cfg!(windows) { "java.exe" } else { "java" }),
+        b"server java",
+    )
+    .unwrap();
+    java_runtime::write_manifest(&root, 21, "21.0.5", "server folder", None, None).unwrap();
+
+    let cache17 = java_runtime::shared_runtime_root(17);
+    fs::create_dir_all(cache17.join("bin")).unwrap();
+    fs::write(
+        cache17
+            .join("bin")
+            .join(if cfg!(windows) { "java.exe" } else { "java" }),
+        b"unused cache java",
+    )
+    .unwrap();
+    java_runtime::write_manifest(&cache17, 17, "17.0.13", "shared cache", None, None).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("manual-java-cleanup", "Manual cleanup", &dir)],
+    );
+    app.java_runtimes_open = true;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label("Clean up now").click();
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        !harness.state().java_cleanup.is_running() && harness.state().java_cleanup.report.is_some()
+    });
+    harness.run_steps(3);
+
+    let report = harness
+        .state()
+        .java_cleanup
+        .report
+        .clone()
+        .expect("the manual cleanup report");
+    assert!(!report.automatic, "the button must run a manual cleanup");
+    assert!(
+        !cache17.exists(),
+        "the manual run must remove the unused cache"
+    );
+    assert!(root.exists(), "the manual run must keep the server Java");
+    assert_eq!(
+        harness.state().cfg.java_cleanup_version,
+        crafthost::version::VERSION
+    );
+    harness.get_by_label("Cleanup log (2 copies)");
+    harness.get_by_label("Kept (1)");
+    harness.get_by_label("Removed (1)");
+}
+
+#[test]
 fn removing_a_java_runtime_is_refused_while_its_job_is_running() {
     let _guard = serial();
     let _scratch = scratch();

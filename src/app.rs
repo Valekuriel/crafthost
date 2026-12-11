@@ -13,6 +13,7 @@ use crate::catalog;
 use crate::client_provision;
 use crate::files::{self, FilesState};
 use crate::firewall;
+use crate::java_cleanup;
 use crate::java_runtime;
 use crate::join;
 use crate::loader::{self, LoaderCatalog, LoaderKey, ServerFlavor};
@@ -592,6 +593,28 @@ pub struct UpdateDownload {
     pub cancel: Arc<AtomicBool>,
 }
 
+/// Session state for the once-per-version Java cleanup and its last visible
+/// report. The report is saved beside the config so it survives a restart.
+#[derive(Default)]
+pub struct JavaCleanupUi {
+    pub pending_auto: bool,
+    /// The user pressed Clean up now while the Minecraft catalog was still
+    /// loading. The cleanup starts as manual after the catalog resolves.
+    pub pending_manual: bool,
+    pub running: Async<crate::java_cleanup::CleanupReport>,
+    pub report: Option<crate::java_cleanup::CleanupReport>,
+}
+
+impl JavaCleanupUi {
+    pub fn is_running(&self) -> bool {
+        self.running.running()
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending_auto || self.pending_manual
+    }
+}
+
 /// Session state for the updater. Persisted user intent (skip/last success)
 /// lives in update-state.json, not in the server config.
 pub struct UpdateUi {
@@ -1065,6 +1088,8 @@ pub struct App {
     /// Shared-cache major awaiting the panel's inline delete warning.
     pub java_runtimes_remove_confirm: Option<u32>,
     pub java_setup: JavaSetupState,
+    /// Once-per-version cleanup of Crafthost's own Java copies.
+    pub java_cleanup: JavaCleanupUi,
     /// Start asked for Java and should retry once the background install/copy
     /// has placed the verified runtime in this server's folder.
     pub pending_java_start: Option<String>,
@@ -1244,6 +1269,15 @@ impl App {
         let mut app = Self::with_config(ctx, AppConfig::load());
         let updated = update::updated_notice();
         app.note_run_version();
+        app.java_cleanup.report = crate::java_cleanup::load_report();
+        app.java_cleanup.pending_auto =
+            app.cfg.java_cleanup_version.trim() != crate::version::VERSION;
+        if app.java_cleanup.pending_auto {
+            // The newest Minecraft release decides which shared cache entry
+            // must survive. Fetch the catalog in the background; cleanup waits
+            // for it and falls back to keeping every cache entry if offline.
+            app.ensure_versions();
+        }
         app.update.auto_check_pending = true;
         if let Some(version) = updated {
             app.record_update_success(&version);
@@ -1313,6 +1347,7 @@ impl App {
             java_runtimes_open: false,
             java_runtimes_remove_confirm: None,
             java_setup: JavaSetupState::default(),
+            java_cleanup: JavaCleanupUi::default(),
             pending_java_start: None,
             java_remove_confirm: None,
             java_remove_cache_confirm: None,
@@ -2373,6 +2408,16 @@ impl App {
     }
 
     pub(crate) fn start_server_with_firewall(&mut self, id: &str, ask_firewall: bool) {
+        // Cleanup takes a snapshot of which runtimes a running server uses.
+        // Blocking a start for the few seconds the scan runs keeps that
+        // snapshot true and makes deleting a live runtime impossible.
+        if self.java_cleanup.is_running() {
+            self.toast(
+                "Java cleanup is checking runtimes. Try again in a moment.",
+                false,
+            );
+            return;
+        }
         // A new attempt supersedes the previous failure banner; if this attempt
         // fails, its own reason replaces it.
         self.action_error = None;
@@ -6269,6 +6314,13 @@ impl App {
     }
 
     fn begin_java_install(&mut self, major: u32, server_id: Option<String>) {
+        if self.java_cleanup.is_running() {
+            self.toast(
+                "Java cleanup is checking runtimes. Try again in a moment.",
+                false,
+            );
+            return;
+        }
         if self
             .jobs
             .iter()
@@ -8034,8 +8086,178 @@ impl App {
         self.jobs.retain(|job| !job.finished);
     }
 
+    /// Start the automatic cleanup when this app version has not completed it
+    /// yet. The latest Minecraft release is fetched in the background so the
+    /// one cache entry a new server needs can be kept. If the catalog cannot
+    /// be fetched, cleanup still runs and keeps every cache entry.
+    fn java_job_active(&self) -> bool {
+        self.jobs
+            .iter()
+            .any(|job| !job.finished && matches!(&job.kind, JobKind::Java { .. }))
+    }
+
+    fn maybe_start_java_cleanup(&mut self) {
+        if !self.java_cleanup.is_pending() || self.java_cleanup.is_running() {
+            return;
+        }
+        if self.java_job_active() {
+            self.ctx.request_repaint_after(Duration::from_millis(250));
+            return;
+        }
+        if self.releases.is_empty() && self.version_list.is_empty() && !self.versions_attempted {
+            self.ensure_versions();
+            self.ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+        if self.versions.running() {
+            self.ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+        // An attempted catalog with no releases (offline or empty) still lets
+        // cleanup run. It then keeps every shared cache entry because the next
+        // server's Java cannot be determined.
+        let automatic = self.java_cleanup.pending_auto;
+        self.start_java_cleanup(automatic);
+    }
+
+    /// The manual "Clean up now" action. It uses the same scan and the same
+    /// saved report as the automatic run. If the Minecraft catalog is not
+    /// loaded yet, wait for it so the next-server cache exception is accurate.
+    pub fn start_manual_java_cleanup(&mut self) {
+        if self.java_cleanup.is_running() || self.java_cleanup.pending_manual {
+            return;
+        }
+        if self.java_job_active() {
+            self.toast(
+                "Wait for the current Java install to finish before cleaning up.",
+                false,
+            );
+            return;
+        }
+        if self.java_cleanup.pending_auto {
+            self.toast(
+                "Java cleanup will run as soon as the latest Minecraft version is known.",
+                false,
+            );
+            return;
+        }
+        if self.releases.is_empty()
+            && (self.versions.running()
+                || (!self.versions_attempted && self.version_list.is_empty()))
+        {
+            self.java_cleanup.pending_manual = true;
+            self.ensure_versions();
+            self.ctx.request_repaint_after(Duration::from_millis(100));
+            self.toast(
+                "Loading the latest Minecraft version before Java cleanup.",
+                false,
+            );
+            return;
+        }
+        // If no release is known here, the catalog was attempted and produced
+        // none. Run anyway; the report says every shared cache entry was kept.
+        self.start_java_cleanup(false);
+    }
+
+    fn start_java_cleanup(&mut self, automatic: bool) {
+        self.java_cleanup.pending_auto = false;
+        self.java_cleanup.pending_manual = false;
+        let next_minecraft = self.releases.first().cloned();
+        let next_java = next_minecraft
+            .as_deref()
+            .map(loader::required_java_for_game);
+        let servers: Vec<java_cleanup::CleanupServer> = self
+            .cfg
+            .servers
+            .iter()
+            .map(|server| java_cleanup::CleanupServer {
+                name: server.name.clone(),
+                dir: server.dir.clone(),
+                java_path: server.java_path.clone(),
+                minecraft_version: server.version.clone(),
+                running: self.live_status_of(&server.id).is_active(),
+            })
+            .collect();
+        let cache_dir = java_runtime::shared_cache_dir();
+        self.java_cleanup.running.spawn(move || {
+            let mut report = java_cleanup::cleanup_at(
+                &servers,
+                &cache_dir,
+                next_minecraft.as_deref(),
+                next_java,
+            );
+            report.automatic = automatic;
+            Ok(report)
+        });
+        self.ctx.request_repaint();
+    }
+
+    fn poll_java_cleanup(&mut self) {
+        if self.java_cleanup.is_running() {
+            self.ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+        let Some(result) = self.java_cleanup.running.take() else {
+            return;
+        };
+        match result {
+            Ok(report) => {
+                let summary = if report.removed_count() == 0 {
+                    format!(
+                        "Java cleanup found nothing to remove. {} Java cop{} kept.",
+                        report.kept_count(),
+                        if report.kept_count() == 1 { "y" } else { "ies" }
+                    )
+                } else {
+                    format!(
+                        "Java cleanup freed {} and removed {} cop{}. {} kept.",
+                        java_cleanup::human_bytes(report.freed_bytes),
+                        report.removed_count(),
+                        if report.removed_count() == 1 {
+                            "y"
+                        } else {
+                            "ies"
+                        },
+                        report.kept_count()
+                    )
+                };
+                let summary =
+                    if report.skipped_count() > 0 {
+                        format!(
+                        "{summary} {} cop{} skipped (locked or in use); see the Java cleanup log.",
+                        report.skipped_count(),
+                        if report.skipped_count() == 1 { "y" } else { "ies" }
+                    )
+                    } else {
+                        summary
+                    };
+                let save_error = java_cleanup::save_report(&report).err();
+                self.java_cleanup.report = Some(report);
+                self.cfg.java_cleanup_version = crate::version::VERSION.to_string();
+                self.cfg.save();
+                self.refresh_java_runtimes();
+                let servers = self.cfg.servers.clone();
+                self.java
+                    .spawn(move || Ok(java_runtime::scan_available(&servers)));
+                self.toast(summary, false);
+                if let Some(error) = save_error {
+                    self.toast(
+                        format!("Java cleanup finished, but its log could not be saved: {error}"),
+                        false,
+                    );
+                }
+                self.ctx.request_repaint();
+            }
+            Err(error) => {
+                self.toast(format!("Java cleanup failed: {error}"), true);
+            }
+        }
+    }
+
     pub fn tick(&mut self, ctx: &egui::Context) {
         self.now = ctx.input(|i| i.time);
+        self.maybe_start_java_cleanup();
+        self.poll_java_cleanup();
         self.poll_update_stop(ctx);
         self.poll_close_stop(ctx);
         if let Some(notice) = self.update.notice.take() {

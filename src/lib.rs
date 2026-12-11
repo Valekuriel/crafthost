@@ -8,6 +8,7 @@ pub mod feedback;
 pub mod files;
 pub mod firewall;
 pub mod icons;
+pub mod java_cleanup;
 pub mod java_runtime;
 pub mod join;
 pub mod legal;

@@ -99,6 +99,8 @@ impl App {
                     .size(11.5)
                     .color(theme::MUTED),
                 );
+                ui.add_space(4.0);
+                self.java_cleanup_section(ui);
                 ui.add_space(6.0);
                 if entries.is_empty() {
                     ui.label(

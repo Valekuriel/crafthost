@@ -6,6 +6,7 @@ pub mod console;
 pub mod dialogs;
 pub mod feedback;
 pub mod files;
+pub mod java_cleanup;
 pub mod mods;
 pub mod players;
 pub mod server_list;

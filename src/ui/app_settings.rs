@@ -53,6 +53,8 @@ impl App {
                         self.feedback_card(ui);
                         ui.add_space(8.0);
                         about_card(ui);
+                        ui.add_space(8.0);
+                        self.java_cleanup_card(ui);
                     });
                 ui.add_space(8.0);
                 if theme::ghost_button(ui, "Close").clicked() {
