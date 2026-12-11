@@ -627,7 +627,14 @@ impl Shared {
         let mut g = self.lock();
         let kind = classify(&text);
 
-        if g.status == Status::Starting && text.contains("Done (") {
+        // BungeeCord has no "Done (" line; it is ready when the proxy's
+        // listener is up. Without this its console would stay disabled forever.
+        let ready = text.contains("Done (")
+            || (text.contains("Listening on")
+                && g.started_with
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.software == minecraft::SOFTWARE_BUNGEECORD));
+        if g.status == Status::Starting && ready {
             g.status = Status::Running;
         }
         if (text.contains("Stopping the server") || text.contains("Stopping server"))
@@ -1510,11 +1517,21 @@ impl Runtime {
             return StopOutcome::NotRunning;
         }
         g.user_stopped = true;
+        // BungeeCord shuts down with `end`, not the Bukkit/Vanilla `stop`.
+        let stop_command = if g
+            .started_with
+            .as_ref()
+            .is_some_and(|cfg| cfg.software == minecraft::SOFTWARE_BUNGEECORD)
+        {
+            "end"
+        } else {
+            "stop"
+        };
         // Write the real graceful-stop command even when a test has no child
         // process behind the stdin recorder. Production normally has a child
         // here; a simulated/headless runtime still gets the protocol bytes.
         let write = if let Some(stdin) = g.stdin.as_mut() {
-            writeln!(stdin, "stop")
+            writeln!(stdin, "{stop_command}")
                 .and_then(|_| stdin.flush())
                 .map_err(|error| format!("could not send stop to the server console: {error}"))
         } else if g.child.is_none() {
@@ -1548,7 +1565,7 @@ impl Runtime {
         push_line(
             &mut g,
             LogLine {
-                text: "Sending stop command ...".to_string(),
+                text: format!("Sending {stop_command} command ..."),
                 kind: LogKind::System,
                 seq: 0,
                 history: false,
@@ -2674,6 +2691,50 @@ mod live_tests {
 #[cfg(test)]
 mod launch_command_tests {
     use super::*;
+
+    #[test]
+    fn bungee_is_ready_on_its_listener_line_and_stops_with_end() {
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let runtime = Runtime::new(&ctx);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut g = runtime.shared.lock();
+            g.status = Status::Starting;
+            g.started_with = Some(config());
+            g.stdin = Some(Box::new(Capture(sent.clone())));
+        }
+
+        // The same words from a normal server are not a readiness signal.
+        runtime.shared.ingest("[INFO] Listening on /0.0.0.0:25577");
+        assert_eq!(runtime.shared.lock().status, Status::Starting);
+
+        let mut bungee = config();
+        bungee.software = minecraft::SOFTWARE_BUNGEECORD.to_string();
+        runtime.shared.lock().started_with = Some(bungee);
+        runtime.shared.ingest("[INFO] Listening on /0.0.0.0:25577");
+        assert_eq!(runtime.shared.lock().status, Status::Running);
+
+        assert_eq!(runtime.stop(), StopOutcome::Sent);
+        assert_eq!(
+            String::from_utf8(sent.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap(),
+            "end\n",
+            "BungeeCord must receive its own shutdown command"
+        );
+    }
 
     fn config() -> ServerConfig {
         ServerConfig {

@@ -1446,7 +1446,7 @@ impl App {
     /// Picks the runtime that actually owns this folder. Configs can point at
     /// the same directory, and a save must reach the live JVM even when it was
     /// started from the other config.
-    fn runtime_id_for_live_server(&self, id: &str) -> String {
+    pub(crate) fn runtime_id_for_live_server(&self, id: &str) -> String {
         let Some(dir) = self.dir_key(id) else {
             return id.to_string();
         };
@@ -3207,7 +3207,10 @@ impl App {
     }
 
     pub fn send_command(&mut self, id: &str, command: &str) {
-        let Some(runtime) = self.runtimes.get(id) else {
+        // A duplicate config for a running folder has no process of its own.
+        // The visible console must write to the runtime that owns the JVM.
+        let runtime_id = self.runtime_id_for_live_server(id);
+        let Some(runtime) = self.runtimes.get(&runtime_id) else {
             return;
         };
         runtime.send(command);
@@ -3432,8 +3435,9 @@ impl App {
         let Some(dir) = self.cfg.find(id).map(|cfg| cfg.dir.clone()) else {
             return;
         };
+        let runtime_id = self.runtime_id_for_live_server(id);
         let path = dir.join("logs").join("latest.log");
-        let streaming = self.status_of(id).is_active();
+        let streaming = self.status_of(&runtime_id).is_active();
         let lines = match runtime::read_log_tail(&path, runtime::LOG_TAIL_LINES, streaming) {
             Ok(lines) => lines,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -3467,7 +3471,7 @@ impl App {
             .clone();
         let previous_seq = self.server_ui.get(id).and_then(|ui| ui.loaded_log_seq);
         let console: Vec<String> = self
-            .runtime(id)
+            .runtime(&runtime_id)
             .cache
             .logs
             .iter()
@@ -3484,7 +3488,7 @@ impl App {
         // and command echoes are not in latest.log and would split the live
         // frontier if they were matched as if they were.
         let live_console: Vec<String> = self
-            .runtime(id)
+            .runtime(&runtime_id)
             .cache
             .logs
             .iter()
@@ -3498,9 +3502,10 @@ impl App {
         let load = Self::history_load(&previous, &lines, &console, &live_console, streaming);
         let count = load.lines.len();
         if count > 0 {
-            self.runtime(id).import_log("logs/latest.log", &load.lines);
+            self.runtime(&runtime_id)
+                .import_log("logs/latest.log", &load.lines);
         }
-        let loaded_seq = self.runtime(id).last_log_seq();
+        let loaded_seq = self.runtime(&runtime_id).last_log_seq();
         if let Some(ui) = self.server_ui.get_mut(id) {
             ui.loaded_log_tail = load.consumed;
             ui.loaded_log_seq = Some(loaded_seq);
@@ -4733,6 +4738,10 @@ impl App {
 
     /// Opens one server's view from the server list or the sidebar.
     pub fn open_server(&mut self, id: &str) {
+        if self.selected.as_deref() != Some(id) {
+            // A draft typed for one server must never be sent to another.
+            self.console_input.clear();
+        }
         self.selected = Some(id.to_string());
         self.show_server_list = false;
         self.tab = Tab::Console;

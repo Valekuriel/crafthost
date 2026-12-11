@@ -9841,7 +9841,7 @@ fn console_sends_the_typed_command_to_a_real_child_stdin() {
     harness.run_steps(2);
     assert!(
         harness
-            .query_by_label("Server is online. Commands are sent to its console.")
+            .query_by_label("Online — commands go to the console")
             .is_some(),
         "a running console must say that commands are delivered"
     );
@@ -9936,7 +9936,7 @@ fn a_stopped_console_disables_input_and_writes_nothing() {
     harness.run_steps(2);
     assert!(
         harness
-            .query_by_label("Server is stopped. Input is unavailable until you start it.")
+            .query_by_label("Stopped — input disabled; start the server")
             .is_some(),
         "a stopped console must say why input is unavailable"
     );
@@ -9992,7 +9992,7 @@ fn a_starting_or_stopping_console_stays_disabled() {
     harness.run_steps(2);
     assert!(
         harness
-            .query_by_label("Server is starting. Input is unavailable until the console is ready.")
+            .query_by_label("Starting — input disabled until ready")
             .is_some(),
         "a starting console must say that input is not ready"
     );
@@ -10016,7 +10016,7 @@ fn a_starting_or_stopping_console_stays_disabled() {
     harness.run_steps(2);
     assert!(
         harness
-            .query_by_label("Server is stopping. Input is unavailable.")
+            .query_by_label("Stopping — input disabled")
             .is_some(),
         "a stopping console must say that input is unavailable"
     );
@@ -10096,22 +10096,145 @@ fn console_scrollback_survives_a_real_restart_and_stays_per_server() {
         "the second run is missing:\n{text}"
     );
     assert!(!text.contains("B only line"));
-
-    harness.state_mut().selected = Some(id_b.to_string());
-    harness.run_steps(2);
-    let text = console_text(&harness, id_b);
-    assert!(text.contains("B only line"));
     assert!(
-        !text.contains("first-run"),
-        "server B showed server A's console"
+        harness.query_by_label("first-run").is_some(),
+        "the first run must be rendered in the scrollback"
+    );
+    assert!(
+        harness.query_by_label("second-run").is_some(),
+        "the second run must be rendered in the scrollback"
     );
 
-    harness.state_mut().selected = Some(id_a.to_string());
+    // A real draft typed for A must not follow the user to B.
+    {
+        let runtime = harness.state_mut().runtime(id_a);
+        runtime.shared.lock().status = Status::Running;
+        runtime.shared.bump();
+    }
+    harness.run_steps(2);
+    harness
+        .get_by_label("Live console")
+        .type_text("draft for A");
+    harness.run_steps(2);
+    assert_eq!(harness.state().console_input, "draft for A");
+
+    let at = label_center(&harness, "History B");
+    pointer_click(&mut harness, at, egui::PointerButton::Primary);
+    harness.run_steps(2);
+    assert_eq!(harness.state().selected.as_deref(), Some(id_b));
+    assert!(
+        harness.state().console_input.is_empty(),
+        "server A's draft must not follow the switch to B"
+    );
+    assert!(
+        harness.query_by_label("B only line").is_some(),
+        "server B's own line must render"
+    );
+    assert!(
+        harness.query_by_label("first-run").is_none(),
+        "server B showed server A's rendered scrollback"
+    );
+
+    let at = label_center(&harness, "History A");
+    pointer_click(&mut harness, at, egui::PointerButton::Primary);
     harness.run_steps(2);
     let text = console_text(&harness, id_a);
     assert!(text.contains("first-run"), "the old run was lost on return");
     assert!(text.contains("second-run"));
     assert!(!text.contains("B only line"));
+    assert!(harness.query_by_label("first-run").is_some());
+    assert!(harness.query_by_label("B only line").is_none());
+}
+
+#[test]
+fn a_duplicate_config_console_uses_the_runtime_that_owns_the_folder() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id_owner = "console-owner";
+    let id_alias = "console-alias";
+    let dir = server_dir(id_owner);
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![
+            server_config(id_owner, "Console Owner", &dir),
+            server_config(id_alias, "Console Alias", &dir),
+        ],
+    );
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    {
+        let runtime = app.runtime(id_owner);
+        {
+            let mut inner = runtime.shared.lock();
+            inner.status = Status::Running;
+            inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+        }
+        runtime.shared.push(LogKind::Info, "owner console line");
+        runtime.shared.bump();
+        runtime.cache.status = Status::Running;
+    }
+    app.selected = Some(id_alias.to_string());
+    app.tab = Tab::Console;
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label("Online — commands go to the console")
+            .is_some(),
+        "the duplicate config must show the live owner's state"
+    );
+    assert!(harness.query_by_label("owner console line").is_some());
+    assert!(!harness.get_by_label("Send").is_disabled());
+
+    harness.get_by_label("Live console").type_text("list");
+    harness.run_steps(2);
+    harness.get_by_label("Send").click();
+    harness.run_steps(2);
+    assert_eq!(
+        String::from_utf8(sent.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap(),
+        "list\n",
+        "the duplicate's console must write to the live owner's stdin"
+    );
+    assert!(console_text(&harness, id_owner).contains("> list"));
+}
+
+#[test]
+fn console_controls_fit_the_minimum_window() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "console-min";
+    let dir = server_dir(id);
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, vec![server_config(id, "Console Min", &dir)]);
+    let mut harness = harness_sized(app, egui::vec2(1020.0, 640.0));
+    harness.run_steps(2);
+
+    let window = (272.0, 0.0, 1020.0, 640.0);
+    assert_inside(
+        "console min",
+        "command input",
+        bounds(&harness, "Live console"),
+        window,
+    );
+    assert_inside(
+        "console min",
+        "send button",
+        bounds(&harness, "Send"),
+        window,
+    );
+    assert_inside(
+        "console min",
+        "quick commands",
+        bounds(&harness, "Quick:"),
+        window,
+    );
+    assert!(
+        bounds(&harness, "Quick:").3 < 640.0 - 4.0,
+        "the quick-command row must not be clipped at the minimum height"
+    );
 }
 
 #[test]

@@ -16,10 +16,13 @@ fn line_color(kind: LogKind) -> Color32 {
 
 impl App {
     pub fn console_tab(&mut self, ui: &mut egui::Ui, id: &str) {
-        self.runtime(id).refresh();
+        // Configs can share a folder. Show the runtime that owns the live JVM,
+        // not a duplicate entry with no process of its own.
+        let runtime_id = self.runtime_id_for_live_server(id);
+        self.runtime(&runtime_id).refresh();
 
         let (status, logs, crashed_note) = {
-            let runtime = self.runtime(id);
+            let runtime = self.runtime(&runtime_id);
             (
                 runtime.cache.status,
                 runtime.cache.logs.clone(),
@@ -35,6 +38,32 @@ impl App {
         let mut clear = false;
         let mut load_history = false;
 
+        // The header carries the real state, so the console does not need a
+        // second line that would clip the footer at the minimum window height.
+        let can_send = status == Status::Running;
+        let (status_line, empty_text, input_hint) = match status {
+            Status::Stopped => (
+                "Stopped — input disabled; start the server",
+                "Server is stopped. Start it to see output here.",
+                "Start the server to send a command",
+            ),
+            Status::Starting => (
+                "Starting — input disabled until ready",
+                "Server is starting. Output appears here as it attaches.",
+                "Waiting for the server to become ready",
+            ),
+            Status::Running => (
+                "Online — commands go to the console",
+                "Waiting for output…",
+                "Command, e.g. say hello · list · op Notch",
+            ),
+            Status::Stopping => (
+                "Stopping — input disabled",
+                "Server is stopping…",
+                "The server is stopping",
+            ),
+        };
+
         let console_label = ui
             .horizontal(|ui| {
                 let heading = ui.label(
@@ -48,6 +77,11 @@ impl App {
                         .size(11.0)
                         .color(theme::MUTED),
                 );
+                ui.add_space(6.0);
+                ui.label(RichText::new(status_line).size(11.0).color(match status {
+                    Status::Starting | Status::Stopping => theme::AMBER,
+                    _ => theme::MUTED,
+                }));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::ghost_button(ui, "Clear").clicked() {
                         clear = true;
@@ -69,21 +103,6 @@ impl App {
             })
             .inner;
 
-        // The tab input follows the runtime's real status. Only a Running
-        // server has a console that accepts typed commands.
-        let can_send = status == Status::Running;
-        let status_line = match status {
-            Status::Stopped => "Server is stopped. Input is unavailable until you start it.",
-            Status::Starting => {
-                "Server is starting. Input is unavailable until the console is ready."
-            }
-            Status::Running => "Server is online. Commands are sent to its console.",
-            Status::Stopping => "Server is stopping. Input is unavailable.",
-        };
-        ui.label(RichText::new(status_line).size(11.5).color(match status {
-            Status::Starting | Status::Stopping => theme::AMBER,
-            _ => theme::MUTED,
-        }));
         if let Some(note) = crashed_note {
             ui.label(
                 RichText::new(format!("Last run ended unexpectedly: {note}"))
@@ -110,20 +129,7 @@ impl App {
                     .stick_to_bottom(self.autoscroll)
                     .show(ui, |ui| {
                         if logs.is_empty() {
-                            ui.label(
-                                RichText::new(match status {
-                                    Status::Stopped => {
-                                        "Server is stopped. Start it to see output here."
-                                    }
-                                    Status::Starting => {
-                                        "Server is starting. Output appears here as it attaches."
-                                    }
-                                    Status::Running => "Waiting for output…",
-                                    Status::Stopping => "Server is stopping…",
-                                })
-                                .size(12.5)
-                                .color(theme::MUTED),
-                            );
+                            ui.label(RichText::new(empty_text).size(12.5).color(theme::MUTED));
                         }
                         for line in &logs {
                             let color = line_color(line.kind);
@@ -141,13 +147,6 @@ impl App {
             });
 
         ui.add_space(8.0);
-
-        let input_hint = match status {
-            Status::Stopped => "Start the server to send a command",
-            Status::Starting => "Waiting for the server to become ready",
-            Status::Running => "Command, e.g. say hello · list · op Notch",
-            Status::Stopping => "The server is stopping",
-        };
 
         ui.add_enabled_ui(can_send, |ui| {
             ui.horizontal(|ui| {
@@ -191,7 +190,7 @@ impl App {
         });
 
         if clear {
-            self.runtime(id).clear_logs();
+            self.runtime(&runtime_id).clear_logs();
             self.reset_loaded_history(id);
             self.toast("Console cleared.", false);
         }
@@ -199,9 +198,7 @@ impl App {
             self.load_console_history(id);
         }
         if let Some(command) = send {
-            if can_send {
-                self.send_command(id, &command);
-            }
+            self.send_command(id, &command);
         }
     }
 }
