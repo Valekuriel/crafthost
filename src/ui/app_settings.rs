@@ -40,10 +40,12 @@ impl App {
                     .color(theme::MUTED),
                 );
                 ui.add_space(8.0);
-                egui::ScrollArea::vertical()
-                    .max_height(430.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
+                theme::scroll_area(
+                    ui,
+                    egui::ScrollArea::vertical()
+                        .max_height(430.0)
+                        .auto_shrink([false, true]),
+                    |ui| {
                         self.test_client_card(ui);
                         ui.add_space(8.0);
                         self.update_card(ui);
@@ -55,7 +57,8 @@ impl App {
                         about_card(ui);
                         ui.add_space(8.0);
                         self.java_cleanup_card(ui);
-                    });
+                    },
+                );
                 ui.add_space(8.0);
                 if theme::ghost_button(ui, "Close").clicked() {
                     close = true;

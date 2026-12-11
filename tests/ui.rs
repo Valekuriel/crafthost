@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,7 @@ use crafthost::join::{Client, ClientKind, Detection, Instance};
 use crafthost::loader::ServerFlavor;
 use crafthost::minecraft::{self, JavaInstall, Properties, VersionEntry};
 use crafthost::model::{config_path, AppConfig, ServerConfig, TunnelProvider};
+use crafthost::player_skin::{Face, FetchedFace, SkinCache, SkinFetcher};
 use crafthost::playit;
 use crafthost::presets::ServerPreset;
 use crafthost::runtime::{LogKind, LogLine, Player, Runtime, Shared, Status};
@@ -343,6 +344,41 @@ fn main() {
     exe
 }
 
+fn top_bar_app(servers: Vec<ServerConfig>) -> App {
+    let mut app = make_app(&egui::Context::default(), servers);
+    app.java_list = vec![JavaInstall {
+        path: "java25".to_string(),
+        version: Some("25".to_string()),
+    }];
+    app.java_runtimes = (21..=23)
+        .map(|major| runtime_entry(&format!("runtime-{major}"), major))
+        .collect();
+    app
+}
+
+fn runtime_entry(root: &str, major: u32) -> java_runtime::RuntimeEntry {
+    java_runtime::RuntimeEntry {
+        info: java_runtime::RuntimeInfo {
+            root: PathBuf::from(root),
+            java: PathBuf::from(root).join("bin/java"),
+            manifest: java_runtime::RuntimeManifest {
+                schema: 1,
+                major,
+                release: major.to_string(),
+                java_sha256: String::new(),
+                tree_sha256: String::new(),
+                disk_bytes: 0,
+                origin: "test".to_string(),
+                source_server: None,
+                archive_sha256: None,
+                installed_at: 0,
+            },
+        },
+        users: Vec::new(),
+        shared: false,
+    }
+}
+
 fn server_config(id: &str, name: &str, dir: &Path) -> ServerConfig {
     ServerConfig {
         id: id.to_string(),
@@ -433,6 +469,11 @@ fn make_app(ctx: &egui::Context, servers: Vec<ServerConfig>) -> App {
     // Fast tests must never query or change the real Windows firewall.
     app.firewall_override = Some(true);
     app.firewall_remover = Arc::new(|_| Ok(()));
+    // Player-head tests seed the disk cache or use initials; no fast test may
+    // reach Mojang for a skin.
+    app.player_faces.set_fetcher(Arc::new(|_| {
+        Err("UI tests do not fetch player skins".to_string())
+    }));
     app
 }
 
@@ -590,6 +631,20 @@ fn bounds(harness: &Harness<'_, App>, label: &str) -> Bounds {
     (b.x0 as f32, b.y0 as f32, b.x1 as f32, b.y1 as f32)
 }
 
+/// Some controls expose the same label on a wrapper and a sub-control, such as
+/// a slider and its spin button. The widest node is the real row control.
+fn widest_bounds(harness: &Harness<'_, App>, label: &str) -> Bounds {
+    harness
+        .get_all_by_label(label)
+        .filter_map(|node| node.raw_bounds())
+        .map(|b| (b.x0 as f32, b.y0 as f32, b.x1 as f32, b.y1 as f32))
+        .max_by(|a, b| {
+            let area = |r: &Bounds| (r.2 - r.0) * (r.3 - r.1);
+            area(a).total_cmp(&area(b))
+        })
+        .unwrap_or_else(|| panic!("no node labelled {label:?}"))
+}
+
 fn combo_bounds(harness: &Harness<'_, App>, label: &str) -> Bounds {
     let node = harness.get_by_role_and_label(egui::accesskit::Role::ComboBox, label);
     let b = node.raw_bounds().expect("node has bounds");
@@ -602,6 +657,43 @@ fn assert_inside(name: &str, what: &str, rect: Bounds, area: Bounds) {
     assert!(
         x0 >= ax0 - 1.0 && y0 >= ay0 - 1.0 && x1 <= ax1 + 1.0 && y1 <= ay1 + 1.0,
         "{name}: {what} at ({x0:.1}, {y0:.1})-({x1:.1}, {y1:.1}) escapes ({ax0:.0}, {ay0:.0})-({ax1:.0}, {ay1:.0})"
+    );
+}
+
+fn assert_gap(name: &str, left: f32, right: f32, expected: f32) {
+    let gap = right - left;
+    assert!(
+        (gap - expected).abs() <= 0.5,
+        "{name}: gap {gap:.1} px, expected {expected:.1} px"
+    );
+}
+
+/// The top bar is a 57 px PANEL fill, one LINE separator, then the page BG.
+/// This pins the rendered strip height, not only the layout constant.
+fn assert_top_bar_pixels(image: &image::RgbaImage, name: &str) {
+    let panel = theme::PANEL.to_array();
+    let line = theme::LINE.to_array();
+    let bg = theme::BG.to_array();
+    let height = crafthost::ui::title_bar::HEIGHT as u32;
+    let line_y = height - 1;
+    // x=400 is empty on both the 1020 and 1280 layouts: the subtitle ends
+    // before it and the right-side controls start after it.
+    for y in 0..line_y {
+        assert_eq!(
+            image.get_pixel(400, y).0,
+            panel,
+            "{name}: top bar fill changed at y={y}"
+        );
+    }
+    assert_eq!(
+        image.get_pixel(400, line_y).0,
+        line,
+        "{name}: missing top bar separator"
+    );
+    assert_eq!(
+        image.get_pixel(400, height).0,
+        bg,
+        "{name}: top bar is not {height} px high"
     );
 }
 
@@ -1097,6 +1189,21 @@ fn scroll(harness: &mut Harness<'_, App>, at: egui::Pos2, delta_y: f32) {
     harness.run_steps(8);
 }
 
+/// Scroll a label to a screen position and wait for smooth scrolling to stop.
+/// A plain wheel scroll can keep gliding after its last input frame, which
+/// makes a snapshot disagree with the bounds checked just before it.
+fn scroll_label_to(harness: &mut Harness<'_, App>, label: &str, y: f32) {
+    for _ in 0..3 {
+        let current = widest_bounds(harness, label).1;
+        let delta = current - y;
+        if delta.abs() < 2.0 {
+            break;
+        }
+        scroll(harness, egui::pos2(600.0, 480.0), -delta / 6.0);
+    }
+    harness.run_steps(10);
+}
+
 /// Runs frames until `done` holds, failing loudly on timeout.
 fn wait_until(
     harness: &mut Harness<'_, App>,
@@ -1183,6 +1290,166 @@ fn title_bar_has_its_own_controls_without_stealing_header_buttons() {
     pointer_click(&mut harness, settings, egui::PointerButton::Primary);
     harness.run_steps(2);
     assert!(harness.query_by_label("Updates").is_some());
+}
+
+#[test]
+fn top_bar_keeps_fixed_height_and_even_spacing() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    assert_eq!(crafthost::ui::title_bar::HEIGHT, 58.0);
+    assert_eq!(crafthost::ui::title_bar::ITEM_HEIGHT, 34.0);
+    assert_eq!(crafthost::ui::title_bar::ITEM_GAP, 8.0);
+
+    let mut small = harness_sized(top_bar_app(Vec::new()), egui::vec2(1020.0, 640.0));
+    small.run_steps(3);
+    let image = snapshot_sized(&mut small, "09d-top-bar-min", 1020, 640);
+    assert_top_bar_pixels(&image, "top bar at 1020x640");
+
+    let logo = bounds(&small, "Crafthost logo");
+    let brand = bounds(&small, "CRAFTHOST");
+    let settings = bounds(&small, "Crafthost settings");
+    let runtimes = bounds(&small, "3 runtimes");
+    let java = bounds(&small, "Java 25");
+    let minimize = bounds(&small, "Minimize window");
+    let maximize = bounds(&small, "Maximize window");
+    let close = bounds(&small, "Close window");
+    for (name, rect) in [
+        ("logo", logo),
+        ("brand", brand),
+        ("settings", settings),
+        ("runtimes", runtimes),
+        ("java", java),
+        ("minimize", minimize),
+        ("maximize", maximize),
+        ("close", close),
+    ] {
+        assert_inside("top bar at 1020x640", name, rect, (0.0, 0.0, 1020.0, 640.0));
+        let center = (rect.1 + rect.3) / 2.0;
+        assert!(
+            (center - 29.0).abs() <= 1.0,
+            "{name} is not vertically centred: {rect:?}"
+        );
+    }
+    assert_gap("logo to brand", logo.2, brand.0, 8.0);
+    // The chip label sits 10 px inside its frame, so the frame gap is 8 px.
+    assert_gap("settings to Java chip", java.2, settings.0, 18.0);
+    assert_gap("runtimes to Java chip", runtimes.2, java.0, 18.0);
+    assert_gap("settings to minimize", settings.2, minimize.0, 8.0);
+    assert_gap("minimize to maximize", minimize.2, maximize.0, 8.0);
+    assert_gap("maximize to close", maximize.2, close.0, 8.0);
+    for (name, rect) in [
+        ("minimize", minimize),
+        ("maximize", maximize),
+        ("close", close),
+    ] {
+        assert!(
+            (rect.3 - rect.1 - 34.0).abs() <= 0.5,
+            "{name} is not 34 px high: {rect:?}"
+        );
+    }
+    assert!(
+        (logo.0 - 18.0).abs() <= 0.5,
+        "left side padding is not 18 px: {logo:?}"
+    );
+    assert!(
+        (close.2 - (1020.0 - 18.0)).abs() <= 0.5,
+        "right side padding is not 18 px: {close:?}"
+    );
+    assert!(
+        small.query_by_label("Minecraft server manager").is_none(),
+        "the subtitle must stay hidden at the minimum width"
+    );
+
+    let mut wide = harness_sized(top_bar_app(Vec::new()), egui::vec2(1280.0, 820.0));
+    wide.run_steps(3);
+    let image = render(&mut wide);
+    assert_top_bar_pixels(&image, "top bar at 1280x820");
+
+    let logo = bounds(&wide, "Crafthost logo");
+    let brand = bounds(&wide, "CRAFTHOST");
+    let subtitle = bounds(&wide, "Minecraft server manager");
+    let settings = bounds(&wide, "Crafthost settings");
+    let minimize = bounds(&wide, "Minimize window");
+    let close = bounds(&wide, "Close window");
+    for (name, rect) in [
+        ("logo", logo),
+        ("brand", brand),
+        ("subtitle", subtitle),
+        ("settings", settings),
+        ("minimize", minimize),
+        ("close", close),
+    ] {
+        assert_inside("top bar at 1280x820", name, rect, (0.0, 0.0, 1280.0, 820.0));
+        let center = (rect.1 + rect.3) / 2.0;
+        assert!(
+            (center - 29.0).abs() <= 1.0,
+            "{name} is not vertically centred: {rect:?}"
+        );
+    }
+    assert_gap("logo to brand", logo.2, brand.0, 8.0);
+    assert_gap("brand to subtitle", brand.2, subtitle.0, 8.0);
+    assert_gap("settings to minimize", settings.2, minimize.0, 8.0);
+    assert!(
+        (logo.0 - 18.0).abs() <= 0.5,
+        "left side padding is not 18 px: {logo:?}"
+    );
+    assert!(
+        (close.2 - (1280.0 - 18.0)).abs() <= 0.5,
+        "right side padding is not 18 px: {close:?}"
+    );
+
+    // A second content state: no Java and an install action.
+    let mut no_java = make_app(&egui::Context::default(), Vec::new());
+    no_java.java_list.clear();
+    no_java.java_runtimes.clear();
+    let mut no_java = harness_sized(no_java, egui::vec2(1020.0, 640.0));
+    no_java.run_steps(3);
+    let image = render(&mut no_java);
+    assert_top_bar_pixels(&image, "top bar without Java at 1020x640");
+    for label in [
+        "No Java installed",
+        "Install Java 25",
+        "Crafthost settings",
+        "Minimize window",
+    ] {
+        let rect = bounds(&no_java, label);
+        assert_inside(
+            "top bar without Java",
+            label,
+            rect,
+            (0.0, 0.0, 1020.0, 640.0),
+        );
+        let center = (rect.1 + rect.3) / 2.0;
+        assert!(
+            (center - 29.0).abs() <= 1.0,
+            "{label} is not vertically centred without Java: {rect:?}"
+        );
+    }
+
+    // The strip must not move when the server tab changes.
+    let dir = server_dir("top-bar-tabs");
+    let cfg = server_config("top-bar-tabs", "Top Bar Tabs", &dir);
+    let mut tabs = harness_sized(top_bar_app(vec![cfg]), egui::vec2(1020.0, 640.0));
+    tabs.run_steps(3);
+    let base_settings = bounds(&tabs, "Crafthost settings");
+    let base_minimize = bounds(&tabs, "Minimize window");
+    for tab in ["Console", "Files", "Settings"] {
+        tabs.get_by_label(tab).click();
+        tabs.run_steps(2);
+        assert_eq!(
+            bounds(&tabs, "Crafthost settings"),
+            base_settings,
+            "the top bar moved on the {tab} tab"
+        );
+        assert_eq!(
+            bounds(&tabs, "Minimize window"),
+            base_minimize,
+            "the window controls moved on the {tab} tab"
+        );
+        let image = render(&mut tabs);
+        assert_top_bar_pixels(&image, &format!("top bar on the {tab} tab"));
+    }
 }
 
 #[test]
@@ -3822,12 +4089,281 @@ fn tabs_render_and_console_sends_commands() {
         before.3 > MIN.1,
         "this check assumes the runtime card starts below the fold: {before:?}"
     );
-    scroll(&mut small, egui::pos2(600.0, 480.0), -160.0);
+    scroll_label_to(&mut small, "Delete or remove server…", 400.0);
     let after = bounds(&small, "Delete or remove server…");
     assert!(
         after.1 >= 0.0 && after.3 <= MIN.1,
         "scrolling should bring the whole runtime card into view: {after:?}"
     );
+    let open_after = small
+        .get_all_by_label("Open folder")
+        .filter_map(|node| node.raw_bounds())
+        .map(|b| (b.x0 as f32, b.y0 as f32, b.x1 as f32, b.y1 as f32))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("runtime Open folder control");
+    assert_inside(
+        "settings at minimum size",
+        "runtime Open folder",
+        open_after,
+        (0.0, 0.0, MIN.0, MIN.1),
+    );
+    snapshot_sized(
+        &mut small,
+        "09a-settings-runtime-actions-min",
+        MIN.0 as u32,
+        MIN.1 as u32,
+    );
+
+    // The middle Java controls must also scroll fully into the window.
+    for label in [
+        "Version",
+        "Maximum memory",
+        "Initial memory",
+        "Java runtime",
+        "JVM arguments",
+        "Server arguments",
+        "EULA accepted",
+    ] {
+        scroll_label_to(&mut small, label, 360.0);
+        assert_inside(
+            "settings at minimum size",
+            label,
+            widest_bounds(&small, label),
+            (0.0, 0.0, MIN.0, MIN.1),
+        );
+    }
+}
+
+#[test]
+fn players_tab_shows_cached_faces_and_initials_at_minimum_size() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("player-heads");
+
+    // Two players have a face on disk; the other two use the offline fallback.
+    let cache = SkinCache::new(crafthost::model::player_faces_dir());
+    // A checker makes a linear filter visibly wrong: at 3x, the first three
+    // screen pixels must stay in one texel, then step to the next texel.
+    let patterned = Face::from_pixels(std::array::from_fn(|index| {
+        let x = index % 8;
+        let y = index / 8;
+        if (x + y) % 2 == 0 {
+            [228, 72, 160, 255]
+        } else {
+            [240, 200, 40, 255]
+        }
+    }));
+    cache
+        .store("Steve", "069a79f444e94726a5befca90e38aaf5", &patterned)
+        .unwrap();
+    cache
+        .store(
+            "Alex",
+            "61699b2ed3274a019f1e0ea8c3f06bc6",
+            &Face::solid([72, 196, 220, 255]),
+        )
+        .unwrap();
+
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config("player-heads", "Player Heads", &dir)],
+    );
+    {
+        let runtime = app.runtime("player-heads");
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        for (name, joined) in [
+            ("Steve", "12:00:03"),
+            ("Alex", "12:00:11"),
+            ("Herobrine", "12:00:19"),
+            ("Notch", "12:00:27"),
+        ] {
+            inner.players.push(Player {
+                name: name.to_string(),
+                joined: joined.to_string(),
+            });
+        }
+    }
+    app.tab = Tab::Players;
+    app.show_server_list = false;
+
+    let mut harness = harness_sized(app, egui::vec2(1020.0, 640.0));
+    harness.run_steps(3);
+    let image = snapshot_sized(&mut harness, "37-players-faces-min", 1020, 640);
+
+    for name in ["Steve", "Alex", "Herobrine", "Notch"] {
+        assert_inside(
+            "players at minimum size",
+            name,
+            bounds(&harness, name),
+            (0.0, 0.0, 1020.0, 640.0),
+        );
+        let head = bounds(&harness, &format!("{name} head"));
+        assert_inside(
+            "players at minimum size",
+            &format!("{name} head"),
+            head,
+            (0.0, 0.0, 1020.0, 640.0),
+        );
+        assert!(
+            (head.3 - head.1 - 24.0).abs() <= 0.5,
+            "{name} head is not 24 px high: {head:?}"
+        );
+        assert!(
+            head.2 < bounds(&harness, name).0,
+            "{name} head must stay left of the name"
+        );
+    }
+    assert_eq!(
+        harness.get_all_by_label("Kick").count(),
+        4,
+        "every row keeps its actions"
+    );
+
+    // The cached checker uses nearest-neighbour scaling: pixels in one
+    // 3x3 screen block match, and the next texel differs.
+    let steve = bounds(&harness, "Steve head");
+    let left = steve.0.floor() as u32;
+    let top = steve.1.floor() as u32;
+    let first = image.get_pixel(left + 1, top + 1).0;
+    let same_texel = image.get_pixel(left + 2, top + 1).0;
+    let next_texel = image.get_pixel(left + 4, top + 1).0;
+    assert_eq!(first, same_texel, "one 8x8 texel must stay one block");
+    assert_ne!(first, next_texel, "the next texel must not be smoothed in");
+
+    let alex = bounds(&harness, "Alex head");
+    let alex_pixel = image.get_pixel(
+        ((alex.0 + alex.2) / 2.0).floor() as u32,
+        ((alex.1 + alex.3) / 2.0).floor() as u32,
+    );
+    assert_eq!(alex_pixel.0, [72, 196, 220, 255]);
+
+    // A missing face is a flat initials tile, never an empty image.
+    let herobrine = bounds(&harness, "Herobrine head");
+    let fallback = image.get_pixel((herobrine.0 + 3.0) as u32, (herobrine.1 + 3.0) as u32);
+    assert_eq!(fallback.0, theme::CARD.to_array());
+}
+
+#[test]
+fn players_tab_swaps_initials_for_a_late_face() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("late-face");
+
+    let (release, wait) = mpsc::channel::<Face>();
+    let wait = Arc::new(Mutex::new(wait));
+    let fetcher: SkinFetcher = Arc::new(move |name| {
+        let face = wait
+            .lock()
+            .map_err(|_| "the late face was lost".to_string())?
+            .recv()
+            .map_err(|_| "the late face was cancelled".to_string())?;
+        Ok(FetchedFace {
+            uuid: "11111111111111111111111111111111".to_string(),
+            name: name.to_string(),
+            face,
+        })
+    });
+
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config("late-face", "Late Face", &dir)],
+    );
+    app.player_faces.set_fetcher(fetcher);
+    {
+        let runtime = app.runtime("late-face");
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.players.push(Player {
+            name: "Late".to_string(),
+            joined: "12:00:03".to_string(),
+        });
+    }
+    app.tab = Tab::Players;
+    app.show_server_list = false;
+
+    let mut harness = harness_sized(app, egui::vec2(1020.0, 640.0));
+    harness.run_steps(3);
+    let before = render(&mut harness);
+    let head = bounds(&harness, "Late head");
+    let corner = before.get_pixel((head.0 + 3.0) as u32, (head.1 + 3.0) as u32);
+    assert_eq!(corner.0, theme::CARD.to_array());
+
+    release
+        .send(Face::solid([20, 220, 80, 255]))
+        .expect("the fetch is waiting");
+    harness.run_steps(6);
+    let after = render(&mut harness);
+    let head = bounds(&harness, "Late head");
+    let face = after.get_pixel(
+        ((head.0 + head.2) / 2.0).floor() as u32,
+        ((head.1 + head.3) / 2.0).floor() as u32,
+    );
+    assert_eq!(face.0, [20, 220, 80, 255]);
+}
+
+#[test]
+fn players_refresh_retries_a_failed_face() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("retry-face");
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let fetcher: SkinFetcher = Arc::new(move |name| {
+        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err("Mojang was offline".to_string());
+        }
+        Ok(FetchedFace {
+            uuid: "22222222222222222222222222222222".to_string(),
+            name: name.to_string(),
+            face: Face::solid([72, 196, 220, 255]),
+        })
+    });
+
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config("retry-face", "Retry Face", &dir)],
+    );
+    app.player_faces.set_fetcher(fetcher);
+    {
+        let runtime = app.runtime("retry-face");
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.players.push(Player {
+            name: "Retry".to_string(),
+            joined: "12:00:03".to_string(),
+        });
+    }
+    app.tab = Tab::Players;
+    app.show_server_list = false;
+
+    let mut harness = harness_sized(app, egui::vec2(1020.0, 640.0));
+    harness.run_steps(3);
+    for _ in 0..100 {
+        if calls.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    harness.get_by_label("Refresh").click();
+    harness.run_steps(3);
+    for _ in 0..100 {
+        if calls.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    harness.run_steps(6);
+    let image = render(&mut harness);
+    let head = bounds(&harness, "Retry head");
+    let face = image.get_pixel(
+        ((head.0 + head.2) / 2.0).floor() as u32,
+        ((head.1 + head.3) / 2.0).floor() as u32,
+    );
+    assert_eq!(face.0, [72, 196, 220, 255]);
 }
 
 #[test]
@@ -18838,6 +19374,10 @@ fn startup_manifest_for(version: &str, notes: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+fn whats_new_label() -> String {
+    format!("What's new in {}", crafthost::version::VERSION)
+}
+
 fn startup_config(accepted_terms: &str, seen_whats_new: &str) -> AppConfig {
     AppConfig {
         accepted_terms_version: accepted_terms.to_string(),
@@ -18880,9 +19420,7 @@ fn startup_windows_show_once_for_a_fresh_install_and_survive_restart() {
     first_harness.get_by_label(crafthost::legal::TERMS);
     first_harness.get_by_label(crafthost::legal::PRIVACY);
     assert!(
-        first_harness
-            .query_by_label("What's new in 0.2.3")
-            .is_none(),
+        first_harness.query_by_label(&whats_new_label()).is_none(),
         "Terms must come before What's new"
     );
     assert!(
@@ -18901,7 +19439,7 @@ fn startup_windows_show_once_for_a_fresh_install_and_survive_restart() {
             .is_none(),
         "Accept must close the terms window"
     );
-    first_harness.get_by_label("What's new in 0.2.3");
+    first_harness.get_by_label(&whats_new_label());
     wait_until(&mut first_harness, Duration::from_secs(5), |harness| {
         harness.state().startup.note_lines.is_some()
     });
@@ -18936,9 +19474,7 @@ fn startup_windows_show_once_for_a_fresh_install_and_survive_restart() {
     let mut second_harness = harness(second);
     second_harness.run_steps(2);
     assert!(second_harness.query_by_label("Accept").is_none());
-    assert!(second_harness
-        .query_by_label("What's new in 0.2.3")
-        .is_none());
+    assert!(second_harness.query_by_label(&whats_new_label()).is_none());
     second_harness.get_by_label("Crafthost settings");
 }
 
@@ -18986,9 +19522,7 @@ fn terms_not_now_returns_on_the_next_start() {
     let mut second_harness = harness(second);
     second_harness.run_steps(2);
     second_harness.get_by_label("Terms of Use and Privacy Policy");
-    assert!(second_harness
-        .query_by_label("What's new in 0.2.3")
-        .is_none());
+    assert!(second_harness.query_by_label(&whats_new_label()).is_none());
 }
 
 #[test]
@@ -19014,7 +19548,7 @@ fn an_update_shows_both_windows_again() {
         !harness.state().startup.terms_open
     });
     harness.run_steps(1);
-    harness.get_by_label("What's new in 0.2.3");
+    harness.get_by_label(&whats_new_label());
     wait_until(&mut harness, Duration::from_secs(5), |harness| {
         harness.state().startup.note_lines.is_some()
     });
@@ -19044,7 +19578,7 @@ fn missing_notes_still_show_the_whats_new_window_with_retry() {
 
     assert!(!harness.state().startup.terms_open);
     assert!(harness.state().startup.whats_new_open);
-    harness.get_by_label("What's new in 0.2.3");
+    harness.get_by_label(&whats_new_label());
     wait_until(&mut harness, Duration::from_secs(5), |harness| {
         harness.state().startup.notes_error.is_some()
     });
@@ -19099,7 +19633,7 @@ fn unloadable_notes_still_show_the_whats_new_window() {
 
     assert!(!harness.state().startup.terms_open);
     assert!(harness.state().startup.whats_new_open);
-    harness.get_by_label("What's new in 0.2.3");
+    harness.get_by_label(&whats_new_label());
     wait_until(&mut harness, Duration::from_secs(10), |harness| {
         harness.state().startup.notes_error.is_some()
     });
@@ -19183,9 +19717,7 @@ fn both_startup_windows_close_with_escape() {
     let mut second_harness = harness(second);
     second_harness.run_steps(2);
     second_harness.get_by_label("Terms of Use and Privacy Policy");
-    assert!(second_harness
-        .query_by_label("What's new in 0.2.3")
-        .is_none());
+    assert!(second_harness.query_by_label(&whats_new_label()).is_none());
 }
 
 #[cfg(debug_assertions)]
@@ -19362,8 +19894,34 @@ fn pro_mode_toggle_persists_and_raw_config_round_trips() {
     app.tab = Tab::Settings;
     let mut harness = harness(app);
     harness.run_steps(2);
-    // The Pro card follows the runtime/properties cards; bring it into view.
-    scroll(&mut harness, egui::pos2(640.0, 480.0), -900.0);
+
+    // Pro mode is its own full-width server section below the Java and
+    // properties columns, with no duplicate control in the Runtime header.
+    let pro = bounds(&harness, "Pro mode");
+    let runtime = bounds(&harness, "Runtime");
+    let props = bounds(&harness, "Server properties");
+    let delete = bounds(&harness, "Delete or remove server…");
+    assert!(
+        pro.1 > runtime.1 && pro.1 > props.1,
+        "Pro mode must be its own section below the Java and properties columns"
+    );
+    assert!(
+        pro.1 > delete.3,
+        "Pro mode must not sit between the Java settings and the runtime actions"
+    );
+    assert_eq!(
+        harness.get_all_by_label("Pro mode").count(),
+        1,
+        "Pro mode must not be repeated in the Runtime header"
+    );
+
+    // The Pro section follows the two cards; bring its header into view
+    // without overshooting the section.
+    scroll(
+        &mut harness,
+        egui::pos2(640.0, 480.0),
+        -(pro.1 - 360.0) / 6.0,
+    );
 
     assert!(
         harness
@@ -19381,7 +19939,16 @@ fn pro_mode_toggle_persists_and_raw_config_round_trips() {
 
     // The lower half of the Pro card shows the real command preview and the
     // raw-config entry points without pretending to validate them.
-    scroll(&mut harness, egui::pos2(640.0, 480.0), -500.0);
+    let preview_y = bounds(
+        &harness,
+        "Command preview (display only; quoting is approximate)",
+    )
+    .1;
+    scroll(
+        &mut harness,
+        egui::pos2(640.0, 480.0),
+        -(preview_y - 360.0) / 6.0,
+    );
     assert!(
         harness
             .query_by_label("Command preview (display only; quoting is approximate)")
@@ -19454,6 +20021,87 @@ fn pro_mode_toggle_persists_and_raw_config_round_trips() {
         fs::read_to_string(dir.join("server.properties")).unwrap(),
         "server-port=25565\nmotd=Pro edited\n",
         "raw config save writes exactly the typed text"
+    );
+}
+
+#[test]
+fn pro_section_fits_the_minimum_window_without_clipping() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    const MIN: (f32, f32) = (1020.0, 640.0);
+    let screen = (0.0, 0.0, MIN.0, MIN.1);
+    let dir = server_dir("pro-min");
+    let cfg = server_config("pro-min", "Pro Min", &dir);
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    app.tab = Tab::Settings;
+    let mut small = harness_sized(app, egui::vec2(MIN.0, MIN.1));
+    small.run_steps(2);
+
+    // The Java header actions fit at the top of the minimum window.
+    for label in ["Save runtime", "Save properties", "Reload"] {
+        assert_inside("pro at minimum size", label, bounds(&small, label), screen);
+    }
+
+    // The runtime actions and the properties column stay above the Pro section.
+    let delete = bounds(&small, "Delete or remove server…");
+    let idle = bounds(&small, "Idle kick (minutes, 0 = off)");
+    let pro = bounds(&small, "Pro mode");
+    assert!(
+        pro.1 > delete.3,
+        "the Pro section must follow the runtime actions: Pro {pro:?}, delete {delete:?}"
+    );
+    assert!(
+        pro.1 > idle.3,
+        "the Pro section must follow the properties column: Pro {pro:?}, idle {idle:?}"
+    );
+
+    // Bring the Pro header into the minimum window and render it.
+    scroll_label_to(&mut small, "Pro mode", 360.0);
+    let pro_description = "Pro mode stops Crafthost from choosing or replacing this server's jar, folder or launch command, and from making config edits on its own. Start, stop, files, logs and the tunnel keep working. One-click mode stays the default for every other server.";
+    for label in [
+        "Pro mode",
+        "Save Pro & runtime",
+        "Enable Pro manual server setup",
+        pro_description,
+    ] {
+        assert_inside("pro at minimum size", label, bounds(&small, label), screen);
+    }
+    let schedule = bounds(&small, "Scheduled restart");
+    assert!(
+        bounds(&small, pro_description).3 < schedule.1,
+        "the Pro description must stay above the schedule card: Pro {pro:?}, schedule {schedule:?}"
+    );
+
+    // The expanded Pro section is taller than the window. Every control must
+    // scroll fully into view, not just exist in the accessibility tree.
+    small.get_by_label("Enable Pro manual server setup").click();
+    small.run_steps(2);
+    for label in [
+        "Choose existing folder…",
+        "Choose custom jar…",
+        "Command preview (display only; quoting is approximate)",
+        "Reset launch to Crafthost defaults",
+        "Raw config editor",
+        "Browse all files…",
+    ] {
+        scroll_label_to(&mut small, label, 360.0);
+        assert_inside("pro at minimum size", label, bounds(&small, label), screen);
+    }
+    // Render the raw-config block from its heading, not from a clipped line of
+    // the warning text above it.
+    scroll_label_to(&mut small, "Raw config editor", 360.0);
+    assert_inside(
+        "pro at minimum size",
+        "Raw config editor",
+        bounds(&small, "Raw config editor"),
+        screen,
+    );
+    snapshot_sized(
+        &mut small,
+        "09c-settings-pro-lower-min",
+        MIN.0 as u32,
+        MIN.1 as u32,
     );
 }
 
@@ -21024,6 +21672,295 @@ fn a_rejected_whitelist_add_keeps_the_row_with_the_server_error() {
             .is_some(),
         "the server's own error must be visible on the row"
     );
+}
+
+#[test]
+fn scrollbars_match_the_shared_square_style() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    const MIN: (f32, f32) = (1020.0, 640.0);
+    let dir = PathBuf::from(r"C:\Crafthost-tests\crafthost-ui-scrollbars");
+    let _stable = Scratch(dir.clone());
+    prepare_server_dir(&dir);
+
+    let releases: Vec<String> = (0..36).map(|i| format!("1.21.{}", 36 - i)).collect();
+    let version_list: Vec<VersionEntry> = releases
+        .iter()
+        .map(|id| VersionEntry {
+            id: id.clone(),
+            kind: "release".to_string(),
+            url: String::new(),
+        })
+        .collect();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("scrollbars", "Scrollbar Server", &dir)],
+    );
+    app.releases = releases.clone();
+    app.version_list = version_list;
+    let mut version_harness = harness_sized(app, egui::vec2(MIN.0, MIN.1));
+    version_harness.get_by_label("+ New server").click();
+    version_harness.run_steps(2);
+    let combo = combo_bounds(&version_harness, "Minecraft version");
+    version_harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Minecraft version")
+        .click();
+    version_harness.run_steps(2);
+
+    let image = snapshot_sized(
+        &mut version_harness,
+        "38-version-list-scrollbar",
+        MIN.0 as u32,
+        MIN.1 as u32,
+    );
+    let bar = assert_scroll_handle_style(&image, "version list", Some((combo.0, combo.2)));
+    assert_scroll_handle_style(&image, "new-server form", Some((820.0, 900.0)));
+
+    // Hover and drag the handle: both states are amber inside this bar, not a
+    // light grey bar elsewhere in the frame.
+    let at = egui::pos2((bar.0 + bar.2) / 2.0, (bar.1 + bar.3) / 2.0);
+    version_harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(at));
+    version_harness.run_steps(2);
+    let hovered = snapshot_sized(
+        &mut version_harness,
+        "38b-version-list-scrollbar-hover",
+        MIN.0 as u32,
+        MIN.1 as u32,
+    );
+    assert!(
+        colour_count_in_rect(&hovered, theme::SCROLL_HANDLE_HOVER, bar) >= 20,
+        "the version-list handle must turn amber on hover"
+    );
+    version_harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        });
+    version_harness.run_steps(1);
+    let moved = at + egui::vec2(0.0, 8.0);
+    version_harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(moved));
+    version_harness.run_steps(1);
+    let dragged = render(&mut version_harness);
+    assert!(
+        colour_count_in_rect(
+            &dragged,
+            theme::SCROLL_HANDLE_HOVER,
+            (bar.0, bar.1 - 8.0, bar.2, bar.3 + 16.0)
+        ) >= 20,
+        "the version-list handle must stay amber while dragged"
+    );
+    version_harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerButton {
+            pos: moved,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        });
+    version_harness.run_steps(1);
+
+    // The long settings page uses the same track and square six-pixel handle.
+    let mut settings = harness_sized(
+        make_app(
+            &egui::Context::default(),
+            vec![server_config("scrollbars", "Scrollbar Server", &dir)],
+        ),
+        egui::vec2(MIN.0, MIN.1),
+    );
+    settings.get_by_label("Settings").click();
+    settings.run_steps(2);
+    let image = snapshot_sized(
+        &mut settings,
+        "38a-settings-scrollbar",
+        MIN.0 as u32,
+        MIN.1 as u32,
+    );
+    let bar = assert_scroll_handle_style(&image, "settings", None);
+    let at = egui::pos2((bar.0 + bar.2) / 2.0, (bar.1 + bar.3) / 2.0);
+    settings
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(at));
+    settings.run_steps(2);
+    let hovered = snapshot_sized(
+        &mut settings,
+        "38c-settings-scrollbar-hover",
+        MIN.0 as u32,
+        MIN.1 as u32,
+    );
+    assert!(
+        colour_count_in_rect(&hovered, theme::SCROLL_HANDLE_HOVER, bar) >= 20,
+        "the settings handle must turn amber on hover"
+    );
+    settings
+        .input_mut()
+        .events
+        .push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        });
+    settings.run_steps(1);
+    let moved = at + egui::vec2(0.0, 8.0);
+    settings
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(moved));
+    settings.run_steps(1);
+    let dragged = render(&mut settings);
+    assert!(
+        colour_count_in_rect(
+            &dragged,
+            theme::SCROLL_HANDLE_HOVER,
+            (bar.0, bar.1 - 8.0, bar.2, bar.3 + 16.0)
+        ) >= 20,
+        "the settings handle must stay amber while dragged"
+    );
+    settings
+        .input_mut()
+        .events
+        .push(egui::Event::PointerButton {
+            pos: moved,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        });
+    settings.run_steps(1);
+}
+
+fn colour_count_in_rect(image: &image::RgbaImage, colour: egui::Color32, rect: Bounds) -> usize {
+    let wanted = colour.to_array();
+    let x0 = rect.0.floor().max(0.0) as u32;
+    let y0 = rect.1.floor().max(0.0) as u32;
+    let x1 = rect.2.ceil().min(image.width() as f32) as u32;
+    let y1 = rect.3.ceil().min(image.height() as f32) as u32;
+    let mut count = 0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if image.get_pixel(x, y).0[..3] == wanted[..3] {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Finds the square handle and checks its six-pixel width, square ends, dark
+/// track and the absence of a white fallback. `x_range` narrows the search to
+/// the popup that was just opened.
+fn assert_scroll_handle_style(
+    image: &image::RgbaImage,
+    what: &str,
+    x_range: Option<(f32, f32)>,
+) -> Bounds {
+    let handle = theme::SCROLL_HANDLE.to_array();
+    let track = theme::SCROLL_TRACK.to_array();
+    let mut runs = Vec::new();
+    for x in 0..image.width() {
+        let mut start = None;
+        for y in 0..=image.height() {
+            let is_handle = y < image.height() && image.get_pixel(x, y).0[..3] == handle[..3];
+            match (start, is_handle) {
+                (None, true) => start = Some(y),
+                (Some(from), false) => {
+                    if y - from >= 20 {
+                        runs.push((x, from, y - 1));
+                    }
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(!runs.is_empty(), "{what}: no visible scroll handle");
+    let (x, y0, y1) = runs
+        .into_iter()
+        .filter(|(x, _, _)| {
+            x_range
+                .map(|(left, right)| *x as f32 >= left && *x as f32 <= right + 24.0)
+                .unwrap_or(true)
+        })
+        .max_by_key(|(_, from, to)| to - from)
+        .unwrap_or_else(|| panic!("{what}: no scroll handle in the expected popup"));
+
+    let mid = (y0 + y1) / 2;
+    let mut left = x;
+    while left > 0 && image.get_pixel(left - 1, mid).0[..3] == handle[..3] {
+        left -= 1;
+    }
+    let mut right = x;
+    while right + 1 < image.width() && image.get_pixel(right + 1, mid).0[..3] == handle[..3] {
+        right += 1;
+    }
+    assert_eq!(
+        right - left + 1,
+        theme::SCROLL_WIDTH as u32,
+        "{what}: handle width must be {} px",
+        theme::SCROLL_WIDTH
+    );
+    for y in y0..=y1 {
+        for x in left..=right {
+            assert_eq!(
+                image.get_pixel(x, y).0[..3],
+                handle[..3],
+                "{what}: rounded handle corner at ({x}, {y})"
+            );
+        }
+    }
+
+    // Track above or below the handle, in the same six-pixel column range.
+    let track_y = if y1 + 1 < image.height() && image.get_pixel(x, y1 + 1).0[..3] == track[..3] {
+        y1 + 1
+    } else if y0 > 0 && image.get_pixel(x, y0 - 1).0[..3] == track[..3] {
+        y0 - 1
+    } else {
+        panic!("{what}: no track around the handle");
+    };
+    assert!(
+        (left..=right).all(|x| image.get_pixel(x, track_y).0[..3] == track[..3]),
+        "{what}: track must be the panel colour, not a light background"
+    );
+
+    // The full bar column must contain only the dark track and the square
+    // handle. This catches a white track, a white end cap, or any rounded
+    // fallback above or below the handle.
+    let is_bar_pixel = |x: u32, y: u32| {
+        let p = image.get_pixel(x, y).0;
+        p[..3] == track[..3] || p[..3] == handle[..3]
+    };
+    let mut bar_top = y0;
+    while bar_top > 0 && is_bar_pixel(x, bar_top - 1) {
+        bar_top -= 1;
+    }
+    let mut bar_bottom = y1;
+    while bar_bottom + 1 < image.height() && is_bar_pixel(x, bar_bottom + 1) {
+        bar_bottom += 1;
+    }
+    for y in bar_top..=bar_bottom {
+        for x in left..=right {
+            assert!(
+                is_bar_pixel(x, y),
+                "{what}: non-theme scrollbar pixel at ({x}, {y})"
+            );
+        }
+    }
+
+    (left as f32, y0 as f32, (right + 1) as f32, (y1 + 1) as f32)
 }
 
 #[test]

@@ -148,10 +148,12 @@ impl App {
             .id_salt("java-cleanup-log")
             .default_open(open)
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(200.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
+                theme::scroll_area(
+                    ui,
+                    egui::ScrollArea::vertical()
+                        .max_height(200.0)
+                        .auto_shrink([false, true]),
+                    |ui| {
                         for action in [CopyAction::Removed, CopyAction::Skipped, CopyAction::Kept] {
                             let rows: Vec<_> = report
                                 .entries
@@ -206,7 +208,8 @@ impl App {
                             }
                             ui.add_space(3.0);
                         }
-                    });
+                    },
+                );
             });
     }
 }

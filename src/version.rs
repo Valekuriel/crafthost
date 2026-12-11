@@ -3,7 +3,7 @@
 //! `Cargo.toml` owns the release number; `env!("CARGO_PKG_VERSION")` expands it
 //! at compile time, so there is no second hand-copied version anywhere.
 
-/// Bare application version, e.g. `0.2.3`.
+/// Bare application version, e.g. `1.2.3`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Public project page. Modrinth asks API clients to identify themselves with

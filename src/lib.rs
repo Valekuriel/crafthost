@@ -18,6 +18,7 @@ pub mod minecraft;
 pub mod model;
 pub mod mods;
 pub mod multiworld;
+pub mod player_skin;
 pub mod playit;
 pub mod presets;
 pub mod pro;

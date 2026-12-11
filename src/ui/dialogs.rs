@@ -109,97 +109,90 @@ impl App {
                             .color(theme::MUTED),
                     );
                 }
-                egui::ScrollArea::vertical()
-                    .max_height(380.0)
-                    .show(ui, |ui| {
-                        for entry in &entries {
-                            egui::Frame::new()
-                                .fill(theme::CARD)
-                                .corner_radius(8)
-                                .inner_margin(10)
-                                .show(ui, |ui| {
-                                    ui.set_width(510.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format!("Java {}", entry.major()))
-                                                .size(13.5)
-                                                .strong(),
-                                        );
-                                        if entry.shared {
-                                            theme::chip(ui, "Shared cache", theme::BLUE);
-                                        } else {
-                                            theme::chip(ui, "Server folder", theme::ACCENT);
-                                        }
-                                        if !entry.users.is_empty() {
-                                            theme::chip(ui, "In use", theme::AMBER);
-                                        }
-                                    });
-                                    let release = entry.info.manifest.release.trim();
-                                    if !release.is_empty() {
-                                        ui.label(
-                                            RichText::new(release).size(11.0).color(theme::TEXT),
-                                        );
-                                    }
+                theme::scroll_area(ui, egui::ScrollArea::vertical().max_height(380.0), |ui| {
+                    for entry in &entries {
+                        egui::Frame::new()
+                            .fill(theme::CARD)
+                            .corner_radius(8)
+                            .inner_margin(10)
+                            .show(ui, |ui| {
+                                ui.set_width(510.0);
+                                ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new(entry.display_path())
-                                            .size(10.5)
-                                            .color(theme::MUTED),
+                                        RichText::new(format!("Java {}", entry.major()))
+                                            .size(13.5)
+                                            .strong(),
                                     );
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} on disk",
-                                                App::format_disk(entry.disk_bytes())
-                                            ))
-                                            .size(10.5)
-                                            .color(theme::MUTED),
-                                        );
-                                        if entry.users.is_empty() {
-                                            ui.label(
-                                                RichText::new("Not used by a server")
-                                                    .size(10.5)
-                                                    .color(theme::MUTED),
-                                            );
-                                        } else {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Used by {}",
-                                                    entry.users.join(", ")
-                                                ))
-                                                .size(10.5)
-                                                .color(theme::TEXT),
-                                            );
-                                        }
-                                    });
-                                    if entry.shared && entry.users.is_empty() {
-                                        if self.java_runtimes_remove_confirm == Some(entry.major())
-                                        {
-                                            ui.label(
-                                                RichText::new(
-                                                    "Delete this shared cache? The next install \
-                                                     downloads it again.",
-                                                )
-                                                .size(10.5)
-                                                .color(theme::AMBER),
-                                            );
-                                            ui.horizontal(|ui| {
-                                                if theme::danger_button(ui, "Delete cache")
-                                                    .clicked()
-                                                {
-                                                    delete_major = Some(entry.major());
-                                                }
-                                                if theme::ghost_button(ui, "Keep it").clicked() {
-                                                    self.java_runtimes_remove_confirm = None;
-                                                }
-                                            });
-                                        } else if theme::ghost_button(ui, "Delete…").clicked() {
-                                            self.java_runtimes_remove_confirm = Some(entry.major());
-                                        }
+                                    if entry.shared {
+                                        theme::chip(ui, "Shared cache", theme::BLUE);
+                                    } else {
+                                        theme::chip(ui, "Server folder", theme::ACCENT);
+                                    }
+                                    if !entry.users.is_empty() {
+                                        theme::chip(ui, "In use", theme::AMBER);
                                     }
                                 });
-                            ui.add_space(6.0);
-                        }
-                    });
+                                let release = entry.info.manifest.release.trim();
+                                if !release.is_empty() {
+                                    ui.label(RichText::new(release).size(11.0).color(theme::TEXT));
+                                }
+                                ui.label(
+                                    RichText::new(entry.display_path())
+                                        .size(10.5)
+                                        .color(theme::MUTED),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} on disk",
+                                            App::format_disk(entry.disk_bytes())
+                                        ))
+                                        .size(10.5)
+                                        .color(theme::MUTED),
+                                    );
+                                    if entry.users.is_empty() {
+                                        ui.label(
+                                            RichText::new("Not used by a server")
+                                                .size(10.5)
+                                                .color(theme::MUTED),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Used by {}",
+                                                entry.users.join(", ")
+                                            ))
+                                            .size(10.5)
+                                            .color(theme::TEXT),
+                                        );
+                                    }
+                                });
+                                if entry.shared && entry.users.is_empty() {
+                                    if self.java_runtimes_remove_confirm == Some(entry.major()) {
+                                        ui.label(
+                                            RichText::new(
+                                                "Delete this shared cache? The next install \
+                                                     downloads it again.",
+                                            )
+                                            .size(10.5)
+                                            .color(theme::AMBER),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            if theme::danger_button(ui, "Delete cache").clicked() {
+                                                delete_major = Some(entry.major());
+                                            }
+                                            if theme::ghost_button(ui, "Keep it").clicked() {
+                                                self.java_runtimes_remove_confirm = None;
+                                            }
+                                        });
+                                    } else if theme::ghost_button(ui, "Delete…").clicked() {
+                                        self.java_runtimes_remove_confirm = Some(entry.major());
+                                    }
+                                }
+                            });
+                        ui.add_space(6.0);
+                    }
+                });
                 ui.add_space(4.0);
                 if theme::ghost_button(ui, "Close").clicked() {
                     close = true;
@@ -637,9 +630,11 @@ impl App {
             self.open_join(id);
         }
         self.join.open = true;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| self.join_content(ui, id.to_string()));
+        theme::scroll_area(
+            ui,
+            egui::ScrollArea::vertical().auto_shrink([false, false]),
+            |ui| self.join_content(ui, id.to_string()),
+        );
     }
 
     fn join_content(&mut self, ui: &mut egui::Ui, id: String) {
@@ -1329,10 +1324,11 @@ impl App {
                         JoinSource::Launcher => "Prism Launcher / MultiMC".to_string(),
                     };
                     ui.add_enabled_ui(!job_running, |ui| {
-                        egui::ComboBox::from_label("Client")
+                        theme::combo_box(ui, egui::ComboBox::from_label("Client")
                             .selected_text(source_label)
                             .width(combo_width)
-                            .show_ui(ui, |ui| {
+                            ,
+        |ui| {
                                 if ui
                                     .selectable_label(
                                         source == JoinSource::Crafthost,
@@ -1414,10 +1410,11 @@ impl App {
                                 launcher_for(&version),
                             );
                             ui.add_enabled_ui(!job_running, |ui| {
-                                egui::ComboBox::from_label("Minecraft version")
+                                theme::combo_box(ui, egui::ComboBox::from_label("Minecraft version")
                                     .selected_text(current_label)
                                     .width(combo_width)
-                                    .show_ui(ui, |ui| {
+                                    ,
+        |ui| {
                                         for candidate in &versions {
                                             let label = join_version_label(
                                                 candidate,
@@ -1557,10 +1554,11 @@ impl App {
 
                     if source == JoinSource::Launcher {
                         if clients.len() > 1 {
-                            egui::ComboBox::from_label("Launcher")
+                            theme::combo_box(ui, egui::ComboBox::from_label("Launcher")
                                 .selected_text(clients[selected_client].label())
                                 .width(combo_width)
-                                .show_ui(ui, |ui| {
+                                ,
+        |ui| {
                                     for (index, choice) in clients.iter().enumerate() {
                                         if ui
                                             .selectable_label(selected_client == index, choice.label())
@@ -1617,10 +1615,11 @@ impl App {
                                     .find(|instance| instance.id == selected_instance)
                                     .map(|instance| instance.label())
                                     .unwrap_or_else(|| "Choose an instance".to_string());
-                                egui::ComboBox::from_label("Instance")
+                                theme::combo_box(ui, egui::ComboBox::from_label("Instance")
                                     .selected_text(current)
                                     .width(combo_width)
-                                    .show_ui(ui, |ui| {
+                                    ,
+        |ui| {
                                         for instance in &client.instances {
                                             if ui
                                                 .selectable_label(
@@ -2052,11 +2051,9 @@ impl App {
                         .strong(),
                 );
                 ui.add_space(6.0);
-                egui::ScrollArea::vertical()
-                    .max_height(240.0)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(&failure.detail).size(12.0).color(theme::TEXT));
-                    });
+                theme::scroll_area(ui, egui::ScrollArea::vertical().max_height(240.0), |ui| {
+                    ui.label(RichText::new(&failure.detail).size(12.0).color(theme::TEXT));
+                });
                 let queued = self.restore_failures.len().saturating_sub(1);
                 if queued > 0 {
                     ui.add_space(4.0);
@@ -2266,10 +2263,11 @@ impl App {
                 // The first-run form intentionally carries Java, port, identity
                 // and reachability guidance. Keep the Create/Cancel actions
                 // outside the scroll area so they remain visible at 1020x640.
-                egui::ScrollArea::vertical()
+                theme::scroll_area(ui, egui::ScrollArea::vertical()
                     .id_salt("new-server-form")
                     .max_height(scroll_height)
-                    .show(ui, |ui| {
+                    ,
+        |ui| {
                         ui.set_width(690.0);
                 theme::field(ui, "Server name", "My Minecraft server", &mut self.new.name);
                 if self.new.dir.trim().is_empty() {
@@ -2299,10 +2297,11 @@ impl App {
                     if self.new.proxy_version.is_empty() {
                         self.new.proxy_version = choices.first().copied().unwrap_or("latest").to_string();
                     }
-                    egui::ComboBox::from_label("Proxy version")
+                    theme::combo_box(ui, egui::ComboBox::from_label("Proxy version")
                         .selected_text(self.new.proxy_version.clone())
                         .width(360.0)
-                        .show_ui(ui, |ui| {
+                        ,
+        |ui| {
                             for version in choices {
                                 if ui
                                     .selectable_label(self.new.proxy_version == *version, *version)
@@ -2474,7 +2473,7 @@ impl App {
                                 self.new.version.clone()
                             };
                             let mut chosen_version = None;
-                            egui::ComboBox::from_label("Minecraft version")
+                            theme::combo_box(ui, egui::ComboBox::from_label("Minecraft version")
                                 .selected_text(
                                     choices
                                         .iter()
@@ -2483,7 +2482,8 @@ impl App {
                                         .unwrap_or(current),
                                 )
                                 .width(360.0)
-                                .show_ui(ui, |ui| {
+                                ,
+        |ui| {
                                     for (id, label) in &choices {
                                         let selected = self.new.version == *id;
                                         if ui.selectable_label(selected, label).clicked() {
@@ -2503,10 +2503,11 @@ impl App {
 
                 ui.add_space(6.0);
                 let mut chosen_type = self.new.server_type;
-                egui::ComboBox::from_label("Server software")
+                theme::combo_box(ui, egui::ComboBox::from_label("Server software")
                     .selected_text(chosen_type.label())
                     .width(300.0)
-                    .show_ui(ui, |ui| {
+                    ,
+        |ui| {
                         for flavor in ServerFlavor::ALL {
                             if ui
                                 .selectable_label(chosen_type == flavor, flavor.label())
@@ -2600,10 +2601,11 @@ impl App {
                             .map(|version| version.label.clone())
                             .unwrap_or_else(|| self.new.loader_version.clone());
                         let mut chosen_loader = None;
-                        egui::ComboBox::from_label("Loader version")
+                        theme::combo_box(ui, egui::ComboBox::from_label("Loader version")
                             .selected_text(selected)
                             .width(300.0)
-                            .show_ui(ui, |ui| {
+                            ,
+        |ui| {
                                 for version in &versions {
                                     if ui
                                         .selectable_label(
@@ -2741,13 +2743,14 @@ impl App {
                         .color(theme::MUTED),
                     );
                 } else {
-                egui::ComboBox::from_label("Gameplay preset")
+                theme::combo_box(ui, egui::ComboBox::from_label("Gameplay preset")
                     .selected_text(match self.new.preset {
                         Some(preset) => preset.label(),
                         None => "Vanilla defaults",
                     })
                     .width(300.0)
-                    .show_ui(ui, |ui| {
+                    ,
+        |ui| {
                         if ui
                             .selectable_label(self.new.preset.is_none(), "Vanilla defaults")
                             .clicked()

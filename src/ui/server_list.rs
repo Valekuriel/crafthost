@@ -141,9 +141,10 @@ impl App {
 
         let servers = self.cfg.servers.clone();
         let mut action: Option<(String, ListAction)> = None;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+        theme::scroll_area(
+            ui,
+            egui::ScrollArea::vertical().auto_shrink([false, false]),
+            |ui| {
                 if ui.available_width() >= 900.0 && servers.len() > 1 {
                     let half = servers.len().div_ceil(2);
                     ui.columns(2, |cols| {
@@ -189,7 +190,8 @@ impl App {
                 if response.clicked() {
                     open_new = true;
                 }
-            });
+            },
+        );
 
         if open_new {
             self.open_new_server();

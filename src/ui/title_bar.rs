@@ -14,10 +14,14 @@ use egui::{
 use crate::theme;
 
 pub const HEIGHT: f32 = 58.0;
+/// Every title-bar item is laid out inside this fixed row, so a taller label
+/// or button cannot change the strip height or push the row off centre.
+pub const ITEM_HEIGHT: f32 = 34.0;
+/// One gap for every pair of title-bar items, left to right.
+pub const ITEM_GAP: f32 = 8.0;
+const SIDE_PADDING: i8 = 18;
 const WINDOW_BUTTON_WIDTH: f32 = 46.0;
-const WINDOW_BUTTON_HEIGHT: f32 = 34.0;
 const RESIZE_EDGE: f32 = 5.0;
-const CONTROL_GAP: f32 = 8.0;
 const SUBTITLE_MIN_WIDTH: f32 = 1080.0;
 
 pub fn show(ctx: &egui::Context, content: impl FnOnce(&mut Ui)) {
@@ -31,7 +35,7 @@ pub fn show(ctx: &egui::Context, content: impl FnOnce(&mut Ui)) {
         .frame(
             egui::Frame::new()
                 .fill(theme::PANEL)
-                .inner_margin(egui::Margin::symmetric(18, 0)),
+                .inner_margin(egui::Margin::symmetric(SIDE_PADDING, 0)),
         )
         .show(ctx, |ui| {
             let rect = ui.max_rect();
@@ -48,30 +52,36 @@ pub fn show(ctx: &egui::Context, content: impl FnOnce(&mut Ui)) {
                 Sense::click_and_drag(),
             );
 
-            ui.horizontal(|ui| {
-                logo(ui);
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(crate::window::BRAND)
-                        .size(19.0)
-                        .strong()
-                        .color(theme::ACCENT),
+            let row_rect = Rect::from_min_size(
+                Pos2::new(rect.left(), rect.top() + (HEIGHT - ITEM_HEIGHT) / 2.0),
+                Vec2::new(rect.width(), ITEM_HEIGHT),
+            );
+            let mut row = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(row_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            row.spacing_mut().item_spacing = Vec2::new(ITEM_GAP, 0.0);
+            logo(&mut row);
+            row.label(
+                RichText::new(crate::window::BRAND)
+                    .size(19.0)
+                    .strong()
+                    .color(theme::ACCENT),
+            );
+            // At the minimum window width the status toast and Java chip
+            // need the room the subtitle would occupy.
+            if row.available_width() >= SUBTITLE_MIN_WIDTH {
+                row.label(
+                    RichText::new("Minecraft server manager")
+                        .size(12.0)
+                        .color(theme::MUTED),
                 );
-                // At the minimum window width the status toast and Java chip
-                // need the room the subtitle would occupy.
-                if ui.available_width() >= SUBTITLE_MIN_WIDTH {
-                    ui.label(
-                        RichText::new("Minecraft server manager")
-                            .size(12.0)
-                            .color(theme::MUTED),
-                    );
-                }
+            }
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    window_controls(ui, maximized);
-                    ui.add_space(CONTROL_GAP);
-                    content(ui);
-                });
+            row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                window_controls(ui, maximized);
+                content(ui);
             });
 
             if drag.double_clicked() {
@@ -85,7 +95,8 @@ pub fn show(ctx: &egui::Context, content: impl FnOnce(&mut Ui)) {
 }
 
 fn logo(ui: &mut Ui) {
-    let (_, rect) = ui.allocate_space(Vec2::splat(24.0));
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Image, true, "Crafthost logo"));
     paint_logo(ui, rect);
 }
 
@@ -145,10 +156,8 @@ fn window_controls(ui: &mut Ui, maximized: bool) {
 }
 
 fn control(ui: &mut Ui, kind: Control, label: &str) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(WINDOW_BUTTON_WIDTH, WINDOW_BUTTON_HEIGHT),
-        Sense::click(),
-    );
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(WINDOW_BUTTON_WIDTH, ITEM_HEIGHT), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
 
     let hovered = response.hovered();

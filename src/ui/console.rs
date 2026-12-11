@@ -124,10 +124,12 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.set_height(log_height);
                 ui.spacing_mut().item_spacing.y = 1.0;
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(self.autoscroll)
-                    .show(ui, |ui| {
+                theme::scroll_area(
+                    ui,
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(self.autoscroll),
+                    |ui| {
                         if logs.is_empty() {
                             ui.label(RichText::new(empty_text).size(12.5).color(theme::MUTED));
                         }
@@ -143,7 +145,8 @@ impl App {
                                 .wrap(),
                             );
                         }
-                    });
+                    },
+                );
             });
 
         ui.add_space(8.0);

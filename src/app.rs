@@ -1134,6 +1134,9 @@ pub struct App {
     pub feedback: crate::feedback::FeedbackUi,
     /// Project icons already downloaded for the Mods & Plugins tab.
     pub icons: crate::icons::IconCache,
+    /// Minecraft player faces for the Players tab: disk cache plus background
+    /// fetches. A miss draws initials until the face is ready.
+    pub player_faces: crate::player_skin::PlayerFaceCache,
     /// Close confirmation and graceful-stop state for live servers.
     pub close: CloseUi,
 
@@ -1379,6 +1382,7 @@ impl App {
             startup: StartupUi::default(),
             feedback: crate::feedback::FeedbackUi::default(),
             icons: crate::icons::IconCache::default(),
+            player_faces: crate::player_skin::PlayerFaceCache::new(crate::model::player_faces_dir()),
             close: CloseUi::default(),
             jobs: Vec::new(),
             delete_grace: Duration::from_secs(10),
@@ -8694,7 +8698,6 @@ impl App {
         if theme::ghost_button(ui, "Crafthost settings").clicked() {
             self.update.settings_open = true;
         }
-        ui.add_space(4.0);
         let scanning = self.java.running() && self.java_list.is_empty();
         if scanning {
             ui.spinner();
@@ -8756,7 +8759,6 @@ impl App {
         // shortened copy here would make the same failure appear twice.
         if ui.available_width() >= 320.0 {
             if let Some(toast) = self.toasts.iter().rev().find(|toast| !toast.error) {
-                ui.add_space(14.0);
                 ui.scope(|ui| {
                     ui.set_max_width(300.0);
                     ui.add(
@@ -8951,14 +8953,18 @@ impl App {
             Tab::Players => {
                 // Refused joins and the whitelist can grow past the window;
                 // keep every card reachable without changing short tabs.
-                egui::ScrollArea::vertical().show(ui, |ui| self.players_tab(ui, &id));
+                theme::scroll_area(ui, egui::ScrollArea::vertical(), |ui| {
+                    self.players_tab(ui, &id)
+                });
             }
             Tab::Files => self.files_tab(ui, &id),
             Tab::Backups => self.backups_tab(ui, &id),
             Tab::Mods => {
                 // Search results, the dependency review and the installed list
                 // can be taller than the window. Keep every action reachable.
-                egui::ScrollArea::vertical().show(ui, |ui| self.mods_tab(ui, &id));
+                theme::scroll_area(ui, egui::ScrollArea::vertical(), |ui| {
+                    self.mods_tab(ui, &id)
+                });
             }
             Tab::Join => self.join_tab(ui, &id),
         }

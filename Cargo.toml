@@ -1,11 +1,12 @@
 [package]
 name = "crafthost"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2021"
 description = "Native desktop manager for Minecraft servers"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.23"
 chrono = "0.4"
 dirs = "5"
 eframe = "=0.31.1"

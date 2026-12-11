@@ -993,7 +993,7 @@ mod tests {
     #[test]
     fn report_serializes_the_visible_log() {
         let report = CleanupReport {
-            app_version: "0.2.3".to_string(),
+            app_version: crate::version::VERSION.to_string(),
             ran_at: 1,
             automatic: true,
             next_minecraft: Some("26.3".to_string()),

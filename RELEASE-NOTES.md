@@ -2,7 +2,7 @@
 
 These are the release bodies for the Windows builds already published on the
 Crafthost website. The attached binaries are those published artifacts. The
-repository source is the current source tree and is the 0.2.3 build.
+repository source is the current source tree.
 
 ## v0.2.3 — 11 December 2026
 

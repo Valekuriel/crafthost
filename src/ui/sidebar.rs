@@ -104,10 +104,12 @@ impl App {
 
         let mut pick: Option<String> = None;
 
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .max_height(ui.available_height() - 104.0)
-            .show(ui, |ui| {
+        theme::scroll_area(
+            ui,
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .max_height(ui.available_height() - 104.0),
+            |ui| {
                 if rows.is_empty() {
                     ui.add_space(10.0);
                     ui.label(
@@ -176,7 +178,8 @@ impl App {
                     }
                     ui.add_space(6.0);
                 }
-            });
+            },
+        );
 
         if let Some(id) = pick {
             self.open_server(&id);

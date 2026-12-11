@@ -51,10 +51,12 @@ impl App {
                 );
                 ui.add_space(8.0);
 
-                egui::ScrollArea::vertical()
-                    .max_height(240.0)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                theme::scroll_area(
+                    ui,
+                    egui::ScrollArea::vertical()
+                        .max_height(240.0)
+                        .auto_shrink([false, false]),
+                    |ui| {
                         ui.label(
                             RichText::new("Terms of Use")
                                 .size(13.0)
@@ -72,7 +74,8 @@ impl App {
                         );
                         ui.add_space(4.0);
                         ui.label(RichText::new(legal::PRIVACY).size(11.0).color(theme::TEXT));
-                    });
+                    },
+                );
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -112,10 +115,12 @@ impl App {
                 );
                 ui.add_space(8.0);
 
-                egui::ScrollArea::vertical()
-                    .max_height(360.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
+                theme::scroll_area(
+                    ui,
+                    egui::ScrollArea::vertical()
+                        .max_height(360.0)
+                        .auto_shrink([false, true]),
+                    |ui| {
                         if let Some(lines) = &self.startup.note_lines {
                             for line in lines {
                                 ui.label(
@@ -143,7 +148,8 @@ impl App {
                                 );
                             });
                         }
-                    });
+                    },
+                );
 
                 ui.add_space(12.0);
                 if theme::primary_button(ui, "Close").clicked() {

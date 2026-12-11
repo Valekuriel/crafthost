@@ -262,14 +262,15 @@ impl App {
                                 });
                             }
                         } else {
-                            egui::ComboBox::from_id_salt("migration_version")
+                            theme::combo_box(ui, egui::ComboBox::from_id_salt("migration_version")
                                 .selected_text(if self.migration.target_version.is_empty() {
                                     "Choose a version".to_string()
                                 } else {
                                     self.migration.target_version.clone()
                                 })
                                 .width(230.0)
-                                .show_ui(ui, |ui| {
+                                ,
+        |ui| {
                                     for version in &self.releases {
                                         let selected =
                                             self.migration.target_version == *version;
@@ -287,10 +288,11 @@ impl App {
                                 .size(12.0)
                                 .color(theme::MUTED),
                         );
-                        egui::ComboBox::from_id_salt("migration_software")
+                        theme::combo_box(ui, egui::ComboBox::from_id_salt("migration_software")
                             .selected_text(self.migration.software.label())
                             .width(150.0)
-                            .show_ui(ui, |ui| {
+                            ,
+        |ui| {
                                 for software in migration::Software::ALL {
                                     if ui
                                         .selectable_label(
@@ -645,10 +647,12 @@ impl App {
                             .hint_text("e.g. pvp_arena"),
                     )
                     .labelled_by(label);
-                    egui::ComboBox::from_id_salt("multiworld_env")
-                        .selected_text(self.multiworld.environment.label())
-                        .width(120.0)
-                        .show_ui(ui, |ui| {
+                    theme::combo_box(
+                        ui,
+                        egui::ComboBox::from_id_salt("multiworld_env")
+                            .selected_text(self.multiworld.environment.label())
+                            .width(120.0),
+                        |ui| {
                             for env in WorldEnvironment::ALL {
                                 if ui
                                     .selectable_label(
@@ -660,7 +664,8 @@ impl App {
                                     self.multiworld.environment = env;
                                 }
                             }
-                        });
+                        },
+                    );
                     if theme::ghost_button(ui, "Add world").clicked() {
                         add = true;
                     }

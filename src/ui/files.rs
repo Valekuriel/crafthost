@@ -314,9 +314,11 @@ fn install_panel(
             }
         });
         let previous_destination = state.install_destination;
-        egui::ComboBox::from_label("Install into")
-            .selected_text(state.install_destination.label())
-            .show_ui(ui, |ui| {
+        theme::combo_box(
+            ui,
+            egui::ComboBox::from_label("Install into")
+                .selected_text(state.install_destination.label()),
+            |ui| {
                 ui.selectable_value(
                     &mut state.install_destination,
                     InstallDestination::Plugins,
@@ -327,7 +329,8 @@ fn install_panel(
                     InstallDestination::Mods,
                     "Mods (mods/)",
                 );
-            });
+            },
+        );
         if previous_destination != state.install_destination {
             state.install_replace = None;
         }
@@ -858,10 +861,12 @@ fn file_table(ui: &mut egui::Ui, state: &FilesState, busy: bool) -> Option<FileR
             .hline(range, separator, Stroke::new(1.0_f32, theme::LINE));
         ui.add_space(4.0);
         let max_height = (ui.available_height() - 6.0).max(120.0);
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .max_height(max_height)
-            .show(ui, |ui| {
+        theme::scroll_area(
+            ui,
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .max_height(max_height),
+            |ui| {
                 ui.set_width(columns.width);
                 if state.entries.is_empty() {
                     empty_folder(ui);
@@ -886,7 +891,8 @@ fn file_table(ui: &mut egui::Ui, state: &FilesState, busy: bool) -> Option<FileR
                         }
                     }
                 });
-            });
+            },
+        );
     });
     action
 }

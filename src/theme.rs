@@ -17,6 +17,10 @@ pub const ACCENT_DIM: Color32 = Color32::from_rgb(45, 78, 44);
 pub const AMBER: Color32 = Color32::from_rgb(235, 173, 76);
 pub const RED: Color32 = Color32::from_rgb(226, 96, 96);
 pub const BLUE: Color32 = Color32::from_rgb(108, 166, 232);
+pub const SCROLL_TRACK: Color32 = PANEL;
+pub const SCROLL_HANDLE: Color32 = Color32::from_rgb(66, 72, 79);
+pub const SCROLL_HANDLE_HOVER: Color32 = AMBER;
+pub const SCROLL_WIDTH: f32 = 6.0;
 
 pub fn install(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
@@ -80,9 +84,76 @@ pub fn install(ctx: &egui::Context) {
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(12.0, 6.0);
     style.spacing.interact_size.y = 26.0;
-    style.spacing.scroll = egui::style::ScrollStyle::thin();
+    style.spacing.scroll = scroll_style();
 
     ctx.set_style(style);
+}
+
+fn scroll_style() -> egui::style::ScrollStyle {
+    let mut scroll = egui::style::ScrollStyle::solid();
+    scroll.bar_width = SCROLL_WIDTH;
+    scroll.bar_inner_margin = 0.0;
+    scroll.bar_outer_margin = 0.0;
+    scroll.handle_min_length = 24.0;
+    scroll.foreground_color = false;
+    scroll
+}
+
+/// Apply the scroll-bar-only visuals to a style. The caller must keep these
+/// values away from normal widgets: use [`scroll_area`] or [`combo_box`], which
+/// restore the content style before painting anything else.
+fn apply_scroll_visuals(style: &mut egui::Style) {
+    style.spacing.scroll = scroll_style();
+    style.visuals.extreme_bg_color = SCROLL_TRACK;
+    for widgets in [
+        &mut style.visuals.widgets.noninteractive,
+        &mut style.visuals.widgets.inactive,
+        &mut style.visuals.widgets.hovered,
+        &mut style.visuals.widgets.active,
+        &mut style.visuals.widgets.open,
+    ] {
+        widgets.corner_radius = egui::CornerRadius::ZERO;
+    }
+    style.visuals.widgets.inactive.bg_fill = SCROLL_HANDLE;
+    style.visuals.widgets.hovered.bg_fill = SCROLL_HANDLE_HOVER;
+    style.visuals.widgets.active.bg_fill = SCROLL_HANDLE_HOVER;
+}
+
+/// Show a scroll area with the shared scroll-bar style. The content is painted
+/// with the normal style, so text fields and buttons inside it do not inherit
+/// the scroll track colour or the square scroll corners.
+pub fn scroll_area<R>(
+    ui: &mut egui::Ui,
+    area: egui::ScrollArea,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let normal = (**ui.style()).clone();
+    apply_scroll_visuals(ui.style_mut());
+    let output = area.show(ui, |content| {
+        *content.style_mut() = normal.clone();
+        add_contents(content)
+    });
+    *ui.style_mut() = normal;
+    output
+}
+
+/// Show a combo box with the shared scroll-bar style in its popup. The popup
+/// is an `Area`, and egui builds that area from the context style, so the
+/// scroll style is applied there for the duration of the popup creation. The
+/// combo button itself keeps the normal widget style.
+pub fn combo_box<R>(
+    ui: &mut egui::Ui,
+    combo: egui::ComboBox,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let ctx = ui.ctx().clone();
+    let normal = ctx.style();
+    let mut scroll = (*normal).clone();
+    apply_scroll_visuals(&mut scroll);
+    ctx.set_style(scroll);
+    let response = combo.show_ui(ui, add_contents);
+    ctx.set_style(normal);
+    response
 }
 
 pub fn card() -> egui::Frame {
@@ -180,4 +251,97 @@ pub fn section_title(ui: &mut egui::Ui, text: &str, note: &str) {
         }
     });
     ui.add_space(4.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scroll_style_is_square_and_quiet() {
+        let scroll = scroll_style();
+        assert!(!scroll.floating);
+        assert!(!scroll.foreground_color);
+        assert_eq!(scroll.bar_width, 6.0);
+        assert_eq!(scroll.bar_inner_margin, 0.0);
+        assert_eq!(scroll.bar_outer_margin, 0.0);
+        assert_eq!(scroll.handle_min_length, 24.0);
+
+        let mut style = egui::Style::default();
+        apply_scroll_visuals(&mut style);
+        assert_eq!(style.visuals.extreme_bg_color, SCROLL_TRACK);
+        assert_eq!(style.visuals.widgets.inactive.bg_fill, SCROLL_HANDLE);
+        assert_eq!(style.visuals.widgets.hovered.bg_fill, SCROLL_HANDLE_HOVER);
+        assert_eq!(style.visuals.widgets.active.bg_fill, SCROLL_HANDLE_HOVER);
+        for widgets in [
+            &style.visuals.widgets.noninteractive,
+            &style.visuals.widgets.inactive,
+            &style.visuals.widgets.hovered,
+            &style.visuals.widgets.active,
+        ] {
+            assert_eq!(widgets.corner_radius, egui::CornerRadius::ZERO);
+        }
+    }
+
+    #[test]
+    fn both_axes_paint_the_shared_scroll_style() {
+        fn collect_fill_rects(shape: &egui::Shape, fill: egui::Color32, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect) if rect.fill == fill => out.push(rect.rect),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_fill_rects(shape, fill, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let mut last = None;
+        for _ in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(160.0, 160.0),
+                )),
+                ..Default::default()
+            };
+            last = Some(ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    scroll_area(ui, egui::ScrollArea::both(), |ui| {
+                        ui.allocate_space(egui::vec2(500.0, 500.0));
+                    });
+                });
+            }));
+        }
+        let output = last.expect("rendered frame");
+        let mut handles = Vec::new();
+        let mut tracks = Vec::new();
+        for clipped in &output.shapes {
+            collect_fill_rects(&clipped.shape, SCROLL_HANDLE, &mut handles);
+            collect_fill_rects(&clipped.shape, SCROLL_TRACK, &mut tracks);
+        }
+        assert!(
+            handles.len() >= 2,
+            "both axes must draw a shared handle: {handles:?}"
+        );
+        assert!(
+            tracks.len() >= 2,
+            "both axes must draw a shared track: {tracks:?}"
+        );
+        assert!(
+            handles
+                .iter()
+                .any(|rect| (rect.width() - SCROLL_WIDTH).abs() < 0.1),
+            "a vertical six-pixel handle must exist: {handles:?}"
+        );
+        assert!(
+            handles
+                .iter()
+                .any(|rect| (rect.height() - SCROLL_WIDTH).abs() < 0.1),
+            "a horizontal six-pixel handle must exist: {handles:?}"
+        );
+    }
 }

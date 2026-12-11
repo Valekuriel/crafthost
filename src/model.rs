@@ -61,6 +61,11 @@ pub fn java_cache_dir() -> PathBuf {
     data_dir().join("java")
 }
 
+/// Small, bounded cache of 8x8 Minecraft player faces.
+pub fn player_faces_dir() -> PathBuf {
+    data_dir().join("player-faces")
+}
+
 pub fn new_id() -> String {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)

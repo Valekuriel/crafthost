@@ -14,9 +14,10 @@ pub struct ReleaseNote {
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     version: env!("CARGO_PKG_VERSION"),
     items: &[
-        "Mods & Plugins: search and filter mods, see which mods the server has not loaded yet, and get a warning when a restart is needed.",
-        "Scheduled console commands: up to eight per server, from every 15 minutes to daily, each sent to the real server console only while the server runs.",
-        "Console: shows stopped, starting, online and stopping honestly; input is enabled only while the server runs, and scrollback stays with each server and survives a restart.",
+        "The Pro mode block in the server settings is now its own section and no longer sits between the Java settings and the action buttons.",
+        "The top bar keeps the same height and the same even spacing on every tab again.",
+        "The Players tab now shows each player's real Minecraft head, with cached faces and initials as a fallback.",
+        "Scroll bars now match the app style instead of the default bright ones.",
     ],
 }];
 
@@ -49,14 +50,16 @@ mod tests {
     }
 
     #[test]
-    fn the_release_list_is_the_three_short_bullets() {
+    fn the_release_list_is_the_four_short_bullets() {
         let note = notes_for(VERSION).expect("notes for the running version");
-        assert_eq!(note.items.len(), 3);
-        assert!(note.items[0].contains("Mods & Plugins"));
-        assert!(note.items[0].contains("restart"));
-        assert!(note.items[1].contains("Scheduled console commands"));
-        assert!(note.items[1].contains("eight"));
-        assert!(note.items[2].contains("Console"));
-        assert!(note.items[2].contains("scrollback"));
+        assert_eq!(
+            note.items,
+            &[
+                "The Pro mode block in the server settings is now its own section and no longer sits between the Java settings and the action buttons.",
+                "The top bar keeps the same height and the same even spacing on every tab again.",
+                "The Players tab now shows each player's real Minecraft head, with cached faces and initials as a fallback.",
+                "Scroll bars now match the app style instead of the default bright ones.",
+            ]
+        );
     }
 }

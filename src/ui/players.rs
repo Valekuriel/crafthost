@@ -1,6 +1,7 @@
-use egui::RichText;
+use egui::{Align2, RichText, Stroke, StrokeKind};
 
 use crate::app::App;
+use crate::player_skin;
 use crate::runtime::{targetable_player_name, Status};
 use crate::theme;
 
@@ -13,6 +14,44 @@ fn action_button(label: &str, color: egui::Color32) -> egui::Button<'static> {
     egui::Button::new(RichText::new(label).size(11.5).color(color))
         .fill(egui::Color32::TRANSPARENT)
         .corner_radius(5)
+}
+
+const HEAD_SIZE: f32 = 24.0;
+
+fn player_head(ui: &mut egui::Ui, texture: Option<egui::TextureHandle>, name: &str) {
+    let label = format!("{name} head");
+    match texture {
+        Some(texture) => {
+            let response = ui.add(
+                egui::Image::new(&texture).fit_to_exact_size(egui::vec2(HEAD_SIZE, HEAD_SIZE)),
+            );
+            response
+                .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Image, true, &label));
+        }
+        None => {
+            // A flat initials tile, in the app's own colours. It is deliberately
+            // square and border-only, not a rounded avatar card.
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(HEAD_SIZE, HEAD_SIZE), egui::Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(rect, 0.0, theme::CARD);
+            painter.rect_stroke(
+                rect,
+                0.0,
+                Stroke::new(1.0_f32, theme::LINE),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                player_skin::initials(name),
+                egui::FontId::proportional(10.0),
+                theme::TEXT,
+            );
+            response
+                .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Image, true, &label));
+        }
+    }
 }
 
 fn attempts_label(attempts: u32) -> String {
@@ -61,6 +100,7 @@ impl App {
         }
 
         let mut action: Option<PlayersAction> = None;
+        let mut refresh_faces = false;
         let mut moderation_name = self
             .server_ui
             .get(id)
@@ -82,9 +122,13 @@ impl App {
                     .clicked()
                 {
                     action = Some(PlayersAction::Command("list".to_string()));
+                    refresh_faces = true;
                 }
             });
         });
+        if refresh_faces {
+            self.player_faces.retry_failed();
+        }
         ui.add_space(4.0);
 
         theme::inset().show(ui, |ui| {
@@ -101,10 +145,10 @@ impl App {
                 );
             } else {
                 egui::Grid::new("players_grid")
-                    .num_columns(3)
+                    .num_columns(4)
                     .spacing([24.0, 8.0])
                     .show(ui, |ui| {
-                        for header in ["Player", "Joined", "Actions"] {
+                        for header in ["", "Player", "Joined", "Actions"] {
                             ui.label(
                                 RichText::new(header).size(11.0).color(theme::MUTED).strong(),
                             );
@@ -113,6 +157,8 @@ impl App {
                         for player in &players {
                             let actionable = targetable_player_name(&player.name);
                             let hint = "This name cannot be sent as one player command.";
+                            let texture = self.player_faces.texture(ui.ctx(), &player.name);
+                            player_head(ui, texture, &player.name);
                             ui.label(RichText::new(&player.name).size(13.0).color(theme::TEXT));
                             ui.label(
                                 RichText::new(&player.joined).size(12.0).color(theme::MUTED),

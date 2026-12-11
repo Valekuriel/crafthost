@@ -89,27 +89,32 @@ impl App {
         theme::inset().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                egui::ComboBox::from_label("Automatic backups")
-                    .selected_text(interval_label(interval))
-                    .width(150.0)
-                    .show_ui(ui, |ui| {
+                theme::combo_box(
+                    ui,
+                    egui::ComboBox::from_label("Automatic backups")
+                        .selected_text(interval_label(interval))
+                        .width(150.0),
+                    |ui| {
                         for (minutes, label) in BACKUP_INTERVALS {
                             if ui.selectable_label(interval == minutes, label).clicked() {
                                 interval = minutes;
                                 policy_changed = true;
                             }
                         }
-                    });
+                    },
+                );
                 if interval > 0 {
                     let selected = if retention == 1 {
                         "1 backup".to_string()
                     } else {
                         format!("{retention} backups")
                     };
-                    egui::ComboBox::from_label("Keep automatic backups")
-                        .selected_text(selected)
-                        .width(130.0)
-                        .show_ui(ui, |ui| {
+                    theme::combo_box(
+                        ui,
+                        egui::ComboBox::from_label("Keep automatic backups")
+                            .selected_text(selected)
+                            .width(130.0),
+                        |ui| {
                             for keep in BACKUP_KEEP_CHOICES {
                                 let label = if keep == 1 {
                                     "1 backup".to_string()
@@ -121,7 +126,8 @@ impl App {
                                     policy_changed = true;
                                 }
                             }
-                        });
+                        },
+                    );
                 }
             });
             if interval == 0 {
@@ -177,10 +183,12 @@ impl App {
         }
         ui.add_space(4.0);
 
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .max_height(ui.available_height() - 10.0)
-            .show(ui, |ui| {
+        theme::scroll_area(
+            ui,
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .max_height(ui.available_height() - 10.0),
+            |ui| {
                 if backups.is_empty() {
                     theme::inset().show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -258,7 +266,8 @@ impl App {
                         });
                     ui.add_space(6.0);
                 }
-            });
+            },
+        );
 
         if policy_changed {
             backup_policy.interval_minutes = interval;

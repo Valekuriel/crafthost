@@ -64,10 +64,11 @@ impl App {
                     RestartMode::EveryHours { .. } => "Every N hours",
                     RestartMode::Daily { .. } => "Daily at a local time",
                 };
-                egui::ComboBox::from_label("Restart schedule")
+                theme::combo_box(ui, egui::ComboBox::from_label("Restart schedule")
                     .selected_text(selected_mode)
                     .width(150.0)
-                    .show_ui(ui, |ui| {
+                    ,
+        |ui| {
                         ui.selectable_value(&mut selected, 0, "Off");
                         ui.selectable_value(&mut selected, 1, "Every N hours");
                         ui.selectable_value(&mut selected, 2, "Daily at a local time");
@@ -142,10 +143,11 @@ impl App {
                     }
                 });
             let mut warning_choice = selected_warning;
-            egui::ComboBox::from_label("Warn players at")
+            theme::combo_box(ui, egui::ComboBox::from_label("Warn players at")
                 .selected_text(warning_text.clone())
                 .width(150.0)
-                .show_ui(ui, |ui| {
+                ,
+        |ui| {
                     for (index, (label, _)) in presets.iter().enumerate() {
                         if ui
                             .selectable_label(warning_choice == Some(index), *label)
@@ -278,10 +280,11 @@ impl App {
                     changed = true;
                 }
                 ui.horizontal_wrapped(|ui| {
-                    egui::ComboBox::from_id_salt(format!("command-mode-{}", task.id))
+                    theme::combo_box(ui, egui::ComboBox::from_id_salt(format!("command-mode-{}", task.id))
                         .selected_text(command_mode_label(&task.mode))
                         .width(150.0)
-                        .show_ui(ui, |ui| {
+                        ,
+        |ui| {
                             for minutes in COMMAND_INTERVALS {
                                 if ui
                                     .selectable_label(
@@ -532,9 +535,10 @@ impl App {
         let mut pro_open_config: Option<String> = None;
         let pro_configs = pro::config_files(&cfg.dir);
 
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+        theme::scroll_area(
+            ui,
+            egui::ScrollArea::vertical().auto_shrink([false, false]),
+            |ui| {
                 self.setup_card(ui, id);
                 ui.add_space(10.0);
                 ui.columns(2, |cols| {
@@ -542,15 +546,6 @@ impl App {
                     theme::card().show(&mut cols[0], |ui| {
                         ui.set_width(ui.available_width());
                         card_header(ui, "Runtime", "how Java is launched", |ui| {
-                            let pro_tip = if job_busy {
-                                "Pro mode can be changed after the current background job finishes."
-                            } else {
-                                "Manual server setup; Java stays managed and hash-verified. The full Pro settings and raw config editor are at the bottom of this tab."
-                            };
-                            ui.add_enabled_ui(!job_busy, |ui| {
-                                ui.checkbox(&mut cfg.pro_mode, "Pro mode")
-                                    .on_hover_text(pro_tip);
-                            });
                             if theme::primary_button(ui, "Save runtime").clicked() {
                                 save_runtime = true;
                             }
@@ -612,10 +607,11 @@ impl App {
                                     }
                                 }
                             } else {
-                                egui::ComboBox::from_id_salt("mc_version")
+                                theme::combo_box(ui, egui::ComboBox::from_id_salt("mc_version")
                                     .selected_text(current)
                                     .width(ui.available_width() - 10.0)
-                                    .show_ui(ui, |ui| {
+                                    ,
+        |ui| {
                                         for version in releases.iter() {
                                             let selected = cfg.version == *version;
                                             if ui.selectable_label(selected, version).clicked() {
@@ -658,10 +654,11 @@ impl App {
                                     "Automatic".to_string()
                                 }
                             });
-                        egui::ComboBox::from_id_salt("java_pick")
+                        theme::combo_box(ui, egui::ComboBox::from_id_salt("java_pick")
                             .selected_text(selected_java)
                             .width(ui.available_width())
-                            .show_ui(ui, |ui| {
+                            ,
+        |ui| {
                                 if ui
                                     .selectable_label(cfg.java_path.is_empty(), "Automatic")
                                     .clicked()
@@ -1019,9 +1016,10 @@ impl App {
                         ui.horizontal(|ui| {
                             let label =
                                 ui.label(RichText::new("Game mode").size(12.0).color(theme::MUTED));
-                            egui::ComboBox::from_id_salt("gamemode")
+                            theme::combo_box(ui, egui::ComboBox::from_id_salt("gamemode")
                                 .selected_text(gamemode.clone())
-                                .show_ui(ui, |ui| {
+                                ,
+        |ui| {
                                     for mode in GAMEMODES {
                                         if ui.selectable_label(gamemode == mode, mode).clicked() {
                                             gamemode = mode.to_string();
@@ -1040,9 +1038,10 @@ impl App {
                         ui.horizontal(|ui| {
                             let label = ui
                                 .label(RichText::new("Difficulty").size(12.0).color(theme::MUTED));
-                            egui::ComboBox::from_id_salt("difficulty")
+                            theme::combo_box(ui, egui::ComboBox::from_id_salt("difficulty")
                                 .selected_text(difficulty.clone())
-                                .show_ui(ui, |ui| {
+                                ,
+        |ui| {
                                     for level in DIFFICULTIES {
                                         if ui.selectable_label(difficulty == level, level).clicked()
                                         {
@@ -1184,8 +1183,20 @@ impl App {
                     });
                 });
                 ui.add_space(10.0);
-                theme::card().show(ui, |ui| {
+                egui::Frame::new()
+                    .fill(theme::PANEL)
+                    .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    // A flat amber rule marks this as its own server-level
+                    // section; it does not belong to the Java runtime.
+                    let (rule, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 1.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(rule, 0.0, theme::AMBER);
+                    ui.add_space(8.0);
                     card_header(ui, "Pro mode", "manual setup; Java stays managed", |ui| {
                         if theme::primary_button(ui, "Save Pro & runtime").clicked() {
                             save_runtime = true;
@@ -1381,7 +1392,8 @@ impl App {
                 self.restart_schedule_card(ui, id);
                 ui.add_space(10.0);
                 self.command_schedule_card(ui, id);
-            });
+            },
+        );
 
         // Pro pickers change only the draft. Nothing is copied over an existing
         // folder or jar: the picked files are validated and recorded.
