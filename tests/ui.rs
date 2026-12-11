@@ -5695,6 +5695,21 @@ fn mods_tab_filters_rows_and_warns_before_enabling_a_running_mod() {
     assert!(dir.join("plugins/Off.jar.disabled").is_file());
     assert!(!dir.join("plugins/Off.jar").exists());
 
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label("The server must restart before this mod loads.")
+            .is_none(),
+        "Cancel must remove the warning"
+    );
+    assert!(
+        dir.join("plugins/Off.jar.disabled").is_file(),
+        "Cancel must leave the mod disabled"
+    );
+    harness.get_by_label("Enable").click();
+    harness.run_steps(2);
+
     harness.get_by_label("Enable mod").click();
     harness.run_steps(2);
     assert!(dir.join("plugins/Off.jar").is_file());
@@ -9364,6 +9379,31 @@ fn deleting_a_running_server_force_kills_the_process() {
     assert!(app.cfg.find(id).is_none());
 }
 
+#[cfg(windows)]
+fn fake_java(dir: &Path, marker: &Path, value: &str) -> std::process::Child {
+    use std::os::windows::process::CommandExt;
+    // A batch file starts at once, unlike Windows PowerShell, which can take
+    // longer than the delete grace to boot on a busy machine. It reads one
+    // line from stdin and opens no window, like the real fake Java did.
+    let script = dir.join("fake-java.cmd");
+    std::fs::write(
+        &script,
+        "@echo off\r\nset /p line=\r\nif \"%line%\"==\"stop\" (\r\n  >\"%CRAFTHOST_FAKE_MARKER%\" echo %CRAFTHOST_FAKE_VALUE%\r\n  exit /b 0\r\n)\r\nping -n 31 127.0.0.1 >nul\r\n",
+    )
+    .unwrap();
+    std::process::Command::new("cmd.exe")
+        .arg("/c")
+        .arg(&script)
+        .env("CRAFTHOST_FAKE_MARKER", marker)
+        .env("CRAFTHOST_FAKE_VALUE", value)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .expect("fake java process")
+}
+
 #[test]
 fn deleting_a_running_server_uses_the_graceful_stop_path() {
     let _guard = serial();
@@ -9374,29 +9414,11 @@ fn deleting_a_running_server_uses_the_graceful_stop_path() {
     let marker = ui_root().join("graceful-stop-marker.txt");
     let ctx = egui::Context::default();
     let mut app = make_app(&ctx, vec![server_config(id, "Delete Graceful", &dir)]);
-    // Leave room for the Windows PowerShell fake Java to start and read the
-    // stop line on a busy machine. The force-kill check below still proves the
-    // graceful path ran first.
-    app.delete_grace = Duration::from_secs(5);
+    app.delete_grace = Duration::from_secs(3);
 
     let runtime = app.runtime(id);
     #[cfg(windows)]
-    let mut child = {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "$line = [Console]::In.ReadLine(); if ($line -eq 'stop') { Set-Content -Path $env:CRAFTHOST_GRACEFUL_MARKER -Value 'graceful'; exit 0 }; Start-Sleep -Seconds 30",
-            ])
-            .env("CRAFTHOST_GRACEFUL_MARKER", &marker)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(0x0800_0000)
-            .spawn()
-            .expect("fake java process")
-    };
+    let mut child = fake_java(&dir, &marker, "graceful");
     #[cfg(not(windows))]
     let mut child = std::process::Command::new("sh")
         .args([
@@ -9454,7 +9476,7 @@ fn deleting_a_running_server_uses_the_graceful_stop_path() {
     assert!(marker.is_file(), "the fake process must receive `stop`");
     assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "graceful");
     assert!(
-        elapsed < app.delete_grace,
+        elapsed < Duration::from_secs(2),
         "graceful exit must not fall through to the force-kill deadline: {elapsed:?}"
     );
     assert!(!pid_alive(pid), "no java child may survive");
@@ -9477,28 +9499,11 @@ fn deleting_a_running_server_waits_then_force_kills() {
     let marker = ui_root().join("timeout-stop-marker.txt");
     let ctx = egui::Context::default();
     let mut app = make_app(&ctx, vec![server_config(id, "Delete Timeout", &dir)]);
-    // Leave room for the Windows PowerShell fake Java to start and record the
-    // stop line before the graceful deadline expires.
-    app.delete_grace = Duration::from_secs(4);
+    app.delete_grace = Duration::from_secs(2);
 
     let runtime = app.runtime(id);
     #[cfg(windows)]
-    let mut child = {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "$line = [Console]::In.ReadLine(); if ($line -eq 'stop') { Set-Content -Path $env:CRAFTHOST_TIMEOUT_MARKER -Value 'stop-received'; Start-Sleep -Seconds 30 } else { Start-Sleep -Seconds 30 }",
-            ])
-            .env("CRAFTHOST_TIMEOUT_MARKER", &marker)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(0x0800_0000)
-            .spawn()
-            .expect("fake java process")
-    };
+    let mut child = fake_java(&dir, &marker, "stop-received");
     #[cfg(not(windows))]
     let mut child = std::process::Command::new("sh")
         .args([
@@ -9530,11 +9535,11 @@ fn deleting_a_running_server_waits_then_force_kills() {
     assert!(marker.is_file(), "the process must receive `stop` first");
     assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "stop-received");
     assert!(
-        elapsed >= Duration::from_secs(3),
+        elapsed >= Duration::from_millis(1900),
         "delete must wait out the graceful deadline: {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(8),
+        elapsed < Duration::from_secs(6),
         "force-kill must not add a large extra delay: {elapsed:?}"
     );
     assert!(
