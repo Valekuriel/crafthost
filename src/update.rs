@@ -795,6 +795,29 @@ mod tests {
     }
 
     #[test]
+    fn the_check_compares_against_the_package_version() {
+        assert_eq!(current_version(), env!("CARGO_PKG_VERSION"));
+        let bytes = b"same";
+        let body = format!(
+            r#"{{"version":"{}","download_url":"https://example.com/Crafthost.exe","sha256":"{}","size":1}}"#,
+            CURRENT_VERSION,
+            minecraft::sha256_hex(bytes)
+        )
+        .into_bytes();
+        let (url, server) = serve(body, "application/json");
+        let result = check(&url).unwrap();
+        assert!(
+            !result.newer,
+            "the running version must not look newer than itself"
+        );
+        server.join().unwrap();
+
+        let mut next = parse_version(CURRENT_VERSION).unwrap();
+        next.patch += 1;
+        assert!(compare_versions(CURRENT_VERSION, &next.to_string()).unwrap());
+    }
+
+    #[test]
     fn manifests_require_https_a_real_hash_and_a_bounded_size() {
         let bytes = b"update";
         let mut good = manifest(

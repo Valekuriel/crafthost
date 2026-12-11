@@ -15,10 +15,16 @@ const ICON_PNG: &[u8] = include_bytes!("../assets/crafthost-256.png");
 #[cfg(test)]
 const ICON_ICO: &[u8] = include_bytes!("../assets/crafthost.ico");
 
+/// Native window title. It names the exact package version, so the taskbar
+/// and Alt-Tab entry match About and the update check.
+pub fn window_title() -> String {
+    format!("{APP_NAME} {}", crate::version::VERSION)
+}
+
 pub fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_title(APP_NAME)
+            .with_title(window_title())
             .with_inner_size(INITIAL_SIZE)
             .with_min_inner_size(MINIMUM_SIZE)
             .with_decorations(false)
@@ -72,6 +78,14 @@ fn ico_entry(bytes: &[u8], size: u32) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_title_names_the_package_version() {
+        assert_eq!(
+            window_title(),
+            format!("Crafthost {}", crate::version::VERSION)
+        );
+    }
 
     #[test]
     fn the_window_icon_is_a_full_size_rgba_image() {

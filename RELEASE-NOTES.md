@@ -2,7 +2,22 @@
 
 These are the release bodies for the Windows builds already published on the
 Crafthost website. The attached binaries are those published artifacts. The
-repository source is the current source tree and is the 0.2.2 build.
+repository source is the current source tree and is the 0.2.3 build.
+
+## v0.2.3 — 11 December 2026
+
+- **Mods & Plugins: search and filter.** See which mods the server has not
+  loaded yet, and get a warning when a restart is needed.
+- **Scheduled console commands.** Up to eight per server, from every 15 minutes
+  to daily, each sent to the real server console only while the server runs.
+- **Console.** Shows stopped, starting, online and stopping honestly. Input is
+  enabled only while the server runs, and scrollback stays with each server and
+  survives a restart.
+
+Asset: `crafthost-0.2.3-windows-x64.exe`
+
+- Size: 13,682,688 bytes
+- SHA-256: `71e08372814bf2d32830385dc843d1feffa64a5475dc6a6923178b1c7e548710`
 
 ## v0.2.2 — 9 December 2026
 

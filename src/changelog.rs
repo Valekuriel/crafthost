@@ -12,12 +12,11 @@ pub struct ReleaseNote {
 /// What changed in each release that ships these notes. One constant owns the
 /// short list; the About card and tests read it from here.
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
-    version: "0.2.2",
+    version: env!("CARGO_PKG_VERSION"),
     items: &[
-        "Mods & Plugins searches Modrinth and installs a mod or plugin with its required dependencies, all or nothing.",
-        "Updates install under their version name.",
-        "The Java native-access warning is gone.",
-        "Test Join opens the correct client.",
+        "Mods & Plugins: search and filter mods, see which mods the server has not loaded yet, and get a warning when a restart is needed.",
+        "Scheduled console commands: up to eight per server, from every 15 minutes to daily, each sent to the real server console only while the server runs.",
+        "Console: shows stopped, starting, online and stopping honestly; input is enabled only while the server runs, and scrollback stays with each server and survives a restart.",
     ],
 }];
 
@@ -36,26 +35,28 @@ pub fn notes_for(version: &str) -> Option<&'static ReleaseNote> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::version::VERSION;
 
     #[test]
     fn notes_are_found_with_or_without_a_v_prefix() {
-        assert_eq!(notes_for("0.2.2").map(|note| note.version), Some("0.2.2"));
+        assert_eq!(notes_for(VERSION).map(|note| note.version), Some(VERSION));
         assert_eq!(
-            notes_for(" v0.2.2 ").map(|note| note.version),
-            Some("0.2.2")
+            notes_for(&format!(" v{VERSION} ")).map(|note| note.version),
+            Some(VERSION)
         );
         assert!(notes_for("9.9.9").is_none());
         assert!(notes_for("").is_none());
     }
 
     #[test]
-    fn the_release_list_is_the_four_short_bullets() {
-        let note = notes_for("0.2.2").expect("0.2.2 notes");
-        assert_eq!(note.items.len(), 4);
-        assert!(note.items[0].contains("Modrinth"));
-        assert!(note.items[0].contains("all or nothing"));
-        assert!(note.items[1].contains("version name"));
-        assert!(note.items[2].contains("native-access"));
-        assert!(note.items[3].contains("Test Join"));
+    fn the_release_list_is_the_three_short_bullets() {
+        let note = notes_for(VERSION).expect("notes for the running version");
+        assert_eq!(note.items.len(), 3);
+        assert!(note.items[0].contains("Mods & Plugins"));
+        assert!(note.items[0].contains("restart"));
+        assert!(note.items[1].contains("Scheduled console commands"));
+        assert!(note.items[1].contains("eight"));
+        assert!(note.items[2].contains("Console"));
+        assert!(note.items[2].contains("scrollback"));
     }
 }
