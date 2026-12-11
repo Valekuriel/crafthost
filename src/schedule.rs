@@ -1044,7 +1044,20 @@ mod tests {
                 }),
                 ..Default::default()
             },
-            commands: Vec::new(),
+            commands: vec![CommandTask {
+                id: 6,
+                command: "save-all".to_string(),
+                mode: CommandMode::Daily {
+                    hour: 3,
+                    minute: 30,
+                },
+                next_run: Some(77777),
+                last_run: Some(LastRun {
+                    at: 70000,
+                    outcome: RunOutcome::Failed,
+                    detail: "Not sent: save-all".to_string(),
+                }),
+            }],
         };
         let json = serde_json::to_string(&schedules).unwrap();
         let restored: ServerSchedules = serde_json::from_str(&json).unwrap();

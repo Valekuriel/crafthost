@@ -9647,6 +9647,206 @@ fn scheduled_commands_run_from_settings_and_reach_server_stdin() {
 }
 
 #[test]
+fn a_duplicate_config_runs_its_timed_command_on_the_folder_runtime() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("scheduled-duplicate");
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![
+            server_config("scheduled-dup-a", "Scheduled Dup A", &dir),
+            server_config("scheduled-dup-b", "Scheduled Dup B", &dir),
+        ],
+    );
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    {
+        let runtime = app.runtime("scheduled-dup-a");
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+        drop(inner);
+        runtime.cache.status = Status::Running;
+    }
+    let base = 6_200_000_000_i64;
+    app.schedule_clock_fixed = true;
+    app.schedule_now = base;
+    let mut schedules = ServerSchedules::default();
+    schedules.commands.push(crafthost::schedule::CommandTask {
+        id: 1,
+        command: "say duplicate".to_string(),
+        mode: crafthost::schedule::CommandMode::EveryMinutes { minutes: 30 },
+        next_run: None,
+        last_run: None,
+    });
+    app.cfg
+        .schedules
+        .insert_loaded("scheduled-dup-b".to_string(), schedules);
+
+    app.tick_schedules();
+    let next = app.cfg.schedules("scheduled-dup-b").commands[0]
+        .next_run
+        .expect("the folder's running JVM must arm the duplicate config");
+    assert_eq!(next, base + 30 * 60);
+    app.schedule_now = next;
+    app.tick_schedules();
+
+    assert_eq!(
+        String::from_utf8(sent.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap(),
+        "say duplicate\n",
+        "the duplicate config must use the runtime that owns the folder"
+    );
+    let task = app
+        .cfg
+        .schedules("scheduled-dup-b")
+        .commands
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(
+        task.last_run.as_ref().map(|run| run.outcome),
+        Some(crafthost::schedule::RunOutcome::Success)
+    );
+}
+
+#[test]
+fn a_timed_command_with_failed_stdin_records_the_failed_outcome() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "scheduled-command-fail";
+    let dir = server_dir(id);
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Scheduled Fail", &dir)]);
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(FailingStdin));
+        drop(inner);
+        runtime.cache.status = Status::Running;
+    }
+    let base = 6_300_000_000_i64;
+    app.schedule_clock_fixed = true;
+    app.schedule_now = base;
+    let mut schedules = ServerSchedules::default();
+    schedules.commands.push(crafthost::schedule::CommandTask {
+        id: 1,
+        command: "save-all".to_string(),
+        mode: crafthost::schedule::CommandMode::EveryMinutes { minutes: 60 },
+        next_run: Some(base),
+        last_run: None,
+    });
+    app.cfg.schedules.insert_loaded(id.to_string(), schedules);
+
+    app.tick_schedules();
+    let task = app.cfg.schedules(id).commands.into_iter().next().unwrap();
+    let last = task.last_run.expect("a failed send must be recorded");
+    assert_eq!(last.outcome, crafthost::schedule::RunOutcome::Failed);
+    assert!(
+        last.detail.contains("Not sent: save-all"),
+        "the outcome must name the command that did not reach stdin: {}",
+        last.detail
+    );
+    assert!(
+        task.next_run.is_some_and(|next| next > base),
+        "a failed send must not stop the scheduler from re-arming"
+    );
+}
+
+#[test]
+fn a_timed_command_reaches_a_real_child_process_stdin() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "scheduled-command-child";
+    let dir = server_dir(id);
+    let marker = ui_root().join("scheduled-command-marker.txt");
+    let _ = fs::remove_file(&marker);
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Scheduled Child", &dir)]);
+
+    #[cfg(windows)]
+    let mut child = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "$line = [Console]::In.ReadLine(); Set-Content -Path $env:CRAFTHOST_COMMAND_MARKER -Value $line; Start-Sleep -Seconds 30",
+            ])
+            .env("CRAFTHOST_COMMAND_MARKER", &marker)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .expect("fake java process")
+    };
+    #[cfg(not(windows))]
+    let mut child = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "IFS= read -r line; printf %s \"$line\" > \"$CRAFTHOST_COMMAND_MARKER\"; sleep 30",
+        ])
+        .env("CRAFTHOST_COMMAND_MARKER", &marker)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("fake java process");
+    let stdin = child.stdin.take().expect("fake java stdin");
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.child = Some(child);
+        inner.stdin = Some(Box::new(stdin));
+        drop(inner);
+        runtime.cache.status = Status::Running;
+    }
+    let base = 6_400_000_000_i64;
+    app.schedule_clock_fixed = true;
+    app.schedule_now = base;
+    let mut schedules = ServerSchedules::default();
+    schedules.commands.push(crafthost::schedule::CommandTask {
+        id: 1,
+        command: "save-all".to_string(),
+        mode: crafthost::schedule::CommandMode::EveryMinutes { minutes: 60 },
+        next_run: None,
+        last_run: None,
+    });
+    app.cfg.schedules.insert_loaded(id.to_string(), schedules);
+
+    app.tick_schedules();
+    let next = app.cfg.schedules(id).commands[0]
+        .next_run
+        .expect("a Running tick arms the command");
+    app.schedule_now = next;
+    app.tick_schedules();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker.is_file() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        marker.is_file(),
+        "the real child process must receive the scheduled command"
+    );
+    assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "save-all");
+
+    let runtime = app.runtime(id);
+    let mut inner = runtime.shared.lock();
+    inner.stdin = None;
+    if let Some(mut child) = inner.child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    inner.status = Status::Stopped;
+}
+
+#[test]
 fn scheduled_restart_warns_then_stops_and_persists() {
     let _guard = serial();
     let _scratch = scratch();

@@ -1415,6 +1415,30 @@ impl App {
         Status::Stopped
     }
 
+    /// The scheduler's snapshot status. A duplicate config points at a folder
+    /// whose JVM can run under another config id, so it follows that entry's
+    /// snapshot. The frame snapshot is kept (not the live child status) because
+    /// a due restart must be executed and then aborted honestly when the JVM
+    /// stopped after the snapshot.
+    fn schedule_status_of(&self, id: &str) -> Status {
+        let own = self.status_of(id);
+        if own == Status::Running {
+            return own;
+        }
+        let Some(dir) = self.dir_key(id) else {
+            return own;
+        };
+        for cfg in &self.cfg.servers {
+            if cfg.id != id
+                && self.dir_key(&cfg.id).as_ref() == Some(&dir)
+                && self.status_of(&cfg.id) == Status::Running
+            {
+                return Status::Running;
+            }
+        }
+        own
+    }
+
     fn dir_key(&self, id: &str) -> Option<PathBuf> {
         self.cfg.find(id).map(|cfg| canonical_dir(&cfg.dir))
     }
@@ -4514,7 +4538,14 @@ impl App {
             .cfg
             .servers
             .iter()
-            .map(|cfg| (cfg.id.clone(), self.status_of(&cfg.id) == Status::Running))
+            // A duplicate config can point at a folder whose JVM runs under
+            // another config id. Timers follow the folder's running snapshot.
+            .map(|cfg| {
+                (
+                    cfg.id.clone(),
+                    self.schedule_status_of(&cfg.id) == Status::Running,
+                )
+            })
             .collect();
         let actions = schedule::advance_config(&mut self.cfg, self.schedule_now, &statuses);
         for action in actions {
@@ -4558,11 +4589,16 @@ impl App {
                         .get(&runtime_id)
                         .is_some_and(|runtime| runtime.send(&command));
                     let (outcome, detail) = if sent {
-                        (schedule::RunOutcome::Success, "Command sent".to_string())
+                        (
+                            schedule::RunOutcome::Success,
+                            format!("Command sent: {command}"),
+                        )
                     } else {
                         (
                             schedule::RunOutcome::Failed,
-                            "The server did not accept console input".to_string(),
+                            format!(
+                                "Not sent: {command} (the server did not accept console input)"
+                            ),
                         )
                     };
                     schedule::record_command_config(
