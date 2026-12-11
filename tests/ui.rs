@@ -18826,6 +18826,311 @@ fn crafthost_settings_shows_the_version_installed_by_the_update_helper() {
     harness.get_by_label("Updated to 9.9.9");
 }
 
+fn startup_manifest_for(version: &str, notes: &str) -> Vec<u8> {
+    serde_json::json!({
+        "version": version,
+        "download_url": "https://example.com/Crafthost.exe",
+        "sha256": "a".repeat(64),
+        "size": 1,
+        "notes": notes,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn startup_config(accepted_terms: &str, seen_whats_new: &str) -> AppConfig {
+    AppConfig {
+        accepted_terms_version: accepted_terms.to_string(),
+        seen_whats_new_version: seen_whats_new.to_string(),
+        java_cleanup_version: crafthost::version::VERSION.to_string(),
+        ..Default::default()
+    }
+}
+
+/// Builds the real app from a temporary config, with the startup windows armed
+/// exactly as production does. The automatic update check is disabled so the
+/// only feed request is the What's new notes fetch.
+fn startup_app(ctx: &egui::Context, cfg: AppConfig) -> App {
+    cfg.save();
+    let mut app = App::new(ctx);
+    app.update.auto_check_pending = false;
+    app.java_auto_download = false;
+    app.firewall_override = Some(true);
+    app.firewall_remover = Arc::new(|_| Ok(()));
+    app
+}
+
+#[test]
+fn startup_windows_show_once_for_a_fresh_install_and_survive_restart() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+
+    let (url, server) = serve_update(
+        startup_manifest_for(crafthost::version::VERSION, "First change.\nSecond change."),
+        "application/json",
+    );
+    let mut app = startup_app(&ctx, startup_config("", ""));
+    app.update_manifest_url = url;
+    let mut first_harness = harness(app);
+    first_harness.run_steps(2);
+
+    first_harness.get_by_label("Terms of Use and Privacy Policy");
+    first_harness.get_by_label(crafthost::legal::TERMS);
+    first_harness.get_by_label(crafthost::legal::PRIVACY);
+    assert!(
+        first_harness
+            .query_by_label("What's new in 0.2.3")
+            .is_none(),
+        "Terms must come before What's new"
+    );
+    assert!(
+        first_harness.query_by_label("Crafthost settings").is_none(),
+        "the server UI must stay blocked while the terms are open"
+    );
+
+    first_harness.get_by_label("Accept").click();
+    wait_until(&mut first_harness, Duration::from_secs(2), |harness| {
+        !harness.state().startup.terms_open
+    });
+    first_harness.run_steps(1);
+    assert!(
+        first_harness
+            .query_by_label("Terms of Use and Privacy Policy")
+            .is_none(),
+        "Accept must close the terms window"
+    );
+    first_harness.get_by_label("What's new in 0.2.3");
+    wait_until(&mut first_harness, Duration::from_secs(5), |harness| {
+        harness.state().startup.note_lines.is_some()
+    });
+    first_harness.run_steps(1);
+    assert_eq!(
+        first_harness.state().startup.note_lines,
+        Some(vec![
+            "First change.".to_string(),
+            "Second change.".to_string()
+        ])
+    );
+    first_harness.get_by_label("• First change.");
+    first_harness.get_by_label("• Second change.");
+    first_harness.get_by_label("Close").click();
+    wait_until(&mut first_harness, Duration::from_secs(2), |harness| {
+        !harness.state().startup.whats_new_open
+    });
+    first_harness.run_steps(1);
+    assert!(!first_harness.state().startup.terms_open);
+    assert!(!first_harness.state().startup.whats_new_open);
+    first_harness.get_by_label("Crafthost settings");
+
+    let saved = AppConfig::load();
+    assert_eq!(saved.accepted_terms_version, crafthost::version::VERSION);
+    assert_eq!(saved.seen_whats_new_version, crafthost::version::VERSION);
+    server.join().unwrap();
+    drop(first_harness);
+
+    let second = startup_app(&ctx, AppConfig::load());
+    assert!(!second.startup.terms_open);
+    assert!(!second.startup.whats_new_open);
+    let mut second_harness = harness(second);
+    second_harness.run_steps(2);
+    assert!(second_harness.query_by_label("Accept").is_none());
+    assert!(second_harness
+        .query_by_label("What's new in 0.2.3")
+        .is_none());
+    second_harness.get_by_label("Crafthost settings");
+}
+
+#[test]
+fn terms_not_now_returns_on_the_next_start() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+
+    let (url, server) = serve_update(
+        startup_manifest_for(crafthost::version::VERSION, "Only note."),
+        "application/json",
+    );
+    let mut app = startup_app(&ctx, startup_config("", ""));
+    app.update_manifest_url = url;
+    let mut first_harness = harness(app);
+    first_harness.run_steps(2);
+
+    first_harness.get_by_label("Not now").click();
+    wait_until(&mut first_harness, Duration::from_secs(2), |harness| {
+        !harness.state().startup.terms_open
+    });
+    first_harness.run_steps(1);
+    assert!(first_harness.state().startup.whats_new_open);
+    wait_until(&mut first_harness, Duration::from_secs(5), |harness| {
+        harness.state().startup.note_lines.is_some()
+    });
+    first_harness.run_steps(1);
+    first_harness.get_by_label("Close").click();
+    wait_until(&mut first_harness, Duration::from_secs(2), |harness| {
+        !harness.state().startup.whats_new_open
+    });
+    first_harness.run_steps(1);
+    assert_eq!(AppConfig::load().accepted_terms_version, "");
+    assert_eq!(
+        AppConfig::load().seen_whats_new_version,
+        crafthost::version::VERSION
+    );
+    server.join().unwrap();
+    drop(first_harness);
+
+    let second = startup_app(&ctx, AppConfig::load());
+    assert!(second.startup.terms_open);
+    assert!(!second.startup.whats_new_open);
+    let mut second_harness = harness(second);
+    second_harness.run_steps(2);
+    second_harness.get_by_label("Terms of Use and Privacy Policy");
+    assert!(second_harness
+        .query_by_label("What's new in 0.2.3")
+        .is_none());
+}
+
+#[test]
+fn an_update_shows_both_windows_again() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+
+    let (url, server) = serve_update(
+        startup_manifest_for(crafthost::version::VERSION, "New version note."),
+        "application/json",
+    );
+    let mut app = startup_app(&ctx, startup_config("0.2.2", "0.2.2"));
+    app.update_manifest_url = url;
+    assert!(app.startup.terms_open);
+    assert!(app.startup.whats_new_open);
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    harness.get_by_label("Terms of Use and Privacy Policy");
+    harness.get_by_label("Accept").click();
+    wait_until(&mut harness, Duration::from_secs(2), |harness| {
+        !harness.state().startup.terms_open
+    });
+    harness.run_steps(1);
+    harness.get_by_label("What's new in 0.2.3");
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.state().startup.note_lines.is_some()
+    });
+    harness.run_steps(1);
+    harness.get_by_label("• New version note.");
+    assert_eq!(
+        AppConfig::load().accepted_terms_version,
+        crafthost::version::VERSION
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn missing_notes_still_show_the_whats_new_window_with_retry() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+
+    let (url, server) = serve_update(
+        startup_manifest_for(crafthost::version::VERSION, ""),
+        "application/json",
+    );
+    let mut app = startup_app(&ctx, startup_config(crafthost::version::VERSION, ""));
+    app.update_manifest_url = url;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    assert!(!harness.state().startup.terms_open);
+    assert!(harness.state().startup.whats_new_open);
+    harness.get_by_label("What's new in 0.2.3");
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.state().startup.notes_error.is_some()
+    });
+    harness.run_steps(1);
+    harness.get_by_label("The update notes could not be loaded.");
+    harness.get_by_label("Retry");
+    harness.get_by_label("Close");
+    server.join().unwrap();
+
+    harness.get_by_label("Close").click();
+    wait_until(&mut harness, Duration::from_secs(2), |harness| {
+        !harness.state().startup.whats_new_open
+    });
+    harness.run_steps(1);
+    harness.get_by_label("Crafthost settings");
+    assert_eq!(
+        AppConfig::load().seen_whats_new_version,
+        crafthost::version::VERSION
+    );
+}
+
+#[test]
+fn whats_new_does_not_show_notes_for_another_version() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+
+    let (url, server) = serve_update(
+        startup_manifest_for("0.2.2", "Old note."),
+        "application/json",
+    );
+    let mut app = startup_app(&ctx, startup_config(crafthost::version::VERSION, ""));
+    app.update_manifest_url = url;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.state().startup.notes_error.is_some()
+    });
+    harness.run_steps(1);
+    harness.get_by_label("The update notes could not be loaded.");
+    assert!(
+        harness.query_by_label("• Old note.").is_none(),
+        "notes for another version must never be shown"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn both_startup_windows_close_with_escape() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+
+    let (url, server) = serve_update(
+        startup_manifest_for(crafthost::version::VERSION, "Escape note."),
+        "application/json",
+    );
+    let mut app = startup_app(&ctx, startup_config("", ""));
+    app.update_manifest_url = url;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    harness.press_key(egui::Key::Escape);
+    wait_until(&mut harness, Duration::from_secs(2), |harness| {
+        !harness.state().startup.terms_open
+    });
+    harness.run_steps(1);
+    assert!(harness.state().startup.whats_new_open);
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.state().startup.note_lines.is_some()
+    });
+    harness.run_steps(1);
+
+    harness.press_key(egui::Key::Escape);
+    wait_until(&mut harness, Duration::from_secs(2), |harness| {
+        !harness.state().startup.whats_new_open
+    });
+    harness.run_steps(1);
+    assert_eq!(AppConfig::load().accepted_terms_version, "");
+    assert_eq!(
+        AppConfig::load().seen_whats_new_version,
+        crafthost::version::VERSION
+    );
+    server.join().unwrap();
+}
+
 #[test]
 fn real_startup_records_the_version_once() {
     let _guard = serial();

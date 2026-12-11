@@ -170,6 +170,66 @@ pub fn check(manifest_url: &str) -> Result<UpdateCheck, String> {
     Ok(UpdateCheck { manifest, newer })
 }
 
+/// The notes for exactly `version`, split into short display lines. A feed
+/// entry for another version is rejected so an old release can never be shown
+/// as this version's What's new.
+pub fn notes_for_version(manifest_url: &str, version: &str) -> Result<Vec<String>, String> {
+    let check = check(manifest_url)?;
+    let feed_version = check.manifest.version.trim();
+    if !same_version(feed_version, version) {
+        return Err(format!(
+            "the update feed describes {feed_version}, not {version}"
+        ));
+    }
+    let lines = note_lines(&check.manifest.notes);
+    if lines.is_empty() {
+        return Err(format!("the update feed has no notes for {version}"));
+    }
+    Ok(lines)
+}
+
+fn same_version(left: &str, right: &str) -> bool {
+    match (parse_version(left), parse_version(right)) {
+        (Ok(left), Ok(right)) => left.cmp_precedence(&right) == std::cmp::Ordering::Equal,
+        _ => left.trim().eq_ignore_ascii_case(right.trim()),
+    }
+}
+
+/// Splits feed notes into one short line per item. Blank lines are dropped and
+/// common bullet or numbering prefixes are removed, so the window shows the
+/// notes themselves rather than feed formatting.
+pub fn note_lines(notes: &str) -> Vec<String> {
+    notes
+        .replace("\r\n", "\n")
+        .split('\n')
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(strip_note_prefix)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn strip_note_prefix(line: &str) -> &str {
+    let line = line.trim();
+    let line = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .or_else(|| line.strip_prefix("• "))
+        .unwrap_or(line);
+    let digits = line
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digits > 0 {
+        let rest = &line[digits..];
+        if let Some(rest) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+            return rest.trim();
+        }
+    }
+    line.trim()
+}
+
 pub fn updates_dir() -> PathBuf {
     model::data_dir().join("updates")
 }

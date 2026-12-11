@@ -615,6 +615,18 @@ impl JavaCleanupUi {
     }
 }
 
+/// The two windows a fresh install or an update owes the user. They are armed
+/// only by `App::new`, so an explicit config (the UI tests) starts without
+/// them unless a test asks for them.
+#[derive(Default)]
+pub struct StartupUi {
+    pub terms_open: bool,
+    pub whats_new_open: bool,
+    pub notes: Async<Vec<String>>,
+    pub note_lines: Option<Vec<String>>,
+    pub notes_error: Option<String>,
+}
+
 /// Session state for the updater. Persisted user intent (skip/last success)
 /// lives in update-state.json, not in the server config.
 pub struct UpdateUi {
@@ -1111,6 +1123,8 @@ pub struct App {
     /// URL; production always uses the HTTPS constant in `update`.
     pub update_manifest_url: String,
     pub update: UpdateUi,
+    /// Terms/Privacy and What's new, armed once per version at startup.
+    pub startup: StartupUi,
     /// In-app feedback shares the website's one form, route and inbox.
     pub feedback: crate::feedback::FeedbackUi,
     /// Project icons already downloaded for the Mods & Plugins tab.
@@ -1269,6 +1283,7 @@ impl App {
         let mut app = Self::with_config(ctx, AppConfig::load());
         let updated = update::updated_notice();
         app.note_run_version();
+        app.arm_startup_windows();
         app.java_cleanup.report = crate::java_cleanup::load_report();
         app.java_cleanup.pending_auto =
             app.cfg.java_cleanup_version.trim() != crate::version::VERSION;
@@ -1356,6 +1371,7 @@ impl App {
             catalog_base: "https://api.modrinth.com/v2".to_string(),
             update_manifest_url: update::MANIFEST_URL.to_string(),
             update: UpdateUi::default(),
+            startup: StartupUi::default(),
             feedback: crate::feedback::FeedbackUi::default(),
             icons: crate::icons::IconCache::default(),
             close: CloseUi::default(),
@@ -1555,6 +1571,73 @@ impl App {
             self.cfg.last_version = crate::version::VERSION.to_string();
             self.cfg.save();
         }
+    }
+
+    /// Arms the two startup windows for the running version. A stored value
+    /// equal to this version means the user already accepted or closed it.
+    fn arm_startup_windows(&mut self) {
+        let version = crate::version::VERSION;
+        self.startup.terms_open = self.cfg.accepted_terms_version.trim() != version;
+        self.startup.whats_new_open = self.cfg.seen_whats_new_version.trim() != version;
+        self.startup.note_lines = None;
+        self.startup.notes_error = None;
+    }
+
+    fn maybe_fetch_startup_notes(&mut self) {
+        if !self.startup.whats_new_open
+            || self.startup.note_lines.is_some()
+            || self.startup.notes_error.is_some()
+            || self.startup.notes.running()
+        {
+            return;
+        }
+        let url = self.update_manifest_url.clone();
+        let version = crate::version::VERSION.to_string();
+        self.startup
+            .notes
+            .spawn(move || update::notes_for_version(&url, &version));
+        self.ctx.request_repaint();
+    }
+
+    fn poll_startup_notes(&mut self) {
+        if self.startup.notes.running() {
+            return;
+        }
+        if let Some(result) = self.startup.notes.take() {
+            match result {
+                Ok(lines) => self.startup.note_lines = Some(lines),
+                Err(error) => self.startup.notes_error = Some(error),
+            }
+            self.ctx.request_repaint();
+        }
+    }
+
+    pub fn accept_terms(&mut self) {
+        self.cfg.accepted_terms_version = crate::version::VERSION.to_string();
+        self.cfg.save();
+        self.startup.terms_open = false;
+        self.ctx.request_repaint();
+    }
+
+    pub fn dismiss_terms(&mut self) {
+        self.startup.terms_open = false;
+        self.ctx.request_repaint();
+    }
+
+    pub fn close_whats_new(&mut self) {
+        self.cfg.seen_whats_new_version = crate::version::VERSION.to_string();
+        self.cfg.save();
+        self.startup.whats_new_open = false;
+        self.ctx.request_repaint();
+    }
+
+    pub fn retry_startup_notes(&mut self) {
+        if self.startup.notes.running() {
+            return;
+        }
+        self.startup.note_lines = None;
+        self.startup.notes_error = None;
+        self.maybe_fetch_startup_notes();
     }
 
     pub fn record_update_success(&mut self, version: &str) {
@@ -8267,6 +8350,8 @@ impl App {
             self.check_for_updates(false);
         }
         self.poll_update();
+        self.poll_startup_notes();
+        self.maybe_fetch_startup_notes();
         self.poll_feedback();
         self.poll_join_versions();
         self.poll_join_job();
@@ -9358,6 +9443,17 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.close.show_prompt = true;
             }
+        }
+
+        if self.startup.terms_open || self.startup.whats_new_open {
+            // Keep the window controls, but hide every server control until the
+            // user has accepted the terms and seen this version's notes.
+            crate::ui::title_bar::show(ctx, |_| {});
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(theme::BG))
+                .show(ctx, |_| {});
+            self.startup_dialogs(ctx);
+            return;
         }
 
         crate::ui::title_bar::show(ctx, |ui| self.top_bar(ui));

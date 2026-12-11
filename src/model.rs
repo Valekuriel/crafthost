@@ -258,6 +258,13 @@ pub struct AppConfig {
     /// from `last_version` so a cleanup interrupted by closing the app runs
     /// again on the next start, and a manual run also counts as done.
     pub java_cleanup_version: String,
+    /// The version of the Terms of Use and Privacy Policy the user accepted.
+    /// Empty on a fresh install and after "Not now", so the window returns on
+    /// the next start until the user accepts it.
+    pub accepted_terms_version: String,
+    /// The app version whose What's new window the user closed. Empty until
+    /// then, so a fresh install and an update each show it once.
+    pub seen_whats_new_version: String,
 }
 
 #[derive(Deserialize)]

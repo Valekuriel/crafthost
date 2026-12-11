@@ -13,4 +13,5 @@ pub mod server_list;
 pub mod settings;
 pub mod setup;
 pub mod sidebar;
+pub mod startup;
 pub mod title_bar;
