@@ -268,6 +268,7 @@ impl App {
                 ServerSchedules {
                     backup: backup_policy,
                     restart: schedules.restart,
+                    commands: schedules.commands,
                 },
             );
         }

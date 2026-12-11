@@ -176,11 +176,48 @@ impl Default for RestartPolicy {
     }
 }
 
+/// How often one scheduled command runs while the server is Running.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandMode {
+    EveryMinutes { minutes: u32 },
+    Daily { hour: u8, minute: u8 },
+}
+
+/// One console command run on a timer. `next_run` and `last_run` are owned by
+/// the scheduler so the UI cannot invent either value.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CommandTask {
+    pub id: u64,
+    pub command: String,
+    pub mode: CommandMode,
+    pub next_run: Option<i64>,
+    pub last_run: Option<LastRun>,
+}
+
+impl Default for CommandTask {
+    fn default() -> Self {
+        Self {
+            id: 1,
+            command: String::new(),
+            mode: CommandMode::EveryMinutes { minutes: 60 },
+            next_run: None,
+            last_run: None,
+        }
+    }
+}
+
+/// A server keeps at most this many timed commands; the UI and the policy
+/// owner enforce the same limit.
+pub const MAX_COMMAND_TASKS: usize = 8;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct ServerSchedules {
     pub backup: BackupPolicy,
     pub restart: RestartPolicy,
+    pub commands: Vec<CommandTask>,
 }
 
 /// Owns the persisted schedule map and every transition it can make. App code
@@ -195,9 +232,22 @@ pub struct Scheduler {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScheduleAction {
-    Backup { server_id: String, keep: u32 },
-    Say { server_id: String, command: String },
-    Restart { server_id: String },
+    Backup {
+        server_id: String,
+        keep: u32,
+    },
+    Say {
+        server_id: String,
+        command: String,
+    },
+    Restart {
+        server_id: String,
+    },
+    Command {
+        server_id: String,
+        task_id: u64,
+        command: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -258,7 +308,9 @@ impl Scheduler {
 
     pub fn has_active_timer(&self, id: &str) -> bool {
         self.schedules.get(id).is_some_and(|schedule| {
-            schedule.backup.next_run.is_some() || schedule.restart.next_run.is_some()
+            schedule.backup.next_run.is_some()
+                || schedule.restart.next_run.is_some()
+                || schedule.commands.iter().any(|task| task.next_run.is_some())
         })
     }
 
@@ -275,6 +327,19 @@ impl Scheduler {
                 schedule.restart.next_run = None;
                 schedule.restart.warned.clear();
                 changed = true;
+            }
+            for task in &mut schedule.commands {
+                // An empty row is a draft, not a timer. Loading never keeps it
+                // armed after the command was cleared.
+                let armed = !task.command.trim().is_empty();
+                if !armed && task.next_run.is_some() {
+                    task.next_run = None;
+                    changed = true;
+                }
+                if armed && timer_state(task.next_run, now, false) == TimerState::Missed {
+                    task.next_run = None;
+                    changed = true;
+                }
             }
             if let Some(last) = &mut schedule.restart.last_run {
                 if last.outcome == RunOutcome::Requested {
@@ -307,6 +372,19 @@ impl Scheduler {
             next.restart.next_run = None;
             next.restart.warned.clear();
         }
+        next.commands.truncate(MAX_COMMAND_TASKS);
+        for task in &mut next.commands {
+            let Some(old) = previous.commands.iter().find(|old| old.id == task.id) else {
+                task.next_run = None;
+                continue;
+            };
+            // Editing either the command or its timing must disarm the old run;
+            // a still-identical row keeps its timer and its recorded outcome.
+            if old.command != task.command || old.mode != task.mode {
+                task.next_run = None;
+            }
+            task.last_run = old.last_run.clone();
+        }
         self.schedules.insert(id.to_string(), next);
     }
 
@@ -333,6 +411,13 @@ impl Scheduler {
                     RestartAction::Stop => ScheduleAction::Restart {
                         server_id: id.clone(),
                     },
+                });
+            }
+            for (task_id, command) in tick_commands(&mut schedules.commands, now, *running) {
+                tick.actions.push(ScheduleAction::Command {
+                    server_id: id.clone(),
+                    task_id,
+                    command,
                 });
             }
             if schedules != before {
@@ -366,6 +451,24 @@ impl Scheduler {
             RestartResult::Failed(reason) => (RunOutcome::Failed, reason),
         };
         schedule.restart.last_run = Some(last_run(at, outcome, detail));
+    }
+
+    /// Records the result of one timed command on the task that produced it.
+    pub fn record_command(
+        &mut self,
+        id: &str,
+        task_id: u64,
+        at: i64,
+        outcome: RunOutcome,
+        detail: String,
+    ) {
+        let Some(schedule) = self.schedules.get_mut(id) else {
+            return;
+        };
+        let Some(task) = schedule.commands.iter_mut().find(|task| task.id == task_id) else {
+            return;
+        };
+        task.last_run = Some(last_run(at, outcome, detail));
     }
 }
 
@@ -425,6 +528,19 @@ pub fn record_backup_config(
 
 pub fn record_restart_config(cfg: &mut AppConfig, id: &str, at: i64, result: RestartResult) {
     cfg.schedules.record_restart(id, at, result);
+    cfg.save();
+}
+
+pub fn record_command_config(
+    cfg: &mut AppConfig,
+    id: &str,
+    task_id: u64,
+    at: i64,
+    outcome: RunOutcome,
+    detail: String,
+) {
+    cfg.schedules
+        .record_command(id, task_id, at, outcome, detail);
     cfg.save();
 }
 
@@ -534,6 +650,44 @@ pub fn tick_restart(policy: &mut RestartPolicy, now: i64, running: bool) -> Vec<
         }
     }
     actions
+}
+
+/// The next future run for one timed command. Every-minutes schedules count
+/// from now; daily schedules keep the configured local wall time.
+pub fn next_command_time(mode: &CommandMode, now: i64) -> i64 {
+    match mode {
+        CommandMode::EveryMinutes { minutes } => now + i64::from((*minutes).max(1)) * 60,
+        CommandMode::Daily { hour, minute } => next_daily(now, *hour, *minute),
+    }
+}
+
+/// Advances every timed command once. A blank command stays unarmed; a due
+/// command is advanced before it is returned, so it cannot fire twice. As with
+/// backups and restarts, a run whose moment passed while stopped is dropped and
+/// armed fresh on the next Running transition.
+pub fn tick_commands(commands: &mut [CommandTask], now: i64, running: bool) -> Vec<(u64, String)> {
+    let mut due = Vec::new();
+    for task in commands.iter_mut() {
+        let command = task.command.trim();
+        if command.is_empty() {
+            task.next_run = None;
+            continue;
+        }
+        match timer_state(task.next_run, now, running) {
+            TimerState::Unarmed => {
+                if running {
+                    task.next_run = Some(next_command_time(&task.mode, now));
+                }
+            }
+            TimerState::Waiting => {}
+            TimerState::Due => {
+                task.next_run = Some(next_command_time(&task.mode, now));
+                due.push((task.id, command.to_string()));
+            }
+            TimerState::Missed => task.next_run = None,
+        }
+    }
+    due
 }
 
 /// The next future run for a restart policy. Every-hours schedules count from
@@ -754,6 +908,116 @@ mod tests {
     }
 
     #[test]
+    fn command_schedule_arms_and_fires_once_at_each_due_time() {
+        let mut tasks = vec![CommandTask {
+            id: 7,
+            command: "save-all".to_string(),
+            mode: CommandMode::EveryMinutes { minutes: 30 },
+            ..Default::default()
+        }];
+        assert!(tick_commands(&mut tasks, 0, true).is_empty());
+        assert_eq!(tasks[0].next_run, Some(1_800));
+        assert!(tick_commands(&mut tasks, 1_799, true).is_empty());
+        assert_eq!(
+            tick_commands(&mut tasks, 1_800, true),
+            vec![(7, "save-all".to_string())]
+        );
+        assert_eq!(tasks[0].next_run, Some(3_600));
+        assert!(
+            tick_commands(&mut tasks, 1_800, true).is_empty(),
+            "the advanced run cannot fire twice"
+        );
+    }
+
+    #[test]
+    fn command_schedule_missed_while_stopped_is_not_caught_up() {
+        let mut tasks = vec![CommandTask {
+            id: 3,
+            command: "say hello".to_string(),
+            mode: CommandMode::EveryMinutes { minutes: 10 },
+            ..Default::default()
+        }];
+        tick_commands(&mut tasks, 0, true);
+        assert_eq!(tasks[0].next_run, Some(600));
+        tick_commands(&mut tasks, 300, false);
+        assert_eq!(tasks[0].next_run, Some(600));
+        assert!(tick_commands(&mut tasks, 600, false).is_empty());
+        assert_eq!(tasks[0].next_run, None);
+        assert!(tick_commands(&mut tasks, 600, true).is_empty());
+        assert_eq!(tasks[0].next_run, Some(1_200));
+    }
+
+    #[test]
+    fn blank_commands_stay_unarmed_and_daily_commands_use_local_time() {
+        let mut tasks = vec![CommandTask {
+            id: 4,
+            command: "   ".to_string(),
+            next_run: Some(10),
+            ..Default::default()
+        }];
+        assert!(tick_commands(&mut tasks, 100, true).is_empty());
+        assert_eq!(tasks[0].next_run, None);
+
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 4, 8, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let next = next_command_time(
+            &CommandMode::Daily {
+                hour: 9,
+                minute: 30,
+            },
+            now,
+        );
+        let local = Local.timestamp_opt(next, 0).single().unwrap();
+        assert_eq!((local.hour(), local.minute()), (9, 30));
+        assert!(next > now);
+    }
+
+    #[test]
+    fn replacing_a_command_keeps_only_an_unchanged_timer() {
+        let mut scheduler = Scheduler::default();
+        let mut original = ServerSchedules::default();
+        original.commands.push(CommandTask {
+            id: 2,
+            command: "save-all".to_string(),
+            mode: CommandMode::EveryMinutes { minutes: 15 },
+            next_run: Some(5_000),
+            last_run: Some(LastRun {
+                at: 4_000,
+                outcome: RunOutcome::Success,
+                detail: "Command sent".to_string(),
+            }),
+        });
+        scheduler.insert_loaded("s".to_string(), original.clone());
+
+        scheduler.replace("s", original.clone());
+        let unchanged = scheduler.get("s").commands;
+        assert_eq!(unchanged[0].next_run, Some(5_000));
+        assert_eq!(
+            unchanged[0].last_run.as_ref().map(|run| run.outcome),
+            Some(RunOutcome::Success)
+        );
+
+        let mut edited = original.clone();
+        edited.commands[0].command = "list".to_string();
+        scheduler.replace("s", edited);
+        let changed = scheduler.get("s").commands;
+        assert_eq!(changed[0].next_run, None);
+        assert_eq!(
+            changed[0].last_run.as_ref().map(|run| run.outcome),
+            Some(RunOutcome::Success),
+            "editing the command keeps its history"
+        );
+
+        let mut retimed = original.clone();
+        retimed.commands[0].mode = CommandMode::Daily { hour: 4, minute: 0 };
+        scheduler.replace("s", retimed);
+        assert_eq!(scheduler.get("s").commands[0].next_run, None);
+    }
+
+    #[test]
     fn schedules_round_trip_with_next_run_and_last_outcome() {
         let schedules = ServerSchedules {
             backup: BackupPolicy {
@@ -780,6 +1044,7 @@ mod tests {
                 }),
                 ..Default::default()
             },
+            commands: Vec::new(),
         };
         let json = serde_json::to_string(&schedules).unwrap();
         let restored: ServerSchedules = serde_json::from_str(&json).unwrap();
@@ -814,6 +1079,7 @@ mod tests {
                     }),
                     ..Default::default()
                 },
+                commands: Vec::new(),
             },
         );
         scheduler.insert_loaded(
@@ -829,6 +1095,7 @@ mod tests {
                     next_run: Some(now + 5_000),
                     ..Default::default()
                 },
+                commands: Vec::new(),
             },
         );
 
@@ -888,6 +1155,7 @@ mod tests {
                 }),
                 ..Default::default()
             },
+            commands: Vec::new(),
         };
         scheduler.insert_loaded("s".to_string(), original.clone());
 
@@ -953,6 +1221,7 @@ mod tests {
                     next_run: Some(now + 10),
                     ..Default::default()
                 },
+                commands: Vec::new(),
             },
         );
 
@@ -1077,6 +1346,7 @@ mod tests {
                     warned: vec![60],
                     ..Default::default()
                 },
+                commands: Vec::new(),
             },
         );
 

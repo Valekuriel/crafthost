@@ -9552,6 +9552,101 @@ fn deleting_a_running_server_waits_then_force_kills() {
 }
 
 #[test]
+fn scheduled_commands_run_from_settings_and_reach_server_stdin() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("scheduled-command");
+    let id = "scheduled-command";
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Scheduled Command", &dir)]);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+    }
+    let base = 6_000_000_000_i64;
+    app.schedule_clock_fixed = true;
+    app.schedule_now = base;
+
+    let mut harness = harness(app);
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    // The command card follows the restart card at the bottom of Settings.
+    scroll(&mut harness, egui::pos2(700.0, 500.0), -1_400.0);
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("Scheduled commands").is_some(),
+        "Settings must show the scheduled command card"
+    );
+
+    harness.get_by_label("Add command").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().cfg.schedules(id).commands.len(),
+        1,
+        "the Add button must persist one real task"
+    );
+    replace_text(&mut harness, "Scheduled command 1", "save-all");
+    harness.run_steps(2);
+
+    let configured = harness.state().cfg.schedules(id);
+    assert_eq!(configured.commands[0].command, "save-all");
+    let next = configured.commands[0]
+        .next_run
+        .expect("a Running tick must arm the command");
+    assert_eq!(next, base + 3_600, "the default is every hour");
+    assert!(
+        sent.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+        "arming must not run the command early"
+    );
+    harness.state_mut().schedule_now = next;
+    harness.run_steps(1);
+    assert_eq!(
+        String::from_utf8(sent.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap(),
+        "save-all\n",
+        "the due command must reach the server's stdin exactly once"
+    );
+    let persisted = AppConfig::load().schedules(id);
+    let task = persisted
+        .commands
+        .first()
+        .expect("the task must survive a config reload");
+    assert_eq!(
+        task.last_run.as_ref().map(|run| run.outcome),
+        Some(crafthost::schedule::RunOutcome::Success)
+    );
+    assert_eq!(
+        task.next_run,
+        Some(next + 3_600),
+        "the executed task must re-arm a fresh future run"
+    );
+
+    // A stopped server must not run a due command. The missed run is cleared,
+    // not caught up when the server returns.
+    {
+        let runtime = harness.state_mut().runtime(id);
+        runtime.shared.lock().status = Status::Stopped;
+        runtime.cache.status = Status::Stopped;
+    }
+    let before = sent.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    harness.state_mut().schedule_now = next + 3_600;
+    harness.run_steps(1);
+    assert_eq!(
+        sent.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        before,
+        "a stopped server must not receive the timed command"
+    );
+    assert_eq!(
+        harness.state().cfg.schedules(id).commands[0].next_run,
+        None,
+        "the missed run must be dropped instead of caught up"
+    );
+}
+
+#[test]
 fn scheduled_restart_warns_then_stops_and_persists() {
     let _guard = serial();
     let _scratch = scratch();

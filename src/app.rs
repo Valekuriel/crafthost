@@ -4545,6 +4545,35 @@ impl App {
                         result,
                     );
                 }
+                schedule::ScheduleAction::Command {
+                    server_id,
+                    task_id,
+                    command,
+                } => {
+                    // Use the runtime that owns this folder: a duplicate config
+                    // can be selected while another entry runs the JVM.
+                    let runtime_id = self.runtime_id_for_live_server(&server_id);
+                    let sent = self
+                        .runtimes
+                        .get(&runtime_id)
+                        .is_some_and(|runtime| runtime.send(&command));
+                    let (outcome, detail) = if sent {
+                        (schedule::RunOutcome::Success, "Command sent".to_string())
+                    } else {
+                        (
+                            schedule::RunOutcome::Failed,
+                            "The server did not accept console input".to_string(),
+                        )
+                    };
+                    schedule::record_command_config(
+                        &mut self.cfg,
+                        &server_id,
+                        task_id,
+                        self.schedule_now,
+                        outcome,
+                        detail,
+                    );
+                }
             }
         }
     }

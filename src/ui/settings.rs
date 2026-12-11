@@ -7,11 +7,31 @@ use crate::java_runtime;
 use crate::minecraft::{self, JavaInstall, Properties};
 use crate::pro;
 use crate::runtime;
-use crate::schedule::{self, RestartMode, ServerSchedules};
+use crate::schedule::{self, CommandMode, RestartMode, ServerSchedules};
 use crate::theme;
 
 const GAMEMODES: [&str; 4] = ["survival", "creative", "adventure", "spectator"];
 const DIFFICULTIES: [&str; 4] = ["peaceful", "easy", "normal", "hard"];
+const COMMAND_INTERVALS: [u32; 7] = [15, 30, 60, 120, 360, 720, 1440];
+
+fn command_interval_label(minutes: u32) -> String {
+    match minutes {
+        60 => "Every hour".to_string(),
+        120 => "Every 2 hours".to_string(),
+        360 => "Every 6 hours".to_string(),
+        720 => "Every 12 hours".to_string(),
+        1440 => "Every day".to_string(),
+        other if other % 60 == 0 => format!("Every {} hours", other / 60),
+        other => format!("Every {other} minutes"),
+    }
+}
+
+fn command_mode_label(mode: &CommandMode) -> String {
+    match mode {
+        CommandMode::EveryMinutes { minutes } => command_interval_label(*minutes),
+        CommandMode::Daily { hour, minute } => format!("Daily at {hour:02}:{minute:02}"),
+    }
+}
 
 use super::common::card_header;
 
@@ -205,6 +225,196 @@ impl App {
                 ServerSchedules {
                     backup: schedules.backup,
                     restart,
+                    commands: schedules.commands,
+                },
+            );
+        }
+    }
+
+    /// Timed console commands share the schedule owner with backups and
+    /// restarts. Edits save immediately and never enter the runtime draft.
+    fn command_schedule_card(&mut self, ui: &mut egui::Ui, id: &str) {
+        let schedules = self.cfg.schedules(id);
+        let mut tasks = schedules.commands.clone();
+        let mut changed = false;
+        let mut add = false;
+        let mut remove: Option<usize> = None;
+        let running = self.status_of(id) == crate::runtime::Status::Running;
+        let now = self.schedule_now;
+        let count = tasks.len();
+
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            card_header(
+                ui,
+                "Scheduled commands",
+                "send a console command while the server runs",
+                |_| {},
+            );
+            if tasks.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "No timed commands yet. Add one to run save-all, an announcement or another console command on a timer.",
+                    )
+                    .size(11.0)
+                    .color(theme::MUTED),
+                );
+            }
+            for (index, task) in tasks.iter_mut().enumerate() {
+                ui.add_space(6.0);
+                let label = ui.label(
+                    RichText::new(format!("Scheduled command {}", index + 1))
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+                let field = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut task.command)
+                            .hint_text("say hello · save-all · weather clear")
+                            .desired_width(f32::INFINITY),
+                    )
+                    .labelled_by(label.id);
+                if field.changed() {
+                    changed = true;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    egui::ComboBox::from_id_salt(format!("command-mode-{}", task.id))
+                        .selected_text(command_mode_label(&task.mode))
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for minutes in COMMAND_INTERVALS {
+                                if ui
+                                    .selectable_label(
+                                        matches!(
+                                            task.mode,
+                                            CommandMode::EveryMinutes { minutes: current }
+                                                if current == minutes
+                                        ),
+                                        command_interval_label(minutes),
+                                    )
+                                    .clicked()
+                                {
+                                    task.mode = CommandMode::EveryMinutes { minutes };
+                                    changed = true;
+                                }
+                            }
+                            if ui
+                                .selectable_label(
+                                    matches!(task.mode, CommandMode::Daily { .. }),
+                                    "Daily at a time",
+                                )
+                                .clicked()
+                            {
+                                task.mode = CommandMode::Daily { hour: 4, minute: 0 };
+                                changed = true;
+                            }
+                        });
+                    if let CommandMode::Daily { hour, minute } = &mut task.mode {
+                        if ui
+                            .add(egui::DragValue::new(hour).range(0..=23).prefix("hour "))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(egui::DragValue::new(minute).range(0..=59).prefix("minute "))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("Remove command {}", index + 1))
+                                    .size(11.0)
+                                    .color(theme::MUTED),
+                            )
+                            .fill(egui::Color32::TRANSPARENT),
+                        )
+                        .clicked()
+                    {
+                        remove = Some(index);
+                    }
+                });
+                if task.command.trim().is_empty() {
+                    ui.label(
+                        RichText::new("No command yet; this row will not run.")
+                            .size(10.5)
+                            .color(theme::MUTED),
+                    );
+                } else {
+                    let when = match task.next_run {
+                        Some(at) if running => format!(
+                            "next run {} (in {})",
+                            schedule::format_time(at),
+                            schedule::format_countdown(now, at)
+                        ),
+                        Some(at) => format!(
+                            "next run {} — will fire when the server is Running",
+                            schedule::format_time(at)
+                        ),
+                        None => "waiting for the server to be Running".to_string(),
+                    };
+                    ui.label(RichText::new(when).size(10.5).color(theme::MUTED));
+                }
+                if let Some(last) = &task.last_run {
+                    ui.label(
+                        RichText::new(format!(
+                            "Last run: {} · {} · {}",
+                            schedule::format_time(last.at),
+                            last.outcome.label(),
+                            last.detail
+                        ))
+                        .size(10.5)
+                        .color(theme::MUTED),
+                    );
+                }
+            }
+            ui.add_space(6.0);
+            if count < schedule::MAX_COMMAND_TASKS {
+                if theme::ghost_button(ui, "Add command").clicked() {
+                    add = true;
+                }
+            } else {
+                ui.label(
+                    RichText::new(format!(
+                        "{} timed commands is the limit.",
+                        schedule::MAX_COMMAND_TASKS
+                    ))
+                    .size(10.5)
+                    .color(theme::MUTED),
+                );
+            }
+            ui.label(
+                RichText::new(
+                    "Only runs while the server is Running. A run that was due while it was stopped is not caught up. Changes save immediately.",
+                )
+                .size(10.0)
+                .color(theme::MUTED),
+            );
+        });
+
+        if add {
+            let next_id = tasks.iter().map(|task| task.id).max().unwrap_or(0) + 1;
+            tasks.push(schedule::CommandTask {
+                id: next_id,
+                mode: CommandMode::EveryMinutes { minutes: 60 },
+                ..Default::default()
+            });
+            changed = true;
+        }
+        if let Some(index) = remove {
+            tasks.remove(index);
+            changed = true;
+        }
+        if changed {
+            self.set_schedules(
+                id,
+                ServerSchedules {
+                    backup: schedules.backup,
+                    restart: schedules.restart,
+                    commands: tasks,
                 },
             );
         }
@@ -1169,6 +1379,8 @@ impl App {
                 });
                 ui.add_space(10.0);
                 self.restart_schedule_card(ui, id);
+                ui.add_space(10.0);
+                self.command_schedule_card(ui, id);
             });
 
         // Pro pickers change only the draft. Nothing is copied over an existing

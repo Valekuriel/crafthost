@@ -638,6 +638,13 @@ Lifecycle
 - Status (Offline, Starting, Online, Stopping), uptime, player count and jar
   state in the header.
 - Optional automatic restart after an unexpected exit (8 second delay).
+- - Scheduled commands are separate from restarts: Settings → *Scheduled commands*
+  keeps up to eight timed console commands per server. Each runs every 15/30
+  minutes, every 1/2/6/12/24 hours, or daily at a local time. Crafthost writes
+  the exact command to the server's stdin only while it is Running, shows the
+  next run and the last outcome for each task, and does not catch up a run that
+  was missed while the server was stopped. Changes save immediately through the
+  same schedule owner as backups and restarts.
 - Scheduled restarts are separate: Off, every N hours, or daily at a local
   wall-clock time. The schedule is only armed and fired while the server is
   Running. At the selected lead times the app writes real `say Server restarting
