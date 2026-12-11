@@ -74,13 +74,17 @@ impl Draft {
     }
 
     pub fn message_is_valid(&self) -> bool {
-        let units = self.message_units();
-        (MIN_MESSAGE_CHARS..=MAX_MESSAGE_CHARS).contains(&units)
+        message_is_valid(&self.message)
     }
 
     pub fn can_send(&self) -> bool {
         self.message_is_valid() && (1..=5).contains(&self.rating)
     }
+}
+
+pub fn message_is_valid(message: &str) -> bool {
+    let units = message_units(message);
+    (MIN_MESSAGE_CHARS..=MAX_MESSAGE_CHARS).contains(&units)
 }
 
 /// The site trims the message and then checks JavaScript's `String.length`,
@@ -151,8 +155,16 @@ impl FeedbackUi {
         }
     }
 
+    pub fn message_units(&self) -> usize {
+        message_units(&self.message)
+    }
+
+    pub fn message_is_valid(&self) -> bool {
+        message_is_valid(&self.message)
+    }
+
     pub fn can_send(&self) -> bool {
-        !self.sending() && self.draft().can_send()
+        !self.sending() && self.message_is_valid() && (1..=5).contains(&self.rating)
     }
 
     /// A new edit replaces the result of the last attempt; an old "sent" or

@@ -10529,7 +10529,24 @@ fn a_timed_command_reaches_a_real_child_process_stdin() {
         marker.is_file(),
         "the real child process must receive the scheduled command"
     );
-    assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "save-all");
+    // PowerShell holds the marker while Add-Content writes it. Reading during
+    // that moment is a sharing violation on Windows, so retry until the full
+    // line is visible instead of failing a real child-process delivery.
+    let mut seen = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(text) = fs::read_to_string(&marker) {
+            seen = text;
+            if seen.trim() == "save-all" {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the real child process wrote {seen:?}, not save-all"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
 
     let runtime = app.runtime(id);
     let mut inner = runtime.shared.lock();
@@ -18392,9 +18409,13 @@ fn feedback_sends_from_settings_to_the_site_route_and_clears_the_message() {
         !harness.state().update.settings_open,
         "opening feedback should close the settings window behind it"
     );
+    harness.get_by_label("The website form requires a rating from 1 to 5 stars.");
 
     harness.get_by_label("Other").click();
     harness.run_steps(2);
+    harness.get_by_label(
+        "Other is stored as Praise in the website inbox, because the site has no Other category.",
+    );
     fill_feedback(&mut harness, "The Help screen is hard to read.", 5);
     assert!(
         !harness.get_by_label("Send feedback").is_disabled(),

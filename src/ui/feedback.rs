@@ -70,7 +70,7 @@ impl App {
                 ui.label(
                     RichText::new(
                         "The message goes to the project owner. No account is needed. \
-                         Only what you type here is sent; Crafthost adds no system details.",
+                         Only this form is sent; Crafthost adds no system details.",
                     )
                     .size(11.0)
                     .color(theme::MUTED),
@@ -111,6 +111,20 @@ impl App {
                             }
                         }
                     });
+                    ui.label(
+                        RichText::new("The website form requires a rating from 1 to 5 stars.")
+                            .size(10.0)
+                            .color(theme::MUTED),
+                    );
+                    if self.feedback.category == Category::Other {
+                        ui.label(
+                            RichText::new(
+                                "Other is stored as Praise in the website inbox, because the site has no Other category.",
+                            )
+                            .size(10.0)
+                            .color(theme::MUTED),
+                        );
+                    }
                     ui.add_space(6.0);
 
                     let message_label =
@@ -125,7 +139,7 @@ impl App {
                         )
                         .labelled_by(message_label.id);
                     edited |= message.changed();
-                    let units = feedback::message_units(&self.feedback.message);
+                    let units = self.feedback.message_units();
                     let count_color = if units > feedback::MAX_MESSAGE_CHARS {
                         theme::RED
                     } else if units < feedback::MIN_MESSAGE_CHARS {
@@ -198,7 +212,9 @@ impl App {
                     if self.feedback.rating == 0 {
                         hint = Some("Choose a rating from 1 to 5 stars.");
                     }
-                    if !self.feedback.draft().message_is_valid() {
+                    if self.feedback.message_units() > feedback::MAX_MESSAGE_CHARS {
+                        hint = Some("The message is too long. Shorten it to 2000 characters or fewer.");
+                    } else if !self.feedback.message_is_valid() {
                         hint = Some("Write a message of at least 10 characters.");
                     }
                     if let Some(hint) = hint {
