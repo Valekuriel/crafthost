@@ -625,6 +625,11 @@ pub struct StartupUi {
     pub notes: Async<Vec<String>>,
     pub note_lines: Option<Vec<String>>,
     pub notes_error: Option<String>,
+    /// Test seam: the next startup dialog panics before it draws. The frame
+    /// catches that panic, closes both windows, and continues with the server
+    /// UI. Release builds do not contain this field.
+    #[cfg(debug_assertions)]
+    pub fail_build: bool,
 }
 
 /// Session state for the updater. Persisted user intent (skip/last success)
@@ -1563,9 +1568,8 @@ impl App {
 
     // ------------------------------------------------------------- app updates
 
-    /// Records the running version in the app settings once. The release notes
-    /// for that version are always available in Crafthost settings, so startup
-    /// has no one-time panel to open.
+    /// Records the running version in the app settings once. The startup
+    /// windows use their own accepted/seen markers, not this value.
     pub fn note_run_version(&mut self) {
         if self.cfg.last_version.trim() != crate::version::VERSION {
             self.cfg.last_version = crate::version::VERSION.to_string();
@@ -1591,6 +1595,9 @@ impl App {
         {
             return;
         }
+        // The update check and this fetch have separate failure states, and
+        // the update check discards same-version notes. Fetch once per start
+        // instead of coupling the What's new window to an available update.
         let url = self.update_manifest_url.clone();
         let version = crate::version::VERSION.to_string();
         self.startup
@@ -9452,7 +9459,21 @@ impl App {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(theme::BG))
                 .show(ctx, |_| {});
-            self.startup_dialogs(ctx);
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.startup_dialogs(ctx);
+            }))
+            .is_err();
+            if failed {
+                // A broken startup window must not take the app down with it.
+                // Drop both windows and let the next frame draw the normal UI.
+                self.startup.terms_open = false;
+                self.startup.whats_new_open = false;
+                self.action_error = Some(
+                    "A startup window could not be shown. You can continue with the app."
+                        .to_string(),
+                );
+                self.ctx.request_repaint();
+            }
             return;
         }
 

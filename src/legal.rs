@@ -1,4 +1,4 @@
-//! Short legal texts shown in Crafthost settings.
+//! Short legal texts shown in Crafthost settings and the startup Terms window.
 //!
 //! The owner decided these facts: there is no Impressum, the app collects
 //! nothing, server data stays local, and the website stores only feedback a
@@ -14,7 +14,7 @@ pub const FOOTER: &str = "Private project. Free to use, no ads, no income.";
 /// What "source-available" means for this project.
 pub const LICENSE: &str = "Source-available. You may read the source code, but reuse, modification and redistribution are not allowed.";
 
-/// Terms of Use. One constant, shown only by the About card.
+/// Terms of Use. One constant, shown by the About card and the startup Terms window.
 pub const TERMS: &str = r#"Crafthost is a free desktop tool by Valekuriel for setting up and running Minecraft servers on your own computer. By using Crafthost, you agree to these terms.
 
 Crafthost is provided as it is. Valekuriel does not promise that it will work without errors, that a server will stay online, or that no data will be lost. Keep backups of your worlds and configuration.
@@ -27,7 +27,7 @@ Crafthost is free. There are no ads and no income from it. The app may check for
 
 These terms may change when a new version is released. If you do not agree with them, do not use Crafthost."#;
 
-/// Privacy Policy. One constant, shown only by the About card.
+/// Privacy Policy. One constant, shown by the About card and the startup Terms window.
 pub const PRIVACY: &str = r#"Crafthost collects nothing. There is no telemetry, no analytics, no crash reports and no account. You do not sign in, and the app does not build a profile of you.
 
 Your server files and data stay on your own computer. Crafthost does not upload them, and it does not send them to Valekuriel or to anyone else.

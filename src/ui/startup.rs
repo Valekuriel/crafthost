@@ -12,6 +12,11 @@ use crate::version::VERSION;
 
 impl App {
     pub fn startup_dialogs(&mut self, ctx: &egui::Context) {
+        #[cfg(debug_assertions)]
+        if self.startup.fail_build {
+            self.startup.fail_build = false;
+            panic!("startup window build failed");
+        }
         if self.startup.terms_open {
             self.terms_dialog(ctx);
             return;
@@ -109,7 +114,7 @@ impl App {
 
                 egui::ScrollArea::vertical()
                     .max_height(360.0)
-                    .auto_shrink([false, false])
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
                         if let Some(lines) = &self.startup.note_lines {
                             for line in lines {

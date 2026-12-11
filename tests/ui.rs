@@ -18855,6 +18855,7 @@ fn startup_app(ctx: &egui::Context, cfg: AppConfig) -> App {
     let mut app = App::new(ctx);
     app.update.auto_check_pending = false;
     app.java_auto_download = false;
+    app.versions_attempted = true;
     app.firewall_override = Some(true);
     app.firewall_remover = Arc::new(|_| Ok(()));
     app
@@ -19053,6 +19054,26 @@ fn missing_notes_still_show_the_whats_new_window_with_retry() {
     harness.get_by_label("Close");
     server.join().unwrap();
 
+    // Retry must fetch again and replace the failure line with the notes.
+    let (retry_url, retry_server) = serve_update(
+        startup_manifest_for(crafthost::version::VERSION, "Recovered note."),
+        "application/json",
+    );
+    harness.state_mut().update_manifest_url = retry_url;
+    harness.get_by_label("Retry").click();
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        harness.state().startup.note_lines.is_some()
+    });
+    harness.run_steps(1);
+    harness.get_by_label("• Recovered note.");
+    assert!(
+        harness
+            .query_by_label("The update notes could not be loaded.")
+            .is_none(),
+        "a successful retry must remove the failure line"
+    );
+    retry_server.join().unwrap();
+
     harness.get_by_label("Close").click();
     wait_until(&mut harness, Duration::from_secs(2), |harness| {
         !harness.state().startup.whats_new_open
@@ -19063,6 +19084,29 @@ fn missing_notes_still_show_the_whats_new_window_with_retry() {
         AppConfig::load().seen_whats_new_version,
         crafthost::version::VERSION
     );
+}
+
+#[test]
+fn unloadable_notes_still_show_the_whats_new_window() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+
+    let mut app = startup_app(&ctx, startup_config(crafthost::version::VERSION, ""));
+    app.update_manifest_url = "http://127.0.0.1:1/updates.json".to_string();
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    assert!(!harness.state().startup.terms_open);
+    assert!(harness.state().startup.whats_new_open);
+    harness.get_by_label("What's new in 0.2.3");
+    wait_until(&mut harness, Duration::from_secs(10), |harness| {
+        harness.state().startup.notes_error.is_some()
+    });
+    harness.run_steps(1);
+    harness.get_by_label("The update notes could not be loaded.");
+    harness.get_by_label("Retry");
+    harness.get_by_label("Close");
 }
 
 #[test]
@@ -19104,31 +19148,86 @@ fn both_startup_windows_close_with_escape() {
     );
     let mut app = startup_app(&ctx, startup_config("", ""));
     app.update_manifest_url = url;
-    let mut harness = harness(app);
-    harness.run_steps(2);
+    let mut first_harness = harness(app);
+    first_harness.run_steps(2);
 
-    harness.press_key(egui::Key::Escape);
-    wait_until(&mut harness, Duration::from_secs(2), |harness| {
+    first_harness.press_key(egui::Key::Escape);
+    wait_until(&mut first_harness, Duration::from_secs(2), |harness| {
         !harness.state().startup.terms_open
     });
-    harness.run_steps(1);
-    assert!(harness.state().startup.whats_new_open);
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+    first_harness.run_steps(1);
+    assert!(first_harness.state().startup.whats_new_open);
+    wait_until(&mut first_harness, Duration::from_secs(5), |harness| {
         harness.state().startup.note_lines.is_some()
     });
-    harness.run_steps(1);
+    first_harness.run_steps(1);
 
-    harness.press_key(egui::Key::Escape);
-    wait_until(&mut harness, Duration::from_secs(2), |harness| {
+    first_harness.press_key(egui::Key::Escape);
+    wait_until(&mut first_harness, Duration::from_secs(2), |harness| {
         !harness.state().startup.whats_new_open
     });
-    harness.run_steps(1);
+    first_harness.run_steps(1);
     assert_eq!(AppConfig::load().accepted_terms_version, "");
     assert_eq!(
         AppConfig::load().seen_whats_new_version,
         crafthost::version::VERSION
     );
     server.join().unwrap();
+    drop(first_harness);
+
+    // Escape on Terms is Not now; Escape on What's new is Close. The next
+    // start must therefore show Terms again and no What's new window.
+    let second = startup_app(&ctx, AppConfig::load());
+    assert!(second.startup.terms_open);
+    assert!(!second.startup.whats_new_open);
+    let mut second_harness = harness(second);
+    second_harness.run_steps(2);
+    second_harness.get_by_label("Terms of Use and Privacy Policy");
+    assert!(second_harness
+        .query_by_label("What's new in 0.2.3")
+        .is_none());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn startup_window_build_failure_does_not_block_the_app() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+
+    // A Terms failure is contained even when What's new was also due.
+    {
+        let mut app = startup_app(&ctx, startup_config("", ""));
+        app.startup.note_lines = Some(vec!["placeholder".to_string()]);
+        app.startup.fail_build = true;
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        assert!(!harness.state().startup.terms_open);
+        assert!(!harness.state().startup.whats_new_open);
+        harness.get_by_label("A startup window could not be shown. You can continue with the app.");
+        let create = harness.get_by_label("Create a server");
+        assert!(!create.is_disabled());
+        create.click();
+        harness.run_steps(2);
+        harness.get_by_label("New Minecraft server");
+    }
+
+    // The same failure in What's new must also leave the app usable.
+    {
+        let mut app = startup_app(&ctx, startup_config(crafthost::version::VERSION, ""));
+        app.startup.note_lines = Some(vec!["placeholder".to_string()]);
+        app.startup.fail_build = true;
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        assert!(!harness.state().startup.terms_open);
+        assert!(!harness.state().startup.whats_new_open);
+        harness.get_by_label("A startup window could not be shown. You can continue with the app.");
+        let create = harness.get_by_label("Create a server");
+        assert!(!create.is_disabled());
+        create.click();
+        harness.run_steps(2);
+        harness.get_by_label("New Minecraft server");
+    }
 }
 
 #[test]
@@ -19207,10 +19306,8 @@ fn about_area_shows_the_version_license_footer_and_both_legal_texts() {
         harness.get_by_label(&format!("• {item}"));
     }
     assert!(
-        harness
-            .query_by_label("What changed in this version")
-            .is_none(),
-        "the one-time notes window must not exist"
+        harness.query_by_label("What's new").is_none(),
+        "with_config must not arm the startup What's new window"
     );
     harness.get_by_label("Public name: Valekuriel");
     harness.get_by_label(crafthost::legal::LICENSE);

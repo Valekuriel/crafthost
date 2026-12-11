@@ -195,39 +195,17 @@ fn same_version(left: &str, right: &str) -> bool {
     }
 }
 
-/// Splits feed notes into one short line per item. Blank lines are dropped and
-/// common bullet or numbering prefixes are removed, so the window shows the
-/// notes themselves rather than feed formatting.
+/// Splits feed notes into the exact lines from the feed. Blank lines are
+/// dropped and whitespace around each line is removed so the panel can lay it
+/// out; the words themselves are not changed.
 pub fn note_lines(notes: &str) -> Vec<String> {
     notes
         .replace("\r\n", "\n")
         .split('\n')
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .map(strip_note_prefix)
-        .filter(|line| !line.is_empty())
         .map(str::to_string)
         .collect()
-}
-
-fn strip_note_prefix(line: &str) -> &str {
-    let line = line.trim();
-    let line = line
-        .strip_prefix("- ")
-        .or_else(|| line.strip_prefix("* "))
-        .or_else(|| line.strip_prefix("• "))
-        .unwrap_or(line);
-    let digits = line
-        .bytes()
-        .take_while(|byte| byte.is_ascii_digit())
-        .count();
-    if digits > 0 {
-        let rest = &line[digits..];
-        if let Some(rest) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
-            return rest.trim();
-        }
-    }
-    line.trim()
 }
 
 pub fn updates_dir() -> PathBuf {
