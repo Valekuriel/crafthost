@@ -703,6 +703,247 @@ fn serve_update(body: Vec<u8>, content_type: &str) -> (String, std::thread::Join
     (url, handle)
 }
 
+enum FeedbackReply {
+    Json {
+        status: &'static str,
+        body: String,
+        delay: Duration,
+    },
+    HangUp {
+        delay: Duration,
+    },
+}
+
+/// A real loopback HTTP server for the feedback route. It records the complete
+/// request, so the tests can check the path, headers and URL-encoded body.
+struct FeedbackServer {
+    endpoint: String,
+    requests: Arc<Mutex<Vec<String>>>,
+    stop: mpsc::Sender<()>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FeedbackServer {
+    fn start(reply: FeedbackReply) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let endpoint = format!("http://{address}/api/feedback");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let (stop, stop_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || loop {
+            match stop_rx.try_recv() {
+                Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    // Windows can let an accepted socket inherit the listener's
+                    // nonblocking mode. Record and answer this request normally.
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let Some(request) = read_full_request(&mut stream) else {
+                        continue;
+                    };
+                    recorded
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(request);
+                    match &reply {
+                        FeedbackReply::Json {
+                            status,
+                            body,
+                            delay,
+                        } => {
+                            if !delay.is_zero() {
+                                std::thread::sleep(*delay);
+                            }
+                            write_response(
+                                &mut stream,
+                                status,
+                                "application/json",
+                                body.as_bytes(),
+                            );
+                        }
+                        FeedbackReply::HangUp { delay } => {
+                            if !delay.is_zero() {
+                                std::thread::sleep(*delay);
+                            }
+                            drop(stream);
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        });
+        Self {
+            endpoint,
+            requests,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn success(delay: Duration) -> Self {
+        Self::start(FeedbackReply::Json {
+            status: "201 Created",
+            body: r#"{"ok":true,"id":42}"#.to_string(),
+            delay,
+        })
+    }
+
+    fn server_error(message: &str) -> Self {
+        Self::start(FeedbackReply::Json {
+            status: "500 Internal Server Error",
+            body: format!(r#"{{"ok":false,"error":"{message}"}}"#),
+            delay: Duration::ZERO,
+        })
+    }
+
+    fn hang_up() -> Self {
+        Self::start(FeedbackReply::HangUp {
+            delay: Duration::ZERO,
+        })
+    }
+
+    fn endpoint(&self) -> String {
+        self.endpoint.clone()
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn count(&self) -> usize {
+        self.requests().len()
+    }
+}
+
+impl Drop for FeedbackServer {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn read_full_request(stream: &mut std::net::TcpStream) -> Option<String> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let header_end;
+    loop {
+        let read = stream.read(&mut chunk).ok()?;
+        if read == 0 {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+        if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            header_end = position + 4;
+            break;
+        }
+    }
+    let headers = String::from_utf8_lossy(&bytes[..header_end]).to_string();
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let total = header_end + content_length;
+    while bytes.len() < total {
+        let read = stream.read(&mut chunk).ok()?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    Some(String::from_utf8_lossy(&bytes).to_string())
+}
+
+fn feedback_body(request: &str) -> String {
+    request
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default()
+}
+
+fn form_value(body: &str, key: &str) -> Option<String> {
+    body.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key).then(|| percent_decode(value))
+    })
+}
+
+fn form_names(body: &str) -> Vec<String> {
+    body.split('&')
+        .filter_map(|pair| pair.split_once('=').map(|(name, _)| name.to_string()))
+        .collect()
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
+                if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                    out.push(byte);
+                    index += 3;
+                } else {
+                    out.push(bytes[index]);
+                    index += 1;
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn wait_for_feedback(harness: &mut Harness<'_, App>, timeout_ms: u64) {
+    harness.run_steps(1);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while harness.state().feedback.sending() {
+        harness.step();
+        assert!(
+            Instant::now() < deadline,
+            "the feedback send did not finish: {:?}",
+            harness.state().feedback.error
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    harness.run_steps(3);
+}
+
+fn fill_feedback(harness: &mut Harness<'_, App>, message: &str, stars: u8) {
+    harness.get_by_label(&format!("{stars} stars")).click();
+    harness.run_steps(2);
+    replace_text(harness, "Message", message);
+    replace_text(harness, "Email (optional)", "alex@example.com");
+}
+
 fn wait_for_jobs(harness: &mut Harness<'_, App>, timeout_ms: u64) {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     loop {
@@ -18126,6 +18367,266 @@ fn update_waits_for_the_named_server_to_reach_stopped() {
     );
     assert!(!app.update.show_running_prompt);
     assert!(!app.update.close_after_defer);
+}
+
+#[test]
+fn feedback_sends_from_settings_to_the_site_route_and_clears_the_message() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let server = FeedbackServer::success(Duration::from_millis(250));
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, Vec::new());
+    app.feedback.endpoint = server.endpoint();
+    app.update.settings_open = true;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    // The entry lives in the app settings/about area, not in the sidebar.
+    scroll(&mut harness, egui::pos2(640.0, 480.0), -3000.0);
+    harness.run_steps(2);
+    harness.get_by_label("Write feedback").click();
+    harness.run_steps(2);
+    assert!(harness.state().feedback.open);
+    assert!(
+        !harness.state().update.settings_open,
+        "opening feedback should close the settings window behind it"
+    );
+
+    harness.get_by_label("Other").click();
+    harness.run_steps(2);
+    fill_feedback(&mut harness, "The Help screen is hard to read.", 5);
+    assert!(
+        !harness.get_by_label("Send feedback").is_disabled(),
+        "a valid message and rating must enable Send"
+    );
+
+    harness.get_by_label("Send feedback").click();
+    harness.run_steps(2);
+    assert!(
+        harness.get_by_label("Send feedback").is_disabled(),
+        "Send must be disabled while the request is in flight"
+    );
+    wait_for_feedback(&mut harness, 5_000);
+
+    harness.get_by_label("Thanks. Your feedback was sent to the project owner.");
+    assert!(
+        harness.state().feedback.message.is_empty(),
+        "the message must clear after a successful send"
+    );
+    assert_eq!(harness.state().feedback.email, "alex@example.com");
+    assert_eq!(server.count(), 1, "one send produces one request");
+
+    let requests = server.requests();
+    let request = &requests[0];
+    assert!(request.starts_with("POST /api/feedback HTTP/1.1"));
+    let lower = request.to_ascii_lowercase();
+    assert!(lower.contains("content-type: application/x-www-form-urlencoded"));
+    let origin = server
+        .endpoint()
+        .trim_end_matches("/api/feedback")
+        .to_string();
+    assert!(
+        lower.contains(&format!("origin: {origin}")),
+        "the worker accepts only a same-origin form post: {lower}"
+    );
+
+    let body = feedback_body(request);
+    assert_eq!(
+        form_names(&body),
+        ["name", "email", "category", "rating", "message", "website"]
+    );
+    assert_eq!(form_value(&body, "name").as_deref(), Some(""));
+    assert_eq!(
+        form_value(&body, "email").as_deref(),
+        Some("alex@example.com")
+    );
+    // The site accepts no "other" category; its third stored value is praise.
+    assert_eq!(form_value(&body, "category").as_deref(), Some("praise"));
+    assert_eq!(form_value(&body, "rating").as_deref(), Some("5"));
+    assert_eq!(
+        form_value(&body, "message").as_deref(),
+        Some("The Help screen is hard to read.")
+    );
+    assert_eq!(form_value(&body, "website").as_deref(), Some(""));
+}
+
+#[test]
+fn feedback_shows_the_server_reason_and_keeps_the_typed_text() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let server = FeedbackServer::server_error("The feedback inbox is closed for today.");
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, Vec::new());
+    app.feedback.endpoint = server.endpoint();
+    app.feedback.open = true;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    harness.get_by_label("Idea").click();
+    harness.run_steps(2);
+    fill_feedback(&mut harness, "Please add a dark console theme.", 3);
+    harness.get_by_label("Send feedback").click();
+    wait_for_feedback(&mut harness, 5_000);
+
+    harness.get_by_label("The feedback inbox is closed for today.");
+    assert_eq!(
+        harness.state().feedback.message,
+        "Please add a dark console theme."
+    );
+    assert_eq!(harness.state().feedback.email, "alex@example.com");
+    assert!(
+        !harness.get_by_label("Send feedback").is_disabled(),
+        "a failed send must leave the form ready to retry"
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body = feedback_body(&requests[0]);
+    assert_eq!(form_value(&body, "category").as_deref(), Some("idea"));
+    assert_eq!(form_value(&body, "rating").as_deref(), Some("3"));
+}
+
+#[test]
+fn feedback_network_failure_keeps_the_message_and_shows_a_reason() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let server = FeedbackServer::hang_up();
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, Vec::new());
+    app.feedback.endpoint = server.endpoint();
+    app.feedback.open = true;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    fill_feedback(&mut harness, "The console input is hard to see.", 4);
+    harness.get_by_label("Send feedback").click();
+    wait_for_feedback(&mut harness, 5_000);
+
+    let error = harness
+        .state()
+        .feedback
+        .error
+        .clone()
+        .expect("the network failure must be shown");
+    assert!(
+        error.contains("Crafthost site"),
+        "the error must name the failed site request: {error}"
+    );
+    harness.get_by_label(&error);
+    assert_eq!(
+        harness.state().feedback.message,
+        "The console input is hard to see."
+    );
+    assert_eq!(harness.state().feedback.email, "alex@example.com");
+    assert!(!harness.state().feedback.success);
+    assert_eq!(server.count(), 1);
+}
+
+#[test]
+fn feedback_empty_or_short_message_cannot_send() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let server = FeedbackServer::success(Duration::ZERO);
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, Vec::new());
+    app.feedback.endpoint = server.endpoint();
+    app.feedback.open = true;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    assert!(
+        harness.get_by_label("Send feedback").is_disabled(),
+        "an empty message must not be sendable"
+    );
+    replace_text(&mut harness, "Message", "123456789");
+    harness.get_by_label("5 stars").click();
+    harness.run_steps(2);
+    assert!(
+        harness.get_by_label("Send feedback").is_disabled(),
+        "a nine-character message must not be sendable"
+    );
+    harness.get_by_label("Write a message of at least 10 characters.");
+
+    // Even a direct click on the disabled guard must not reach the server.
+    harness.state_mut().send_feedback();
+    harness.run_steps(2);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(server.count(), 0, "no request may be sent yet");
+    assert!(!harness.state().feedback.success);
+
+    replace_text(&mut harness, "Message", "1234567890");
+    assert!(
+        !harness.get_by_label("Send feedback").is_disabled(),
+        "a ten-character message with a rating must enable Send"
+    );
+    assert_eq!(server.count(), 0);
+}
+
+#[test]
+fn feedback_double_send_makes_one_request() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let server = FeedbackServer::success(Duration::from_millis(400));
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, Vec::new());
+    app.feedback.endpoint = server.endpoint();
+    app.feedback.open = true;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    // Leave the optional contact empty: this success path must not need it.
+    harness.get_by_label("5 stars").click();
+    harness.run_steps(2);
+    replace_text(
+        &mut harness,
+        "Message",
+        "A second send must not make a second entry.",
+    );
+    // Two real clicks before the next frame settles must still make one entry.
+    harness.get_by_label("Send feedback").click();
+    harness.get_by_label("Send feedback").click();
+    harness.run_steps(2);
+    assert!(
+        harness.get_by_label("Send feedback").is_disabled(),
+        "the button must lock during the first request"
+    );
+    // A caller that bypasses the disabled button hits the same guard.
+    harness.state_mut().send_feedback();
+    wait_for_feedback(&mut harness, 5_000);
+
+    harness.get_by_label("Thanks. Your feedback was sent to the project owner.");
+    assert_eq!(server.count(), 1, "double send must produce one request");
+    assert!(
+        harness.state().feedback.message.is_empty(),
+        "the single successful send must clear the message"
+    );
+    let requests = server.requests();
+    assert_eq!(
+        form_value(&feedback_body(&requests[0]), "email").as_deref(),
+        Some(""),
+        "the optional contact must be allowed to stay empty"
+    );
+}
+
+#[test]
+fn feedback_panel_snapshot() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, Vec::new());
+    app.feedback.open = true;
+    app.feedback.category = crafthost::feedback::Category::Idea;
+    app.feedback.rating = 4;
+    app.feedback.message = "Please add a dark console theme.".to_string();
+    app.feedback.email = "alex@example.com".to_string();
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    snapshot(&mut harness, "32-feedback-panel");
 }
 
 #[test]

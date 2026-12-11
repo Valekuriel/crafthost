@@ -4,6 +4,7 @@ pub mod catalog;
 pub(crate) mod catalog_install;
 pub mod changelog;
 pub mod client_provision;
+pub mod feedback;
 pub mod files;
 pub mod firewall;
 pub mod icons;

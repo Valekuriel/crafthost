@@ -65,6 +65,7 @@ impl App {
         self.setup_dialogs(ctx);
         self.playit_setup_dialog(ctx);
         self.app_settings_dialog(ctx);
+        self.feedback_dialog(ctx);
         self.close_running_dialog(ctx);
         self.update_running_dialog(ctx);
         self.java_runtimes_dialog(ctx);

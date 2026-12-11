@@ -50,6 +50,8 @@ impl App {
                         ui.add_space(8.0);
                         self.curseforge_card(ui);
                         ui.add_space(8.0);
+                        self.feedback_card(ui);
+                        ui.add_space(8.0);
                         about_card(ui);
                     });
                 ui.add_space(8.0);
@@ -195,6 +197,32 @@ impl App {
         if changed || save {
             self.cfg.save();
         }
+    }
+
+    /// The Feedback entry in the app settings. It opens the small form that
+    /// posts to the same route as the website; it is not a main sidebar tab.
+    fn feedback_card(&mut self, ui: &mut egui::Ui) {
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            card_header(
+                ui,
+                "Feedback",
+                "Send a bug, an idea or other feedback to the project owner",
+                |ui| {
+                    if theme::ghost_button(ui, "Write feedback").clicked() {
+                        self.feedback.open = true;
+                        self.update.settings_open = false;
+                    }
+                },
+            );
+            ui.label(
+                RichText::new(
+                    "The message goes to the project owner. No account is needed. Only what you type is sent; Crafthost adds no system details.",
+                )
+                .size(10.5)
+                .color(theme::MUTED),
+            );
+        });
     }
 
     /// The single app-update card. It is rendered only by

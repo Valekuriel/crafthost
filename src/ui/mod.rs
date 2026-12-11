@@ -4,6 +4,7 @@ pub mod app_settings;
 pub mod backups;
 pub mod console;
 pub mod dialogs;
+pub mod feedback;
 pub mod files;
 pub mod mods;
 pub mod players;

@@ -1086,6 +1086,8 @@ pub struct App {
     /// URL; production always uses the HTTPS constant in `update`.
     pub update_manifest_url: String,
     pub update: UpdateUi,
+    /// In-app feedback shares the website's one form, route and inbox.
+    pub feedback: crate::feedback::FeedbackUi,
     /// Project icons already downloaded for the Mods & Plugins tab.
     pub icons: crate::icons::IconCache,
     /// Close confirmation and graceful-stop state for live servers.
@@ -1319,6 +1321,7 @@ impl App {
             catalog_base: "https://api.modrinth.com/v2".to_string(),
             update_manifest_url: update::MANIFEST_URL.to_string(),
             update: UpdateUi::default(),
+            feedback: crate::feedback::FeedbackUi::default(),
             icons: crate::icons::IconCache::default(),
             close: CloseUi::default(),
             jobs: Vec::new(),
@@ -8042,6 +8045,7 @@ impl App {
             self.check_for_updates(false);
         }
         self.poll_update();
+        self.poll_feedback();
         self.poll_join_versions();
         self.poll_join_job();
         self.poll_test_client();

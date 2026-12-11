@@ -124,7 +124,12 @@ pub fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
 }
 
 pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(
+    primary_button_enabled(ui, text, true)
+}
+
+pub fn primary_button_enabled(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    ui.add_enabled(
+        enabled,
         egui::Button::new(
             egui::RichText::new(text)
                 .color(Color32::from_rgb(12, 22, 12))
