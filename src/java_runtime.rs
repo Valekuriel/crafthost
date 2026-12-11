@@ -784,7 +784,7 @@ pub fn scan_available(servers: &[ServerConfig]) -> Vec<JavaInstall> {
             });
         }
     }
-    paths.sort_by(|a, b| b.major().unwrap_or(0).cmp(&a.major().unwrap_or(0)));
+    paths.sort_by_key(|install| std::cmp::Reverse(install.major().unwrap_or(0)));
     paths
 }
 
@@ -1172,7 +1172,7 @@ mod tests {
 
         let prepared = prepare_for_server_at(
             &server,
-            &[server.clone()],
+            std::slice::from_ref(&server),
             21,
             &cache,
             &AtomicBool::new(false),
@@ -1271,7 +1271,7 @@ mod tests {
         let root = runtime_root(&dir);
         fake_runtime(&root, 17, b"own java");
         write_manifest(&root, 17, "17.0.1", "server folder", None, None).unwrap();
-        let before = fs::read(&root.join("bin").join(exe_name())).unwrap();
+        let before = fs::read(root.join("bin").join(exe_name())).unwrap();
         let empty_cache = temp.0.join("empty-cache");
         fs::create_dir_all(&empty_cache).unwrap();
         let prepared = prepare_for_server_at(
@@ -1284,10 +1284,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(prepared, Prepared::Ready(_)));
-        assert_eq!(
-            fs::read(&root.join("bin").join(exe_name())).unwrap(),
-            before
-        );
+        assert_eq!(fs::read(root.join("bin").join(exe_name())).unwrap(), before);
     }
 
     #[test]

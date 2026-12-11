@@ -814,6 +814,7 @@ fn read_tail(path: &Path) -> String {
 /// Builds or reuses one Spigot/CraftBukkit jar outside every server folder.
 /// The cache is keyed by software and exact Minecraft version, so later servers
 /// never rebuild or copy an unverified output.
+#[allow(clippy::too_many_arguments)]
 pub fn buildtools_build(
     flavor: ServerFlavor,
     game: &str,
@@ -983,6 +984,7 @@ impl Drop for Prepared {
 
 /// Stages a direct fork, proxy, or BuildTools creation. No file lands in the
 /// target folder until `Prepared::commit` succeeds.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare(
     flavor: ServerFlavor,
     game: &str,
@@ -1223,7 +1225,7 @@ pub fn install_geyser(
     fs::create_dir_all(content)?;
     fs::copy(&downloaded, &destination)?;
     let platform_dir = config_path.parent().expect("platform config has a parent");
-    fs::create_dir_all(&platform_dir)?;
+    fs::create_dir_all(platform_dir)?;
     fs::write(&config_path, format!("bedrock:\n  port: {bedrock_port}\n"))?;
     let _ = fs::remove_dir_all(&temp);
     progress(1.0, "Geyser plugin installed");
@@ -1256,9 +1258,9 @@ fn sha1_hex(bytes: &[u8]) -> String {
         0x10325476,
         0xc3d2e1f0,
     ];
-    for block in message.chunks_exact(64) {
+    for block in message.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         for i in 16..80 {
@@ -1324,9 +1326,9 @@ fn md5_hex(bytes: &[u8]) -> String {
     let mut b0 = 0xefcdab89u32;
     let mut c0 = 0x98badcfeu32;
     let mut d0 = 0x10325476u32;
-    for block in message.chunks_exact(64) {
+    for block in message.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
             m[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
@@ -1662,8 +1664,10 @@ mod tests {
                 stream.write_all(&body).unwrap();
             }
         });
-        let mut sources = Sources::default();
-        sources.modrinth = format!("http://127.0.0.1:{port}");
+        let sources = Sources {
+            modrinth: format!("http://127.0.0.1:{port}"),
+            ..Default::default()
+        };
         let cancel = AtomicBool::new(false);
         install_geyser(
             &server_dir,
@@ -1801,8 +1805,10 @@ mod tests {
                 stream.write_all(&body).unwrap();
             }
         });
-        let mut sources = Sources::default();
-        sources.purpur = format!("http://127.0.0.1:{port}");
+        let sources = Sources {
+            purpur: format!("http://127.0.0.1:{port}"),
+            ..Default::default()
+        };
         let target = root.join("server");
         let cfg = ServerConfig::new("Direct", target.clone());
         let cancel = AtomicBool::new(false);
@@ -1872,8 +1878,10 @@ mod tests {
                 stream.write_all(&body).unwrap();
             }
         });
-        let mut sources = Sources::default();
-        sources.fill = format!("http://127.0.0.1:{port}");
+        let sources = Sources {
+            fill: format!("http://127.0.0.1:{port}"),
+            ..Default::default()
+        };
         let target = root.join("proxy");
         let cfg = ServerConfig::new("Proxy", target.clone());
         let cancel = AtomicBool::new(false);

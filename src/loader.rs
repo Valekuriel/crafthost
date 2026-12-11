@@ -382,7 +382,7 @@ fn unique_games(versions: impl Iterator<Item = String>) -> Vec<String> {
             out.push(version);
         }
     }
-    out.sort_by(|a, b| numeric_key(b).cmp(&numeric_key(a)));
+    out.sort_by_key(|version| std::cmp::Reverse(numeric_key(version)));
     out
 }
 
@@ -652,7 +652,7 @@ fn fetch_neoforge(game: &str, sources: &Sources) -> Result<LoaderCatalog> {
         for (_, stable) in &mut versions {
             *stable = true;
         }
-        versions.sort_by(|(a, _), (b, _)| numeric_key(&b.id).cmp(&numeric_key(&a.id)));
+        versions.sort_by_key(|(version, _)| std::cmp::Reverse(numeric_key(&version.id)));
     }
     Ok(LoaderCatalog {
         versions: versions
@@ -729,6 +729,7 @@ pub struct CreatePlan {
     pub cancel: Arc<AtomicBool>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn create_plan(
     flavor: ServerFlavor,
     game: &str,
@@ -1383,7 +1384,7 @@ fn find_forge_args(root: &Path, flavor: ServerFlavor, loader: &str) -> Option<Pa
             if !rest.ends_with("args.txt") {
                 continue;
             }
-            let path = root.join(rest.replace('/', &std::path::MAIN_SEPARATOR.to_string()));
+            let path = root.join(rest.replace('/', std::path::MAIN_SEPARATOR_STR));
             if path.is_file() {
                 return Some(path);
             }
@@ -1540,7 +1541,7 @@ mod tests {
                 (game == "1.21.1").then(|| loader_version(id.clone(), loader.to_string(), game))
             })
             .collect();
-        versions.sort_by(|a, b| numeric_key(&b.id).cmp(&numeric_key(&a.id)));
+        versions.sort_by_key(|version| std::cmp::Reverse(numeric_key(&version.id)));
         assert_eq!(versions.len(), 2);
         assert_eq!(versions[0].label, "52.0.20");
     }
@@ -1817,7 +1818,7 @@ mod tests {
                 zip::write::SimpleFileOptions::default(),
             )
             .unwrap();
-            zip.write_all(&vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 61])
+            zip.write_all(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 61])
                 .unwrap();
             zip.start_file(
                 "padding.bin",

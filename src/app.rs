@@ -31,6 +31,16 @@ use crate::theme;
 use crate::tunnel;
 use crate::update;
 
+type JobWork = Box<dyn FnOnce(&mut dyn FnMut(f32, &str)) -> Result<(), String> + Send>;
+type FirewallRemover = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
+type JoinOpener = Arc<dyn Fn(&join::LaunchPlan) -> Result<(), String> + Send + Sync>;
+type JoinChildOpener = Arc<
+    dyn Fn(&join::LaunchPlan, &Path) -> Result<(std::process::Child, PathBuf), String>
+        + Send
+        + Sync,
+>;
+type OfficialOpener = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Console,
@@ -185,6 +195,13 @@ impl Default for ServerUi {
 pub struct CatalogUi {
     pub provider: crate::mods::Provider,
     pub query: String,
+    /// Text typed into the Mods tab filter. It narrows both the current catalog
+    /// results and the installed list without starting a network search.
+    pub filter: String,
+    /// The installed-list load filter, combined with `filter`.
+    pub load_filter: crate::mods::LoadFilter,
+    /// File name whose Enable action is waiting for the restart warning.
+    pub pending_enable: Option<String>,
     /// Search results already fetched for this exact server and query. The
     /// Modrinth rules ask clients to cache; repeated searches do not request
     /// the API again.
@@ -233,6 +250,9 @@ impl Default for CatalogUi {
         Self {
             provider: crate::mods::Provider::Modrinth,
             query: String::new(),
+            filter: String::new(),
+            load_filter: crate::mods::LoadFilter::All,
+            pending_enable: None,
             search_cache: HashMap::new(),
             dependencies: Vec::new(),
             dependencies_error: None,
@@ -270,6 +290,8 @@ impl CatalogUi {
             return;
         }
         self.provider = provider;
+        self.load_filter = crate::mods::LoadFilter::All;
+        self.pending_enable = None;
         self.results.clear();
         self.error = None;
         self.searched = false;
@@ -294,6 +316,9 @@ impl CatalogUi {
         }
         self.mode = Some(mode);
         self.version = version.to_string();
+        self.filter.clear();
+        self.load_filter = crate::mods::LoadFilter::All;
+        self.pending_enable = None;
         self.results.clear();
         self.error = None;
         self.searched = false;
@@ -828,6 +853,12 @@ impl<T: Send + 'static> Async<T> {
     }
 }
 
+impl<T: Send + 'static> Default for Async<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct JobProgress {
     pub fraction: f32,
     pub message: String,
@@ -1100,7 +1131,7 @@ pub struct App {
     /// Removes only the path-specific rule Crafthost added. Production uses
     /// the elevated firewall helper; tests replace this boundary so a delete
     /// test never opens UAC.
-    pub firewall_remover: Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>,
+    pub firewall_remover: FirewallRemover,
 
     pub toasts: Vec<Toast>,
     /// The newest error, kept in a full-width banner until dismissed. Toasts
@@ -1141,16 +1172,12 @@ pub struct App {
     pub join_versions_cache: HashMap<ServerFlavor, Vec<String>>,
     pub join_versions_error: Option<String>,
     /// Indirection for tests; production spawns the launcher process.
-    pub join_opener: Arc<dyn Fn(&join::LaunchPlan) -> Result<(), String> + Send + Sync>,
+    pub join_opener: JoinOpener,
     /// Indirection for tests; production spawns and logs Crafthost's own test
     /// client or the owner's custom client, returning the live child.
-    pub join_child_opener: Arc<
-        dyn Fn(&join::LaunchPlan, &Path) -> Result<(std::process::Child, PathBuf), String>
-            + Send
-            + Sync,
-    >,
+    pub join_child_opener: JoinChildOpener,
     /// Indirection for tests; production opens the official launcher.
-    pub official_opener: Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>,
+    pub official_opener: OfficialOpener,
     pub now: f64,
     /// Unix-second clock used by the schedulers. Production advances it from
     /// the wall clock; fake-clock tests set `schedule_clock_fixed`.
@@ -1312,7 +1339,7 @@ impl App {
             tunnel_launcher: tunnel::production_launcher(),
             firewall_skipped: Vec::new(),
             firewall_override: None,
-            firewall_remover: Arc::new(|java| firewall::remove_java_rule(java)),
+            firewall_remover: Arc::new(firewall::remove_java_rule),
             toasts: Vec::new(),
             action_error: None,
             versions_error: None,
@@ -3257,13 +3284,12 @@ impl App {
         let mut applied = false;
         if let Some(command) = command {
             let runtime_id = self.runtime_id_for_live_server(id);
-            match self
+            if let Some(Some(true)) = self
                 .runtimes
                 .get(&runtime_id)
                 .map(|runtime| runtime.send_whitelist_and_wait(command))
             {
-                Some(Some(true)) => applied = true,
-                Some(Some(false)) | Some(None) | None => {}
+                applied = true
             }
         }
 
@@ -3441,7 +3467,7 @@ impl App {
             .filter(|line| {
                 !line.history
                     && !matches!(line.kind, LogKind::System | LogKind::Command)
-                    && (!rotated || previous_seq.map_or(true, |seq| line.seq > seq))
+                    && (!rotated || previous_seq.is_none_or(|seq| line.seq > seq))
             })
             .map(|line| line.text.clone())
             .collect();
@@ -3732,7 +3758,7 @@ impl App {
         server: Option<String>,
         dir: Option<PathBuf>,
         kind: JobKind,
-        work: Box<dyn FnOnce(&mut dyn FnMut(f32, &str)) -> Result<(), String> + Send>,
+        work: JobWork,
     ) -> Arc<Mutex<JobProgress>> {
         let progress = Arc::new(Mutex::new(JobProgress {
             fraction: 0.0,
@@ -3954,6 +3980,7 @@ impl App {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn download_server_version(
         &mut self,
         server_id: &str,
@@ -4011,6 +4038,7 @@ impl App {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_download(
         &mut self,
         server_id: &str,
@@ -7271,7 +7299,7 @@ impl App {
             if let Some(result) = self.java.take() {
                 match result {
                     Ok(mut list) => {
-                        list.sort_by(|a, b| b.major().unwrap_or(0).cmp(&a.major().unwrap_or(0)));
+                        list.sort_by_key(|install| std::cmp::Reverse(install.major().unwrap_or(0)));
                         self.java_list = list;
                         self.refresh_java_runtimes();
                     }
@@ -8829,23 +8857,22 @@ impl App {
                     }
                     if !cfg.has_launch_target()
                         && !self.jobs.iter().any(|j| j.server.as_deref() == Some(id))
+                        && theme::ghost_button(ui, "Download jar").clicked()
                     {
-                        if theme::ghost_button(ui, "Download jar").clicked() {
-                            let wanted = cfg.version.clone();
-                            if wanted.is_empty() {
-                                // A fresh import has no version yet. There is
-                                // nothing to download until one is picked, and
-                                // the new-server form is not the place to pick
-                                // it: send the user to the version picker.
-                                self.tab = Tab::Settings;
-                                self.ensure_versions();
-                                self.toast(
-                                    "Choose a Minecraft version in Settings, then press Download.",
-                                    false,
-                                );
-                            } else {
-                                self.download_version(id, wanted);
-                            }
+                        let wanted = cfg.version.clone();
+                        if wanted.is_empty() {
+                            // A fresh import has no version yet. There is
+                            // nothing to download until one is picked, and
+                            // the new-server form is not the place to pick
+                            // it: send the user to the version picker.
+                            self.tab = Tab::Settings;
+                            self.ensure_versions();
+                            self.toast(
+                                "Choose a Minecraft version in Settings, then press Download.",
+                                false,
+                            );
+                        } else {
+                            self.download_version(id, wanted);
                         }
                     }
                 });
@@ -9133,10 +9160,7 @@ impl App {
     }
 }
 
-fn run_job(
-    progress: Arc<Mutex<JobProgress>>,
-    work: Box<dyn FnOnce(&mut dyn FnMut(f32, &str)) -> Result<(), String> + Send>,
-) {
+fn run_job(progress: Arc<Mutex<JobProgress>>, work: JobWork) {
     let for_callback = progress.clone();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut callback = move |fraction: f32, message: &str| {

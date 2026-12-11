@@ -15,12 +15,13 @@ use crate::files::{self, InstallDestination};
 use crate::icons::IconCache;
 use crate::join;
 use crate::minecraft::human_bytes;
-use crate::mods::{self, InstalledFile, Provider};
+use crate::mods::{self, InstalledFile, LoadFilter, Provider};
 use crate::runtime::Status;
 use crate::theme;
 
 const CHANGE_RUNNING: &str = "Stop the server before changing plugins or mods.";
 const CHANGE_BUSY: &str = "Wait for the background job to finish before changing files.";
+const RESTART_WARNING: &str = "The server must restart before this mod loads.";
 
 enum ModsAction {
     SetProvider(Provider),
@@ -29,6 +30,8 @@ enum ModsAction {
     ClearSelection,
     Install { overwrite: bool },
     Toggle { file: InstalledFile, enabled: bool },
+    ConfirmEnable,
+    CancelEnable,
     AskDelete(InstalledFile),
     ConfirmDelete,
     CancelDelete,
@@ -108,7 +111,10 @@ impl App {
                     }
                 }
                 ModsAction::Toggle { file, enabled } => {
-                    if guard_change(self, ui, status, busy) {
+                    if enabled && status.is_active() {
+                        cat.pending_enable = Some(file.name);
+                        ui.ctx().request_repaint();
+                    } else if guard_change(self, ui, status, busy) {
                         match mods::set_enabled(&root, destination, &file, enabled) {
                             Ok(()) => self.toast(
                                 format!(
@@ -123,6 +129,29 @@ impl App {
                         refresh_installed(&mut cat, &root, destination);
                     }
                 }
+                ModsAction::ConfirmEnable => {
+                    let file = cat
+                        .pending_enable
+                        .as_deref()
+                        .and_then(|name| cat.installed.iter().find(|file| file.name == name))
+                        .cloned();
+                    cat.pending_enable = None;
+                    if let Some(file) = file {
+                        if busy {
+                            self.toast(CHANGE_BUSY, true);
+                            ui.ctx().request_repaint();
+                        } else {
+                            match mods::set_enabled(&root, destination, &file, true) {
+                                Ok(()) => {
+                                    self.toast(format!("Enabled {}.", file.display_name()), false)
+                                }
+                                Err(error) => self.toast(error, true),
+                            }
+                            refresh_installed(&mut cat, &root, destination);
+                        }
+                    }
+                }
+                ModsAction::CancelEnable => cat.pending_enable = None,
                 ModsAction::AskDelete(file) => cat.pending_delete = Some(file.name),
                 ModsAction::CancelDelete => cat.pending_delete = None,
                 ModsAction::ConfirmDelete => {
@@ -546,6 +575,7 @@ fn refresh_installed(cat: &mut CatalogUi, root: &Path, destination: InstallDesti
     }
     cat.installed_scanned = true;
     cat.pending_delete = None;
+    cat.pending_enable = None;
 }
 
 fn install_request(
@@ -561,6 +591,7 @@ fn install_request(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render(
     ui: &mut egui::Ui,
     cat: &mut CatalogUi,
@@ -606,6 +637,9 @@ fn render(
         }
     });
     ui.add_space(2.0);
+    if render_filter(ui, cat) {
+        cat.pending_enable = None;
+    }
 
     if cat.provider == Provider::CurseForge {
         render_curseforge(ui, curseforge_key, actions);
@@ -614,6 +648,20 @@ fn render(
         render_selection(ui, cat, destination, root, status, busy, actions);
     }
     render_installed(ui, cat, status, busy, actions);
+}
+
+/// The live text filter for both current catalog results and installed files.
+/// It starts no request; the Search Modrinth button still starts one.
+fn render_filter(ui: &mut egui::Ui, cat: &mut CatalogUi) -> bool {
+    let changed = theme::field(
+        ui,
+        "Filter mods",
+        "Filter by name, slug or author",
+        &mut cat.filter,
+    )
+    .changed();
+    ui.add_space(2.0);
+    changed
 }
 
 fn render_curseforge(ui: &mut egui::Ui, key: &str, actions: &mut Vec<ModsAction>) {
@@ -707,15 +755,33 @@ fn render_search(
     if let Some(error) = &cat.error {
         ui.label(RichText::new(error).size(11.0).color(theme::RED));
     }
-    if cat.searched && !cat.search.running() && cat.results.is_empty() && cat.error.is_none() {
-        ui.label(
-            RichText::new("No projects matched that search for this server.")
-                .size(11.0)
-                .color(theme::MUTED),
-        );
+    let visible: Vec<&catalog::Project> = cat
+        .results
+        .iter()
+        .filter(|project| {
+            mods::matches_filter(
+                &cat.filter,
+                &project.title,
+                &project.slug,
+                &project.author,
+                LoadFilter::All,
+                true,
+            )
+        })
+        .collect();
+    if cat.searched && !cat.search.running() && cat.error.is_none() {
+        if cat.results.is_empty() {
+            ui.label(
+                RichText::new("No projects matched that search for this server.")
+                    .size(11.0)
+                    .color(theme::MUTED),
+            );
+        } else if visible.is_empty() {
+            ui.label(RichText::new("no matches").size(11.0).color(theme::MUTED));
+        }
     }
 
-    for project in &cat.results {
+    for project in visible {
         ui.add_space(3.0);
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1025,13 +1091,79 @@ fn render_installed(
     busy: bool,
     actions: &mut Vec<ModsAction>,
 ) {
+    // A warning belongs only to a live server. If it stopped while the row was
+    // waiting, the next Enable can happen without asking again.
+    if !status.is_active() || busy {
+        cat.pending_enable = None;
+    }
+    let visible: Vec<InstalledFile> = cat
+        .installed
+        .iter()
+        .filter(|file| {
+            mods::matches_filter(
+                &cat.filter,
+                file.display_name(),
+                &file.base_name,
+                "",
+                cat.load_filter,
+                !file.disabled,
+            )
+        })
+        .cloned()
+        .collect();
+
     ui.add_space(10.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Installed").size(13.0).strong());
-        theme::chip(ui, &format!("{} files", cat.installed.len()), theme::MUTED);
+        let count = if visible.len() == 1 {
+            "1 file".to_string()
+        } else {
+            format!("{} files", visible.len())
+        };
+        theme::chip(ui, &count, theme::MUTED);
+        for filter in LoadFilter::ALL {
+            if ui
+                .selectable_label(cat.load_filter == filter, filter.label())
+                .clicked()
+                && cat.load_filter != filter
+            {
+                cat.load_filter = filter;
+                cat.pending_enable = None;
+            }
+        }
     });
     if let Some(error) = &cat.installed_error {
         ui.label(RichText::new(error).size(11.0).color(theme::RED));
+    }
+    if let Some(name) = cat.pending_enable.as_deref() {
+        let display = cat
+            .installed
+            .iter()
+            .find(|file| file.name == name)
+            .map(InstalledFile::display_name)
+            .unwrap_or(name)
+            .to_string();
+        theme::inset().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(format!("Enable {display}?"))
+                    .size(11.0)
+                    .color(theme::TEXT),
+            );
+            ui.label(
+                RichText::new(RESTART_WARNING)
+                    .size(11.0)
+                    .color(theme::AMBER),
+            );
+            ui.horizontal(|ui| {
+                if theme::primary_button(ui, "Enable mod").clicked() {
+                    actions.push(ModsAction::ConfirmEnable);
+                }
+                if theme::ghost_button(ui, "Cancel").clicked() {
+                    actions.push(ModsAction::CancelEnable);
+                }
+            });
+        });
     }
     if let Some(name) = &cat.pending_delete {
         let display = cat
@@ -1067,36 +1199,41 @@ fn render_installed(
         );
         return;
     }
-    for file in &cat.installed {
+    if visible.is_empty() {
+        if cat.installed_error.is_none() {
+            ui.label(RichText::new("no matches").size(11.0).color(theme::MUTED));
+        }
+        return;
+    }
+    for file in &visible {
         theme::inset().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(file.display_name()).size(12.0).strong());
-                theme::chip(
-                    ui,
-                    file.state_label(),
-                    if file.disabled {
-                        theme::AMBER
-                    } else {
-                        theme::ACCENT
-                    },
-                );
+                installed_state(ui, file);
                 ui.label(
                     RichText::new(human_bytes(file.size))
                         .size(10.5)
                         .color(theme::MUTED),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if status.is_active() || busy {
-                        ui.label(
-                            RichText::new(if status.is_active() {
-                                "stop the server first"
-                            } else {
-                                "folder busy"
-                            })
-                            .size(10.0)
-                            .color(theme::AMBER),
-                        );
+                    if busy {
+                        ui.label(RichText::new("folder busy").size(10.0).color(theme::AMBER));
+                    } else if status.is_active() {
+                        if file.disabled {
+                            if theme::ghost_button(ui, "Enable").clicked() {
+                                actions.push(ModsAction::Toggle {
+                                    file: file.clone(),
+                                    enabled: true,
+                                });
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("stop the server first")
+                                    .size(10.0)
+                                    .color(theme::AMBER),
+                            );
+                        }
                     } else {
                         if theme::ghost_button(ui, "Delete").clicked() {
                             actions.push(ModsAction::AskDelete(file.clone()));
@@ -1112,5 +1249,19 @@ fn render_installed(
                 });
             });
         });
+    }
+}
+
+/// The one row-state treatment. A disabled file is present on disk but will
+/// not load; it gets a quiet label instead of the enabled chip.
+fn installed_state(ui: &mut egui::Ui, file: &InstalledFile) {
+    if file.disabled {
+        ui.label(
+            RichText::new(file.state_label())
+                .size(10.5)
+                .color(theme::LABEL_MUTED),
+        );
+    } else {
+        theme::chip(ui, file.state_label(), theme::ACCENT);
     }
 }

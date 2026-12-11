@@ -10,6 +10,8 @@ pub const INPUT: Color32 = Color32::from_rgb(20, 23, 27);
 pub const LINE: Color32 = Color32::from_rgb(52, 59, 67);
 pub const TEXT: Color32 = Color32::from_rgb(226, 231, 236);
 pub const MUTED: Color32 = Color32::from_rgb(140, 150, 161);
+/// Quiet label colour for an installed mod that is present but not loaded.
+pub const LABEL_MUTED: Color32 = Color32::from_rgb(169, 164, 156);
 pub const ACCENT: Color32 = Color32::from_rgb(104, 196, 92);
 pub const ACCENT_DIM: Color32 = Color32::from_rgb(45, 78, 44);
 pub const AMBER: Color32 = Color32::from_rgb(235, 173, 76);

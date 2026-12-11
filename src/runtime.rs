@@ -210,7 +210,7 @@ fn profile_field(profile: &str, key: &str) -> Option<String> {
     let marker = format!("{key}=");
     let start = profile.find(&marker)? + marker.len();
     let rest = &profile[start..];
-    let end = rest.find(|ch| ch == ',' || ch == ']').unwrap_or(rest.len());
+    let end = rest.find([',', ']']).unwrap_or(rest.len());
     let value = rest[..end].trim();
     (!value.is_empty()).then(|| value.to_string())
 }
@@ -630,10 +630,10 @@ impl Shared {
         if g.status == Status::Starting && text.contains("Done (") {
             g.status = Status::Running;
         }
-        if text.contains("Stopping the server") || text.contains("Stopping server") {
-            if g.status.is_active() {
-                g.status = Status::Stopping;
-            }
+        if (text.contains("Stopping the server") || text.contains("Stopping server"))
+            && g.status.is_active()
+        {
+            g.status = Status::Stopping;
         }
         if let Some((_, msg)) = text.rsplit_once("]: ") {
             if let Some(name) = msg.strip_suffix(" joined the game") {
@@ -1048,14 +1048,14 @@ impl Runtime {
         &self,
         id: u64,
         after_seq: u64,
-        mut scan: impl FnMut(&LogLine) -> Option<T>,
+        scan: impl FnMut(&LogLine) -> Option<T>,
     ) -> Option<T> {
         let g = self.shared.lock();
         g.captures
             .get(&id)?
             .iter()
             .filter(|line| line.seq > after_seq)
-            .find_map(|line| scan(line))
+            .find_map(scan)
     }
 
     /// Fallback for manually restored command state that has no capture id.
@@ -1063,13 +1063,13 @@ impl Runtime {
     pub fn scan_since<T>(
         &self,
         after_seq: u64,
-        mut scan: impl FnMut(&LogLine) -> Option<T>,
+        scan: impl FnMut(&LogLine) -> Option<T>,
     ) -> Option<T> {
         let g = self.shared.lock();
         g.logs
             .iter()
             .filter(|line| line.seq > after_seq)
-            .find_map(|line| scan(line))
+            .find_map(scan)
     }
 
     pub fn command_rejected_in_capture(&self, id: u64, command: &str) -> bool {
@@ -2839,7 +2839,7 @@ fn main() {
             vec!["-Xmx1G", "-jar", "server.jar", "nogui"]
         );
         drop(runtime);
-        let _ = std::env::remove_var("CRAFTHOST_PRO_ARGS");
+        std::env::remove_var("CRAFTHOST_PRO_ARGS");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

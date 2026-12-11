@@ -521,14 +521,15 @@ fn known_official_paths() -> Vec<PathBuf> {
         for root in [
             env::var_os("ProgramFiles(x86)"),
             env::var_os("ProgramFiles"),
-        ] {
-            if let Some(root) = root {
-                paths.push(
-                    PathBuf::from(root)
-                        .join("Minecraft Launcher")
-                        .join("MinecraftLauncher.exe"),
-                );
-            }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            paths.push(
+                PathBuf::from(root)
+                    .join("Minecraft Launcher")
+                    .join("MinecraftLauncher.exe"),
+            );
         }
         if let Some(local) = env::var_os("LOCALAPPDATA") {
             paths.push(

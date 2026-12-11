@@ -38,7 +38,7 @@ pub(crate) fn fetch_json<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T> {
 /// Java Edition 26.3 changed the server-side default for `white-list` from
 /// false to true. A missing key therefore does not always mean "off".
 pub fn whitelist_default(version: &str) -> bool {
-    let mut parts = version.split(|c| c == '.' || c == '-');
+    let mut parts = version.split(['.', '-']);
     let major = parts.next().and_then(|part| part.parse::<u32>().ok());
     let minor = parts.next().and_then(|part| part.parse::<u32>().ok());
     matches!((major, minor), (Some(major), Some(minor)) if (major, minor) >= (26, 3))
@@ -723,10 +723,10 @@ pub fn port_owner(port: u16) -> Option<String> {
         let listener = windows_tcp_listeners()?
             .into_iter()
             .find(|listener| listener.port == port)?;
-        return Some(match windows_process_name(listener.pid) {
+        Some(match windows_process_name(listener.pid) {
             Some(name) => format!("{name} (PID {})", listener.pid),
             None => format!("process (PID {})", listener.pid),
-        });
+        })
     }
     #[cfg(not(windows))]
     {
@@ -1070,7 +1070,7 @@ pub(crate) fn validate_generated_launcher(path: &Path) -> Result<()> {
             "the generated loader launcher is not a valid JAR archive"
         ));
     };
-    if archive.len() == 0 {
+    if archive.is_empty() {
         return Err(anyhow!("the generated loader launcher is empty"));
     }
     let mut manifest = String::new();
@@ -1103,7 +1103,7 @@ fn validate_downloaded_jar(path: &Path) -> Result<()> {
     let valid = fs::File::open(path)
         .ok()
         .and_then(|file| zip::ZipArchive::new(file).ok())
-        .map(|archive| archive.len() > 0)
+        .map(|archive| !archive.is_empty())
         .unwrap_or(false);
     if !valid {
         let _ = fs::remove_file(path);
@@ -1493,9 +1493,9 @@ fn install_java_into(
     }
     // `find_java_exe` may return a root/bin/java.exe or root/<jdk>/bin/java.exe.
     // Keep the directory that contains the actual distribution root.
-    let source_root = if payload.join("bin").join(exe_name()).is_file() {
-        payload.clone()
-    } else if java.parent().and_then(Path::parent) == Some(payload.as_path()) {
+    let source_root = if payload.join("bin").join(exe_name()).is_file()
+        || java.parent().and_then(Path::parent) == Some(payload.as_path())
+    {
         payload.clone()
     } else {
         java.parent()
@@ -1638,9 +1638,9 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         message.push(0);
     }
     message.extend_from_slice(&bit_len.to_be_bytes());
-    for block in message.chunks_exact(64) {
+    for block in message.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         for i in 16..64 {

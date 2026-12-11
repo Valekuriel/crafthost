@@ -39,6 +39,57 @@ impl Provider {
 /// must not load.
 pub const DISABLED_SUFFIX: &str = ".disabled";
 
+/// Which installed files the Mods tab shows before the typed filter is applied.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoadFilter {
+    #[default]
+    All,
+    Enabled,
+    NotLoaded,
+}
+
+impl LoadFilter {
+    pub const ALL: [Self; 3] = [Self::All, Self::Enabled, Self::NotLoaded];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Enabled => "Enabled",
+            Self::NotLoaded => "Not loaded",
+        }
+    }
+
+    fn matches(self, enabled: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Enabled => enabled,
+            Self::NotLoaded => !enabled,
+        }
+    }
+}
+
+/// One predicate for the Mods tab filter. The typed text matches the display
+/// name, slug and author without case; the load filter is applied at the same
+/// time, so a status choice and the search text combine instead of replacing
+/// each other.
+pub fn matches_filter(
+    query: &str,
+    name: &str,
+    slug: &str,
+    author: &str,
+    load: LoadFilter,
+    enabled: bool,
+) -> bool {
+    if !load.matches(enabled) {
+        return false;
+    }
+    let query = query.trim().to_lowercase();
+    query.is_empty()
+        || name.to_lowercase().contains(&query)
+        || slug.to_lowercase().contains(&query)
+        || author.to_lowercase().contains(&query)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledFile {
     /// The file name on disk, including `.disabled` when disabled.
@@ -56,7 +107,7 @@ impl InstalledFile {
 
     pub fn state_label(&self) -> &'static str {
         if self.disabled {
-            "disabled"
+            "not loaded"
         } else {
             "enabled"
         }
@@ -272,6 +323,82 @@ mod tests {
         assert!(!dir.join("plugins/Alpha.jar").exists());
         assert!(dir.join("plugins/Beta.jar").is_file());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn filter_matches_name_slug_and_author_ignoring_case() {
+        for query in ["cool", "COOL-MOD", "aLiCe"] {
+            assert!(
+                matches_filter(
+                    query,
+                    "Cool Mod",
+                    "cool-mod",
+                    "Alice",
+                    LoadFilter::All,
+                    true
+                ),
+                "{query:?} should match one of the three fields"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_returns_all_for_empty_text_and_none_for_no_match() {
+        assert!(matches_filter(
+            "  ",
+            "Cool Mod",
+            "cool-mod",
+            "Alice",
+            LoadFilter::All,
+            true
+        ));
+        assert!(!matches_filter(
+            "unrelated",
+            "Cool Mod",
+            "cool-mod",
+            "Alice",
+            LoadFilter::All,
+            true
+        ));
+    }
+
+    #[test]
+    fn filter_combines_with_the_load_state() {
+        let name = "Cool Mod";
+        let slug = "cool-mod";
+        let author = "Alice";
+        assert!(matches_filter(
+            "cool",
+            name,
+            slug,
+            author,
+            LoadFilter::NotLoaded,
+            false
+        ));
+        assert!(!matches_filter(
+            "cool",
+            name,
+            slug,
+            author,
+            LoadFilter::NotLoaded,
+            true
+        ));
+        assert!(matches_filter(
+            "cool",
+            name,
+            slug,
+            author,
+            LoadFilter::Enabled,
+            true
+        ));
+        assert!(!matches_filter(
+            "cool",
+            name,
+            slug,
+            author,
+            LoadFilter::Enabled,
+            false
+        ));
     }
 
     #[test]

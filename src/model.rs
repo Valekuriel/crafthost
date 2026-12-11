@@ -439,8 +439,10 @@ mod tests {
     #[test]
     fn a_curseforge_key_stays_local_and_empty_by_default() {
         assert!(AppConfig::default().curseforge_api_key.is_empty());
-        let mut config = AppConfig::default();
-        config.curseforge_api_key = "local-test-key".to_string();
+        let config = AppConfig {
+            curseforge_api_key: "local-test-key".to_string(),
+            ..Default::default()
+        };
         let json = serde_json::to_string(&config).unwrap();
         let restored: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.curseforge_api_key, "local-test-key");

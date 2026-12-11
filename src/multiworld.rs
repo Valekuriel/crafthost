@@ -83,7 +83,7 @@ fn valid_plugin_jar(path: &Path) -> bool {
     fs::File::open(path)
         .ok()
         .and_then(|file| zip::ZipArchive::new(file).ok())
-        .map(|archive| archive.len() > 0)
+        .map(|archive| !archive.is_empty())
         .unwrap_or(false)
 }
 
@@ -179,7 +179,7 @@ fn downloadable(files: &[ModrinthFile]) -> Option<&ModrinthFile> {
         .iter()
         .filter(usable)
         .find(|file| file.primary)
-        .or_else(|| files.iter().filter(usable).next())
+        .or_else(|| files.iter().find(usable))
 }
 
 /// Ensures Multiverse-Core is present. Returns immediately when a plugin jar

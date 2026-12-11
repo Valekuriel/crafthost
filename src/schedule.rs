@@ -474,7 +474,7 @@ fn sorted_warnings(policy: &RestartPolicy) -> Vec<u32> {
 }
 
 pub fn warning_command(seconds: u32) -> String {
-    let when = if seconds >= 60 && seconds % 60 == 0 {
+    let when = if seconds >= 60 && seconds.is_multiple_of(60) {
         let minutes = seconds / 60;
         if minutes == 1 {
             "1 minute".to_string()

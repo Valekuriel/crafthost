@@ -192,8 +192,8 @@ pub fn suggested_motd(name: &str) -> String {
 /// preset so the user's explicit player count/port/MOTD/world always win.
 pub fn apply_identity(dir: &Path, port: u16, players: u32, motd: &str, world: &str) -> Result<()> {
     let mut props = Properties::load(dir);
-    props.set("server-port", &port.to_string());
-    props.set("max-players", &players.to_string());
+    props.set("server-port", port.to_string());
+    props.set("max-players", players.to_string());
     props.set("motd", motd);
     props.set("level-name", world);
     props.save(dir)

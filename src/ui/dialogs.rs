@@ -38,10 +38,11 @@ fn fallback_buttons(
     open_download: &mut bool,
 ) {
     ui.horizontal(|ui| {
-        if address_available && official.is_some() {
-            if theme::ghost_button(ui, "Open official launcher").clicked() {
-                *open_official = true;
-            }
+        if address_available
+            && official.is_some()
+            && theme::ghost_button(ui, "Open official launcher").clicked()
+        {
+            *open_official = true;
         }
         if official.is_none() && theme::ghost_button(ui, "Get Minecraft").clicked() {
             *open_download = true;
@@ -663,7 +664,7 @@ impl App {
         let client = clients.get(selected_client).cloned();
         let no_launchable_instances = client
             .as_ref()
-            .map_or(true, |client| client.instances.is_empty());
+            .is_none_or(|client| client.instances.is_empty());
         let mut client_changed = false;
         let official = self.join.detection.official.clone();
         let pending = self.join.pending;
@@ -1212,11 +1213,9 @@ impl App {
                                     playit_tunnel,
                                     crate::model::PlayitTunnel::RawTcp | crate::model::PlayitTunnel::RawUdp
                                 )
-                            {
-                                if theme::ghost_button(ui, "Use Minecraft Java tunnel (free)").clicked() {
+                                && theme::ghost_button(ui, "Use Minecraft Java tunnel (free)").clicked() {
                                     use_minecraft_java = true;
                                 }
-                            }
                             if raw_tcp_paywall {
                                 ui.label(
                                             RichText::new(
@@ -4114,6 +4113,7 @@ struct JoinLaunchState {
     can_launch: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn join_can_launch(
     pending: bool,
     job_running: bool,

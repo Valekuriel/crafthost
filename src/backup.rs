@@ -311,7 +311,7 @@ pub fn prune_auto(
         .into_iter()
         .filter(|backup| backup.automatic)
         .collect();
-    automatic.sort_by(|a, b| automatic_key(&b.name).cmp(&automatic_key(&a.name)));
+    automatic.sort_by_key(|backup| std::cmp::Reverse(automatic_key(&backup.name)));
     let mut removed = Vec::new();
     for backup in automatic.into_iter().skip(keep) {
         fs::remove_file(&backup.path).map_err(|error| PruneFailure {

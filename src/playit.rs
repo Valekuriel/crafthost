@@ -291,9 +291,7 @@ impl Playit {
             .lock()
             .ok()
             .and_then(|mut slot| slot.take());
-        let Some(result) = result else {
-            return None;
-        };
+        let result = result?;
         if self.setup.result_generation.load(Ordering::SeqCst)
             != self.setup.generation.load(Ordering::SeqCst)
         {
@@ -467,7 +465,7 @@ impl Agent {
         // which is protected by the user's profile ACL (not world-readable),
         // and is removed after a short grace period, on drop, or on the next
         // start if the process crashed during the handoff.
-        if let Err(error) = write!(file, "secret_key = \"{}\"\n", secret) {
+        if let Err(error) = writeln!(file, "secret_key = \"{}\"", secret) {
             let _ = fs::remove_file(&secret_path);
             return Err(format!(
                 "could not prepare the playit agent secret: {error}"
@@ -1473,6 +1471,7 @@ fn prepare_and_link(
 /// addresses, and removes stale Crafthost tunnels for this server after a free
 /// account's refusal (or before creating a Premium replacement) so a previous
 /// crash cannot consume slots.
+#[allow(clippy::too_many_arguments)]
 pub fn start_server_tunnels(
     api: &Api,
     secret: &str,
@@ -1491,6 +1490,7 @@ pub fn start_server_tunnels(
 /// Start the normal tunnel plus an optional raw UDP companion on `bedrock`.
 /// The companion is only requested when the caller explicitly opted in; a
 /// refusal is returned as a warning and never takes down the primary address.
+#[allow(clippy::too_many_arguments)]
 pub fn start_server_tunnels_with_bedrock(
     api: &Api,
     secret: &str,
@@ -1615,10 +1615,7 @@ pub fn start_server_tunnels_with_bedrock(
 
     let primary_id = match free_probe {
         Some(id) => id,
-        None => match create_tunnel(api, secret, &run.agent_id, &primary_name, port, kind) {
-            Ok(id) => id,
-            Err(error) => return Err(error),
-        },
+        None => create_tunnel(api, secret, &run.agent_id, &primary_name, port, kind)?,
     };
     if cancel.load(Ordering::SeqCst) {
         let _ = delete_tunnel(api, secret, &primary_id);
@@ -1744,6 +1741,7 @@ fn wait_for_addresses_with_timeout(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_for_addresses_with_bedrock(
     api: &Api,
     secret: &str,
@@ -1767,6 +1765,7 @@ fn wait_for_addresses_with_bedrock(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_for_addresses_with_bedrock_timeout(
     api: &Api,
     secret: &str,
@@ -2111,7 +2110,7 @@ fn fill_fallback(bytes: &mut [u8; 5]) {
 }
 
 fn hex_decode(text: &str) -> Result<Vec<u8>, ()> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return Err(());
     }
     (0..text.len())
@@ -2705,9 +2704,11 @@ mod tests {
 
     #[test]
     fn the_raw_udp_listener_uses_the_explicit_bedrock_port() {
-        let mut cfg = crate::model::ServerConfig::default();
-        cfg.bedrock_port = 19133;
-        cfg.playit_tunnel = crate::model::PlayitTunnel::RawUdp;
+        let mut cfg = crate::model::ServerConfig {
+            bedrock_port: 19133,
+            playit_tunnel: crate::model::PlayitTunnel::RawUdp,
+            ..Default::default()
+        };
         assert_eq!(local_port(&cfg, 25565), 19133);
         cfg.playit_tunnel = crate::model::PlayitTunnel::RawTcp;
         assert_eq!(local_port(&cfg, 25565), 25565);

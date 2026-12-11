@@ -25,7 +25,7 @@ const PINGGY_WARN_BEFORE: Duration = Duration::from_secs(10 * 60);
 pub type Launcher = Arc<dyn Fn(u16) -> Result<Child, String> + Send + Sync>;
 
 pub fn production_launcher() -> Launcher {
-    Arc::new(|port| launch(port))
+    Arc::new(launch)
 }
 
 /// One tunnel process and the public address it announced. Dropping the tunnel

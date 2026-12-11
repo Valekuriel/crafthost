@@ -228,6 +228,7 @@ impl App {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render(
     ui: &mut egui::Ui,
     state: &mut FilesState,
@@ -486,9 +487,7 @@ fn rename_panel(
     status: Status,
     notice: &mut Option<(String, bool)>,
 ) -> Option<FilesMutation> {
-    let Some(mut draft) = state.rename.take() else {
-        return None;
-    };
+    let mut draft = state.rename.take()?;
     let mut commit = false;
     let mut cancel = false;
     theme::inset().show(ui, |ui| {
@@ -590,9 +589,7 @@ fn delete_panel(
     props_dirty: bool,
     notice: &mut Option<(String, bool)>,
 ) -> Option<FilesMutation> {
-    let Some(relative) = state.pending_delete.clone() else {
-        return None;
-    };
+    let relative = state.pending_delete.clone()?;
     let blocked = props_dirty && files::is_server_properties(&relative);
     let mut confirm = false;
     let mut cancel = false;
@@ -1282,9 +1279,7 @@ fn editor_panel(
     pro_mode: bool,
     notice: &mut Option<(String, bool)>,
 ) -> Option<FilesMutation> {
-    let Some(mut editor) = state.editor.take() else {
-        return None;
-    };
+    let mut editor = state.editor.take()?;
     let mut close = false;
     let mut reload = false;
     let mut mutation = None;

@@ -880,11 +880,7 @@ pub fn plan_install(
     let root = canonical_root(root).map_err(InstallError::Io)?;
     let parent_relative = relative.parent().ok_or(InstallError::OutsideRoot)?;
     let parent = install_parent(&root, parent_relative)?;
-    let destination_path = parent.join(
-        relative
-            .file_name()
-            .ok_or_else(|| InstallError::OutsideRoot)?,
-    );
+    let destination_path = parent.join(relative.file_name().ok_or(InstallError::OutsideRoot)?);
     if destination_path.is_dir() {
         return Err(InstallError::Io(format!(
             "{} is a folder, not a file, so it cannot be replaced.",

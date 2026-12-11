@@ -355,7 +355,7 @@ fn jar_is_valid(path: &Path) -> bool {
         return false;
     };
     zip::ZipArchive::new(file)
-        .map(|archive| archive.len() > 0)
+        .map(|archive| !archive.is_empty())
         .unwrap_or(false)
 }
 
@@ -790,7 +790,7 @@ pub fn provision_into(
         format!("Minecraft {version} has no client jar download in its version metadata")
     })?;
     progress(0.04, "Downloading the Minecraft client");
-    download_file(&client, dir, cancel, &mut |fraction, detail| {
+    download_file(client, dir, cancel, &mut |fraction, detail| {
         progress(
             0.04 + fraction * 0.10,
             &format!("Downloading the Minecraft client · {detail}"),
@@ -861,7 +861,7 @@ pub fn provision_into(
         .map(|object| (object.hash.clone(), object.size))
         .collect();
     let total_assets = objects.len().max(1);
-    download_assets(&dir, &objects, cancel, &mut |done| {
+    download_assets(dir, &objects, cancel, &mut |done| {
         progress(
             0.32 + (done as f32 / total_assets as f32) * 0.60,
             &format!("Downloading assets ({done}/{total_assets})"),

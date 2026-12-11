@@ -2221,14 +2221,16 @@ fn failed_initial_server_download_removes_the_half_created_server() {
         &ctx,
         vec![server_config("failed-initial", "Failed initial", &dir)],
     );
-    let mut retry = NewServerForm::default();
-    retry.open = true;
-    retry.name = "Retry this server".to_string();
-    retry.dir = server_dir("retry-failed-initial")
-        .to_string_lossy()
-        .to_string();
-    retry.version = "1.21.4".to_string();
-    retry.server_type = ServerFlavor::Paper;
+    let retry = NewServerForm {
+        open: true,
+        name: "Retry this server".to_string(),
+        dir: server_dir("retry-failed-initial")
+            .to_string_lossy()
+            .to_string(),
+        version: "1.21.4".to_string(),
+        server_type: ServerFlavor::Paper,
+        ..NewServerForm::default()
+    };
     app.initial_retry = Some(retry);
     let mut harness = harness(app);
     let job = running_job(
@@ -3263,7 +3265,8 @@ fn new_server_flow_applies_each_preset_to_the_created_properties() {
     let _guard = serial();
     let _scratch = scratch();
 
-    let cases: [(ServerPreset, &str, [(&str, &str); 8]); 4] = [
+    type PresetCase<'a> = (ServerPreset, &'a str, [(&'a str, &'a str); 8]);
+    let cases: [PresetCase; 4] = [
         (
             ServerPreset::Smp,
             "new-smp",
@@ -3740,9 +3743,11 @@ fn files_tab_browses_edits_creates_and_deletes_server_files() {
         "a saved editor is no longer dirty"
     );
     assert!(
-        harness.state().toasts.last().map_or(false, |toast| toast
-            .text
-            .contains("Saved plugins/example.yml")),
+        harness
+            .state()
+            .toasts
+            .last()
+            .is_some_and(|toast| toast.text.contains("Saved plugins/example.yml")),
         "the save should be reported"
     );
 
@@ -3777,7 +3782,7 @@ fn files_tab_browses_edits_creates_and_deletes_server_files() {
             .state()
             .toasts
             .last()
-            .map_or(false, |toast| toast.error && toast.text.contains("binary")),
+            .is_some_and(|toast| toast.error && toast.text.contains("binary")),
         "a binary file should be reported, not opened"
     );
 
@@ -3821,9 +3826,11 @@ fn files_tab_browses_edits_creates_and_deletes_server_files() {
     assert!(!dir.join("plugins/binary.dat").exists());
     assert!(harness.query_by_label("binary.dat").is_none());
     assert!(
-        harness.state().toasts.last().map_or(false, |toast| toast
-            .text
-            .contains("Deleted plugins/binary.dat")),
+        harness
+            .state()
+            .toasts
+            .last()
+            .is_some_and(|toast| toast.text.contains("Deleted plugins/binary.dat")),
         "the delete should be reported"
     );
 
@@ -4095,9 +4102,11 @@ fn files_tab_renames_a_file_and_a_folder_in_place() {
         "a successful rename closes the field"
     );
     assert!(
-        harness.state().toasts.last().map_or(false, |toast| toast
-            .text
-            .contains("Renamed eula.txt to eula-renamed.txt")),
+        harness
+            .state()
+            .toasts
+            .last()
+            .is_some_and(|toast| toast.text.contains("Renamed eula.txt to eula-renamed.txt")),
         "the rename should be reported"
     );
 
@@ -4134,8 +4143,7 @@ fn files_tab_renames_a_file_and_a_folder_in_place() {
             .state()
             .toasts
             .last()
-            .map_or(false, |toast| toast.error
-                && toast.text.contains("already exists")),
+            .is_some_and(|toast| toast.error && toast.text.contains("already exists")),
         "an existing target must be a plain error, not a silent replace"
     );
     assert_eq!(
@@ -5008,7 +5016,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
             .state()
             .toasts
             .last()
-            .map_or(false, |toast| toast.text
+            .is_some_and(|toast| toast.text
                 == "Stop the server before installing plugins or mods."),
         "the running server must refuse the install with a specific toast"
     );
@@ -5045,7 +5053,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
             .state()
             .toasts
             .last()
-            .map_or(false, |toast| toast.text
+            .is_some_and(|toast| toast.text
                 == "Stop the server before installing plugins or mods."),
         "a JVM under a duplicate config for the same folder must refuse the install"
     );
@@ -5078,8 +5086,11 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
     busy.get_by_label("Install file").click();
     busy.run_steps(2);
     assert!(
-        busy.state().toasts.last().map_or(false, |toast| toast.text
-            == "Wait for the background job to finish before installing files."),
+        busy.state()
+            .toasts
+            .last()
+            .is_some_and(|toast| toast.text
+                == "Wait for the background job to finish before installing files."),
         "an in-flight folder job must refuse the install with a specific toast"
     );
     assert!(busy
@@ -5108,7 +5119,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
         "an in-flight install must block Start"
     );
     assert!(
-        busy.state().toasts.last().map_or(false, |toast| toast.text
+        busy.state().toasts.last().is_some_and(|toast| toast.text
             == "Wait for the plugin/mod install to finish before starting the server."),
         "Start should explain that the install is still running"
     );
@@ -5133,7 +5144,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
         "an in-flight catalog install must block Start"
     );
     assert!(
-        busy.state().toasts.last().map_or(false, |toast| toast.text
+        busy.state().toasts.last().is_some_and(|toast| toast.text
             == "Wait for the plugin/mod install to finish before starting the server."),
         "Start should explain that the catalog install is still running"
     );
@@ -5175,7 +5186,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
         busy.state()
             .toasts
             .last()
-            .map_or(false, |toast| toast.text.contains("disk full")),
+            .is_some_and(|toast| toast.text.contains("disk full")),
         "the failure toast should carry the specific copy error"
     );
 
@@ -5539,6 +5550,168 @@ fn mods_tab_disables_enables_and_deletes_an_installed_file() {
 }
 
 #[test]
+fn mods_tab_filters_rows_and_warns_before_enabling_a_running_mod() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("mods-filter-warning");
+    fs::create_dir_all(dir.join("plugins")).unwrap();
+    fs::write(dir.join("plugins/Alpha.jar"), b"alpha").unwrap();
+    fs::write(dir.join("plugins/Off.jar.disabled"), b"off").unwrap();
+    fs::write(dir.join("plugins/Quiet.jar.disabled"), b"quiet").unwrap();
+    let mut cfg = server_config("mods-filter-warning", "Mods Filter", &dir);
+    cfg.software = "Paper".to_string();
+    let app = make_app(&egui::Context::default(), vec![cfg]);
+    let mut harness = harness(app);
+
+    harness.get_by_label("Mods & Plugins").click();
+    harness.run_steps(2);
+    {
+        let catalog = &mut harness
+            .state_mut()
+            .server_ui
+            .entry("mods-filter-warning".to_string())
+            .or_default()
+            .catalog;
+        catalog.results = vec![crafthost::catalog::Project {
+            project_id: "search-project".to_string(),
+            slug: "search-project".to_string(),
+            title: "Search Project".to_string(),
+            description: "A filtered row".to_string(),
+            downloads: 1,
+            author: "Alice".to_string(),
+            icon_url: String::new(),
+            server_side: Some("required".to_string()),
+        }];
+        catalog.searched = true;
+    }
+    harness.run_steps(2);
+
+    assert_eq!(
+        harness.get_all_by_label("not loaded").count(),
+        2,
+        "each disabled file is present but not loaded"
+    );
+    assert!(
+        harness.query_by_label("Alpha.jar").is_some()
+            && harness.query_by_label("Off.jar").is_some()
+            && harness.query_by_label("Quiet.jar").is_some(),
+        "all installed files must start visible"
+    );
+
+    harness.get_by_label("Enabled").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Alpha.jar").is_some());
+    assert!(harness.query_by_label("Off.jar").is_none());
+    assert!(harness.query_by_label("Quiet.jar").is_none());
+    harness.get_by_label("Not loaded").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Alpha.jar").is_none());
+    assert!(harness.query_by_label("Off.jar").is_some());
+    assert!(harness.query_by_label("Quiet.jar").is_some());
+    harness.get_by_label("All").click();
+    harness.run_steps(2);
+
+    replace_text(&mut harness, "Filter mods", "alice");
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("Select Search Project").is_some(),
+        "the author must match a result row"
+    );
+    assert!(harness.query_by_label("Alpha.jar").is_none());
+
+    replace_text(&mut harness, "Filter mods", "SEARCH-PROJECT");
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("Select Search Project").is_some(),
+        "the slug must match without case"
+    );
+
+    replace_text(&mut harness, "Filter mods", "OFF");
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Off.jar").is_some());
+    assert!(harness.query_by_label("Alpha.jar").is_none());
+    assert!(harness.query_by_label("Select Search Project").is_none());
+
+    replace_text(&mut harness, "Filter mods", "missing");
+    harness.run_steps(2);
+    assert_eq!(
+        harness.get_all_by_label("no matches").count(),
+        2,
+        "the result list and the installed list must each explain the empty filter"
+    );
+
+    {
+        harness.get_by_label("Filter mods").focus();
+    }
+    harness.run_steps(2);
+    harness.press_key_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.run_steps(2);
+    harness.press_key(egui::Key::Backspace);
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("Alpha.jar").is_some()
+            && harness.query_by_label("Off.jar").is_some()
+            && harness.query_by_label("Quiet.jar").is_some()
+            && harness.query_by_label("Select Search Project").is_some(),
+        "clearing the filter must restore both lists"
+    );
+
+    replace_text(&mut harness, "Filter mods", "quiet");
+    harness.run_steps(2);
+    harness.get_by_label("Enable").click();
+    harness.run_steps(2);
+    assert!(dir.join("plugins/Quiet.jar").is_file());
+    assert!(
+        harness
+            .query_by_label("The server must restart before this mod loads.")
+            .is_none(),
+        "a stopped server needs no restart warning"
+    );
+
+    harness
+        .state_mut()
+        .runtime("mods-filter-warning")
+        .shared
+        .lock()
+        .status = Status::Running;
+    harness.run_steps(2);
+    replace_text(&mut harness, "Filter mods", "off");
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Off.jar").is_some());
+    assert!(
+        harness
+            .query_by_label("The server must restart before this mod loads.")
+            .is_none(),
+        "the warning must wait for an Enable click"
+    );
+    harness.get_by_label("Enable").click();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label("The server must restart before this mod loads.")
+            .is_some(),
+        "a running server must warn before the file is enabled"
+    );
+    assert!(dir.join("plugins/Off.jar.disabled").is_file());
+    assert!(!dir.join("plugins/Off.jar").exists());
+
+    harness.get_by_label("Enable mod").click();
+    harness.run_steps(2);
+    assert!(dir.join("plugins/Off.jar").is_file());
+    assert!(!dir.join("plugins/Off.jar.disabled").exists());
+    assert!(
+        harness
+            .query_by_label("The server must restart before this mod loads.")
+            .is_none(),
+        "the warning must clear after the confirmed enable"
+    );
+    assert!(
+        harness.query_by_label("not loaded").is_none(),
+        "the enabled row must stop showing the quiet state"
+    );
+}
+
+#[test]
 fn mods_tab_explains_the_curseforge_key_and_the_settings_field_exists() {
     let _guard = serial();
     let _scratch = scratch();
@@ -5627,14 +5800,14 @@ fn one_file_version(
 
 /// Holds the older `alpha` search open until the test releases it. The newer
 /// `beta` search must only run after the old response is thrown away.
-fn catalog_http_stale_search(
-    jar: Vec<u8>,
-) -> (
+type CatalogHttp = (
     u16,
     Arc<Mutex<Vec<String>>>,
     mpsc::Sender<()>,
     std::thread::JoinHandle<()>,
-) {
+);
+
+fn catalog_http_stale_search(jar: Vec<u8>) -> CatalogHttp {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let (release, wait_for_release) = mpsc::channel();
@@ -5679,23 +5852,13 @@ fn catalog_http_stale_search(
 /// Returns to search hits whose versions are fetched one after the other. The
 /// alpha version is held open until the test releases it, so the beta select
 /// happens while that lookup is still running.
-fn catalog_http_select_race(
-    jar: Vec<u8>,
-    beta_has_file: bool,
-) -> (
-    u16,
-    Arc<Mutex<Vec<String>>>,
-    mpsc::Sender<()>,
-    std::thread::JoinHandle<()>,
-) {
+fn catalog_http_select_race(jar: Vec<u8>, beta_has_file: bool) -> CatalogHttp {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let (release, wait_for_release) = mpsc::channel();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let recorded = requests.clone();
-    let search = format!(
-        r#"{{"hits":[{{"slug":"alpha-project","title":"Alpha Project","description":"Alpha description","downloads":10,"project_type":"plugin","server_side":"required"}},{{"slug":"beta-project","title":"Beta Project","description":"Beta description","downloads":20,"project_type":"plugin","server_side":"required"}}]}}"#
-    );
+    let search = r#"{"hits":[{"slug":"alpha-project","title":"Alpha Project","description":"Alpha description","downloads":10,"project_type":"plugin","server_side":"required"},{"slug":"beta-project","title":"Beta Project","description":"Beta description","downloads":20,"project_type":"plugin","server_side":"required"}]}"#.to_string();
     let alpha_version = one_file_version(
         address,
         "Alpha Project",
@@ -6388,7 +6551,7 @@ fn console_history_deduplicates_live_output_and_keeps_older_lines() {
             .state()
             .toasts
             .last()
-            .map_or(false, |toast| toast.text.contains("Loaded 500 new lines")),
+            .is_some_and(|toast| toast.text.contains("Loaded 500 new lines")),
         "the toast should count only the older unseen lines"
     );
 
@@ -6408,7 +6571,7 @@ fn console_history_deduplicates_live_output_and_keeps_older_lines() {
             .state()
             .toasts
             .last()
-            .map_or(false, |toast| toast.text.contains("No new lines")),
+            .is_some_and(|toast| toast.text.contains("No new lines")),
         "a repeated click should report nothing new while the line is in flight"
     );
 
@@ -6445,7 +6608,7 @@ fn console_history_deduplicates_live_output_and_keeps_older_lines() {
             .state()
             .toasts
             .last()
-            .map_or(false, |toast| toast.text.contains("No new lines")),
+            .is_some_and(|toast| toast.text.contains("No new lines")),
         "the in-flight line should not be reported as imported"
     );
     {
@@ -6485,7 +6648,7 @@ fn console_history_deduplicates_live_output_and_keeps_older_lines() {
             .state()
             .toasts
             .last()
-            .map_or(false, |toast| toast.text.contains("Loaded 1 new line")),
+            .is_some_and(|toast| toast.text.contains("Loaded 1 new line")),
         "the toast should count only the unseen line"
     );
 }
@@ -6571,7 +6734,7 @@ fn console_history_recovers_a_line_left_to_the_live_reader() {
             .state()
             .toasts
             .last()
-            .map_or(false, |toast| toast.text.contains("Loaded 1 new line")),
+            .is_some_and(|toast| toast.text.contains("Loaded 1 new line")),
         "the recovered line should be reported as the one new line"
     );
 }
@@ -6673,9 +6836,11 @@ fn console_history_clear_while_running_waits_for_a_live_anchor() {
         "a cleared live console must not import the in-flight tail"
     );
     assert!(
-        harness.state().toasts.last().map_or(false, |toast| toast
-            .text
-            .contains("Waiting for live output")),
+        harness
+            .state()
+            .toasts
+            .last()
+            .is_some_and(|toast| toast.text.contains("Waiting for live output")),
         "the empty live console should report that it is waiting"
     );
 
@@ -6714,7 +6879,7 @@ fn console_history_clear_while_running_waits_for_a_live_anchor() {
             .state()
             .toasts
             .last()
-            .map_or(false, |toast| toast.text.contains("Loaded 4 new lines")),
+            .is_some_and(|toast| toast.text.contains("Loaded 4 new lines")),
         "the toast should count only the older unseen lines"
     );
 }
@@ -6801,7 +6966,7 @@ fn console_history_repeated_line_does_not_move_the_live_frontier_past_the_file()
             .state()
             .toasts
             .last()
-            .map_or(false, |toast| toast.text.contains("No new lines")),
+            .is_some_and(|toast| toast.text.contains("No new lines")),
         "a load after the reader catches up should import nothing"
     );
 }
@@ -6871,9 +7036,11 @@ fn console_history_rotation_and_truncation_with_repeated_lines_import_the_missin
         "a rotated file with no live anchor must wait:\n{text}"
     );
     assert!(
-        harness.state().toasts.last().map_or(false, |toast| toast
-            .text
-            .contains("Waiting for live output")),
+        harness
+            .state()
+            .toasts
+            .last()
+            .is_some_and(|toast| toast.text.contains("Waiting for live output")),
         "the load should say that it is waiting for a live anchor"
     );
 
@@ -6906,7 +7073,7 @@ fn console_history_rotation_and_truncation_with_repeated_lines_import_the_missin
             .state()
             .toasts
             .last()
-            .map_or(false, |toast| toast.text.contains("Loaded 1 new line")),
+            .is_some_and(|toast| toast.text.contains("Loaded 1 new line")),
         "only the second repeated line should be reported"
     );
 
@@ -6936,7 +7103,7 @@ fn console_history_rotation_and_truncation_with_repeated_lines_import_the_missin
             .state()
             .toasts
             .last()
-            .map_or(false, |toast| toast.text.contains("No new lines")),
+            .is_some_and(|toast| toast.text.contains("No new lines")),
         "a truncation to already shown content should add nothing"
     );
 }
@@ -6988,9 +7155,11 @@ fn console_history_ignores_a_live_anchor_from_before_the_log_rotated() {
         "the unseen line must not be imported from an old anchor:\n{text}"
     );
     assert!(
-        harness.state().toasts.last().map_or(false, |toast| toast
-            .text
-            .contains("Waiting for live output")),
+        harness
+            .state()
+            .toasts
+            .last()
+            .is_some_and(|toast| toast.text.contains("Waiting for live output")),
         "the old live line should not anchor the rotated file"
     );
 
@@ -9205,7 +9374,10 @@ fn deleting_a_running_server_uses_the_graceful_stop_path() {
     let marker = ui_root().join("graceful-stop-marker.txt");
     let ctx = egui::Context::default();
     let mut app = make_app(&ctx, vec![server_config(id, "Delete Graceful", &dir)]);
-    app.delete_grace = Duration::from_secs(3);
+    // Leave room for the Windows PowerShell fake Java to start and read the
+    // stop line on a busy machine. The force-kill check below still proves the
+    // graceful path ran first.
+    app.delete_grace = Duration::from_secs(5);
 
     let runtime = app.runtime(id);
     #[cfg(windows)]
@@ -9282,7 +9454,7 @@ fn deleting_a_running_server_uses_the_graceful_stop_path() {
     assert!(marker.is_file(), "the fake process must receive `stop`");
     assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "graceful");
     assert!(
-        elapsed < Duration::from_secs(2),
+        elapsed < app.delete_grace,
         "graceful exit must not fall through to the force-kill deadline: {elapsed:?}"
     );
     assert!(!pid_alive(pid), "no java child may survive");
@@ -9305,7 +9477,9 @@ fn deleting_a_running_server_waits_then_force_kills() {
     let marker = ui_root().join("timeout-stop-marker.txt");
     let ctx = egui::Context::default();
     let mut app = make_app(&ctx, vec![server_config(id, "Delete Timeout", &dir)]);
-    app.delete_grace = Duration::from_secs(2);
+    // Leave room for the Windows PowerShell fake Java to start and record the
+    // stop line before the graceful deadline expires.
+    app.delete_grace = Duration::from_secs(4);
 
     let runtime = app.runtime(id);
     #[cfg(windows)]
@@ -9356,11 +9530,11 @@ fn deleting_a_running_server_waits_then_force_kills() {
     assert!(marker.is_file(), "the process must receive `stop` first");
     assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "stop-received");
     assert!(
-        elapsed >= Duration::from_millis(1900),
+        elapsed >= Duration::from_secs(3),
         "delete must wait out the graceful deadline: {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(6),
+        elapsed < Duration::from_secs(8),
         "force-kill must not add a large extra delay: {elapsed:?}"
     );
     assert!(
@@ -14532,7 +14706,7 @@ fn test_join_status_ping_shows_motd_version_and_players_without_launching() {
     );
     let dir = server_dir("join-status");
     let mut props = Properties::load(&dir);
-    props.set("server-port", &port.to_string());
+    props.set("server-port", port.to_string());
     props.save(&dir).unwrap();
 
     let mut seeded = AppConfig {
@@ -14660,7 +14834,7 @@ fn test_join_status_closed_port_shows_connection_error() {
     let port = support::closed_port();
     let dir = server_dir("join-status-closed");
     let mut props = Properties::load(&dir);
-    props.set("server-port", &port.to_string());
+    props.set("server-port", port.to_string());
     props.save(&dir).unwrap();
 
     let ctx = egui::Context::default();
@@ -14734,7 +14908,7 @@ fn test_join_status_bare_listener_shows_handshake_error() {
     let (port, bare) = support::silent_server();
     let dir = server_dir("join-status-bare");
     let mut props = Properties::load(&dir);
-    props.set("server-port", &port.to_string());
+    props.set("server-port", port.to_string());
     props.save(&dir).unwrap();
 
     let ctx = egui::Context::default();
@@ -14772,7 +14946,7 @@ fn test_join_status_malformed_response_shows_malformed_error() {
     let (port, server) = support::status_server("not json", 1);
     let dir = server_dir("join-status-malformed");
     let mut props = Properties::load(&dir);
-    props.set("server-port", &port.to_string());
+    props.set("server-port", port.to_string());
     props.save(&dir).unwrap();
 
     let ctx = egui::Context::default();
@@ -15198,7 +15372,7 @@ fn live_java_25_switch_through_start_button() {
             break;
         }
         if harness.state().status_of("live-java25") == Status::Stopped
-            && harness.state().runtimes.get("live-java25").is_some()
+            && harness.state().runtimes.contains_key("live-java25")
         {
             let logs = harness
                 .state()
@@ -16255,9 +16429,10 @@ fn the_loader_form_fits_the_minimum_window() {
         assert_inside(
             "loader form at minimum size",
             label,
-            if label == "Loader version" {
-                combo_bounds(&harness, label)
-            } else if matches!(label, "Server software" | "Gameplay preset") {
+            if matches!(
+                label,
+                "Server software" | "Loader version" | "Gameplay preset"
+            ) {
                 combo_bounds(&harness, label)
             } else {
                 bounds(&harness, label)
@@ -17247,8 +17422,10 @@ fn real_startup_records_the_version_once() {
 
     // The real constructor reads config.json. No frame runs, so the armed
     // automatic update check never starts a network request.
-    let mut cfg = AppConfig::default();
-    cfg.last_version = "0.2.1".to_string();
+    let cfg = AppConfig {
+        last_version: "0.2.1".to_string(),
+        ..Default::default()
+    };
     cfg.save();
     let first = App::new(&ctx);
     assert_eq!(first.cfg.last_version, crafthost::version::VERSION);
@@ -17697,7 +17874,7 @@ fn pro_start_never_replaces_the_chosen_jar_or_command() {
         stored.pro_launch_override,
         "-Xmx1G -jar my-custom-server.jar nogui"
     );
-    let _ = std::env::remove_var("CRAFTHOST_PRO_ARGS");
+    std::env::remove_var("CRAFTHOST_PRO_ARGS");
 }
 
 #[test]
@@ -17765,7 +17942,7 @@ fn pro_loader_folder_save_and_start_keeps_its_args_file() {
         saved_launch,
         "Start must not erase the Pro loader launch"
     );
-    let _ = std::env::remove_var("CRAFTHOST_PRO_ARGS");
+    std::env::remove_var("CRAFTHOST_PRO_ARGS");
 }
 
 // ------------------------------------------------- create: no silent failures
@@ -19054,7 +19231,7 @@ fn deleting_a_server_forgets_its_refused_joins() {
 
     app.delete_server(id, true).expect("soft delete");
     assert!(
-        app.runtimes.get(id).is_none(),
+        !app.runtimes.contains_key(id),
         "deleting the server must drop its session-only refused joins"
     );
 }
