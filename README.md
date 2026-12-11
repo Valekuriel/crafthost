@@ -761,7 +761,11 @@ Console
   replay an old join, or be mistaken for the reply to a command sent from the
   console.
 - Send any command to the server's stdin (with or without a leading `/`), plus
-  quick buttons for `list`, `save-all` and `time set day`.
+  quick buttons for `list`, `save-all` and `time set day`. The input and Send
+  stay visibly disabled and show the real state during Starting and Stopping,
+  and while the server is stopped or crashed. Only a Running server accepts a
+  command. Scrollback stays with each server and keeps the previous run's
+  output across a restart.
 
 Settings
 - Minecraft version picker (loads Mojang's list when opened) and server jar

@@ -9755,6 +9755,365 @@ fn a_timed_command_with_failed_stdin_records_the_failed_outcome() {
     );
 }
 
+/// Starts a real child that appends every stdin line to `marker` and stays
+/// alive until the test kills it.
+fn line_reading_child(marker: &Path) -> std::process::Child {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "while (($line = [Console]::In.ReadLine()) -ne $null) { Add-Content -Path $env:CRAFTHOST_COMMAND_MARKER -Value $line }",
+            ])
+            .env("CRAFTHOST_COMMAND_MARKER", marker)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .expect("fake java process")
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("sh")
+            .args([
+                "-c",
+                "while IFS= read -r line; do printf '%s\\n' \"$line\" >> \"$CRAFTHOST_COMMAND_MARKER\"; done",
+            ])
+            .env("CRAFTHOST_COMMAND_MARKER", marker)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("fake java process")
+    }
+}
+
+/// Waits for a real runtime start to exit and for one of its output lines.
+fn wait_for_real_output(runtime: &Runtime, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (stopped, seen) = {
+            let inner = runtime.shared.lock();
+            (
+                inner.status == Status::Stopped,
+                inner.logs.iter().any(|line| line.text.contains(needle)),
+            )
+        };
+        if stopped && seen {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a real start did not log {needle:?} and stop in time"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn console_sends_the_typed_command_to_a_real_child_stdin() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "console-child";
+    let dir = server_dir(id);
+    let marker = ui_root().join("console-child-marker.txt");
+    let _ = fs::remove_file(&marker);
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Console Child", &dir)]);
+
+    let mut child = line_reading_child(&marker);
+    let stdin = child.stdin.take().expect("fake java stdin");
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.child = Some(child);
+        inner.stdin = Some(Box::new(stdin));
+        drop(inner);
+        runtime.cache.status = Status::Running;
+    }
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label("Server is online. Commands are sent to its console.")
+            .is_some(),
+        "a running console must say that commands are delivered"
+    );
+    assert!(!harness.get_by_label("Live console").is_disabled());
+    assert!(!harness.get_by_label("Send").is_disabled());
+
+    harness.get_by_label("Live console").type_text("say hello");
+    harness.run_steps(2);
+    assert_eq!(harness.state().console_input, "say hello");
+
+    harness.get_by_label("Send").click();
+    harness.run_steps(2);
+    assert!(
+        console_text(&harness, id).contains("> say hello"),
+        "the sent command must be echoed into the scrollback:\n{}",
+        console_text(&harness, id)
+    );
+    assert!(
+        harness.state().console_input.is_empty(),
+        "the input must clear after the command is sent"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker.is_file() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        marker.is_file(),
+        "the real child process must receive the Send command"
+    );
+
+    // Enter must take the same path and write the exact text too.
+    harness.get_by_label("Live console").type_text("list");
+    harness.run_steps(2);
+    harness.press_key(egui::Key::Enter);
+    harness.run_steps(2);
+    assert!(
+        console_text(&harness, id).contains("> list"),
+        "an Enter command must be echoed into the scrollback:\n{}",
+        console_text(&harness, id)
+    );
+    assert!(harness.state().console_input.is_empty());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let count = fs::read_to_string(&marker)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        if count >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let lines = fs::read_to_string(&marker).unwrap_or_default();
+    assert_eq!(
+        lines.lines().collect::<Vec<_>>(),
+        vec!["say hello", "list"],
+        "the real child must read the exact Send and Enter commands"
+    );
+
+    let runtime = harness.state_mut().runtime(id);
+    let mut inner = runtime.shared.lock();
+    inner.stdin = None;
+    if let Some(mut child) = inner.child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    inner.status = Status::Stopped;
+}
+
+#[test]
+fn a_stopped_console_disables_input_and_writes_nothing() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "console-stopped";
+    let dir = server_dir(id);
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Stopped Console", &dir)]);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Stopped;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+        drop(inner);
+        runtime.cache.status = Status::Stopped;
+    }
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label("Server is stopped. Input is unavailable until you start it.")
+            .is_some(),
+        "a stopped console must say why input is unavailable"
+    );
+    assert!(harness.get_by_label("Live console").is_disabled());
+    assert!(harness.get_by_label("Send").is_disabled());
+
+    // A real click on the disabled field must not focus it, so typed text goes
+    // nowhere; a real click on Send must not submit.
+    let input_at = label_center(&harness, "Live console");
+    pointer_click(&mut harness, input_at, egui::PointerButton::Primary);
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::Text("save-all".to_string()));
+    harness.run_steps(2);
+    assert_eq!(harness.state().console_input, "");
+
+    harness.state_mut().console_input = "save-all".to_string();
+    let send_at = label_center(&harness, "Send");
+    pointer_click(&mut harness, send_at, egui::PointerButton::Primary);
+    harness.run_steps(2);
+    assert!(
+        sent.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+        "a stopped server must not receive console bytes"
+    );
+    assert_eq!(
+        harness.state().console_input,
+        "save-all",
+        "a disabled Send must not clear the field"
+    );
+}
+
+#[test]
+fn a_starting_or_stopping_console_stays_disabled() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "console-transition";
+    let dir = server_dir(id);
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Transition Console", &dir)]);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Starting;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+        drop(inner);
+        runtime.cache.status = Status::Starting;
+    }
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label("Server is starting. Input is unavailable until the console is ready.")
+            .is_some(),
+        "a starting console must say that input is not ready"
+    );
+    assert!(harness.get_by_label("Live console").is_disabled());
+    assert!(harness.get_by_label("Send").is_disabled());
+
+    let input_at = label_center(&harness, "Live console");
+    pointer_click(&mut harness, input_at, egui::PointerButton::Primary);
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::Text("save-all".to_string()));
+    harness.run_steps(2);
+    assert_eq!(harness.state().console_input, "");
+
+    {
+        let runtime = harness.state_mut().runtime(id);
+        runtime.shared.lock().status = Status::Stopping;
+        runtime.shared.bump();
+    }
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label("Server is stopping. Input is unavailable.")
+            .is_some(),
+        "a stopping console must say that input is unavailable"
+    );
+    assert!(harness.get_by_label("Send").is_disabled());
+
+    harness.state_mut().console_input = "save-all".to_string();
+    let send_at = label_center(&harness, "Send");
+    pointer_click(&mut harness, send_at, egui::PointerButton::Primary);
+    harness.run_steps(2);
+    assert!(
+        sent.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+        "a dying server must not receive console bytes"
+    );
+}
+
+#[test]
+fn console_scrollback_survives_a_real_restart_and_stays_per_server() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id_a = "console-history-a";
+    let id_b = "console-history-b";
+    let dir_a = server_dir(id_a);
+    let dir_b = server_dir(id_b);
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![
+            server_config(id_a, "History A", &dir_a),
+            server_config(id_b, "History B", &dir_b),
+        ],
+    );
+    app.selected = Some(id_a.to_string());
+    app.tab = Tab::Console;
+
+    let mut cfg = server_config(id_a, "History A", &dir_a);
+    cfg.pro_mode = true;
+    #[cfg(windows)]
+    let program = "cmd.exe";
+    #[cfg(not(windows))]
+    let program = "sh";
+    #[cfg(windows)]
+    let (first, second) = ("/c echo first-run", "/c echo second-run");
+    #[cfg(not(windows))]
+    let (first, second) = ("-c 'echo first-run'", "-c 'echo second-run'");
+
+    {
+        let runtime = app.runtime(id_a);
+        cfg.pro_launch_override = first.to_string();
+        runtime
+            .start(&cfg, program, None)
+            .expect("the first real run starts");
+        wait_for_real_output(runtime, "first-run");
+
+        cfg.pro_launch_override = second.to_string();
+        runtime
+            .start(&cfg, program, None)
+            .expect("the second real run starts");
+        wait_for_real_output(runtime, "second-run");
+    }
+    {
+        let runtime = app.runtime(id_b);
+        runtime.shared.push(LogKind::Info, "B only line");
+        runtime.shared.lock().status = Status::Running;
+        runtime.shared.bump();
+    }
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    let text = console_text(&harness, id_a);
+    assert!(
+        text.contains("first-run"),
+        "the first run is missing:\n{text}"
+    );
+    assert!(
+        text.contains("second-run"),
+        "the second run is missing:\n{text}"
+    );
+    assert!(!text.contains("B only line"));
+
+    harness.state_mut().selected = Some(id_b.to_string());
+    harness.run_steps(2);
+    let text = console_text(&harness, id_b);
+    assert!(text.contains("B only line"));
+    assert!(
+        !text.contains("first-run"),
+        "server B showed server A's console"
+    );
+
+    harness.state_mut().selected = Some(id_a.to_string());
+    harness.run_steps(2);
+    let text = console_text(&harness, id_a);
+    assert!(text.contains("first-run"), "the old run was lost on return");
+    assert!(text.contains("second-run"));
+    assert!(!text.contains("B only line"));
+}
+
 #[test]
 fn a_timed_command_reaches_a_real_child_process_stdin() {
     let _guard = serial();
@@ -9767,35 +10126,7 @@ fn a_timed_command_reaches_a_real_child_process_stdin() {
     let ctx = egui::Context::default();
     let mut app = make_app(&ctx, vec![server_config(id, "Scheduled Child", &dir)]);
 
-    #[cfg(windows)]
-    let mut child = {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "$line = [Console]::In.ReadLine(); Set-Content -Path $env:CRAFTHOST_COMMAND_MARKER -Value $line; Start-Sleep -Seconds 30",
-            ])
-            .env("CRAFTHOST_COMMAND_MARKER", &marker)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(0x0800_0000)
-            .spawn()
-            .expect("fake java process")
-    };
-    #[cfg(not(windows))]
-    let mut child = std::process::Command::new("sh")
-        .args([
-            "-c",
-            "IFS= read -r line; printf %s \"$line\" > \"$CRAFTHOST_COMMAND_MARKER\"; sleep 30",
-        ])
-        .env("CRAFTHOST_COMMAND_MARKER", &marker)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("fake java process");
+    let mut child = line_reading_child(&marker);
     let stdin = child.stdin.take().expect("fake java stdin");
     {
         let runtime = app.runtime(id);

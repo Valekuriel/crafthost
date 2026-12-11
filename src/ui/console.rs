@@ -69,6 +69,21 @@ impl App {
             })
             .inner;
 
+        // The tab input follows the runtime's real status. Only a Running
+        // server has a console that accepts typed commands.
+        let can_send = status == Status::Running;
+        let status_line = match status {
+            Status::Stopped => "Server is stopped. Input is unavailable until you start it.",
+            Status::Starting => {
+                "Server is starting. Input is unavailable until the console is ready."
+            }
+            Status::Running => "Server is online. Commands are sent to its console.",
+            Status::Stopping => "Server is stopping. Input is unavailable.",
+        };
+        ui.label(RichText::new(status_line).size(11.5).color(match status {
+            Status::Starting | Status::Stopping => theme::AMBER,
+            _ => theme::MUTED,
+        }));
         if let Some(note) = crashed_note {
             ui.label(
                 RichText::new(format!("Last run ended unexpectedly: {note}"))
@@ -97,8 +112,14 @@ impl App {
                         if logs.is_empty() {
                             ui.label(
                                 RichText::new(match status {
-                                    Status::Stopped => "Server is offline. Press “Start server” to launch it — output appears here.",
-                                    _ => "Waiting for output…",
+                                    Status::Stopped => {
+                                        "Server is stopped. Start it to see output here."
+                                    }
+                                    Status::Starting => {
+                                        "Server is starting. Output appears here as it attaches."
+                                    }
+                                    Status::Running => "Waiting for output…",
+                                    Status::Stopping => "Server is stopping…",
                                 })
                                 .size(12.5)
                                 .color(theme::MUTED),
@@ -108,7 +129,10 @@ impl App {
                             let color = line_color(line.kind);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(&line.text).monospace().size(12.0).color(color),
+                                    RichText::new(&line.text)
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(color),
                                 )
                                 .wrap(),
                             );
@@ -118,38 +142,52 @@ impl App {
 
         ui.add_space(8.0);
 
-        ui.horizontal(|ui| {
-            let input_width = (ui.available_width() - 120.0).max(160.0);
-            let input = ui
-                .add_sized(
-                    [input_width, 32.0],
-                    egui::TextEdit::singleline(&mut self.console_input)
-                        .hint_text("Command, e.g. say hello · list · op Notch")
-                        .font(egui::TextStyle::Monospace),
-                )
-                .labelled_by(console_label);
-            let entered = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let clicked = theme::primary_button(ui, "Send").clicked();
-            if (entered || clicked) && !self.console_input.trim().is_empty() {
-                send = Some(std::mem::take(&mut self.console_input));
-                input.request_focus();
-            }
-        });
+        let input_hint = match status {
+            Status::Stopped => "Start the server to send a command",
+            Status::Starting => "Waiting for the server to become ready",
+            Status::Running => "Command, e.g. say hello · list · op Notch",
+            Status::Stopping => "The server is stopping",
+        };
 
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Quick:").size(11.0).color(theme::MUTED));
-            for quick in ["list", "save-all", "time set day"] {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new(quick).size(11.0).color(theme::MUTED))
-                            .fill(Color32::TRANSPARENT)
-                            .corner_radius(5),
+        ui.add_enabled_ui(can_send, |ui| {
+            ui.horizontal(|ui| {
+                let input_width = (ui.available_width() - 120.0).max(160.0);
+                let input = ui
+                    .add_sized(
+                        [input_width, 32.0],
+                        egui::TextEdit::singleline(&mut self.console_input)
+                            .hint_text(input_hint)
+                            .font(egui::TextStyle::Monospace),
                     )
-                    .clicked()
-                {
-                    send = Some(quick.to_string());
+                    .labelled_by(console_label);
+                let entered =
+                    can_send && input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                // Render Send even when disabled; it must be visible and
+                // clearly unavailable, not absent. The outer enabled scope
+                // blocks its click, and `can_send` guards the action.
+                let clicked = theme::primary_button(ui, "Send").clicked();
+                if can_send && (entered || clicked) && !self.console_input.trim().is_empty() {
+                    send = Some(std::mem::take(&mut self.console_input));
+                    input.request_focus();
                 }
-            }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Quick:").size(11.0).color(theme::MUTED));
+                for quick in ["list", "save-all", "time set day"] {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(quick).size(11.0).color(theme::MUTED))
+                                .fill(Color32::TRANSPARENT)
+                                .corner_radius(5),
+                        )
+                        .clicked()
+                        && can_send
+                    {
+                        send = Some(quick.to_string());
+                    }
+                }
+            });
         });
 
         if clear {
@@ -161,7 +199,9 @@ impl App {
             self.load_console_history(id);
         }
         if let Some(command) = send {
-            self.send_command(id, &command);
+            if can_send {
+                self.send_command(id, &command);
+            }
         }
     }
 }
