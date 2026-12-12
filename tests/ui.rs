@@ -33,6 +33,7 @@ use crafthost::status::{ServerStatus, StatusErrorKind};
 use crafthost::test_join::CheckResult;
 use crafthost::theme;
 use crafthost::tunnel;
+#[cfg(windows)]
 use crafthost::update;
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
