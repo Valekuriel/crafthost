@@ -2447,7 +2447,7 @@ mod tests {
     }
 
     #[test]
-    fn dpapi_secret_roundtrips_and_never_contains_the_plaintext() {
+    fn saved_secret_roundtrips_and_is_protected_for_the_platform() {
         let root = std::env::temp_dir().join(format!(
             "crafthost-playit-secret-{}-{}",
             std::process::id(),
@@ -2458,12 +2458,23 @@ mod tests {
         let secret = "ab".repeat(32);
         save_secret(&paths, &secret).unwrap();
         let stored = fs::read(paths.secret_marker_path()).unwrap();
+        #[cfg(windows)]
         assert!(
             !stored
                 .windows(secret.len())
                 .any(|window| window == secret.as_bytes()),
             "DPAPI output must not contain the plaintext secret"
         );
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(stored, secret.as_bytes());
+            let mode = fs::metadata(paths.secret_marker_path())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "the secret must be owner-only");
+        }
         assert_eq!(
             load_secret(&paths).unwrap().as_deref(),
             Some(secret.as_str())

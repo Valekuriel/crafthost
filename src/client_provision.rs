@@ -1468,7 +1468,12 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let base = format!("http://{address}");
         let client_jar = zip_bytes(&[("Main.class", b"main")]);
-        let natives_jar = zip_bytes(&[("lwjgl.dll", b"native")]);
+        let native_file = if cfg!(windows) {
+            "lwjgl.dll"
+        } else {
+            "liblwjgl.so"
+        };
+        let natives_jar = zip_bytes(&[(native_file, b"native")]);
         let asset_index = br#"{"objects":{"icon.png":{"hash":"abcdef0123","size":5}}}"#.to_vec();
         let version_json = format!(
             r#"{{
@@ -1525,11 +1530,17 @@ mod tests {
             .contains(&"org/example/lib/1.0/lib-1.0.jar".to_string()));
         assert!(!provisioned.classpath.contains(&"not/used.jar".to_string()));
         assert!(dir.join("client.jar").is_file());
+        let native_platform = if cfg!(windows) { "windows" } else { "linux" };
         assert!(dir
-            .join("org/example/lwjgl/1.0/lwjgl-1.0-natives-windows.jar")
+            .join(format!(
+                "org/example/lwjgl/1.0/lwjgl-1.0-natives-{native_platform}.jar"
+            ))
             .is_file());
         assert!(dir.join("assets/objects/ab/abcdef0123").is_file());
-        assert_eq!(fs::read(dir.join("natives/lwjgl.dll")).unwrap(), b"native");
+        assert_eq!(
+            fs::read(dir.join("natives").join(native_file)).unwrap(),
+            b"native"
+        );
         assert!(is_ready(&root, version));
 
         // Delete only the asset object, then run again. The client jar, library

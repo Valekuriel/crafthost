@@ -812,6 +812,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall\Empty
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
     #[test]
     fn every_source_contributes_without_guessing() {
         let root = temp_root("sources");

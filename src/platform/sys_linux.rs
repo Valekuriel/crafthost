@@ -108,7 +108,15 @@ pub fn system_ram() -> Option<(u64, u64)> {
 }
 
 pub fn free_disk(dir: &Path) -> Option<u64> {
-    let path = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // XDG_DATA_HOME or ~/.local/share can be absent before the first run.
+    // statvfs needs an existing path, so use the nearest existing parent.
+    let mut existing = dir.to_path_buf();
+    while !existing.exists() {
+        if !existing.pop() {
+            return None;
+        }
+    }
+    let path = CString::new(existing.as_os_str().as_bytes()).ok()?;
     let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
     let result = unsafe { libc::statvfs(path.as_ptr(), &mut stats) };
     if result != 0 {
