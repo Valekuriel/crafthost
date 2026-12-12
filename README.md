@@ -27,47 +27,18 @@ attached for logs.
 `target/release` binary, and a rebuild is not byte-identical to the recorded
 release artifact.
 
-What's new in 0.2.0
+What's new in 0.2.4
 -------------------
 
-- **All 14 server types** are available from the New Server dialog: Vanilla,
-  Paper, Spigot, Bukkit, Purpur, Pufferfish, Leaf, Folia, Fabric, Quilt, Forge,
-  NeoForge, Velocity and BungeeCord. The server and loader pickers are fed by
-  those sources' live catalogs (Mojang, PaperMC, BuildTools, Purpur, Pufferfish
-  and the loader metadata), and a version is offered only when that source
-  publishes a build Crafthost can install. Spigot and Bukkit creation uses the
-  official BuildTools, so it needs Git and a compatible JDK; Velocity and
-  BungeeCord use Crafthost's maintained proxy release lists. The *Show snapshots and
-  pre-releases (experimental)* toggle appears only for Vanilla and Paper, the
-  sources that actually publish experimental server builds; the other sources
-  stay on their stable lists.
-- **playit.gg is the default tunnel for new servers.** Minecraft Java uses
-  playit's free `minecraft-java` tunnel, giving a hostname such as
-  `quiet-forest.joinmc.link` with no required port. Raw TCP and raw UDP are
-  explicit opt-ins, may require playit Premium, and Crafthost shows playit's own
-  refusal instead of pretending they are free. A Java server with Geyser can add
-  the separate UDP Bedrock companion while keeping its Java address primary.
-  The first use still needs a real playit.gg account claim.
-- **Pinggy remains the quick tunnel** through the system OpenSSH client. It
-  needs no account, lasts about an hour per free session, and Crafthost warns
-  before expiry and reconnects with the new address.
-- **The spurious firewall prompt from port checks is gone.** The busy-port
-  check now reads Windows' TCP listener table in-process instead of launching a
-  throwaway helper executable. Allowing Java through Windows Firewall remains a
-  deliberate one-time UAC action. *Delete server and files* is a real permanent
-  deletion: it stops the server, closes its tunnels, removes its recorded Java
-  firewall rules, server folder, backups, schedules and config entry.
-- **Per-server Java runtimes:** when Crafthost installs Java, it places a
-  verified runtime in that server's `<server>/.crafthost-java/`, reused only
-  after a hash-verified copy from another Crafthost server or the shared
-  download cache. Crafthost does not install or launch a system-wide Java and
-  does not search `JAVA_HOME`, `PATH`, Program Files or the registry.
-- **In-app updater:** Crafthost checks the release manifest on the Crafthost
-  site, verifies the download's size and SHA-256, stages it, and replaces the
-  executable through an atomic helper swap after the old process exits. It
-  names any running servers and asks before restarting them; *Update on exit*
-  waits for a normal stop. The site endpoint must be published before a release
-  can actually be offered.
+- Pro mode in the server settings is its own section now and no longer sits
+  between the Java settings and the action buttons.
+- The top bar keeps the same height and even spacing on every tab again.
+- The Players tab shows each player's real Minecraft head, with cached faces and
+  a fallback to initials.
+- Scroll bars match the app style instead of the default bright ones.
+
+Java runtime
+------------
 
 Java is **not** bundled, and Crafthost never loads, launches or recommends a
 system-wide Java. `JAVA_HOME`, `PATH`, Program Files and the registry are not
