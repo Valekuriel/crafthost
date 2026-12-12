@@ -69,6 +69,25 @@ jobs:
       - name: Build the Linux x64 release binary
         run: cargo build --release
 
+      - name: Smoke-start the real Linux app
+        env:
+          CRAFTHOST_DATA_DIR: /tmp/crafthost-smoke-data
+        run: |
+          ./target/release/crafthost --version
+          set +e
+          xvfb-run -a timeout 12 ./target/release/crafthost > /tmp/crafthost-start.log 2>&1
+          status=$?
+          set -e
+          cat /tmp/crafthost-start.log
+          if [ "$status" -ne 124 ]; then
+            echo "Crafthost did not stay running (exit $status)."
+            exit 1
+          fi
+          if grep -q "panicked" /tmp/crafthost-start.log; then
+            echo "Crafthost panicked during startup."
+            exit 1
+          fi
+
       - name: Stage the workflow artifact
         run: |
           mkdir -p dist

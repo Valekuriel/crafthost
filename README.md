@@ -54,8 +54,9 @@ Linux differences:
   under the owner's X11 or Wayland desktop.
 
 The GitHub Linux workflow builds and tests on `ubuntu-latest`. It runs the same
-format, clippy, library-test and headless UI-test commands, then uploads the
-Linux x64 binary as a workflow artifact. It does not publish a release.
+format, clippy, library-test and headless UI-test commands, smoke-starts the
+release binary under Xvfb, then uploads the Linux x64 binary as a workflow
+artifact. It does not publish a release.
 
 `verify-release.sh` checks a release build made in this workspace against
 `RELEASE-0.2.0.txt`. It is not a fresh-clone check: a clone has no built
