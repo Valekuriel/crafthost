@@ -11,15 +11,19 @@ fn main() {
     // parent console before any output, so --version and CLI errors are seen
     // in cmd and PowerShell.
     #[cfg(windows)]
-    if !args.is_empty() {
-        attach_parent_console();
-    }
+    let console_cp = if !args.is_empty() {
+        attach_parent_console()
+    } else {
+        None
+    };
 
     // An explicit version query must not open a window or touch server state.
     if args.first().and_then(|arg| arg.to_str()) == Some("--version")
         || args.first().and_then(|arg| arg.to_str()) == Some("-V")
     {
         println!("{}", crafthost::version::version_line());
+        #[cfg(windows)]
+        restore_console_cp(console_cp);
         return;
     }
 
@@ -28,13 +32,20 @@ fn main() {
     if let Some(result) = crafthost::update::run_helper_from_args(args.iter().cloned()) {
         if let Err(error) = result {
             eprintln!("Crafthost update helper failed: {error}");
+            #[cfg(windows)]
+            restore_console_cp(console_cp);
             std::process::exit(1);
         }
+        #[cfg(windows)]
+        restore_console_cp(console_cp);
         return;
     }
 
     if !args.is_empty() {
-        std::process::exit(crafthost::cli::run(&args));
+        let code = crafthost::cli::run(&args);
+        #[cfg(windows)]
+        restore_console_cp(console_cp);
+        std::process::exit(code);
     }
 
     // On a Linux box without a display the window cannot start. In an
@@ -65,20 +76,37 @@ fn main() {
 /// from cmd or PowerShell, attach to that parent console so `crafthost list`
 /// prints there. A double click has no arguments and never reaches this path.
 #[cfg(windows)]
-fn attach_parent_console() {
+fn attach_parent_console() -> Option<u32> {
     use windows_sys::Win32::System::Console::{
-        AttachConsole, GetConsoleMode, GetConsoleWindow, GetStdHandle, SetConsoleMode,
-        ATTACH_PARENT_PROCESS, ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_OUTPUT_HANDLE,
+        AttachConsole, GetConsoleMode, GetConsoleOutputCP, GetConsoleWindow, GetStdHandle,
+        SetConsoleMode, SetConsoleOutputCP, ATTACH_PARENT_PROCESS,
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_OUTPUT_HANDLE,
     };
 
     unsafe {
         if GetConsoleWindow().is_null() && AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
-            return;
+            return None;
         }
         let output = GetStdHandle(STD_OUTPUT_HANDLE);
         let mut mode = 0u32;
         if GetConsoleMode(output, &mut mode) != 0 {
             let _ = SetConsoleMode(output, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        }
+        let old = GetConsoleOutputCP();
+        if old != 0 {
+            let _ = SetConsoleOutputCP(65001);
+            Some(old)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn restore_console_cp(old: Option<u32>) {
+    if let Some(old) = old {
+        unsafe {
+            let _ = windows_sys::Win32::System::Console::SetConsoleOutputCP(old);
         }
     }
 }

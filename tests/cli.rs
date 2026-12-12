@@ -135,6 +135,20 @@ fn list_and_status_read_a_scratch_data_folder_and_match_names_without_case() {
 }
 
 #[test]
+fn server_names_match_unicode_case_too() {
+    let scratch = Scratch::new();
+    let server = server("Älpha", &scratch.0.join("servers").join("alpha"), 25567);
+    let config = AppConfig {
+        servers: vec![server],
+        ..Default::default()
+    };
+
+    let (code, out, err) = run(&["status", "äLPHA"], config);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Name: Älpha"), "{out}");
+}
+
+#[test]
 fn logs_print_the_latest_log_from_the_temp_folder() {
     let scratch = Scratch::new();
     let alpha = server("Alpha", &scratch.0.join("servers").join("alpha"), 25566);

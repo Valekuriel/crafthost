@@ -516,11 +516,15 @@ fn headless_app(config: AppConfig) -> App {
     App::with_config(&egui::Context::default(), config)
 }
 
+fn same_server_name(left: &str, right: &str) -> bool {
+    left.trim().to_lowercase() == right.trim().to_lowercase()
+}
+
 fn resolve_server(config: &AppConfig, name: &str) -> Result<String, Failure> {
     let matches: Vec<&ServerConfig> = config
         .servers
         .iter()
-        .filter(|server| server.name.eq_ignore_ascii_case(name.trim()))
+        .filter(|server| same_server_name(&server.name, name))
         .collect();
     match matches.as_slice() {
         [] => Err(Failure::hint(
@@ -942,7 +946,7 @@ fn create_server(
         .cfg
         .servers
         .iter()
-        .any(|server| server.name.eq_ignore_ascii_case(&options.name))
+        .any(|server| same_server_name(&server.name, &options.name))
     {
         return Err(Failure::hint(
             format!("a server is already named {}.", options.name),
@@ -1319,7 +1323,7 @@ fn path_equal(left: &str, right: &str) -> bool {
             .trim()
             .trim_matches('"')
             .trim_end_matches(['\\', '/'])
-            .to_ascii_lowercase()
+            .to_lowercase()
     };
     clean(left) == clean(right)
 }
@@ -1423,7 +1427,42 @@ fn write_user_path(value: &str) -> Result<(), Failure> {
     if status != ERROR_SUCCESS && !(value.is_empty() && status == ERROR_FILE_NOT_FOUND) {
         return Err(registry_error("update the user PATH", status));
     }
+    broadcast_environment_change();
     Ok(())
+}
+
+#[cfg(windows)]
+fn broadcast_environment_change() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    };
+
+    const ENVIRONMENT: [u16; 12] = [
+        b'E' as u16,
+        b'n' as u16,
+        b'v' as u16,
+        b'i' as u16,
+        b'r' as u16,
+        b'o' as u16,
+        b'n' as u16,
+        b'm' as u16,
+        b'e' as u16,
+        b'n' as u16,
+        b't' as u16,
+        0,
+    ];
+    let mut result = 0usize;
+    unsafe {
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            ENVIRONMENT.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            5000,
+            &mut result,
+        );
+    }
 }
 
 #[cfg(windows)]
