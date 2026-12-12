@@ -27,12 +27,12 @@ attached for logs.
 `target/release` binary, and a rebuild is not byte-identical to the recorded
 release artifact.
 
-What's new in 0.2.5
+What's new in 0.2.6
 -------------------
 
-- Running servers keep running when Crafthost closes, updates or crashes, and the app reattaches to them with their console after a restart; a server that died meanwhile is shown as stopped unexpectedly with its last log lines.
-- "Import existing folder" also takes a Minecraft world: a world folder, a whole `saves` folder or a `.zip`, and builds a ready server from it with `level-name` set, the world copied and never moved, and a name collision resolved by renaming.
-- Crafthost finds installed Minecraft clients (Lunar, Dawn, OneClient, NoRisk, Badlion) by itself and offers them in Test Join, with direct server join where the client supports it and an honest "opens the client only" where it does not; a client can be switched off with one click.
+- The Mods & Plugins tab is now a three-column Modrinth browser: server-type categories, live game-version, loader and category filters, endless scrolling, the closest matching build and resource packs served with their real SHA-1.
+- playit.gg states are separate and the dashboard button is one click away; the same tunnel and last address survive Stop. The Players tab asks the server for a real count, and Import Minecraft world lists worlds from the real save folders with source and version.
+- Import and version migration warn when the world is newer than the server. Terms and Privacy stay accepted until their text changes.
 
 Java runtime
 ------------

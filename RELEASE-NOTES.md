@@ -4,6 +4,47 @@ These are the release bodies for the Windows builds already published on the
 Crafthost website. The attached binaries are those published artifacts. The
 repository source is the current source tree.
 
+## v0.2.6 — 12 December 2026
+
+- **Mods & Plugins.** The tab is now a three-column Modrinth browser:
+  server-type categories on the left, a dense result grid in the middle and
+  live game-version, loader and category filters on the right. Search updates
+  as you type, results keep loading as you scroll, and a project page loads
+  every published version. When the server's exact game version is missing,
+  the page names the closest older or newer build and the difference. A
+  resource pack can be served to players with its public URL and real SHA-1
+  written to `server.properties`.
+- **playit.gg states.** Crafthost now separates no account, linked but email
+  not verified, linked with no tunnel, and tunnel present. The hint says what
+  is missing and offers **Open playit dashboard** for the next step. This is a
+  warning only; it never blocks server start.
+- **The tunnel survives Stop.** Crafthost keeps the same playit.gg tunnel and
+  its local agent state, reuses the tunnel on the next start, and only stops
+  the agent process. The last public address stays visible, greyed out, while
+  the server is stopped.
+- **A real player list.** The Players tab asks the server with a Minecraft
+  Server List Ping for the online count and reads names from the server's own
+  `list` output. A reattached server no longer looks empty. When the count is
+  unknown, the app says so instead of "nobody connected".
+- **Import shows the worlds.** **Import Minecraft world** lists worlds found
+  in the real save folders for the Minecraft launcher, OneClient, NoRisk,
+  Lunar Client, Dawn and other `.minecraft` folders. Each row shows the
+  `level.dat` name, source, world version, size and last changed date, newest
+  first. Click a row to import; manual folder and ZIP picks remain.
+- **World version check.** Import and version migration read the world version
+  from `level.dat` and compare it with the server version. When the server is
+  older, a clear warning says newer chunks are dropped and regenerated, and
+  names the safe path: run the server on the world's own version and keep the
+  original world untouched.
+- **Terms and Privacy stay accepted.** Crafthost stores a hash of each accepted
+  document and opens a window only when that document's text changes. **What's
+  new** still opens once per version.
+
+Asset: `crafthost-0.2.6-windows-x64.exe`
+
+- Size: 14,508,032 bytes
+- SHA-256: `94bf5531be63f02ee9a0baf80632862e55929f3020675f61ea0fda829fc8849b`
+
 ## v0.2.5 — 12 December 2026
 
 - Running servers keep running when Crafthost closes, updates or crashes, and the app reattaches to them with their console after a restart; a server that died meanwhile is shown as stopped unexpectedly with its last log lines.
