@@ -1,8 +1,8 @@
-//! Shared test support for the Minecraft Server List Ping tests.
-//!
-//! This file is included by the `src/status.rs` unit tests and by
-//! `tests/ui.rs`. It deliberately performs the same handshake assertions in
-//! both places, so a protocol regression cannot pass through one test path.
+// Shared test support for the Minecraft Server List Ping tests.
+//
+// This file is included by the `src/status.rs` unit tests and by
+// `tests/ui.rs`. It deliberately performs the same handshake assertions in
+// both places, so a protocol regression cannot pass through one test path.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};

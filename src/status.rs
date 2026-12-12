@@ -383,8 +383,11 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
-    #[path = "../../../tests/support/mod.rs"]
-    mod support;
+    mod support {
+        // Shared with tests/ui.rs. include! resolves from this source file, so
+        // rustfmt does not need to resolve a module path outside src/.
+        include!("../tests/support/mod.rs");
+    }
 
     #[test]
     fn reads_motd_version_and_players_from_a_status_response() {

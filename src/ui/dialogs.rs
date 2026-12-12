@@ -235,9 +235,13 @@ impl App {
                 ui.set_width(480.0);
                 ui.label(RichText::new("Playit.gg invite relay").size(18.0).strong());
                 ui.label(
-                    RichText::new(
-                        "One claim per Windows user. Crafthost asks playit.gg for a code, opens the claim page, waits for your approval, then stores the agent secret with Windows DPAPI. You never edit a config file.",
-                    )
+                    RichText::new(format!(
+                        "One claim per {}. Crafthost asks playit.gg for a code, opens the claim page, \
+                         waits for your approval, then stores the agent secret with {}. You never edit \
+                         a config file.",
+                        crate::platform::account_user(),
+                        crate::platform::secret_storage_label()
+                    ))
                     .size(10.5)
                     .color(theme::MUTED),
                 );
@@ -879,9 +883,11 @@ impl App {
                             crate::model::TunnelProvider::Playit => {
                                 if !playit_linked {
                                     ui.label(
-                                        RichText::new(
-                                            "playit.gg is not linked yet. Setup opens a claim page once for this Windows user; there is no config file to edit.",
-                                        )
+                                        RichText::new(format!(
+                                            "playit.gg is not linked yet. Setup opens a claim page once \
+                                             for {}; there is no config file to edit.",
+                                            crate::platform::account_scope()
+                                        ))
                                         .size(9.8)
                                         .color(theme::AMBER),
                                     );
@@ -890,9 +896,11 @@ impl App {
                                     }
                                 } else if !playit_installed {
                                     ui.label(
-                                        RichText::new(
-                                            "The playit.gg agent is missing. Re-run setup to reinstall the official agent for this Windows user.",
-                                        )
+                                        RichText::new(format!(
+                                            "The playit.gg agent is missing. Re-run setup to reinstall \
+                                             the official agent for {}.",
+                                            crate::platform::account_scope()
+                                        ))
                                         .size(9.8)
                                         .color(theme::AMBER),
                                     );
@@ -1262,7 +1270,7 @@ impl App {
                             .size(10.0)
                             .color(theme::MUTED),
                     );
-                    if cfg!(windows) {
+                    if crate::platform::automatic_firewall_supported() {
                         if firewall_java.is_some() {
                             if theme::ghost_button(ui, "Allow Java through Windows Firewall").clicked()
                             {
@@ -1279,11 +1287,9 @@ impl App {
                         }
                     } else {
                         ui.label(
-                            RichText::new(
-                                "Automatic firewall rules are Windows-only here; allow Java in your system firewall on macOS/Linux if needed.",
-                            )
-                            .size(10.0)
-                            .color(theme::MUTED),
+                            RichText::new(crate::platform::firewall_hint(port))
+                                .size(10.0)
+                                .color(theme::MUTED),
                         );
                     }
                 }, None::<fn(&mut egui::Ui, ())>);
@@ -1409,6 +1415,16 @@ impl App {
                                 RichText::new(format!("Could not scan installed clients: {error}"))
                                     .size(10.5)
                                     .color(theme::RED),
+                            );
+                        } else if cfg!(target_os = "linux") {
+                            ui.label(
+                                RichText::new(
+                                    "Automatic detection of these launchers is not available on \
+                                     Linux. Use Prism Launcher or MultiMC below, or set your own \
+                                     client command.",
+                                )
+                                .size(10.5)
+                                .color(theme::MUTED),
                             );
                         } else {
                             ui.label(
@@ -3468,9 +3484,12 @@ impl App {
                             let mut raw_udp = self.new.invite_playit_tunnel
                                 == crate::model::PlayitTunnel::RawUdp;
                             ui.label(
-                                RichText::new(
-                                    "playit.gg keeps a stable hostname while this server runs. Linking is a one-time browser claim; the app stores the result securely for your Windows user.",
-                                )
+                                RichText::new(format!(
+                                    "playit.gg keeps a stable hostname while this server runs. Linking \
+                                     is a one-time browser claim; the app stores the result securely for \
+                                     your {}.",
+                                    crate::platform::account_user()
+                                ))
                                 .size(9.8)
                                 .color(theme::MUTED),
                             );
@@ -4297,11 +4316,16 @@ impl App {
                     .color(theme::MUTED),
                 );
                 ui.label(
-                    RichText::new(
+                    RichText::new(format!(
                         "If an older Crafthost install stored backups for this server outside the \
                          folder, that backup folder is deleted too. Scheduled tasks and job records \
-                         are removed. Windows may ask for administrator approval for the firewall rule.",
-                    )
+                         are removed.{}",
+                        if crate::platform::automatic_firewall_supported() {
+                            " Windows may ask for administrator approval for the firewall rule."
+                        } else {
+                            ""
+                        }
+                    ))
                     .size(11.5)
                     .color(theme::MUTED),
                 );

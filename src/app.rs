@@ -1970,6 +1970,10 @@ impl App {
     /// Manual checks always run, even for a skipped version. Auto checks run at
     /// most once per launch and only after the app is constructed.
     pub fn check_for_updates(&mut self, manual: bool) {
+        if !crate::platform::app_updates_supported() {
+            self.update.auto_check_pending = false;
+            return;
+        }
         if self.update.check.running() {
             return;
         }

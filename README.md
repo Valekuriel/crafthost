@@ -15,12 +15,47 @@ code; you may not reuse, modify, redistribute, re-license or sell it. See
 Build & run
 -----------
 
+Windows:
+
     cargo build --release
     ./target/release/crafthost.exe
     ./target/release/crafthost.exe --version
 
-Debug builds also work (`cargo build && cargo run`); they keep a console window
-attached for logs.
+Linux x64:
+
+    cargo build --release
+    ./target/release/crafthost
+    ./target/release/crafthost --version
+
+On Ubuntu, install the native libraries listed in
+`.github/workflows/linux.yml`. Debug builds also work (`cargo build && cargo
+run`); on Windows they keep a console window attached for logs.
+
+Linux support
+--------------
+
+Crafthost uses one code base for Windows and Linux. The Linux x64 port covers
+creating a server, starting and stopping it, the console, the file editor and
+backup restore. Java is downloaded from Adoptium as the Linux Temurin JDK into
+the same per-server `.crafthost-java` layout. The app data folder follows XDG:
+`$XDG_DATA_HOME/crafthost`, normally `~/.local/share/crafthost`.
+
+Linux differences:
+
+- Firewall rules are never changed. Test join shows the server's TCP port and
+  asks the owner to allow it in the system firewall.
+- playit.gg uses the vendor's Linux agent (`playit-linux-amd64`). Its account
+  secret is stored in a private 0600 file instead of Windows DPAPI.
+- The in-app updater is Windows-only for now. Linux builds must be replaced
+  from the download page; the Linux build does not offer a Windows executable.
+- Automatic detection of Lunar, Dawn, OneClient, NoRisk and Badlion is
+  Windows-only. Prism Launcher and MultiMC detection works on Linux.
+- Crafthost keeps its own title bar on both systems. Test the window controls
+  under the owner's X11 or Wayland desktop.
+
+The GitHub Linux workflow builds and tests on `ubuntu-latest`. It runs the same
+format, clippy, library-test and headless UI-test commands, then uploads the
+Linux x64 binary as a workflow artifact. It does not publish a release.
 
 `verify-release.sh` checks a release build made in this workspace against
 `RELEASE-0.2.0.txt`. It is not a fresh-clone check: a clone has no built
@@ -42,9 +77,10 @@ Java is **not** bundled, and Crafthost never loads, launches or recommends a
 system-wide Java. `JAVA_HOME`, `PATH`, Program Files and the registry are not
 searched. When Crafthost installs Java for a server, it places a verified
 runtime **inside that server's folder**, at `<server>/.crafthost-java/`, and
-Start launches the absolute java executable inside that folder (usually `<server>/.crafthost-java/bin/java.exe`, or the
-nested JDK root's `bin/java.exe`) with `std::process::Command`; there is no
-shell command string.
+Start launches the absolute java executable inside that folder (usually
+`<server>/.crafthost-java/bin/java.exe` on Windows or
+`<server>/.crafthost-java/bin/java` on Linux, or the nested JDK root's `bin/`
+executable) with `std::process::Command`; there is no shell command string.
 
 The one download per Java major goes through the official [Adoptium API](https://api.adoptium.net/v3)
 as a Temurin **JDK** (`image_type=jdk`) for the host OS/architecture. Crafthost
@@ -65,8 +101,8 @@ order:
    is hashed again and compared before use; reuse saves the download, and each
    server keeps its own independently removable copy;
 3. the one shared download cache at `%APPDATA%\Crafthost\java\temurin-<major>\`
-   (the app-data equivalent on other platforms), copied into the target server
-   and verified the same way;
+   on Windows or `$XDG_DATA_HOME/crafthost/java/temurin-<major>/` on Linux,
+   copied into the target server and verified the same way;
 4. only if none of those exists, an Adoptium download of that major into the
    shared cache, followed immediately by a verified copy into the server.
 
@@ -116,6 +152,9 @@ The app version comes from `Cargo.toml`; there is no hard-coded
 settings → Updates → Check for updates** always performs a manual check. The
 **Crafthost settings** button in the top bar opens it, with or without a
 server selected.
+The in-app updater is Windows-only for now. The Linux build shows a clear
+notice in Crafthost settings and never downloads or swaps a Windows executable.
+
 The check uses the Crafthost site's release manifest at
 `https://crafthost-ra09ml.freebuff.site/updates.json` with a short timeout and a
 16 KiB response cap. The live endpoint serves the published release, and the
@@ -878,7 +917,8 @@ Where things live
 
 - Server folders: wherever you put them (default suggestion:
   `Documents/Crafthost servers/<name>`).
-- Panel state: `%APPDATA%\Crafthost\config.json` (`~/.local/share/Crafthost` or
+- Panel state: `%APPDATA%\Crafthost\config.json` (`$XDG_DATA_HOME/crafthost`
+  or
   `~/Library/Application Support/Crafthost` elsewhere).
 - Provisioned Java: `%APPDATA%\Crafthost\java\`.
 - playit.gg: Crafthost downloads, SHA-256-checks and runs its own
@@ -1102,9 +1142,11 @@ both structure and pixels:
 
 Each render is saved twice:
 
-- `tests/ui_snapshots/<name>.png` — baseline PNGs, diffed on every run (fails
-  above 0.5% changed pixels or a mean error of 2/255). A missing baseline fails
-  the run; keep these files in version control.
+- `tests/ui_snapshots/<name>.png` — baseline PNGs, diffed on every run on
+  Windows (fails above 0.5% changed pixels or a mean error of 2/255). A missing
+  baseline fails the run; keep these files in version control. Linux still runs
+  every UI interaction and layout check, but skips the Windows-rendered pixel
+  diff unless `CRAFTHOST_COMPARE_SNAPSHOTS=1` is set.
 - `target/ui-snapshots/<name>.png` — the latest render, for eyeballing.
 
 After an intentional layout change, delete the affected PNGs and run

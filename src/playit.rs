@@ -2,9 +2,10 @@
 //!
 //! The agent is playit's own program. Crafthost downloads the official release,
 //! verifies the SHA-256 GitHub publishes for that asset, starts it as a child,
-//! and talks to the Agent-Key API for addresses. The account secret is kept
-//! with Windows DPAPI; the agent only ever receives a short-lived, user-scoped
-//! secret file whose path (never the secret) is on its command line.
+//! and talks to the Agent-Key API for addresses. Windows protects the account
+//! secret with DPAPI; Linux stores it in a 0600 file. The agent only ever
+//! receives a short-lived, user-scoped secret file whose path (never the
+//! secret) is on its command line.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -55,15 +56,11 @@ impl Paths {
     }
 
     pub fn agent_path(&self) -> PathBuf {
-        self.root.join(if cfg!(windows) {
-            "playitd.exe"
-        } else {
-            "playitd"
-        })
+        self.root.join(crate::platform::playit::agent_file_name())
     }
 
     fn secret_marker_path(&self) -> PathBuf {
-        self.root.join("secret.dpapi")
+        self.root.join(crate::platform::playit::secret_file_name())
     }
 
     fn version_path(&self) -> PathBuf {
@@ -378,7 +375,10 @@ impl Playit {
                     Ok(_) => {
                         slot.phase = ClaimPhase::Linked;
                         slot.percent = 1.0;
-                        slot.note = "playit.gg is linked for this Windows user.".to_string();
+                        slot.note = format!(
+                            "playit.gg is linked for {}.",
+                            crate::platform::account_scope()
+                        );
                     }
                     Err(error) => {
                         slot.phase = ClaimPhase::Error;
@@ -419,7 +419,10 @@ impl Playit {
                 if let Ok(mut progress) = self.setup.progress.lock() {
                     progress.phase = ClaimPhase::Linked;
                     progress.percent = 1.0;
-                    progress.note = "playit.gg is linked for this Windows user.".to_string();
+                    progress.note = format!(
+                        "playit.gg is linked for {}.",
+                        crate::platform::account_scope()
+                    );
                 }
                 Some(Ok(()))
             }
@@ -564,12 +567,24 @@ impl Agent {
             std::process::id(),
             random_claim_code()
         ));
+        #[cfg(target_os = "linux")]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&secret_path)
+                .map_err(|error| format!("could not prepare the playit agent secret: {error}"))?
+        };
+        #[cfg(not(target_os = "linux"))]
         let mut file = fs::File::create(&secret_path)
             .map_err(|error| format!("could not prepare the playit agent secret: {error}"))?;
-        // The agent's own format. The file lives under %APPDATA%\Crafthost,
-        // which is protected by the user's profile ACL (not world-readable),
-        // and is removed after a short grace period, on drop, or on the next
-        // start if the process crashed during the handoff.
+        // The agent's own format. The file lives in the per-user app data
+        // folder (Windows profile ACL or Linux 0600 secret), and is removed
+        // after a short grace period, on drop, or on the next start if the
+        // process crashed during the handoff.
         if let Err(error) = writeln!(file, "secret_key = \"{}\"", secret) {
             let _ = fs::remove_file(&secret_path);
             return Err(format!(
@@ -583,7 +598,7 @@ impl Agent {
             ));
         }
         drop(file);
-        let socket = agent_socket(std::process::id());
+        let socket = crate::platform::playit::agent_socket(&paths.root, std::process::id());
         let mut command = Command::new(&agent_path);
         command
             .arg("--secret-path")
@@ -697,14 +712,6 @@ impl Drop for Agent {
     fn drop(&mut self) {
         self.stop();
     }
-}
-
-/// `@name` is interprocess's namespaced form on Windows (it becomes a private
-/// named pipe). Passing a literal `\\.\pipe\...` here makes playitd 2.1's
-/// filesystem parser reject it with "not a named pipe path", so keep the
-/// namespaced form.
-fn agent_socket(pid: u32) -> String {
-    format!("@crafthost-playit-{pid}")
 }
 
 /// A crash during the three-second handoff window must not leave a plaintext
@@ -1338,7 +1345,11 @@ fn install_agent(
         .body_mut()
         .read_json()
         .map_err(|error| format!("unexpected playit.gg release metadata: {error}"))?;
-    let wanted = platform_asset();
+    let wanted = crate::platform::playit::asset_name().ok_or_else(|| {
+        "playit.gg is not supported on this system. The feature is hidden because the vendor has \
+         no agent build for this platform."
+            .to_string()
+    })?;
     let asset = release
         .assets
         .iter()
@@ -1425,35 +1436,6 @@ fn install_agent(
         format!("playit.gg agent {} installed", release.tag_name),
     );
     Ok(release.tag_name)
-}
-
-fn platform_asset() -> &'static str {
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    {
-        "playitd-windows-x86_64.exe"
-    }
-    #[cfg(all(windows, target_arch = "x86"))]
-    {
-        "playitd-windows-x86.exe"
-    }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        "playit-linux-amd64"
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        "playit-linux-aarch64"
-    }
-    #[cfg(not(any(
-        all(windows, any(target_arch = "x86_64", target_arch = "x86")),
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )
-    )))]
-    {
-        "playit-unsupported-platform"
-    }
 }
 
 /// Download/verify/install the agent (if needed), then run the one-time claim,
@@ -1573,7 +1555,10 @@ fn prepare_and_link(
                     ClaimPhase::Linked,
                     Some(&code),
                     1.0,
-                    "playit.gg is linked for this Windows user.",
+                    format!(
+                        "playit.gg is linked for {}.",
+                        crate::platform::account_scope()
+                    ),
                 );
                 return Ok(secret);
             }
@@ -2224,14 +2209,28 @@ fn hex_decode(text: &str) -> Result<Vec<u8>, ()> {
         .collect()
 }
 
-/// DPAPI (current Windows user) at rest. Other platforms keep a 0600 file;
-/// Crafthost is a Windows desktop app, but this keeps unit tests portable.
+/// Windows uses DPAPI for the current user. Linux keeps a 0600 file that only
+/// the account can read.
 pub fn save_secret(paths: &Paths, secret: &str) -> Result<(), String> {
     fs::create_dir_all(&paths.root)
         .map_err(|error| format!("could not create the playit folder: {error}"))?;
     let protected = protect(secret.as_bytes())?;
     let path = paths.secret_marker_path();
     let temp = path.with_extension("tmp");
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temp)
+            .map_err(|error| format!("could not save the playit secret: {error}"))?;
+        file.write_all(&protected)
+            .map_err(|error| format!("could not save the playit secret: {error}"))?;
+    }
+    #[cfg(not(target_os = "linux"))]
     fs::write(&temp, &protected)
         .map_err(|error| format!("could not save the playit secret: {error}"))?;
     #[cfg(unix)]
@@ -2403,7 +2402,13 @@ mod tests {
         assert!(name.contains("Valekuriel"));
         let fallback = tunnel_name("s123456789", "x", true);
         assert!(fallback.contains("fallback"));
-        assert_eq!(agent_socket(7), "@crafthost-playit-7");
+        let socket =
+            crate::platform::playit::agent_socket(std::path::Path::new("/tmp/crafthost"), 7);
+        if cfg!(windows) {
+            assert_eq!(socket, "@crafthost-playit-7");
+        } else {
+            assert!(socket.ends_with(".agent-7.sock"), "{socket}");
+        }
     }
 
     #[test]
@@ -2442,7 +2447,7 @@ mod tests {
     }
 
     #[test]
-    fn dpapi_secret_roundtrips_and_never_contains_the_plaintext() {
+    fn saved_secret_roundtrips_and_is_protected_for_the_platform() {
         let root = std::env::temp_dir().join(format!(
             "crafthost-playit-secret-{}-{}",
             std::process::id(),
@@ -2453,12 +2458,23 @@ mod tests {
         let secret = "ab".repeat(32);
         save_secret(&paths, &secret).unwrap();
         let stored = fs::read(paths.secret_marker_path()).unwrap();
+        #[cfg(windows)]
         assert!(
             !stored
                 .windows(secret.len())
                 .any(|window| window == secret.as_bytes()),
             "DPAPI output must not contain the plaintext secret"
         );
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(stored, secret.as_bytes());
+            let mode = fs::metadata(paths.secret_marker_path())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "the secret must be owner-only");
+        }
         assert_eq!(
             load_secret(&paths).unwrap().as_deref(),
             Some(secret.as_str())
@@ -2556,7 +2572,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let release = format!(
             r#"{{"tag_name":"v9.9.9","assets":[{{"name":"{}","browser_download_url":"http://127.0.0.1:{port}/agent.exe","digest":"sha256:{digest}","size":{}}}]}}"#,
-            platform_asset(),
+            crate::platform::playit::asset_name().expect("the test platform has an agent asset"),
             bytes.len()
         );
         let server = std::thread::spawn(move || {

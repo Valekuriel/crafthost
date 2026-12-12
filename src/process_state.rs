@@ -22,9 +22,9 @@ pub struct ServerProcessState {
     pub dir: PathBuf,
     pub jar_path: PathBuf,
     pub pid: u32,
-    /// Windows process creation time in FILETIME ticks (100 ns since 1601).
-    /// It is exact and does not change for the life of the process. Zero means
-    /// the platform could not provide it; no state file is written then.
+    /// Platform process creation identity. Windows stores FILETIME ticks
+    /// (100 ns since 1601); Linux stores the `/proc` start time in clock ticks.
+    /// The value is exact and does not change for the life of the process.
     pub start_time_filetime: u64,
     /// Wall-clock launch time, for display only.
     pub started_unix_ms: u64,
@@ -79,8 +79,9 @@ pub fn log_path(dir: &Path) -> PathBuf {
     dir.join("logs").join("latest.log")
 }
 
-/// `%APPDATA%\Crafthost\server-state` in production. The UI tests point the
-/// data folder at their own scratch directory.
+/// `<app data>/Crafthost/server-state` on Windows or
+/// `<app data>/crafthost/server-state` on Linux. The UI tests point the data
+/// folder at their own scratch directory.
 pub fn state_dir() -> PathBuf {
     model::data_dir().join("server-state")
 }
@@ -210,76 +211,19 @@ pub fn terminate(state: &ServerProcessState) -> bool {
     !is_alive(state)
 }
 
-#[cfg(windows)]
 pub fn process_start_time(pid: u32) -> Option<u64> {
-    process_snapshot(pid).map(|(start, _)| start)
-}
-
-#[cfg(not(windows))]
-pub fn process_start_time(_pid: u32) -> Option<u64> {
-    None
+    crate::platform::process::start_time(pid)
 }
 
 /// Creation time and whether the process is still running. A terminated
-/// process object can remain open while a `Child` handle exists, so a
-/// successful `TerminateProcess` would otherwise look alive forever.
-#[cfg(windows)]
+/// process can remain in the process table while its parent reaps it, so the
+/// platform snapshot decides, not the PID alone.
 fn process_snapshot(pid: u32) -> Option<(u64, bool)> {
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    const STILL_ACTIVE: u32 = 259;
-
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return None;
-        }
-        let mut exit_code = STILL_ACTIVE;
-        let mut creation = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let mut exit = creation;
-        let mut kernel = creation;
-        let mut user = creation;
-        let times_ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
-        let exit_ok = GetExitCodeProcess(handle, &mut exit_code);
-        CloseHandle(handle);
-        if times_ok == 0 || exit_ok == 0 {
-            return None;
-        }
-        let start = ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
-        Some((start, exit_code == STILL_ACTIVE))
-    }
+    crate::platform::process::snapshot(pid)
 }
 
-#[cfg(not(windows))]
-fn process_snapshot(_pid: u32) -> Option<(u64, bool)> {
-    None
-}
-
-#[cfg(windows)]
 fn terminate_process(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-
-    unsafe {
-        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if handle.is_null() {
-            return false;
-        }
-        let ok = TerminateProcess(handle, 1);
-        CloseHandle(handle);
-        ok != 0
-    }
-}
-
-#[cfg(not(windows))]
-fn terminate_process(_pid: u32) -> bool {
-    false
+    crate::platform::process::terminate(pid)
 }
 
 #[cfg(test)]
@@ -353,7 +297,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn the_creation_time_distinguishes_a_live_pid_from_a_reused_one() {
         let state = sample("alive");
@@ -371,16 +315,10 @@ mod tests {
         assert_eq!(check(&live), ProcessCheck::Missing);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn a_terminated_process_is_gone() {
-        use std::process::{Command, Stdio};
-        let mut child = Command::new("ping")
-            .args(["-n", "30", "127.0.0.1"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("ping starts");
+        let mut child = sleeper();
         let pid = child.id();
         let start = process_start_time(pid).expect("child creation time");
         let mut state = sample("terminate");
@@ -390,6 +328,28 @@ mod tests {
         assert!(terminate(&state));
         assert!(!is_alive(&state));
         let _ = child.wait();
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn sleeper() -> std::process::Child {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("ping starts")
+        }
+        #[cfg(target_os = "linux")]
+        {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("sleep starts")
+        }
     }
 
     fn remove_at(root: &Path, id: &str) {

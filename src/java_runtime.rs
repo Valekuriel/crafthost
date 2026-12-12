@@ -34,11 +34,7 @@ const MANIFEST_FILE: &str = ".crafthost-java.json";
 const MANIFEST_SCHEMA: u32 = 1;
 
 fn exe_name() -> &'static str {
-    if cfg!(windows) {
-        "java.exe"
-    } else {
-        "java"
-    }
+    crate::platform::java::executable_name()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -89,7 +85,7 @@ pub enum Prepared {
     Missing { major: u32 },
 }
 
-/// `%APPDATA%/Crafthost/java` (or the platform equivalent).
+/// The shared Java download cache in the platform app data folder.
 pub fn shared_cache_dir() -> PathBuf {
     model::java_cache_dir()
 }
@@ -136,8 +132,13 @@ fn collect_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         if file_type.is_dir() {
             collect_files(&path, out)?;
         } else if file_type.is_file() {
-            // Runtime archives do not contain links, and following one would
-            // make the digest depend on something outside the runtime.
+            out.push(path);
+        } else if file_type.is_symlink() {
+            // A Linux JDK can contain links (for example a relative JDK root
+            // or a tool alias). Hash the link itself and recreate it on copy;
+            // following it would make the digest depend on a target outside
+            // the runtime.
+            #[cfg(unix)]
             out.push(path);
         }
     }
@@ -170,9 +171,18 @@ pub fn tree_sha256(root: &Path) -> Result<String, String> {
     let mut line = String::new();
     for path in files {
         let relative = relative_display(root, &path);
-        let size = fs::metadata(&path)
-            .map_err(|error| format!("{}: {error}", path.display()))?
-            .len();
+        let metadata =
+            fs::symlink_metadata(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        if metadata.file_type().is_symlink() {
+            let target =
+                fs::read_link(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+            line.push_str(&format!(
+                "SYMLINK  {relative}  {}\n",
+                target.to_string_lossy()
+            ));
+            continue;
+        }
+        let size = metadata.len();
         let digest = sha256_file(&path)?;
         line.push_str(&format!("{digest}  {size}  {relative}\n"));
     }
@@ -213,7 +223,7 @@ pub fn disk_bytes(root: &Path) -> u64 {
     }
     files
         .into_iter()
-        .filter_map(|path| fs::metadata(path).ok().map(|meta| meta.len()))
+        .filter_map(|path| fs::symlink_metadata(path).ok().map(|meta| meta.len()))
         .sum()
 }
 
@@ -451,21 +461,37 @@ fn copy_tree(
     files.sort_by_key(|path| relative_display(source, path));
     let total: u64 = files
         .iter()
-        .filter_map(|path| fs::metadata(path).ok().map(|meta| meta.len()))
+        .filter_map(|path| fs::symlink_metadata(path).ok().map(|meta| meta.len()))
         .sum();
     let mut copied = 0;
     for path in files {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Java runtime copy was cancelled".to_string());
+        }
         let relative = path
             .strip_prefix(source)
             .map_err(|_| format!("{} is outside {}", path.display(), source.display()))?;
-        copy_file(
-            &path,
-            &target.join(relative),
-            cancel,
-            progress,
-            &mut copied,
-            total,
-        )?;
+        let destination = target.join(relative);
+        let metadata =
+            fs::symlink_metadata(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        if metadata.file_type().is_symlink() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+                if let Some(parent) = destination.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|error| format!("{}: {error}", parent.display()))?;
+                }
+                let link =
+                    fs::read_link(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+                symlink(&link, &destination).map_err(|error| {
+                    format!("could not create {}: {error}", destination.display())
+                })?;
+                copied += metadata.len();
+            }
+            continue;
+        }
+        copy_file(&path, &destination, cancel, progress, &mut copied, total)?;
     }
     Ok(copied)
 }
