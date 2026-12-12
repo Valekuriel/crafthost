@@ -3,7 +3,9 @@
 //! Detection is based on a launcher executable that really exists. A data
 //! folder or a registry entry alone is not enough: an uninstalled client often
 //! leaves its data folder behind. The sources are combined because clients move
-//! between `%LOCALAPPDATA%`, Program Files and their own data folders.
+//! between `%LOCALAPPDATA%`, Program Files and their own data folders on
+//! Windows. Automatic detection of these five clients is Windows-only; the
+//! Linux build shows that state instead of an empty result that looks broken.
 //!
 //! Only NoRisk's launcher documents a command that launches a profile into a
 //! server. Lunar has an official `lunarclient://play` link. The other clients
@@ -12,6 +14,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
@@ -674,48 +677,12 @@ pub fn ensure_can_start(
     }
 }
 
-#[cfg(windows)]
 pub fn is_running(client: &InstalledClient) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
-
-    let Some(name) = client.program.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return false;
-    }
-    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
-    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-    let mut found = false;
-    if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
-        loop {
-            let end = entry
-                .szExeFile
-                .iter()
-                .position(|&ch| ch == 0)
-                .unwrap_or(entry.szExeFile.len());
-            let process = String::from_utf16_lossy(&entry.szExeFile[..end]);
-            if process.eq_ignore_ascii_case(name) {
-                found = true;
-                break;
-            }
-            if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
-                break;
-            }
-        }
-    }
-    unsafe { CloseHandle(snapshot) };
-    found
-}
-
-#[cfg(not(windows))]
-pub fn is_running(_client: &InstalledClient) -> bool {
-    false
+    client
+        .program
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(crate::platform::process::named_running)
 }
 
 pub fn scan_system() -> Vec<InstalledClient> {

@@ -208,14 +208,18 @@ fn md5(input: &[u8]) -> [u8; 16] {
 }
 
 pub fn command(exe: &str) -> Command {
-    let mut cmd = Command::new(exe);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = Command::new(exe);
         cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
     }
-    cmd
+    #[cfg(not(windows))]
+    {
+        Command::new(exe)
+    }
 }
 
 // ---------------------------------------------------------------- properties
@@ -428,11 +432,7 @@ pub fn supports_native_access(java_major: Option<u32>) -> bool {
 }
 
 fn exe_name() -> &'static str {
-    if cfg!(windows) {
-        "java.exe"
-    } else {
-        "java"
-    }
+    crate::platform::java::executable_name()
 }
 
 /// Java class-file major version to Java release (65 -> 21, 69 -> 25).
@@ -1286,19 +1286,7 @@ pub fn download_paper_server_cancellable(
 // ------------------------------------------------------------------- java jre
 
 fn adoptium_platform() -> (&'static str, &'static str) {
-    let os = if cfg!(windows) {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "mac"
-    } else {
-        "linux"
-    };
-    let arch = if cfg!(target_arch = "aarch64") {
-        "aarch64"
-    } else {
-        "x64"
-    };
-    (os, arch)
+    crate::platform::java::adoptium_platform()
 }
 
 pub fn install_java(major: u32, progress: &mut dyn FnMut(f32, &str)) -> Result<PathBuf> {
@@ -1433,11 +1421,7 @@ fn install_java_into(
         path: staging.clone(),
     };
 
-    let archive = staging.join(if cfg!(windows) {
-        "jdk.zip"
-    } else {
-        "jdk.tar.gz"
-    });
+    let archive = staging.join(crate::platform::java::archive_name());
     let limit = 300 * 1024 * 1024;
     progress(0.03, "Downloading the Java runtime");
     download_to_limited_cancellable(
@@ -1562,46 +1546,73 @@ impl Drop for JavaStaging {
 }
 
 fn extract_java_archive(archive: &Path, root: &Path, cancel: &AtomicBool) -> Result<()> {
-    if cfg!(windows) {
-        let file = fs::File::open(archive)?;
-        let mut zip = zip::ZipArchive::new(file).context("downloaded runtime is not a zip file")?;
-        for index in 0..zip.len() {
-            if cancel.load(Ordering::SeqCst) {
-                bail!("Java installation was cancelled");
-            }
-            let mut entry = zip.by_index(index)?;
-            let Some(rel) = entry.enclosed_name() else {
-                continue;
-            };
-            let out_path = root.join(rel);
-            if entry.is_dir() {
-                fs::create_dir_all(&out_path)?;
-            } else {
-                if let Some(parent) = out_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let mut out = fs::File::create(&out_path)?;
-                std::io::copy(&mut entry, &mut out)?;
-            }
+    #[cfg(windows)]
+    {
+        // Windows releases are ZIP files. Keep the established package format.
+        extract_java_zip(archive, root, cancel)?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Linux releases are tar.gz, while the managed-install tests use a
+        // small ZIP fixture. The file signature selects the reader; it does
+        // not guess from the download URL or extension.
+        let mut file = fs::File::open(archive)?;
+        let mut magic = [0u8; 4];
+        let read = file.read(&mut magic)?;
+        if read >= 2 && &magic[..2] == b"PK" {
+            extract_java_zip(archive, root, cancel)?;
+        } else {
+            crate::platform::java::extract_tar_gz(archive, root, cancel)
+                .map_err(|error| anyhow!(error))?;
         }
-        return Ok(());
     }
-    let tar = archive.with_file_name("jdk.tar");
-    let status = Command::new("gzip")
-        .args(["-dc", &archive.to_string_lossy()])
-        .stdout(Stdio::from(fs::File::create(&tar)?))
-        .status()
-        .context("could not unpack the Java archive")?;
-    if !status.success() {
-        bail!("could not decompress the Java archive");
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        // Leave the existing macOS path unchanged. It uses the system archive
+        // tools and is outside this port.
+        let tar = archive.with_file_name("jdk.tar");
+        let status = Command::new("gzip")
+            .args(["-dc", &archive.to_string_lossy()])
+            .stdout(Stdio::from(fs::File::create(&tar)?))
+            .status()
+            .context("could not unpack the Java archive")?;
+        if !status.success() {
+            bail!("could not decompress the Java archive");
+        }
+        let status = Command::new("tar")
+            .args(["-xf", &tar.to_string_lossy(), "-C", &root.to_string_lossy()])
+            .status()
+            .context("could not extract the Java archive")?;
+        let _ = fs::remove_file(&tar);
+        if !status.success() {
+            bail!("could not extract the Java archive");
+        }
     }
-    let status = Command::new("tar")
-        .args(["-xf", &tar.to_string_lossy(), "-C", &root.to_string_lossy()])
-        .status()
-        .context("could not extract the Java archive")?;
-    let _ = fs::remove_file(&tar);
-    if !status.success() {
-        bail!("could not extract the Java archive");
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn extract_java_zip(archive: &Path, root: &Path, cancel: &AtomicBool) -> Result<()> {
+    let file = fs::File::open(archive)?;
+    let mut zip = zip::ZipArchive::new(file).context("downloaded runtime is not a zip file")?;
+    for index in 0..zip.len() {
+        if cancel.load(Ordering::SeqCst) {
+            bail!("Java installation was cancelled");
+        }
+        let mut entry = zip.by_index(index)?;
+        let Some(rel) = entry.enclosed_name() else {
+            continue;
+        };
+        let out_path = root.join(rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out = fs::File::create(&out_path)?;
+            std::io::copy(&mut entry, &mut out)?;
+        }
     }
     Ok(())
 }

@@ -282,7 +282,8 @@ pub fn staged_path_for(dir: &Path, version: &str) -> PathBuf {
 }
 
 /// Where a verified update is installed: beside the running executable, under
-/// the new release's name.
+/// the new release's name. Only the Windows updater installs an executable.
+#[cfg(windows)]
 fn installed_target(target: &Path, version: &str) -> PathBuf {
     target.with_file_name(asset_name(version))
 }
@@ -469,6 +470,13 @@ pub fn launch_helper(
     size: u64,
     parent_pid: u32,
 ) -> Result<(), String> {
+    if !crate::platform::app_updates_supported() {
+        return Err(
+            "In-app update installation is not supported on Linux yet. Install a new Linux build \
+             from the download page."
+                .to_string(),
+        );
+    }
     parse_version(version)?;
     if !valid_sha256(sha256) || size == 0 || size > MAX_DOWNLOAD_BYTES {
         return Err("the pending update has no valid verified hash and size".to_string());
@@ -512,61 +520,42 @@ fn temporary_target_path(target: &Path) -> PathBuf {
     target.with_file_name(format!("{name}.new"))
 }
 
+#[cfg(windows)]
 fn wait_for_parent(pid: u32, timeout: Duration) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+
     if pid == 0 {
         return Err("the update helper has no parent process id".to_string());
     }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
-        };
-        // A synchronize handle is enough to wait without inspecting or modifying
-        // the old app's memory. If it is already gone, the atomic replace retry
-        // below is the final authority (and avoids a reused-PID race).
-        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-        if handle.is_null() {
-            return Ok(());
-        }
-        let wait = unsafe {
-            WaitForSingleObject(handle, timeout.as_millis().min(u32::MAX as u128) as u32)
-        };
-        unsafe {
-            CloseHandle(handle);
-        }
-        if wait == WAIT_OBJECT_0 {
-            Ok(())
-        } else if wait == WAIT_TIMEOUT {
-            Err("Crafthost did not exit in time; the update was not installed".to_string())
-        } else {
-            Err(format!(
-                "could not wait for Crafthost to exit (wait code {wait})"
-            ))
-        }
+    // A synchronize handle is enough to wait without inspecting or modifying
+    // the old app's memory. If it is already gone, the atomic replace retry
+    // below is the final authority (and avoids a reused-PID race).
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return Ok(());
     }
-    #[cfg(unix)]
-    {
-        let deadline = std::time::Instant::now() + timeout;
-        while std::time::Instant::now() < deadline {
-            if !Path::new(&format!("/proc/{pid}")).exists() {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        Err("Crafthost did not exit in time; the update was not installed".to_string())
+    let wait =
+        unsafe { WaitForSingleObject(handle, timeout.as_millis().min(u32::MAX as u128) as u32) };
+    unsafe {
+        CloseHandle(handle);
     }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = (pid, timeout);
+    if wait == WAIT_OBJECT_0 {
         Ok(())
+    } else if wait == WAIT_TIMEOUT {
+        Err("Crafthost did not exit in time; the update was not installed".to_string())
+    } else {
+        Err(format!(
+            "could not wait for Crafthost to exit (wait code {wait})"
+        ))
     }
 }
 
 /// Swap the verified sibling into the target path. Windows `ReplaceFileW`
 /// atomically replaces the target and creates the old-file backup in one step,
-/// so a crash cannot leave the launch path missing. Unix `rename` replaces the
-/// target atomically as well; its old file is copied to the backup first.
+/// so a crash cannot leave the launch path missing.
 #[cfg(windows)]
 fn replace_executable(target: &Path, replacement: &Path, backup: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
@@ -596,20 +585,7 @@ fn replace_executable(target: &Path, replacement: &Path, backup: &Path) -> Resul
     }
 }
 
-#[cfg(unix)]
-fn replace_executable(target: &Path, replacement: &Path, backup: &Path) -> Result<(), String> {
-    fs::copy(target, backup)
-        .map_err(|error| format!("could not back up the old executable: {error}"))?;
-    fs::rename(replacement, target)
-        .map_err(|error| format!("could not install the verified update: {error}"))
-}
-
-#[cfg(not(any(windows, unix)))]
-fn replace_executable(target: &Path, replacement: &Path, _backup: &Path) -> Result<(), String> {
-    fs::rename(replacement, target)
-        .map_err(|error| format!("could not install the verified update: {error}"))
-}
-
+#[cfg(windows)]
 fn replace_executable_retry(
     target: &Path,
     replacement: &Path,
@@ -630,6 +606,7 @@ fn replace_executable_retry(
     ))
 }
 
+#[cfg(windows)]
 fn apply_update_helper(
     target: &Path,
     staged: &Path,
@@ -718,6 +695,24 @@ fn apply_update_helper(
 }
 
 /// Called from `main` before eframe starts. `args` excludes the program name.
+/// Linux has no Windows executable to replace, so the helper mode is refused
+/// with an explicit message instead of attempting a swap.
+#[cfg(not(windows))]
+pub fn run_helper_from_args<I>(args: I) -> Option<Result<(), String>>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let requested = args
+        .into_iter()
+        .any(|arg| arg == HELPER_FLAG || arg == UPDATED_FLAG);
+    requested.then(|| {
+        Err("In-app update installation is not supported on Linux yet. Install a new Linux build from the download page."
+            .to_string())
+    })
+}
+
+/// Called from `main` before eframe starts. `args` excludes the program name.
+#[cfg(windows)]
 pub fn run_helper_from_args<I>(args: I) -> Option<Result<(), String>>
 where
     I: IntoIterator<Item = OsString>,
@@ -956,6 +951,7 @@ mod tests {
             staged_path_for(&dir, "9.9.9"),
             dir.join("crafthost-9.9.9-windows-x64.exe")
         );
+        #[cfg(windows)]
         assert_eq!(
             installed_target(Path::new("crafthost-0.2.1-windows-x64.exe"), "0.2.2"),
             PathBuf::from("crafthost-0.2.2-windows-x64.exe")
@@ -997,9 +993,18 @@ mod tests {
     fn helper_mode_is_not_triggered_by_an_ordinary_launch() {
         assert!(run_helper_from_args(std::iter::empty()).is_none());
         assert!(run_helper_from_args([OsString::from("--not-the-helper")]).is_none());
+        #[cfg(windows)]
         assert!(run_helper_from_args([OsString::from(HELPER_FLAG)]).is_some());
+        #[cfg(not(windows))]
+        assert!(
+            run_helper_from_args([OsString::from(HELPER_FLAG)])
+                .expect("the helper flag is recognised")
+                .is_err(),
+            "Linux must refuse the Windows executable swap explicitly"
+        );
     }
 
+    #[cfg(windows)]
     #[test]
     fn helper_swap_replaces_the_target_and_keeps_the_old_file_as_backup() {
         let dir = scratch("helper-swap");

@@ -317,9 +317,13 @@ fn process_percent(ticks: u64, elapsed: Duration) -> Option<f32> {
     let cores = std::thread::available_parallelism()
         .map(|cores| cores.get())
         .unwrap_or(1);
-    // FILETIME counts 100 ns units. Normalise to the whole PC, like Task
-    // Manager does, instead of reporting 800% on an eight-core machine.
-    Some((ticks as f64 / 10_000_000.0 / seconds / cores as f64 * 100.0).clamp(0.0, 100.0) as f32)
+    // Platform ticks are normalised to the whole PC, like Task Manager does,
+    // instead of reporting 800% on an eight-core machine.
+    Some(
+        (ticks as f64 / crate::platform::resources::cpu_ticks_per_second() / seconds / cores as f64
+            * 100.0)
+            .clamp(0.0, 100.0) as f32,
+    )
 }
 
 fn folder_size(path: &Path) -> Option<u64> {
@@ -342,189 +346,24 @@ fn folder_size(path: &Path) -> Option<u64> {
     Some(total)
 }
 
-#[cfg(windows)]
 fn system_cpu_ticks() -> Option<(u64, u64)> {
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Threading::GetSystemTimes;
-
-    let zero = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
-    let mut idle = zero;
-    let mut kernel = zero;
-    let mut user = zero;
-    unsafe {
-        if GetSystemTimes(&mut idle, &mut kernel, &mut user) == 0 {
-            return None;
-        }
-    }
-    // Kernel time includes idle time, so total = kernel + user.
-    Some((
-        filetime(kernel).saturating_add(filetime(user)),
-        filetime(idle),
-    ))
+    crate::platform::resources::system_cpu_ticks()
 }
 
-#[cfg(not(windows))]
-fn system_cpu_ticks() -> Option<(u64, u64)> {
-    None
-}
-
-#[cfg(windows)]
-fn filetime(time: windows_sys::Win32::Foundation::FILETIME) -> u64 {
-    ((time.dwHighDateTime as u64) << 32) | time.dwLowDateTime as u64
-}
-
-#[cfg(windows)]
 fn system_ram() -> Option<(u64, u64)> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-
-    let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    memory.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    unsafe {
-        if GlobalMemoryStatusEx(&mut memory) == 0 {
-            return None;
-        }
-    }
-    Some((
-        memory.ullTotalPhys.saturating_sub(memory.ullAvailPhys),
-        memory.ullTotalPhys,
-    ))
+    crate::platform::resources::system_ram()
 }
 
-#[cfg(not(windows))]
-fn system_ram() -> Option<(u64, u64)> {
-    None
-}
-
-#[cfg(windows)]
 fn system_free_disk(dir: Option<&Path>) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-
     let dir = dir
         .map(Path::to_path_buf)
         .or_else(dirs::data_dir)
         .or_else(|| std::env::current_dir().ok())?;
-    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut free = 0u64;
-    let mut total = 0u64;
-    let mut total_free = 0u64;
-    unsafe {
-        if GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut total_free) == 0 {
-            return None;
-        }
-    }
-    Some(free)
+    crate::platform::resources::disk_free(&dir)
 }
 
-#[cfg(not(windows))]
-fn system_free_disk(_dir: Option<&Path>) -> Option<u64> {
-    None
-}
-
-#[cfg(windows)]
 fn process_usage(pid: u32) -> Option<(u64, u64)> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::ProcessStatus::{
-        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
-    };
-    use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    let mut ticks = 0u64;
-    let mut ram = 0u64;
-    let mut opened = false;
-    for child in process_tree(pid) {
-        unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, child);
-            if handle.is_null() {
-                continue;
-            }
-            let zero = windows_sys::Win32::Foundation::FILETIME {
-                dwLowDateTime: 0,
-                dwHighDateTime: 0,
-            };
-            let mut creation = zero;
-            let mut exit = zero;
-            let mut kernel = zero;
-            let mut user = zero;
-            if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
-                ticks = ticks
-                    .saturating_add(filetime(kernel))
-                    .saturating_add(filetime(user));
-                opened = true;
-            }
-            let mut memory: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
-            memory.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-            if GetProcessMemoryInfo(
-                handle,
-                &mut memory,
-                std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-            ) != 0
-            {
-                ram = ram.saturating_add(memory.WorkingSetSize as u64);
-            }
-            CloseHandle(handle);
-        }
-    }
-    opened.then_some((ticks, ram))
-}
-
-#[cfg(not(windows))]
-fn process_usage(_pid: u32) -> Option<(u64, u64)> {
-    None
-}
-
-#[cfg(windows)]
-fn process_tree(root: u32) -> Vec<u32> {
-    use std::collections::HashMap;
-
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
-
-    let mut parents = HashMap::new();
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snapshot != INVALID_HANDLE_VALUE {
-            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-            if Process32FirstW(snapshot, &mut entry) != 0 {
-                loop {
-                    parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
-                    if Process32NextW(snapshot, &mut entry) == 0 {
-                        break;
-                    }
-                }
-            }
-            CloseHandle(snapshot);
-        }
-    }
-
-    let mut tree = Vec::new();
-    let mut pending = vec![root];
-    while let Some(parent) = pending.pop() {
-        if tree.contains(&parent) {
-            continue;
-        }
-        tree.push(parent);
-        for (&child, &child_parent) in &parents {
-            if child_parent == parent && !tree.contains(&child) {
-                pending.push(child);
-            }
-        }
-    }
-    tree
-}
-
-#[cfg(not(windows))]
-fn process_tree(root: u32) -> Vec<u32> {
-    vec![root]
+    crate::platform::resources::process_usage(pid)
 }
 
 #[cfg(test)]
@@ -608,9 +447,9 @@ mod tests {
         assert_eq!(folder_size(&root), None);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
-    fn windows_reads_real_system_and_process_values() {
+    fn the_platform_reads_real_system_and_process_values() {
         let mut sampler = Sampler::default();
         let watch = Watch::default();
         let first = sampler.sample(&watch);
@@ -625,6 +464,5 @@ mod tests {
         let pid = std::process::id();
         let (_, ram) = process_usage(pid).expect("own process should be readable");
         assert!(ram > 0);
-        assert!(process_tree(pid).contains(&pid));
     }
 }

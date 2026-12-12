@@ -231,6 +231,7 @@ impl App {
     /// The single app-update card. It is rendered only by
     /// `app_settings_dialog`, never by a server's Settings tab.
     fn update_card(&mut self, ui: &mut egui::Ui) {
+        let updates_supported = crate::platform::app_updates_supported();
         let current = crate::update::current_version().to_string();
         let checking = self.update.check.running();
         let found = self.update.found.clone();
@@ -251,13 +252,31 @@ impl App {
             card_header(
                 ui,
                 "Updates",
-                "Crafthost app updates, checked from the Crafthost site",
+                if updates_supported {
+                    "Crafthost app updates, checked from the Crafthost site"
+                } else {
+                    "App updates are not available on Linux yet"
+                },
                 |ui| {
-                    if theme::ghost_button(ui, "Check for updates").clicked() {
+                    if updates_supported
+                        && theme::ghost_button(ui, "Check for updates").clicked()
+                    {
                         check = true;
                     }
                 },
             );
+            if !updates_supported {
+                ui.label(
+                    RichText::new(
+                        "This build has no in-app updater. Install a new Linux build from the \
+                         Crafthost download page when one is published. Servers and settings stay \
+                         in this app's data folder.",
+                    )
+                    .size(11.0)
+                    .color(theme::MUTED),
+                );
+                return;
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("Current version")

@@ -1137,7 +1137,7 @@ pub struct Runtime {
     /// five seconds instead of one request per repaint.
     player_probe_at: Option<Instant>,
     /// Where this runtime writes the detached-process description. Tests use a
-    /// scratch folder; production uses `%APPDATA%\Crafthost\server-state`.
+    /// scratch folder; production uses the app data folder's `server-state`.
     state_root: PathBuf,
 }
 

@@ -22,6 +22,7 @@ pub mod mods;
 pub mod multiworld;
 pub mod pack_host;
 pub mod packs;
+pub mod platform;
 pub mod player_skin;
 pub mod playit;
 pub mod presets;

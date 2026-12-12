@@ -590,6 +590,13 @@ fn save_png(image: &image::RgbaImage, dir: &Path, name: &str) {
 }
 
 fn compare_with_baseline(image: &image::RgbaImage, name: &str) {
+    // The committed PNGs were rendered by Windows. Linux font metrics and
+    // anti-aliasing differ, so CI still runs every layout and interaction
+    // assertion but only compares pixels when explicitly requested.
+    if !cfg!(windows) && std::env::var_os("CRAFTHOST_COMPARE_SNAPSHOTS").is_none() {
+        eprintln!("ui: {name}.png rendered; pixel baseline comparison is Windows-only");
+        return;
+    }
     let path = baseline_dir().join(format!("{name}.png"));
     if std::env::var_os("CRAFTHOST_UPDATE_SNAPSHOTS").is_some() {
         save_png(image, &baseline_dir(), name);
@@ -12119,6 +12126,7 @@ fn delete_is_hidden_while_a_backup_job_owns_the_folder() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn starting_without_a_firewall_rule_offers_a_one_time_rule() {
     let _guard = serial();
@@ -19058,7 +19066,11 @@ fn crafthost_settings_is_available_without_creating_a_server() {
         "the top-bar entry and the app-settings window title must be present"
     );
     harness.get_by_label("Updates");
-    harness.get_by_label("Check for updates");
+    if crafthost::platform::app_updates_supported() {
+        harness.get_by_label("Check for updates");
+    } else {
+        harness.get_by_label("App updates are not available on Linux yet");
+    }
     snapshot(&mut harness, "31-crafthost-settings");
 }
 

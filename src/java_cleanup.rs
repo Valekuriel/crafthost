@@ -549,6 +549,7 @@ fn first_locked_file(root: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(windows)]
 fn collect_all_files(root: &Path, out: &mut Vec<PathBuf>) {
     let Ok(read) = fs::read_dir(root) else {
         return;

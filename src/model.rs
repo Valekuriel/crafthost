@@ -48,9 +48,7 @@ pub fn data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("CRAFTHOST_DATA_DIR") {
         return PathBuf::from(dir);
     }
-    dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Crafthost")
+    crate::platform::app_data_dir()
 }
 
 pub fn config_path() -> PathBuf {

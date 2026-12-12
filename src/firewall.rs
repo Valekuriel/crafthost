@@ -3,6 +3,9 @@
 //! Windows asks whether `java.exe` may accept connections whenever it listens
 //! without an existing rule. Creating that rule needs administrator approval, so
 //! Crafthost asks once, before Java starts, and then reuses the rule.
+//!
+//! Linux distributions use different firewall tools. Crafthost never starts a
+//! firewall command there; the UI names the TCP port the owner must allow.
 
 use std::path::Path;
 
@@ -157,11 +160,6 @@ fn named_rule_installed(java: &Path) -> Result<bool, String> {
     ))
 }
 
-#[cfg(not(windows))]
-fn named_rule_installed(_java: &Path) -> Result<bool, String> {
-    Ok(false)
-}
-
 /// Debug-only helper used by the integration test to exercise a real nonzero
 /// helper exit without opening UAC. It is never selected in release builds.
 #[cfg(all(windows, debug_assertions))]
@@ -263,6 +261,7 @@ pub fn remove_java_rule(java: &Path) -> Result<(), String> {
 
 #[cfg(not(windows))]
 pub fn remove_java_rule(_java: &Path) -> Result<(), String> {
+    // Linux has no automatic rule to remove. No firewall command is started.
     Ok(())
 }
 
