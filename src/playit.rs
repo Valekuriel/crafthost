@@ -2217,6 +2217,20 @@ pub fn save_secret(paths: &Paths, secret: &str) -> Result<(), String> {
     let protected = protect(secret.as_bytes())?;
     let path = paths.secret_marker_path();
     let temp = path.with_extension("tmp");
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temp)
+            .map_err(|error| format!("could not save the playit secret: {error}"))?;
+        file.write_all(&protected)
+            .map_err(|error| format!("could not save the playit secret: {error}"))?;
+    }
+    #[cfg(not(target_os = "linux"))]
     fs::write(&temp, &protected)
         .map_err(|error| format!("could not save the playit secret: {error}"))?;
     #[cfg(unix)]
