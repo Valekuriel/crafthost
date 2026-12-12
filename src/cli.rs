@@ -579,7 +579,7 @@ fn print_status(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), Fail
         .find(id)
         .cloned()
         .ok_or_else(|| Failure::new("that server is no longer configured."))?;
-    let state = app.live_status_of(id);
+    let state = app.status_of(id);
     let port = Properties::load(&server.dir).port();
     let (pid, uptime, players) = app
         .runtimes
@@ -1045,7 +1045,7 @@ fn create_server(
                 std::thread::sleep(Duration::from_millis(250));
             }
         }
-        if app.java_list.is_empty() {
+        if flavor.needs_java_installer() && app.java_list.is_empty() {
             return Err(Failure::hint(
                 format!(
                     "{} needs a Java runtime to run its installer.",
@@ -1325,69 +1325,145 @@ fn path_equal(left: &str, right: &str) -> bool {
 }
 
 #[cfg(windows)]
+#[cfg(windows)]
 fn read_user_path() -> Result<String, Failure> {
-    // Query the whole key, not /v Path: a missing value must read as an empty
-    // PATH, while an access error must stop install instead of overwriting it.
-    let output = std::process::Command::new("reg")
-        .args(["query", r"HKCU\Environment"])
-        .output()
-        .map_err(|error| Failure::new(format!("could not read the user PATH: {error}")))?;
-    if !output.status.success() {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegQueryValueExW, KEY_QUERY_VALUE, REG_EXPAND_SZ, REG_SZ,
+    };
+
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_SUCCESS: u32 = 0;
+    let key = open_environment_key(KEY_QUERY_VALUE)?;
+    let mut kind = 0u32;
+    let mut size = 0u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            HKEY_PATH_NAME.as_ptr(),
+            std::ptr::null_mut(),
+            &mut kind,
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        unsafe { RegCloseKey(key) };
+        return Ok(String::new());
+    }
+    if status != ERROR_SUCCESS {
+        unsafe { RegCloseKey(key) };
+        return Err(registry_error("read the user PATH", status));
+    }
+    if size == 0 {
+        unsafe { RegCloseKey(key) };
+        return Ok(String::new());
+    }
+    let mut buffer = vec![0u8; size as usize];
+    let mut read = size;
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            HKEY_PATH_NAME.as_ptr(),
+            std::ptr::null_mut(),
+            &mut kind,
+            buffer.as_mut_ptr(),
+            &mut read,
+        )
+    };
+    unsafe { RegCloseKey(key) };
+    if status != ERROR_SUCCESS {
+        return Err(registry_error("read the user PATH", status));
+    }
+    if !matches!(kind, REG_SZ | REG_EXPAND_SZ) {
         return Err(Failure::hint(
-            "Windows did not let Crafthost read the user PATH.",
-            "Run the command again from your own account, or set the PATH in Windows Settings.",
+            "the user PATH has an unexpected Windows value type.",
+            "Set the user PATH in Windows Settings, then try again.",
         ));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        let trimmed = line.trim();
-        let Some((name, rest)) = trimmed.split_once(char::is_whitespace) else {
-            continue;
-        };
-        if !name.eq_ignore_ascii_case("Path") {
-            continue;
-        }
-        let rest = rest.trim_start();
-        let Some(kind) = rest.split_whitespace().next() else {
-            continue;
-        };
-        if !kind.starts_with("REG_") {
-            continue;
-        }
-        return Ok(rest[kind.len()..].trim().to_string());
-    }
-    Ok(String::new())
+    buffer.truncate(read as usize);
+    let words: Vec<u16> = buffer
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .take_while(|word| *word != 0)
+        .collect();
+    Ok(String::from_utf16_lossy(&words))
 }
 
 #[cfg(windows)]
 fn write_user_path(value: &str) -> Result<(), Failure> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegSetValueExW, KEY_SET_VALUE, REG_EXPAND_SZ,
+    };
+
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_SUCCESS: u32 = 0;
+    let key = open_environment_key(KEY_SET_VALUE)?;
     let status = if value.is_empty() {
-        std::process::Command::new("reg")
-            .args(["delete", r"HKCU\Environment", "/v", "Path", "/f"])
-            .status()
+        unsafe { RegDeleteValueW(key, HKEY_PATH_NAME.as_ptr()) }
     } else {
-        std::process::Command::new("reg")
-            .args([
-                "add",
-                r"HKCU\Environment",
-                "/v",
-                "Path",
-                "/t",
-                "REG_EXPAND_SZ",
-                "/d",
-                value,
-                "/f",
-            ])
-            .status()
-    }
-    .map_err(|error| Failure::new(format!("could not update the user PATH: {error}")))?;
-    if !status.success() {
-        return Err(Failure::hint(
-            "Windows did not accept the user PATH change.",
-            "Run the command again, or set the user PATH in Windows Settings.",
-        ));
+        let bytes: Vec<u8> = value
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        unsafe {
+            RegSetValueExW(
+                key,
+                HKEY_PATH_NAME.as_ptr(),
+                0,
+                REG_EXPAND_SZ,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+            )
+        }
+    };
+    unsafe { RegCloseKey(key) };
+    if status != ERROR_SUCCESS && !(value.is_empty() && status == ERROR_FILE_NOT_FOUND) {
+        return Err(registry_error("update the user PATH", status));
     }
     Ok(())
+}
+
+#[cfg(windows)]
+const HKEY_PATH_NAME: [u16; 5] = [b'P' as u16, b'a' as u16, b't' as u16, b'h' as u16, 0];
+
+#[cfg(windows)]
+fn open_environment_key(
+    access: u32,
+) -> Result<windows_sys::Win32::System::Registry::HKEY, Failure> {
+    use windows_sys::Win32::System::Registry::{RegOpenKeyExW, HKEY, HKEY_CURRENT_USER};
+
+    const ENVIRONMENT: [u16; 12] = [
+        b'E' as u16,
+        b'n' as u16,
+        b'v' as u16,
+        b'i' as u16,
+        b'r' as u16,
+        b'o' as u16,
+        b'n' as u16,
+        b'm' as u16,
+        b'e' as u16,
+        b'n' as u16,
+        b't' as u16,
+        0,
+    ];
+    let mut key: HKEY = std::ptr::null_mut();
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, ENVIRONMENT.as_ptr(), 0, access, &mut key) };
+    if status != 0 {
+        return Err(registry_error("open the user environment", status));
+    }
+    Ok(key)
+}
+
+#[cfg(windows)]
+fn registry_error(action: &str, status: u32) -> Failure {
+    Failure::hint(
+        format!("could not {action} (Windows error {status})."),
+        "Run the command from your own account, or set the user PATH in Windows Settings.",
+    )
 }
 
 fn install_completions(shell: &str, out: &mut dyn Write) -> Result<(), Failure> {
@@ -1699,6 +1775,13 @@ mod tests {
         assert!(parse(&["create", "x", "--software", "paper"]).is_err());
         assert!(parse(&["logs", "x", "--wat"]).is_err());
         assert_eq!(parse(&["--version"]).unwrap(), Command::Version);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_user_path_is_read_without_the_reg_tool() {
+        let path = read_user_path().expect("the user PATH must be readable");
+        assert!(!path.is_empty(), "this account should have a user PATH");
     }
 
     #[test]

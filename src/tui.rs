@@ -550,7 +550,7 @@ fn draw_server(app: &mut App, id: &str, action: usize, frame: &mut String) {
         );
         return;
     };
-    let status = app.live_status_of(id);
+    let status = app.status_of(id);
     let port = Properties::load(&server.dir).port();
     line(frame, &format!("{STRONG}{}{RESET}", server.name));
     line(
