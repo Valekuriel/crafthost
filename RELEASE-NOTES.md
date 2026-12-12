@@ -4,6 +4,29 @@ These are the release bodies for the Windows builds already published on the
 Crafthost website. The attached binaries are those published artifacts. The
 repository source is the current source tree.
 
+## v0.2.7 — 12 December 2026
+
+- **Resource monitor.** See CPU, RAM and disk for the running server, plus CPU,
+  RAM and free disk for the whole computer, refreshed every two seconds. A
+  stopped server shows “—”.
+- **Switch software and version.** Move an existing server between Vanilla,
+  Paper, Fabric, Quilt, Forge and NeoForge. Matching plugins and mods move over;
+  the rest go to a visible disabled folder with a reason, and a readable report
+  stays in the app afterwards. Worlds, properties, whitelist, ops and the
+  playit setting stay untouched.
+- **Mods browser.** It starts on the server's own game version and loader. The
+  result count is the real one.
+- **Resource packs.** Crafthost hosts required packs itself and fills in the
+  reachable address, on the local network or through the tunnel. Several
+  required packs merge into one custom pack.
+- **Pack actions.** The serve dialog always acts on the row that was clicked,
+  and data packs no longer show resource-pack text.
+
+Asset: `crafthost-0.2.7-windows-x64.exe`
+
+- Size: 14,929,408 bytes
+- SHA-256: `fd0219af1863b31ba19a61f95e6471650a6a2fa6af0a6b07a44465852b45c1f9`
+
 ## v0.2.6 — 12 December 2026
 
 - **Mods & Plugins.** The tab is now a three-column Modrinth browser:

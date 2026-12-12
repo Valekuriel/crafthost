@@ -27,12 +27,14 @@ attached for logs.
 `target/release` binary, and a rebuild is not byte-identical to the recorded
 release artifact.
 
-What's new in 0.2.6
+What's new in 0.2.7
 -------------------
 
-- The Mods & Plugins tab is now a three-column Modrinth browser: server-type categories, live game-version, loader and category filters, endless scrolling, the closest matching build and resource packs served with their real SHA-1.
-- playit.gg states are separate and the dashboard button is one click away; the same tunnel and last address survive Stop. The Players tab asks the server for a real count, and Import Minecraft world lists worlds from the real save folders with source and version.
-- Import and version migration warn when the world is newer than the server. Terms and Privacy stay accepted until their text changes.
+- A resource monitor shows CPU, RAM and disk for the running server, plus CPU, RAM and free disk for the whole system, refreshed every two seconds. A stopped server shows “—”.
+- An existing server can switch between Vanilla, Paper, Fabric, Quilt, Forge and NeoForge. Matching plugins and mods move over; the rest go to a visible disabled folder with a reason, and a readable report stays in the app. Worlds, properties, whitelist, ops and the playit setting stay untouched.
+- The Mods browser starts on the server's own game version and loader, and its result count is the real one.
+- Crafthost hosts required resource packs itself and fills in the reachable address, on the local network or through the tunnel. Several required packs merge into one custom pack.
+- The serve dialog always acts on the clicked row, and data packs no longer show resource-pack text.
 
 Java runtime
 ------------

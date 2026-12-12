@@ -14,9 +14,9 @@ pub struct ReleaseNote {
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     version: env!("CARGO_PKG_VERSION"),
     items: &[
-        "The Mods & Plugins tab is now a three-column Modrinth browser: server-type categories, live game-version, loader and category filters, endless scrolling, the closest matching build and resource packs served with their real SHA-1.",
-        "playit.gg states are separate and the dashboard button is one click away; the same tunnel and last address survive Stop. The Players tab asks the server for a real count, and Import Minecraft world lists worlds from the real save folders with source and version.",
-        "Import and version migration warn when the world is newer than the server. Terms and Privacy stay accepted until their text changes.",
+        "A resource monitor shows CPU, RAM and disk for the running server, plus CPU, RAM and free disk for the whole system, refreshed every two seconds. A stopped server shows “—”.",
+        "An existing server can switch between Vanilla, Paper, Fabric, Quilt, Forge and NeoForge. Matching plugins and mods move over; the rest go to a visible disabled folder with a reason, and a readable report stays in the app.",
+        "The Mods browser starts on the server's own game version and loader, and resource packs are hosted by Crafthost. Several required packs merge into one custom pack, and the serve dialog always uses the clicked row.",
     ],
 }];
 
@@ -54,9 +54,9 @@ mod tests {
         assert_eq!(
             note.items,
             &[
-                "The Mods & Plugins tab is now a three-column Modrinth browser: server-type categories, live game-version, loader and category filters, endless scrolling, the closest matching build and resource packs served with their real SHA-1.",
-                "playit.gg states are separate and the dashboard button is one click away; the same tunnel and last address survive Stop. The Players tab asks the server for a real count, and Import Minecraft world lists worlds from the real save folders with source and version.",
-                "Import and version migration warn when the world is newer than the server. Terms and Privacy stay accepted until their text changes.",
+                "A resource monitor shows CPU, RAM and disk for the running server, plus CPU, RAM and free disk for the whole system, refreshed every two seconds. A stopped server shows “—”.",
+                "An existing server can switch between Vanilla, Paper, Fabric, Quilt, Forge and NeoForge. Matching plugins and mods move over; the rest go to a visible disabled folder with a reason, and a readable report stays in the app.",
+                "The Mods browser starts on the server's own game version and loader, and resource packs are hosted by Crafthost. Several required packs merge into one custom pack, and the serve dialog always uses the clicked row.",
             ]
         );
     }
