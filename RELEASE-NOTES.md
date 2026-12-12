@@ -4,6 +4,21 @@ These are the release bodies for the Windows builds already published on the
 Crafthost website. The attached binaries are those published artifacts. The
 repository source is the current source tree.
 
+## v0.2.8 — 12 December 2026
+
+- The flat warm-grey redesign now covers all screens: title bar, sidebar,
+  server view, tabs, dialogs and empty states.
+- The server list is a dense table. Status, players, uptime, memory and actions
+  are in one row for each server.
+- Mods and plugins results use a single-column list.
+- Long Players and Settings pages scroll, so their controls stay reachable at
+  the minimum window size.
+
+Asset: `crafthost-0.2.8-windows-x64.exe`
+
+- Size: 14,925,312 bytes
+- SHA-256: `94f07b3d9c80ec302caef791130bc111c2388abe61744a833c1967b6dd829098`
+
 ## v0.2.7 — 12 December 2026
 
 - **Resource monitor.** See CPU, RAM and disk for the running server, plus CPU,

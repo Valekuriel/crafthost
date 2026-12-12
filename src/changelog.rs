@@ -14,9 +14,9 @@ pub struct ReleaseNote {
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     version: env!("CARGO_PKG_VERSION"),
     items: &[
-        "A resource monitor shows CPU, RAM and disk for the running server, plus CPU, RAM and free disk for the whole system, refreshed every two seconds. A stopped server shows “—”.",
-        "An existing server can switch between Vanilla, Paper, Fabric, Quilt, Forge and NeoForge. Matching plugins and mods move over; the rest go to a visible disabled folder with a reason, and a readable report stays in the app.",
-        "The Mods browser starts on the server's own game version and loader, and resource packs are hosted by Crafthost. Several required packs merge into one custom pack, and the serve dialog always uses the clicked row.",
+        "The flat warm-grey design now covers every screen, with sharp edges, quiet borders and one amber accent.",
+        "The server list is a dense table with status, players, uptime, memory and actions in one row.",
+        "Mods and plugins use a single-column list. Long Players and Settings pages scroll, so their controls stay reachable.",
     ],
 }];
 
@@ -54,9 +54,9 @@ mod tests {
         assert_eq!(
             note.items,
             &[
-                "A resource monitor shows CPU, RAM and disk for the running server, plus CPU, RAM and free disk for the whole system, refreshed every two seconds. A stopped server shows “—”.",
-                "An existing server can switch between Vanilla, Paper, Fabric, Quilt, Forge and NeoForge. Matching plugins and mods move over; the rest go to a visible disabled folder with a reason, and a readable report stays in the app.",
-                "The Mods browser starts on the server's own game version and loader, and resource packs are hosted by Crafthost. Several required packs merge into one custom pack, and the serve dialog always uses the clicked row.",
+                "The flat warm-grey design now covers every screen, with sharp edges, quiet borders and one amber accent.",
+                "The server list is a dense table with status, players, uptime, memory and actions in one row.",
+                "Mods and plugins use a single-column list. Long Players and Settings pages scroll, so their controls stay reachable.",
             ]
         );
     }

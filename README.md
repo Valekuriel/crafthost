@@ -27,14 +27,13 @@ attached for logs.
 `target/release` binary, and a rebuild is not byte-identical to the recorded
 release artifact.
 
-What's new in 0.2.7
+What's new in 0.2.8
 -------------------
 
-- A resource monitor shows CPU, RAM and disk for the running server, plus CPU, RAM and free disk for the whole system, refreshed every two seconds. A stopped server shows “—”.
-- An existing server can switch between Vanilla, Paper, Fabric, Quilt, Forge and NeoForge. Matching plugins and mods move over; the rest go to a visible disabled folder with a reason, and a readable report stays in the app. Worlds, properties, whitelist, ops and the playit setting stay untouched.
-- The Mods browser starts on the server's own game version and loader, and its result count is the real one.
-- Crafthost hosts required resource packs itself and fills in the reachable address, on the local network or through the tunnel. Several required packs merge into one custom pack.
-- The serve dialog always acts on the clicked row, and data packs no longer show resource-pack text.
+- The flat warm-grey redesign now covers every screen. The palette, sharp edges, quiet borders and amber accent are the same in the title bar, sidebar, server view, tabs and dialogs.
+- The server list is a dense table. Status, players, uptime, memory and actions are in one row for each server.
+- Mods and plugins results use a single-column list instead of a grid of cards.
+- Long Players and Settings pages scroll, so every control stays reachable at the minimum window size.
 
 Java runtime
 ------------
