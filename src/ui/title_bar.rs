@@ -35,7 +35,7 @@ pub fn show(ctx: &egui::Context, content: impl FnOnce(&mut Ui)) {
         .show_separator_line(false)
         .frame(
             egui::Frame::new()
-                .fill(theme::SIDEBAR)
+                .fill(theme::sidebar())
                 .inner_margin(egui::Margin::symmetric(SIDE_PADDING, 0)),
         )
         .show(ctx, |ui| {
@@ -43,7 +43,7 @@ pub fn show(ctx: &egui::Context, content: impl FnOnce(&mut Ui)) {
             ui.painter().hline(
                 rect.x_range(),
                 rect.bottom() - 0.5,
-                Stroke::new(1.0_f32, theme::LINE),
+                Stroke::new(1.0_f32, theme::line()),
             );
             // Leave the top few pixels to the resize edge. On a maximized
             // window there is no resize edge, so the whole strip can drag.
@@ -73,7 +73,7 @@ pub fn show(ctx: &egui::Context, content: impl FnOnce(&mut Ui)) {
                 RichText::new(crate::window::BRAND)
                     .size(16.5)
                     .strong()
-                    .color(theme::TEXT_STRONG),
+                    .color(theme::text_strong()),
             );
             // At the minimum window width the status toast and Java chip
             // need the room the subtitle would occupy.
@@ -81,7 +81,7 @@ pub fn show(ctx: &egui::Context, content: impl FnOnce(&mut Ui)) {
                 row.label(
                     RichText::new("Minecraft server manager")
                         .size(10.5)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 );
             }
 
@@ -119,7 +119,7 @@ pub(crate) fn paint_logo(ui: &Ui, rect: Rect) {
                 Vec2::splat(2.0 * unit),
             ),
             0,
-            theme::ACCENT,
+            theme::accent(),
         );
         painter.rect_filled(
             Rect::from_min_size(
@@ -127,7 +127,7 @@ pub(crate) fn paint_logo(ui: &Ui, rect: Rect) {
                 egui::vec2(12.0 * unit, 1.5 * unit),
             ),
             0,
-            theme::ACCENT.gamma_multiply(0.72),
+            theme::accent().gamma_multiply(0.72),
         );
     }
 }
@@ -164,17 +164,25 @@ fn control(ui: &mut Ui, kind: Control, label: &str) -> egui::Response {
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
 
     let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
     let close = matches!(kind, Control::Close);
-    let icon_color = if close && hovered {
-        theme::RED
+    let icon_color = if close && (hovered || pressed) {
+        theme::red()
     } else if hovered {
-        theme::TEXT_STRONG
+        theme::text_strong()
     } else {
-        theme::MUTED
+        theme::muted()
     };
 
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::ZERO, theme::SIDEBAR);
+    let background = if pressed {
+        theme::accent_dim()
+    } else if hovered {
+        theme::card_hover()
+    } else {
+        theme::sidebar()
+    };
+    painter.rect_filled(rect, CornerRadius::ZERO, background);
     let center = rect.center();
     let stroke = Stroke::new(1.5_f32, icon_color);
     match kind {

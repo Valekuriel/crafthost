@@ -14,13 +14,6 @@ use crate::model::AppConfig;
 use crate::runtime::{read_log_tail, Status};
 
 const RESET: &str = "\x1b[0m";
-const AMBER: &str = "\x1b[38;2;217;164;65m";
-const AMBER_DIM: &str = "\x1b[38;2;160;125;55m";
-const TEXT: &str = "\x1b[38;2;231;225;214m";
-const STRONG: &str = "\x1b[38;2;245;239;228m";
-const MUTED: &str = "\x1b[38;2;160;151;136m";
-const RED: &str = "\x1b[38;2;207;123;104m";
-const SELECTED: &str = "\x1b[48;2;55;47;33m";
 
 const DESKTOP_ENTRY: &str = "Desktop öffnen";
 
@@ -450,13 +443,21 @@ fn draw(
     message: Option<&(String, bool)>,
     out: &mut dyn Write,
 ) -> Result<(), Failure> {
+    let colors = crate::theme::tui();
+    let c_accent = colors.accent;
+    let c_accent_dim = colors.accent_dim;
+    let c_muted = colors.muted;
+    let c_red = colors.red;
     let mut frame = String::new();
     frame.push_str("\x1b[2J\x1b[H");
     line(
         &mut frame,
-        &format!("{AMBER}CRAFTHOST{RESET}  {MUTED}terminal{RESET}"),
+        &format!("{c_accent}CRAFTHOST{RESET}  {c_muted}terminal{RESET}"),
     );
-    line(&mut frame, &format!("{AMBER_DIM}{}{RESET}", "-".repeat(62)));
+    line(
+        &mut frame,
+        &format!("{c_accent_dim}{}{RESET}", "-".repeat(62)),
+    );
     match screen {
         Screen::Main => draw_main(app, selected, &mut frame),
         Screen::Server(id) => draw_server(app, id, action, &mut frame),
@@ -466,7 +467,7 @@ fn draw(
     frame.push('\r');
     frame.push('\n');
     if let Some((text, error)) = message {
-        let color = if *error { RED } else { AMBER };
+        let color = if *error { c_red } else { c_accent };
         line(&mut frame, &format!("{color}{text}{RESET}"));
     } else {
         line(&mut frame, "");
@@ -487,27 +488,30 @@ fn draw(
         })
         .collect();
     if let Some(job) = jobs.first() {
-        line(&mut frame, &format!("{MUTED}{job}{RESET}"));
+        line(&mut frame, &format!("{c_muted}{job}{RESET}"));
     } else {
         line(&mut frame, "");
     }
-    line(&mut frame, &format!("{AMBER_DIM}{}{RESET}", "-".repeat(62)));
+    line(
+        &mut frame,
+        &format!("{c_accent_dim}{}{RESET}", "-".repeat(62)),
+    );
     match screen {
         Screen::Main => line(
             &mut frame,
-            &format!("{MUTED}[Up/Down] select   [Enter] open   [q] quit{RESET}"),
+            &format!("{c_muted}[Up/Down] select   [Enter] open   [q] quit{RESET}"),
         ),
         Screen::Server(_) => line(
             &mut frame,
-            &format!("{MUTED}[Up/Down] select   [Enter] run   [Esc] back   [q] quit{RESET}"),
+            &format!("{c_muted}[Up/Down] select   [Enter] run   [Esc] back   [q] quit{RESET}"),
         ),
         Screen::Logs(_) => line(
             &mut frame,
-            &format!("{MUTED}Live log   [Esc] back   [q] quit{RESET}"),
+            &format!("{c_muted}Live log   [Esc] back   [q] quit{RESET}"),
         ),
         Screen::Backups(_) => line(
             &mut frame,
-            &format!("{MUTED}[Up/Down] select   [Enter] run   [Esc] back{RESET}"),
+            &format!("{c_muted}[Up/Down] select   [Enter] run   [Esc] back{RESET}"),
         ),
     }
     let _ = write!(out, "{frame}");
@@ -516,20 +520,26 @@ fn draw(
 }
 
 fn draw_main(app: &App, selected: usize, frame: &mut String) {
-    line(frame, &format!("{STRONG}Servers{RESET}"));
+    let colors = crate::theme::tui();
+    let c_accent = colors.accent;
+    let c_red = colors.red;
+    let c_strong = colors.strong;
+    let c_muted = colors.muted;
+    let c_text = colors.text;
+    line(frame, &format!("{c_strong}Servers{RESET}"));
     if app.cfg.servers.is_empty() {
         line(
             frame,
-            &format!("{MUTED}No servers yet. Create one with crafthost create.{RESET}"),
+            &format!("{c_muted}No servers yet. Create one with crafthost create.{RESET}"),
         );
     }
     for (index, server) in app.cfg.servers.iter().enumerate() {
         let status = app.status_of(&server.id);
         let color = match status {
-            Status::Running => AMBER,
-            Status::Starting | Status::Stopping => AMBER,
-            Status::StoppedUnexpectedly => RED,
-            Status::Stopped => MUTED,
+            Status::Running => c_accent,
+            Status::Starting | Status::Stopping => c_accent,
+            Status::StoppedUnexpectedly => c_red,
+            Status::Stopped => c_muted,
         };
         let text = format!("{:<30} {color}{:<22}{RESET}", server.name, status.label());
         row(frame, index == selected, &text);
@@ -538,32 +548,37 @@ fn draw_main(app: &App, selected: usize, frame: &mut String) {
     row(
         frame,
         selected == app.cfg.servers.len(),
-        &format!("{TEXT}{DESKTOP_ENTRY}{RESET}"),
+        &format!("{c_text}{DESKTOP_ENTRY}{RESET}"),
     );
 }
 
 fn draw_server(app: &mut App, id: &str, action: usize, frame: &mut String) {
+    let colors = crate::theme::tui();
+    let c_red = colors.red;
+    let c_strong = colors.strong;
+    let c_muted = colors.muted;
+    let c_text = colors.text;
     let Some(server) = app.cfg.find(id).cloned() else {
         line(
             frame,
-            &format!("{RED}This server is no longer configured.{RESET}"),
+            &format!("{c_red}This server is no longer configured.{RESET}"),
         );
         return;
     };
     let status = app.status_of(id);
     let port = Properties::load(&server.dir).port();
-    line(frame, &format!("{STRONG}{}{RESET}", server.name));
+    line(frame, &format!("{c_strong}{}{RESET}", server.name));
     line(
         frame,
         &format!(
-            "{MUTED}State{RESET} {:<20} {MUTED}Port{RESET} {port}",
+            "{c_muted}State{RESET} {:<20} {c_muted}Port{RESET} {port}",
             status.label()
         ),
     );
     line(
         frame,
         &format!(
-            "{MUTED}Software{RESET} {} {}",
+            "{c_muted}Software{RESET} {} {}",
             if server.software.is_empty() {
                 "-"
             } else {
@@ -574,16 +589,16 @@ fn draw_server(app: &mut App, id: &str, action: usize, frame: &mut String) {
     );
     line(
         frame,
-        &format!("{MUTED}Folder{RESET} {}", server.dir.display()),
+        &format!("{c_muted}Folder{RESET} {}", server.dir.display()),
     );
     if let Some(runtime) = app.runtimes.get(id) {
         if let Some(pid) = runtime.pid() {
-            line(frame, &format!("{MUTED}PID{RESET} {pid}"));
+            line(frame, &format!("{c_muted}PID{RESET} {pid}"));
         }
         if let Some(uptime) = runtime.uptime_secs() {
             line(
                 frame,
-                &format!("{MUTED}Uptime{RESET} {}m {}s", uptime / 60, uptime % 60),
+                &format!("{c_muted}Uptime{RESET} {}m {}s", uptime / 60, uptime % 60),
             );
         }
     }
@@ -602,15 +617,20 @@ fn draw_server(app: &mut App, id: &str, action: usize, frame: &mut String) {
         "Back",
     ];
     for (index, label) in actions.iter().enumerate() {
-        row(frame, index == action, &format!("{TEXT}{label}{RESET}"));
+        row(frame, index == action, &format!("{c_text}{label}{RESET}"));
     }
 }
 
 fn draw_logs(app: &App, id: &str, frame: &mut String) {
+    let colors = crate::theme::tui();
+    let c_red = colors.red;
+    let c_strong = colors.strong;
+    let c_muted = colors.muted;
+    let c_text = colors.text;
     let Some(server) = app.cfg.find(id) else {
         line(
             frame,
-            &format!("{RED}This server is no longer configured.{RESET}"),
+            &format!("{c_red}This server is no longer configured.{RESET}"),
         );
         return;
     };
@@ -618,39 +638,44 @@ fn draw_logs(app: &App, id: &str, frame: &mut String) {
     let status = app.live_status_of(id);
     line(
         frame,
-        &format!("{STRONG}Live log{RESET}  {MUTED}{}{RESET}", server.name),
+        &format!("{c_strong}Live log{RESET}  {c_muted}{}{RESET}", server.name),
     );
     match read_log_tail(&path, 18, status.is_active()) {
-        Ok(lines) if lines.is_empty() => line(frame, &format!("{MUTED}The log is empty.{RESET}")),
+        Ok(lines) if lines.is_empty() => line(frame, &format!("{c_muted}The log is empty.{RESET}")),
         Ok(lines) => {
             for log in lines {
-                line(frame, &format!("{TEXT}{log}{RESET}"));
+                line(frame, &format!("{c_text}{log}{RESET}"));
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             line(
                 frame,
-                &format!("{MUTED}No logs/latest.log yet. Start the server once.{RESET}"),
+                &format!("{c_muted}No logs/latest.log yet. Start the server once.{RESET}"),
             );
         }
         Err(error) => line(
             frame,
-            &format!("{RED}Could not read logs/latest.log: {error}{RESET}"),
+            &format!("{c_red}Could not read logs/latest.log: {error}{RESET}"),
         ),
     }
 }
 
 fn draw_backups(app: &mut App, id: &str, action: usize, frame: &mut String) {
+    let colors = crate::theme::tui();
+    let c_red = colors.red;
+    let c_strong = colors.strong;
+    let c_muted = colors.muted;
+    let c_text = colors.text;
     let Some(server) = app.cfg.find(id).cloned() else {
         line(
             frame,
-            &format!("{RED}This server is no longer configured.{RESET}"),
+            &format!("{c_red}This server is no longer configured.{RESET}"),
         );
         return;
     };
     line(
         frame,
-        &format!("{STRONG}Backups{RESET}  {MUTED}{}{RESET}", server.name),
+        &format!("{c_strong}Backups{RESET}  {c_muted}{}{RESET}", server.name),
     );
     app.refresh_backups(id);
     let backups: Vec<(String, String, u64)> = app
@@ -666,23 +691,23 @@ fn draw_backups(app: &mut App, id: &str, action: usize, frame: &mut String) {
     row(
         frame,
         action == 0,
-        &format!("{TEXT}Create backup now{RESET}"),
+        &format!("{c_text}Create backup now{RESET}"),
     );
     if backups.is_empty() {
-        line(frame, &format!("{MUTED}No backups yet.{RESET}"));
+        line(frame, &format!("{c_muted}No backups yet.{RESET}"));
     } else {
         for (name, created, size) in &backups {
             line(
                 frame,
                 &format!(
-                    "{TEXT}{name}{RESET}  {MUTED}{created}  {} MB{RESET}",
+                    "{c_text}{name}{RESET}  {c_muted}{created}  {} MB{RESET}",
                     size / (1024 * 1024)
                 ),
             );
         }
     }
     line(frame, "");
-    row(frame, action == 1, &format!("{TEXT}Back{RESET}"));
+    row(frame, action == 1, &format!("{c_text}Back{RESET}"));
 }
 
 fn line(frame: &mut String, text: &str) {
@@ -691,12 +716,15 @@ fn line(frame: &mut String, text: &str) {
 }
 
 fn row(frame: &mut String, selected: bool, text: &str) {
+    let colors = crate::theme::tui();
+    let c_accent = colors.accent;
+    let c_selected = colors.selected;
     let width = 62usize;
     let visible = visible_len(text);
     let padding = " ".repeat(width.saturating_sub(visible));
     if selected {
-        frame.push_str(SELECTED);
-        frame.push_str(AMBER);
+        frame.push_str(c_selected);
+        frame.push_str(c_accent);
         frame.push_str("> ");
         frame.push_str(text);
         frame.push_str(&padding);
@@ -756,6 +784,22 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains(DESKTOP_ENTRY));
         assert!(text.contains("[Up/Down] select"));
-        assert!(!text.contains('↑') && !text.contains('↓') && !text.contains('→'));
+        assert!(
+            !text.contains("\u{2191}") && !text.contains("\u{2193}") && !text.contains("\u{2192}")
+        );
+    }
+
+    #[test]
+    fn classic_scheme_paints_the_terminal_ui_green() {
+        let config = AppConfig {
+            color_scheme: crate::theme::ColorScheme::Classic,
+            ..Default::default()
+        };
+        let mut app = App::with_config(&egui::Context::default(), config);
+        let mut out = Vec::new();
+        draw(&mut app, &Screen::Main, 0, 0, None, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("\x1b[38;2;104;196;92m"));
+        assert!(!text.contains("\x1b[38;2;217;164;65m"));
     }
 }

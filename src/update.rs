@@ -717,7 +717,7 @@ fn download_asset_to(
     let _ = fs::remove_file(staged);
 
     let outcome = (|| {
-        progress(0.01, "Downloading the Crafthost update…");
+        progress(0.01, "Downloading the Crafthost update...");
         minecraft::download_to_limited_cancellable(
             &asset.download_url,
             &part,
@@ -729,7 +729,7 @@ fn download_asset_to(
         if cancel.load(Ordering::SeqCst) {
             return Err("Update download cancelled.".to_string());
         }
-        progress(0.94, "Checking the update SHA-256…");
+        progress(0.94, "Checking the update SHA-256...");
         verify_asset(&part, asset)?;
         #[cfg(unix)]
         {

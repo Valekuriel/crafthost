@@ -1,42 +1,253 @@
 //! One flat, warm-dark visual language for the whole app.
 //!
-//! The colours and sizes here are the only style source. Screens use these
-//! constants and the small shared widgets below instead of local colour values.
+//! Every colour comes from the two small [`Palette`] tables below. Screens ask
+//! [`accent`] and its siblings at paint time, so switching the scheme changes
+//! only colours and never the layout. The same table feeds the terminal UI.
+
+use std::cell::Cell;
 
 use egui::{Color32, FontFamily, FontId, Stroke, TextStyle};
+use serde::{Deserialize, Serialize};
 
-/// Sidebar and title bar. Warm near-black.
-pub const SIDEBAR: Color32 = Color32::from_rgb(28, 27, 25);
-/// Main page and dialog surface.
-pub const BG: Color32 = Color32::from_rgb(32, 31, 29);
-/// Section surface. One step above the page, still flat.
-pub const PANEL: Color32 = Color32::from_rgb(37, 35, 32);
-/// A quiet row or control surface.
-pub const CARD: Color32 = Color32::from_rgb(41, 39, 35);
-pub const CARD_HOVER: Color32 = Color32::from_rgb(48, 45, 40);
-pub const CARD_SELECTED: Color32 = Color32::from_rgb(55, 47, 33);
-/// Input and console surface.
-pub const INPUT: Color32 = Color32::from_rgb(24, 23, 21);
-/// Quiet borders. These replace boxes and shadows.
-pub const LINE: Color32 = Color32::from_rgb(57, 53, 46);
-pub const LINE_STRONG: Color32 = Color32::from_rgb(82, 73, 58);
-pub const TEXT: Color32 = Color32::from_rgb(231, 225, 214);
-pub const TEXT_STRONG: Color32 = Color32::from_rgb(245, 239, 228);
-pub const MUTED: Color32 = Color32::from_rgb(160, 151, 136);
-pub const LABEL_MUTED: Color32 = Color32::from_rgb(186, 174, 154);
-pub const ACCENT: Color32 = Color32::from_rgb(217, 164, 65);
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(232, 181, 83);
-pub const ACCENT_DIM: Color32 = Color32::from_rgb(59, 48, 30);
-pub const ON_ACCENT: Color32 = Color32::from_rgb(24, 21, 16);
-pub const AMBER: Color32 = ACCENT;
-pub const RESOURCE_AMBER: Color32 = ACCENT;
-pub const RED: Color32 = Color32::from_rgb(207, 123, 104);
-pub const RED_DIM: Color32 = Color32::from_rgb(58, 38, 34);
-pub const BLUE: Color32 = Color32::from_rgb(154, 171, 173);
-pub const SCROLL_TRACK: Color32 = BG;
-pub const SCROLL_HANDLE: Color32 = Color32::from_rgb(82, 76, 65);
-pub const SCROLL_HANDLE_HOVER: Color32 = ACCENT;
-pub const SCROLL_WIDTH: f32 = 8.0;
+/// A complete colour scheme. Keep this a plain table: no per-screen branches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    /// Sidebar and title bar.
+    pub sidebar: Color32,
+    /// Main page and dialog surface.
+    pub bg: Color32,
+    /// Section surface. One step above the page, still flat.
+    pub panel: Color32,
+    /// A quiet row or control surface.
+    pub card: Color32,
+    pub card_hover: Color32,
+    pub card_selected: Color32,
+    /// Input and console surface.
+    pub input: Color32,
+    /// Quiet borders. These replace boxes and shadows.
+    pub line: Color32,
+    pub line_strong: Color32,
+    pub text: Color32,
+    pub text_strong: Color32,
+    pub muted: Color32,
+    pub label_muted: Color32,
+    pub accent: Color32,
+    pub accent_hover: Color32,
+    pub accent_dim: Color32,
+    pub on_accent: Color32,
+    pub red: Color32,
+    pub red_dim: Color32,
+    pub blue: Color32,
+    pub scroll_track: Color32,
+    pub scroll_handle: Color32,
+    pub scroll_handle_hover: Color32,
+}
+
+/// The default warm-dark scheme with the amber accent.
+pub const AMBER: Palette = Palette {
+    sidebar: Color32::from_rgb(28, 27, 25),
+    bg: Color32::from_rgb(32, 31, 29),
+    panel: Color32::from_rgb(37, 35, 32),
+    card: Color32::from_rgb(41, 39, 35),
+    card_hover: Color32::from_rgb(48, 45, 40),
+    card_selected: Color32::from_rgb(55, 47, 33),
+    input: Color32::from_rgb(24, 23, 21),
+    line: Color32::from_rgb(57, 53, 46),
+    line_strong: Color32::from_rgb(82, 73, 58),
+    text: Color32::from_rgb(231, 225, 214),
+    text_strong: Color32::from_rgb(245, 239, 228),
+    muted: Color32::from_rgb(160, 151, 136),
+    label_muted: Color32::from_rgb(186, 174, 154),
+    accent: Color32::from_rgb(217, 164, 65),
+    accent_hover: Color32::from_rgb(232, 181, 83),
+    accent_dim: Color32::from_rgb(59, 48, 30),
+    on_accent: Color32::from_rgb(24, 21, 16),
+    red: Color32::from_rgb(207, 123, 104),
+    red_dim: Color32::from_rgb(58, 38, 34),
+    blue: Color32::from_rgb(154, 171, 173),
+    scroll_track: Color32::from_rgb(32, 31, 29),
+    scroll_handle: Color32::from_rgb(82, 76, 65),
+    scroll_handle_hover: Color32::from_rgb(217, 164, 65),
+};
+
+/// The old neutral-dark scheme with the green accent. Same layout as Amber.
+pub const CLASSIC: Palette = Palette {
+    sidebar: Color32::from_rgb(13, 15, 18),
+    bg: Color32::from_rgb(16, 18, 21),
+    panel: Color32::from_rgb(22, 25, 29),
+    card: Color32::from_rgb(30, 34, 39),
+    card_hover: Color32::from_rgb(38, 43, 49),
+    card_selected: Color32::from_rgb(36, 48, 38),
+    input: Color32::from_rgb(12, 14, 16),
+    line: Color32::from_rgb(42, 48, 54),
+    line_strong: Color32::from_rgb(59, 68, 76),
+    text: Color32::from_rgb(216, 222, 228),
+    text_strong: Color32::from_rgb(242, 245, 247),
+    muted: Color32::from_rgb(127, 138, 147),
+    label_muted: Color32::from_rgb(169, 179, 188),
+    accent: Color32::from_rgb(104, 196, 92),
+    accent_hover: Color32::from_rgb(125, 213, 111),
+    accent_dim: Color32::from_rgb(45, 74, 44),
+    on_accent: Color32::from_rgb(11, 18, 10),
+    red: Color32::from_rgb(207, 123, 104),
+    red_dim: Color32::from_rgb(58, 38, 34),
+    blue: Color32::from_rgb(154, 171, 173),
+    scroll_track: Color32::from_rgb(16, 18, 21),
+    scroll_handle: Color32::from_rgb(74, 85, 94),
+    scroll_handle_hover: Color32::from_rgb(104, 196, 92),
+};
+
+/// The persisted appearance choice. Amber is the default for old configs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorScheme {
+    #[default]
+    Amber,
+    Classic,
+}
+
+impl ColorScheme {
+    pub const ALL: [Self; 2] = [Self::Amber, Self::Classic];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Amber => "Amber",
+            Self::Classic => "Classic",
+        }
+    }
+
+    pub fn palette(self) -> &'static Palette {
+        match self {
+            Self::Amber => &AMBER,
+            Self::Classic => &CLASSIC,
+        }
+    }
+}
+
+thread_local! {
+    static ACTIVE: Cell<ColorScheme> = const { Cell::new(ColorScheme::Amber) };
+}
+
+pub fn set_scheme(scheme: ColorScheme) {
+    ACTIVE.with(|active| active.set(scheme));
+}
+
+pub fn scheme() -> ColorScheme {
+    ACTIVE.with(Cell::get)
+}
+
+pub fn palette() -> &'static Palette {
+    scheme().palette()
+}
+
+pub fn sidebar() -> Color32 {
+    palette().sidebar
+}
+pub fn bg() -> Color32 {
+    palette().bg
+}
+pub fn panel() -> Color32 {
+    palette().panel
+}
+pub fn card_color() -> Color32 {
+    palette().card
+}
+pub fn card_hover() -> Color32 {
+    palette().card_hover
+}
+pub fn card_selected() -> Color32 {
+    palette().card_selected
+}
+pub fn input() -> Color32 {
+    palette().input
+}
+pub fn line() -> Color32 {
+    palette().line
+}
+pub fn line_strong() -> Color32 {
+    palette().line_strong
+}
+pub fn text() -> Color32 {
+    palette().text
+}
+pub fn text_strong() -> Color32 {
+    palette().text_strong
+}
+pub fn muted() -> Color32 {
+    palette().muted
+}
+pub fn label_muted() -> Color32 {
+    palette().label_muted
+}
+pub fn accent() -> Color32 {
+    palette().accent
+}
+pub fn accent_hover() -> Color32 {
+    palette().accent_hover
+}
+pub fn accent_dim() -> Color32 {
+    palette().accent_dim
+}
+pub fn on_accent() -> Color32 {
+    palette().on_accent
+}
+pub fn red() -> Color32 {
+    palette().red
+}
+pub fn red_dim() -> Color32 {
+    palette().red_dim
+}
+pub fn blue() -> Color32 {
+    palette().blue
+}
+pub fn scroll_track() -> Color32 {
+    palette().scroll_track
+}
+pub fn scroll_handle() -> Color32 {
+    palette().scroll_handle
+}
+pub fn scroll_handle_hover() -> Color32 {
+    palette().scroll_handle_hover
+}
+
+/// ANSI colours for the terminal UI, selected from the same scheme table.
+#[derive(Clone, Copy)]
+pub struct TuiPalette {
+    pub accent: &'static str,
+    pub accent_dim: &'static str,
+    pub text: &'static str,
+    pub strong: &'static str,
+    pub muted: &'static str,
+    pub red: &'static str,
+    pub selected: &'static str,
+}
+
+const TUI_AMBER: TuiPalette = TuiPalette {
+    accent: "\x1b[38;2;217;164;65m",
+    accent_dim: "\x1b[38;2;160;125;55m",
+    text: "\x1b[38;2;231;225;214m",
+    strong: "\x1b[38;2;245;239;228m",
+    muted: "\x1b[38;2;160;151;136m",
+    red: "\x1b[38;2;207;123;104m",
+    selected: "\x1b[48;2;55;47;33m",
+};
+
+const TUI_CLASSIC: TuiPalette = TuiPalette {
+    accent: "\x1b[38;2;104;196;92m",
+    accent_dim: "\x1b[38;2;45;74;44m",
+    text: "\x1b[38;2;216;222;228m",
+    strong: "\x1b[38;2;242;245;247m",
+    muted: "\x1b[38;2;127;138;147m",
+    red: "\x1b[38;2;207;123;104m",
+    selected: "\x1b[48;2;45;74;44m",
+};
+
+pub fn tui() -> TuiPalette {
+    match scheme() {
+        ColorScheme::Amber => TUI_AMBER,
+        ColorScheme::Classic => TUI_CLASSIC,
+    }
+}
 
 /// The few sizes the dense layout uses. Keep new screens on this scale.
 pub const CARD_MARGIN: i8 = SECTION_MARGIN;
@@ -46,6 +257,8 @@ pub const SECTION_MARGIN: i8 = 12;
 pub const ROW_HEIGHT: f32 = 30.0;
 pub const COMPACT_ROW_HEIGHT: f32 = 26.0;
 pub const BUTTON_HEIGHT: f32 = 26.0;
+/// No mouse target may be smaller than this in either direction.
+pub const MIN_HIT_SIZE: f32 = 24.0;
 pub const TAB_HEIGHT: f32 = 30.0;
 pub const TITLE_HEIGHT: f32 = 40.0;
 pub const SIDEBAR_WIDTH: f32 = 238.0;
@@ -54,6 +267,7 @@ pub const GROUP_GAP: f32 = 12.0;
 
 pub fn install(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
+    let colors = palette();
 
     style.text_styles = [
         (
@@ -77,22 +291,22 @@ pub fn install(ctx: &egui::Context) {
     .into();
 
     let mut v = egui::Visuals::dark();
-    v.panel_fill = BG;
-    v.window_fill = PANEL;
-    v.window_stroke = Stroke::new(1.0_f32, LINE_STRONG);
+    v.panel_fill = colors.bg;
+    v.window_fill = colors.panel;
+    v.window_stroke = Stroke::new(1.0_f32, colors.line_strong);
     v.window_corner_radius = egui::CornerRadius::ZERO;
     v.menu_corner_radius = egui::CornerRadius::ZERO;
     v.window_shadow = egui::epaint::Shadow::NONE;
     v.popup_shadow = egui::epaint::Shadow::NONE;
-    v.extreme_bg_color = INPUT;
-    v.faint_bg_color = SIDEBAR;
-    v.override_text_color = Some(TEXT);
-    v.selection.bg_fill = ACCENT_DIM;
-    v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-    v.hyperlink_color = ACCENT;
-    v.warn_fg_color = AMBER;
-    v.error_fg_color = RED;
-    v.text_cursor.stroke = Stroke::new(1.0_f32, ACCENT);
+    v.extreme_bg_color = colors.input;
+    v.faint_bg_color = colors.sidebar;
+    v.override_text_color = Some(colors.text);
+    v.selection.bg_fill = colors.accent_dim;
+    v.selection.stroke = Stroke::new(1.0_f32, colors.accent);
+    v.hyperlink_color = colors.accent;
+    v.warn_fg_color = colors.accent;
+    v.error_fg_color = colors.red;
+    v.text_cursor.stroke = Stroke::new(1.0_f32, colors.accent);
     v.handle_shape = egui::style::HandleShape::Rect { aspect_ratio: 1.0 };
     v.striped = false;
 
@@ -106,25 +320,25 @@ pub fn install(ctx: &egui::Context) {
         w.corner_radius = egui::CornerRadius::ZERO;
         w.expansion = 0.0;
     }
-    v.widgets.noninteractive.bg_fill = PANEL;
-    v.widgets.noninteractive.weak_bg_fill = PANEL;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    v.widgets.inactive.bg_fill = CARD;
+    v.widgets.noninteractive.bg_fill = colors.panel;
+    v.widgets.noninteractive.weak_bg_fill = colors.panel;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, colors.line);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, colors.text);
+    v.widgets.inactive.bg_fill = colors.card;
     v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, LINE);
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    v.widgets.hovered.bg_fill = CARD_HOVER;
-    v.widgets.hovered.weak_bg_fill = CARD_HOVER;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, LINE_STRONG);
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_STRONG);
-    v.widgets.active.bg_fill = ACCENT_DIM;
-    v.widgets.active.weak_bg_fill = ACCENT_DIM;
-    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
-    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT_STRONG);
-    v.widgets.open.bg_fill = PANEL;
-    v.widgets.open.weak_bg_fill = PANEL;
-    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, LINE_STRONG);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, colors.line);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, colors.text);
+    v.widgets.hovered.bg_fill = colors.card_hover;
+    v.widgets.hovered.weak_bg_fill = colors.card_hover;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, colors.line_strong);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, colors.text_strong);
+    v.widgets.active.bg_fill = colors.accent_dim;
+    v.widgets.active.weak_bg_fill = colors.accent_dim;
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, colors.accent);
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, colors.text_strong);
+    v.widgets.open.bg_fill = colors.panel;
+    v.widgets.open.weak_bg_fill = colors.panel;
+    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, colors.line_strong);
 
     style.visuals = v;
     style.spacing.item_spacing = egui::vec2(6.0, 5.0);
@@ -150,8 +364,9 @@ fn scroll_style() -> egui::style::ScrollStyle {
 }
 
 fn apply_scroll_visuals(style: &mut egui::Style) {
+    let colors = palette();
     style.spacing.scroll = scroll_style();
-    style.visuals.extreme_bg_color = SCROLL_TRACK;
+    style.visuals.extreme_bg_color = colors.scroll_track;
     for widgets in [
         &mut style.visuals.widgets.noninteractive,
         &mut style.visuals.widgets.inactive,
@@ -161,10 +376,12 @@ fn apply_scroll_visuals(style: &mut egui::Style) {
     ] {
         widgets.corner_radius = egui::CornerRadius::ZERO;
     }
-    style.visuals.widgets.inactive.bg_fill = SCROLL_HANDLE;
-    style.visuals.widgets.hovered.bg_fill = SCROLL_HANDLE_HOVER;
-    style.visuals.widgets.active.bg_fill = SCROLL_HANDLE_HOVER;
+    style.visuals.widgets.inactive.bg_fill = colors.scroll_handle;
+    style.visuals.widgets.hovered.bg_fill = colors.scroll_handle_hover;
+    style.visuals.widgets.active.bg_fill = colors.scroll_handle_hover;
 }
+
+pub const SCROLL_WIDTH: f32 = 8.0;
 
 pub fn scroll_area<R>(
     ui: &mut egui::Ui,
@@ -199,8 +416,8 @@ pub fn combo_box<R>(
 /// A flat section surface. A hairline border is the only separation.
 pub fn card() -> egui::Frame {
     egui::Frame::new()
-        .fill(PANEL)
-        .stroke(Stroke::new(1.0_f32, LINE))
+        .fill(panel())
+        .stroke(Stroke::new(1.0_f32, line()))
         .corner_radius(egui::CornerRadius::ZERO)
         .inner_margin(egui::Margin::same(SECTION_MARGIN))
 }
@@ -208,14 +425,14 @@ pub fn card() -> egui::Frame {
 /// A recessed control well, used for tables, editors and stats.
 pub fn inset() -> egui::Frame {
     egui::Frame::new()
-        .fill(INPUT)
-        .stroke(Stroke::new(1.0_f32, LINE))
+        .fill(input())
+        .stroke(Stroke::new(1.0_f32, line()))
         .corner_radius(egui::CornerRadius::ZERO)
         .inner_margin(egui::Margin::same(10))
 }
 
 pub fn field(ui: &mut egui::Ui, label: &str, hint: &str, value: &mut String) -> egui::Response {
-    let label = ui.label(egui::RichText::new(label).size(10.5).color(MUTED));
+    let label = ui.label(egui::RichText::new(label).size(10.5).color(muted()));
     ui.add(
         egui::TextEdit::singleline(value)
             .hint_text(hint)
@@ -243,67 +460,99 @@ pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 pub fn primary_button_enabled(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
-    ui.add_enabled(
+    let response = ui.add_enabled(
         enabled,
-        egui::Button::new(egui::RichText::new(text).color(ON_ACCENT).strong())
-            .fill(ACCENT)
-            .stroke(Stroke::new(1.0_f32, ACCENT))
+        egui::Button::new(egui::RichText::new(text).color(on_accent()).strong())
+            .fill(accent())
+            .stroke(Stroke::new(1.0_f32, accent()))
             .corner_radius(egui::CornerRadius::ZERO)
             .min_size(egui::vec2(0.0, BUTTON_HEIGHT)),
-    )
+    );
+    button_feedback(ui, &response);
+    response
 }
 
 pub fn danger_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(egui::RichText::new(text).color(RED))
+    let response = ui.add(
+        egui::Button::new(egui::RichText::new(text).color(red()))
             .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0_f32, RED.gamma_multiply(0.55)))
+            .stroke(Stroke::new(1.0_f32, red().gamma_multiply(0.55)))
             .corner_radius(egui::CornerRadius::ZERO)
             .min_size(egui::vec2(0.0, BUTTON_HEIGHT)),
-    )
+    );
+    button_feedback(ui, &response);
+    response
 }
 
 pub fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(egui::RichText::new(text).color(TEXT))
+    let response = ui.add(
+        egui::Button::new(egui::RichText::new(text).color(palette().text))
             .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0_f32, LINE))
+            .stroke(Stroke::new(1.0_f32, line()))
             .corner_radius(egui::CornerRadius::ZERO)
             .min_size(egui::vec2(0.0, BUTTON_HEIGHT)),
-    )
+    );
+    button_feedback(ui, &response);
+    response
 }
 
 /// A quiet text action with no box, for dense toolbars.
 pub fn text_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(egui::RichText::new(text).size(11.0).color(TEXT))
+    let response = ui.add(
+        egui::Button::new(egui::RichText::new(text).size(11.0).color(palette().text))
             .frame(false)
             .min_size(egui::vec2(0.0, COMPACT_ROW_HEIGHT)),
-    )
+    );
+    button_feedback(ui, &response);
+    response
 }
 
 pub fn chip_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(egui::RichText::new(text).size(10.0).color(MUTED))
+    let response = ui.add(
+        egui::Button::new(egui::RichText::new(text).size(10.0).color(muted()))
             .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0_f32, LINE))
+            .stroke(Stroke::new(1.0_f32, line()))
             .corner_radius(egui::CornerRadius::ZERO)
-            .min_size(egui::vec2(0.0, 20.0)),
-    )
+            .min_size(egui::vec2(0.0, MIN_HIT_SIZE)),
+    );
+    button_feedback(ui, &response);
+    response
 }
 
-/// Slider rail and handle in amber. The generic egui style uses the same
-/// colour for both, which makes a lone square read as a checkbox.
+/// Explicit fill/stroke values bypass egui's hover and active widget colours.
+/// Paint a translucent state layer over the finished button instead, so the
+/// whole visible rectangle gives the same hover and pressed feedback.
+fn button_feedback(ui: &egui::Ui, response: &egui::Response) {
+    let (color, alpha, width): (Color32, u8, f32) = if response.is_pointer_button_down_on() {
+        (accent(), 70, 2.0)
+    } else if response.hovered() {
+        (text_strong(), 18, 1.0)
+    } else {
+        return;
+    };
+    let overlay = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
+    let painter = ui.painter();
+    painter.rect_filled(response.rect, egui::CornerRadius::ZERO, overlay);
+    painter.rect_stroke(
+        response.rect,
+        egui::CornerRadius::ZERO,
+        Stroke::new(width, accent()),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// Slider rail and handle in the active accent. The generic egui style uses
+/// the same colour for both, which makes a lone square read as a checkbox.
 pub fn slider_scope<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.scope(|ui| {
         let visuals = &mut ui.style_mut().visuals;
         visuals.slider_trailing_fill = true;
-        visuals.widgets.inactive.bg_fill = ACCENT_DIM;
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, ACCENT);
-        visuals.widgets.hovered.bg_fill = ACCENT_DIM;
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, ACCENT_HOVER);
-        visuals.widgets.active.bg_fill = ACCENT_DIM;
-        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, ACCENT_HOVER);
+        visuals.widgets.inactive.bg_fill = accent_dim();
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, accent());
+        visuals.widgets.hovered.bg_fill = accent_dim();
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, accent_hover());
+        visuals.widgets.active.bg_fill = accent_dim();
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, accent_hover());
         add(ui)
     })
     .inner
@@ -315,10 +564,10 @@ pub fn section_title(ui: &mut egui::Ui, text: &str, note: &str) {
             egui::RichText::new(text)
                 .size(10.0)
                 .strong()
-                .color(LABEL_MUTED),
+                .color(label_muted()),
         );
         if !note.is_empty() {
-            ui.label(egui::RichText::new(note).size(10.0).color(MUTED));
+            ui.label(egui::RichText::new(note).size(10.0).color(muted()));
         }
     });
     ui.add_space(2.0);
@@ -329,7 +578,7 @@ pub fn heading(ui: &mut egui::Ui, text: &str) {
         egui::RichText::new(text)
             .size(20.0)
             .strong()
-            .color(TEXT_STRONG),
+            .color(text_strong()),
     );
 }
 
@@ -337,22 +586,40 @@ pub fn separator(ui: &mut egui::Ui) {
     let rect = ui.available_rect_before_wrap();
     let y = rect.top() + ui.spacing().item_spacing.y * 0.5;
     ui.painter()
-        .hline(rect.x_range(), y, Stroke::new(1.0_f32, LINE));
+        .hline(rect.x_range(), y, Stroke::new(1.0_f32, line()));
     ui.add_space(ui.spacing().item_spacing.y);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
 
     #[test]
-    fn palette_is_warm_flat_and_sharp() {
-        assert_eq!(SIDEBAR, Color32::from_rgb(28, 27, 25));
-        assert_eq!(BG, Color32::from_rgb(32, 31, 29));
-        assert_eq!(ACCENT, Color32::from_rgb(217, 164, 65));
-        assert_eq!(AMBER, ACCENT);
+    fn palette_is_flat_sharp_and_has_two_real_schemes() {
+        assert_eq!(AMBER.sidebar, Color32::from_rgb(28, 27, 25));
+        assert_eq!(AMBER.accent, Color32::from_rgb(217, 164, 65));
+        assert_eq!(CLASSIC.accent, Color32::from_rgb(104, 196, 92));
+        assert_eq!(CLASSIC.bg, Color32::from_rgb(16, 18, 21));
+        assert_ne!(AMBER.accent, CLASSIC.accent);
         assert_eq!(card().corner_radius, egui::CornerRadius::ZERO);
         assert_eq!(inset().corner_radius, egui::CornerRadius::ZERO);
+    }
+
+    #[test]
+    fn switching_scheme_changes_colours_but_not_sizes() {
+        set_scheme(ColorScheme::Amber);
+        let amber = accent();
+        let row = ROW_HEIGHT;
+        set_scheme(ColorScheme::Classic);
+        assert_eq!(scheme(), ColorScheme::Classic);
+        assert_eq!(accent(), CLASSIC.accent);
+        assert_ne!(accent(), amber);
+        assert_eq!(ROW_HEIGHT, row);
+        assert_eq!(tui().accent, TUI_CLASSIC.accent);
+        set_scheme(ColorScheme::Amber);
+        assert_eq!(accent(), AMBER.accent);
     }
 
     #[test]
@@ -375,6 +642,47 @@ mod tests {
     }
 
     #[test]
+    fn every_source_character_has_a_bundled_glyph() {
+        fn source_files(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("src is readable") {
+                let path = entry.expect("source entry").path();
+                if path.is_dir() {
+                    source_files(&path, out);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("glyph probe");
+            });
+        });
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        source_files(&root, &mut files);
+        let mut found = BTreeSet::new();
+        for path in files {
+            let text = std::fs::read_to_string(&path).expect("source is UTF-8");
+            for ch in text.chars().filter(|ch| !ch.is_ascii()) {
+                found.insert((path.clone(), ch));
+            }
+        }
+        let font = FontId::proportional(13.0);
+        for (path, ch) in found {
+            assert!(
+                ctx.fonts(|fonts| fonts.has_glyph(&font, ch)),
+                "{} contains {ch:?}, which the bundled font cannot draw",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
     fn scroll_style_is_square_and_quiet() {
         let scroll = scroll_style();
         assert!(!scroll.floating);
@@ -386,10 +694,17 @@ mod tests {
 
         let mut style = egui::Style::default();
         apply_scroll_visuals(&mut style);
-        assert_eq!(style.visuals.extreme_bg_color, SCROLL_TRACK);
-        assert_eq!(style.visuals.widgets.inactive.bg_fill, SCROLL_HANDLE);
-        assert_eq!(style.visuals.widgets.hovered.bg_fill, SCROLL_HANDLE_HOVER);
-        assert_eq!(style.visuals.widgets.active.bg_fill, SCROLL_HANDLE_HOVER);
+        let colors = palette();
+        assert_eq!(style.visuals.extreme_bg_color, colors.scroll_track);
+        assert_eq!(style.visuals.widgets.inactive.bg_fill, colors.scroll_handle);
+        assert_eq!(
+            style.visuals.widgets.hovered.bg_fill,
+            colors.scroll_handle_hover
+        );
+        assert_eq!(
+            style.visuals.widgets.active.bg_fill,
+            colors.scroll_handle_hover
+        );
         for widgets in [
             &style.visuals.widgets.noninteractive,
             &style.visuals.widgets.inactive,
@@ -436,9 +751,10 @@ mod tests {
         let output = last.expect("rendered frame");
         let mut handles = Vec::new();
         let mut tracks = Vec::new();
+        let colors = palette();
         for clipped in &output.shapes {
-            collect_fill_rects(&clipped.shape, SCROLL_HANDLE, &mut handles);
-            collect_fill_rects(&clipped.shape, SCROLL_TRACK, &mut tracks);
+            collect_fill_rects(&clipped.shape, colors.scroll_handle, &mut handles);
+            collect_fill_rects(&clipped.shape, colors.scroll_track, &mut tracks);
         }
         assert!(handles.len() >= 2);
         assert!(tracks.len() >= 2);

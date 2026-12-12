@@ -68,7 +68,7 @@ pub enum RunOutcome {
     Aborted,
     /// A record written by an older build before restart completion was
     /// recorded. Loading converts it to this honest state rather than showing
-    /// a permanent “requested”.
+    /// a permanent "requested".
     Requested,
     Unknown,
 }
@@ -87,7 +87,7 @@ impl RunOutcome {
 
     /// Restart actions can observe only that the stop command was accepted, not
     /// the later JVM relaunch. The card therefore avoids the generic
-    /// “Succeeded” label even though the stored outcome is `Success`.
+    /// "Succeeded" label even though the stored outcome is `Success`.
     pub fn restart_label(self) -> &'static str {
         match self {
             RunOutcome::Success => "Stop accepted",

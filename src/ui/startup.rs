@@ -41,13 +41,13 @@ impl App {
                 ui.label(
                     RichText::new(format!("Crafthost {VERSION}"))
                         .size(11.5)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 );
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new("Please read and accept these terms before you use Crafthost.")
                         .size(12.5)
-                        .color(theme::TEXT),
+                        .color(theme::text()),
                 );
                 ui.add_space(8.0);
 
@@ -61,19 +61,23 @@ impl App {
                             RichText::new("Terms of Use")
                                 .size(13.0)
                                 .strong()
-                                .color(theme::TEXT),
+                                .color(theme::text()),
                         );
                         ui.add_space(4.0);
-                        ui.label(RichText::new(legal::TERMS).size(11.0).color(theme::TEXT));
+                        ui.label(RichText::new(legal::TERMS).size(11.0).color(theme::text()));
                         ui.add_space(12.0);
                         ui.label(
                             RichText::new("Privacy Policy")
                                 .size(13.0)
                                 .strong()
-                                .color(theme::TEXT),
+                                .color(theme::text()),
                         );
                         ui.add_space(4.0);
-                        ui.label(RichText::new(legal::PRIVACY).size(11.0).color(theme::TEXT));
+                        ui.label(
+                            RichText::new(legal::PRIVACY)
+                                .size(11.0)
+                                .color(theme::text()),
+                        );
                     },
                 );
 
@@ -111,7 +115,7 @@ impl App {
                     RichText::new(format!("What's new in {VERSION}"))
                         .size(18.0)
                         .strong()
-                        .color(theme::TEXT),
+                        .color(theme::text()),
                 );
                 ui.add_space(8.0);
 
@@ -124,16 +128,16 @@ impl App {
                         if let Some(lines) = &self.startup.note_lines {
                             for line in lines {
                                 ui.label(
-                                    RichText::new(format!("• {line}"))
+                                    RichText::new(format!("- {line}"))
                                         .size(12.0)
-                                        .color(theme::TEXT),
+                                        .color(theme::text()),
                                 );
                             }
                         } else if self.startup.notes_error.is_some() {
                             ui.label(
                                 RichText::new("The update notes could not be loaded.")
                                     .size(12.0)
-                                    .color(theme::MUTED),
+                                    .color(theme::muted()),
                             );
                             if theme::ghost_button(ui, "Retry").clicked() {
                                 retry = true;
@@ -142,9 +146,9 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label(
-                                    RichText::new("Loading the update notes…")
+                                    RichText::new("Loading the update notes...")
                                         .size(12.0)
-                                        .color(theme::MUTED),
+                                        .color(theme::muted()),
                                 );
                             });
                         }

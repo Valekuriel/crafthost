@@ -20,7 +20,7 @@ impl App {
                 ui.label(
                     RichText::new("switch, presets and multiworld")
                         .size(11.5)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::ghost_button(ui, "Multiworld").clicked() {
@@ -78,19 +78,19 @@ impl App {
                 }
                 if !sent.is_empty() {
                     if !status.is_empty() {
-                        status.push_str(" · ");
+                        status.push_str(" - ");
                     }
                     status.push_str(&format!("waiting for Multiverse: {}", sent.join(", ")));
                 }
                 if !created.is_empty() {
                     if !status.is_empty() {
-                        status.push_str(" · ");
+                        status.push_str(" - ");
                     }
                     status.push_str(&format!("created: {}", created.join(", ")));
                 }
                 if !present.is_empty() {
                     if !status.is_empty() {
-                        status.push_str(" · ");
+                        status.push_str(" - ");
                     }
                     status.push_str(&format!("already present: {}", present.join(", ")));
                 }
@@ -99,7 +99,7 @@ impl App {
                         "Multiworld: {status}. Commands run after the server reports ready."
                     ))
                     .size(10.5)
-                    .color(theme::ACCENT),
+                    .color(theme::accent()),
                 );
             }
             if !failed.is_empty() {
@@ -108,7 +108,7 @@ impl App {
                         egui::Label::new(
                             RichText::new(format!("Multiworld failed: {failure}."))
                                 .size(10.5)
-                                .color(theme::RED),
+                                .color(theme::red()),
                         )
                         .wrap(),
                     );
@@ -129,7 +129,7 @@ impl App {
             if let Some(cfg) = self.cfg.find(id) {
                 ui.label(
                     RichText::new(format!(
-                        "{} · Minecraft {}",
+                        "{} - Minecraft {}",
                         if cfg.software.is_empty() {
                             "Unknown software"
                         } else {
@@ -142,7 +142,7 @@ impl App {
                         }
                     ))
                     .size(11.0)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
             }
             ui.label(
@@ -153,7 +153,7 @@ impl App {
                      files without a matching build are disabled, never deleted.",
                 )
                 .size(10.5)
-                .color(theme::MUTED),
+                .color(theme::muted()),
             );
         });
     }
@@ -223,13 +223,13 @@ impl App {
                          regenerated.",
                     )
                     .size(11.5)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
 
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(format!(
-                        "Carried across: {} · {} · {} · {} · {} · {}",
+                        "Carried across: {} - {} - {} - {} - {} - {}",
                         count_label(assets.worlds.len(), "world", "worlds"),
                         count_label(assets.players, "player", "players"),
                         count_label(assets.plugins, "plugin", "plugins"),
@@ -238,7 +238,7 @@ impl App {
                         count_label(assets.config_files, "config", "configs")
                     ))
                     .size(11.5)
-                    .color(theme::ACCENT),
+                    .color(theme::accent()),
                 );
 
                 ui.add_space(6.0);
@@ -249,7 +249,7 @@ impl App {
                         count_label(assets.mods, "mod", "mods")
                     ))
                     .size(10.5)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
 
                 ui.add_space(10.0);
@@ -258,16 +258,16 @@ impl App {
                         ui.label(
                             RichText::new("Target Minecraft version")
                                 .size(12.0)
-                                .color(theme::MUTED),
+                                .color(theme::muted()),
                         );
                         if self.releases.is_empty() {
                             if self.versions.running() {
                                 ui.horizontal(|ui| {
                                     ui.spinner();
                                     ui.label(
-                                        RichText::new("Loading releases…")
+                                        RichText::new("Loading releases...")
                                             .size(11.5)
-                                            .color(theme::MUTED),
+                                            .color(theme::muted()),
                                     );
                                 });
                             } else {
@@ -275,7 +275,7 @@ impl App {
                                     ui.label(
                                         RichText::new("Could not load the release list.")
                                             .size(11.5)
-                                            .color(theme::RED),
+                                            .color(theme::red()),
                                     );
                                     if theme::ghost_button(ui, "Retry").clicked() {
                                         retry = true;
@@ -307,7 +307,7 @@ impl App {
                         ui.label(
                             RichText::new("Server software")
                                 .size(12.0)
-                                .color(theme::MUTED),
+                                .color(theme::muted()),
                         );
                         theme::combo_box(ui, egui::ComboBox::from_id_salt("migration_software")
                             .selected_text(self.migration.software.label())
@@ -332,7 +332,7 @@ impl App {
                 ui.label(
                     RichText::new(self.migration.software.description())
                         .size(10.5)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 );
                 ui.label(
                     RichText::new(
@@ -341,13 +341,13 @@ impl App {
                          NeoForge need a matching Java runtime for their installer.",
                     )
                     .size(10.0)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
                 if !source_supported {
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(format!(
-                            "This server is labelled {} — not Vanilla or Paper. Its current \
+                            "This server is labelled {} - not Vanilla or Paper. Its current \
                              loader jar will be replaced; mods stay on disk but will not load \
                              until you install that loader for the target version.",
                             if cfg.software.is_empty() {
@@ -357,7 +357,7 @@ impl App {
                             }
                         ))
                         .size(10.5)
-                        .color(theme::AMBER),
+                        .color(theme::accent()),
                     );
                     ui.checkbox(
                         &mut self.migration.acknowledge_loader,
@@ -371,7 +371,7 @@ impl App {
                         ui.label(
                             RichText::new("Stop the server before switching its software.")
                                 .size(11.0)
-                                .color(theme::RED),
+                                .color(theme::red()),
                         );
                         if theme::ghost_button(ui, "Stop server").clicked() {
                             stop_requested = true;
@@ -382,7 +382,7 @@ impl App {
                     ui.label(
                         RichText::new("Wait for the running background job to finish.")
                             .size(11.0)
-                            .color(theme::AMBER),
+                            .color(theme::accent()),
                     );
                 }
                 ui.add_space(6.0);
@@ -394,7 +394,7 @@ impl App {
                     ui.label(
                         RichText::new(warning)
                             .size(10.5)
-                            .color(theme::AMBER),
+                            .color(theme::accent()),
                     );
                     ui.checkbox(
                         &mut self.migration.acknowledge_downgrade,
@@ -407,7 +407,7 @@ impl App {
                              written before any file changes.",
                         )
                         .size(10.5)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                     );
                 }
 
@@ -432,16 +432,16 @@ impl App {
                             egui::Button::new(
                                 RichText::new("Switch server")
                                     .color(if ready {
-                                        theme::ON_ACCENT
+                                        theme::on_accent()
                                     } else {
-                                        theme::MUTED
+                                        theme::muted()
                                     })
                                     .strong(),
                             )
                             .fill(if ready {
-                                theme::ACCENT
+                                theme::accent()
                             } else {
-                                theme::ACCENT_DIM
+                                theme::accent_dim()
                             })
                             .corner_radius(egui::CornerRadius::ZERO)
                             .min_size(egui::vec2(0.0, 30.0)),
@@ -499,21 +499,21 @@ impl App {
                          Port, MOTD, world name/seed and whitelist are preserved.",
                     )
                     .size(11.5)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
                 if running {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("Stop the server before applying a preset.")
                             .size(11.0)
-                            .color(theme::RED),
+                            .color(theme::red()),
                     );
                 } else if busy {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("Wait for the running background job to finish.")
                             .size(11.0)
-                            .color(theme::AMBER),
+                            .color(theme::accent()),
                     );
                 }
                 ui.add_space(8.0);
@@ -526,12 +526,12 @@ impl App {
                                 ui.label(
                                     RichText::new(preset.tagline())
                                         .size(11.0)
-                                        .color(theme::ACCENT),
+                                        .color(theme::accent()),
                                 );
                                 ui.label(
                                     RichText::new(preset.description())
                                         .size(11.0)
-                                        .color(theme::MUTED),
+                                        .color(theme::muted()),
                                 );
                             });
                             ui.with_layout(
@@ -562,7 +562,7 @@ impl App {
                             "A preset only changes server.properties; it does not delete worlds.",
                         )
                         .size(10.5)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                     );
                 });
             });
@@ -615,14 +615,14 @@ impl App {
                          creation commands after the server is ready, and reports each result.",
                     )
                     .size(11.5)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
                 ui.add_space(4.0);
                 if !existing.is_empty() {
                     ui.label(
                         RichText::new(format!("Already on disk: {}", existing.join(", ")))
                             .size(11.0)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                     );
                 }
                 ui.label(
@@ -637,7 +637,7 @@ impl App {
                          Version migration first."
                     })
                     .size(11.0)
-                    .color(if paper { theme::ACCENT } else { theme::AMBER }),
+                    .color(theme::accent()),
                 );
                 if !paper {
                     ui.add_space(4.0);
@@ -652,14 +652,14 @@ impl App {
                     ui.label(
                         RichText::new("No new worlds queued yet.")
                             .size(11.0)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                     );
                 }
                 for (index, world) in self.multiworld.worlds.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!(
-                                "{}  ·  {}",
+                                "{}  -  {}",
                                 world.name,
                                 world.environment.label()
                             ))
@@ -682,7 +682,7 @@ impl App {
                         .label(
                             RichText::new("New world name")
                                 .size(12.0)
-                                .color(theme::MUTED),
+                                .color(theme::muted()),
                         )
                         .id;
                     ui.add_sized(
@@ -732,7 +732,7 @@ impl App {
                             self.multiworld.name.clear();
                         }
                     } else {
-                        self.toast("Use 1–32 letters, numbers, _ or - for a world name.", true);
+                        self.toast("Use 1-32 letters, numbers, _ or - for a world name.", true);
                     }
                 }
 
@@ -745,9 +745,9 @@ impl App {
                             ready,
                             egui::Button::new(RichText::new("Set up worlds").strong())
                                 .fill(if ready {
-                                    theme::ACCENT
+                                    theme::accent()
                                 } else {
-                                    theme::ACCENT_DIM
+                                    theme::accent_dim()
                                 })
                                 .corner_radius(egui::CornerRadius::ZERO)
                                 .min_size(egui::vec2(0.0, 30.0)),
@@ -763,13 +763,13 @@ impl App {
                         ui.label(
                             RichText::new("Stop the server before setup.")
                                 .size(10.5)
-                                .color(theme::MUTED),
+                                .color(theme::muted()),
                         );
                     } else if busy {
                         ui.label(
                             RichText::new("Wait for the background job to finish.")
                                 .size(10.5)
-                                .color(theme::MUTED),
+                                .color(theme::muted()),
                         );
                     }
                 });
@@ -779,7 +779,7 @@ impl App {
                          the plugin and worlds are not installed into Vanilla servers.",
                     )
                     .size(10.5)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
             });
 

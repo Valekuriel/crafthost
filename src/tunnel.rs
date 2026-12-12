@@ -58,7 +58,7 @@ impl Tunnel {
         };
         // The SSH child is spawned immediately, but the relay address arrives
         // asynchronously. Bound that wait so a connected-but-silent SSH session
-        // becomes a retryable error instead of an endless "Connecting…".
+        // becomes a retryable error instead of an endless "Connecting...".
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             if tunnel.public_address().is_some() {

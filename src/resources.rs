@@ -41,7 +41,7 @@ pub struct ResourceSample {
 }
 
 /// A compact, already-formatted view for the panel. Keeping formatting out of
-/// the drawing code makes the "—" rule easy to test without a window.
+/// the drawing code makes the "-" rule easy to test without a window.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResourceView {
     pub server_cpu: String,
@@ -75,22 +75,22 @@ impl ResourceView {
 fn format_percent(value: Option<f32>) -> String {
     match value.filter(|value| value.is_finite()) {
         Some(value) => format!("{:.1}%", value.clamp(0.0, 100.0)),
-        None => "—".to_string(),
+        None => "-".to_string(),
     }
 }
 
 fn format_bytes(value: Option<u64>) -> String {
     value
         .map(minecraft::human_bytes)
-        .unwrap_or_else(|| "—".to_string())
+        .unwrap_or_else(|| "-".to_string())
 }
 
 fn format_ram_pair(used: Option<u64>, total: Option<u64>) -> String {
     let (Some(used), Some(total)) = (used, total) else {
-        return "—".to_string();
+        return "-".to_string();
     };
     if total == 0 {
-        return "—".to_string();
+        return "-".to_string();
     }
     let (scale, unit) = if total >= 1024 * 1024 * 1024 {
         (1024.0 * 1024.0 * 1024.0, "GB")
@@ -390,9 +390,9 @@ mod tests {
     fn a_stopped_server_shows_dashes_and_keeps_real_system_numbers() {
         let sample = full_sample();
         let view = ResourceView::from_sample(Some(&sample), false);
-        assert_eq!(view.server_cpu, "—");
-        assert_eq!(view.server_ram, "—");
-        assert_eq!(view.server_disk, "—");
+        assert_eq!(view.server_cpu, "-");
+        assert_eq!(view.server_ram, "-");
+        assert_eq!(view.server_disk, "-");
         assert_eq!(view.system_cpu, "25.0%");
         assert_eq!(view.system_ram, "8.0/16 GB");
         assert_eq!(view.system_free_disk, "100.0 GB");
@@ -401,29 +401,29 @@ mod tests {
     #[test]
     fn a_missing_sample_does_not_panic_and_shows_dashes() {
         let missing = ResourceView::from_sample(None, true);
-        assert_eq!(missing.server_cpu, "—");
-        assert_eq!(missing.server_ram, "—");
-        assert_eq!(missing.server_disk, "—");
-        assert_eq!(missing.system_cpu, "—");
-        assert_eq!(missing.system_ram, "—");
-        assert_eq!(missing.system_free_disk, "—");
+        assert_eq!(missing.server_cpu, "-");
+        assert_eq!(missing.server_ram, "-");
+        assert_eq!(missing.server_disk, "-");
+        assert_eq!(missing.system_cpu, "-");
+        assert_eq!(missing.system_ram, "-");
+        assert_eq!(missing.system_free_disk, "-");
 
         let empty = ResourceSample::default();
         let view = ResourceView::from_sample(Some(&empty), true);
-        assert_eq!(view.server_cpu, "—");
-        assert_eq!(view.system_cpu, "—");
+        assert_eq!(view.server_cpu, "-");
+        assert_eq!(view.system_cpu, "-");
     }
 
     #[test]
     fn formatting_never_invents_a_number() {
-        assert_eq!(format_percent(None), "—");
-        assert_eq!(format_percent(Some(f32::NAN)), "—");
+        assert_eq!(format_percent(None), "-");
+        assert_eq!(format_percent(Some(f32::NAN)), "-");
         assert_eq!(format_percent(Some(12.34)), "12.3%");
         assert_eq!(format_percent(Some(120.0)), "100.0%");
-        assert_eq!(format_bytes(None), "—");
+        assert_eq!(format_bytes(None), "-");
         assert_eq!(format_bytes(Some(1536)), "1.5 KB");
-        assert_eq!(format_ram_pair(None, Some(1024)), "—");
-        assert_eq!(format_ram_pair(Some(0), Some(0)), "—");
+        assert_eq!(format_ram_pair(None, Some(1024)), "-");
+        assert_eq!(format_ram_pair(Some(0), Some(0)), "-");
     }
 
     #[test]

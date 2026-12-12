@@ -184,7 +184,7 @@ impl InstalledClient {
             .version
             .as_deref()
             .filter(|version| !version.trim().is_empty())
-            .map(|version| format!(" · launcher {version}"))
+            .map(|version| format!(" - launcher {version}"))
             .unwrap_or_default();
         format!("{}{}", self.capability(), version)
     }

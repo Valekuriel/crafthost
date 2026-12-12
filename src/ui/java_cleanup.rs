@@ -25,7 +25,7 @@ impl App {
                             } else {
                                 "Manual"
                             },
-                            theme::MUTED,
+                            theme::muted(),
                         );
                     }
                 },
@@ -43,7 +43,7 @@ impl App {
                  jars, mods, logs and backups are never touched.",
             )
             .size(10.5)
-            .color(theme::MUTED),
+            .color(theme::muted()),
         );
         ui.add_space(4.0);
         self.java_cleanup_body(ui);
@@ -61,22 +61,22 @@ impl App {
             if pending {
                 ui.spinner();
                 ui.label(
-                    RichText::new("Loading the latest Minecraft version…")
+                    RichText::new("Loading the latest Minecraft version...")
                         .size(11.0)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 );
             } else if running {
                 ui.spinner();
                 ui.label(
-                    RichText::new("Checking Java copies…")
+                    RichText::new("Checking Java copies...")
                         .size(11.0)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 );
             } else if report.is_none() {
                 ui.label(
                     RichText::new("No cleanup has run yet.")
                         .size(11.0)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 );
             }
         });
@@ -96,14 +96,14 @@ impl App {
                 RichText::new("Nothing was removed.")
                     .size(12.0)
                     .strong()
-                    .color(theme::TEXT),
+                    .color(theme::text()),
             );
         } else if removed == 0 {
             ui.label(
                 RichText::new("Nothing was removed; some copies were skipped.")
                     .size(12.0)
                     .strong()
-                    .color(theme::AMBER),
+                    .color(theme::accent()),
             );
         } else {
             ui.label(
@@ -115,7 +115,7 @@ impl App {
                 ))
                 .size(12.5)
                 .strong()
-                .color(theme::TEXT),
+                .color(theme::text()),
             );
         }
         ui.label(
@@ -132,10 +132,10 @@ impl App {
                 skipped
             ))
             .size(10.5)
-            .color(theme::MUTED),
+            .color(theme::muted()),
         );
         for note in &report.notes {
-            ui.label(RichText::new(note).size(10.5).color(theme::MUTED));
+            ui.label(RichText::new(note).size(10.5).color(theme::muted()));
         }
 
         if report.entries.is_empty() {
@@ -168,9 +168,9 @@ impl App {
                                     .size(11.0)
                                     .strong()
                                     .color(match action {
-                                        CopyAction::Removed => theme::ACCENT,
-                                        CopyAction::Skipped => theme::AMBER,
-                                        CopyAction::Kept => theme::MUTED,
+                                        CopyAction::Removed => theme::accent(),
+                                        CopyAction::Skipped => theme::accent(),
+                                        CopyAction::Kept => theme::muted(),
                                     }),
                             );
                             for row in rows {
@@ -187,23 +187,23 @@ impl App {
                                 let owner = if row.copy.owners.is_empty() {
                                     String::new()
                                 } else {
-                                    format!(" · {}", row.copy.owners.join(", "))
+                                    format!(" - {}", row.copy.owners.join(", "))
                                 };
                                 ui.label(
                                     RichText::new(format!(
-                                        "{major}{release} · {} · {}{} — {}",
+                                        "{major}{release} - {} - {}{} - {}",
                                         row.copy.kind.label(),
                                         java_cleanup::human_bytes(row.copy.bytes),
                                         owner,
                                         row.reason
                                     ))
                                     .size(10.5)
-                                    .color(theme::TEXT),
+                                    .color(theme::text()),
                                 );
                                 ui.label(
                                     RichText::new(row.copy.path.display().to_string())
                                         .size(9.5)
-                                        .color(theme::MUTED),
+                                        .color(theme::muted()),
                                 );
                             }
                             ui.add_space(3.0);

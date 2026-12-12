@@ -697,9 +697,9 @@ fn assert_gap(name: &str, left: f32, right: f32, expected: f32) {
 /// The top bar is a 44 px SIDEBAR fill, one LINE separator, then the page BG.
 /// This pins the rendered strip height, not only the layout constant.
 fn assert_top_bar_pixels(image: &image::RgbaImage, name: &str) {
-    let panel = theme::SIDEBAR.to_array();
-    let line = theme::LINE.to_array();
-    let bg = theme::BG.to_array();
+    let panel = theme::sidebar().to_array();
+    let line = theme::line().to_array();
+    let bg = theme::bg().to_array();
     let height = crafthost::ui::title_bar::HEIGHT as u32;
     let line_y = height - 1;
     // x=400 is empty on both the 1020 and 1280 layouts: the subtitle ends
@@ -730,7 +730,7 @@ fn screen() -> Bounds {
 /// Finds the right edge of the right-hand join card by its fill colour. The
 /// card must reach the panel edge, not stop at an arbitrary inner cap.
 fn rightmost_card_pixel(image: &image::RgbaImage, y: u32) -> u32 {
-    let card = theme::PANEL.to_array();
+    let card = theme::panel().to_array();
     for x in (0..image.width()).rev() {
         let pixel = image.get_pixel(x, y).0;
         if pixel[0] == card[0] && pixel[1] == card[1] && pixel[2] == card[2] {
@@ -743,7 +743,7 @@ fn rightmost_card_pixel(image: &image::RgbaImage, y: u32) -> u32 {
 /// Card fills at one row, so the test can prove the two columns have a real
 /// gap instead of only comparing label bounds.
 fn card_runs(image: &image::RgbaImage, y: u32) -> Vec<(u32, u32)> {
-    let card = theme::PANEL.to_array();
+    let card = theme::panel().to_array();
     let mut runs = Vec::new();
     let mut start = None;
     for x in 0..image.width() {
@@ -1317,6 +1317,37 @@ fn title_bar_has_its_own_controls_without_stealing_header_buttons() {
     pointer_click(&mut harness, settings, egui::PointerButton::Primary);
     harness.run_steps(2);
     assert!(harness.query_by_label("Updates").is_some());
+}
+
+#[test]
+fn sidebar_row_is_one_full_width_click_target() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("sidebar-hit-target");
+    let cfg = server_config("sidebar-hit-target", "Edge target", &dir);
+    let mut harness = harness(make_app(&egui::Context::default(), vec![cfg]));
+    harness.run_steps(2);
+
+    let (x0, y0, x1, y1) = bounds(&harness, "Open Edge target");
+    assert!(
+        x1 - x0 > 200.0 && y1 - y0 >= theme::MIN_HIT_SIZE,
+        "the row must expose one large target, got {:?}",
+        (x0, y0, x1, y1)
+    );
+    // The visible label ends well before x1. A click in the empty right half
+    // of the same painted row must still select the server.
+    let at = egui::pos2(x1 - 8.0, (y0 + y1) / 2.0);
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(at));
+    pointer_click(&mut harness, at, egui::PointerButton::Primary);
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().selected.as_deref(),
+        Some("sidebar-hit-target"),
+        "the whole painted row must react, not only the text"
+    );
 }
 
 #[test]
@@ -2050,7 +2081,7 @@ fn create_server_through_new_dialog(
             .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Gameplay preset")
             .click();
         harness.run_steps(2);
-        let option = format!("{} — {}", preset.label(), preset.tagline());
+        let option = format!("{} - {}", preset.label(), preset.tagline());
         harness
             .get_all_by_label(&option)
             .last()
@@ -2737,13 +2768,13 @@ fn invite_tunnel_follows_the_server_lifecycle() {
     );
     let mut harness = harness(app);
     harness.run_steps(2);
-    harness.get_by_label("PUBLIC · fake.a.pinggy.link:45678");
+    harness.get_by_label("PUBLIC - fake.a.pinggy.link:45678");
 
     // The Pinggy branch uses the same invite-first public box, below the
     // provider radio and ahead of the relay warning.
     harness.get_by_label("Test join").click();
     harness.run_steps(2);
-    let radio = bounds(&harness, "Pinggy quick tunnel — 60 minutes");
+    let radio = bounds(&harness, "Pinggy quick tunnel - 60 minutes");
     let public = bounds(&harness, "fake.a.pinggy.link:45678");
     let copy = bounds(&harness, "Copy Pinggy address");
     assert!(
@@ -2835,7 +2866,7 @@ fn new_servers_default_to_playit_and_playit_shows_primary_and_fallback() {
     harness.run_steps(2);
     harness.get_by_label("MINECRAFT JAVA ADDRESS");
     harness.get_by_label("quiet-forest.joinmc.link");
-    harness.get_by_label("FALLBACK ADDRESS · quiet-forest-2.joinmc.link");
+    harness.get_by_label("FALLBACK ADDRESS - quiet-forest-2.joinmc.link");
     assert!(harness.query_by_label("Copy fallback address").is_some());
 
     // The primary invite information comes before the raw tunnel controls and
@@ -2847,7 +2878,7 @@ fn new_servers_default_to_playit_and_playit_shows_primary_and_fallback() {
         &harness,
         "Use raw TCP instead (Premium; for a custom non-Java TCP port)",
     );
-    let fallback = bounds(&harness, "FALLBACK ADDRESS · quiet-forest-2.joinmc.link");
+    let fallback = bounds(&harness, "FALLBACK ADDRESS - quiet-forest-2.joinmc.link");
     let dashboard = bounds(&harness, "Open Playit dashboard");
     assert_inside("join invite", "playit dashboard", dashboard, screen());
     assert!(
@@ -3260,7 +3291,7 @@ fn the_bedrock_companion_address_is_shown_with_the_java_address() {
     let mut harness = harness(app);
     harness.get_by_label("Test join").click();
     harness.run_steps(2);
-    harness.get_by_label("BEDROCK UDP ADDRESS · calm-bedrock.joinmc.link:24566");
+    harness.get_by_label("BEDROCK UDP ADDRESS - calm-bedrock.joinmc.link:24566");
     harness.get_by_label("MINECRAFT JAVA ADDRESS");
     harness.get_by_label("quiet-forest.joinmc.link");
     harness.get_by_label("Copy Bedrock address").click();
@@ -3347,6 +3378,78 @@ fn geyser_java_can_opt_into_a_bedrock_companion_without_losing_java() {
     assert_eq!(cfg.playit_tunnel, crafthost::model::PlayitTunnel::Auto);
     assert!(cfg.playit_bedrock);
     assert_eq!(cfg.bedrock_port, 19132);
+}
+
+#[test]
+fn playit_email_verification_is_a_quiet_hint_not_a_block() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("playit-verify");
+    let mut cfg = server_config("playit-verify", "Verify", &dir);
+    cfg.tunnel_enabled = true;
+    cfg.tunnel_provider = TunnelProvider::Playit;
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.playit.set_secret_for_test("secret");
+    app.playit.account = Some(playit::AccountInfo {
+        status: "email_not_verified".to_string(),
+        tunnel_count: Some(0),
+    });
+    let agent = app.playit.paths.agent_path();
+    fs::create_dir_all(agent.parent().unwrap()).unwrap();
+    fs::write(&agent, b"test agent").unwrap();
+    app.tunnel_errors.insert(
+        "playit-verify".to_string(),
+        "playit.gg asks for email verification: RequiresVerifiedAccount".to_string(),
+    );
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+
+    assert!(
+        harness.query_by_label("Check again").is_some(),
+        "the warning must offer a recheck"
+    );
+    assert!(
+        harness.query_by_label("Open verification page").is_some(),
+        "the warning must open the link playit asks for"
+    );
+    assert!(
+        harness.query_by_label("Retry tunnel").is_none(),
+        "email verification must not look like a hard tunnel failure"
+    );
+    assert!(
+        harness
+            .state()
+            .cfg
+            .find("playit-verify")
+            .unwrap()
+            .tunnel_enabled,
+        "the invite option stays ticked while the account is unverified"
+    );
+}
+
+#[test]
+fn app_settings_switch_between_amber_and_classic() {
+    let _guard = serial();
+    let _scratch = scratch();
+    theme::set_scheme(theme::ColorScheme::Amber);
+    let mut harness = harness(make_app(&egui::Context::default(), Vec::new()));
+    harness.get_by_label("Crafthost settings").click();
+    harness.run_steps(2);
+    harness.get_by_label("Classic").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().cfg.color_scheme,
+        theme::ColorScheme::Classic
+    );
+    assert_eq!(theme::scheme(), theme::ColorScheme::Classic);
+    assert_eq!(theme::accent(), theme::CLASSIC.accent);
+
+    harness.get_by_label("Amber").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().cfg.color_scheme, theme::ColorScheme::Amber);
+    assert_eq!(theme::accent(), theme::AMBER.accent);
 }
 
 #[test]
@@ -3883,13 +3986,13 @@ fn tabs_render_and_console_sends_commands() {
         MIN.1 as u32,
     );
 
-    let before = bounds(&small, "Delete or remove server…");
+    let before = bounds(&small, "Delete or remove server...");
     assert!(
         before.3 > MIN.1,
         "this check assumes the runtime card starts below the fold: {before:?}"
     );
-    scroll_label_to(&mut small, "Delete or remove server…", 400.0);
-    let after = bounds(&small, "Delete or remove server…");
+    scroll_label_to(&mut small, "Delete or remove server...", 400.0);
+    let after = bounds(&small, "Delete or remove server...");
     assert!(
         after.1 >= 0.0 && after.3 <= MIN.1,
         "scrolling should bring the whole runtime card into view: {after:?}"
@@ -4040,7 +4143,7 @@ fn players_tab_shows_cached_faces_and_initials_at_minimum_size() {
     // A missing face is a flat initials tile, never an empty image.
     let herobrine = bounds(&harness, "Herobrine head");
     let fallback = image.get_pixel((herobrine.0 + 3.0) as u32, (herobrine.1 + 3.0) as u32);
-    assert_eq!(fallback.0, theme::CARD.to_array());
+    assert_eq!(fallback.0, theme::card_color().to_array());
 }
 
 #[test]
@@ -4086,7 +4189,7 @@ fn players_tab_swaps_initials_for_a_late_face() {
     let before = render(&mut harness);
     let head = bounds(&harness, "Late head");
     let corner = before.get_pixel((head.0 + 3.0) as u32, (head.1 + 3.0) as u32);
-    assert_eq!(corner.0, theme::CARD.to_array());
+    assert_eq!(corner.0, theme::card_color().to_array());
 
     release
         .send(Face::solid([20, 220, 80, 255]))
@@ -4233,7 +4336,7 @@ fn files_tab_browses_edits_creates_and_deletes_server_files() {
         "open needs a selected file"
     );
     assert!(
-        harness.get_by_label("Delete…").is_disabled(),
+        harness.get_by_label("Delete...").is_disabled(),
         "delete needs a selected file"
     );
     assert_inside(
@@ -4389,7 +4492,7 @@ fn files_tab_browses_edits_creates_and_deletes_server_files() {
     // Delete a real file only after the inline confirmation.
     harness.get_by_label("binary.dat").click();
     harness.run_steps(1);
-    harness.get_by_label("Delete…").click();
+    harness.get_by_label("Delete...").click();
     harness.run_steps(2);
     assert!(harness.query_by_label("Cancel delete").is_some());
     harness.get_by_label("Delete plugins/binary.dat? This cannot be undone.");
@@ -4588,7 +4691,7 @@ fn files_tab_row_context_menu_opens_folders_and_files() {
 
     let eula_row = bounds(&harness, "eula.txt");
     secondary_click_label(&mut harness, "eula.txt");
-    click_menu_item(&mut harness, "Delete…", eula_row);
+    click_menu_item(&mut harness, "Delete...", eula_row);
     assert_eq!(
         harness.state().server_ui["files-context-menu"]
             .files
@@ -4607,7 +4710,7 @@ fn files_tab_row_context_menu_opens_folders_and_files() {
     // Confirming the menu's delete performs the same real deletion.
     let eula_row = bounds(&harness, "eula.txt");
     secondary_click_label(&mut harness, "eula.txt");
-    click_menu_item(&mut harness, "Delete…", eula_row);
+    click_menu_item(&mut harness, "Delete...", eula_row);
     harness.get_by_label("Delete").click();
     harness.run_steps(2);
     assert!(!dir.join("eula.txt").exists());
@@ -4633,14 +4736,14 @@ fn files_tab_renames_a_file_and_a_folder_in_place() {
     // A file is renamed through the toolbar field. Enter keeps the new name.
     harness.get_by_label("eula.txt").click();
     harness.run_steps(1);
-    harness.get_by_label("Rename…").click();
+    harness.get_by_label("Rename...").click();
     harness.run_steps(2);
     assert!(
         harness.state().server_ui["files-rename"]
             .files
             .rename
             .is_some(),
-        "Rename… must open the name field"
+        "Rename... must open the name field"
     );
     snapshot_only(&mut harness, "18e-files-rename");
     // Type a replacement without selecting all first: the field opens with
@@ -4689,7 +4792,7 @@ fn files_tab_renames_a_file_and_a_folder_in_place() {
     // Escape cancels the field and leaves the file alone.
     harness.get_by_label("eula-renamed.txt").click();
     harness.run_steps(1);
-    harness.get_by_label("Rename…").click();
+    harness.get_by_label("Rename...").click();
     harness.run_steps(2);
     replace_text(&mut harness, "New name", "discarded.txt");
     harness.press_key(egui::Key::Escape);
@@ -4705,7 +4808,7 @@ fn files_tab_renames_a_file_and_a_folder_in_place() {
     // field stays open so the name can be corrected.
     harness.get_by_label("eula-renamed.txt").click();
     harness.run_steps(1);
-    harness.get_by_label("Rename…").click();
+    harness.get_by_label("Rename...").click();
     harness.run_steps(2);
     replace_text(&mut harness, "New name", "taken.txt");
     harness.press_key(egui::Key::Enter);
@@ -4741,7 +4844,7 @@ fn files_tab_renames_a_file_and_a_folder_in_place() {
     // its contents move with it.
     let notes_row = bounds(&harness, "notes");
     secondary_click_label(&mut harness, "notes");
-    click_menu_item(&mut harness, "Rename…", notes_row);
+    click_menu_item(&mut harness, "Rename...", notes_row);
     replace_text(&mut harness, "New name", "notes-renamed");
     harness.press_key(egui::Key::Enter);
     harness.run_steps(2);
@@ -4763,7 +4866,7 @@ fn files_tab_renames_a_file_and_a_folder_in_place() {
     harness.run_steps(2);
     harness.get_by_label("keep.txt").click();
     harness.run_steps(1);
-    harness.get_by_label("Rename…").click();
+    harness.get_by_label("Rename...").click();
     harness.run_steps(2);
     replace_text(&mut harness, "New name", "kept.txt");
     // A new file appears on disk while the rename is open. A full reload on
@@ -4816,7 +4919,7 @@ fn renaming_a_scrolled_file_keeps_its_row_in_place() {
         before.1 > 300.0 && before.3 < 800.0,
         "the last row should be visible after scrolling: {before:?}"
     );
-    harness.get_by_label("Rename…").click();
+    harness.get_by_label("Rename...").click();
     harness.run_steps(2);
     replace_text(&mut harness, "New name", "scroll-39-renamed.txt");
     harness.press_key(egui::Key::Enter);
@@ -5116,7 +5219,7 @@ fn files_tab_writes_wait_for_a_background_job() {
     harness.run_steps(2);
     assert!(harness.query_by_label("folder busy").is_some());
     assert!(harness.get_by_label("New folder").is_disabled());
-    assert!(harness.get_by_label("Delete…").is_disabled());
+    assert!(harness.get_by_label("Delete...").is_disabled());
 
     harness.get_by_label("plugins").click();
     harness.run_steps(2);
@@ -5158,7 +5261,7 @@ fn files_tab_writes_wait_for_a_background_job() {
     harness.run_steps(2);
     assert!(!harness.get_by_label("New folder").is_disabled());
     assert!(
-        !harness.get_by_label("Delete…").is_disabled(),
+        !harness.get_by_label("Delete...").is_disabled(),
         "the selected row unlocks the toolbar actions"
     );
     assert!(
@@ -5219,7 +5322,7 @@ fn files_server_properties_save_refreshes_settings_and_refuses_a_dirty_draft() {
     // does not point at the editor-only Reload file button.
     harness.get_by_label("server.properties").click();
     harness.run_steps(1);
-    harness.get_by_label("Delete…").click();
+    harness.get_by_label("Delete...").click();
     harness.run_steps(2);
     assert!(harness
         .query_by_label(
@@ -5414,7 +5517,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
     ));
     harness.get_by_label("Files").click();
     harness.run_steps(2);
-    harness.get_by_label("Install file…").click();
+    harness.get_by_label("Install file...").click();
     harness.run_steps(2);
     replace_text(&mut harness, "Source path", &source_text);
     for label in ["Source path", "Install file", "Cancel install"] {
@@ -5464,7 +5567,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
 
     // A second install is refused until the user explicitly replaces the JAR.
     fs::write(&source, b"second-jar-bytes").unwrap();
-    harness.get_by_label("Install file…").click();
+    harness.get_by_label("Install file...").click();
     harness.run_steps(2);
     replace_text(&mut harness, "Source path", &source_text);
     harness.get_by_label("Install file").click();
@@ -5504,7 +5607,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
     );
     mods.get_by_label("Files").click();
     mods.run_steps(2);
-    mods.get_by_label("Install file…").click();
+    mods.get_by_label("Install file...").click();
     mods.run_steps(2);
     replace_text(&mut mods, "Source path", &mod_source_text);
     mods.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Install into")
@@ -5547,7 +5650,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
     );
     small.get_by_label("Files").click();
     small.run_steps(2);
-    small.get_by_label("Install file…").click();
+    small.get_by_label("Install file...").click();
     small.run_steps(2);
     let small_screen = (0.0, 0.0, 1020.0, 640.0);
     for label in ["Source path", "Install file", "Cancel install"] {
@@ -5582,7 +5685,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
     let mut running = harness_sized(running_app, egui::vec2(WIDTH, HEIGHT));
     running.get_by_label("Files").click();
     running.run_steps(2);
-    running.get_by_label("Install file…").click();
+    running.get_by_label("Install file...").click();
     running.run_steps(2);
     replace_text(&mut running, "Source path", &source_text);
     running.get_by_label("Install file").click();
@@ -5619,7 +5722,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
     let mut duplicate = harness_sized(duplicate_app, egui::vec2(WIDTH, HEIGHT));
     duplicate.get_by_label("Files").click();
     duplicate.run_steps(2);
-    duplicate.get_by_label("Install file…").click();
+    duplicate.get_by_label("Install file...").click();
     duplicate.run_steps(2);
     replace_text(&mut duplicate, "Source path", &source_text);
     duplicate.get_by_label("Install file").click();
@@ -5656,7 +5759,7 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
     let mut busy = harness_sized(busy_app, egui::vec2(WIDTH, HEIGHT));
     busy.get_by_label("Files").click();
     busy.run_steps(2);
-    busy.get_by_label("Install file…").click();
+    busy.get_by_label("Install file...").click();
     busy.run_steps(2);
     replace_text(&mut busy, "Source path", &source_text);
     busy.get_by_label("Install file").click();
@@ -6038,7 +6141,7 @@ fn mods_browse_tab_shows_a_dense_list_and_offers_the_nearest_build() {
         .is_some());
     assert!(
         harness
-            .get_all_by_label("Multiverse-Core has no build for Minecraft 26.4 — the nearest is 26.3 (build 5.4.1). It is older than this server.")
+            .get_all_by_label("Multiverse-Core has no build for Minecraft 26.4 - the nearest is 26.3 (build 5.4.1). It is older than this server.")
             .next()
             .is_some(),
         "the detail view must name the nearest build and the version difference"
@@ -8013,7 +8116,7 @@ fn settings_edits_save_and_dialogs_render() {
     );
 
     // Delete/remove confirmation.
-    harness.get_by_label("Delete or remove server…").click();
+    harness.get_by_label("Delete or remove server...").click();
     harness.run_steps(2);
     assert!(harness.state().show_remove.is_some());
     assert_inside(
@@ -8177,7 +8280,7 @@ fn server_list_opens_a_server_and_returns_to_the_list() {
     assert!(!harness.state().show_server_list);
     assert_eq!(harness.state().selected.as_deref(), Some("list-alpha"));
 
-    harness.get_by_label("All servers").click();
+    harness.get_by_label("Open All servers").click();
     harness.run_steps(2);
     assert!(harness.state().show_server_list);
 
@@ -8189,7 +8292,7 @@ fn server_list_opens_a_server_and_returns_to_the_list() {
     harness.run_steps(2);
     assert_eq!(harness.state().selected.as_deref(), Some("list-beta"));
 
-    harness.get_by_label("All servers").click();
+    harness.get_by_label("Open All servers").click();
     harness.run_steps(2);
     harness.get_by_label("New server").click();
     harness.run_steps(2);
@@ -8247,7 +8350,7 @@ fn dialogs_fit_the_minimum_window() {
     // Remove-server dialog.
     harness.get_by_label("Settings").click();
     harness.run_steps(2);
-    harness.get_by_label("Delete or remove server…").click();
+    harness.get_by_label("Delete or remove server...").click();
     harness.run_steps(2);
     for label in [
         "Delete server",
@@ -8967,7 +9070,7 @@ fn delete_server_removes_files_backups_tunnel_jobs_and_config() {
     let mut harness = harness(app);
     harness.get_by_label("Settings").click();
     harness.run_steps(2);
-    harness.get_by_label("Delete or remove server…").click();
+    harness.get_by_label("Delete or remove server...").click();
     harness.run_steps(2);
     assert_inside(
         "delete dialog",
@@ -9287,7 +9390,7 @@ fn soft_remove_keeps_the_folder_backups_and_firewall_rule() {
     let mut harness = harness(app);
     harness.get_by_label("Settings").click();
     harness.run_steps(2);
-    harness.get_by_label("Delete or remove server…").click();
+    harness.get_by_label("Delete or remove server...").click();
     harness.run_steps(2);
     harness.get_by_label("Remove from app, keep files").click();
     harness.run_steps(2);
@@ -9821,7 +9924,7 @@ fn console_sends_the_typed_command_to_a_real_child_stdin() {
     harness.run_steps(2);
     assert!(
         harness
-            .query_by_label("Online — commands go to the console")
+            .query_by_label("Online - commands go to the console")
             .is_some(),
         "a running console must say that commands are delivered"
     );
@@ -9916,7 +10019,7 @@ fn a_stopped_console_disables_input_and_writes_nothing() {
     harness.run_steps(2);
     assert!(
         harness
-            .query_by_label("Stopped — input disabled; start the server")
+            .query_by_label("Stopped - input disabled; start the server")
             .is_some(),
         "a stopped console must say why input is unavailable"
     );
@@ -9972,7 +10075,7 @@ fn a_starting_or_stopping_console_stays_disabled() {
     harness.run_steps(2);
     assert!(
         harness
-            .query_by_label("Starting — input disabled until ready")
+            .query_by_label("Starting - input disabled until ready")
             .is_some(),
         "a starting console must say that input is not ready"
     );
@@ -9996,7 +10099,7 @@ fn a_starting_or_stopping_console_stays_disabled() {
     harness.run_steps(2);
     assert!(
         harness
-            .query_by_label("Stopping — input disabled")
+            .query_by_label("Stopping - input disabled")
             .is_some(),
         "a stopping console must say that input is unavailable"
     );
@@ -10164,7 +10267,7 @@ fn a_duplicate_config_console_uses_the_runtime_that_owns_the_folder() {
     harness.run_steps(2);
     assert!(
         harness
-            .query_by_label("Online — commands go to the console")
+            .query_by_label("Online - commands go to the console")
             .is_some(),
         "the duplicate config must show the live owner's state"
     );
@@ -10464,7 +10567,7 @@ fn off_restart_schedule_still_shows_last_resolved_outcome() {
     harness.run_steps(2);
     scroll(&mut harness, egui::pos2(700.0, 500.0), -700.0);
     let expected = format!(
-        "Last restart: {} · Stop accepted · Relaunch not observed",
+        "Last restart: {} - Stop accepted - Relaunch not observed",
         crafthost::schedule::format_time(123)
     );
     assert!(
@@ -11944,7 +12047,7 @@ fn duplicate_downloads_and_java_installs_are_refused() {
 
     let harness = harness(app);
     assert!(
-        harness.query_by_label("Installing Java…").is_some(),
+        harness.query_by_label("Installing Java...").is_some(),
         "the header should show the running install"
     );
     assert!(
@@ -11983,7 +12086,7 @@ fn settings_version_fetch_keeps_the_app_awake_and_shows_progress() {
     harness.run_steps(2);
     assert!(
         harness
-            .query_by_label("Fetching versions from Mojang…")
+            .query_by_label("Fetching versions from Mojang...")
             .is_some(),
         "Settings should show that the version list is loading"
     );
@@ -13780,7 +13883,7 @@ fn multiworld_confirms_world_results_and_retries_failures() {
     assert!(
         harness
             .query_by_label(
-                "Multiworld: created: pvp · already present: creative. Commands run after the server reports ready."
+                "Multiworld: created: pvp - already present: creative. Commands run after the server reports ready."
             )
             .is_some(),
         "the durable status must name both the created and already-present worlds"
@@ -14021,7 +14124,7 @@ fn multiworld_send_path_records_the_command_and_result_window() {
     assert!(
         harness
             .query_by_label(
-                "Multiworld: 1 queued · created: pvp. Commands run after the server reports ready."
+                "Multiworld: 1 queued - created: pvp. Commands run after the server reports ready."
             )
             .is_some(),
         "the durable status must name created worlds, not only count them"
@@ -14677,7 +14780,7 @@ fn assert_action_leaves_on_source_change(harness: &mut Harness<'_, App>, label: 
         .click();
     harness.run_steps(2);
     let custom = harness
-        .query_by_label("Your client · set it in Crafthost settings")
+        .query_by_label("Your client - set it in Crafthost settings")
         .or_else(|| harness.query_by_label("Your configured client"))
         .expect("the Client popup must offer a non-launchable custom client");
     custom.click();
@@ -14697,7 +14800,7 @@ fn assert_action_leaves_on_version_change(harness: &mut Harness<'_, App>, label:
         .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Minecraft version")
         .click();
     harness.run_steps(2);
-    harness.get_by_label("1.5.2 · download needed").click();
+    harness.get_by_label("1.5.2 - download needed").click();
     harness.run_steps(1);
     assert!(
         harness.query_by_label(label).is_none(),
@@ -15368,7 +15471,7 @@ fn a_running_test_client_hides_the_launch_action_until_stopped() {
     app.join.client = Some(TestClient {
         child,
         log: dir.join("client.log"),
-        label: "Crafthost test client · 1.21.4".to_string(),
+        label: "Crafthost test client - 1.21.4".to_string(),
         version: "1.21.4".to_string(),
     });
     let mut harness = harness(app);
@@ -15558,7 +15661,7 @@ fn join_fallback_states_offer_truthful_actions_and_copy() {
         let mut harness = harness(app);
         harness.run_steps(2);
         assert!(harness
-            .query_by_label("Crafthost can direct-join Prism Launcher and MultiMC. The official launcher has no supported server-launch command, so copy the address and use Multiplayer → Direct Connection.")
+            .query_by_label("Crafthost can direct-join Prism Launcher and MultiMC. The official launcher has no supported server-launch command, so copy the address and use Multiplayer -> Direct Connection.")
             .is_some());
         assert!(harness.query_by_label("Open official launcher").is_some());
         assert!(harness.query_by_label("Copy address").is_some());
@@ -15573,7 +15676,7 @@ fn join_fallback_states_offer_truthful_actions_and_copy() {
         assert!(harness.state().toasts.iter().any(|toast| {
             !toast.error
                 && toast.text
-                    == "Minecraft Launcher opened; the server address is copied. Use Multiplayer → Direct Connection."
+                    == "Minecraft Launcher opened; the server address is copied. Use Multiplayer -> Direct Connection."
         }));
     }
 }
@@ -15654,12 +15757,12 @@ fn test_join_status_ping_shows_motd_version_and_players_without_launching() {
     assert_eq!(persisted.servers[0].join_instance, "existing-instance");
     assert!(harness.query_by_label("Status online").is_some());
     assert!(harness
-        .query_by_label("MOTD · Crafthost Test Server")
+        .query_by_label("MOTD - Crafthost Test Server")
         .is_some());
     assert!(harness
-        .query_by_label("Version · 1.21.4 (protocol 769)")
+        .query_by_label("Version - 1.21.4 (protocol 769)")
         .is_some());
-    assert!(harness.query_by_label("Players · 3/20").is_some());
+    assert!(harness.query_by_label("Players - 3/20").is_some());
 
     // A live status response remains valid while the JVM is still starting.
     let runtime = harness.state_mut().runtime("join-status");
@@ -15742,7 +15845,7 @@ fn test_join_status_closed_port_shows_connection_error() {
     }
     assert!(harness.query_by_label("Status offline").is_some());
     assert!(harness
-        .query_by_label("Status check failed · Connection refused or timed out")
+        .query_by_label("Status check failed - Connection refused or timed out")
         .is_some());
 }
 
@@ -15816,7 +15919,7 @@ fn test_join_status_bare_listener_shows_handshake_error() {
     }
     assert!(harness.query_by_label("Status offline").is_some());
     assert!(harness
-        .query_by_label("Status check failed · Minecraft handshake rejected or timed out")
+        .query_by_label("Status check failed - Minecraft handshake rejected or timed out")
         .is_some());
     bare.join().unwrap();
 }
@@ -15858,7 +15961,7 @@ fn test_join_status_malformed_response_shows_malformed_error() {
     }
     assert!(harness.query_by_label("Status offline").is_some());
     assert!(harness
-        .query_by_label("Status check failed · Not a Minecraft status server (malformed response)")
+        .query_by_label("Status check failed - Not a Minecraft status server (malformed response)")
         .is_some());
     server.join().unwrap();
 }
@@ -18030,10 +18133,10 @@ fn start_reuses_a_verified_shared_java_cache_without_network_and_places_a_server
     harness.get_by_label("Settings").click();
     harness.run_steps(2);
     assert!(
-        harness.query_by_label("Remove cache…").is_some(),
+        harness.query_by_label("Remove cache...").is_some(),
         "Settings must show the shared download cache and offer its removal"
     );
-    harness.get_by_label("Remove cache…").click();
+    harness.get_by_label("Remove cache...").click();
     harness.run_steps(2);
     harness.get_by_label("Remove cache").click();
     harness.run_steps(2);
@@ -18091,11 +18194,11 @@ fn java_runtime_settings_show_provenance_disk_usage_and_removal_warning() {
     harness.get_by_label("Java stored in this server folder");
     harness.get_by_label("reused from (Source Server)");
     assert!(
-        harness.query_by_label("Remove Java runtime…").is_some(),
+        harness.query_by_label("Remove Java runtime...").is_some(),
         "Settings must offer removal for the server-folder runtime"
     );
 
-    harness.get_by_label("Remove Java runtime…").click();
+    harness.get_by_label("Remove Java runtime...").click();
     harness.run_steps(2);
     assert!(
         harness.query_by_label("Remove runtime").is_some(),
@@ -18762,8 +18865,8 @@ fn startup_windows_show_once_for_a_fresh_install_and_survive_restart() {
             "Second change.".to_string()
         ])
     );
-    first_harness.get_by_label("• First change.");
-    first_harness.get_by_label("• Second change.");
+    first_harness.get_by_label("- First change.");
+    first_harness.get_by_label("- Second change.");
     first_harness.get_by_label("Close").click();
     wait_until(&mut first_harness, Duration::from_secs(2), |harness| {
         !harness.state().startup.whats_new_open
@@ -18888,7 +18991,7 @@ fn an_update_shows_both_windows_again() {
         harness.state().startup.note_lines.is_some()
     });
     harness.run_steps(1);
-    harness.get_by_label("• New version note.");
+    harness.get_by_label("- New version note.");
     assert_eq!(
         AppConfig::load().accepted_terms_version,
         crafthost::version::VERSION
@@ -18934,7 +19037,7 @@ fn missing_notes_still_show_the_whats_new_window_with_retry() {
         harness.state().startup.note_lines.is_some()
     });
     harness.run_steps(1);
-    harness.get_by_label("• Recovered note.");
+    harness.get_by_label("- Recovered note.");
     assert!(
         harness
             .query_by_label("The update notes could not be loaded.")
@@ -18999,7 +19102,7 @@ fn whats_new_does_not_show_notes_for_another_version() {
     harness.run_steps(1);
     harness.get_by_label("The update notes could not be loaded.");
     assert!(
-        harness.query_by_label("• Old note.").is_none(),
+        harness.query_by_label("- Old note.").is_none(),
         "notes for another version must never be shown"
     );
     server.join().unwrap();
@@ -19170,7 +19273,7 @@ fn about_area_shows_the_version_license_footer_and_both_legal_texts() {
         .expect("release notes for the running version")
         .items
     {
-        harness.get_by_label(&format!("• {item}"));
+        harness.get_by_label(&format!("- {item}"));
     }
     assert!(
         harness.query_by_label("What's new").is_none(),
@@ -19236,7 +19339,7 @@ fn pro_mode_toggle_persists_and_raw_config_round_trips() {
     let pro = bounds(&harness, "Pro mode");
     let runtime = bounds(&harness, "Runtime");
     let props = bounds(&harness, "Server properties");
-    let delete = bounds(&harness, "Delete or remove server…");
+    let delete = bounds(&harness, "Delete or remove server...");
     assert!(
         pro.1 > runtime.1 && pro.1 > props.1,
         "Pro mode must be its own section below the Java and properties columns"
@@ -19380,7 +19483,7 @@ fn pro_section_fits_the_minimum_window_without_clipping() {
     }
 
     // The runtime actions and the properties column stay above the Pro section.
-    let delete = bounds(&small, "Delete or remove server…");
+    let delete = bounds(&small, "Delete or remove server...");
     let idle = bounds(&small, "Idle kick (minutes, 0 = off)");
     let pro = bounds(&small, "Pro mode");
     assert!(
@@ -19414,12 +19517,12 @@ fn pro_section_fits_the_minimum_window_without_clipping() {
     small.get_by_label("Enable Pro manual server setup").click();
     small.run_steps(2);
     for label in [
-        "Choose existing folder…",
-        "Choose custom jar…",
+        "Choose existing folder...",
+        "Choose custom jar...",
         "Command preview (display only; quoting is approximate)",
         "Reset launch to Crafthost defaults",
         "Raw config editor",
-        "Browse all files…",
+        "Browse all files...",
     ] {
         scroll_label_to(&mut small, label, 360.0);
         assert_inside("pro at minimum size", label, bounds(&small, label), screen);
@@ -19521,7 +19624,7 @@ fn pro_raw_config_buttons_wait_for_a_new_folder_to_be_saved() {
     scroll(&mut harness, egui::pos2(640.0, 480.0), -900.0);
     harness.get_by_label("Save Pro & runtime before opening config files for the new folder.");
     assert!(
-        harness.query_by_label("Browse all files…").is_none(),
+        harness.query_by_label("Browse all files...").is_none(),
         "raw config buttons must not point at the old saved folder"
     );
 }
@@ -20815,7 +20918,7 @@ fn the_runtime_count_opens_a_panel_that_deletes_only_an_unused_runtime() {
         harness.query_by_label("Not used by a server").is_some(),
         "the unused shared cache must be named as unused"
     );
-    harness.get_by_label("Delete…").click();
+    harness.get_by_label("Delete...").click();
     harness.run_steps(2);
     harness.get_by_label("Delete cache").click();
     harness.run_steps(2);
@@ -21072,7 +21175,7 @@ fn scrollbars_match_the_shared_square_style() {
         MIN.1 as u32,
     );
     assert!(
-        colour_count_in_rect(&hovered, theme::SCROLL_HANDLE_HOVER, bar) >= 20,
+        colour_count_in_rect(&hovered, theme::scroll_handle_hover(), bar) >= 20,
         "the version-list handle must turn amber on hover"
     );
     version_harness
@@ -21095,7 +21198,7 @@ fn scrollbars_match_the_shared_square_style() {
     assert!(
         colour_count_in_rect(
             &dragged,
-            theme::SCROLL_HANDLE_HOVER,
+            theme::scroll_handle_hover(),
             (bar.0, bar.1 - 8.0, bar.2, bar.3 + 16.0)
         ) >= 20,
         "the version-list handle must stay amber while dragged"
@@ -21141,7 +21244,7 @@ fn scrollbars_match_the_shared_square_style() {
         MIN.1 as u32,
     );
     assert!(
-        colour_count_in_rect(&hovered, theme::SCROLL_HANDLE_HOVER, bar) >= 20,
+        colour_count_in_rect(&hovered, theme::scroll_handle_hover(), bar) >= 20,
         "the settings handle must turn amber on hover"
     );
     settings
@@ -21164,7 +21267,7 @@ fn scrollbars_match_the_shared_square_style() {
     assert!(
         colour_count_in_rect(
             &dragged,
-            theme::SCROLL_HANDLE_HOVER,
+            theme::scroll_handle_hover(),
             (bar.0, bar.1 - 8.0, bar.2, bar.3 + 16.0)
         ) >= 20,
         "the settings handle must stay amber while dragged"
@@ -21206,8 +21309,8 @@ fn assert_scroll_handle_style(
     what: &str,
     x_range: Option<(f32, f32)>,
 ) -> Bounds {
-    let handle = theme::SCROLL_HANDLE.to_array();
-    let track = theme::SCROLL_TRACK.to_array();
+    let handle = theme::scroll_handle().to_array();
+    let track = theme::scroll_track().to_array();
     let mut runs = Vec::new();
     for x in 0..image.width() {
         let mut start = None;

@@ -168,6 +168,16 @@ impl Setup {
     }
 }
 
+/// playit's create refusal for an unverified email. It is a warning, not a
+/// terminal tunnel error: an existing tunnel still works, and the user can
+/// open the verification page and press Check again.
+pub fn is_verification_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    error.contains("RequiresVerifiedAccount")
+        || lower.contains("requires a verified email")
+        || lower.contains("requires verified email")
+}
+
 /// What playit.gg says about the linked account. The app shows this as a
 /// warning only: an unverified account can still have a working tunnel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -306,6 +316,14 @@ impl Playit {
             Err(error) => self.account_error = Some(error),
         }
         true
+    }
+
+    /// Re-probes the account immediately. The normal probe has a 30-second
+    /// throttle; the Check again button must bypass it so a just-opened
+    /// verification link is reflected without a wait.
+    pub fn check_account_now(&mut self) {
+        self.account_probe_at = None;
+        self.probe_account();
     }
 
     pub fn account_state(&self) -> AccountState {
@@ -1036,7 +1054,7 @@ fn api_error(code: &str, generic: bool) -> String {
             "playit.gg rejected a gateway setting that Crafthost does not use (it creates an agent tunnel). Retry; if it persists, use Pinggy.".to_string()
         }
         "RequiresVerifiedAccount" => {
-            "playit.gg requires a verified email before it can create tunnels. Verify the account at playit.gg, then retry.".to_string()
+            "playit.gg asks for email verification before it adds a new tunnel. Open the verification page in the dashboard, then press Check again. The server and the invite option keep running.".to_string()
         }
         "TunnelNameIsNotAscii" => {
             "playit.gg rejected the tunnel name because it was not plain ASCII. Crafthost sanitizes names; retry setup if this persists.".to_string()
@@ -1519,7 +1537,7 @@ fn prepare_and_link(
                     ClaimPhase::WaitingForUserVisit,
                     Some(&code),
                     0.45,
-                    format!("Temporary network error: {error}. Retrying…"),
+                    format!("Temporary network error: {error}. Retrying..."),
                 );
             }
         }
@@ -1537,7 +1555,7 @@ fn prepare_and_link(
         ClaimPhase::Exchanging,
         Some(&code),
         0.7,
-        "Approved. Exchanging the claim for this computer's agent secret…",
+        "Approved. Exchanging the claim for this computer's agent secret...",
     );
     let mut exchange_tries = 0;
     loop {
@@ -2395,7 +2413,7 @@ mod tests {
         let code = random_claim_code();
         assert_eq!(code.len(), 10);
         assert!(code.chars().all(|ch| ch.is_ascii_hexdigit()));
-        let name = tunnel_name("s123456789", "Valekuriel Wörld", false);
+        let name = tunnel_name("s123456789", "Valekuriel W\u{00f6}rld", false);
         assert!(name.is_ascii());
         assert!(name.len() <= 60);
         assert!(name.starts_with("Crafthost s1234567 "));

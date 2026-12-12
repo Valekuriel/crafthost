@@ -161,7 +161,7 @@ fn create_with_prefix(
     };
     if !server_dir.join(level).is_dir() {
         return Err(anyhow::anyhow!(
-            "the world folder \"{level}\" does not exist yet — start the server once first"
+            "the world folder \"{level}\" does not exist yet - start the server once first"
         ));
     }
     let mut roots: Vec<String> = Vec::new();

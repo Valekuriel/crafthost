@@ -184,7 +184,7 @@ pub fn suggested_motd(name: &str) -> String {
     if name.is_empty() {
         "A Crafthost Minecraft server".to_string()
     } else {
-        format!("{name} · hosted by Crafthost")
+        format!("{name} - hosted by Crafthost")
     }
 }
 

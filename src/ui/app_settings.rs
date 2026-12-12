@@ -10,7 +10,7 @@ fn shorten_update_notes(notes: &str) -> String {
     if cleaned.chars().count() <= 220 {
         cleaned
     } else {
-        format!("{}…", cleaned.chars().take(219).collect::<String>())
+        format!("{}...", cleaned.chars().take(219).collect::<String>())
     }
 }
 
@@ -35,7 +35,7 @@ impl App {
                         "Settings for the whole app, not for one server. Changes are kept on this computer.",
                     )
                     .size(10.5)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
                 ui.add_space(6.0);
                 theme::scroll_area(
@@ -44,6 +44,8 @@ impl App {
                         .max_height(430.0)
                         .auto_shrink([false, true]),
                     |ui| {
+                        self.appearance_card(ui);
+                        ui.add_space(8.0);
                         self.test_client_card(ui);
                         ui.add_space(8.0);
                         self.update_card(ui);
@@ -64,6 +66,51 @@ impl App {
             });
         if close {
             self.update.settings_open = false;
+        }
+    }
+
+    /// App-wide colour scheme. Both schemes use the same layout and widget
+    /// sizes; only the palette table changes, for the desktop and terminal UI.
+    fn appearance_card(&mut self, ui: &mut egui::Ui) {
+        let mut chosen = self.cfg.color_scheme;
+        let mut changed = false;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            card_header(
+                ui,
+                "Appearance",
+                "Colour scheme for the desktop app and terminal UI",
+                |_| {},
+            );
+            ui.label(
+                RichText::new(
+                    "Amber is the warm default. Classic uses the old neutral surfaces and green accent. The layout stays the same.",
+                )
+                .size(10.5)
+                .color(theme::muted()),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                for scheme in theme::ColorScheme::ALL {
+                    let selected = scheme == chosen;
+                    let response = if selected {
+                        theme::primary_button(ui, scheme.label())
+                    } else {
+                        theme::ghost_button(ui, scheme.label())
+                    };
+                    if response.clicked() {
+                        chosen = scheme;
+                        changed = true;
+                    }
+                }
+            });
+        });
+        if changed && chosen != self.cfg.color_scheme {
+            self.cfg.color_scheme = chosen;
+            self.cfg.save();
+            theme::set_scheme(chosen);
+            theme::install(ui.ctx());
+            ui.ctx().request_repaint();
         }
     }
 
@@ -91,7 +138,7 @@ impl App {
                     "CurseForge does not allow an app to download its files with the app's own key. Each user must get a free key from their own CurseForge account. The key stays on this computer and is sent only to the CurseForge API.",
                 )
                 .size(10.5)
-                .color(theme::MUTED),
+                .color(theme::muted()),
             );
             ui.add_space(4.0);
             changed |= theme::field(
@@ -106,7 +153,7 @@ impl App {
                     "Stored only in Crafthost's own data folder. It is never written to a log, never shipped with the app, and never sent anywhere except api.curseforge.com.",
                 )
                 .size(10.0)
-                .color(theme::MUTED),
+                .color(theme::muted()),
             );
             if !self.cfg.curseforge_api_key.trim().is_empty()
                 && theme::ghost_button(ui, "Remove saved key").clicked()
@@ -153,7 +200,7 @@ impl App {
                     "Leave both fields empty to use Crafthost's own downloaded test client. A path here is used exactly as given; Crafthost does not read, sign in to, or write another launcher's folder.",
                 )
                 .size(10.5)
-                .color(theme::MUTED),
+                .color(theme::muted()),
             );
             ui.add_space(4.0);
             changed |= theme::field(
@@ -175,7 +222,7 @@ impl App {
                     "Placeholders: {server}, {port}, {address}, {version}, {player}. The command is split into arguments without a shell.",
                 )
                 .size(10.0)
-                .color(theme::MUTED),
+                .color(theme::muted()),
             );
             ui.add_space(4.0);
             if theme::primary_button(ui, "Save client settings").clicked() {
@@ -184,7 +231,7 @@ impl App {
             ui.label(
                 RichText::new("Changes are saved automatically; this button just confirms them.")
                     .size(9.8)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
             );
         });
         if browse {
@@ -223,7 +270,7 @@ impl App {
                     "The message goes to the project owner. No account is needed. Only what you type is sent; Crafthost adds no system details.",
                 )
                 .size(10.5)
-                .color(theme::MUTED),
+                .color(theme::muted()),
             );
         });
     }
@@ -277,7 +324,7 @@ impl App {
                         "This build has no in-app updater. Install a new Crafthost build from the download page when one is published.",
                     )
                     .size(11.0)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
                 return;
             }
@@ -285,14 +332,14 @@ impl App {
                 ui.label(
                     RichText::new("Current version")
                         .size(11.0)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 );
-                theme::chip(ui, &current, theme::ACCENT);
+                theme::chip(ui, &current, theme::accent());
                 if !self.update.last_success.is_empty() {
                     ui.label(
                         RichText::new(format!("Updated to {}", self.update.last_success))
                             .size(11.0)
-                            .color(theme::ACCENT),
+                            .color(theme::accent()),
                     );
                 }
             });
@@ -302,9 +349,9 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(
-                        RichText::new("Checking the Crafthost site…")
+                        RichText::new("Checking the Crafthost site...")
                             .size(11.5)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                     );
                 });
             } else if let Some(error) = &self.update.error {
@@ -316,14 +363,14 @@ impl App {
                 ui.label(
                     RichText::new(format!("{title}: {error}"))
                         .size(11.0)
-                        .color(theme::RED),
+                        .color(theme::red()),
                 );
                 ui.label(
                     RichText::new(
                         "Crafthost keeps working offline. You can try the check again at any time.",
                     )
                     .size(10.5)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
             } else if let Some(manifest) = &found {
                 ui.label(
@@ -344,13 +391,13 @@ impl App {
                         )
                     })
                     .size(12.0)
-                    .color(theme::TEXT),
+                    .color(theme::text()),
                 );
                 if !manifest.notes.trim().is_empty() {
                     ui.label(
                         RichText::new(shorten_update_notes(&manifest.notes))
                             .size(10.5)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                     );
                 }
                 if skipped {
@@ -359,20 +406,20 @@ impl App {
                             "This version is skipped for automatic offers. Manual checks still show it.",
                         )
                         .size(10.5)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                     );
                 }
             } else if self.update.checked {
                 ui.label(
                     RichText::new("You're up to date.")
                         .size(11.5)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 );
             } else {
                 ui.label(
                     RichText::new("Not checked yet. Crafthost checks once on startup when online.")
                         .size(11.0)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 );
             }
 
@@ -382,13 +429,13 @@ impl App {
                     ui.add(
                         egui::ProgressBar::new(progress.fraction)
                             .desired_height(7.0)
-                            .fill(theme::ACCENT),
+                            .fill(theme::accent()),
                     );
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(&progress.message)
                                 .size(10.5)
-                                .color(theme::MUTED),
+                                .color(theme::muted()),
                         );
                         if theme::ghost_button(ui, "Cancel download").clicked() {
                             cancel_download = true;
@@ -403,7 +450,7 @@ impl App {
                         "The system package manager may ask for your administrator password. Crafthost never starts apt, dnf or zypper with root rights.",
                     )
                     .size(10.5)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
             } else if !blockers.is_empty() {
                 ui.label(
@@ -412,7 +459,7 @@ impl App {
                         blockers.join(", ")
                     ))
                     .size(10.5)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
             } else {
                 ui.label(
@@ -420,7 +467,7 @@ impl App {
                         "Running servers keep running while Crafthost installs the update and restarts. They reattach when Crafthost opens again.",
                     )
                     .size(10.5)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
             }
 
@@ -457,14 +504,14 @@ impl App {
                 ui.label(
                     RichText::new("If the installer does not open, run this exact command:")
                         .size(10.5)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 );
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(command)
                             .monospace()
                             .size(10.0)
-                            .color(theme::TEXT),
+                            .color(theme::text()),
                     );
                     if theme::ghost_button(ui, "Copy command").clicked() {
                         copy_command = true;
@@ -478,7 +525,7 @@ impl App {
                     "The update comes from the Crafthost site. Crafthost verifies the download's SHA-256 before offering it and never replaces this executable while it is running."
                 })
                 .size(10.0)
-                .color(theme::MUTED),
+                .color(theme::muted()),
             );
         });
 
@@ -529,16 +576,24 @@ fn about_card(ui: &mut egui::Ui) {
             ui.label(
                 RichText::new(format!("Version {}", version::VERSION))
                     .size(11.0)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
             );
             ui.label(
                 RichText::new(format!("Public name: {}", legal::PUBLIC_NAME))
                     .size(11.0)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
             );
         });
-        ui.label(RichText::new(legal::LICENSE).size(10.5).color(theme::TEXT));
-        ui.label(RichText::new(legal::FOOTER).size(10.5).color(theme::MUTED));
+        ui.label(
+            RichText::new(legal::LICENSE)
+                .size(10.5)
+                .color(theme::text()),
+        );
+        ui.label(
+            RichText::new(legal::FOOTER)
+                .size(10.5)
+                .color(theme::muted()),
+        );
         ui.add_space(4.0);
         // The three short cards sit side by side like the approved layout. The
         // legal texts stay collapsed; the notes for this version start open.
@@ -553,7 +608,7 @@ fn about_card(ui: &mut egui::Ui) {
                 egui::CollapsingHeader::new(RichText::new(title).size(12.0).strong())
                     .id_salt(title)
                     .show(&mut columns[index], |ui| {
-                        ui.label(RichText::new(text).size(10.5).color(theme::MUTED));
+                        ui.label(RichText::new(text).size(10.5).color(theme::muted()));
                     });
             }
             if let Some(note) = crate::changelog::notes_for(crate::version::VERSION) {
@@ -567,9 +622,9 @@ fn about_card(ui: &mut egui::Ui) {
                 .show(&mut columns[2], |ui| {
                     for item in note.items {
                         ui.label(
-                            RichText::new(format!("• {item}"))
+                            RichText::new(format!("- {item}"))
                                 .size(10.5)
-                                .color(theme::MUTED),
+                                .color(theme::muted()),
                         );
                     }
                 });

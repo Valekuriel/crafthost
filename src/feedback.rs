@@ -348,10 +348,10 @@ mod tests {
         assert!(!draft.message_is_valid());
         draft.message = "1234567890".to_string();
         assert!(draft.message_is_valid());
-        draft.message = "🦀".repeat(1000);
+        draft.message = "\u{1F980}".repeat(1000);
         assert_eq!(draft.message_units(), 2000);
         assert!(draft.message_is_valid());
-        draft.message.push('🦀');
+        draft.message.push('\u{1F980}');
         assert!(!draft.message_is_valid());
         draft.rating = 0;
         assert!(!draft.can_send());

@@ -6,11 +6,11 @@ use crate::theme;
 
 fn line_color(kind: LogKind) -> Color32 {
     match kind {
-        LogKind::Info => theme::TEXT,
-        LogKind::Warn => theme::AMBER,
-        LogKind::Error => theme::RED,
-        LogKind::System => theme::ACCENT,
-        LogKind::Command => theme::BLUE,
+        LogKind::Info => theme::text(),
+        LogKind::Warn => theme::accent(),
+        LogKind::Error => theme::red(),
+        LogKind::System => theme::accent(),
+        LogKind::Command => theme::blue(),
     }
 }
 
@@ -47,33 +47,33 @@ impl App {
         let can_send = status == Status::Running && can_type;
         let (status_line, empty_text, input_hint) = match status {
             Status::Stopped => (
-                "Stopped — input disabled; start the server",
+                "Stopped - input disabled; start the server",
                 "Server is stopped. Start it to see output here.",
                 "Start the server to send a command",
             ),
             Status::StoppedUnexpectedly => (
-                "Stopped unexpectedly — check the last lines",
+                "Stopped unexpectedly - check the last lines",
                 "The server stopped while Crafthost was not attached.",
                 "Start the server to send a command",
             ),
             Status::Starting => (
-                "Starting — input disabled until ready",
+                "Starting - input disabled until ready",
                 "Server is starting. Output appears here as it attaches.",
                 "Waiting for the server to become ready",
             ),
             Status::Running if !can_type => (
-                "Online (reattached) — input disabled until a restart from Crafthost",
-                "Following the server's latest.log…",
+                "Online (reattached) - input disabled until a restart from Crafthost",
+                "Following the server's latest.log...",
                 "Restart the server from Crafthost to type commands",
             ),
             Status::Running => (
-                "Online — commands go to the console",
-                "Waiting for output…",
-                "Command, e.g. say hello · list · op Notch",
+                "Online - commands go to the console",
+                "Waiting for output...",
+                "Command, e.g. say hello - list - op Notch",
             ),
             Status::Stopping => (
-                "Stopping — input disabled",
-                "Server is stopping…",
+                "Stopping - input disabled",
+                "Server is stopping...",
                 "The server is stopping",
             ),
         };
@@ -84,18 +84,18 @@ impl App {
                     RichText::new("Live console")
                         .size(13.0)
                         .strong()
-                        .color(theme::TEXT),
+                        .color(theme::text()),
                 );
                 ui.label(
                     RichText::new(format!("{} lines", logs.len()))
                         .size(11.0)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 );
                 ui.add_space(6.0);
                 ui.label(RichText::new(status_line).size(11.0).color(match status {
-                    Status::Starting | Status::Stopping => theme::AMBER,
-                    Status::StoppedUnexpectedly => theme::RED,
-                    _ => theme::MUTED,
+                    Status::Starting | Status::Stopping => theme::accent(),
+                    Status::StoppedUnexpectedly => theme::red(),
+                    _ => theme::muted(),
                 }));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::ghost_button(ui, "Clear").clicked() {
@@ -122,7 +122,7 @@ impl App {
             ui.label(
                 RichText::new(format!("Last run ended unexpectedly: {note}"))
                     .size(11.5)
-                    .color(theme::RED),
+                    .color(theme::red()),
             );
         }
 
@@ -131,8 +131,8 @@ impl App {
         let log_height = (ui.available_height() - footer_height).max(140.0);
 
         egui::Frame::new()
-            .fill(theme::INPUT)
-            .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
+            .fill(theme::input())
+            .stroke(egui::Stroke::new(1.0_f32, theme::line()))
             .corner_radius(egui::CornerRadius::ZERO)
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
@@ -146,7 +146,7 @@ impl App {
                         .stick_to_bottom(self.autoscroll),
                     |ui| {
                         if logs.is_empty() {
-                            ui.label(RichText::new(empty_text).size(12.5).color(theme::MUTED));
+                            ui.label(RichText::new(empty_text).size(12.5).color(theme::muted()));
                         }
                         for line in &logs {
                             let color = line_color(line.kind);
@@ -190,13 +190,15 @@ impl App {
             });
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Quick:").size(11.0).color(theme::MUTED));
+                ui.label(RichText::new("Quick:").size(11.0).color(theme::muted()));
                 for quick in ["list", "save-all", "time set day"] {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(quick).size(11.0).color(theme::MUTED))
-                                .fill(Color32::TRANSPARENT)
-                                .corner_radius(egui::CornerRadius::ZERO),
+                            egui::Button::new(
+                                RichText::new(quick).size(11.0).color(theme::muted()),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .corner_radius(egui::CornerRadius::ZERO),
                         )
                         .clicked()
                         && can_send

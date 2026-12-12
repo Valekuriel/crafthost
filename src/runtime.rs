@@ -51,11 +51,11 @@ impl Status {
 
     pub fn color(&self) -> egui::Color32 {
         match self {
-            Status::Stopped => theme::MUTED,
-            Status::StoppedUnexpectedly => theme::RED,
-            Status::Starting => theme::AMBER,
-            Status::Running => theme::ACCENT,
-            Status::Stopping => theme::AMBER,
+            Status::Stopped => theme::muted(),
+            Status::StoppedUnexpectedly => theme::red(),
+            Status::Starting => theme::accent(),
+            Status::Running => theme::accent(),
+            Status::Stopping => theme::accent(),
         }
     }
 
@@ -190,9 +190,9 @@ fn whitelist_refusal(message: &str) -> bool {
 }
 
 /// Reads the server's own refusal line. Vanilla logs a profile object
-/// (`Disconnecting com.mojang.authlib.GameProfile@…[id=…,name=…]`); Paper and
-/// offline servers can log the bare name (`Disconnecting Alex (…)`). The
-/// separate `… lost connection: …` echo deliberately does not match: it would
+/// (`Disconnecting com.mojang.authlib.GameProfile@...[id=...,name=...]`); Paper and
+/// offline servers can log the bare name (`Disconnecting Alex (...)`). The
+/// separate `... lost connection: ...` echo deliberately does not match: it would
 /// count one attempt twice.
 pub fn parse_refused_join(text: &str) -> Option<RefusedJoin> {
     let message = log_message(text);
@@ -233,7 +233,7 @@ fn refused_identity(who: &str) -> Option<(String, Option<String>)> {
 }
 
 /// Reads `key=value` from a `GameProfile[...]` rendering. The value ends at the
-/// next field separator, so `properties={…}` can safely contain commas inside
+/// next field separator, so `properties={...}` can safely contain commas inside
 /// its own braces only after the fields we need.
 fn profile_field(profile: &str, key: &str) -> Option<String> {
     let marker = format!("{key}=");

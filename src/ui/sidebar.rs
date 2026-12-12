@@ -1,7 +1,7 @@
 //! Compact server navigation. Rows are flat and table-like; the selected row
 //! gets an amber edge and a quiet fill, not a card.
 
-use egui::{Align, Layout, RichText};
+use egui::{Align, Layout, RichText, Sense, Vec2, WidgetInfo, WidgetType};
 
 use crate::app::App;
 use crate::runtime::Status;
@@ -23,7 +23,7 @@ impl App {
                 ui.label(
                     RichText::new(self.cfg.servers.len().to_string())
                         .size(10.5)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 );
             });
         });
@@ -40,13 +40,13 @@ impl App {
                 RichText::new("SERVERS")
                     .size(9.0)
                     .strong()
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(self.cfg.servers.len().to_string())
                         .size(9.5)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 );
             });
         });
@@ -67,7 +67,7 @@ impl App {
                 let meta = if server.software.is_empty() || server.version.is_empty() {
                     status.label().to_string()
                 } else {
-                    format!("{} · {}", server.software, server.version)
+                    format!("{} - {}", server.software, server.version)
                 };
                 (
                     server.id.clone(),
@@ -92,7 +92,7 @@ impl App {
                     ui.label(
                         RichText::new("No servers yet.\nCreate one below.")
                             .size(11.0)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                     );
                 }
                 for (id, name, status, meta, players) in &rows {
@@ -129,48 +129,72 @@ impl App {
     }
 }
 
+/// One full-width navigable row. The click target is the whole painted row,
+/// including its padding; child labels are hover-only and cannot steal it.
+fn row_shell(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    height: f32,
+    add: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(width, height.max(theme::MIN_HIT_SIZE)),
+        Sense::hover(),
+    );
+    let hovered = ui
+        .ctx()
+        .pointer_hover_pos()
+        .is_some_and(|pointer| rect.contains(pointer));
+    let pressed = hovered && ui.input(|input| input.pointer.primary_down());
+
+    let fill = if pressed {
+        theme::accent_dim()
+    } else if selected {
+        theme::card_selected()
+    } else if hovered {
+        theme::card_hover()
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, 0, fill);
+    if selected {
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())),
+            0,
+            theme::accent(),
+        );
+    }
+
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(egui::vec2(9.0, 4.0)))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    add(&mut row);
+    // Register the row after its child labels. Labels keep their hover sense,
+    // so a click on the text would otherwise land on a widget with no click
+    // handler. This late interaction covers the whole painted row.
+    let response = ui.interact(rect, ui.id().with(("sidebar-row", label)), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn nav_row(
     ui: &mut egui::Ui,
     label: &str,
     selected: bool,
     right: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
-    let frame = egui::Frame::new()
-        .fill(if selected {
-            theme::CARD_SELECTED
+    row_shell(ui, &format!("Open {label}"), selected, 32.0, |ui| {
+        ui.label(RichText::new(label).size(12.0).strong().color(if selected {
+            theme::text_strong()
         } else {
-            egui::Color32::TRANSPARENT
-        })
-        .inner_margin(egui::Margin::symmetric(9, 6));
-    let response = frame
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let text = ui.add(
-                    egui::Button::new(RichText::new(label).size(12.0).strong().color(
-                        if selected {
-                            theme::TEXT_STRONG
-                        } else {
-                            theme::TEXT
-                        },
-                    ))
-                    .frame(false),
-                );
-                right(ui);
-                text
-            })
-            .inner
-        })
-        .inner;
-    if selected {
-        let rect = response.rect;
-        ui.painter().rect_filled(
-            egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())),
-            0,
-            theme::ACCENT,
-        );
-    }
-    response.interact(egui::Sense::click())
+            theme::text()
+        }));
+        right(ui);
+    })
 }
 
 fn server_row(
@@ -181,53 +205,27 @@ fn server_row(
     players: Option<u32>,
     selected: bool,
 ) -> egui::Response {
-    let frame = egui::Frame::new()
-        .fill(if selected {
-            theme::CARD_SELECTED
-        } else {
-            egui::Color32::TRANSPARENT
-        })
-        .inner_margin(egui::Margin::symmetric(9, 6));
-    let response = frame
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                ui.painter()
-                    .circle_filled(dot.center(), 3.0, status.color());
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(name).size(12.0).strong().color(if selected {
-                        theme::TEXT_STRONG
-                    } else {
-                        theme::TEXT
-                    }));
-                    ui.label(RichText::new(meta).size(9.5).color(theme::MUTED));
-                });
-                if let Some(players) = players.filter(|players| *players > 0) {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(players.to_string())
-                                .size(10.5)
-                                .strong()
-                                .color(theme::ACCENT),
-                        );
-                    });
-                }
+    row_shell(ui, &format!("Open {name}"), selected, 40.0, |ui| {
+        let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+        ui.painter()
+            .circle_filled(dot.center(), 3.0, status.color());
+        ui.vertical(|ui| {
+            ui.label(RichText::new(name).size(12.0).strong().color(if selected {
+                theme::text_strong()
+            } else {
+                theme::text()
+            }));
+            ui.label(RichText::new(meta).size(9.5).color(theme::muted()));
+        });
+        if let Some(players) = players.filter(|players| *players > 0) {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(players.to_string())
+                        .size(10.5)
+                        .strong()
+                        .color(theme::accent()),
+                );
             });
-            ui.add_space(1.0);
-        })
-        .response;
-    if selected {
-        let rect = response.rect;
-        ui.painter().rect_filled(
-            egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())),
-            0,
-            theme::ACCENT,
-        );
-    }
-    let response = response.interact(egui::Sense::click());
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    response
+        }
+    })
 }

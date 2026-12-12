@@ -36,7 +36,7 @@ fn col(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
 
 fn header_cell(ui: &mut egui::Ui, width: f32, text: &str) {
     col(ui, width, |ui| {
-        ui.label(RichText::new(text).size(9.0).strong().color(theme::MUTED));
+        ui.label(RichText::new(text).size(9.0).strong().color(theme::muted()));
     });
 }
 
@@ -71,7 +71,7 @@ fn server_row(
             ui.painter().hline(
                 rect.x_range(),
                 rect.bottom() - 0.5,
-                egui::Stroke::new(1.0_f32, theme::LINE),
+                egui::Stroke::new(1.0_f32, theme::line()),
             );
             ui.horizontal(|ui| {
                 let fixed = STATUS_W + PLAYERS_W + UPTIME_W + MEMORY_W + ACTIONS_W + 5.0 * 6.0;
@@ -82,10 +82,10 @@ fn server_row(
                         let meta = if cfg.software.is_empty() || cfg.version.is_empty() {
                             cfg.dir.to_string_lossy().to_string()
                         } else {
-                            format!("{} · Minecraft {} · port {port}", cfg.software, cfg.version)
+                            format!("{} - Minecraft {} - port {port}", cfg.software, cfg.version)
                         };
                         ui.add(
-                            egui::Label::new(RichText::new(meta).size(9.5).color(theme::MUTED))
+                            egui::Label::new(RichText::new(meta).size(9.5).color(theme::muted()))
                                 .truncate(),
                         );
                     });
@@ -106,27 +106,27 @@ fn server_row(
                 col(ui, PLAYERS_W, |ui| {
                     let text = match players {
                         Some(players) => format!("{players} / {max_players}"),
-                        None if status.is_active() => "—".to_string(),
+                        None if status.is_active() => "-".to_string(),
                         None => "0 / ".to_string() + &max_players.to_string(),
                     };
-                    ui.label(RichText::new(text).size(10.5).color(theme::TEXT));
+                    ui.label(RichText::new(text).size(10.5).color(theme::text()));
                 });
                 col(ui, UPTIME_W, |ui| {
                     ui.label(
                         RichText::new(
                             uptime
                                 .map(format_duration)
-                                .unwrap_or_else(|| "—".to_string()),
+                                .unwrap_or_else(|| "-".to_string()),
                         )
                         .size(10.5)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                     );
                 });
                 col(ui, MEMORY_W, |ui| {
                     ui.label(
                         RichText::new(format!("{} MB", cfg.memory_max_mb))
                             .size(10.5)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                     )
                     .on_hover_text(format!(
                         "Java {}",
@@ -168,7 +168,7 @@ impl App {
                     RichText::new("YOUR LIBRARY")
                         .size(9.0)
                         .strong()
-                        .color(theme::ACCENT),
+                        .color(theme::accent()),
                 );
                 theme::heading(ui, "Servers");
                 let count = self.cfg.servers.len();
@@ -179,7 +179,7 @@ impl App {
                         if count == 1 { "" } else { "s" }
                     ))
                     .size(10.5)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -213,12 +213,12 @@ impl App {
                 ui.add_space(theme::GROUP_GAP);
                 let response = egui::Frame::new()
                     .fill(egui::Color32::TRANSPARENT)
-                    .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
+                    .stroke(egui::Stroke::new(1.0_f32, theme::line()))
                     .inner_margin(egui::Margin::symmetric(10, 9))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("+").size(18.0).color(theme::ACCENT));
+                            ui.label(RichText::new("+").size(18.0).color(theme::accent()));
                             ui.vertical(|ui| {
                                 ui.label(RichText::new("Create a server").size(12.0).strong());
                                 ui.label(
@@ -226,11 +226,11 @@ impl App {
                                         "Vanilla, Paper, Fabric, Forge and more. Crafthost downloads and verifies the jar.",
                                     )
                                     .size(10.0)
-                                    .color(theme::MUTED),
+                                    .color(theme::muted()),
                                 );
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new("Open").size(10.5).color(theme::MUTED));
+                                ui.label(RichText::new("Open").size(10.5).color(theme::muted()));
                             });
                         });
                     })

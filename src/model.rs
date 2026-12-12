@@ -250,6 +250,9 @@ impl ServerConfig {
 #[serde(default)]
 pub struct AppConfig {
     pub servers: Vec<ServerConfig>,
+    /// Desktop and terminal colour scheme. Missing in older configs, which
+    /// defaults to Amber; the choice is app-wide, not per server.
+    pub color_scheme: crate::theme::ColorScheme,
     /// Scheduling policy lives outside `ServerConfig`, so Settings drafts can
     /// never overwrite a schedule edited in another tab.
     pub schedules: Scheduler,
@@ -466,6 +469,33 @@ mod tests {
         assert!(restored.pro_mode);
         assert_eq!(restored.pro_launch_override, config.pro_launch_override);
         assert_eq!(restored.jar_path().to_string_lossy(), config.jar);
+    }
+
+    #[test]
+    fn color_scheme_and_tunnel_options_survive_a_config_round_trip() {
+        let config = AppConfig {
+            color_scheme: crate::theme::ColorScheme::Classic,
+            servers: vec![ServerConfig {
+                tunnel_enabled: true,
+                tunnel_provider: TunnelProvider::Playit,
+                tunnel_fallback: true,
+                playit_tunnel: PlayitTunnel::RawTcp,
+                playit_bedrock: true,
+                bedrock_port: 19134,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        let restored: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.color_scheme, crate::theme::ColorScheme::Classic);
+        let server = &restored.servers[0];
+        assert!(server.tunnel_enabled);
+        assert_eq!(server.tunnel_provider, TunnelProvider::Playit);
+        assert!(server.tunnel_fallback);
+        assert_eq!(server.playit_tunnel, PlayitTunnel::RawTcp);
+        assert!(server.playit_bedrock);
+        assert_eq!(server.bedrock_port, 19134);
     }
 
     #[test]

@@ -250,12 +250,16 @@ fn render(
 fn header(ui: &mut egui::Ui, state: &FilesState, status: Status, busy: bool) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Server files").size(14.0).strong());
-        theme::chip(ui, &format!("{} items", state.entries.len()), theme::MUTED);
+        theme::chip(
+            ui,
+            &format!("{} items", state.entries.len()),
+            theme::muted(),
+        );
         if status.is_active() {
-            theme::chip(ui, "server running", theme::AMBER);
+            theme::chip(ui, "server running", theme::accent());
         }
         if busy {
-            theme::chip(ui, "folder busy", theme::AMBER);
+            theme::chip(ui, "folder busy", theme::accent());
         }
     });
     ui.add_space(4.0);
@@ -279,14 +283,18 @@ fn install_panel(
         ui.horizontal(|ui| {
             ui.label(RichText::new("Install plugin or mod").size(13.0).strong());
             if status.is_active() {
-                theme::chip(ui, "server running", theme::AMBER);
+                theme::chip(ui, "server running", theme::accent());
             }
             if busy {
-                theme::chip(ui, "folder busy", theme::AMBER);
+                theme::chip(ui, "folder busy", theme::accent());
             }
         });
         ui.horizontal(|ui| {
-            let label = ui.label(RichText::new("Source path").size(12.0).color(theme::MUTED));
+            let label = ui.label(
+                RichText::new("Source path")
+                    .size(12.0)
+                    .color(theme::muted()),
+            );
             let changed = ui
                 .add(
                     egui::TextEdit::singleline(&mut state.install_source)
@@ -327,20 +335,20 @@ fn install_panel(
                 files::MAX_INSTALL_BYTES / (1024 * 1024)
             ))
             .size(10.5)
-            .color(theme::MUTED),
+            .color(theme::muted()),
         );
         if status.is_active() {
             ui.label(
                 RichText::new(INSTALL_RUNNING)
                     .size(10.5)
-                    .color(theme::AMBER),
+                    .color(theme::accent()),
             );
         }
         if busy {
             ui.label(
                 RichText::new(INSTALL_BUSY_WARNING)
                     .size(10.5)
-                    .color(theme::AMBER),
+                    .color(theme::accent()),
             );
         }
         if let Some(relative) = state.install_replace.clone() {
@@ -350,7 +358,7 @@ fn install_panel(
                     files::display_relative(&relative)
                 ))
                 .size(11.0)
-                .color(theme::AMBER),
+                .color(theme::accent()),
             );
             let name = relative
                 .file_name()
@@ -404,7 +412,7 @@ fn breadcrumbs(ui: &mut egui::Ui, state: &mut FilesState) {
             state.navigate(PathBuf::new());
         }
         for (label, path) in crumbs {
-            ui.label(RichText::new("/").size(12.0).color(theme::MUTED));
+            ui.label(RichText::new("/").size(12.0).color(theme::muted()));
             let selected = state.relative == path;
             if ui.selectable_label(selected, label).clicked() {
                 state.navigate(path);
@@ -427,7 +435,11 @@ fn new_folder_panel(
     theme::inset().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            let label = ui.label(RichText::new("Folder name").size(12.0).color(theme::MUTED));
+            let label = ui.label(
+                RichText::new("Folder name")
+                    .size(12.0)
+                    .color(theme::muted()),
+            );
             ui.add(
                 egui::TextEdit::singleline(&mut state.folder_name)
                     .hint_text("new-folder")
@@ -447,7 +459,7 @@ fn new_folder_panel(
                 files::display_relative(&state.relative)
             ))
             .size(10.5)
-            .color(theme::MUTED),
+            .color(theme::muted()),
         );
     });
     if create {
@@ -483,10 +495,10 @@ fn rename_panel(
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.label(RichText::new("Renaming").size(13.0).strong());
-            theme::chip(ui, &files::display_relative(&draft.relative), theme::MUTED);
+            theme::chip(ui, &files::display_relative(&draft.relative), theme::muted());
         });
         ui.horizontal(|ui| {
-            let label = ui.label(RichText::new("New name").size(12.0).color(theme::MUTED));
+            let label = ui.label(RichText::new("New name").size(12.0).color(theme::muted()));
             let mut output = egui::TextEdit::singleline(&mut draft.name)
                 .hint_text("new name")
                 .desired_width(260.0)
@@ -521,7 +533,7 @@ fn rename_panel(
                 "Only this name changes. The entry stays in this folder. Press Enter to rename it, or Escape to cancel.",
             )
             .size(10.5)
-            .color(theme::MUTED),
+            .color(theme::muted()),
         );
         if status.is_active() {
             ui.label(
@@ -530,7 +542,7 @@ fn rename_panel(
                      running server.",
                 )
                 .size(10.5)
-                .color(theme::AMBER),
+                .color(theme::accent()),
             );
         }
     });
@@ -590,12 +602,12 @@ fn delete_panel(
                 files::display_relative(&relative)
             ))
             .size(12.0)
-            .color(theme::RED),
+            .color(theme::red()),
         );
         ui.label(
             RichText::new("Only files can be deleted here; folders are left alone.")
                 .size(10.5)
-                .color(theme::MUTED),
+                .color(theme::muted()),
         );
         if status.is_active() {
             ui.label(
@@ -604,14 +616,14 @@ fn delete_panel(
                      running server.",
                 )
                 .size(10.5)
-                .color(theme::AMBER),
+                .color(theme::accent()),
             );
         }
         if blocked {
             ui.label(
                 RichText::new(PROPS_DELETE_CONFLICT)
                     .size(10.5)
-                    .color(theme::AMBER),
+                    .color(theme::accent()),
             );
         }
         ui.horizontal(|ui| {
@@ -652,11 +664,11 @@ fn listing(
     if let Some(error) = &state.error {
         theme::inset().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(error).size(12.0).color(theme::RED));
+            ui.label(RichText::new(error).size(12.0).color(theme::red()));
             ui.label(
                 RichText::new("Use Root or Up to leave this folder, or Refresh to try again.")
                     .size(10.5)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
             );
         });
         ui.add_space(4.0);
@@ -693,7 +705,7 @@ fn files_toolbar(ui: &mut egui::Ui, state: &FilesState, busy: bool) -> Option<Fi
 
         let rename = ui
             .add_enabled_ui(has_selection && !busy && state.rename.is_none(), |ui| {
-                theme::ghost_button(ui, "Rename…")
+                theme::ghost_button(ui, "Rename...")
             })
             .inner;
         if rename.clicked() {
@@ -709,7 +721,7 @@ fn files_toolbar(ui: &mut egui::Ui, state: &FilesState, busy: bool) -> Option<Fi
 
         let delete = ui
             .add_enabled_ui(has_selection && !busy, |ui| {
-                theme::danger_button(ui, "Delete…")
+                theme::danger_button(ui, "Delete...")
             })
             .inner;
         if delete.clicked() {
@@ -730,7 +742,7 @@ fn files_toolbar(ui: &mut egui::Ui, state: &FilesState, busy: bool) -> Option<Fi
         // specific reason.
         let install = ui
             .add_enabled_ui(!state.install_open, |ui| {
-                theme::ghost_button(ui, "Install file…")
+                theme::ghost_button(ui, "Install file...")
             })
             .inner;
         if install.clicked() {
@@ -844,7 +856,7 @@ fn file_table(ui: &mut egui::Ui, state: &FilesState, busy: bool) -> Option<FileR
         let separator = ui.cursor().top();
         let range = ui.available_rect_before_wrap().x_range();
         ui.painter()
-            .hline(range, separator, Stroke::new(1.0_f32, theme::LINE));
+            .hline(range, separator, Stroke::new(1.0_f32, theme::line()));
         ui.add_space(4.0);
         let max_height = (ui.available_height() - 6.0).max(120.0);
         theme::scroll_area(
@@ -914,21 +926,21 @@ fn table_header(ui: &mut egui::Ui, columns: FileColumns) {
         Align2::LEFT_CENTER,
         "Name",
         font.clone(),
-        theme::MUTED,
+        theme::muted(),
     );
     painter.text(
         egui::pos2(size_right, rect.center().y),
         Align2::RIGHT_CENTER,
         "Size",
         font.clone(),
-        theme::MUTED,
+        theme::muted(),
     );
     painter.text(
         egui::pos2(columns.modified_right(rect.left()), rect.center().y),
         Align2::RIGHT_CENTER,
         "Last modified",
         font,
-        theme::MUTED,
+        theme::muted(),
     );
 
     let cells = [
@@ -1068,19 +1080,19 @@ fn file_row(
 
     let painter = ui.painter();
     if selected {
-        painter.rect_filled(rect, 0.0, theme::CARD_SELECTED);
+        painter.rect_filled(rect, 0.0, theme::card_selected());
         painter.rect_filled(
             Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())),
             0.0,
-            theme::ACCENT,
+            theme::accent(),
         );
     } else if hovered {
-        painter.rect_filled(rect, 0.0, theme::CARD_HOVER);
+        painter.rect_filled(rect, 0.0, theme::card_hover());
     }
     painter.hline(
         rect.x_range(),
         rect.bottom(),
-        Stroke::new(1.0_f32, theme::LINE.gamma_multiply(0.45)),
+        Stroke::new(1.0_f32, theme::line().gamma_multiply(0.45)),
     );
 
     let icon = Rect::from_center_size(
@@ -1088,17 +1100,17 @@ fn file_row(
         Vec2::splat(14.0),
     );
     match entry.kind {
-        EntryKind::Directory => paint_folder_icon(painter, icon, theme::BLUE),
-        EntryKind::File => paint_file_icon(painter, icon, theme::MUTED),
+        EntryKind::Directory => paint_folder_icon(painter, icon, theme::blue()),
+        EntryKind::File => paint_file_icon(painter, icon, theme::muted()),
     }
 
     let name_font = FontId::monospace(12.0);
     let name_color = if selected {
-        theme::TEXT_STRONG
+        theme::text_strong()
     } else if entry.kind == EntryKind::Directory {
-        theme::BLUE
+        theme::blue()
     } else {
-        theme::TEXT
+        theme::text()
     };
     let name = elide_text(
         ui,
@@ -1116,7 +1128,7 @@ fn file_row(
 
     let size_right = columns.size_right(rect.left());
     let size = if entry.kind == EntryKind::Directory {
-        "—".to_string()
+        "-".to_string()
     } else {
         human_size(entry.size)
     };
@@ -1125,14 +1137,14 @@ fn file_row(
         Align2::RIGHT_CENTER,
         size,
         FontId::proportional(11.0),
-        theme::MUTED,
+        theme::muted(),
     );
     painter.text(
         egui::pos2(columns.modified_right(rect.left()), rect.center().y),
         Align2::RIGHT_CENTER,
         modified_label(entry.modified, columns.compact_modified),
         FontId::proportional(11.0),
-        theme::MUTED,
+        theme::muted(),
     );
 
     let blocked = folder_click_is_blocked(ui, &response, guard_id, current_folder);
@@ -1163,7 +1175,7 @@ fn file_row(
                     ui.close_menu();
                 }
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Rename…"))
+                    .add_enabled(!busy, egui::Button::new("Rename..."))
                     .clicked()
                 {
                     action = Some(FileRowAction::Rename(entry.relative.clone()));
@@ -1176,14 +1188,14 @@ fn file_row(
                     ui.close_menu();
                 }
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Rename…"))
+                    .add_enabled(!busy, egui::Button::new("Rename..."))
                     .clicked()
                 {
                     action = Some(FileRowAction::Rename(entry.relative.clone()));
                     ui.close_menu();
                 }
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Delete…"))
+                    .add_enabled(!busy, egui::Button::new("Delete..."))
                     .clicked()
                 {
                     action = Some(FileRowAction::Delete(entry.relative.clone()));
@@ -1200,9 +1212,9 @@ fn empty_folder(ui: &mut egui::Ui) {
     ui.vertical_centered(|ui| {
         ui.label(RichText::new("This folder is empty.").size(13.0).strong());
         ui.label(
-            RichText::new("Use New folder or Install file… above to add something.")
+            RichText::new("Use New folder or Install file... above to add something.")
                 .size(10.5)
-                .color(theme::MUTED),
+                .color(theme::muted()),
         );
     });
     ui.add_space(14.0);
@@ -1212,7 +1224,7 @@ fn elide_text(ui: &egui::Ui, text: &str, font: &FontId, width: f32) -> String {
     let measured = |candidate: &str| {
         ui.fonts(|fonts| {
             fonts
-                .layout_no_wrap(candidate.to_owned(), font.clone(), theme::TEXT)
+                .layout_no_wrap(candidate.to_owned(), font.clone(), theme::text())
                 .size()
                 .x
         })
@@ -1223,13 +1235,13 @@ fn elide_text(ui: &egui::Ui, text: &str, font: &FontId, width: f32) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut keep = chars.len();
     while keep > 0 {
-        let candidate = format!("{}…", chars[..keep].iter().collect::<String>());
+        let candidate = format!("{}...", chars[..keep].iter().collect::<String>());
         if measured(&candidate) <= width {
             return candidate;
         }
         keep -= 1;
     }
-    "…".to_string()
+    "...".to_string()
 }
 
 fn paint_folder_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
@@ -1286,9 +1298,9 @@ fn editor_panel(
             .strong(),
         );
         if editor.is_dirty() {
-            theme::chip(ui, "unsaved changes", theme::AMBER);
+            theme::chip(ui, "unsaved changes", theme::accent());
         } else {
-            theme::chip(ui, "saved", theme::ACCENT);
+            theme::chip(ui, "saved", theme::accent());
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if theme::ghost_button(ui, "Close editor").clicked() {
@@ -1350,7 +1362,7 @@ fn editor_panel(
              server.properties form.",
         )
         .size(10.5)
-        .color(theme::MUTED),
+        .color(theme::muted()),
     );
     if pro_mode {
         ui.label(
@@ -1358,14 +1370,14 @@ fn editor_panel(
                 "Pro raw config: saved exactly as typed. Crafthost does not validate this file, and it never runs its contents as a command.",
             )
             .size(10.5)
-            .color(theme::AMBER),
+            .color(theme::accent()),
         );
     }
     if editor.is_dirty() {
         ui.label(
             RichText::new("Unsaved changes are discarded when you close or reload the editor.")
                 .size(10.5)
-                .color(theme::AMBER),
+                .color(theme::accent()),
         );
     }
     if status.is_active() {
@@ -1375,7 +1387,7 @@ fn editor_panel(
                  or stops.",
             )
             .size(10.5)
-            .color(theme::AMBER),
+            .color(theme::accent()),
         );
     }
     if busy {
@@ -1385,18 +1397,22 @@ fn editor_panel(
                  finishes.",
             )
             .size(10.5)
-            .color(theme::AMBER),
+            .color(theme::accent()),
         );
     }
     if is_props && props_dirty {
-        ui.label(RichText::new(PROPS_CONFLICT).size(10.5).color(theme::AMBER));
+        ui.label(
+            RichText::new(PROPS_CONFLICT)
+                .size(10.5)
+                .color(theme::accent()),
+        );
     }
     ui.add_space(4.0);
 
     let label = ui.label(
         RichText::new("File contents")
             .size(12.0)
-            .color(theme::MUTED),
+            .color(theme::muted()),
     );
     // Size the editor to the space actually left in the panel. A fixed row
     // count would either overflow a 640 px window or leave a large gap at 820.
@@ -1422,7 +1438,7 @@ fn editor_panel(
 
 fn modified_label(modified: Option<SystemTime>, compact: bool) -> String {
     let Some(modified) = modified else {
-        return "—".to_string();
+        return "-".to_string();
     };
     let format = if compact {
         "%m-%d %H:%M"

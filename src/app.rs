@@ -560,7 +560,7 @@ pub enum JoinSource {
     Crafthost,
     Custom,
     Launcher,
-    /// A launcher found on this computer (Lunar, NoRisk, OneClient, …). Its
+    /// A launcher found on this computer (Lunar, NoRisk, OneClient, ...). Its
     /// own executable owns the account and the Minecraft version.
     Installed,
 }
@@ -1483,6 +1483,16 @@ fn normalized_runtime_edit(stored: &ServerConfig, mut edited: ServerConfig) -> S
     if !edited.pro_mode && (edited.jar != stored.jar || edited.software != stored.software) {
         edited.launch_args.clear();
     }
+    // Invite settings belong to Test join, which writes them through their own
+    // setters and saves immediately. A Settings draft copied before that write
+    // is stale; committing Start/Restart must never roll the tunnel back to an
+    // old default or untick it.
+    edited.tunnel_enabled = stored.tunnel_enabled;
+    edited.tunnel_provider = stored.tunnel_provider;
+    edited.tunnel_fallback = stored.tunnel_fallback;
+    edited.playit_tunnel = stored.playit_tunnel;
+    edited.playit_bedrock = stored.playit_bedrock;
+    edited.bedrock_port = stored.bedrock_port;
     edited
 }
 
@@ -1528,6 +1538,7 @@ impl App {
 
     /// Builds the app for an explicit server list; used by the UI tests.
     pub fn with_config(ctx: &egui::Context, mut cfg: AppConfig) -> Self {
+        theme::set_scheme(cfg.color_scheme);
         theme::install(ctx);
         minecraft::cleanup_stale_java_staging();
 
@@ -1998,7 +2009,7 @@ impl App {
         self.update.error_title.clear();
         let progress = Arc::new(Mutex::new(JobProgress {
             fraction: 0.0,
-            message: "Preparing the update download…".to_string(),
+            message: "Preparing the update download...".to_string(),
             done: false,
             error: None,
         }));
@@ -2687,7 +2698,7 @@ impl App {
                 "reinstall the loader to regenerate its launch arguments"
             };
             self.toast(
-                format!("{} is missing — {advice}.", cfg.launch_description()),
+                format!("{} is missing - {advice}.", cfg.launch_description()),
                 true,
             );
             return;
@@ -3444,7 +3455,7 @@ impl App {
                     ui.restart_at = Some(self.now + 6.0);
                 }
                 self.toast(
-                    "Server is stopping — it will start again automatically.",
+                    "Server is stopping - it will start again automatically.",
                     false,
                 );
                 schedule::RestartResult::Completed
@@ -3730,7 +3741,7 @@ impl App {
             Ok(lines) => lines,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.toast(
-                    "No logs/latest.log yet — start the server once to create it.",
+                    "No logs/latest.log yet - start the server once to create it.",
                     false,
                 );
                 return;
@@ -5482,7 +5493,7 @@ impl App {
                     self.join.launched = Some(format!(
                         "Opened {label} with a direct join for {address}. The client signs in with its own account and version."
                     ));
-                    self.toast(format!("Opening {label} and joining {address}…"), false);
+                    self.toast(format!("Opening {label} and joining {address}..."), false);
                 }
                 Err(error) => {
                     self.join.error = Some(error.clone());
@@ -5518,7 +5529,7 @@ impl App {
                         });
                         if open_only {
                             self.join.launched = Some(format!(
-                                "Opened {} and copied {address}. Paste it in Multiplayer → Direct Connection; this client has no documented server-launch flag.",
+                                "Opened {} and copied {address}. Paste it in Multiplayer -> Direct Connection; this client has no documented server-launch flag.",
                                 client.name
                             ));
                             self.toast(
@@ -5531,7 +5542,7 @@ impl App {
                                 client.name
                             ));
                             self.toast(
-                                format!("Opening {} and joining {address}…", client.name),
+                                format!("Opening {} and joining {address}...", client.name),
                                 false,
                             );
                         }
@@ -5577,7 +5588,7 @@ impl App {
                 self.join.error = None;
                 self.remember_join_instance(id, client.kind.key(), &instance.id);
                 self.toast(
-                    format!("Opening {} and joining {address}…", client.label()),
+                    format!("Opening {} and joining {address}...", client.label()),
                     false,
                 );
                 true
@@ -6046,7 +6057,7 @@ impl App {
             // Even a `Ready` message that was already in flight must not launch
             // a client the owner cancelled.
             self.join.job.launch_when_ready = false;
-            self.join.job.step = "Cancelling the download…".to_string();
+            self.join.job.step = "Cancelling the download...".to_string();
         }
     }
 
@@ -7298,7 +7309,7 @@ impl App {
 
     /// The installer runs on Java and the installed server must run on it too,
     /// so the required release follows the selected game version (Java 17 for
-    /// 1.20.4 and older, 21 for 1.20.5–1.21, 25 for 26.x). Refuse before a
+    /// 1.20.4 and older, 21 for 1.20.5-1.21, 25 for 26.x). Refuse before a
     /// staging folder or server record exists, and pick the lowest compatible
     /// runtime instead of blindly using the newest installation.
     fn installer_java(&self, flavor: ServerFlavor, game: &str) -> Result<Option<String>, String> {
@@ -8481,7 +8492,7 @@ impl App {
                         ..
                     } => {
                         self.initial_retry = None;
-                        self.toast(format!("{label} — done."), false);
+                        self.toast(format!("{label} - done."), false);
                         self.remember_download(&server_id, &version, &software);
                         if let Some(state) = self.server_ui.get_mut(&server_id) {
                             state.required_java = None;
@@ -8660,7 +8671,7 @@ impl App {
                         }
                         self.java_setup.done = installed.is_some();
                         self.java_setup.installed = installed;
-                        self.toast(format!("{label} — done."), false);
+                        self.toast(format!("{label} - done."), false);
                         // Refresh both server-folder runtimes and the one shared
                         // cache entry that was downloaded for this major.
                         let servers = self.cfg.servers.clone();
@@ -8762,7 +8773,7 @@ impl App {
                             );
                         } else {
                             self.toast(
-                                format!("Switched to Minecraft {version} ({software}) — {message}"),
+                                format!("Switched to Minecraft {version} ({software}) - {message}"),
                                 false,
                             );
                         }
@@ -8793,7 +8804,7 @@ impl App {
                         } else {
                             message
                         };
-                        self.toast(format!("{label} — {detail}"), cleanup_failed);
+                        self.toast(format!("{label} - {detail}"), cleanup_failed);
                         self.refresh_backups(&server_id);
                     }
                 },
@@ -9249,11 +9260,24 @@ impl App {
                     let _ = error;
                 }
                 Err(error) => {
+                    let verification = playit::is_verification_error(&error);
                     self.tunnel_errors.insert(id.clone(), error.clone());
-                    self.toast(
-                        format!("Could not start the playit.gg tunnel: {error}"),
-                        true,
-                    );
+                    if verification {
+                        // Not fatal: the server is still up, an existing
+                        // tunnel still works, and the Join panel offers the
+                        // verification page plus Check again without blocking
+                        // a Start or Restart.
+                        self.playit.check_account_now();
+                        self.toast(
+                            "playit.gg asks for email verification. Open the verification page, then press Check again in Test join. The server stays running.",
+                            false,
+                        );
+                    } else {
+                        self.toast(
+                            format!("Could not start the playit.gg tunnel: {error}"),
+                            true,
+                        );
+                    }
                 }
             }
             if self.playit_servers.is_empty() && self.playit_pending.is_empty() {
@@ -9444,16 +9468,16 @@ impl App {
         if scanning {
             ui.spinner();
             ui.label(
-                RichText::new("Scanning for Java…")
+                RichText::new("Scanning for Java...")
                     .size(12.0)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
             );
         } else if let Some(java) = self.java_list.first().cloned() {
             let text = match &java.version {
                 Some(v) => format!("Java {v}"),
                 None => "Java found".to_string(),
             };
-            theme::chip(ui, &text, theme::ACCENT);
+            theme::chip(ui, &text, theme::accent());
             let has_offer = self.java_list.iter().any(|install| {
                 install
                     .major()
@@ -9471,14 +9495,14 @@ impl App {
             if installing {
                 ui.spinner();
                 ui.label(
-                    RichText::new("Installing Java…")
+                    RichText::new("Installing Java...")
                         .size(12.0)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 );
             } else if theme::ghost_button(ui, &format!("Install Java {install_offer}")).clicked() {
                 self.install_java(install_offer);
             }
-            theme::chip(ui, "No Java installed", theme::RED);
+            theme::chip(ui, "No Java installed", theme::red());
         }
         if runtime_count > 0 {
             let label = if runtime_count == 1 {
@@ -9507,7 +9531,7 @@ impl App {
                         egui::Label::new(
                             RichText::new(shorten(&toast.text, 96))
                                 .size(11.5)
-                                .color(theme::ACCENT),
+                                .color(theme::accent()),
                         )
                         .truncate(),
                     );
@@ -9521,11 +9545,11 @@ impl App {
         ui.vertical_centered(|ui| {
             let (tile, _) =
                 ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
-            ui.painter().rect_filled(tile, 0, theme::CARD);
+            ui.painter().rect_filled(tile, 0, theme::card_color());
             ui.painter().rect_stroke(
                 tile,
                 0,
-                egui::Stroke::new(1.0_f32, theme::LINE),
+                egui::Stroke::new(1.0_f32, theme::line()),
                 egui::StrokeKind::Inside,
             );
             crate::ui::title_bar::paint_logo(ui, tile.shrink(12.0));
@@ -9539,14 +9563,14 @@ impl App {
                 egui::Align2::CENTER_CENTER,
                 "CRAFTHOST",
                 egui::FontId::proportional(10.0),
-                theme::ACCENT,
+                theme::accent(),
             );
             ui.add_space(2.0);
             ui.label(
                 RichText::new("No servers yet")
                     .size(20.0)
                     .strong()
-                    .color(theme::TEXT_STRONG),
+                    .color(theme::text_strong()),
             );
             ui.add_space(4.0);
             ui.label(
@@ -9555,7 +9579,7 @@ impl App {
                      Crafthost downloads the vanilla jar, keeps the console live and backs up your worlds.",
                 )
                 .size(11.5)
-                .color(theme::MUTED),
+                .color(theme::muted()),
             );
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -9773,20 +9797,24 @@ impl App {
             theme::inset().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&job.label).size(12.5).color(theme::TEXT));
+                    ui.label(RichText::new(&job.label).size(12.5).color(theme::text()));
                     if let JobKind::Restore { archive_name, .. } = &job.kind {
                         ui.label(
                             RichText::new(format!("from {archive_name}"))
                                 .size(11.5)
-                                .color(theme::MUTED),
+                                .color(theme::muted()),
                         );
                     }
-                    ui.label(RichText::new(&guard.message).size(11.5).color(theme::MUTED));
+                    ui.label(
+                        RichText::new(&guard.message)
+                            .size(11.5)
+                            .color(theme::muted()),
+                    );
                 });
                 ui.add(
                     egui::ProgressBar::new(guard.fraction)
                         .desired_height(6.0)
-                        .fill(theme::ACCENT),
+                        .fill(theme::accent()),
                 );
             });
         }
@@ -9840,7 +9868,7 @@ impl App {
             egui::pos2(strip.left(), strip.bottom() - 1.0),
             egui::pos2(strip.right(), strip.bottom()),
         );
-        ui.painter().rect_filled(line, 0, theme::LINE);
+        ui.painter().rect_filled(line, 0, theme::line());
         if let Some(tab) = chosen {
             if tab == Tab::Join {
                 if let Some(id) = self.selected.clone() {
@@ -9939,9 +9967,9 @@ impl App {
             (
                 format!("Java {major}"),
                 if switching_java {
-                    theme::ACCENT
+                    theme::accent()
                 } else {
-                    theme::MUTED
+                    theme::muted()
                 },
             )
         });
@@ -9949,7 +9977,7 @@ impl App {
         let mut action: Option<&str> = None;
         let mut open_list = false;
         egui::Frame::new()
-            .fill(theme::BG)
+            .fill(theme::bg())
             .inner_margin(egui::Margin::symmetric(0, 6))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -9957,7 +9985,7 @@ impl App {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Servers").size(9.5).color(theme::MUTED),
+                                RichText::new("Servers").size(9.5).color(theme::muted()),
                             )
                             .frame(false),
                         )
@@ -9965,8 +9993,8 @@ impl App {
                     {
                         open_list = true;
                     }
-                    ui.label(RichText::new("/").size(9.5).color(theme::MUTED));
-                    ui.label(RichText::new(&cfg.name).size(9.5).color(theme::TEXT));
+                    ui.label(RichText::new("/").size(9.5).color(theme::muted()));
+                    ui.label(RichText::new(&cfg.name).size(9.5).color(theme::text()));
                 });
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -9976,7 +10004,7 @@ impl App {
                                 RichText::new(&cfg.name)
                                     .size(22.0)
                                     .strong()
-                                    .color(theme::TEXT_STRONG),
+                                    .color(theme::text_strong()),
                             );
                             theme::chip(ui, status.label(), status.color());
                             // A start/stop is not a background job, so give the
@@ -9986,20 +10014,20 @@ impl App {
                                 ui.add(egui::Spinner::new().size(13.0));
                             }
                             if !cfg.version.is_empty() {
-                                theme::chip(ui, &format!("MC {}", cfg.version), theme::BLUE);
+                                theme::chip(ui, &format!("MC {}", cfg.version), theme::blue());
                             }
                             if !cfg.software.is_empty()
                                 && cfg.software != minecraft::SOFTWARE_VANILLA
                                 && cfg.software != minecraft::SOFTWARE_UNKNOWN
                             {
-                                theme::chip(ui, &cfg.software, theme::MUTED);
+                                theme::chip(ui, &cfg.software, theme::muted());
                             }
-                            theme::chip(ui, &format!("port {port}"), theme::MUTED);
+                            theme::chip(ui, &format!("port {port}"), theme::muted());
                             if let Some((java, color)) = &java_chip {
                                 let response = theme::chip(ui, java, *color);
                                 if let Some(origin) = &java_origin {
                                     response.on_hover_text(format!(
-                                        "Stored in this server folder · {origin}"
+                                        "Stored in this server folder - {origin}"
                                     ));
                                 }
                             }
@@ -10007,17 +10035,17 @@ impl App {
                         ui.label(
                             RichText::new(cfg.dir.to_string_lossy().to_string())
                                 .size(9.5)
-                                .color(theme::MUTED),
+                                .color(theme::muted()),
                         );
                         if cfg.tunnel_enabled {
                             ui.horizontal(|ui| {
                                 match &tunnel_public {
                                     Some(public) => {
                                         ui.label(
-                                            RichText::new(format!("PUBLIC · {public}"))
+                                            RichText::new(format!("PUBLIC - {public}"))
                                                 .monospace()
                                                 .size(11.0)
-                                                .color(theme::ACCENT),
+                                                .color(theme::accent()),
                                         );
                                         if theme::ghost_button(ui, "Copy public address").clicked()
                                         {
@@ -10025,10 +10053,10 @@ impl App {
                                         }
                                         if let Some(fallback) = &tunnel_fallback {
                                             ui.label(
-                                                RichText::new(format!("FALLBACK · {fallback}"))
+                                                RichText::new(format!("FALLBACK - {fallback}"))
                                                     .monospace()
                                                     .size(10.0)
-                                                    .color(theme::MUTED),
+                                                    .color(theme::muted()),
                                             );
                                         }
                                     }
@@ -10038,7 +10066,7 @@ impl App {
                                                 "Public invite address appears while the relay is running.",
                                             )
                                             .size(10.5)
-                                            .color(theme::MUTED),
+                                            .color(theme::muted()),
                                         );
                                     }
                                 }
@@ -10065,19 +10093,19 @@ impl App {
             });
 
         egui::Frame::new()
-            .fill(theme::PANEL)
+            .fill(theme::panel())
             .inner_margin(egui::Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let rect = ui.max_rect();
-                let hairline = egui::Stroke::new(1.0_f32, theme::LINE);
+                let hairline = egui::Stroke::new(1.0_f32, theme::line());
                 ui.painter().hline(rect.x_range(), rect.top(), hairline);
                 ui.painter()
                     .hline(rect.x_range(), rect.bottom() - 0.5, hairline);
                 ui.horizontal(|ui| {
                     let uptime_text = match uptime {
                         Some(secs) => format_duration(secs),
-                        None => "—".to_string(),
+                        None => "-".to_string(),
                     };
                     small_stat(ui, "Uptime", &uptime_text);
                     small_stat(ui, "Online", &players.to_string());
@@ -10085,9 +10113,9 @@ impl App {
                     let jar_ready = cfg.has_launch_target();
                     let jar_state = if jar_ready { "ready" } else { "missing" };
                     let color = if jar_ready {
-                        theme::MUTED
+                        theme::muted()
                     } else {
-                        theme::AMBER
+                        theme::accent()
                     };
                     ui.label(
                         RichText::new(if cfg.launch_args.trim().is_empty() {
@@ -10096,7 +10124,7 @@ impl App {
                             "Launch"
                         })
                         .size(11.0)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                     );
                     ui.label(RichText::new(jar_state).size(11.0).color(color));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -10144,8 +10172,13 @@ impl App {
 }
 
 fn small_stat(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.label(RichText::new(label).size(9.5).color(theme::MUTED));
-    ui.label(RichText::new(value).size(10.5).color(theme::TEXT).strong());
+    ui.label(RichText::new(label).size(9.5).color(theme::muted()));
+    ui.label(
+        RichText::new(value)
+            .size(10.5)
+            .color(theme::text())
+            .strong(),
+    );
     ui.add_space(9.0);
 }
 
@@ -10155,12 +10188,12 @@ fn tab_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response 
     let response = ui.add_sized(
         egui::vec2(0.0, theme::TAB_HEIGHT),
         egui::Button::new(RichText::new(label).size(11.5).color(if selected {
-            theme::ACCENT
+            theme::accent()
         } else {
-            theme::MUTED
+            theme::muted()
         }))
         .fill(if selected {
-            theme::CARD_SELECTED
+            theme::card_selected()
         } else {
             egui::Color32::TRANSPARENT
         })
@@ -10172,7 +10205,10 @@ fn tab_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response 
         egui::pos2(response.rect.right(), response.rect.bottom()),
     );
     if selected {
-        ui.painter().rect_filled(underline, 0, theme::ACCENT);
+        ui.painter().rect_filled(underline, 0, theme::accent());
+    } else if response.is_pointer_button_down_on() {
+        ui.painter()
+            .rect_filled(response.rect, 0, theme::accent_dim());
     } else if response.hovered() {
         ui.painter().rect_filled(
             egui::Rect::from_min_max(
@@ -10180,7 +10216,7 @@ fn tab_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response 
                 egui::pos2(response.rect.right(), response.rect.bottom() - 2.0),
             ),
             0,
-            theme::CARD_HOVER.gamma_multiply(0.5),
+            theme::card_hover().gamma_multiply(0.5),
         );
     }
     response
@@ -10293,7 +10329,7 @@ impl App {
             // user has accepted the terms and seen this version's notes.
             crate::ui::title_bar::show(ctx, |_| {});
             egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(theme::BG))
+                .frame(egui::Frame::new().fill(theme::bg()))
                 .show(ctx, |_| {});
             let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.startup_dialogs(ctx);
@@ -10329,13 +10365,18 @@ impl App {
                 egui::TopBottomPanel::top("action-error")
                     .frame(
                         egui::Frame::new()
-                            .fill(theme::RED_DIM)
+                            .fill(theme::red_dim())
                             .inner_margin(egui::Margin::symmetric(theme::PAGE_MARGIN_X, 6)),
                     )
                     .show(ctx, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("ERROR").size(10.0).strong().color(theme::RED));
-                            ui.label(RichText::new(&error).size(11.5).color(theme::RED));
+                            ui.label(
+                                RichText::new("ERROR")
+                                    .size(10.0)
+                                    .strong()
+                                    .color(theme::red()),
+                            );
+                            ui.label(RichText::new(&error).size(11.5).color(theme::red()));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if theme::ghost_button(ui, "Dismiss").clicked() {
@@ -10369,18 +10410,18 @@ impl App {
             egui::TopBottomPanel::top("job-banner")
                 .frame(
                     egui::Frame::new()
-                        .fill(theme::PANEL)
+                        .fill(theme::panel())
                         .inner_margin(egui::Margin::symmetric(theme::PAGE_MARGIN_X, 6)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new(label).size(11.5).color(theme::TEXT));
+                        ui.label(RichText::new(label).size(11.5).color(theme::text()));
                         ui.add(
                             egui::ProgressBar::new(fraction)
                                 .desired_width(180.0)
                                 .desired_height(6.0)
-                                .fill(theme::ACCENT),
+                                .fill(theme::accent()),
                         );
                         if let Some(cancel) = cancel {
                             if theme::ghost_button(ui, "Cancel download").clicked() {
@@ -10397,8 +10438,8 @@ impl App {
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::SIDEBAR)
-                    .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
+                    .fill(theme::sidebar())
+                    .stroke(egui::Stroke::new(1.0_f32, theme::line()))
                     .inner_margin(egui::Margin::symmetric(10, 10)),
             )
             .show(ctx, |ui| self.sidebar(ui));
@@ -10406,7 +10447,7 @@ impl App {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG)
+                    .fill(theme::bg())
                     .inner_margin(egui::Margin::symmetric(
                         theme::PAGE_MARGIN_X,
                         theme::PAGE_MARGIN_Y,
@@ -10755,8 +10796,8 @@ fn shorten(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }
-    let mut shortened: String = text.chars().take(max.saturating_sub(1)).collect();
-    shortened.push('…');
+    let mut shortened: String = text.chars().take(max.saturating_sub(3)).collect();
+    shortened.push_str("...");
     shortened
 }
 
@@ -11161,6 +11202,47 @@ mod async_tests {
             slot.take().map(|result| result.expect("second result")),
             Some(2)
         );
+    }
+}
+
+#[cfg(test)]
+mod tunnel_draft_tests {
+    use super::*;
+
+    #[test]
+    fn a_stale_settings_draft_cannot_reset_the_invite_tunnel() {
+        let stored = ServerConfig {
+            tunnel_enabled: true,
+            tunnel_provider: crate::model::TunnelProvider::Playit,
+            tunnel_fallback: true,
+            playit_tunnel: crate::model::PlayitTunnel::RawTcp,
+            playit_bedrock: true,
+            bedrock_port: 19133,
+            ..Default::default()
+        };
+
+        // Start/Restart can commit a Settings draft copied before Test join
+        // ticked the option. The draft still has the values from creation.
+        let mut stale = stored.clone();
+        stale.tunnel_enabled = false;
+        stale.tunnel_provider = crate::model::TunnelProvider::Pinggy;
+        stale.tunnel_fallback = false;
+        stale.playit_tunnel = crate::model::PlayitTunnel::Auto;
+        stale.playit_bedrock = false;
+        stale.bedrock_port = 19132;
+        stale.memory_max_mb = 4096;
+
+        let committed = normalized_runtime_edit(&stored, stale);
+        assert!(committed.tunnel_enabled, "the tick must survive restart");
+        assert_eq!(
+            committed.tunnel_provider,
+            crate::model::TunnelProvider::Playit
+        );
+        assert!(committed.tunnel_fallback);
+        assert_eq!(committed.playit_tunnel, crate::model::PlayitTunnel::RawTcp);
+        assert!(committed.playit_bedrock);
+        assert_eq!(committed.bedrock_port, 19133);
+        assert_eq!(committed.memory_max_mb, 4096, "other settings still apply");
     }
 }
 

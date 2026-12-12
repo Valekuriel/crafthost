@@ -93,10 +93,29 @@ mod tests {
         assert_eq!(icon.width, 256);
         assert_eq!(icon.height, 256);
         assert_eq!(icon.rgba.len(), 256 * 256 * 4);
-        // The green body must be opaque and the outside corners transparent.
+        // The amber body must be opaque and the outside corners transparent.
         assert_eq!(&icon.rgba[..4], &[0, 0, 0, 0]);
         let center = (128 * 256 + 128) * 4;
         assert!(icon.rgba[center + 3] > 0);
+        // A point on the amber tile away from the dark rack rails. The red
+        // channel must dominate: a green icon would put G above R here.
+        let amber = (128 * 256 + 235) * 4;
+        assert!(icon.rgba[amber + 3] > 0, "the icon tile must be opaque");
+        assert!(
+            icon.rgba[amber] > icon.rgba[amber + 1] && icon.rgba[amber + 1] > icon.rgba[amber + 2],
+            "the icon must be amber, not green: {:?}",
+            &icon.rgba[amber..amber + 4]
+        );
+        for index in (0..icon.rgba.len()).step_by(4) {
+            let pixel = &icon.rgba[index..index + 4];
+            if pixel[3] == 0 {
+                continue;
+            }
+            assert!(
+                pixel[0] >= pixel[1],
+                "no opaque icon pixel may be green-dominant: {pixel:?}"
+            );
+        }
     }
 
     #[test]

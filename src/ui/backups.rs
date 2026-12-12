@@ -67,7 +67,7 @@ impl App {
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("World backups").size(14.0).strong());
-            theme::chip(ui, &format!("{} saved", backups.len()), theme::MUTED);
+            theme::chip(ui, &format!("{} saved", backups.len()), theme::muted());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if theme::ghost_button(ui, "Refresh").clicked() {
                     refresh = true;
@@ -137,7 +137,7 @@ impl App {
                          while the server is Running.",
                     )
                     .size(11.0)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
             } else {
                 let next = backup_policy.next_run.filter(|_| status == Status::Running);
@@ -154,19 +154,19 @@ impl App {
                         "{when}. Manual and pre-migration archives are never removed."
                     ))
                     .size(11.0)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
             }
             if let Some(last) = &backup_policy.last_run {
                 ui.label(
                     RichText::new(format!(
-                        "Last automatic run: {} · {} · {}",
+                        "Last automatic run: {} - {} - {}",
                         schedule::format_time(last.at),
                         last.outcome.label(),
                         last.detail
                     ))
                     .size(10.5)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
             }
         });
@@ -174,11 +174,11 @@ impl App {
         if status.is_active() {
             ui.label(
                 RichText::new(
-                    "The server is running — a backup copies the world while it changes. \
+                    "The server is running - a backup copies the world while it changes. \
                      Stop the server first for a guaranteed clean snapshot.",
                 )
                 .size(11.0)
-                .color(theme::AMBER),
+                .color(theme::accent()),
             );
         }
         ui.add_space(4.0);
@@ -198,14 +198,14 @@ impl App {
                                  inside the server's backups folder.",
                             )
                             .size(12.5)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                         );
                     });
                 }
                 for (name, created, size, path, automatic) in &backups {
                     egui::Frame::new()
-                        .fill(theme::CARD)
-                        .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
+                        .fill(theme::card_color())
+                        .stroke(egui::Stroke::new(1.0_f32, theme::line()))
                         .corner_radius(egui::CornerRadius::ZERO)
                         .inner_margin(egui::Margin::symmetric(12, 9))
                         .show(ui, |ui| {
@@ -217,16 +217,16 @@ impl App {
                                             RichText::new(name)
                                                 .size(12.5)
                                                 .monospace()
-                                                .color(theme::TEXT),
+                                                .color(theme::text()),
                                         );
                                         if *automatic {
-                                            theme::chip(ui, "auto", theme::BLUE);
+                                            theme::chip(ui, "auto", theme::blue());
                                         }
                                     });
                                     ui.label(
-                                        RichText::new(format!("{created} · {}", human_size(*size)))
+                                        RichText::new(format!("{created} - {}", human_size(*size)))
                                             .size(11.0)
-                                            .color(theme::MUTED),
+                                            .color(theme::muted()),
                                     );
                                 });
                                 ui.with_layout(
@@ -242,14 +242,14 @@ impl App {
                                                 egui::Button::new(
                                                     RichText::new("Restore").size(12.0).color(
                                                         if can_restore {
-                                                            theme::TEXT
+                                                            theme::text()
                                                         } else {
-                                                            theme::MUTED
+                                                            theme::muted()
                                                         },
                                                     ),
                                                 )
-                                                .fill(theme::CARD)
-                                                .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
+                                                .fill(theme::card_color())
+                                                .stroke(egui::Stroke::new(1.0_f32, theme::line()))
                                                 .corner_radius(egui::CornerRadius::ZERO),
                                             )
                                             .on_disabled_hover_text(if busy {

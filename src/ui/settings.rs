@@ -172,7 +172,7 @@ impl App {
                 ui.label(
                     RichText::new("Off. Turn the schedule on before saving a runtime or properties change; the server itself is not restarted while Stopped.")
                         .size(11.0)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 );
             } else {
                 let running = self.status_of(id) == crate::runtime::Status::Running;
@@ -183,25 +183,25 @@ impl App {
                         schedule::format_countdown(self.schedule_now, at)
                     ),
                     Some(at) => format!(
-                        "next restart {} — will fire when the server is Running",
+                        "next restart {} - will fire when the server is Running",
                         schedule::format_time(at)
                     ),
                     None => "waiting for the server to be Running".to_string(),
                 };
-                ui.label(RichText::new(when).size(11.0).color(theme::MUTED));
+                ui.label(RichText::new(when).size(11.0).color(theme::muted()));
             }
             // The outcome belongs to the last executed action, not to the
             // current mode. Turning the schedule Off must not hide it.
             if let Some(last) = &restart.last_run {
                 ui.label(
                     RichText::new(format!(
-                        "Last restart: {} · {} · {}",
+                        "Last restart: {} - {} - {}",
                         schedule::format_time(last.at),
                         last.outcome.restart_label(),
                         last.detail
                     ))
                     .size(10.5)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
             }
             if restart.mode != RestartMode::Off {
@@ -211,13 +211,13 @@ impl App {
                          A restart that was due while the app or server was stopped is not caught up.",
                     )
                     .size(10.5)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
             }
             ui.label(
                 RichText::new("Changes save immediately; Backups and Settings use the same schedule owner.")
                     .size(10.0)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
             );
         });
 
@@ -259,7 +259,7 @@ impl App {
                         "No timed commands yet. Add one to run save-all, an announcement or another console command on a timer.",
                     )
                     .size(11.0)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
             }
             for (index, task) in tasks.iter_mut().enumerate() {
@@ -267,12 +267,12 @@ impl App {
                 let label = ui.label(
                     RichText::new(format!("Scheduled command {}", index + 1))
                         .size(11.0)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 );
                 let field = ui
                     .add(
                         egui::TextEdit::singleline(&mut task.command)
-                            .hint_text("say hello · save-all · weather clear")
+                            .hint_text("say hello - save-all - weather clear")
                             .desired_width(f32::INFINITY),
                     )
                     .labelled_by(label.id);
@@ -331,7 +331,7 @@ impl App {
                             egui::Button::new(
                                 RichText::new(format!("Remove command {}", index + 1))
                                     .size(11.0)
-                                    .color(theme::MUTED),
+                                    .color(theme::muted()),
                             )
                             .fill(egui::Color32::TRANSPARENT),
                         )
@@ -344,7 +344,7 @@ impl App {
                     ui.label(
                         RichText::new("No command yet; this row will not run.")
                             .size(10.5)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                     );
                 } else {
                     let when = match task.next_run {
@@ -354,23 +354,23 @@ impl App {
                             schedule::format_countdown(now, at)
                         ),
                         Some(at) => format!(
-                            "next run {} — will fire when the server is Running",
+                            "next run {} - will fire when the server is Running",
                             schedule::format_time(at)
                         ),
                         None => "waiting for the server to be Running".to_string(),
                     };
-                    ui.label(RichText::new(when).size(10.5).color(theme::MUTED));
+                    ui.label(RichText::new(when).size(10.5).color(theme::muted()));
                 }
                 if let Some(last) = &task.last_run {
                     ui.label(
                         RichText::new(format!(
-                            "Last run: {} · {} · {}",
+                            "Last run: {} - {} - {}",
                             schedule::format_time(last.at),
                             last.outcome.label(),
                             last.detail
                         ))
                         .size(10.5)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                     );
                 }
             }
@@ -386,7 +386,7 @@ impl App {
                         schedule::MAX_COMMAND_TASKS
                     ))
                     .size(10.5)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
             }
             ui.label(
@@ -394,7 +394,7 @@ impl App {
                     "Only runs while the server is Running. A run that was due while it was stopped is not caught up. Changes save immediately.",
                 )
                 .size(10.0)
-                .color(theme::MUTED),
+                .color(theme::muted()),
             );
         });
 
@@ -577,7 +577,7 @@ impl App {
                         } else {
                             "Server jar file inside the server folder"
                         };
-                        ui.label(RichText::new(jar_help).size(11.0).color(theme::MUTED));
+                        ui.label(RichText::new(jar_help).size(11.0).color(theme::muted()));
 
                         ui.add_space(2.0);
                         let current = if cfg.version.is_empty() {
@@ -587,20 +587,20 @@ impl App {
                         };
                         ui.horizontal(|ui| {
                             let label =
-                                ui.label(RichText::new("Version").size(12.0).color(theme::MUTED));
+                                ui.label(RichText::new("Version").size(12.0).color(theme::muted()));
                             if releases.is_empty() {
                                 if self.versions.running() {
                                     ui.spinner();
                                     ui.label(
-                                        RichText::new("Fetching versions from Mojang…")
+                                        RichText::new("Fetching versions from Mojang...")
                                             .size(11.5)
-                                            .color(theme::MUTED),
+                                            .color(theme::muted()),
                                     );
                                 } else {
                                     ui.label(
                                         RichText::new("No version list loaded.")
                                             .size(11.0)
-                                            .color(theme::MUTED),
+                                            .color(theme::muted()),
                                     );
                                     if theme::ghost_button(ui, "Load versions").clicked() {
                                         load_versions = true;
@@ -645,7 +645,7 @@ impl App {
 
                         ui.add_space(4.0);
                         let java_label = ui
-                            .label(RichText::new("Java runtime").size(12.0).color(theme::MUTED))
+                            .label(RichText::new("Java runtime").size(12.0).color(theme::muted()))
                             .id;
                         let selected_java = java_options
                             .iter()
@@ -693,11 +693,11 @@ impl App {
                                 None
                             };
                             let color = match compatible {
-                                Some(true) => theme::ACCENT,
-                                Some(false) => theme::AMBER,
+                                Some(true) => theme::accent(),
+                                Some(false) => theme::accent(),
                                 // A custom path is checked by Start (which can ask
                                 // `java -version`); do not claim it is too old here.
-                                None => theme::MUTED,
+                                None => theme::muted(),
                             };
                             ui.horizontal(|ui| {
                                 theme::chip(
@@ -709,13 +709,13 @@ impl App {
                                     ui.label(
                                         RichText::new(format!("Start will use Java {major}"))
                                             .size(10.5)
-                                            .color(theme::ACCENT),
+                                            .color(theme::accent()),
                                     );
                                 } else if compatible == Some(false) {
                                     ui.label(
                                         RichText::new("No installed Java meets this")
                                             .size(10.5)
-                                            .color(theme::RED),
+                                            .color(theme::red()),
                                     );
                                 }
                             });
@@ -735,9 +735,9 @@ impl App {
                             if installing_java {
                                 ui.spinner();
                                 ui.label(
-                                    RichText::new("Installing Java…")
+                                    RichText::new("Installing Java...")
                                         .size(10.5)
-                                        .color(theme::MUTED),
+                                        .color(theme::muted()),
                                 );
                             } else if let Some(required) = needed {
                                 if theme::ghost_button(ui, &format!("Install Java {required}"))
@@ -765,33 +765,33 @@ impl App {
                         ui.label(
                             RichText::new("Java stored in this server folder")
                                 .size(12.0)
-                                .color(theme::MUTED),
+                                .color(theme::muted()),
                         );
                         if let Some(info) = &runtime_info {
                             ui.horizontal(|ui| {
                                 theme::chip(
                                     ui,
                                     &format!("Java {}", info.manifest.major),
-                                    theme::ACCENT,
+                                    theme::accent(),
                                 );
                                 theme::chip(
                                     ui,
                                     &disk_label(info.manifest.disk_bytes),
-                                    theme::MUTED,
+                                    theme::muted(),
                                 );
                                 ui.label(
                                     RichText::new(info.origin_label())
                                         .size(10.5)
-                                        .color(theme::MUTED),
+                                        .color(theme::muted()),
                                 );
                             });
                             ui.label(
                                 RichText::new(info.root.to_string_lossy())
                                     .size(10.0)
-                                    .color(theme::MUTED),
+                                    .color(theme::muted()),
                             );
                             if !remove_confirming {
-                                if theme::ghost_button(ui, "Remove Java runtime…").clicked() {
+                                if theme::ghost_button(ui, "Remove Java runtime...").clicked() {
                                     ask_remove_java = true;
                                 }
                             } else {
@@ -803,7 +803,7 @@ impl App {
                                         info.manifest.major
                                     ))
                                     .size(10.5)
-                                    .color(theme::AMBER),
+                                    .color(theme::accent()),
                                 );
                                 ui.horizontal(|ui| {
                                     if theme::danger_button(ui, "Remove runtime").clicked() {
@@ -821,7 +821,7 @@ impl App {
                                     required_java.unwrap_or(25)
                                 ))
                                 .size(10.5)
-                                .color(theme::MUTED),
+                                .color(theme::muted()),
                             );
                             if !cfg.java_path.trim().is_empty() {
                                 ui.label(
@@ -830,31 +830,31 @@ impl App {
                                         cfg.java_path
                                     ))
                                     .size(10.0)
-                                    .color(theme::MUTED),
+                                    .color(theme::muted()),
                                 );
                             }
                         }
                         if !all_runtimes.is_empty() {
                             ui.label(
                                 RichText::new(format!(
-                                    "{} server-folder runtime{} · {} total. Each server's Settings page can remove its own copy.",
+                                    "{} server-folder runtime{} - {} total. Each server's Settings page can remove its own copy.",
                                     all_runtimes.len(),
                                     if all_runtimes.len() == 1 { "" } else { "s" },
                                     disk_label(runtime_total)
                                 ))
                                 .size(10.0)
-                                .color(theme::MUTED),
+                                .color(theme::muted()),
                             );
                         }
                         if !shared_runtimes.is_empty() || !unverified_cache.is_empty() {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(format!(
-                                    "Shared download cache · {} · never launched. Servers copy from it; removing it only forces a fresh download.",
+                                    "Shared download cache - {} - never launched. Servers copy from it; removing it only forces a fresh download.",
                                     disk_label(shared_total)
                                 ))
                                 .size(10.0)
-                                .color(theme::MUTED),
+                                .color(theme::muted()),
                             );
                             for info in &shared_runtimes {
                                 let major = info.manifest.major;
@@ -863,15 +863,15 @@ impl App {
                                     theme::chip(
                                         ui,
                                         &format!("Java {major} cache"),
-                                        theme::ACCENT,
+                                        theme::accent(),
                                     );
                                     theme::chip(
                                         ui,
                                         &disk_label(info.manifest.disk_bytes),
-                                        theme::MUTED,
+                                        theme::muted(),
                                     );
                                     if !cache_confirming
-                                        && theme::ghost_button(ui, "Remove cache…").clicked()
+                                        && theme::ghost_button(ui, "Remove cache...").clicked()
                                     {
                                         ask_remove_cache = Some(major);
                                     }
@@ -883,7 +883,7 @@ impl App {
                                             disk_label(info.manifest.disk_bytes)
                                         ))
                                         .size(10.5)
-                                        .color(theme::AMBER),
+                                        .color(theme::accent()),
                                     );
                                     ui.horizontal(|ui| {
                                         if theme::danger_button(ui, "Remove cache").clicked() {
@@ -902,11 +902,11 @@ impl App {
                                     theme::chip(
                                         ui,
                                         &format!("Java {major} legacy cache"),
-                                        theme::AMBER,
+                                        theme::accent(),
                                     );
-                                    theme::chip(ui, &disk_label(entry.disk_bytes), theme::MUTED);
+                                    theme::chip(ui, &disk_label(entry.disk_bytes), theme::muted());
                                     if !cache_confirming
-                                        && theme::ghost_button(ui, "Remove cache…").clicked()
+                                        && theme::ghost_button(ui, "Remove cache...").clicked()
                                     {
                                         ask_remove_cache = Some(major);
                                     }
@@ -918,7 +918,7 @@ impl App {
                                             disk_label(entry.disk_bytes)
                                         ))
                                         .size(10.5)
-                                        .color(theme::AMBER),
+                                        .color(theme::accent()),
                                     );
                                     ui.horizontal(|ui| {
                                         if theme::danger_button(ui, "Remove cache").clicked() {
@@ -940,9 +940,9 @@ impl App {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if eula_ok {
-                                theme::chip(ui, "EULA accepted", theme::ACCENT);
+                                theme::chip(ui, "EULA accepted", theme::accent());
                             } else {
-                                theme::chip(ui, "EULA not accepted", theme::AMBER);
+                                theme::chip(ui, "EULA not accepted", theme::accent());
                                 if theme::ghost_button(ui, "Accept EULA").clicked() {
                                     accept_eula = true;
                                 }
@@ -955,7 +955,7 @@ impl App {
                             if theme::ghost_button(ui, "Open folder").clicked() {
                                 open_folder = true;
                             }
-                            if theme::danger_button(ui, "Delete or remove server…")
+                            if theme::danger_button(ui, "Delete or remove server...")
                                 .on_hover_text(
                                     "Delete the server and its files, or only forget it here and keep the folder.",
                                 )
@@ -981,7 +981,7 @@ impl App {
                         let mut port = props.port();
                         let motd_label = ui
                             .horizontal(|ui| {
-                                ui.label(RichText::new("Port").size(12.0).color(theme::MUTED));
+                                ui.label(RichText::new("Port").size(12.0).color(theme::muted()));
                                 if ui
                                     .add(
                                         egui::DragValue::new(&mut port)
@@ -993,7 +993,7 @@ impl App {
                                     props.set("server-port", port.to_string());
                                 }
                                 ui.add_space(12.0);
-                                ui.label(RichText::new("MOTD").size(12.0).color(theme::MUTED))
+                                ui.label(RichText::new("MOTD").size(12.0).color(theme::muted()))
                                     .id
                             })
                             .inner;
@@ -1019,7 +1019,7 @@ impl App {
                         let mut gamemode = stored_mode.clone();
                         ui.horizontal(|ui| {
                             let label =
-                                ui.label(RichText::new("Game mode").size(12.0).color(theme::MUTED));
+                                ui.label(RichText::new("Game mode").size(12.0).color(theme::muted()));
                             theme::combo_box(ui, egui::ComboBox::from_id_salt("gamemode")
                                 .selected_text(gamemode.clone())
                                 ,
@@ -1041,7 +1041,7 @@ impl App {
                         let mut difficulty = stored_difficulty.clone();
                         ui.horizontal(|ui| {
                             let label = ui
-                                .label(RichText::new("Difficulty").size(12.0).color(theme::MUTED));
+                                .label(RichText::new("Difficulty").size(12.0).color(theme::muted()));
                             theme::combo_box(ui, egui::ComboBox::from_id_salt("difficulty")
                                 .selected_text(difficulty.clone())
                                 ,
@@ -1165,7 +1165,7 @@ impl App {
                             ui.label(
                                 RichText::new("Idle kick (minutes, 0 = off)")
                                     .size(11.0)
-                                    .color(theme::MUTED),
+                                    .color(theme::muted()),
                             );
                             if ui
                                 .add(
@@ -1186,14 +1186,14 @@ impl App {
                                  The server rewrites this file while running.",
                             )
                             .size(10.5)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                         );
                     });
                 });
                 ui.add_space(10.0);
                 egui::Frame::new()
-                    .fill(theme::PANEL)
-                    .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
+                    .fill(theme::panel())
+                    .stroke(egui::Stroke::new(1.0_f32, theme::line()))
                     .inner_margin(egui::Margin::symmetric(14, 12))
                     .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -1203,7 +1203,7 @@ impl App {
                         egui::vec2(ui.available_width(), 1.0),
                         egui::Sense::hover(),
                     );
-                    ui.painter().rect_filled(rule, 0.0, theme::AMBER);
+                    ui.painter().rect_filled(rule, 0.0, theme::accent());
                     ui.add_space(8.0);
                     card_header(ui, "Pro mode", "manual setup; Java stays managed", |ui| {
                         if theme::primary_button(ui, "Save Pro & runtime").clicked() {
@@ -1219,7 +1219,7 @@ impl App {
                                 "Pro mode can be changed after the current background job finishes.",
                             )
                             .size(10.5)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                         );
                     }
                     ui.label(
@@ -1227,7 +1227,7 @@ impl App {
                             "Pro mode stops Crafthost from choosing or replacing this server's jar, folder or launch command, and from making config edits on its own. Start, stop, files, logs and the tunnel keep working. One-click mode stays the default for every other server.",
                         )
                         .size(11.0)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                     );
                     if !cfg.pro_mode {
                         return;
@@ -1238,20 +1238,20 @@ impl App {
                             "On Start, Crafthost checks this Pro setup (and an unsaved draft before saving it). A missing or invalid folder, jar or launch target is reported here instead of downloading or repairing over it. Download and Migrate refuse in Pro mode, including an unsaved Pro selection. Java stays Crafthost-managed and hash-verified: Pro does not bypass the per-server runtime, so Start may still resolve or install Java.",
                         )
                         .size(11.0)
-                        .color(theme::AMBER),
+                        .color(theme::accent()),
                     );
 
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(format!("Server folder: {}", cfg.dir.display()))
                             .size(11.5)
-                            .color(theme::TEXT),
+                            .color(theme::text()),
                     );
                     ui.horizontal(|ui| {
-                        if theme::ghost_button(ui, "Choose existing folder…").clicked() {
+                        if theme::ghost_button(ui, "Choose existing folder...").clicked() {
                             pro_pick_folder = true;
                         }
-                        if theme::ghost_button(ui, "Choose custom jar…").clicked() {
+                        if theme::ghost_button(ui, "Choose custom jar...").clicked() {
                             pro_pick_jar = true;
                         }
                     });
@@ -1260,27 +1260,27 @@ impl App {
                             "A folder may launch from a root server jar or from the platform's generated libraries/.../win_args.txt (Windows) or unix_args.txt (other platforms) file with no root jar.",
                         )
                         .size(10.5)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                     );
                     let launch_label = if cfg.jar.trim().is_empty()
                         && cfg.launch_args.trim().is_empty()
                     {
-                        "Launch target: none yet — choose a jar/folder or set a loader args file"
+                        "Launch target: none yet - choose a jar/folder or set a loader args file"
                             .to_string()
                     } else if cfg.jar.trim().is_empty() {
                         format!(
-                            "Launch target: loader args file (no root jar) · detected: {}",
+                            "Launch target: loader args file (no root jar) - detected: {}",
                             cfg.software
                         )
                     } else {
-                        format!("Launch target: {} · detected: {}", cfg.jar, cfg.software)
+                        format!("Launch target: {} - detected: {}", cfg.jar, cfg.software)
                     };
-                    ui.label(RichText::new(launch_label).size(11.0).color(theme::MUTED));
+                    ui.label(RichText::new(launch_label).size(11.0).color(theme::muted()));
                     if !cfg.launch_args.trim().is_empty() {
                         ui.label(
                             RichText::new(format!("Loader args file: @{}", cfg.launch_args))
                                 .size(11.0)
-                                .color(theme::MUTED),
+                                .color(theme::muted()),
                         );
                     }
 
@@ -1288,7 +1288,7 @@ impl App {
                     ui.label(
                         RichText::new("Full custom launch (advanced)")
                             .size(12.0)
-                            .color(theme::TEXT),
+                            .color(theme::text()),
                     );
                     ui.add(
                         egui::TextEdit::multiline(&mut cfg.pro_launch_override)
@@ -1301,7 +1301,7 @@ impl App {
                             "Arguments after the Java executable. Crafthost splits this into an argument list; it never builds or runs a shell command. Normal JVM/server arguments and memory are ignored while this is set.",
                         )
                         .size(10.5)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                     );
 
                     let preview_java = if !cfg.java_path.trim().is_empty() {
@@ -1320,7 +1320,7 @@ impl App {
                                 ui.label(
                                     RichText::new("Command preview (display only; quoting is approximate)")
                                         .size(10.5)
-                                        .color(theme::MUTED),
+                                        .color(theme::muted()),
                                 );
                                 ui.add(
                                     egui::Label::new(
@@ -1333,19 +1333,19 @@ impl App {
                                         "The real launch passes each parsed argument separately to the Java executable. No shell string is built or run.",
                                     )
                                     .size(10.5)
-                                    .color(theme::MUTED),
+                                    .color(theme::muted()),
                                 );
                             });
                         }
                         Err(error) => {
-                            ui.label(RichText::new(error).size(11.0).color(theme::RED));
+                            ui.label(RichText::new(error).size(11.0).color(theme::red()));
                         }
                     }
                     for warning in pro::warnings(&cfg) {
                         ui.label(
                             RichText::new(format!("Warning: {warning}"))
                                 .size(10.5)
-                                .color(theme::AMBER),
+                                .color(theme::accent()),
                         );
                     }
 
@@ -1358,7 +1358,7 @@ impl App {
                             "Clears the full custom launch and restores fixed defaults: 1024 MB initial / 4096 MB maximum memory, Crafthost's standard JVM flags and --nogui. It does not compute a recommendation from player count, version or software. Your chosen jar or folder and any loader args file are kept.",
                         )
                         .size(10.5)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                     );
 
                     ui.add_space(8.0);
@@ -1366,14 +1366,14 @@ impl App {
                     ui.label(
                         RichText::new("Raw config editor")
                             .size(12.0)
-                            .color(theme::TEXT),
+                            .color(theme::text()),
                     );
                     ui.label(
                         RichText::new(
                             "Files are saved exactly as typed and Crafthost does not validate their syntax. Saving a config never runs its contents as a command. The server may read these files on its next start.",
                         )
                         .size(10.5)
-                        .color(theme::AMBER),
+                        .color(theme::accent()),
                     );
                     if pro_folder_unsaved {
                         ui.label(
@@ -1381,7 +1381,7 @@ impl App {
                                 "Save Pro & runtime before opening config files for the new folder.",
                             )
                             .size(10.5)
-                            .color(theme::AMBER),
+                            .color(theme::accent()),
                         );
                     } else {
                         ui.horizontal_wrapped(|ui| {
@@ -1390,7 +1390,7 @@ impl App {
                                     pro_open_config = Some(path.clone());
                                 }
                             }
-                            if theme::ghost_button(ui, "Browse all files…").clicked() {
+                            if theme::ghost_button(ui, "Browse all files...").clicked() {
                                 self.tab = Tab::Files;
                             }
                         });
@@ -1456,8 +1456,8 @@ impl App {
         // pressed later) but out of `self.cfg`, so unrelated saves cannot flush it.
         if let Some(state) = self.server_ui.get_mut(id) {
             state.draft = Some(cfg.clone());
-            // `props` may hold edits that are not on disk yet. Keep `port` —
-            // what the stopped header reports and Start will bind — at its last
+            // `props` may hold edits that are not on disk yet. Keep `port` -
+            // what the stopped header reports and Start will bind - at its last
             // saved value; Save properties updates it.
             state.props = props.clone();
         }
@@ -1467,7 +1467,7 @@ impl App {
         }
         if accept_eula {
             match minecraft::accept_eula(&cfg.dir) {
-                Ok(()) => self.toast("EULA accepted — the server can start now.", false),
+                Ok(()) => self.toast("EULA accepted - the server can start now.", false),
                 Err(err) => self.toast(format!("Could not write eula.txt: {err}"), true),
             }
         }

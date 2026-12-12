@@ -382,7 +382,7 @@ fn unavailable(ui: &mut egui::Ui, software: &str, version: &str) {
             )
         })
         .size(12.0)
-        .color(theme::TEXT),
+        .color(theme::text()),
     );
 }
 
@@ -539,14 +539,14 @@ fn render(
 ) -> bool {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Browse").size(17.0).strong());
-        theme::chip(ui, "Modrinth", theme::AMBER);
-        theme::chip(ui, &format!("Minecraft {server_version}"), theme::MUTED);
-        theme::chip(ui, loader_label(software), theme::MUTED);
+        theme::chip(ui, "Modrinth", theme::accent());
+        theme::chip(ui, &format!("Minecraft {server_version}"), theme::muted());
+        theme::chip(ui, loader_label(software), theme::muted());
         if status.is_active() {
-            theme::chip(ui, "server running", theme::AMBER);
+            theme::chip(ui, "server running", theme::accent());
         }
         if busy {
-            theme::chip(ui, "folder busy", theme::AMBER);
+            theme::chip(ui, "folder busy", theme::accent());
         }
     });
     ui.add_space(2.0);
@@ -593,11 +593,15 @@ fn categories(
     actions: &mut Vec<Action>,
 ) {
     ui.add_space(4.0);
-    ui.label(RichText::new("CATEGORIES").size(9.5).color(theme::MUTED));
+    ui.label(RichText::new("CATEGORIES").size(9.5).color(theme::muted()));
     ui.add_space(3.0);
     for kind in available {
         let active = browse.kind == *kind && !browse.show_installed;
-        let color = if active { theme::AMBER } else { theme::TEXT };
+        let color = if active {
+            theme::accent()
+        } else {
+            theme::text()
+        };
         let response =
             ui.selectable_label(active, RichText::new(kind.label()).size(12.0).color(color));
         if active {
@@ -608,7 +612,7 @@ fn categories(
                     egui::vec2(2.0, rect.height() - 4.0),
                 ),
                 0.0,
-                theme::AMBER,
+                theme::accent(),
             );
         }
         if response.clicked() {
@@ -623,9 +627,9 @@ fn categories(
         .selectable_label(
             installed,
             RichText::new("Installed").size(12.0).color(if installed {
-                theme::AMBER
+                theme::accent()
             } else {
-                theme::TEXT
+                theme::text()
             }),
         )
         .clicked()
@@ -671,11 +675,11 @@ fn middle(
         let count = if browse.searched {
             format!("{} shown", browse.results.len())
         } else if browse.page.running() {
-            "loading…".to_string()
+            "loading...".to_string()
         } else {
             "browse".to_string()
         };
-        ui.label(RichText::new(count).size(11.0).color(theme::MUTED));
+        ui.label(RichText::new(count).size(11.0).color(theme::muted()));
         if browse.page.running() {
             ui.spinner();
         }
@@ -696,7 +700,7 @@ fn middle(
                     }
                 },
             );
-            ui.label(RichText::new("Sort").size(10.5).color(theme::MUTED));
+            ui.label(RichText::new("Sort").size(10.5).color(theme::muted()));
         });
     });
     if sort != browse.sort {
@@ -705,7 +709,7 @@ fn middle(
         browse.debounce_until = 0.0;
     }
     if let Some(error) = &browse.error {
-        ui.label(RichText::new(error).size(11.0).color(theme::RED));
+        ui.label(RichText::new(error).size(11.0).color(theme::red()));
     }
     if browse.detail.is_some() {
         detail(
@@ -730,7 +734,7 @@ fn middle(
                     "Type to browse Modrinth."
                 })
                 .size(12.0)
-                .color(theme::MUTED),
+                .color(theme::muted()),
             );
         }
         return !browse.page.running() && browse.next_offset < browse.total as usize;
@@ -771,7 +775,7 @@ fn browse_row(
         ui.painter().hline(
             rect.x_range(),
             rect.bottom() - 0.5,
-            Stroke::new(1.0_f32, theme::LINE),
+            Stroke::new(1.0_f32, theme::line()),
         );
         ui.horizontal(|ui| {
             if !hit.icon_url.trim().is_empty() {
@@ -792,16 +796,16 @@ fn browse_row(
                     hit.author.as_str()
                 };
                 ui.label(
-                    RichText::new(format!("{author} · {} downloads", hit.downloads_label()))
+                    RichText::new(format!("{author} - {} downloads", hit.downloads_label()))
                         .size(10.0)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 );
                 if !hit.description.is_empty() {
                     ui.add(
                         egui::Label::new(
                             RichText::new(shorten(&hit.description, 150))
                                 .size(10.0)
-                                .color(theme::MUTED),
+                                .color(theme::muted()),
                         )
                         .truncate(),
                     );
@@ -868,15 +872,15 @@ fn hit_state(
     if let Some(record) = record {
         if record_file_exists(root, record, world) {
             if !hit.latest_version.is_empty() && record.version_id != hit.latest_version {
-                return ("Update available", theme::AMBER);
+                return ("Update available", theme::accent());
             }
-            return ("Installed", theme::ACCENT);
+            return ("Installed", theme::accent());
         }
     }
     if !hit.versions.is_empty() && !hit.has_game_version(server_version) {
-        return ("Not for this server version", theme::AMBER);
+        return ("Not for this server version", theme::accent());
     }
-    ("Available", theme::MUTED)
+    ("Available", theme::muted())
 }
 
 fn record_file_exists(root: &Path, record: &InstallRecord, world: &str) -> bool {
@@ -909,20 +913,20 @@ fn detail(
         ui.label(RichText::new(&detail.project.title).size(15.0).strong());
     });
     if let Some(error) = &detail.error {
-        ui.label(RichText::new(error).size(11.0).color(theme::RED));
+        ui.label(RichText::new(error).size(11.0).color(theme::red()));
         return;
     }
     if !detail.loaded {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(RichText::new("Reading live versions from Modrinth…").size(11.0));
+            ui.label(RichText::new("Reading live versions from Modrinth...").size(11.0));
         });
         return;
     }
     ui.label(
         RichText::new(&detail.project.description)
             .size(11.5)
-            .color(theme::TEXT),
+            .color(theme::text()),
     );
     if let Some(record) = browse.records.iter().find(|record| {
         record.slug.eq_ignore_ascii_case(&detail.project.slug) && record.kind == install_kind(kind)
@@ -933,12 +937,12 @@ fn detail(
                 record.version_number, record.game_version
             ))
             .size(10.0)
-            .color(theme::ACCENT),
+            .color(theme::accent()),
         );
     }
     ui.label(
         RichText::new(format!(
-            "by {} · {} downloads · {} versions",
+            "by {} - {} downloads - {} versions",
             if detail.project.author.is_empty() {
                 "unknown author"
             } else {
@@ -948,7 +952,7 @@ fn detail(
             detail.versions_data.len()
         ))
         .size(10.5)
-        .color(theme::MUTED),
+        .color(theme::muted()),
     );
     ui.add_space(5.0);
     if !kind.server_installable() {
@@ -957,7 +961,7 @@ fn detail(
                 "This is client-side content. Crafthost can show it, but it does not install it into a server folder.",
             )
             .size(11.0)
-            .color(theme::AMBER),
+            .color(theme::accent()),
         );
         version_list(ui, &detail.versions_data);
         return;
@@ -973,7 +977,7 @@ fn detail(
                 loader_label_for(loader)
             ))
             .size(11.0)
-            .color(theme::RED),
+            .color(theme::red()),
         );
         version_list(ui, &detail.versions_data);
         return;
@@ -987,12 +991,12 @@ fn detail(
                 loader_label_for(loader)
             ))
             .size(11.0)
-            .color(theme::TEXT),
+            .color(theme::text()),
         );
     } else {
         ui.label(
             RichText::new(format!(
-                "{} has no build for Minecraft {server_version} — the nearest is {} (build {}). It is {}.",
+                "{} has no build for Minecraft {server_version} - the nearest is {} (build {}). It is {}.",
                 detail.project.title,
                 choice.game_version,
                 choice.version.version_number,
@@ -1003,7 +1007,7 @@ fn detail(
                 }
             ))
             .size(11.0)
-            .color(theme::AMBER),
+            .color(theme::accent()),
         );
         ui.horizontal_wrapped(|ui| {
             if let Some(older) = &nearest.older {
@@ -1013,7 +1017,7 @@ fn detail(
                         older.game_version, older.version.version_number
                     ))
                     .size(10.0)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
             }
             if let Some(newer) = &nearest.newer {
@@ -1023,7 +1027,7 @@ fn detail(
                         newer.game_version, newer.version.version_number
                     ))
                     .size(10.0)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
             }
         });
@@ -1037,26 +1041,26 @@ fn detail(
     let overwrite = target.as_ref().is_some_and(|path| path.exists());
     ui.label(
         RichText::new(format!(
-            "File: {} · {} · installs into {}",
+            "File: {} - {} - installs into {}",
             choice.file.filename,
             human_bytes(choice.file.size),
             install_kind.folder_label(world)
         ))
         .size(10.0)
-        .color(theme::MUTED),
+        .color(theme::muted()),
     );
     if status.is_active() {
         ui.label(
             RichText::new("Stop the server before installing this content.")
                 .size(10.0)
-                .color(theme::AMBER),
+                .color(theme::accent()),
         );
     }
     if busy {
         ui.label(
             RichText::new("Wait for the current background job to finish.")
                 .size(10.0)
-                .color(theme::AMBER),
+                .color(theme::accent()),
         );
     }
     ui.horizontal(|ui| {
@@ -1096,19 +1100,19 @@ fn version_list(ui: &mut egui::Ui, versions: &[crate::content_source::ProjectVer
                     ui.label(
                         RichText::new(&version.version_number)
                             .size(10.5)
-                            .color(theme::TEXT),
+                            .color(theme::text()),
                     );
                     ui.label(
                         RichText::new(shorten(
                             &format!(
-                                "{} · {}",
+                                "{} - {}",
                                 version.version_type,
                                 game_versions_summary(&version.game_versions)
                             ),
                             90,
                         ))
                         .size(9.5)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                     );
                 });
             }
@@ -1132,7 +1136,7 @@ fn game_versions_summary(versions: &[String]) -> String {
 
 fn filters(ui: &mut egui::Ui, browse: &mut BrowseUi, actions: &mut Vec<Action>) {
     ui.add_space(4.0);
-    ui.label(RichText::new("FILTERS").size(9.5).color(theme::MUTED));
+    ui.label(RichText::new("FILTERS").size(9.5).color(theme::muted()));
     ui.add_space(3.0);
     let tags = browse.tags_data.clone();
     let mut game_version = browse.game_version.clone().unwrap_or_default();
@@ -1144,7 +1148,11 @@ fn filters(ui: &mut egui::Ui, browse: &mut BrowseUi, actions: &mut Vec<Action>) 
         .as_ref()
         .map(|tags| tags.game_versions.clone())
         .unwrap_or_default();
-    ui.label(RichText::new("Game version").size(10.5).color(theme::MUTED));
+    ui.label(
+        RichText::new("Game version")
+            .size(10.5)
+            .color(theme::muted()),
+    );
     theme::combo_box(
         ui,
         egui::ComboBox::from_id_salt("browse-version")
@@ -1194,7 +1202,7 @@ fn filters(ui: &mut egui::Ui, browse: &mut BrowseUi, actions: &mut Vec<Action>) 
         })
         .unwrap_or_default();
     ui.add_space(4.0);
-    ui.label(RichText::new("Loader").size(10.5).color(theme::MUTED));
+    ui.label(RichText::new("Loader").size(10.5).color(theme::muted()));
     theme::combo_box(
         ui,
         egui::ComboBox::from_id_salt("browse-loader")
@@ -1236,7 +1244,7 @@ fn filters(ui: &mut egui::Ui, browse: &mut BrowseUi, actions: &mut Vec<Action>) 
         })
         .unwrap_or_default();
     ui.add_space(4.0);
-    ui.label(RichText::new("Category").size(10.5).color(theme::MUTED));
+    ui.label(RichText::new("Category").size(10.5).color(theme::muted()));
     theme::combo_box(
         ui,
         egui::ComboBox::from_id_salt("browse-category")
@@ -1267,9 +1275,9 @@ fn filters(ui: &mut egui::Ui, browse: &mut BrowseUi, actions: &mut Vec<Action>) 
         ui.label(
             RichText::new("Filters unavailable")
                 .size(10.0)
-                .color(theme::RED),
+                .color(theme::red()),
         );
-        ui.label(RichText::new(error).size(9.5).color(theme::MUTED));
+        ui.label(RichText::new(error).size(9.5).color(theme::muted()));
         if theme::ghost_button(ui, "Retry filters").clicked() {
             actions.push(Action::RetryTags);
         }
@@ -1295,7 +1303,7 @@ fn installed(
 ) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Installed").size(15.0).strong());
-        theme::chip(ui, browse.kind.label(), theme::MUTED);
+        theme::chip(ui, browse.kind.label(), theme::muted());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if theme::ghost_button(ui, "Close").clicked() {
                 actions.push(Action::ShowInstalled(false));
@@ -1308,7 +1316,7 @@ fn installed(
             install_kind(browse.kind).folder_label(world)
         ))
         .size(10.0)
-        .color(theme::MUTED),
+        .color(theme::muted()),
     );
     if browse.kind == ContentKind::ResourcePacks {
         ui.horizontal(|ui| {
@@ -1325,7 +1333,7 @@ fn installed(
             ui.label(
                 RichText::new("Top row wins when packs share a file.")
                     .size(9.5)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
             );
         });
     }
@@ -1337,7 +1345,7 @@ fn installed(
         ui.label(
             RichText::new("Nothing installed for this category yet.")
                 .size(11.0)
-                .color(theme::MUTED),
+                .color(theme::muted()),
         );
         return;
     }
@@ -1357,7 +1365,7 @@ fn installed(
                         ui.painter().hline(
                             rect.x_range(),
                             rect.bottom() - 0.5,
-                            Stroke::new(1.0_f32, theme::LINE),
+                            Stroke::new(1.0_f32, theme::line()),
                         );
                         ui.horizontal(|ui| {
                             if browse.kind == ContentKind::ResourcePacks {
@@ -1380,19 +1388,19 @@ fn installed(
                                 let build = row
                                     .record
                                     .as_ref()
-                                    .map(|record| format!(" · build {}", record.version_number))
+                                    .map(|record| format!(" - build {}", record.version_number))
                                     .unwrap_or_default();
                                 ui.label(
                                     RichText::new(format!(
-                                        "{} · {} · {state}{build}",
+                                        "{} - {} - {state}{build}",
                                         row.file_name,
                                         human_bytes(row.size)
                                     ))
                                     .size(9.5)
                                     .color(if row.disabled {
-                                        theme::AMBER
+                                        theme::accent()
                                     } else {
-                                        theme::MUTED
+                                        theme::muted()
                                     }),
                                 );
                             });
@@ -1452,8 +1460,8 @@ fn serve_panel(
 ) {
     ui.add_space(8.0);
     egui::Frame::new()
-        .fill(theme::INPUT)
-        .stroke(Stroke::new(1.0_f32, theme::AMBER.gamma_multiply(0.5)))
+        .fill(theme::input())
+        .stroke(Stroke::new(1.0_f32, theme::accent().gamma_multiply(0.5)))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
             if serve.kind == ContentKind::DataPacks {
@@ -1464,7 +1472,7 @@ fn serve_panel(
                         serve.file_name
                     ))
                     .size(10.0)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
                 if theme::ghost_button(ui, "Close").clicked() {
                     actions.push(Action::CancelServe);
@@ -1480,9 +1488,13 @@ fn serve_panel(
             ui.label(
                 RichText::new("Players get this pack when they join.")
                     .size(10.0)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
             );
-            ui.label(RichText::new(&serve.reason).size(10.0).color(theme::MUTED));
+            ui.label(
+                RichText::new(&serve.reason)
+                    .size(10.0)
+                    .color(theme::muted()),
+            );
             let mut url = serve.url.clone();
             let field = theme::field(
                 ui,
@@ -1499,7 +1511,7 @@ fn serve_panel(
             ui.label(
                 RichText::new(format!("SHA-1: {}", serve.sha1))
                     .size(9.5)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
             );
             let mut require = serve.require;
             if ui.checkbox(&mut require, "Require it").changed() {
@@ -1508,7 +1520,7 @@ fn serve_panel(
                 }
             }
             if let Some(error) = &serve.error {
-                ui.label(RichText::new(error).size(10.0).color(theme::RED));
+                ui.label(RichText::new(error).size(10.0).color(theme::red()));
             }
             ui.horizontal(|ui| {
                 if theme::primary_button(ui, "Save and serve").clicked() {
@@ -1593,9 +1605,9 @@ fn installed_rows(
 }
 
 fn shorten(text: &str, max_chars: usize) -> String {
-    let mut shortened: String = text.chars().take(max_chars).collect();
+    let mut shortened: String = text.chars().take(max_chars.saturating_sub(3)).collect();
     if text.chars().count() > max_chars {
-        shortened.push('…');
+        shortened.push_str("...");
     }
     shortened
 }

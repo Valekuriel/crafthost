@@ -32,7 +32,7 @@ impl App {
                 ui.painter().hline(
                     rect.x_range(),
                     rect.top(),
-                    egui::Stroke::new(1.0_f32, theme::LINE),
+                    egui::Stroke::new(1.0_f32, theme::line()),
                 );
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.set_width(ui.available_width());
@@ -41,22 +41,16 @@ impl App {
                             RichText::new("RESOURCES")
                                 .size(9.5)
                                 .strong()
-                                .color(theme::RESOURCE_AMBER),
+                                .color(theme::accent()),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new("2 s").size(9.0).color(theme::MUTED));
+                            ui.label(RichText::new("2 s").size(9.0).color(theme::muted()));
                         });
                     });
                     ui.add_space(3.0);
                     ui.columns(2, |columns| {
-                        column(
-                            &mut columns[0],
-                            "SERVER",
-                            theme::RESOURCE_AMBER,
-                            &view,
-                            true,
-                        );
-                        column(&mut columns[1], "SYSTEM", theme::MUTED, &view, false);
+                        column(&mut columns[0], "SERVER", theme::accent(), &view, true);
+                        column(&mut columns[1], "SYSTEM", theme::muted(), &view, false);
                     });
                 });
             })
@@ -93,6 +87,6 @@ fn cell(ui: &mut egui::Ui, label: &str, value: &str) {
         RichText::new(format!("{label} {value}"))
             .monospace()
             .size(9.0)
-            .color(theme::TEXT),
+            .color(theme::text()),
     );
 }

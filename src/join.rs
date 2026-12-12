@@ -97,7 +97,7 @@ pub struct Instance {
 impl Instance {
     pub fn label(&self) -> String {
         match &self.version {
-            Some(version) if !version.is_empty() => format!("{} · {}", self.name, version),
+            Some(version) if !version.is_empty() => format!("{} - {}", self.name, version),
             _ => self.name.clone(),
         }
     }
@@ -138,7 +138,7 @@ impl Client {
         LaunchPlan {
             program: self.program.clone(),
             args,
-            label: format!("{} · {instance_id}", self.label()),
+            label: format!("{} - {instance_id}", self.label()),
         }
     }
 }
@@ -734,7 +734,7 @@ mod tests {
         assert_eq!(instances.len(), 2);
         assert_eq!(instances[0].name, "Fabric 1.21.4");
         assert_eq!(instances[0].version.as_deref(), Some("1.21.4"));
-        assert_eq!(instances[0].label(), "Fabric 1.21.4 · 1.21.4");
+        assert_eq!(instances[0].label(), "Fabric 1.21.4 - 1.21.4");
         assert_eq!(instances[1].version, None);
         assert_eq!(
             choose_instance(&instances, "", "1.21.4").as_deref(),

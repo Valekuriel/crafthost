@@ -73,12 +73,12 @@ impl App {
                          Only this form is sent; Crafthost adds no system details.",
                     )
                     .size(11.0)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
                 ui.add_space(8.0);
 
                 ui.add_enabled_ui(!sending, |ui| {
-                    ui.label(RichText::new("Category").size(12.0).color(theme::MUTED));
+                    ui.label(RichText::new("Category").size(12.0).color(theme::muted()));
                     ui.horizontal(|ui| {
                         for category in Category::ALL {
                             if ui
@@ -96,7 +96,7 @@ impl App {
                     ui.add_space(4.0);
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Rating").size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new("Rating").size(12.0).color(theme::muted()));
                         for stars in 1..=5 {
                             let label = if stars == 1 {
                                 "1 star".to_string()
@@ -114,7 +114,7 @@ impl App {
                     ui.label(
                         RichText::new("The website form requires a rating from 1 to 5 stars.")
                             .size(10.0)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                     );
                     if self.feedback.category == Category::Other {
                         ui.label(
@@ -122,13 +122,13 @@ impl App {
                                 "Other is stored as Praise in the website inbox, because the site has no Other category.",
                             )
                             .size(10.0)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                         );
                     }
                     ui.add_space(6.0);
 
                     let message_label =
-                        ui.label(RichText::new("Message").size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new("Message").size(12.0).color(theme::muted()));
                     let message = ui
                         .add(
                             egui::TextEdit::multiline(&mut self.feedback.message)
@@ -141,15 +141,15 @@ impl App {
                     edited |= message.changed();
                     let units = self.feedback.message_units();
                     let count_color = if units > feedback::MAX_MESSAGE_CHARS {
-                        theme::RED
+                        theme::red()
                     } else if units < feedback::MIN_MESSAGE_CHARS {
-                        theme::MUTED
+                        theme::muted()
                     } else {
-                        theme::ACCENT
+                        theme::accent()
                     };
                     ui.label(
                         RichText::new(format!(
-                            "{units} / {} characters · at least {}",
+                            "{units} / {} characters - at least {}",
                             feedback::MAX_MESSAGE_CHARS,
                             feedback::MIN_MESSAGE_CHARS
                         ))
@@ -161,7 +161,7 @@ impl App {
                     let email_label = ui.label(
                         RichText::new("Email (optional)")
                             .size(12.0)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                     );
                     let email = ui
                         .add(
@@ -175,7 +175,7 @@ impl App {
                     ui.label(
                         RichText::new("Used only to reply to you. Never shown publicly.")
                             .size(10.0)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                     );
                     ui.add_space(8.0);
 
@@ -194,19 +194,19 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(
-                            RichText::new("Sending to the Crafthost site…")
+                            RichText::new("Sending to the Crafthost site...")
                                 .size(11.5)
-                                .color(theme::MUTED),
+                                .color(theme::muted()),
                         );
                     });
                 } else if self.feedback.success {
                     ui.label(
                         RichText::new("Thanks. Your feedback was sent to the project owner.")
                             .size(11.5)
-                            .color(theme::ACCENT),
+                            .color(theme::accent()),
                     );
                 } else if let Some(error) = &self.feedback.error {
-                    ui.label(RichText::new(error).size(11.5).color(theme::RED));
+                    ui.label(RichText::new(error).size(11.5).color(theme::red()));
                 } else {
                     let mut hint = None;
                     if self.feedback.rating == 0 {
@@ -218,7 +218,7 @@ impl App {
                         hint = Some("Write a message of at least 10 characters.");
                     }
                     if let Some(hint) = hint {
-                        ui.label(RichText::new(hint).size(10.5).color(theme::MUTED));
+                        ui.label(RichText::new(hint).size(10.5).color(theme::muted()));
                     }
                 }
             });

@@ -12,7 +12,7 @@ pub(super) fn card_header(
         ui.label(RichText::new(title).size(15.0).strong());
         // The note is decorative: drop it before the buttons can overlap it.
         if !note.is_empty() && ui.available_width() > 300.0 {
-            ui.label(RichText::new(note).size(11.5).color(theme::MUTED));
+            ui.label(RichText::new(note).size(11.5).color(theme::muted()));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), buttons);
     });

@@ -34,11 +34,11 @@ fn player_head(ui: &mut egui::Ui, texture: Option<egui::TextureHandle>, name: &s
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(HEAD_SIZE, HEAD_SIZE), egui::Sense::hover());
             let painter = ui.painter();
-            painter.rect_filled(rect, 0.0, theme::CARD);
+            painter.rect_filled(rect, 0.0, theme::card_color());
             painter.rect_stroke(
                 rect,
                 0.0,
-                Stroke::new(1.0_f32, theme::LINE),
+                Stroke::new(1.0_f32, theme::line()),
                 StrokeKind::Inside,
             );
             painter.text(
@@ -46,7 +46,7 @@ fn player_head(ui: &mut egui::Ui, texture: Option<egui::TextureHandle>, name: &s
                 Align2::CENTER_CENTER,
                 player_skin::initials(name),
                 egui::FontId::proportional(10.0),
-                theme::TEXT,
+                theme::text(),
             );
             response
                 .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Image, true, &label));
@@ -148,20 +148,22 @@ impl App {
             ui.label(RichText::new("Online players").size(14.0).strong());
             match known_count {
                 Some(count) => {
-                    theme::chip(ui, &format!("{count} online"), theme::ACCENT);
+                    theme::chip(ui, &format!("{count} online"), theme::accent());
                 }
                 None => {
-                    theme::chip(ui, "online count unknown", theme::MUTED);
+                    theme::chip(ui, "online count unknown", theme::muted());
                 }
             }
             if !status.is_active() {
-                theme::chip(ui, "server offline", theme::MUTED);
+                theme::chip(ui, "server offline", theme::muted());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("Refresh").size(12.0).color(theme::MUTED))
-                            .fill(egui::Color32::TRANSPARENT),
+                        egui::Button::new(
+                            RichText::new("Refresh").size(12.0).color(theme::muted()),
+                        )
+                        .fill(egui::Color32::TRANSPARENT),
                     )
                     .clicked()
                 {
@@ -184,7 +186,7 @@ impl App {
                         players.len()
                     ))
                     .size(10.5)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
             }
         }
@@ -211,7 +213,7 @@ impl App {
                         }
                     }
                 };
-                ui.label(RichText::new(message).size(12.5).color(theme::MUTED));
+                ui.label(RichText::new(message).size(12.5).color(theme::muted()));
             } else {
                 egui::Grid::new("players_grid")
                     .num_columns(4)
@@ -219,7 +221,7 @@ impl App {
                     .show(ui, |ui| {
                         for header in ["", "Player", "Joined", "Actions"] {
                             ui.label(
-                                RichText::new(header).size(11.0).color(theme::MUTED).strong(),
+                                RichText::new(header).size(11.0).color(theme::muted()).strong(),
                             );
                         }
                         ui.end_row();
@@ -228,13 +230,13 @@ impl App {
                             let hint = "This name cannot be sent as one player command.";
                             let texture = self.player_faces.texture(ui.ctx(), &player.name);
                             player_head(ui, texture, &player.name);
-                            ui.label(RichText::new(&player.name).size(13.0).color(theme::TEXT));
+                            ui.label(RichText::new(&player.name).size(13.0).color(theme::text()));
                             ui.label(
-                                RichText::new(&player.joined).size(12.0).color(theme::MUTED),
+                                RichText::new(&player.joined).size(12.0).color(theme::muted()),
                             );
                             ui.horizontal(|ui| {
                                 if ui
-                                    .add_enabled(actionable, action_button("Op", theme::MUTED))
+                                    .add_enabled(actionable, action_button("Op", theme::muted()))
                                     .on_disabled_hover_text(hint)
                                     .clicked()
                                 {
@@ -242,7 +244,7 @@ impl App {
                                         Some(PlayersAction::Command(format!("op {}", player.name)));
                                 }
                                 if ui
-                                    .add_enabled(actionable, action_button("Kick", theme::RED))
+                                    .add_enabled(actionable, action_button("Kick", theme::red()))
                                     .on_disabled_hover_text(hint)
                                     .clicked()
                                 {
@@ -264,18 +266,18 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Refused joins").size(13.0).strong());
-                    theme::chip(ui, &refused.len().to_string(), theme::AMBER);
+                    theme::chip(ui, &refused.len().to_string(), theme::accent());
                     ui.label(
                         RichText::new("not on the server")
                             .size(10.5)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                     );
                     if let Some(name) = &adding {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
-                                RichText::new(format!("Adding {name}…"))
+                                RichText::new(format!("Adding {name}..."))
                                     .size(10.5)
-                                    .color(theme::MUTED),
+                                    .color(theme::muted()),
                             );
                         });
                     }
@@ -286,7 +288,7 @@ impl App {
                          automatically.",
                     )
                     .size(10.5)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
                 ui.add_space(4.0);
                 egui::Grid::new("refused_joins_grid")
@@ -297,7 +299,7 @@ impl App {
                             ui.label(
                                 RichText::new(header)
                                     .size(11.0)
-                                    .color(theme::MUTED)
+                                    .color(theme::muted())
                                     .strong(),
                             );
                         }
@@ -307,21 +309,23 @@ impl App {
                             let running = status == Status::Running;
                             let can_whitelist = actionable && running && adding.is_none();
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(&entry.name).size(13.0).color(theme::TEXT));
+                                ui.label(
+                                    RichText::new(&entry.name).size(13.0).color(theme::text()),
+                                );
                                 if let Some(error) = &entry.error {
-                                    ui.label(RichText::new(error).size(10.5).color(theme::RED));
+                                    ui.label(RichText::new(error).size(10.5).color(theme::red()));
                                 }
                             });
                             let mut hover = entry.reason.clone();
                             if let Some(uuid) = &entry.uuid {
                                 hover.push_str(&format!("\nUUID: {uuid}"));
                             }
-                            ui.label(RichText::new(&entry.at).size(12.0).color(theme::MUTED))
+                            ui.label(RichText::new(&entry.at).size(12.0).color(theme::muted()))
                                 .on_hover_text(hover);
                             ui.label(
                                 RichText::new(attempts_label(entry.attempts))
                                     .size(12.0)
-                                    .color(theme::MUTED),
+                                    .color(theme::muted()),
                             );
                             ui.horizontal(|ui| {
                                 let whitelist_hint = if !actionable {
@@ -333,7 +337,7 @@ impl App {
                                 };
                                 let mut response = ui.add_enabled(
                                     can_whitelist,
-                                    action_button("Whitelist", theme::ACCENT),
+                                    action_button("Whitelist", theme::accent()),
                                 );
                                 if !can_whitelist {
                                     response = response.on_disabled_hover_text(whitelist_hint);
@@ -343,7 +347,7 @@ impl App {
                                 }
                                 let can_op = actionable && running;
                                 let mut response =
-                                    ui.add_enabled(can_op, action_button("OP", theme::MUTED));
+                                    ui.add_enabled(can_op, action_button("OP", theme::muted()));
                                 if !can_op {
                                     response = response.on_disabled_hover_text(if !actionable {
                                         "This name cannot be sent as one player command."
@@ -364,7 +368,7 @@ impl App {
                         "Whitelisting here adds only that name; it never turns the whitelist on.",
                     )
                     .size(10.5)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
             });
         }
@@ -375,17 +379,17 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Whitelisted").size(13.0).strong());
-                    theme::chip(ui, &whitelisted.len().to_string(), theme::ACCENT);
+                    theme::chip(ui, &whitelisted.len().to_string(), theme::accent());
                     ui.label(
                         RichText::new("on the server's whitelist")
                             .size(10.5)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                     );
                 });
                 ui.add_space(3.0);
                 ui.horizontal_wrapped(|ui| {
                     for name in &whitelisted {
-                        theme::chip(ui, name, theme::MUTED);
+                        theme::chip(ui, name, theme::muted());
                     }
                 });
             });
@@ -400,7 +404,7 @@ impl App {
                     "Whitelist add also works for offline-mode names; the other actions run a live server command.",
                 )
                 .size(11.0)
-                .color(theme::MUTED),
+                .color(theme::muted()),
             );
             ui.add_space(4.0);
             theme::field(ui, "Player name", "Steve", &mut moderation_name);
@@ -430,11 +434,11 @@ impl App {
                     ("Ban", "ban", true),
                     ("Pardon", "pardon", false),
                 ] {
-                    let color = if danger { theme::RED } else { theme::TEXT };
+                    let color = if danger { theme::red() } else { theme::text() };
                     let response = ui.add_enabled(
                         enabled,
                         egui::Button::new(RichText::new(label).size(11.5).color(color))
-                            .fill(theme::CARD)
+                            .fill(theme::card_color())
                             .corner_radius(egui::CornerRadius::ZERO),
                     );
                     if response.on_disabled_hover_text(hint).clicked() {
@@ -454,7 +458,7 @@ impl App {
                      are sent to the running server.",
                 )
                 .size(10.5)
-                .color(theme::MUTED),
+                .color(theme::muted()),
             );
         });
 

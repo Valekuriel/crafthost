@@ -500,10 +500,10 @@ fn loader_version(id: String, label: String, game: &str) -> LoaderVersion {
 /// downloading an installer that can only fail later.
 ///
 /// Sources for the bands:
-/// - 1.20.5 release notes: “The game now requires Java 21”
+/// - 1.20.5 release notes: "The game now requires Java 21"
 ///   <https://www.minecraft.net/en-us/article/minecraft-java-edition-1-20-5>.
-/// - Paper's requirements table: Java 17 for 1.17–1.19, Java 21 for
-///   1.20–1.21.11, Java 25 for 26.1+
+/// - Paper's requirements table: Java 17 for 1.17-1.19, Java 21 for
+///   1.20-1.21.11, Java 25 for 26.1+
 ///   <https://docs.papermc.io/paper/getting-started>.
 /// - Legacy Forge's 1.12.x docs require JDK 8
 ///   <https://docs.minecraftforge.net/en/1.12.x/gettingstarted>; Spigot

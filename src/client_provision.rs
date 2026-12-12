@@ -2,7 +2,7 @@
 //!
 //! Test join must not depend on which versions the official launcher happened
 //! to install. This module provisions one version into Crafthost's own data
-//! folder — client jar, libraries, natives and asset objects — and builds the
+//! folder - client jar, libraries, natives and asset objects - and builds the
 //! launch arguments for an offline test player. Nothing here reads or writes
 //! the official launcher's `.minecraft` tree.
 //!
@@ -286,7 +286,7 @@ impl Provisioned {
         Ok(LaunchPlan {
             program: java.to_path_buf(),
             args,
-            label: format!("Crafthost test client · {}", self.version),
+            label: format!("Crafthost test client - {}", self.version),
         })
     }
 }
@@ -793,7 +793,7 @@ pub fn provision_into(
     download_file(client, dir, cancel, &mut |fraction, detail| {
         progress(
             0.04 + fraction * 0.10,
-            &format!("Downloading the Minecraft client · {detail}"),
+            &format!("Downloading the Minecraft client - {detail}"),
         )
     })?;
     check_cancel(cancel)?;
@@ -1257,7 +1257,7 @@ pub fn custom_plan(
         program: path.to_path_buf(),
         args,
         label: format!(
-            "{} · custom client",
+            "{} - custom client",
             path.file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| program.to_string())
