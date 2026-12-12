@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+# An AppImage can add itself to the desktop menu on first run. Failures here
+# never stop the app; the AppImage still runs without integration.
+if [ -n "${APPIMAGE:-}" ] && [ -z "${CRAFTHOST_NO_DESKTOP_INTEGRATION:-}" ]; then
+    DATA_HOME=${XDG_DATA_HOME:-"$HOME/.local/share"}
+    APPS_DIR="$DATA_HOME/applications"
+    ICON_DIR="$DATA_HOME/icons/hicolor/256x256/apps"
+    if mkdir -p "$APPS_DIR" "$ICON_DIR" 2>/dev/null; then
+        cp "$HERE/crafthost.png" "$ICON_DIR/crafthost.png" 2>/dev/null || true
+        ESCAPED_APPIMAGE=$(printf '%s' "$APPIMAGE" | sed 's/[\\`"$]/\\&/g')
+        cat > "$APPS_DIR/crafthost.desktop" <<EOF
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Crafthost
+GenericName=Minecraft server manager
+Comment=Run and manage Minecraft servers
+Exec="$ESCAPED_APPIMAGE"
+Icon=crafthost
+Terminal=false
+Categories=Game;Utility;
+Keywords=minecraft;server;manager;
+StartupWMClass=crafthost
+EOF
+        if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
+        fi
+    fi
+fi
+
+exec "$HERE/usr/bin/crafthost" "$@"

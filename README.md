@@ -87,8 +87,9 @@ Linux differences:
   asks the owner to allow it in the system firewall.
 - playit.gg uses the vendor's Linux agent (`playit-linux-amd64`). Its account
   secret is stored in a private 0600 file instead of Windows DPAPI.
-- The in-app updater is Windows-only for now. Linux builds must be replaced
-  from the download page; the Linux build does not offer a Windows executable.
+- In-app updates use the running install type. AppImages replace themselves;
+  .deb and .rpm packages open in the system installer and never run apt, dnf
+  or zypper as root.
 - Automatic detection of Lunar, Dawn, OneClient, NoRisk and Badlion is
   Windows-only. Prism Launcher and MultiMC detection works on Linux.
 - Crafthost keeps its own title bar on both systems. Test the window controls
@@ -96,8 +97,16 @@ Linux differences:
 
 The GitHub Linux workflow builds and tests on `ubuntu-latest`. It runs the same
 format, clippy, library-test and headless UI-test commands, smoke-starts the
-release binary under Xvfb, then uploads the Linux x64 binary as a workflow
-artifact. It does not publish a release.
+release binary under Xvfb, then builds and uploads exactly three packages as a
+workflow artifact:
+
+    crafthost_<version>_amd64.deb
+    crafthost-<version>-1.x86_64.rpm
+    Crafthost-<version>-x86_64.AppImage
+
+It does not publish a release. Each package installs the same single binary at
+`/usr/bin/crafthost`, a desktop entry and a 256 px icon. The AppImage also adds
+its menu entry and icon to `$XDG_DATA_HOME` on first run.
 
 `verify-release.sh` checks a release build made in this workspace against
 `RELEASE-0.2.0.txt`. It is not a fresh-clone check: a clone has no built
@@ -191,11 +200,9 @@ In-app updates
 
 The app version comes from `Cargo.toml`; there is no hard-coded
 "newest version" in the UI. One check runs after startup, and **Crafthost
-settings → Updates → Check for updates** always performs a manual check. The
-**Crafthost settings** button in the top bar opens it, with or without a
-server selected.
-The in-app updater is Windows-only for now. The Linux build shows a clear
-notice in Crafthost settings and never downloads or swaps a Windows executable.
+settings → Updates → Check for updates** always performs a manual check. The **Crafthost settings** button in the top bar opens it, with or without a
+server selected. The same card is used on Windows, AppImage, .deb and .rpm
+installs. It shows the new version, download progress and a plain error message.
 
 The check uses the Crafthost site's release manifest at
 `https://crafthost-ra09ml.freebuff.site/updates.json` with a short timeout and a
@@ -212,7 +219,24 @@ The manifest is exactly:
   "download_url": "https://crafthost-ra09ml.freebuff.site/downloads/crafthost-9.9.9-windows-x64.exe",
   "sha256": "64 hexadecimal characters",
   "size": 12345678,
-  "notes": "optional release notes"
+  "notes": "optional release notes",
+  "linux": {
+    "appimage": {
+      "download_url": "https://crafthost-ra09ml.freebuff.site/downloads/Crafthost-9.9.9-x86_64.AppImage",
+      "sha256": "64 hexadecimal characters",
+      "size": 12345678
+    },
+    "deb": {
+      "download_url": "https://crafthost-ra09ml.freebuff.site/downloads/crafthost_9.9.9_amd64.deb",
+      "sha256": "64 hexadecimal characters",
+      "size": 12345678
+    },
+    "rpm": {
+      "download_url": "https://crafthost-ra09ml.freebuff.site/downloads/crafthost-9.9.9-1.x86_64.rpm",
+      "sha256": "64 hexadecimal characters",
+      "size": 12345678
+    }
+  }
 }
 ```
 
@@ -220,21 +244,23 @@ The manifest is exactly:
 than its release and build metadata does not make a version newer. `size` is
 required, must be at most 64 MiB and must match the downloaded file. `sha256`
 is required and must match the file byte-for-byte. `download_url` must be HTTPS
-(loopback HTTP is accepted only by tests). The download is written to a `.part`
-file, checked, and only then renamed to a staged executable; a failed or
-cancelled download removes the part file. The download and the installed file
-both use the release name `crafthost-<version>-windows-x64.exe`; the version is
-the one the manifest advertises. The verified update is installed through a
-helper mode of the staged executable: it explicitly waits for the old process
-id, copies the staged exe to a sibling, re-verifies its SHA-256, installs it
-under the new release name, removes the previous executable and any leftover
-temp or old-named release file, then relaunches it with `--crafthost-updated`.
-When the running file already has the new name, Windows `ReplaceFileW` swaps it
-atomically. The old exe is never overwritten while running, and a helper failure
-is recorded for the next launch instead of being silent. This path is
-mock-tested here; a real Windows self-replace still needs a real release build
-and run. A shortcut or taskbar pin that names the previous EXE must be updated
-once after the rename.
+(loopback HTTP is accepted only by tests). The top-level fields are the Windows
+EXE. The optional `linux` object holds the three Linux packages; a Linux client
+selects its own entry and rejects the feed if that entry is missing. The
+download is written to a `.part` file, checked, and only then renamed to the
+staged name. A failed or cancelled download removes the part file.
+
+Windows keeps its existing helper flow: it waits for the old process, verifies
+the staged EXE again, installs it under the new release name and relaunches it.
+An AppImage downloads the new file next to the old one, verifies the SHA-256,
+and a helper replaces the old file with one atomic rename, then relaunches it.
+The launch path never contains a partly written file. A .deb or .rpm download is
+verified in the same way; **Open installer** hands it to the desktop's system
+installer and the card also shows the exact copyable command (`sudo apt install`,
+`sudo dnf install --nogpgcheck`, or `sudo zypper install --allow-unsigned-rpm`). Crafthost
+never calls a package manager as root. A helper failure is recorded for the next
+launch instead of being silent. The Windows self-replace and the AppImage
+helper are mock-tested here; a real release install still needs a real run.
 
 If any server is running, **Install and restart** first names every affected
 server and asks. **Update on exit** is the safe choice: the verified update is

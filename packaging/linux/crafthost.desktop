@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Crafthost
+GenericName=Minecraft server manager
+Comment=Run and manage Minecraft servers
+Exec=crafthost
+Icon=crafthost
+Terminal=false
+Categories=Game;Utility;
+Keywords=minecraft;server;manager;
+StartupWMClass=crafthost

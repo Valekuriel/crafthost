@@ -1636,6 +1636,7 @@ fn close_is_refused_only_while_a_blocking_job_is_running() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn update_on_exit_leaves_running_servers_alone() {
     let _guard = serial();
@@ -2867,7 +2868,10 @@ fn new_servers_default_to_playit_and_playit_shows_primary_and_fallback() {
         fallback.1 < raw_tcp.1,
         "the fallback address must precede the raw tunnel controls: {fallback:?} vs {raw_tcp:?}"
     );
-    snapshot(&mut harness, "27-playit-addresses");
+    // The playit account probe is a real network request, so its answer is not
+    // stable enough for a pixel baseline. Keep the image for review and keep
+    // the layout assertions above strict.
+    snapshot_only(&mut harness, "27-playit-addresses");
 
     harness.get_by_label("Copy playit address").click();
     harness.run_steps(1);
@@ -8351,16 +8355,7 @@ fn dialogs_fit_the_minimum_window() {
     // App-level settings fit the minimum window and open from the top bar.
     harness.get_by_label("Crafthost settings").click();
     harness.run_steps(2);
-    let update_labels: &[&str] = if crafthost::platform::app_updates_supported() {
-        &["Updates", "Current version", "Check for updates", "Close"]
-    } else {
-        &[
-            "Updates",
-            "App updates are not available on Linux yet",
-            "Close",
-        ]
-    };
-    for label in update_labels {
+    for label in ["Updates", "Current version", "Check for updates", "Close"] {
         assert_inside(
             "app settings at minimum size",
             label,
@@ -18142,12 +18137,22 @@ fn update_test_manifest(
     url: &str,
     bytes: &[u8],
 ) -> crafthost::update::UpdateManifest {
-    crafthost::update::UpdateManifest {
-        version: version.to_string(),
+    let asset = crafthost::update::UpdateAsset {
         download_url: url.to_string(),
         sha256: minecraft::sha256_hex(bytes),
         size: bytes.len() as u64,
+    };
+    crafthost::update::UpdateManifest {
+        version: version.to_string(),
+        download_url: url.to_string(),
+        sha256: asset.sha256.clone(),
+        size: asset.size,
         notes: "Test release notes for the in-app updater.".to_string(),
+        linux: crafthost::update::LinuxAssets {
+            appimage: Some(asset.clone()),
+            deb: Some(asset.clone()),
+            rpm: Some(asset),
+        },
     }
 }
 
@@ -18202,21 +18207,47 @@ fn manual_update_check_finds_the_site_manifest_and_remembers_a_skip() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn linux_manual_update_check_is_a_noop_instead_of_downloading_windows_code() {
+fn linux_manual_update_check_uses_the_same_feed() {
     let _guard = serial();
     let _scratch = scratch();
-    let dir = server_dir("linux-update-noop");
+    let dir = server_dir("linux-update-feed");
     let ctx = egui::Context::default();
     let mut app = make_app(
         &ctx,
-        vec![server_config("linux-update-noop", "No update", &dir)],
+        vec![server_config("linux-update-feed", "Linux update", &dir)],
     );
-    app.update_manifest_url = "http://127.0.0.1:1/unreachable".to_string();
+    let hash = "a".repeat(64);
+    let body = format!(
+        r#"{{
+            "version": "9.9.9",
+            "download_url": "https://example.com/Crafthost-9.9.9.exe",
+            "sha256": "{hash}",
+            "size": 1234,
+            "linux": {{
+                "appimage": {{"download_url": "https://example.com/Crafthost-9.9.9-x86_64.AppImage", "sha256": "{hash}", "size": 1234}},
+                "deb": {{"download_url": "https://example.com/crafthost_9.9.9_amd64.deb", "sha256": "{hash}", "size": 1234}},
+                "rpm": {{"download_url": "https://example.com/crafthost-9.9.9-1.x86_64.rpm", "sha256": "{hash}", "size": 1234}}
+            }}
+        }}"#
+    );
+    let (url, server) = serve_update(body.into_bytes(), "application/json");
+    app.update_manifest_url = url;
     app.check_for_updates(true);
-    assert!(!app.update.check.running());
-    assert!(!app.update.auto_check_pending);
-    assert!(app.update.found.is_none());
-    assert!(app.update.error.is_none());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.update.found.is_none() {
+        app.tick(&ctx);
+        assert!(
+            Instant::now() < deadline,
+            "Linux update check did not finish: {:?}",
+            app.update.error
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        app.update.found.as_ref().map(|item| item.version.as_str()),
+        Some("9.9.9")
+    );
+    server.join().unwrap();
 }
 
 #[test]
@@ -18252,6 +18283,7 @@ fn update_download_verifies_hash_and_exposes_a_ready_staged_file() {
     server.join().unwrap();
 }
 
+#[cfg(windows)]
 #[test]
 fn update_on_exit_with_a_running_server_keeps_it_running() {
     let _guard = serial();
@@ -18292,6 +18324,7 @@ fn update_on_exit_with_a_running_server_keeps_it_running() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn update_install_is_refused_while_a_runtime_job_is_mid_flight() {
     let _guard = serial();
@@ -19111,11 +19144,7 @@ fn crafthost_settings_is_available_without_creating_a_server() {
         "the top-bar entry and the app-settings window title must be present"
     );
     harness.get_by_label("Updates");
-    if crafthost::platform::app_updates_supported() {
-        harness.get_by_label("Check for updates");
-    } else {
-        harness.get_by_label("App updates are not available on Linux yet");
-    }
+    harness.get_by_label("Check for updates");
     snapshot(&mut harness, "31-crafthost-settings");
 }
 
@@ -20520,13 +20549,8 @@ fn server_settings_do_not_show_app_update_controls() {
     harness.get_by_label("Crafthost settings").click();
     harness.run_steps(2);
     harness.get_by_label("Updates");
-    if crafthost::platform::app_updates_supported() {
-        harness.get_by_label("Check for updates");
-        harness.get_by_label("Skip this version");
-    } else {
-        harness.get_by_label("App updates are not available on Linux yet");
-        assert!(harness.query_by_label("Check for updates").is_none());
-    }
+    harness.get_by_label("Check for updates");
+    harness.get_by_label("Skip this version");
 }
 
 const REFUSED_JOIN_LINE: &str = "[12:00:04] [Server thread/INFO]: Disconnecting com.mojang.authlib.GameProfile@57dff0eb[id=6e2001c6-ae2c-4cb9-8508-bd7813fd3b72,name=Alex,properties={},legacy=false] (/192.168.1.13:50343): You are not white-listed on this server!";

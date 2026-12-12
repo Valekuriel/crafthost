@@ -232,6 +232,11 @@ impl App {
     /// `app_settings_dialog`, never by a server's Settings tab.
     fn update_card(&mut self, ui: &mut egui::Ui) {
         let updates_supported = crate::platform::app_updates_supported();
+        let install_kind = crate::update::current_kind();
+        let system_installer = install_kind.is_some_and(crate::update::kind_uses_system_installer);
+        let install_command = self.update.ready.as_ref().and_then(|path| {
+            install_kind.and_then(|kind| crate::update::install_command(kind, path))
+        });
         let current = crate::update::current_version().to_string();
         let checking = self.update.check.running();
         let found = self.update.found.clone();
@@ -246,6 +251,7 @@ impl App {
         let mut defer = false;
         let mut skip: Option<bool> = None;
         let mut cancel_download = false;
+        let mut copy_command = false;
 
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -255,7 +261,7 @@ impl App {
                 if updates_supported {
                     "Crafthost app updates, checked from the Crafthost site"
                 } else {
-                    "App updates are not available on Linux yet"
+                    "App updates are not available on this system"
                 },
                 |ui| {
                     if updates_supported
@@ -268,9 +274,7 @@ impl App {
             if !updates_supported {
                 ui.label(
                     RichText::new(
-                        "This build has no in-app updater. Install a new Linux build from the \
-                         Crafthost download page when one is published. Servers and settings stay \
-                         in this app's data folder.",
+                        "This build has no in-app updater. Install a new Crafthost build from the download page when one is published.",
                     )
                     .size(11.0)
                     .color(theme::MUTED),
@@ -323,7 +327,12 @@ impl App {
                 );
             } else if let Some(manifest) = &found {
                 ui.label(
-                    RichText::new(if ready {
+                    RichText::new(if ready && system_installer {
+                        format!(
+                            "Version {} is downloaded and SHA-256 verified. Open it with your system installer.",
+                            manifest.version
+                        )
+                    } else if ready {
                         format!(
                             "Version {} is downloaded and SHA-256 verified. It is ready to install.",
                             manifest.version
@@ -388,7 +397,15 @@ impl App {
                 }
             }
 
-            if !blockers.is_empty() {
+            if system_installer {
+                ui.label(
+                    RichText::new(
+                        "The system package manager may ask for your administrator password. Crafthost never starts apt, dnf or zypper with root rights.",
+                    )
+                    .size(10.5)
+                    .color(theme::MUTED),
+                );
+            } else if !blockers.is_empty() {
                 ui.label(
                     RichText::new(format!(
                         "An update must wait for {} to finish.",
@@ -410,7 +427,11 @@ impl App {
             if found.is_some() {
                 ui.add_space(2.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ready {
+                    if ready && system_installer {
+                        if theme::primary_button(ui, "Open installer").clicked() {
+                            install = true;
+                        }
+                    } else if ready {
                         if theme::primary_button(ui, "Install and restart").clicked() {
                             install = true;
                         }
@@ -431,14 +452,42 @@ impl App {
                     }
                 });
             }
+            if let Some(command) = &install_command {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("If the installer does not open, run this exact command:")
+                        .size(10.5)
+                        .color(theme::MUTED),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(command)
+                            .monospace()
+                            .size(10.0)
+                            .color(theme::TEXT),
+                    );
+                    if theme::ghost_button(ui, "Copy command").clicked() {
+                        copy_command = true;
+                    }
+                });
+            }
             ui.label(
-                RichText::new(
-                    "The update comes from the Crafthost site. Crafthost verifies the download's SHA-256 before offering it and never replaces this executable while it is running.",
-                )
+                RichText::new(if system_installer {
+                    "The package comes from the Crafthost site. Crafthost verifies its SHA-256 and hands it to your system installer. It never runs the package manager as root."
+                } else {
+                    "The update comes from the Crafthost site. Crafthost verifies the download's SHA-256 before offering it and never replaces this executable while it is running."
+                })
                 .size(10.0)
                 .color(theme::MUTED),
             );
         });
+
+        if copy_command {
+            if let Some(command) = &install_command {
+                self.ctx.copy_text(command.clone());
+                self.toast("Copied the update command.", false);
+            }
+        }
 
         if check {
             self.check_for_updates(true);

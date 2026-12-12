@@ -1,6 +1,10 @@
 # Rust build output
 /target/
 
+# Linux package staging and output
+/build/
+/dist/
+
 # Per-server Java runtimes and their records
 .crafthost-java/
 .crafthost-java.json

@@ -60,10 +60,10 @@ pub fn firewall_hint(port: u16) -> String {
     }
 }
 
-/// In-app updates download a Windows executable. Linux builds must use the
-/// package or download that the owner provides.
+/// In-app updates use the package for the running install type: a Windows EXE,
+/// an AppImage, or a Debian/RPM package handed to the system installer.
 pub fn app_updates_supported() -> bool {
-    cfg!(windows)
+    cfg!(any(windows, target_os = "linux"))
 }
 
 /// Short name used in sentences such as "one claim per Windows user".
@@ -318,8 +318,11 @@ mod tests {
     }
 
     #[test]
-    fn app_updates_are_windows_only_for_now() {
-        assert_eq!(app_updates_supported(), cfg!(windows));
+    fn app_updates_are_supported_on_windows_and_linux() {
+        assert_eq!(
+            app_updates_supported(),
+            cfg!(any(windows, target_os = "linux"))
+        );
     }
 
     #[cfg(target_os = "linux")]

@@ -44,6 +44,9 @@ jobs:
             libvulkan1 \
             mesa-vulkan-drivers \
             libgl1-mesa-dri \
+            rpm \
+            squashfs-tools \
+            zsync \
             xvfb
 
       - name: Install the Rust toolchain
@@ -92,14 +95,30 @@ jobs:
             exit 1
           fi
 
-      - name: Stage the workflow artifact
-        run: |
-          mkdir -p dist
-          tar -czf dist/crafthost-linux-x64.tar.gz -C target/release crafthost
+      - name: Build the Linux packages
+        run: bash packaging/linux/build-packages.sh
 
-      - name: Upload the Linux binary as a workflow artifact
+      - name: Verify the Linux packages
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          test -f "dist/crafthost_${VERSION}_amd64.deb"
+          test -f "dist/crafthost-${VERSION}-1.x86_64.rpm"
+          test -f "dist/Crafthost-${VERSION}-x86_64.AppImage"
+          test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 3
+          dpkg-deb --info "dist/crafthost_${VERSION}_amd64.deb"
+          dpkg-deb --contents "dist/crafthost_${VERSION}_amd64.deb"
+          rpm -qip "dist/crafthost-${VERSION}-1.x86_64.rpm"
+          rpm -qlp "dist/crafthost-${VERSION}-1.x86_64.rpm"
+          APPIMAGE_EXTRACT_AND_RUN=1 CRAFTHOST_NO_DESKTOP_INTEGRATION=1 \
+            "dist/Crafthost-${VERSION}-x86_64.AppImage" --version
+          sha256sum dist/*
+
+      - name: Upload the Linux packages as a workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: crafthost-linux-x64
-          path: dist/crafthost-linux-x64.tar.gz
+          name: crafthost-linux-packages
+          path: |
+            dist/*.deb
+            dist/*.rpm
+            dist/*.AppImage
           if-no-files-found: error

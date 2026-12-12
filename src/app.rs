@@ -2120,7 +2120,9 @@ impl App {
         if self.update.ready.is_none() {
             return;
         }
-        if !self.update_blockers().is_empty() {
+        let system_installer =
+            update::current_kind().is_some_and(update::kind_uses_system_installer);
+        if !system_installer && !self.update_blockers().is_empty() {
             self.toast(
                 format!(
                     "Wait for {} to finish before installing the app update.",
@@ -2135,6 +2137,13 @@ impl App {
 
     pub fn request_update_on_exit(&mut self) {
         if self.update.ready.is_none() {
+            return;
+        }
+        if update::current_kind().is_some_and(update::kind_uses_system_installer) {
+            self.toast(
+                "Open the verified package with the system installer; it cannot be applied on exit.",
+                false,
+            );
             return;
         }
         if !self.update_blockers().is_empty() {
@@ -2179,23 +2188,27 @@ impl App {
             );
             return false;
         }
-        if !self.can_close() {
-            self.toast(
-                "A background job is still running; Crafthost will update only after it can close safely.",
-                true,
-            );
-            return false;
-        }
-        let blockers = self.update_blockers();
-        if !blockers.is_empty() {
-            self.toast(
-                format!(
-                    "Crafthost cannot update while {} is running.",
-                    blockers.join(", ")
-                ),
-                true,
-            );
-            return false;
+        let system_installer =
+            update::current_kind().is_some_and(update::kind_uses_system_installer);
+        if !system_installer {
+            if !self.can_close() {
+                self.toast(
+                    "A background job is still running; Crafthost will update only after it can close safely.",
+                    true,
+                );
+                return false;
+            }
+            let blockers = self.update_blockers();
+            if !blockers.is_empty() {
+                self.toast(
+                    format!(
+                        "Crafthost cannot update while {} is running.",
+                        blockers.join(", ")
+                    ),
+                    true,
+                );
+                return false;
+            }
         }
         let (Some(manifest), Some(staged)) = (
             self.update.ready_manifest.clone(),
@@ -2215,13 +2228,25 @@ impl App {
             );
             return false;
         }
-        let target = match std::env::current_exe() {
+        if system_installer {
+            return match update::open_package_installer(&staged) {
+                Ok(()) => {
+                    self.toast(
+                        "The system installer is opening. If it does not appear, copy the command shown in this card.",
+                        false,
+                    );
+                    false
+                }
+                Err(error) => {
+                    self.toast(error, true);
+                    false
+                }
+            };
+        }
+        let target = match update::self_update_target() {
             Ok(path) => path,
             Err(error) => {
-                self.toast(
-                    format!("Could not locate the running Crafthost executable: {error}"),
-                    true,
-                );
+                self.toast(error, true);
                 return false;
             }
         };

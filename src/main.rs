@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use crafthost::app::App;
 
 fn main() {
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
 
     // A GUI-subsystem executable has no console of its own. Attach to the
     // parent console before any output, so --version and CLI errors are seen
@@ -16,6 +16,10 @@ fn main() {
     } else {
         None
     };
+
+    // A relaunch after an update carries an internal flag. Remove it before
+    // CLI dispatch, so the new desktop process opens the window as intended.
+    let _ = crafthost::update::strip_updated_args(&mut args);
 
     // An explicit version query must not open a window or touch server state.
     if args.first().and_then(|arg| arg.to_str()) == Some("--version")

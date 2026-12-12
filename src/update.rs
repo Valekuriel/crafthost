@@ -1,16 +1,14 @@
 //! In-app updates for the Crafthost desktop executable.
 //!
 //! The release manifest lives on the Crafthost site. It is only a list of
-//! versions and hashes: the updater never guesses a download URL, never accepts
-//! an unverified build, and never replaces a running executable. A downloaded
-//! build is staged, checked again, and then a tiny helper mode of the *new*
-//! executable waits for this process to exit before swapping the files.
+//! versions, packages and hashes: the updater never guesses a download URL and
+//! never accepts an unverified build. A downloaded build is staged, checked
+//! again, and only then offered for installation.
 //!
-//! Windows keeps a running `.exe` locked, so neither this process nor a helper
-//! that is itself the staged file can replace the target while it runs. The
-//! helper waits for this process by PID, then installs the verified copy as
-//! `crafthost-<version>-windows-x64.exe`. The old executable is removed after
-//! the new one starts, so one release EXE remains.
+//! Windows and AppImage installs replace their own file through a helper mode
+//! of the new executable. Debian and RPM installs open the verified package in
+//! the system installer instead; Crafthost never runs a package manager as
+//! root. The running executable is never overwritten with a partial download.
 
 use std::ffi::OsString;
 use std::fs;
@@ -44,24 +42,101 @@ const UPDATED_FLAG: &str = "--crafthost-updated";
 ///   "download_url": "https://crafthost-ra09ml.freebuff.site/downloads/Crafthost-9.9.9-windows-x64.exe",
 ///   "sha256": "64 lowercase or uppercase hex characters",
 ///   "size": 12345678,
-///   "notes": "optional release notes"
+///   "notes": "optional release notes",
+///   "linux": {
+///     "appimage": { "download_url": "...", "sha256": "...", "size": 1 },
+///     "deb": { "download_url": "...", "sha256": "...", "size": 1 },
+///     "rpm": { "download_url": "...", "sha256": "...", "size": 1 }
+///   }
 /// }
 /// ```
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct UpdateManifest {
     pub version: String,
+    /// Windows executable. Kept at the top level so existing feeds and the
+    /// Windows updater need no change.
     pub download_url: String,
     pub sha256: String,
     /// Advertised byte size. The downloaded file must match it exactly.
     pub size: u64,
     #[serde(default)]
     pub notes: String,
+    #[serde(default)]
+    pub linux: LinuxAssets,
+}
+
+impl UpdateManifest {
+    pub fn asset_for(&self, kind: UpdateKind) -> Result<UpdateAsset, String> {
+        let asset = match kind {
+            UpdateKind::Windows => Some(UpdateAsset {
+                download_url: self.download_url.clone(),
+                sha256: self.sha256.clone(),
+                size: self.size,
+            }),
+            UpdateKind::AppImage => self.linux.appimage.clone(),
+            UpdateKind::Deb => self.linux.deb.clone(),
+            UpdateKind::Rpm => self.linux.rpm.clone(),
+        }
+        .ok_or_else(|| {
+            format!(
+                "The update feed has no {} for this Linux install.",
+                kind.package_label()
+            )
+        })?;
+        validate_asset(&asset, kind)?;
+        Ok(asset)
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct UpdateCheck {
     pub manifest: UpdateManifest,
     pub newer: bool,
+}
+
+/// How this copy of Crafthost was installed. It decides which package the
+/// shared update feed must provide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateKind {
+    Windows,
+    AppImage,
+    Deb,
+    Rpm,
+}
+
+impl UpdateKind {
+    pub fn package_label(self) -> &'static str {
+        match self {
+            Self::Windows => "Windows executable",
+            Self::AppImage => "AppImage",
+            Self::Deb => "deb package",
+            Self::Rpm => "rpm package",
+        }
+    }
+
+    /// True when Crafthost can replace its own file. Deb and RPM need the
+    /// system package manager, so they never use the restart helper.
+    pub fn replaces_itself(self) -> bool {
+        matches!(self, Self::Windows | Self::AppImage)
+    }
+}
+
+/// One downloadable package in the update feed.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct UpdateAsset {
+    pub download_url: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// Linux packages in the same feed as the Windows executable. Old feeds
+/// without this object still parse, so the Windows updater does not change.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LinuxAssets {
+    pub appimage: Option<UpdateAsset>,
+    pub deb: Option<UpdateAsset>,
+    pub rpm: Option<UpdateAsset>,
 }
 
 /// Persisted user intent. Kept in its own file so an update preference cannot
@@ -118,26 +193,55 @@ fn valid_sha256(sha: &str) -> bool {
     sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn validate_asset(asset: &UpdateAsset, kind: UpdateKind) -> Result<(), String> {
+    if !valid_http_url(&asset.download_url) {
+        return Err(format!(
+            "The {} download address must use HTTPS.",
+            kind.package_label()
+        ));
+    }
+    if !valid_sha256(&asset.sha256) {
+        return Err(format!(
+            "The update feed has no valid SHA-256 for the {}.",
+            kind.package_label()
+        ));
+    }
+    if asset.size == 0 {
+        return Err(format!(
+            "The update feed advertises an empty {}.",
+            kind.package_label()
+        ));
+    }
+    if asset.size > MAX_DOWNLOAD_BYTES {
+        return Err(format!(
+            "The {} is {}; the limit is {}.",
+            kind.package_label(),
+            minecraft::human_bytes(asset.size),
+            minecraft::human_bytes(MAX_DOWNLOAD_BYTES)
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_manifest(manifest: &UpdateManifest) -> Result<(), String> {
     parse_version(&manifest.version)?;
     if manifest.version.len() > 80 {
         return Err("version in the update manifest is too long".to_string());
     }
-    if !valid_http_url(&manifest.download_url) {
-        return Err("update download URL must be HTTPS (or loopback in tests)".to_string());
-    }
-    if !valid_sha256(&manifest.sha256) {
-        return Err("update manifest has no valid SHA-256".to_string());
-    }
-    if manifest.size == 0 {
-        return Err("update manifest advertises an empty download".to_string());
-    }
-    if manifest.size > MAX_DOWNLOAD_BYTES {
-        return Err(format!(
-            "update download is {}; the limit is {}",
-            minecraft::human_bytes(manifest.size),
-            minecraft::human_bytes(MAX_DOWNLOAD_BYTES)
-        ));
+    let windows = UpdateAsset {
+        download_url: manifest.download_url.clone(),
+        sha256: manifest.sha256.clone(),
+        size: manifest.size,
+    };
+    validate_asset(&windows, UpdateKind::Windows)?;
+    for (kind, asset) in [
+        (UpdateKind::AppImage, manifest.linux.appimage.as_ref()),
+        (UpdateKind::Deb, manifest.linux.deb.as_ref()),
+        (UpdateKind::Rpm, manifest.linux.rpm.as_ref()),
+    ] {
+        if let Some(asset) = asset {
+            validate_asset(asset, kind)?;
+        }
     }
     Ok(())
 }
@@ -206,6 +310,152 @@ pub fn note_lines(notes: &str) -> Vec<String> {
         .filter(|line| !line.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+fn os_release_ids(text: &str) -> String {
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| matches!(key.trim(), "ID" | "ID_LIKE"))
+        .map(|(_, value)| value.trim().trim_matches(['"', '\'']).to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn rpm_family(text: &str) -> bool {
+    let ids = os_release_ids(text);
+    [
+        "fedora",
+        "rhel",
+        "centos",
+        "rocky",
+        "almalinux",
+        "opensuse",
+        "suse",
+    ]
+    .iter()
+    .any(|id| ids.split_whitespace().any(|found| found == *id))
+}
+
+/// Decide the Linux package type from the running environment. The inputs are
+/// separate so the decision is testable without changing the host OS.
+#[cfg(any(target_os = "linux", test))]
+fn linux_kind(
+    appimage: Option<&Path>,
+    os_release: &str,
+    has_debian_version: bool,
+) -> Option<UpdateKind> {
+    if appimage.is_some_and(|path| !path.as_os_str().is_empty()) {
+        return Some(UpdateKind::AppImage);
+    }
+    if has_debian_version {
+        return Some(UpdateKind::Deb);
+    }
+    if rpm_family(os_release) {
+        return Some(UpdateKind::Rpm);
+    }
+    None
+}
+
+pub fn current_kind() -> Option<UpdateKind> {
+    #[cfg(windows)]
+    {
+        Some(UpdateKind::Windows)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let appimage = std::env::var_os("APPIMAGE")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file());
+        let os_release = fs::read_to_string("/etc/os-release").unwrap_or_default();
+        linux_kind(
+            appimage.as_deref(),
+            &os_release,
+            Path::new("/etc/debian_version").exists(),
+        )
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
+}
+
+pub fn kind_uses_system_installer(kind: UpdateKind) -> bool {
+    matches!(kind, UpdateKind::Deb | UpdateKind::Rpm)
+}
+
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+fn install_command_for(kind: UpdateKind, path: &Path, os_release: &str) -> Option<String> {
+    let quoted = shell_quote(path);
+    match kind {
+        UpdateKind::Deb => Some(format!("sudo apt install {quoted}")),
+        UpdateKind::Rpm if os_release_ids(os_release).contains("suse") => {
+            Some(format!("sudo zypper install --allow-unsigned-rpm {quoted}"))
+        }
+        UpdateKind::Rpm => Some(format!("sudo dnf install --nogpgcheck {quoted}")),
+        UpdateKind::Windows | UpdateKind::AppImage => None,
+    }
+}
+
+/// The exact command a user can copy when the graphical installer does not
+/// open. Crafthost never runs this command itself.
+pub fn install_command(kind: UpdateKind, path: &Path) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    let os_release = fs::read_to_string("/etc/os-release").unwrap_or_default();
+    #[cfg(not(target_os = "linux"))]
+    let os_release = String::new();
+    install_command_for(kind, path, &os_release)
+}
+
+/// Hand a verified package to the desktop's file handler. The package manager
+/// asks for elevation itself; Crafthost never starts apt, dnf or zypper.
+pub fn open_package_installer(path: &Path) -> Result<(), String> {
+    let mut child = Command::new("xdg-open")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| {
+            format!("Could not open the system installer: {error}. Run the command below instead.")
+        })?;
+    // The opener may outlive the click. Reap it off the UI thread so a slow
+    // desktop portal cannot freeze Crafthost or leave a zombie process.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn appimage_path() -> Option<PathBuf> {
+    let raw = PathBuf::from(std::env::var_os("APPIMAGE")?);
+    if !raw.is_file() {
+        return None;
+    }
+    Some(fs::canonicalize(&raw).unwrap_or(raw))
+}
+
+/// The file a self-replacing install must replace.
+pub fn self_update_target() -> Result<PathBuf, String> {
+    match current_kind() {
+        Some(UpdateKind::Windows) => {
+            std::env::current_exe().map_err(|error| format!("Could not locate the running Crafthost executable: {error}"))
+        }
+        Some(UpdateKind::AppImage) => appimage_path().ok_or_else(|| {
+            "Crafthost could not find the AppImage file. Start the AppImage again and retry the update."
+                .to_string()
+        }),
+        Some(kind) => Err(format!(
+            "This {} is updated by the system package manager.",
+            kind.package_label()
+        )),
+        None => Err(
+            "Crafthost cannot tell which package type this Linux install uses.".to_string(),
+        ),
+    }
 }
 
 pub fn updates_dir() -> PathBuf {
@@ -277,8 +527,38 @@ pub fn asset_name(version: &str) -> String {
     format!("crafthost-{}{ASSET_SUFFIX}", safe_version(version))
 }
 
+/// Release package name for each install kind.
+pub fn package_name(kind: UpdateKind, version: &str) -> String {
+    let version = safe_version(version);
+    match kind {
+        UpdateKind::Windows => asset_name(&version),
+        UpdateKind::AppImage => format!("Crafthost-{version}-x86_64.AppImage"),
+        UpdateKind::Deb => format!("crafthost_{version}_amd64.deb"),
+        UpdateKind::Rpm => format!("crafthost-{version}-1.x86_64.rpm"),
+    }
+}
+
 pub fn staged_path_for(dir: &Path, version: &str) -> PathBuf {
     dir.join(asset_name(version))
+}
+
+fn staged_path_for_kind(
+    kind: UpdateKind,
+    version: &str,
+    updates: &Path,
+) -> Result<PathBuf, String> {
+    if kind == UpdateKind::AppImage {
+        let target = appimage_path().ok_or_else(|| {
+            "Crafthost could not find the AppImage file to update. Start the AppImage again."
+                .to_string()
+        })?;
+        let name = target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Crafthost.AppImage");
+        return Ok(target.with_file_name(format!(".{name}.new")));
+    }
+    Ok(updates.join(package_name(kind, version)))
 }
 
 /// Where a verified update is installed: beside the running executable, under
@@ -319,7 +599,9 @@ fn cleanup_release_files(dir: &Path, keep: &Path) {
 }
 
 pub fn staged_path(version: &str) -> PathBuf {
-    staged_path_for(&updates_dir(), version)
+    current_kind()
+        .and_then(|kind| staged_path_for_kind(kind, version, &updates_dir()).ok())
+        .unwrap_or_else(|| staged_path_for(&updates_dir(), version))
 }
 
 /// Remove an interrupted download. Called at startup and before a new download,
@@ -328,6 +610,7 @@ pub fn cleanup_stale() {
     // A helper interrupted after the atomic swap can leave the previous exe and
     // its verified sibling next to the running one. The running target is
     // already valid at this point, so both are disposable.
+    #[cfg(windows)]
     if let Ok(exe) = std::env::current_exe() {
         let _ = fs::remove_file(temporary_target_path(&exe));
         let _ = fs::remove_file(backup_path(&exe));
@@ -335,8 +618,18 @@ pub fn cleanup_stale() {
             cleanup_release_files(dir, &exe);
         }
     }
+    #[cfg(target_os = "linux")]
+    if current_kind() == Some(UpdateKind::AppImage) {
+        if let Some(target) = appimage_path() {
+            let name = target
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("Crafthost.AppImage");
+            let _ = fs::remove_file(target.with_file_name(format!(".{name}.new")));
+        }
+    }
     // A staged update from an earlier session has no pending install any more.
-    // Remove every saved exe and partial download so the folder stays clean.
+    // Remove saved packages and partial downloads so the folder stays clean.
     let dir = updates_dir();
     let Ok(entries) = fs::read_dir(&dir) else {
         return;
@@ -346,7 +639,12 @@ pub fn cleanup_stale() {
         if path
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| name.ends_with(".part") || name.ends_with(".exe"))
+            .is_some_and(|name| {
+                name.ends_with(".part")
+                    || name.ends_with(".exe")
+                    || name.ends_with(".deb")
+                    || name.ends_with(".rpm")
+            })
         {
             let _ = fs::remove_file(path);
         }
@@ -378,64 +676,71 @@ fn verify_file_parts(path: &Path, sha256: &str, size: u64) -> Result<(), String>
     Ok(())
 }
 
-fn verify_file(path: &Path, manifest: &UpdateManifest) -> Result<(), String> {
-    verify_file_parts(path, &manifest.sha256, manifest.size)
+fn verify_asset(path: &Path, asset: &UpdateAsset) -> Result<(), String> {
+    verify_file_parts(path, &asset.sha256, asset.size)
 }
 
 pub fn verify_staged(manifest: &UpdateManifest) -> Result<PathBuf, String> {
-    let path = staged_path(&manifest.version);
-    verify_file(&path, manifest)?;
+    let kind = current_kind()
+        .ok_or_else(|| "Crafthost cannot tell which package type this install uses.".to_string())?;
+    let asset = manifest.asset_for(kind)?;
+    let path = staged_path_for_kind(kind, &manifest.version, &updates_dir())?;
+    verify_asset(&path, &asset)?;
     Ok(path)
 }
 
-/// Download into `dir`, verify the advertised size and SHA-256, and only then
-/// publish the final staged filename. Every error removes the temporary file.
-fn download_update_into(
-    manifest: &UpdateManifest,
-    dir: &Path,
+/// Verify the size and SHA-256, then publish the staged file with one atomic
+/// rename. A failed or cancelled download removes its own partial file.
+fn download_asset_to(
+    asset: &UpdateAsset,
+    version: &str,
+    staged: &Path,
+    kind: UpdateKind,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f32, &str),
 ) -> Result<PathBuf, String> {
-    validate_manifest(manifest)?;
+    let dir = staged
+        .parent()
+        .ok_or_else(|| "The update has no target folder.".to_string())?;
     fs::create_dir_all(dir)
-        .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
-    let staged = staged_path_for(dir, &manifest.version);
-    if verify_file(&staged, manifest).is_ok() {
-        cleanup_release_files(dir, &staged);
+        .map_err(|error| format!("Could not create {}: {error}", dir.display()))?;
+    if verify_asset(staged, asset).is_ok() {
         progress(1.0, "Using the already verified update");
-        return Ok(staged);
+        return Ok(staged.to_path_buf());
     }
     let part = dir.join(format!(
-        ".{}.{}.part",
-        safe_version(&manifest.version),
+        ".crafthost-{}.{}.part",
+        safe_version(version),
         std::process::id()
     ));
     let _ = fs::remove_file(&part);
-    let _ = fs::remove_file(&staged);
+    let _ = fs::remove_file(staged);
 
     let outcome = (|| {
         progress(0.01, "Downloading the Crafthost update…");
         minecraft::download_to_limited_cancellable(
-            &manifest.download_url,
+            &asset.download_url,
             &part,
             Some(MAX_DOWNLOAD_BYTES),
             cancel,
             &mut |fraction, note| progress(fraction.min(0.9), note),
         )
-        .map_err(|error| format!("could not download the update: {error}"))?;
+        .map_err(|error| format!("Could not download the update: {error}"))?;
         if cancel.load(Ordering::SeqCst) {
-            return Err("update download cancelled".to_string());
+            return Err("Update download cancelled.".to_string());
         }
         progress(0.94, "Checking the update SHA-256…");
-        verify_file(&part, manifest)?;
-        fs::rename(&part, &staged)
-            .map_err(|error| format!("could not stage the update: {error}"))?;
-        cleanup_release_files(dir, &staged);
+        verify_asset(&part, asset)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))
-                .map_err(|error| format!("could not make the staged update executable: {error}"))?;
+            fs::set_permissions(&part, fs::Permissions::from_mode(0o755))
+                .map_err(|error| format!("Could not make the update executable: {error}"))?;
+        }
+        fs::rename(&part, staged)
+            .map_err(|error| format!("Could not stage the update: {error}"))?;
+        if kind == UpdateKind::Windows {
+            cleanup_release_files(dir, staged);
         }
         progress(1.0, "Update verified and ready to install");
         Ok(())
@@ -443,10 +748,25 @@ fn download_update_into(
 
     if let Err(error) = outcome {
         let _ = fs::remove_file(&part);
-        let _ = fs::remove_file(&staged);
+        let _ = fs::remove_file(staged);
         return Err(error);
     }
-    Ok(staged)
+    Ok(staged.to_path_buf())
+}
+
+/// Test-facing download into a chosen folder.
+#[cfg(test)]
+fn download_update_into(
+    manifest: &UpdateManifest,
+    dir: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32, &str),
+) -> Result<PathBuf, String> {
+    validate_manifest(manifest)?;
+    let kind = current_kind().unwrap_or(UpdateKind::Windows);
+    let asset = manifest.asset_for(kind)?;
+    let staged = dir.join(package_name(kind, &manifest.version));
+    download_asset_to(&asset, &manifest.version, &staged, kind, cancel, progress)
 }
 
 /// Production entry point used by the background downloader.
@@ -455,7 +775,12 @@ pub fn download_update(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f32, &str),
 ) -> Result<PathBuf, String> {
-    download_update_into(manifest, &updates_dir(), cancel, progress)
+    validate_manifest(manifest)?;
+    let kind = current_kind()
+        .ok_or_else(|| "Crafthost cannot tell which Linux package to download.".to_string())?;
+    let asset = manifest.asset_for(kind)?;
+    let staged = staged_path_for_kind(kind, &manifest.version, &updates_dir())?;
+    download_asset_to(&asset, &manifest.version, &staged, kind, cancel, progress)
 }
 
 /// Start the staged executable in helper mode. It waits for this process to
@@ -470,12 +795,13 @@ pub fn launch_helper(
     size: u64,
     parent_pid: u32,
 ) -> Result<(), String> {
-    if !crate::platform::app_updates_supported() {
-        return Err(
-            "In-app update installation is not supported on Linux yet. Install a new Linux build \
-             from the download page."
-                .to_string(),
-        );
+    let kind = current_kind()
+        .ok_or_else(|| "Crafthost cannot tell which package type this install uses.".to_string())?;
+    if !kind.replaces_itself() {
+        return Err(format!(
+            "This {} uses the system installer and does not replace its own file.",
+            kind.package_label()
+        ));
     }
     parse_version(version)?;
     if !valid_sha256(sha256) || size == 0 || size > MAX_DOWNLOAD_BYTES {
@@ -504,6 +830,7 @@ pub fn launch_helper(
     Ok(())
 }
 
+#[cfg(windows)]
 fn backup_path(target: &Path) -> PathBuf {
     let name = target
         .file_name()
@@ -512,6 +839,7 @@ fn backup_path(target: &Path) -> PathBuf {
     target.with_file_name(format!("{name}.old"))
 }
 
+#[cfg(windows)]
 fn temporary_target_path(target: &Path) -> PathBuf {
     let name = target
         .file_name()
@@ -551,6 +879,65 @@ fn wait_for_parent(pid: u32, timeout: Duration) -> Result<(), String> {
             "could not wait for Crafthost to exit (wait code {wait})"
         ))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_parent(pid: u32, timeout: Duration) -> Result<(), String> {
+    if pid == 0 {
+        return Err("The update helper has no parent process id.".to_string());
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        // Signal 0 checks that the process exists without changing it.
+        let alive = unsafe { libc::kill(pid as i32, 0) } == 0;
+        if !alive {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err("Crafthost did not exit in time; the update was not installed.".to_string())
+}
+
+/// Swap the verified AppImage into the launch path with one atomic rename. The
+/// new file is already complete and executable, so the launch path never shows
+/// a partial file.
+#[cfg(target_os = "linux")]
+fn apply_appimage_helper(
+    target: &Path,
+    staged: &Path,
+    version: &str,
+    sha256: &str,
+    size: u64,
+    parent_pid: u32,
+) -> Result<(), String> {
+    parse_version(version)?;
+    if !valid_sha256(sha256) || size == 0 || size > MAX_DOWNLOAD_BYTES {
+        return Err("The update helper received an invalid update hash and size.".to_string());
+    }
+    if !target.is_file() {
+        return Err("The AppImage to replace does not exist.".to_string());
+    }
+    if !staged.is_file() {
+        return Err("The verified AppImage is missing.".to_string());
+    }
+    verify_file_parts(staged, sha256, size)?;
+    wait_for_parent(parent_pid, Duration::from_secs(30))?;
+    verify_file_parts(staged, sha256, size)?;
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(staged, fs::Permissions::from_mode(0o755))
+        .map_err(|error| format!("Could not make the new AppImage executable: {error}"))?;
+    fs::rename(staged, target).map_err(|error| {
+        format!("Could not replace the AppImage atomically: {error}. The old file was kept.")
+    })?;
+    Command::new(target)
+        .arg(UPDATED_FLAG)
+        .arg(version)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("The AppImage was installed but did not relaunch: {error}"))?;
+    Ok(())
 }
 
 /// Swap the verified sibling into the target path. Windows `ReplaceFileW`
@@ -695,24 +1082,6 @@ fn apply_update_helper(
 }
 
 /// Called from `main` before eframe starts. `args` excludes the program name.
-/// Linux has no Windows executable to replace, so the helper mode is refused
-/// with an explicit message instead of attempting a swap.
-#[cfg(not(windows))]
-pub fn run_helper_from_args<I>(args: I) -> Option<Result<(), String>>
-where
-    I: IntoIterator<Item = OsString>,
-{
-    let requested = args
-        .into_iter()
-        .any(|arg| arg == HELPER_FLAG || arg == UPDATED_FLAG);
-    requested.then(|| {
-        Err("In-app update installation is not supported on Linux yet. Install a new Linux build from the download page."
-            .to_string())
-    })
-}
-
-/// Called from `main` before eframe starts. `args` excludes the program name.
-#[cfg(windows)]
 pub fn run_helper_from_args<I>(args: I) -> Option<Result<(), String>>
 where
     I: IntoIterator<Item = OsString>,
@@ -733,7 +1102,12 @@ where
     let sha256 = args[4].to_string_lossy().into_owned();
     let size = args[5].to_string_lossy().parse::<u64>().unwrap_or(0);
     let parent_pid = args[6].to_string_lossy().parse::<u32>().unwrap_or(0);
+    #[cfg(windows)]
     let result = apply_update_helper(&target, &staged, &version, &sha256, size, parent_pid);
+    #[cfg(target_os = "linux")]
+    let result = apply_appimage_helper(&target, &staged, &version, &sha256, size, parent_pid);
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let result: Result<(), String> = Err("Updates are not supported on this system.".to_string());
     if let Err(error) = &result {
         if let Some(parent) = helper_error_path().parent() {
             let _ = fs::create_dir_all(parent);
@@ -741,6 +1115,20 @@ where
         let _ = fs::write(helper_error_path(), error);
     }
     Some(result)
+}
+
+/// Remove the relaunch flag and its version from an argument list, so the new
+/// process opens the desktop app instead of treating it as a CLI command.
+pub fn strip_updated_args(args: &mut Vec<OsString>) -> Option<String> {
+    let index = args
+        .iter()
+        .position(|arg| arg.to_str() == Some(UPDATED_FLAG))?;
+    let version = args.get(index + 1)?.to_string_lossy().into_owned();
+    if parse_version(&version).is_err() {
+        return None;
+    }
+    args.drain(index..=index + 1);
+    Some(version)
 }
 
 /// The relaunched app announces the version that the helper installed.
@@ -793,13 +1181,160 @@ mod tests {
     }
 
     fn manifest(version: &str, url: String, bytes: &[u8]) -> UpdateManifest {
+        let asset = UpdateAsset {
+            download_url: url.clone(),
+            sha256: minecraft::sha256_hex(bytes),
+            size: bytes.len() as u64,
+        };
         UpdateManifest {
             version: version.to_string(),
             download_url: url,
-            sha256: minecraft::sha256_hex(bytes),
-            size: bytes.len() as u64,
+            sha256: asset.sha256.clone(),
+            size: asset.size,
             notes: String::new(),
+            linux: LinuxAssets {
+                appimage: Some(asset.clone()),
+                deb: Some(asset.clone()),
+                rpm: Some(asset),
+            },
         }
+    }
+
+    fn selected_asset_mut(manifest: &mut UpdateManifest) -> Option<&mut UpdateAsset> {
+        match current_kind()? {
+            UpdateKind::Windows => None,
+            UpdateKind::AppImage => manifest.linux.appimage.as_mut(),
+            UpdateKind::Deb => manifest.linux.deb.as_mut(),
+            UpdateKind::Rpm => manifest.linux.rpm.as_mut(),
+        }
+    }
+
+    fn set_selected_hash(manifest: &mut UpdateManifest, hash: &str) {
+        if let Some(asset) = selected_asset_mut(manifest) {
+            asset.sha256 = hash.to_string();
+        } else {
+            manifest.sha256 = hash.to_string();
+        }
+    }
+
+    fn bump_selected_size(manifest: &mut UpdateManifest) {
+        if let Some(asset) = selected_asset_mut(manifest) {
+            asset.size += 1;
+        } else {
+            manifest.size += 1;
+        }
+    }
+
+    #[test]
+    fn the_linux_package_type_is_detected_from_the_install_environment() {
+        let appimage = Path::new("/home/alex/Apps/Crafthost.AppImage");
+        assert_eq!(
+            linux_kind(Some(appimage), "ID=ubuntu\nID_LIKE=debian\n", true),
+            Some(UpdateKind::AppImage)
+        );
+        assert_eq!(
+            linux_kind(None, "ID=ubuntu\nID_LIKE=debian\n", true),
+            Some(UpdateKind::Deb)
+        );
+        assert_eq!(
+            linux_kind(None, "ID=fedora\nID_LIKE=\"rhel centos\"\n", false),
+            Some(UpdateKind::Rpm)
+        );
+        assert_eq!(
+            linux_kind(
+                None,
+                "ID=\"opensuse-tumbleweed\"\nID_LIKE=\"suse opensuse\"\n",
+                false
+            ),
+            Some(UpdateKind::Rpm)
+        );
+        assert_eq!(linux_kind(None, "ID=arch\n", false), None);
+    }
+
+    #[test]
+    fn the_feed_selects_the_package_for_each_install_type() {
+        let hash = "a".repeat(64);
+        let text = format!(
+            r#"{{
+                "version": "9.9.9",
+                "download_url": "https://example.com/crafthost-9.9.9-windows-x64.exe",
+                "sha256": "{hash}",
+                "size": 10,
+                "linux": {{
+                    "appimage": {{"download_url": "https://example.com/Crafthost-9.9.9-x86_64.AppImage", "sha256": "{hash}", "size": 20}},
+                    "deb": {{"download_url": "https://example.com/crafthost_9.9.9_amd64.deb", "sha256": "{hash}", "size": 30}},
+                    "rpm": {{"download_url": "https://example.com/crafthost-9.9.9-1.x86_64.rpm", "sha256": "{hash}", "size": 40}}
+                }}
+            }}"#
+        );
+        let manifest: UpdateManifest = serde_json::from_str(&text).unwrap();
+        assert!(manifest
+            .asset_for(UpdateKind::Windows)
+            .unwrap()
+            .download_url
+            .ends_with(".exe"));
+        assert!(manifest
+            .asset_for(UpdateKind::AppImage)
+            .unwrap()
+            .download_url
+            .ends_with(".AppImage"));
+        assert!(manifest.asset_for(UpdateKind::Deb).unwrap().size == 30);
+        assert!(manifest.asset_for(UpdateKind::Rpm).unwrap().size == 40);
+        let mut missing = manifest;
+        missing.linux.deb = None;
+        assert!(missing.asset_for(UpdateKind::Deb).is_err());
+    }
+
+    #[test]
+    fn each_install_type_has_its_release_package_name() {
+        assert_eq!(
+            package_name(UpdateKind::AppImage, "9.9.9"),
+            "Crafthost-9.9.9-x86_64.AppImage"
+        );
+        assert_eq!(
+            package_name(UpdateKind::Deb, "9.9.9"),
+            "crafthost_9.9.9_amd64.deb"
+        );
+        assert_eq!(
+            package_name(UpdateKind::Rpm, "9.9.9"),
+            "crafthost-9.9.9-1.x86_64.rpm"
+        );
+    }
+
+    #[test]
+    fn package_install_commands_are_exact_and_copyable() {
+        let path = Path::new("/home/alex/Downloads/crafthost_9.9.9_amd64.deb");
+        assert_eq!(
+            install_command_for(UpdateKind::Deb, path, "ID=ubuntu\n").as_deref(),
+            Some("sudo apt install '/home/alex/Downloads/crafthost_9.9.9_amd64.deb'")
+        );
+        assert_eq!(
+            install_command_for(UpdateKind::Rpm, path, "ID=fedora\n").as_deref(),
+            Some("sudo dnf install --nogpgcheck '/home/alex/Downloads/crafthost_9.9.9_amd64.deb'")
+        );
+        assert_eq!(
+            install_command_for(UpdateKind::Rpm, path, "ID=\"opensuse-tumbleweed\"\n").as_deref(),
+            Some(
+                "sudo zypper install --allow-unsigned-rpm '/home/alex/Downloads/crafthost_9.9.9_amd64.deb'"
+            )
+        );
+        assert_eq!(
+            install_command_for(UpdateKind::AppImage, path, "ID=ubuntu\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_relaunch_flag_is_removed_before_cli_dispatch() {
+        let mut args = vec![
+            OsString::from(UPDATED_FLAG),
+            OsString::from("9.9.9"),
+            OsString::from("--help"),
+        ];
+        assert_eq!(strip_updated_args(&mut args), Some("9.9.9".to_string()));
+        assert_eq!(args, [OsString::from("--help")]);
+        let mut ordinary = vec![OsString::from("list")];
+        assert_eq!(strip_updated_args(&mut ordinary), None);
     }
 
     #[test]
@@ -909,7 +1444,7 @@ mod tests {
 
         let (bad_url, bad_server) = serve(bytes.to_vec(), "application/octet-stream");
         let mut bad = manifest("9.9.9", bad_url, bytes);
-        bad.sha256 = "0".repeat(64);
+        set_selected_hash(&mut bad, &"0".repeat(64));
         let error = download_update_into(&bad, &dir, &cancel, &mut |_, _| {}).unwrap_err();
         assert!(error.contains("SHA-256 mismatch"), "{error}");
         assert!(!staged.exists(), "a rejected update must not remain staged");
@@ -930,7 +1465,7 @@ mod tests {
         let bytes = b"short";
         let (url, server) = serve(bytes.to_vec(), "application/octet-stream");
         let mut bad = manifest("9.9.9", url, bytes);
-        bad.size += 1;
+        bump_selected_size(&mut bad);
         let cancel = AtomicBool::new(false);
         let error = download_update_into(&bad, &dir, &cancel, &mut |_, _| {}).unwrap_err();
         assert!(error.contains("manifest says"), "{error}");
@@ -993,15 +1528,7 @@ mod tests {
     fn helper_mode_is_not_triggered_by_an_ordinary_launch() {
         assert!(run_helper_from_args(std::iter::empty()).is_none());
         assert!(run_helper_from_args([OsString::from("--not-the-helper")]).is_none());
-        #[cfg(windows)]
         assert!(run_helper_from_args([OsString::from(HELPER_FLAG)]).is_some());
-        #[cfg(not(windows))]
-        assert!(
-            run_helper_from_args([OsString::from(HELPER_FLAG)])
-                .expect("the helper flag is recognised")
-                .is_err(),
-            "Linux must refuse the Windows executable swap explicitly"
-        );
     }
 
     #[cfg(windows)]
