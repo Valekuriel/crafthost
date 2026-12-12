@@ -13,6 +13,7 @@ use crate::catalog;
 use crate::client_provision;
 use crate::files::{self, FilesState};
 use crate::firewall;
+use crate::installed;
 use crate::java_cleanup;
 use crate::java_runtime;
 use crate::join;
@@ -417,6 +418,9 @@ pub enum JoinSource {
     Crafthost,
     Custom,
     Launcher,
+    /// A launcher found on this computer (Lunar, NoRisk, OneClient, …). Its
+    /// own executable owns the account and the Minecraft version.
+    Installed,
 }
 
 #[derive(Debug)]
@@ -483,6 +487,16 @@ pub struct JoinForm {
     pub open: bool,
     pub server: Option<String>,
     pub detection: join::Detection,
+    /// Launchers found on this computer. Loaded from the cache at startup, then
+    /// refreshed on a background thread when Test join opens.
+    pub installed: Vec<installed::InstalledClient>,
+    pub installed_scan: Async<Vec<installed::InstalledClient>>,
+    pub installed_error: Option<String>,
+    pub selected_installed: Option<String>,
+    /// A link launch has no child handle. This short-lived marker still makes a
+    /// second click say that the client was just started.
+    pub installed_launch: Option<(String, f64)>,
+    pub installed_icons: crate::icons::IconCache,
     pub selected_client: usize,
     pub selected_instance: String,
     /// Which client Test join uses. `Launcher` keeps the existing Prism/MultiMC
@@ -515,6 +529,12 @@ impl Default for JoinForm {
             open: false,
             server: None,
             detection: join::Detection::default(),
+            installed: Vec::new(),
+            installed_scan: Async::new(),
+            installed_error: None,
+            selected_installed: None,
+            installed_launch: None,
+            installed_icons: crate::icons::IconCache::default(),
             selected_client: 0,
             selected_instance: String::new(),
             source: JoinSource::Crafthost,
@@ -1211,6 +1231,9 @@ pub struct App {
     pub multiworld: MultiworldForm,
     pub multiworld_server: Option<String>,
     pub join: JoinForm,
+    /// Production turns this on; headless tests keep it off so opening Test
+    /// join never scans the test computer's real Program Files and registry.
+    pub installed_scan_enabled: bool,
     /// Versions Test join can provision for the current server software. The
     /// keys are server flavors, so switching servers never shows another
     /// loader's catalog.
@@ -1317,6 +1340,10 @@ impl App {
         let servers = app.cfg.servers.clone();
         app.java
             .spawn(move || Ok(java_runtime::scan_available(&servers)));
+        // Find installed clients at startup. The cached list is already on
+        // screen; this refresh runs in the background and never blocks a frame.
+        app.installed_scan_enabled = true;
+        app.start_installed_scan();
         app
     }
 
@@ -1329,6 +1356,7 @@ impl App {
         // The schedule owner normalizes timers loaded from disk and persists
         // any cleared state, so the load path shares the exact rule used by
         // automatic-backup and restart advancement.
+        let installed_cache = installed::load_cache();
         schedule::normalize_config(&mut cfg, now);
 
         let mut app = Self {
@@ -1421,7 +1449,11 @@ impl App {
             show_multiworld: false,
             multiworld: MultiworldForm::default(),
             multiworld_server: None,
-            join: JoinForm::default(),
+            join: JoinForm {
+                installed: installed_cache,
+                ..JoinForm::default()
+            },
+            installed_scan_enabled: false,
             join_versions: Async::new(),
             join_versions_key: None,
             join_versions_request: None,
@@ -4716,6 +4748,87 @@ impl App {
         self.cancel_join_provision();
     }
 
+    /// Starts a background refresh of the installed clients. The cached list
+    /// stays visible while the registry and folders are scanned.
+    pub fn start_installed_scan(&mut self) {
+        if !self.installed_scan_enabled || self.join.installed_scan.running() {
+            return;
+        }
+        self.join
+            .installed_scan
+            .spawn(|| Ok(installed::scan_system()));
+        self.ctx.request_repaint();
+    }
+
+    pub fn installed_client_enabled(&self, key: &str) -> bool {
+        !self
+            .cfg
+            .join_disabled_clients
+            .iter()
+            .any(|disabled| disabled == key)
+    }
+
+    /// Takes the background scan result, keeps the selection when that client
+    /// is still installed, and persists the list so the next start is instant.
+    fn poll_installed_clients(&mut self) {
+        let Some(result) = self.join.installed_scan.take() else {
+            return;
+        };
+        match result {
+            Ok(clients) => {
+                installed::save_cache(&clients);
+                let previous = self.join.selected_installed.clone();
+                self.join.installed = clients;
+                self.join.installed_error = None;
+                let keep = previous.as_deref().is_some_and(|key| {
+                    self.join.installed.iter().any(|client| client.key() == key)
+                });
+                if !keep {
+                    self.join.selected_installed = self
+                        .join
+                        .installed
+                        .iter()
+                        .find(|client| self.installed_client_enabled(client.key()))
+                        .or_else(|| self.join.installed.first())
+                        .map(|client| client.key().to_string());
+                }
+                if self.join.installed.is_empty() && self.join.source == JoinSource::Installed {
+                    self.join.source = JoinSource::Crafthost;
+                }
+                self.ctx.request_repaint();
+            }
+            Err(error) => {
+                // Keep the cached list. A failed refresh must not remove a
+                // client that is still installed.
+                self.join.installed_error = Some(error);
+            }
+        }
+    }
+
+    /// Turns one detected client off or on in Test join. Like every other
+    /// launcher setting this is saved at once, not with a separate Apply.
+    pub fn set_installed_client_enabled(&mut self, key: &str, enabled: bool) {
+        let key = key.to_string();
+        let before = self.cfg.join_disabled_clients.len();
+        if enabled {
+            self.cfg
+                .join_disabled_clients
+                .retain(|disabled| disabled != &key);
+        } else if !self.cfg.join_disabled_clients.contains(&key) {
+            self.cfg.join_disabled_clients.push(key.clone());
+        }
+        if before != self.cfg.join_disabled_clients.len() {
+            self.cfg.save();
+        }
+        if !enabled
+            && self.join.source == JoinSource::Installed
+            && self.join.selected_installed.as_deref() == Some(key.as_str())
+        {
+            self.join.source = JoinSource::Crafthost;
+            self.join.error = None;
+        }
+    }
+
     /// Opens the Test join tab and detects Prism/MultiMC afresh, so installing
     /// a launcher while Crafthost is open does not require a restart. A switch
     /// to another server clears the previous launch, but reopening the same tab
@@ -4724,6 +4837,7 @@ impl App {
         let Some(cfg) = self.cfg.find(id).cloned() else {
             return;
         };
+        self.start_installed_scan();
         // The tab belongs to the selected server, so opening it for another
         // server also switches the view instead of fighting the tab next frame.
         self.selected = Some(id.to_string());
@@ -5024,8 +5138,29 @@ impl App {
             );
             return false;
         }
+        // The other sources have no child handle, so a discovered launcher is
+        // the only way to see a client that is already open. Refuse them too:
+        // Start must never put two Minecraft clients on this computer.
+        if self.join.source != JoinSource::Installed {
+            if let Some(running) = self
+                .join
+                .installed
+                .iter()
+                .find(|client| installed::is_running(client))
+            {
+                self.join.error = Some(format!(
+                    "{} is already running. Close it before starting another client.",
+                    running.name
+                ));
+                return false;
+            }
+        }
         let address = self.join_address(id);
         match self.join.source {
+            JoinSource::Installed => {
+                self.launch_installed_client(id);
+                false
+            }
             JoinSource::Launcher => {
                 let Some(address) = address else {
                     self.join.error = Some("This server has no usable port.".to_string());
@@ -5040,6 +5175,127 @@ impl App {
             JoinSource::Crafthost => {
                 self.start_or_launch_provisioned(id);
                 false
+            }
+        }
+    }
+
+    /// Opens or starts the selected discovered client. A client that does not
+    /// document a server flag is opened only; the address is copied so the
+    /// owner can paste it without guessing that an ignored argument worked.
+    fn launch_installed_client(&mut self, id: &str) {
+        let Some(address) = self.join_address(id) else {
+            self.join.error = Some("This server has no usable port.".to_string());
+            return;
+        };
+        let Some(client) = self
+            .join
+            .installed
+            .iter()
+            .find(|client| Some(client.key()) == self.join.selected_installed.as_deref())
+            .cloned()
+        else {
+            self.join.error = Some(
+                "Choose an installed client, or refresh the list if it was uninstalled."
+                    .to_string(),
+            );
+            return;
+        };
+        if !self.installed_client_enabled(client.key()) {
+            self.join.error = Some(format!(
+                "{} is switched off. Switch it on in the client list first.",
+                client.name
+            ));
+            return;
+        }
+        let running: Vec<installed::InstalledClient> = self
+            .join
+            .installed
+            .iter()
+            .filter(|candidate| installed::is_running(candidate))
+            .cloned()
+            .collect();
+        if let Err(error) = installed::ensure_can_start(&client, &running) {
+            self.join.error = Some(error.clone());
+            self.toast(error, true);
+            return;
+        }
+        if let Some((key, at)) = &self.join.installed_launch {
+            if key == client.key() && self.now - at < 30.0 {
+                self.join.error = Some(format!(
+                    "{} was just started. Give it time to open before starting it again.",
+                    client.name
+                ));
+                return;
+            }
+        }
+        match client.launch_target(&address) {
+            installed::LaunchTarget::Link { url, label } => match join::open_url(&url) {
+                Ok(()) => {
+                    self.join.pending = false;
+                    self.join.error = None;
+                    self.join.installed_launch = Some((client.key().to_string(), self.now));
+                    self.join.launched = Some(format!(
+                        "Opened {label} with a direct join for {address}. The client signs in with its own account and version."
+                    ));
+                    self.toast(format!("Opening {label} and joining {address}…"), false);
+                }
+                Err(error) => {
+                    self.join.error = Some(error.clone());
+                    self.toast(error, true);
+                }
+            },
+            installed::LaunchTarget::Command(plan) => {
+                let open_only = client.join_mode == installed::JoinMode::OpenOnly;
+                if open_only {
+                    self.ctx.copy_text(address.clone());
+                }
+                let dir = crate::model::data_dir()
+                    .join("test-clients")
+                    .join("installed")
+                    .join(client.key());
+                if let Err(error) = fs::create_dir_all(&dir) {
+                    self.join.error = Some(format!("could not create {}: {error}", dir.display()));
+                    return;
+                }
+                match (self.join_child_opener)(&plan, &dir) {
+                    Ok((child, log)) => {
+                        self.join.pending = false;
+                        self.join.error = None;
+                        self.join.installed_launch = None;
+                        self.join.client = Some(TestClient {
+                            child,
+                            log,
+                            label: plan.label.clone(),
+                            // The stored version is the launcher version, not
+                            // Minecraft's. Keep it out of the Minecraft-version
+                            // wording in exit errors.
+                            version: String::new(),
+                        });
+                        if open_only {
+                            self.join.launched = Some(format!(
+                                "Opened {} and copied {address}. Paste it in Multiplayer → Direct Connection; this client has no documented server-launch flag.",
+                                client.name
+                            ));
+                            self.toast(
+                                "Client opened and address copied. Paste it in Multiplayer.",
+                                false,
+                            );
+                        } else {
+                            self.join.launched = Some(format!(
+                                "Started {} for {address}. The client signs in with its own account and version.",
+                                client.name
+                            ));
+                            self.toast(
+                                format!("Opening {} and joining {address}…", client.name),
+                                false,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        self.join.error = Some(error.clone());
+                        self.toast(error, true);
+                    }
+                }
             }
         }
     }
@@ -8328,6 +8584,12 @@ impl App {
         self.maybe_fetch_startup_notes();
         self.poll_feedback();
         self.poll_join_versions();
+        self.poll_installed_clients();
+        if self.join.installed_scan.running() {
+            // A background scan has no event handle. Keep frames coming until
+            // its result is taken, without blocking or spinning every frame.
+            self.ctx.request_repaint_after(Duration::from_millis(250));
+        }
         self.poll_join_job();
         self.poll_test_client();
         if !self.schedule_clock_fixed {

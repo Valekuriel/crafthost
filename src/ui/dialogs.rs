@@ -546,6 +546,13 @@ impl App {
             .is_none_or(|client| client.instances.is_empty());
         let mut client_changed = false;
         let official = self.join.detection.official.clone();
+        let installed = self.join.installed.clone();
+        let installed_error = self.join.installed_error.clone();
+        let installed_scanning = self.join.installed_scan.running();
+        let mut disabled_keys = self.cfg.join_disabled_clients.clone();
+        let mut selected_installed = self.join.selected_installed.clone();
+        let mut installed_toggle: Option<(String, bool)> = None;
+        let mut refresh_clients = false;
         let pending = self.join.pending;
         let error = self.join.error.clone();
         let check = self.join.check.result().cloned();
@@ -1192,17 +1199,25 @@ impl App {
                         JoinSource::Crafthost => "Crafthost test client",
                         JoinSource::Custom => "your client",
                         JoinSource::Launcher => "Prism / MultiMC",
+                        JoinSource::Installed => "installed client",
                     }
                     .to_string(),
                     |ui| {
                     // The card now sits in one column, so the pickers take the
                     // measured body width instead of a fixed slice.
                     let combo_width = join_picker_width(ui, "Minecraft version");
+                    let selected_installed_label = selected_installed
+                        .as_deref()
+                        .and_then(|key| installed.iter().find(|client| client.key() == key))
+                        .map(|client| format!("Detected · {}", client.name));
                     let source_label = match source {
                         JoinSource::Crafthost => "Crafthost test client · offline, no account".to_string(),
                         JoinSource::Custom if custom_set => "Your configured client".to_string(),
                         JoinSource::Custom => "Your client · not configured".to_string(),
                         JoinSource::Launcher => "Prism Launcher / MultiMC".to_string(),
+                        JoinSource::Installed => selected_installed_label
+                            .clone()
+                            .unwrap_or_else(|| "Detected client · none selected".to_string()),
                     };
                     ui.add_enabled_ui(!job_running, |ui| {
                         theme::combo_box(ui, egui::ComboBox::from_label("Client")
@@ -1240,8 +1255,124 @@ impl App {
                                 {
                                     source = JoinSource::Launcher;
                                 }
+                                if !installed.is_empty()
+                                    && ui
+                                        .selectable_label(
+                                            source == JoinSource::Installed,
+                                            selected_installed_label
+                                                .clone()
+                                                .unwrap_or_else(|| "Detected client".to_string()),
+                                        )
+                                        .clicked()
+                                {
+                                    source = JoinSource::Installed;
+                                    if selected_installed.is_none() {
+                                        selected_installed = installed
+                                            .iter()
+                                            .find(|client| {
+                                                !disabled_keys
+                                                    .iter()
+                                                    .any(|key| key == client.key())
+                                            })
+                                            .map(|client| client.key().to_string());
+                                    }
+                                }
                             });
                     });
+
+                    // The detected clients are a plain list, not a second layer
+                    // of cards. Selecting a row uses it for Start; the checkbox
+                    // is the one-click off switch and is saved at once. With no
+                    // detected client and no scan in flight, the section is
+                    // omitted so the existing card layout stays unchanged.
+                    if !installed.is_empty() || installed_scanning || installed_error.is_some() {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Installed clients").size(12.0).strong());
+                        if installed_scanning {
+                            ui.spinner();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::ghost_button(ui, "Refresh").clicked() {
+                                refresh_clients = true;
+                            }
+                        });
+                    });
+                    if installed.is_empty() {
+                        if installed_scanning {
+                            ui.label(
+                                RichText::new("Looking for Lunar, Dawn, OneClient, NoRisk and Badlion…")
+                                    .size(10.5)
+                                    .color(theme::MUTED),
+                            );
+                        } else if let Some(error) = &installed_error {
+                            ui.label(
+                                RichText::new(format!("Could not scan installed clients: {error}"))
+                                    .size(10.5)
+                                    .color(theme::RED),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("No supported client launcher was found.")
+                                    .size(10.5)
+                                    .color(theme::MUTED),
+                            );
+                        }
+                    } else {
+                        for candidate in &installed {
+                            let key = candidate.key();
+                            let mut enabled = !disabled_keys.iter().any(|disabled| disabled == key);
+                            let selected =
+                                source == JoinSource::Installed
+                                    && selected_installed.as_deref() == Some(key);
+                            ui.horizontal(|ui| {
+                                if let Some(icon) = candidate.icon.as_deref().and_then(|path| {
+                                    self.join.installed_icons.local_texture(&ctx, path)
+                                }) {
+                                    ui.add(
+                                        egui::Image::new(&icon)
+                                            .fit_to_exact_size(egui::vec2(16.0, 16.0)),
+                                    );
+                                }
+                                let name = RichText::new(&candidate.name).size(12.5).color(
+                                    if enabled { theme::TEXT } else { theme::MUTED },
+                                );
+                                let response = ui.selectable_label(selected, name);
+                                if response.clicked() && enabled {
+                                    source = JoinSource::Installed;
+                                    selected_installed = Some(key.to_string());
+                                }
+                                response.on_hover_text(candidate.program.display().to_string());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.checkbox(&mut enabled, "Use").changed() {
+                                            installed_toggle = Some((key.to_string(), enabled));
+                                            if enabled {
+                                                disabled_keys.retain(|disabled| disabled != key);
+                                            } else {
+                                                disabled_keys.push(key.to_string());
+                                                if selected {
+                                                    source = JoinSource::Crafthost;
+                                                }
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                            ui.label(
+                                RichText::new(if enabled {
+                                    candidate.detail()
+                                } else {
+                                    "switched off".to_string()
+                                })
+                                .size(10.0)
+                                .color(if enabled { theme::MUTED } else { theme::AMBER }),
+                            );
+                            ui.add_space(2.0);
+                        }
+                    }
+                    }
 
                     if source == JoinSource::Crafthost {
                         ui.add_space(4.0);
@@ -1430,6 +1561,47 @@ impl App {
                                         .size(9.8)
                                         .color(theme::MUTED),
                                     );
+                        }
+                    } else if source == JoinSource::Installed {
+                        ui.add_space(4.0);
+                        let candidate = selected_installed
+                            .as_deref()
+                            .and_then(|key| installed.iter().find(|client| client.key() == key));
+                        if let Some(candidate) = candidate {
+                            ui.label(
+                                RichText::new(candidate.program.display().to_string())
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(theme::TEXT),
+                            );
+                            let note = match (candidate.kind, candidate.join_mode) {
+                                (crate::installed::ClientKind::NoRisk, crate::installed::JoinMode::Direct) => {
+                                    "NoRisk's own CLI launches the current profile with --server <address>. The client signs in with its account and Minecraft version."
+                                }
+                                (crate::installed::ClientKind::Lunar, crate::installed::JoinMode::Direct) => {
+                                    "Uses Lunar's official lunarclient://play link with the server address and port. The client chooses its signed-in account and version."
+                                }
+                                (_, crate::installed::JoinMode::Direct) => {
+                                    "Starts this client directly with the server address. The client owns the account and version."
+                                }
+                                (_, crate::installed::JoinMode::OpenOnly) => {
+                                    "This launcher has no documented server-launch flag here. Start opens it and copies the address; paste it in Multiplayer → Direct Connection."
+                                }
+                            };
+                            ui.label(RichText::new(note).size(10.0).color(theme::MUTED));
+                            if !self.installed_client_enabled(candidate.key()) {
+                                ui.label(
+                                    RichText::new("This client is switched off above.")
+                                        .size(10.0)
+                                        .color(theme::AMBER),
+                                );
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("Choose one of the installed clients above.")
+                                    .size(11.0)
+                                    .color(theme::AMBER),
+                            );
                         }
                     }
 
@@ -1639,6 +1811,14 @@ impl App {
                     }
 
                     let action_client = clients.get(selected_client);
+                    let action_installed = installed
+                        .iter()
+                        .find(|client| Some(client.key()) == selected_installed.as_deref());
+                    let action_installed_enabled = action_installed.is_some_and(|client| {
+                        !disabled_keys
+                            .iter()
+                            .any(|disabled| disabled == client.key())
+                    });
                     let can_launch = join_can_launch(
                         pending,
                         job_running,
@@ -1653,6 +1833,8 @@ impl App {
                         &client_root,
                         custom_set,
                         online_mode,
+                        action_installed,
+                        action_installed_enabled,
                     );
                     JoinLaunchState {
                         status,
@@ -1670,11 +1852,19 @@ impl App {
 
         let version_changed = self.join.version != version;
         let source_changed = self.join.source != source;
+        let installed_changed = self.join.selected_installed != selected_installed;
         self.join.selected_client = selected_client;
         self.join.selected_instance = selected_instance;
+        self.join.selected_installed = selected_installed;
         self.join.source = source;
         self.join.version = version;
-        if version_changed || source_changed {
+        if let Some((key, enabled)) = installed_toggle {
+            self.set_installed_client_enabled(&key, enabled);
+        }
+        if refresh_clients {
+            self.start_installed_scan();
+        }
+        if version_changed || source_changed || installed_changed {
             self.join.error = None;
             self.join.job.error = None;
             self.join.launched = None;
@@ -4287,6 +4477,8 @@ fn join_can_launch(
     client_root: &Path,
     custom_set: bool,
     online_mode: bool,
+    installed_client: Option<&crate::installed::InstalledClient>,
+    installed_enabled: bool,
 ) -> bool {
     if pending || job_running || client_running || !address_available {
         return false;
@@ -4308,6 +4500,7 @@ fn join_can_launch(
                 .iter()
                 .any(|instance| instance.id == selected_instance)
         }),
+        JoinSource::Installed => installed_client.is_some() && installed_enabled,
     }
 }
 

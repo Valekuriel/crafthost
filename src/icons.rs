@@ -78,6 +78,38 @@ impl IconCache {
     }
 }
 
+impl IconCache {
+    /// Loads an icon that ships with an installed client. The file is local
+    /// and small, so it is decoded once on the UI thread and cached like a
+    /// remote icon. Unsupported formats show no icon rather than a guess.
+    pub fn local_texture(
+        &mut self,
+        ctx: &egui::Context,
+        path: &std::path::Path,
+    ) -> Option<egui::TextureHandle> {
+        let key = format!("file:{}", path.display());
+        if let Some(entry) = self.entries.get(&key) {
+            return match entry {
+                Entry::Ready(texture) => Some(texture.clone()),
+                Entry::Failed | Entry::Loading(_) => None,
+            };
+        }
+        let texture = std::fs::read(path)
+            .ok()
+            .and_then(|bytes| decode(ctx, &bytes));
+        match texture {
+            Some(texture) => {
+                self.entries.insert(key, Entry::Ready(texture.clone()));
+                Some(texture)
+            }
+            None => {
+                self.entries.insert(key, Entry::Failed);
+                None
+            }
+        }
+    }
+}
+
 fn spawn_download(url: &str) -> IconBytes {
     let slot: IconBytes = Arc::new(Mutex::new(None));
     let worker = slot.clone();

@@ -251,6 +251,9 @@ pub struct AppConfig {
     /// Arguments for `join_client_path`. Supports `{server}`, `{port}`,
     /// `{address}`, `{version}` and `{player}`.
     pub join_client_args: String,
+    /// Detected clients the owner switched off. Keys are stable client names
+    /// (`lunar`, `norisk`), so moving a launcher folder does not turn it back on.
+    pub join_disabled_clients: Vec<String>,
     /// Optional CurseForge API key entered by the owner. Empty by default and
     /// never shipped. It is stored only in this local config file and is sent
     /// only to the CurseForge API.
