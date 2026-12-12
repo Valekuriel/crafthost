@@ -3752,7 +3752,7 @@ fn tabs_render_and_console_sends_commands() {
     assert_inside(
         "settings",
         "setup card",
-        bounds(&harness, "Migrate version"),
+        bounds(&harness, "Switch software"),
         screen(),
     );
     assert_inside(
@@ -8193,7 +8193,7 @@ fn setup_dialogs_fit_the_minimum_window() {
     app.open_migration("setup-min");
     let mut harness = harness_sized(app, egui::vec2(MIN.0, MIN.1));
 
-    for label in ["Migrate server", "Migrate now", "Cancel"] {
+    for label in ["Switch server software", "Switch server", "Cancel"] {
         assert_inside(
             "migration dialog at minimum size",
             label,
@@ -8729,6 +8729,7 @@ fn delete_server_removes_files_backups_tunnel_jobs_and_config() {
             version: "1.21.4".to_string(),
             software: "Paper".to_string(),
             jar: "server.jar".to_string(),
+            report: Default::default(),
         },
     ));
     // A background worker must finish before hard delete may touch its
@@ -8892,6 +8893,7 @@ fn delete_cancels_and_awaits_real_folder_workers() {
             version: "1.21.4".to_string(),
             software: "Paper".to_string(),
             jar: "server.jar".to_string(),
+            report: Default::default(),
         },
     );
     blocking_job.worker = Some(blocking_worker);
@@ -12780,7 +12782,7 @@ fn preset_dialog_applies_gameplay_and_keeps_identity() {
     app.tab = Tab::Settings;
     let mut harness = harness(app);
     assert!(
-        harness.query_by_label("Migrate version").is_some(),
+        harness.query_by_label("Switch software").is_some(),
         "the Setup card is visible at the top of Settings"
     );
     harness.get_by_label("Server presets").click();
@@ -12893,7 +12895,7 @@ fn migration_dialog_offers_a_target_and_poll_updates_the_config() {
     assert_eq!(app.migration.target_version, "1.21.5");
     assert_eq!(
         app.migration.software,
-        crafthost::migration::Software::Vanilla
+        crafthost::migration::Software::Forge
     );
 
     // A finished migration is committed through poll_jobs, exactly like a real
@@ -12906,6 +12908,7 @@ fn migration_dialog_offers_a_target_and_poll_updates_the_config() {
             version: "1.21.5".to_string(),
             software: "Paper".to_string(),
             jar: "server.jar".to_string(),
+            report: Default::default(),
         },
     );
     job.progress.lock().unwrap().message =
@@ -12914,9 +12917,9 @@ fn migration_dialog_offers_a_target_and_poll_updates_the_config() {
     app.jobs.push(job);
     let mut harness = harness(app);
 
-    assert!(harness.query_by_label("Migrate server").is_some());
+    assert!(harness.query_by_label("Switch server software").is_some());
     assert!(harness.query_by_label("Target Minecraft version").is_some());
-    assert!(harness.query_by_label("Migrate now").is_some());
+    assert!(harness.query_by_label("Switch server").is_some());
     wait_until(&mut harness, Duration::from_secs(3), |h| {
         h.state().jobs.is_empty()
     });
@@ -12937,9 +12940,125 @@ fn migration_dialog_offers_a_target_and_poll_updates_the_config() {
             .state()
             .toasts
             .iter()
-            .any(|toast| toast.text.contains("Migrated to Minecraft 1.21.5")),
+            .any(|toast| toast.text.contains("Switched to Minecraft 1.21.5")),
         "migration completion should name the new version"
     );
+}
+
+#[test]
+fn switch_dialog_and_saved_report_are_readable() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("switch-ui");
+    fs::create_dir_all(dir.join("plugins")).unwrap();
+    fs::write(dir.join("plugins/ExamplePlugin.jar"), b"plugin").unwrap();
+    let mut cfg = server_config("switch-ui", "Switch UI", &dir);
+    cfg.software = "Paper".to_string();
+    cfg.version = "1.21.4".to_string();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.releases = vec!["1.21.4".to_string(), "1.21.5".to_string()];
+    app.open_migration("switch-ui");
+    assert_eq!(
+        app.migration.software,
+        crafthost::migration::Software::Paper
+    );
+    assert_eq!(crafthost::migration::Software::ALL.len(), 6);
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    snapshot(&mut harness, "39-switch-dialog");
+
+    let report = crafthost::migration::Report {
+        source_version: "1.21.4".to_string(),
+        target_version: "1.21.5".to_string(),
+        software: crafthost::migration::Software::Fabric,
+        backup: dir.join("switch-backup.zip"),
+        previous_jar: Some(dir.join("server.jar.previous-1.21.4")),
+        assets: crafthost::migration::inspect(&dir),
+        target_jar: "fabric-server-launch.jar".to_string(),
+        target_launch_args: String::new(),
+        loader_build: Some("0.20.1".to_string()),
+        world_version: Some("1.21.4".to_string()),
+        downgrade_warning: None,
+        content: vec![
+            crafthost::migration::ContentOutcome {
+                file: "ExamplePlugin.jar".to_string(),
+                project: "Example Plugin".to_string(),
+                action: crafthost::migration::ContentAction::Moved,
+                reason: "A matching mod build was found on Modrinth. The old file is kept at plugins-disabled/ExamplePlugin.jar.".to_string(),
+                new_file: Some("mods/ExamplePlugin-fabric.jar".to_string()),
+            },
+            crafthost::migration::ContentOutcome {
+                file: "KeptMod.jar".to_string(),
+                project: "Kept Mod".to_string(),
+                action: crafthost::migration::ContentAction::Kept,
+                reason: "Same mod family and Minecraft version.".to_string(),
+                new_file: None,
+            },
+            crafthost::migration::ContentOutcome {
+                file: "OldPlugin.jar".to_string(),
+                project: "Old Plugin".to_string(),
+                action: crafthost::migration::ContentAction::Disabled,
+                reason: "No Fabric build was found; the old file was disabled.".to_string(),
+                new_file: Some("plugins-disabled/OldPlugin.jar".to_string()),
+            },
+            crafthost::migration::ContentOutcome {
+                file: "Broken.jar".to_string(),
+                project: "Broken".to_string(),
+                action: crafthost::migration::ContentAction::Skipped,
+                reason: "The download failed; the old file was disabled at mods-disabled/Broken.jar.".to_string(),
+                new_file: None,
+            },
+        ],
+        notes: vec!["Modrinth was checked for every file.".to_string()],
+        completed_at_unix: 1,
+    };
+    let path = crafthost::migration::report_path(&crafthost::model::data_dir(), "switch-ui");
+    crafthost::migration::save_report(&path, &report).unwrap();
+    harness.state_mut().show_migration = false;
+    harness.state_mut().open_switch_report("switch-ui");
+    harness.run_steps(2);
+    snapshot(&mut harness, "40-switch-report");
+    assert!(harness.query_by_label("Switch report").is_some());
+    assert!(
+        harness.query_by_label("MOVED").is_some(),
+        "the report must name a moved file"
+    );
+    assert!(
+        harness.query_by_label("OldPlugin.jar").is_some(),
+        "the report must name each skipped or disabled file"
+    );
+
+    // A running server must say why it cannot switch and offer the stop action.
+    {
+        let runtime = harness.state_mut().runtime("switch-ui");
+        runtime.shared.lock().status = Status::Running;
+    }
+    harness.state_mut().show_switch_report = false;
+    harness.state_mut().open_migration("switch-ui");
+    harness.run_steps(2);
+    snapshot(&mut harness, "41-switch-running");
+    assert!(harness
+        .query_by_label("Stop the server before switching its software.")
+        .is_some());
+    assert!(harness.query_by_label("Stop server").is_some());
+    let before = harness.state().jobs.len();
+    harness.state_mut().migrate_server(
+        "switch-ui",
+        "1.21.5".to_string(),
+        crafthost::migration::Software::Paper,
+    );
+    assert_eq!(
+        harness.state().jobs.len(),
+        before,
+        "a running server must not start a switch"
+    );
+    assert!(harness
+        .state()
+        .toasts
+        .iter()
+        .any(|toast| toast.error && toast.text.contains("Stop the server")));
 }
 
 #[test]
@@ -12990,7 +13109,7 @@ fn migration_button_runs_the_real_backup_and_jar_swap() {
     let mut harness = harness(app);
     assert_eq!(harness.state().migration.target_version, "1.21.5");
 
-    harness.get_by_label("Migrate now").click();
+    harness.get_by_label("Switch server").click();
     wait_for_jobs(&mut harness, 30_000);
     server.join().unwrap();
 
@@ -13014,7 +13133,7 @@ fn migration_button_runs_the_real_backup_and_jar_swap() {
         state
             .toasts
             .iter()
-            .any(|toast| toast.text.contains("Migrated to Minecraft 1.21.5")),
+            .any(|toast| toast.text.contains("Switched to Minecraft 1.21.5")),
         "completion should be visible: {:?}",
         state
             .toasts
@@ -13138,15 +13257,15 @@ fn unknown_loader_migration_requires_an_explicit_acknowledgement() {
     let _guard = serial();
     let _scratch = scratch();
     let dir = server_dir("unknown-loader");
-    let mut cfg = server_config("unknown-loader", "Forge server", &dir);
-    cfg.software = "Forge".to_string();
+    let mut cfg = server_config("unknown-loader", "Spigot server", &dir);
+    cfg.software = "Spigot".to_string();
     let ctx = egui::Context::default();
     let mut app = make_app(&ctx, vec![cfg]);
     app.open_migration("unknown-loader");
     let mut harness = harness(app);
 
     assert!(
-        harness.get_by_label("Migrate now").is_disabled(),
+        harness.get_by_label("Switch server").is_disabled(),
         "an unsupported loader must not be migrated by default"
     );
     assert!(
@@ -13161,7 +13280,7 @@ fn unknown_loader_migration_requires_an_explicit_acknowledgement() {
     harness.run_steps(2);
     assert!(harness.state().migration.acknowledge_loader);
     assert!(
-        !harness.get_by_label("Migrate now").is_disabled(),
+        !harness.get_by_label("Switch server").is_disabled(),
         "confirmation should enable migration"
     );
 
@@ -13205,6 +13324,7 @@ fn properties_save_is_blocked_during_a_background_job() {
             version: "1.21.4".to_string(),
             software: "Vanilla".to_string(),
             jar: "server.jar".to_string(),
+            report: Default::default(),
         },
     ));
     app.server_ui
@@ -13250,6 +13370,7 @@ fn migration_is_refused_while_a_migration_job_is_running() {
             version: "1.21.5".to_string(),
             software: "Paper".to_string(),
             jar: "server.jar".to_string(),
+            report: Default::default(),
         },
     );
     app.jobs.push(job);
@@ -19164,6 +19285,7 @@ fn pro_toggle_is_disabled_while_a_background_job_is_running() {
             version: "1.21.4".to_string(),
             software: "Paper".to_string(),
             jar: "server.jar".to_string(),
+            report: Default::default(),
         },
     ));
     app.tab = Tab::Settings;
@@ -19205,6 +19327,7 @@ fn completed_migration_does_not_adopt_into_an_unsaved_pro_draft() {
             version: "1.21.9".to_string(),
             software: "Paper".to_string(),
             jar: "server.jar".to_string(),
+            report: Default::default(),
         },
     );
     job.progress.lock().unwrap().message =

@@ -225,6 +225,17 @@ impl ServerConfig {
     /// `launch_args` here is what prevents a Forge/NeoForge server from keeping
     /// its old `@args.txt` command after it has been turned into Vanilla/Paper.
     pub fn adopt_jar_launch(&mut self, jar: impl Into<String>, software: impl Into<String>) {
+        self.adopt_launch(jar, String::new(), software);
+    }
+
+    /// Adopt a jar or a Forge/NeoForge args-file launch after a switch. The
+    /// Pro-mode guard is the same as `adopt_jar_launch`.
+    pub fn adopt_launch(
+        &mut self,
+        jar: impl Into<String>,
+        launch_args: impl Into<String>,
+        software: impl Into<String>,
+    ) {
         // A Pro server's chosen jar and launch are the user's. Downloads and
         // migrations must ask before changing them, so a background completion
         // can never overwrite a manual setup here.
@@ -232,8 +243,8 @@ impl ServerConfig {
             return;
         }
         self.jar = jar.into();
+        self.launch_args = launch_args.into();
         self.software = software.into();
-        self.launch_args.clear();
     }
 }
 

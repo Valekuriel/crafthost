@@ -479,6 +479,9 @@ pub struct MigrationForm {
     /// An imported Forge/Fabric/Quilt or unknown jar needs an explicit warning
     /// acknowledgement before its loader jar is replaced.
     pub acknowledge_loader: bool,
+    /// A world saved by a newer Minecraft version needs an explicit warning
+    /// acknowledgement before the switch can start.
+    pub acknowledge_downgrade: bool,
     /// Scanned when the dialog opens, so rendering the dialog does not walk
     /// every playerdata folder on each frame.
     pub assets: Option<Assets>,
@@ -490,6 +493,7 @@ impl Default for MigrationForm {
             target_version: String::new(),
             software: Software::Vanilla,
             acknowledge_loader: false,
+            acknowledge_downgrade: false,
             assets: None,
         }
     }
@@ -1117,6 +1121,9 @@ pub enum JobKind {
         /// The exact jar file the job replaced, so a late settings edit cannot
         /// leave the saved config pointing at a different file.
         jar: String,
+        /// The finished report, kept in memory so a disk-write failure cannot
+        /// make the UI adopt a stale report from an earlier switch.
+        report: Arc<Mutex<Option<migration::Report>>>,
     },
     Multiworld {
         server_id: String,
@@ -1352,6 +1359,11 @@ pub struct App {
     /// must never retarget an open dialog to another server.
     pub migration_server: Option<String>,
     pub migration: MigrationForm,
+    /// The saved switch report, shown after a switch and from Setup later.
+    pub show_switch_report: bool,
+    pub switch_report_server: Option<String>,
+    pub switch_report: Option<migration::Report>,
+    pub switch_report_error: Option<String>,
     pub show_presets: bool,
     pub preset_server: Option<String>,
     pub show_multiworld: bool,
@@ -1575,6 +1587,10 @@ impl App {
             show_migration: false,
             migration_server: None,
             migration: MigrationForm::default(),
+            show_switch_report: false,
+            switch_report_server: None,
+            switch_report: None,
+            switch_report_error: None,
             show_presets: false,
             preset_server: None,
             show_multiworld: false,
@@ -4774,6 +4790,7 @@ impl App {
         self.migration_server = Some(id.to_string());
         self.migration.software = Software::from_label(&cfg.software);
         self.migration.acknowledge_loader = false;
+        self.migration.acknowledge_downgrade = false;
         self.migration.assets = Some(migration::inspect(&cfg.dir));
         if self.migration.target_version.is_empty()
             || !self
@@ -6445,41 +6462,41 @@ impl App {
         }
     }
 
-    /// Starts a safe in-place migration. The old jar is kept beside the new one
-    /// and a full pre-migration archive is written before anything is changed.
+    /// Starts a safe in-place switch. The old jar is kept beside the new one
+    /// and a full pre-switch archive is written before anything is changed.
     pub fn migrate_server(&mut self, id: &str, target_version: String, software: Software) {
         self.action_error = None;
         if self.live_status_of(id).is_active() {
-            self.toast("Stop the server before migrating it.", true);
+            self.toast("Stop the server before switching its software.", true);
             return;
         }
         if self.job_in_flight(id) {
             self.toast(
-                "Wait for the running background job to finish before migrating.",
+                "Wait for the running background job to finish before switching.",
                 true,
             );
             return;
         }
         if self.pro_mode_in_effect(id) {
             self.toast(
-                "Pro mode keeps this server's jar and launch under your control. Turn Pro mode off before migrating it.",
+                "Pro mode keeps this server's jar and launch under your control. Turn Pro mode off before switching it.",
                 true,
             );
             return;
         }
-        // Migration replaces the jar the Settings draft names. Commit first so
+        // The switch replaces the jar the Settings draft names. Commit first so
         // the saved config and the file that changes are the same jar.
         self.commit_settings_draft(id);
         let Some(cfg) = self.cfg.find(id).cloned() else {
             self.toast(
-                "That server is no longer in the list. Reopen the migration window and try again.",
+                "That server is no longer in the list. Reopen the switch window and try again.",
                 true,
             );
             return;
         };
         if !Software::is_supported_software(&cfg.software) && !self.migration.acknowledge_loader {
             self.toast(
-                "This server's jar is not Vanilla or Paper. Confirm the loader replacement in the migration dialog first.",
+                "This server's jar is not one of the six switch targets. Confirm the loader replacement in the switch dialog first.",
                 true,
             );
             return;
@@ -6496,22 +6513,70 @@ impl App {
             );
             return;
         };
+        let world_version = world_import::world_version(&cfg.dir);
+        if migration::downgrade_warning(world_version.as_deref(), &entry.id).is_some()
+            && !self.migration.acknowledge_downgrade
+        {
+            self.toast(
+                "This world is newer than the target. Confirm the downgrade warning before switching.",
+                true,
+            );
+            return;
+        }
+        let java = if software.needs_java_installer() {
+            let required = loader::required_java_for_game(&entry.id);
+            let Some(path) = self.java_for(&cfg, Some(required)) else {
+                self.toast(
+                    format!(
+                        "{} needs Java {required} for its installer. Install that Java runtime first.",
+                        software.label()
+                    ),
+                    true,
+                );
+                return;
+            };
+            if self
+                .java_major(&path)
+                .map(|major| major < required)
+                .unwrap_or(true)
+            {
+                self.toast(
+                    format!(
+                        "{} needs Java {required} for its installer. Choose a newer Java runtime first.",
+                        software.label()
+                    ),
+                    true,
+                );
+                return;
+            }
+            Some(path)
+        } else {
+            None
+        };
         let source_version = cfg.version.clone();
-        // An args-file Forge/NeoForge server may not have a configured jar.
-        // Migration always installs a normal jar; use server.jar as its target
-        // name instead of passing the server directory as the old jar name.
-        let jar = if cfg.jar.trim().is_empty() {
+        // Vanilla and Paper use the canonical server.jar. Loader targets ignore
+        // this name and read the launcher jar from their own staged install. An
+        // args-file Forge/NeoForge server may not have a configured jar.
+        let jar = if matches!(software, Software::Vanilla | Software::Paper)
+            || cfg.jar.trim().is_empty()
+        {
             "server.jar".to_string()
         } else {
             cfg.jar.clone()
         };
         let dir = cfg.dir.clone();
         let label = format!(
-            "Migrating {} to Minecraft {} ({})",
+            "Switching {} to Minecraft {} ({})",
             cfg.name,
             entry.id,
             software.label()
         );
+        let installer_runner = self.installer_runner.clone();
+        let modrinth_base = self.catalog_base.clone();
+        let app_data = crate::model::data_dir();
+        let server_id = id.to_string();
+        let report_path = migration::report_path(&app_data, &server_id);
+        let report_slot = Arc::new(Mutex::new(None));
         self.spawn_job(
             label,
             Some(id.to_string()),
@@ -6521,18 +6586,42 @@ impl App {
                 version: entry.id.clone(),
                 software: software.label().to_string(),
                 jar: jar.clone(),
+                report: report_slot.clone(),
             },
             Box::new(move |progress| {
-                let report =
-                    migration::migrate(&dir, &jar, &source_version, &entry, software, progress)
-                        .map_err(|err| format!("{err:#}"))?;
+                let context = migration::SwitchContext {
+                    java,
+                    installer_runner: &installer_runner,
+                    modrinth_base: &modrinth_base,
+                    app_data: &app_data,
+                    server_id: &server_id,
+                };
+                let report = migration::migrate(
+                    &dir,
+                    &jar,
+                    &source_version,
+                    &entry,
+                    software,
+                    &context,
+                    progress,
+                )
+                .map_err(|err| format!("{err:#}"))?;
+                if let Ok(mut slot) = report_slot.lock() {
+                    *slot = Some(report.clone());
+                }
+                if let Err(error) = migration::save_report(&report_path, &report) {
+                    progress(
+                        0.99,
+                        &format!(
+                            "The switch finished, but its report could not be saved: {error:#}"
+                        ),
+                    );
+                }
                 let note = format!(
-                    "{} worlds, {} players, {} plugins, {} mods, {} resource packs; backup {}",
+                    "{} worlds, {} players, {} content files checked; backup {}",
                     report.assets.worlds.len(),
                     report.assets.players,
-                    report.assets.plugins,
-                    report.assets.mods,
-                    report.assets.resource_packs,
+                    report.content.len(),
                     report
                         .backup
                         .file_name()
@@ -6543,6 +6632,20 @@ impl App {
                 Ok(())
             }),
         );
+    }
+
+    /// Opens the saved switch report for one server. A missing report is shown
+    /// as a clear message, never as an invented result.
+    pub fn open_switch_report(&mut self, id: &str) {
+        let path = migration::report_path(&crate::model::data_dir(), id);
+        self.switch_report = migration::load_report(&path);
+        self.switch_report_error = if self.switch_report.is_none() {
+            Some("No saved switch report exists for this server yet.".to_string())
+        } else {
+            None
+        };
+        self.switch_report_server = Some(id.to_string());
+        self.show_switch_report = true;
     }
 
     /// Install/reuse Java for the selected server. The copy into its folder is
@@ -8441,15 +8544,36 @@ impl App {
                         version,
                         software,
                         jar,
+                        report: report_slot,
                     } => {
-                        // A migration started before the user switched to Pro
-                        // may already have changed files. Do not also adopt its
+                        let report = report_slot
+                            .lock()
+                            .ok()
+                            .and_then(|mut slot| slot.take())
+                            .or_else(|| {
+                                migration::load_report(&migration::report_path(
+                                    &crate::model::data_dir(),
+                                    &server_id,
+                                ))
+                            });
+                        let (target_jar, target_launch_args) = report
+                            .as_ref()
+                            .map(|report| {
+                                (report.target_jar.clone(), report.target_launch_args.clone())
+                            })
+                            .unwrap_or((jar.clone(), String::new()));
+                        // A switch started before the user switched to Pro may
+                        // already have changed files. Do not also adopt its
                         // jar/launch into the saved config or the Pro draft.
                         let pro = self.pro_mode_in_effect(&server_id);
                         if !pro {
                             if let Some(cfg) = self.cfg.find_mut(&server_id) {
                                 cfg.version = version.clone();
-                                cfg.adopt_jar_launch(jar.clone(), software.clone());
+                                cfg.adopt_launch(
+                                    target_jar.clone(),
+                                    target_launch_args.clone(),
+                                    software.clone(),
+                                );
                             }
                             if let Some(draft) = self
                                 .server_ui
@@ -8457,12 +8581,16 @@ impl App {
                                 .and_then(|state| state.draft.as_mut())
                             {
                                 draft.version = version.clone();
-                                draft.adopt_jar_launch(jar.clone(), software.clone());
+                                draft.adopt_launch(
+                                    target_jar.clone(),
+                                    target_launch_args.clone(),
+                                    software.clone(),
+                                );
                             }
                             if let Err(error) = self.cfg.try_save() {
                                 self.toast(
                                     format!(
-                                        "The migration finished, but the updated server list \
+                                        "The switch finished, but the updated server list \
                                          could not be saved: {error}. Check that {} is writable.",
                                         crate::model::data_dir().display()
                                     ),
@@ -8473,16 +8601,27 @@ impl App {
                         if let Some(state) = self.server_ui.get_mut(&server_id) {
                             state.required_java = None;
                         }
+                        self.switch_report = report;
+                        self.switch_report_server = Some(server_id.clone());
+                        self.switch_report_error = if self.switch_report.is_none() {
+                            Some(
+                                "The switch finished, but its saved report could not be read."
+                                    .to_string(),
+                            )
+                        } else {
+                            None
+                        };
+                        self.show_switch_report = true;
                         if pro {
                             self.toast(
                                 format!(
-                                    "Migration to Minecraft {version} finished on disk, but Pro mode kept the saved jar and launch. Review the folder before starting."
+                                    "Switch to Minecraft {version} finished on disk, but Pro mode kept the saved jar and launch. Review the folder before starting."
                                 ),
                                 true,
                             );
                         } else {
                             self.toast(
-                                format!("Migrated to Minecraft {version} ({software}) — {message}"),
+                                format!("Switched to Minecraft {version} ({software}) — {message}"),
                                 false,
                             );
                         }

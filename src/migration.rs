@@ -1,52 +1,171 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::backup;
+use crate::content_install::{self, InstallContentKind, InstallRecord};
+use crate::content_source::{self, ContentKind, ProjectVersion, VersionChoice, VersionFile};
+use crate::loader::{self, ServerFlavor};
 use crate::minecraft::{self, Properties, VersionEntry};
+use crate::model::ServerConfig;
+use crate::world_import;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The six server targets the switch flow can install. Paper forks and proxies
+/// are intentionally outside this list; an imported server with one of those
+/// labels still needs the explicit loader acknowledgement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Software {
     Vanilla,
     Paper,
+    Fabric,
+    Quilt,
+    Forge,
+    NeoForge,
 }
 
 impl Software {
-    pub const ALL: [Self; 2] = [Self::Vanilla, Self::Paper];
+    pub const ALL: [Self; 6] = [
+        Self::Vanilla,
+        Self::Paper,
+        Self::Fabric,
+        Self::Quilt,
+        Self::Forge,
+        Self::NeoForge,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Vanilla => "Vanilla",
             Self::Paper => "Paper",
+            Self::Fabric => "Fabric",
+            Self::Quilt => "Quilt",
+            Self::Forge => "Forge",
+            Self::NeoForge => "NeoForge",
         }
     }
 
     pub fn from_label(label: &str) -> Self {
-        if label.eq_ignore_ascii_case("paper") {
-            Self::Paper
-        } else {
-            Self::Vanilla
+        match label.trim().to_ascii_lowercase().as_str() {
+            "paper" => Self::Paper,
+            "fabric" => Self::Fabric,
+            "quilt" => Self::Quilt,
+            "forge" => Self::Forge,
+            "neoforge" => Self::NeoForge,
+            _ => Self::Vanilla,
         }
     }
 
     pub fn is_supported_software(label: &str) -> bool {
-        label.eq_ignore_ascii_case("vanilla") || label.eq_ignore_ascii_case("paper")
+        Self::ALL
+            .iter()
+            .any(|software| software.label().eq_ignore_ascii_case(label.trim()))
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::Vanilla => "Official Mojang server. No plugin support; worlds and player data stay intact.",
-            Self::Paper => {
-                "Paper server with plugin support. Existing plugins in plugins/ are kept for the new version."
+            Self::Vanilla => {
+                "Official Mojang server. Plugin files stay in plugins/, but Vanilla does not load them."
             }
+            Self::Paper => "Paper server with plugin support.",
+            Self::Fabric => "Fabric loader with mod support.",
+            Self::Quilt => "Quilt loader with mod support.",
+            Self::Forge => "Forge loader with mod support.",
+            Self::NeoForge => "NeoForge loader with mod support.",
+        }
+    }
+
+    pub fn flavor(self) -> ServerFlavor {
+        match self {
+            Self::Vanilla => ServerFlavor::Vanilla,
+            Self::Paper => ServerFlavor::Paper,
+            Self::Fabric => ServerFlavor::Fabric,
+            Self::Quilt => ServerFlavor::Quilt,
+            Self::Forge => ServerFlavor::Forge,
+            Self::NeoForge => ServerFlavor::NeoForge,
+        }
+    }
+
+    /// The folder family this target loads. Vanilla is grouped with Paper
+    /// because the owner asked for plugin files to stay in plugins/; the report
+    /// says plainly that Vanilla does not load them.
+    pub fn family(self) -> ContentFamily {
+        match self {
+            Self::Vanilla | Self::Paper => ContentFamily::Plugins,
+            Self::Fabric | Self::Quilt | Self::Forge | Self::NeoForge => ContentFamily::Mods,
+        }
+    }
+
+    /// The Modrinth loader tag used for an exact target build. Vanilla has no
+    /// plugin loader, so no plugin build can honestly match it.
+    pub fn target_loader(self) -> &'static str {
+        match self {
+            Self::Vanilla => "vanilla",
+            Self::Paper => "paper",
+            Self::Fabric => "fabric",
+            Self::Quilt => "quilt",
+            Self::Forge => "forge",
+            Self::NeoForge => "neoforge",
+        }
+    }
+
+    pub fn needs_java_installer(self) -> bool {
+        matches!(self, Self::Quilt | Self::Forge | Self::NeoForge)
+    }
+}
+
+/// The two content families a server can load. A plugin is never installed into
+/// mods/, and a mod is never installed into plugins/.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentFamily {
+    Plugins,
+    Mods,
+}
+
+impl ContentFamily {
+    pub fn folder(self) -> &'static str {
+        match self {
+            Self::Plugins => "plugins",
+            Self::Mods => "mods",
+        }
+    }
+
+    pub fn disabled_folder(self) -> &'static str {
+        match self {
+            Self::Plugins => "plugins-disabled",
+            Self::Mods => "mods-disabled",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Plugins => "plugin",
+            Self::Mods => "mod",
+        }
+    }
+
+    pub fn install_kind(self) -> InstallContentKind {
+        match self {
+            Self::Plugins => InstallContentKind::Plugins,
+            Self::Mods => InstallContentKind::Mods,
+        }
+    }
+
+    pub fn content_kind(self) -> ContentKind {
+        match self {
+            Self::Plugins => ContentKind::Plugins,
+            Self::Mods => ContentKind::Mods,
         }
     }
 }
 
-/// What a migration will carry across. Everything is read from the server
-/// folder; player data lives inside each world's playerdata folder.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// What a switch will carry across. Everything is read from the server folder;
+/// player data lives inside each world's playerdata folder.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Assets {
     pub worlds: Vec<String>,
     pub players: usize,
@@ -56,6 +175,47 @@ pub struct Assets {
     pub config_files: usize,
 }
 
+/// One active plugin or mod file found in the server folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentFile {
+    pub family: ContentFamily,
+    pub file_name: String,
+    pub path: PathBuf,
+}
+
+/// What happened to one content file. The report keeps one row per file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContentAction {
+    Moved,
+    Kept,
+    Disabled,
+    Skipped,
+}
+
+impl ContentAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Moved => "moved",
+            Self::Kept => "kept",
+            Self::Disabled => "disabled",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentOutcome {
+    pub file: String,
+    pub project: String,
+    pub action: ContentAction,
+    pub reason: String,
+    /// The new active file name when a matching build was installed.
+    pub new_file: Option<String>,
+}
+
+/// A complete, serializable switch report. It is saved next to the app data so
+/// the owner can read it later, not only in the moment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     pub source_version: String,
     pub target_version: String,
@@ -63,6 +223,60 @@ pub struct Report {
     pub backup: PathBuf,
     pub previous_jar: Option<PathBuf>,
     pub assets: Assets,
+    pub target_jar: String,
+    pub target_launch_args: String,
+    pub loader_build: Option<String>,
+    pub world_version: Option<String>,
+    pub downgrade_warning: Option<String>,
+    pub content: Vec<ContentOutcome>,
+    pub notes: Vec<String>,
+    pub completed_at_unix: u64,
+}
+
+/// The network and installer boundaries used by a switch. Keeping them in one
+/// struct makes the orchestration testable without a real server or UI.
+pub struct SwitchContext<'a> {
+    pub java: Option<String>,
+    pub installer_runner: &'a loader::InstallerRunner,
+    pub modrinth_base: &'a str,
+    pub app_data: &'a Path,
+    pub server_id: &'a str,
+}
+
+#[derive(Clone, Debug)]
+struct Target {
+    software: Software,
+}
+
+/// The result of asking Modrinth for the same project on the target loader and
+/// version. `Unavailable` is a real answer: the report says the check could not
+/// be done instead of guessing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContentLookup {
+    NotNeeded,
+    Match {
+        version: Box<ProjectVersion>,
+        file: Box<VersionFile>,
+        game_version: String,
+    },
+    NoMatch,
+    Unavailable(String),
+    UnknownProject,
+}
+
+/// The pure decision for one file. The UI and the worker both use this rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContentDecision {
+    Keep {
+        reason: String,
+    },
+    Move {
+        candidate: Box<VersionChoice>,
+        reason: String,
+    },
+    Disable {
+        reason: String,
+    },
 }
 
 fn count_entries(path: &Path) -> usize {
@@ -89,7 +303,7 @@ fn count_files(path: &Path, suffix: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Scans a server folder for the things a version/software migration must keep.
+/// Scans a server folder for the things a version/software switch must keep.
 pub fn inspect(dir: &Path) -> Assets {
     let level = Properties::load(dir).level_name();
     let mut worlds = Vec::new();
@@ -144,6 +358,181 @@ pub fn inspect(dir: &Path) -> Assets {
         resource_packs: count_entries(&dir.join("resourcepacks")),
         config_files,
     }
+}
+
+/// Lists active plugin and mod jars. `.disabled` files are already inactive and
+/// are left alone; the switch never deletes them.
+pub fn scan_content(dir: &Path) -> Vec<ContentFile> {
+    let mut files = Vec::new();
+    for family in [ContentFamily::Plugins, ContentFamily::Mods] {
+        let folder = dir.join(family.folder());
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let lower = name.to_ascii_lowercase();
+            if !lower.ends_with(".jar") || lower.ends_with(".jar.disabled") {
+                continue;
+            }
+            files.push(ContentFile {
+                family,
+                file_name: name,
+                path,
+            });
+        }
+    }
+    files.sort_by(|a, b| {
+        a.family
+            .folder()
+            .cmp(b.family.folder())
+            .then_with(|| a.file_name.cmp(&b.file_name))
+    });
+    files
+}
+
+fn find_record<'a>(records: &'a [InstallRecord], file_name: &str) -> Option<&'a InstallRecord> {
+    records
+        .iter()
+        .find(|record| record.file_name.eq_ignore_ascii_case(file_name))
+}
+
+/// The pure content rule. It is deliberately independent of the filesystem and
+/// the network so the plugin/mod, same-family, matching-build and no-build cases
+/// can be tested without a server.
+pub fn decide_content(
+    file: &ContentFile,
+    target: &Software,
+    target_version: &str,
+    source_version: &str,
+    lookup: ContentLookup,
+) -> ContentDecision {
+    let same_family = file.family == target.family();
+    match lookup {
+        ContentLookup::NotNeeded => ContentDecision::Keep {
+            reason: format!(
+                "Same {} family and Minecraft version; the file still applies.",
+                file.family.label()
+            ),
+        },
+        ContentLookup::Match {
+            version,
+            file: candidate_file,
+            game_version,
+        } => ContentDecision::Move {
+            candidate: Box::new(VersionChoice {
+                version: *version,
+                game_version,
+                exact: true,
+                relation: content_source::VersionRelation::Exact,
+                file: *candidate_file,
+            }),
+            reason: format!(
+                "A matching {} build for {} {} was found on Modrinth.",
+                target.family().label(),
+                target.label(),
+                target_version
+            ),
+        },
+        ContentLookup::NoMatch => ContentDecision::Disable {
+            reason: if same_family {
+                format!(
+                    "No {} build for {} {} was found on Modrinth; the old file was disabled.",
+                    target.family().label(),
+                    target.label(),
+                    target_version
+                )
+            } else {
+                format!(
+                    "No {} build for {} {} was found on Modrinth. A {} cannot load on {}; the old file was disabled.",
+                    target.family().label(),
+                    target.label(),
+                    target_version,
+                    file.family.label(),
+                    target.label()
+                )
+            },
+        },
+        ContentLookup::Unavailable(error) => ContentDecision::Disable {
+            reason: format!(
+                "Could not check Modrinth for a {} build: {error}. The old file was disabled to be safe.",
+                target.family().label()
+            ),
+        },
+        ContentLookup::UnknownProject => {
+            if same_family && source_version.trim() == target_version.trim() {
+                ContentDecision::Keep {
+                    reason: format!(
+                        "Same {} family and Minecraft version; no project record was needed.",
+                        file.family.label()
+                    ),
+                }
+            } else {
+                ContentDecision::Disable {
+                    reason: "No Modrinth project record was found, so a target build could not be checked without guessing. The old file was disabled."
+                        .to_string(),
+                }
+            }
+        }
+    }
+}
+
+/// Reads the same project's versions and accepts only an exact target loader
+/// and game-version match. A nearest older or newer build is not installed.
+pub fn lookup_content(
+    file: &ContentFile,
+    record: Option<&InstallRecord>,
+    target: &Software,
+    target_version: &str,
+    source_version: &str,
+    modrinth_base: &str,
+) -> ContentLookup {
+    let Some(record) = record else {
+        return ContentLookup::UnknownProject;
+    };
+    if record.slug.trim().is_empty() {
+        return ContentLookup::UnknownProject;
+    }
+    if file.family == target.family() && source_version.trim() == target_version.trim() {
+        return ContentLookup::NotNeeded;
+    }
+    let versions = match content_source::project_versions(modrinth_base, &record.slug) {
+        Ok(versions) => versions,
+        Err(error) => return ContentLookup::Unavailable(format!("{error:#}")),
+    };
+    let nearest = content_source::nearest_versions_for(
+        file.family.content_kind(),
+        &versions,
+        target.target_loader(),
+        target_version,
+    );
+    match nearest.chosen.filter(|choice| choice.exact) {
+        Some(choice) => ContentLookup::Match {
+            version: Box::new(choice.version),
+            file: Box::new(choice.file),
+            game_version: choice.game_version,
+        },
+        None => ContentLookup::NoMatch,
+    }
+}
+
+/// A clear warning for a world saved by a newer Minecraft version. The caller
+/// must ask for confirmation before switching.
+pub fn downgrade_warning(world_version: Option<&str>, target_version: &str) -> Option<String> {
+    let world = world_version?.trim();
+    if world.is_empty() || !world_import::version_is_newer(world, target_version) {
+        return None;
+    }
+    Some(format!(
+        "This world was saved by Minecraft {world}, but the target is {target_version}. \
+         An older server cannot read newer chunks: they are dropped and regenerated, and \
+         the log says 'chunk data will be lost'. Crafthost does not regenerate the world; \
+         keep a backup and cancel if that risk is not acceptable."
+    ))
 }
 
 fn safe_component(value: &str) -> String {
@@ -224,103 +613,611 @@ pub fn install_staged_jar(
     Ok(previous)
 }
 
-/// Backs up the complete data folder, downloads the target software, and swaps
-/// the server jar in place. Worlds, player data, plugins, mods, resource packs
-/// and configuration are deliberately left in place and are reported back.
+fn keep_previous_jar(dir: &Path, jar_name: &str, source_version: &str) -> Result<Option<PathBuf>> {
+    let target = dir.join(jar_name);
+    if !target.is_file() {
+        return Ok(None);
+    }
+    let name = format!(
+        "{}.previous-{}",
+        target
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "server.jar".to_string()),
+        safe_component(source_version)
+    );
+    let previous = unique_path(dir.join(name));
+    fs::rename(&target, &previous).context("could not set the old server jar aside")?;
+    Ok(Some(previous))
+}
+
+fn protected_top_level(name: &str, dir: &Path) -> bool {
+    const PROTECTED: &[&str] = &[
+        "server.properties",
+        "eula.txt",
+        "ops.json",
+        "whitelist.json",
+        "banned-players.json",
+        "banned-ips.json",
+        "usercache.json",
+        "plugins",
+        "mods",
+        "plugins-disabled",
+        "mods-disabled",
+        "resourcepacks",
+        "backups",
+        "logs",
+        "crash-reports",
+        "config",
+        "defaultconfigs",
+    ];
+    PROTECTED
+        .iter()
+        .any(|protected| protected.eq_ignore_ascii_case(name))
+        || name.to_ascii_lowercase().starts_with("world")
+        || dir.join(name).join("level.dat").is_file()
+}
+
+/// Copies loader files into the existing server folder. Worlds, properties,
+/// whitelist/ops, playit settings and content folders are never overwritten.
+fn merge_tree(source: &Path, destination: &Path) -> Result<()> {
+    for entry in
+        fs::read_dir(source).with_context(|| format!("could not read {}", source.display()))?
+    {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if protected_top_level(&name, destination) {
+            continue;
+        }
+        let from = entry.path();
+        let to = destination.join(&name);
+        if from.is_dir() {
+            fs::create_dir_all(&to)
+                .with_context(|| format!("could not create {}", to.display()))?;
+            merge_tree(&from, &to)?;
+        } else if from.is_file() {
+            if to.is_dir() {
+                bail!(
+                    "the loader produced a file where a folder exists: {}",
+                    to.display()
+                );
+            }
+            fs::copy(&from, &to)
+                .with_context(|| format!("could not copy {} into place", to.display()))?;
+        }
+    }
+    Ok(())
+}
+
+struct InstalledTarget {
+    jar: String,
+    launch_args: String,
+    previous_jar: Option<PathBuf>,
+    loader_build: Option<String>,
+}
+
+fn install_target(
+    dir: &Path,
+    jar_name: &str,
+    source_version: &str,
+    entry: &VersionEntry,
+    software: Software,
+    context: &SwitchContext,
+    progress: &mut dyn FnMut(f32, &str),
+) -> Result<InstalledTarget> {
+    match software {
+        Software::Vanilla | Software::Paper => {
+            let staging = dir.join(".crafthost-migration-download.jar");
+            let _ = fs::remove_file(&staging);
+            let download_result = {
+                let mut download_progress = |fraction: f32, note: &str| {
+                    progress(0.35 + fraction * 0.45, note);
+                };
+                match software {
+                    Software::Vanilla => {
+                        minecraft::download_server_to(entry, &staging, &mut download_progress)
+                    }
+                    Software::Paper => minecraft::download_paper_server(
+                        &staging,
+                        &entry.id,
+                        &mut download_progress,
+                    ),
+                    _ => unreachable!(),
+                }
+            };
+            if let Err(err) = download_result {
+                let _ = fs::remove_file(&staging);
+                let _ = fs::remove_file(dir.join(".crafthost-migration-download.jar.download"));
+                let _ = fs::remove_file(dir.join(".crafthost-paper.download"));
+                return Err(err).context("could not download the target server software");
+            }
+            progress(0.84, "Installing the new server jar");
+            let previous_jar = install_staged_jar(dir, jar_name, source_version)?;
+            Ok(InstalledTarget {
+                jar: jar_name.to_string(),
+                launch_args: String::new(),
+                previous_jar,
+                loader_build: None,
+            })
+        }
+        Software::Fabric | Software::Quilt | Software::Forge | Software::NeoForge => {
+            install_loader_target(dir, source_version, entry, software, context, progress)
+        }
+    }
+}
+
+fn install_loader_target(
+    dir: &Path,
+    source_version: &str,
+    entry: &VersionEntry,
+    software: Software,
+    context: &SwitchContext,
+    progress: &mut dyn FnMut(f32, &str),
+) -> Result<InstalledTarget> {
+    let flavor = software.flavor();
+    let sources = loader::Sources::default();
+    progress(
+        0.34,
+        &format!("Reading the live {} build list", software.label()),
+    );
+    let catalog = loader::fetch_catalog(flavor, &entry.id, &sources)
+        .with_context(|| format!("could not read the {} build list", software.label()))?;
+    let loader_version = catalog.versions.first().cloned().ok_or_else(|| {
+        anyhow!(
+            "{} has no build for Minecraft {}.",
+            software.label(),
+            entry.id
+        )
+    })?;
+    let temp_root = dir.join(format!(".crafthost-switch-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_root);
+    let target = temp_root.join("target");
+    fs::create_dir_all(&target)
+        .with_context(|| format!("could not create {}", target.display()))?;
+    let config = ServerConfig::new("switch", target.clone());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let plan = loader::create_plan(
+        flavor,
+        &entry.id,
+        &loader_version.id,
+        &catalog,
+        &sources,
+        target.clone(),
+        config,
+        context.java.clone(),
+        cancel,
+    )?;
+    let prepared = loader::prepare(&plan, context.installer_runner, &mut |fraction, note| {
+        progress(0.35 + fraction * 0.45, note)
+    })?;
+    let staging = prepared.path().to_path_buf();
+    let prepared_config = prepared.prepared_config().clone();
+    let target_jar = prepared_config.jar.clone();
+    let launch_args = prepared_config.launch_args.clone();
+    let mut jar_names = Vec::new();
+    if !target_jar.trim().is_empty() {
+        jar_names.push(target_jar.clone());
+    }
+    if !jar_names.iter().any(|name| name == "server.jar") {
+        jar_names.push("server.jar".to_string());
+    }
+    // Keep every top-level jar the loader merge could replace, including
+    // Quilt's `server.jar` beside its launcher jar.
+    let mut previous_jars = Vec::new();
+    for name in jar_names {
+        if let Some(path) = keep_previous_jar(dir, &name, source_version)? {
+            previous_jars.push((path, name));
+        }
+    }
+    progress(0.82, "Copying loader files into the server folder");
+    if let Err(error) = merge_tree(&staging, dir) {
+        for (previous, name) in previous_jars {
+            let destination = dir.join(name);
+            let _ = fs::remove_file(&destination);
+            let _ = fs::rename(previous, destination);
+        }
+        let _ = fs::remove_dir_all(&temp_root);
+        return Err(error);
+    }
+    drop(prepared);
+    let _ = fs::remove_dir_all(&temp_root);
+    progress(0.86, "Loader files installed");
+    Ok(InstalledTarget {
+        jar: target_jar,
+        launch_args,
+        previous_jar: previous_jars.into_iter().next().map(|(path, _)| path),
+        loader_build: Some(loader_version.id),
+    })
+}
+
+fn disable_file(dir: &Path, file: &ContentFile) -> Result<PathBuf> {
+    let folder = dir.join(file.family.disabled_folder());
+    fs::create_dir_all(&folder)
+        .with_context(|| format!("could not create {}", folder.display()))?;
+    let target = unique_path(folder.join(&file.file_name));
+    fs::rename(&file.path, &target).with_context(|| {
+        format!(
+            "could not move {} into {}",
+            file.file_name,
+            file.family.disabled_folder()
+        )
+    })?;
+    Ok(target)
+}
+
+fn disable_after_failure(dir: &Path, file: &ContentFile) -> String {
+    match disable_file(dir, file) {
+        Ok(path) => format!(
+            "The old file was disabled at {}.",
+            path.strip_prefix(dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/")
+        ),
+        Err(error) => format!("The old file could not be disabled: {error:#}."),
+    }
+}
+
+fn restore_file(disabled: &Path, original: &Path) -> Result<()> {
+    if original.exists() {
+        bail!("{} already exists", original.display());
+    }
+    fs::rename(disabled, original)
+        .with_context(|| format!("could not restore {}", original.display()))
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn apply_move(
+    dir: &Path,
+    file: &ContentFile,
+    record: Option<&InstallRecord>,
+    candidate: VersionChoice,
+    target: &Target,
+    records_path: &Path,
+    reason: String,
+) -> ContentOutcome {
+    let mut reason = reason;
+    static TEMP_SERIAL: AtomicU64 = AtomicU64::new(0);
+    let project = record
+        .map(|record| record.title.clone())
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| file.file_name.clone());
+    let temp_root = std::env::temp_dir().join(format!(
+        "crafthost-switch-content-{}-{}-{}",
+        std::process::id(),
+        now_unix(),
+        TEMP_SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| -> Result<ContentOutcome> {
+        if let Err(error) = fs::create_dir_all(&temp_root) {
+            let note = disable_after_failure(dir, file);
+            return Ok(ContentOutcome {
+                file: file.file_name.clone(),
+                project: project.clone(),
+                action: ContentAction::Skipped,
+                reason: format!("Could not prepare the matching download: {error}. {note}"),
+                new_file: None,
+            });
+        }
+        let source = temp_root.join(&candidate.file.filename);
+        if let Err(error) = minecraft::download_to_limited(
+            &candidate.file.url,
+            &source,
+            Some(content_install::MAX_INSTALL_BYTES),
+            &mut |_, _| {},
+        ) {
+            let note = disable_after_failure(dir, file);
+            return Ok(ContentOutcome {
+                file: file.file_name.clone(),
+                project: project.clone(),
+                action: ContentAction::Skipped,
+                reason: format!("Could not download a matching build: {error:#}. {note}"),
+                new_file: None,
+            });
+        }
+        let disabled = disable_file(dir, file)?;
+        let installed = match content_install::install_file(
+            &source,
+            dir,
+            target.software.family().install_kind(),
+            "",
+            &candidate.file.filename,
+            false,
+        ) {
+            Ok(path) => path,
+            Err(error) => {
+                let restored = restore_file(&disabled, &file.path);
+                let note = match restored {
+                    Ok(()) => "the old file was restored".to_string(),
+                    Err(restore_error) => format!(
+                        "the old file is at {} because it could not be restored: {restore_error}",
+                        disabled.display()
+                    ),
+                };
+                return Ok(ContentOutcome {
+                    file: file.file_name.clone(),
+                    project: project.clone(),
+                    action: ContentAction::Skipped,
+                    reason: format!("Could not install the matching build: {error}. {note}."),
+                    new_file: None,
+                });
+            }
+        };
+        let new_name = installed
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| candidate.file.filename.clone());
+        if let Some(old) = record {
+            let new_record = InstallRecord {
+                project_id: old.project_id.clone(),
+                slug: old.slug.clone(),
+                title: old.title.clone(),
+                version_id: candidate.version.id.clone(),
+                version_number: candidate.version.version_number.clone(),
+                game_version: candidate.game_version.clone(),
+                loader: target.software.target_loader().to_string(),
+                kind: target.software.family().install_kind(),
+                file_name: new_name.clone(),
+                installed_at_unix: now_unix(),
+            };
+            if let Err(error) = content_install::record_install(records_path, new_record) {
+                reason = format!("{reason} The install record could not be updated: {error:#}.");
+            }
+        }
+        Ok(ContentOutcome {
+            file: file.file_name.clone(),
+            project: project.clone(),
+            action: ContentAction::Moved,
+            reason: format!(
+                "{reason} The old file is kept at {}.",
+                disabled
+                    .strip_prefix(dir)
+                    .unwrap_or(&disabled)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            ),
+            new_file: Some(new_name),
+        })
+    })();
+    let _ = fs::remove_dir_all(&temp_root);
+    result.unwrap_or_else(|error| ContentOutcome {
+        file: file.file_name.clone(),
+        project,
+        action: ContentAction::Skipped,
+        reason: format!("Could not move the file: {error:#}."),
+        new_file: None,
+    })
+}
+
+fn apply_content(
+    dir: &Path,
+    target: &Target,
+    plans: Vec<(ContentFile, Option<InstallRecord>, ContentDecision)>,
+    records_path: &Path,
+    progress: &mut dyn FnMut(f32, &str),
+) -> Vec<ContentOutcome> {
+    let total = plans.len().max(1);
+    let mut outcomes = Vec::new();
+    for (index, (file, record, decision)) in plans.into_iter().enumerate() {
+        let project = record
+            .as_ref()
+            .map(|record| record.title.clone())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| file.file_name.clone());
+        let outcome = match decision {
+            ContentDecision::Keep { reason } => ContentOutcome {
+                file: file.file_name.clone(),
+                project,
+                action: ContentAction::Kept,
+                reason,
+                new_file: None,
+            },
+            ContentDecision::Disable { reason } => match disable_file(dir, &file) {
+                Ok(path) => ContentOutcome {
+                    file: file.file_name.clone(),
+                    project,
+                    action: ContentAction::Disabled,
+                    reason,
+                    new_file: Some(
+                        path.strip_prefix(dir)
+                            .unwrap_or(&path)
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                    ),
+                },
+                Err(error) => ContentOutcome {
+                    file: file.file_name.clone(),
+                    project,
+                    action: ContentAction::Skipped,
+                    reason: format!("{reason} Could not disable the file: {error:#}."),
+                    new_file: None,
+                },
+            },
+            ContentDecision::Move { candidate, reason } => apply_move(
+                dir,
+                &file,
+                record.as_ref(),
+                *candidate,
+                target,
+                records_path,
+                reason,
+            ),
+        };
+        outcomes.push(outcome);
+        progress(
+            0.88 + 0.10 * ((index + 1) as f32 / total as f32),
+            "Updating plugins and mods",
+        );
+    }
+    outcomes
+}
+
+/// Backs up the complete data folder, installs the target software, and moves
+/// or disables content according to the decision rules. Worlds, properties,
+/// whitelist/ops and the playit setting are never rewritten.
 pub fn migrate(
     dir: &Path,
     jar_name: &str,
     source_version: &str,
     entry: &VersionEntry,
     software: Software,
+    context: &SwitchContext,
     progress: &mut dyn FnMut(f32, &str),
 ) -> Result<Report> {
     let before = inspect(dir);
+    let world_version = world_import::world_version(dir);
+    let downgrade = downgrade_warning(world_version.as_deref(), &entry.id);
     progress(
         0.02,
-        "Backing up worlds, plugins and player data (large servers can take a while)",
+        "Backing up worlds, plugins, mods and player data (large servers can take a while)",
     );
-    let backup = backup::create_migration(dir).context("migration backup failed")?;
+    let backup = backup::create_migration(dir).context("switch backup failed")?;
     progress(0.10, "Safety backup ready");
 
-    let staging = dir.join(".crafthost-migration-download.jar");
-    let _ = fs::remove_file(&staging);
-    let download_result = {
-        let mut download_progress = |fraction: f32, note: &str| {
-            progress(0.10 + fraction * 0.78, note);
-        };
-        match software {
-            Software::Vanilla => {
-                minecraft::download_server_to(entry, &staging, &mut download_progress)
-            }
-            Software::Paper => {
-                minecraft::download_paper_server(&staging, &entry.id, &mut download_progress)
-            }
-        }
-    };
-    if let Err(err) = download_result {
-        let _ = fs::remove_file(&staging);
-        let _ = fs::remove_file(dir.join(".crafthost-migration-download.jar.download"));
-        let _ = fs::remove_file(dir.join(".crafthost-paper.download"));
-        return Err(err).context("could not download the target server software");
+    let records_path = content_install::metadata_path(context.app_data, context.server_id);
+    let records = content_install::load_records(&records_path);
+    let content_files = scan_content(dir);
+    let target = Target { software };
+    let mut plans = Vec::new();
+    for (index, file) in content_files.iter().enumerate() {
+        let record = find_record(&records, &file.file_name).cloned();
+        let lookup = lookup_content(
+            file,
+            record.as_ref(),
+            &software,
+            &entry.id,
+            source_version,
+            context.modrinth_base,
+        );
+        let decision = decide_content(file, &software, &entry.id, source_version, lookup);
+        plans.push((file.clone(), record, decision));
+        progress(
+            0.10 + 0.20 * ((index + 1) as f32 / content_files.len().max(1) as f32),
+            "Checking plugins and mods against Modrinth",
+        );
     }
 
-    progress(0.91, "Installing the new server jar");
-    let previous_jar = install_staged_jar(dir, jar_name, source_version)?;
+    let installed = install_target(
+        dir,
+        jar_name,
+        source_version,
+        entry,
+        software,
+        context,
+        progress,
+    )?;
+    let content = apply_content(dir, &target, plans, &records_path, progress);
+
     let after = inspect(dir);
     if after.worlds != before.worlds
         || after.players != before.players
-        || after.plugins != before.plugins
-        || after.mods != before.mods
         || after.resource_packs != before.resource_packs
+        || after.config_files != before.config_files
     {
-        // The jar is the only thing this migration changes, so a changed asset
-        // count means something external broke. Put the old jar back rather
-        // than leaving a server that claims a successful migration.
-        let target = dir.join(jar_name);
-        let rollback = (|| -> Result<()> {
-            fs::remove_file(&target).context("could not remove the new server jar")?;
-            if let Some(previous) = &previous_jar {
-                fs::rename(previous, &target)
-                    .context("could not put the previous server jar back")?;
-            }
-            Ok(())
-        })();
-        let rollback_note = match rollback {
-            Ok(()) => "the previous server jar was restored".to_string(),
-            Err(err) => format!(
-                "rollback also failed ({err:#}); the previous jar is at {}",
-                previous_jar
-                    .as_ref()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| "(none)".to_string())
-            ),
-        };
         return Err(anyhow!(
-            "the server jar was replaced, but the asset check changed unexpectedly \
-             (worlds {:?} -> {:?}, players {} -> {}, plugins {} -> {}, mods {} -> {}, \
-             resource packs {} -> {}); {rollback_note}",
+            "the server software was installed, but the asset check changed unexpectedly \
+             (worlds {:?} -> {:?}, players {} -> {}, resource packs {} -> {}, configs {} -> {}). \
+             The safety backup is at {}.",
             before.worlds,
             after.worlds,
             before.players,
             after.players,
-            before.plugins,
-            after.plugins,
-            before.mods,
-            after.mods,
             before.resource_packs,
-            after.resource_packs
+            after.resource_packs,
+            before.config_files,
+            after.config_files,
+            backup.display()
         ));
     }
-    progress(1.0, "Migration complete");
+
+    let mut notes = Vec::new();
+    if let Some(previous) = &installed.previous_jar {
+        notes.push(format!(
+            "The previous server jar is kept at {}.",
+            previous.strip_prefix(dir).unwrap_or(previous).display()
+        ));
+    }
+    if let Some(build) = &installed.loader_build {
+        notes.push(format!("{} loader build {build}.", software.label()));
+    }
+    if software == Software::Vanilla && before.plugins > 0 {
+        notes.push(
+            "Vanilla does not load plugins. Plugin files stay in plugins/ or plugins-disabled/."
+                .to_string(),
+        );
+    }
+    if content_files.is_empty() {
+        notes.push("No active plugins or mods were found.".to_string());
+    }
+    if content.iter().any(|outcome| {
+        outcome.action == ContentAction::Disabled
+            && outcome.reason.contains("Could not check Modrinth")
+    }) {
+        notes.push(
+            "Some content could not be checked because Modrinth was unreachable; those files were disabled, not guessed."
+                .to_string(),
+        );
+    }
+
+    progress(1.0, "Switch complete");
     Ok(Report {
         source_version: source_version.to_string(),
         target_version: entry.id.clone(),
         software,
         backup,
-        previous_jar,
+        previous_jar: installed.previous_jar,
         assets: after,
+        target_jar: installed.jar,
+        target_launch_args: installed.launch_args,
+        loader_build: installed.loader_build,
+        world_version,
+        downgrade_warning: downgrade,
+        content,
+        notes,
+        completed_at_unix: now_unix(),
     })
+}
+
+/// Path for one server's saved switch report.
+pub fn report_path(app_data: &Path, server_id: &str) -> PathBuf {
+    app_data
+        .join("switch-reports")
+        .join(format!("{}.json", safe_component(server_id)))
+}
+
+/// Saves the report through a temporary file and a rename. A failed save is
+/// returned so the caller can say the switch finished but the report did not.
+pub fn save_report(path: &Path, report: &Report) -> Result<()> {
+    let Some(parent) = path.parent() else {
+        bail!("the switch report path has no folder");
+    };
+    fs::create_dir_all(parent).with_context(|| format!("could not create {}", parent.display()))?;
+    let temp = parent.join(format!(
+        ".crafthost-report-{}-{}.tmp",
+        std::process::id(),
+        now_unix()
+    ));
+    let text =
+        serde_json::to_string_pretty(report).context("could not encode the switch report")?;
+    fs::write(&temp, text).with_context(|| format!("could not write {}", temp.display()))?;
+    if path.exists() {
+        fs::remove_file(path).with_context(|| format!("could not replace {}", path.display()))?;
+    }
+    fs::rename(&temp, path).with_context(|| format!("could not finish {}", path.display()))?;
+    Ok(())
+}
+
+/// Reads a saved report. A missing or unreadable file is `None`; the UI can say
+/// no report exists instead of inventing one.
+pub fn load_report(path: &Path) -> Option<Report> {
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 #[cfg(test)]
@@ -355,6 +1252,34 @@ mod tests {
         fs::write(dir.join("server.jar"), b"old jar").unwrap();
     }
 
+    fn content_file(family: ContentFamily, name: &str) -> ContentFile {
+        ContentFile {
+            family,
+            file_name: name.to_string(),
+            path: PathBuf::from(name),
+        }
+    }
+
+    fn version(id: &str, game: &str, loader: &str) -> ProjectVersion {
+        ProjectVersion {
+            id: id.to_string(),
+            name: id.to_string(),
+            version_number: id.to_string(),
+            version_type: "release".to_string(),
+            game_versions: vec![game.to_string()],
+            loaders: vec![loader.to_string()],
+            date_published: "2026-01-01T00:00:00Z".to_string(),
+            environment: "server_only".to_string(),
+            files: vec![VersionFile {
+                url: "https://example.test/file.jar".to_string(),
+                filename: format!("{id}.jar"),
+                primary: true,
+                size: 10,
+            }],
+            dependencies: Vec::new(),
+        }
+    }
+
     #[test]
     fn inspect_counts_worlds_players_plugins_and_packs() {
         let dir = scratch("inspect");
@@ -366,6 +1291,156 @@ mod tests {
         assert_eq!(assets.mods, 1);
         assert_eq!(assets.resource_packs, 1);
         assert!(assets.config_files >= 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn software_families_are_plugins_or_mods() {
+        assert_eq!(Software::Paper.family(), ContentFamily::Plugins);
+        assert_eq!(Software::Vanilla.family(), ContentFamily::Plugins);
+        assert_eq!(
+            Software::Paper.family().install_kind(),
+            InstallContentKind::Plugins
+        );
+        for software in [
+            Software::Fabric,
+            Software::Quilt,
+            Software::Forge,
+            Software::NeoForge,
+        ] {
+            assert_eq!(software.family(), ContentFamily::Mods);
+            assert_eq!(software.family().install_kind(), InstallContentKind::Mods);
+        }
+    }
+
+    #[test]
+    fn same_family_and_version_keeps_the_file() {
+        let file = content_file(ContentFamily::Mods, "Example.jar");
+        let decision = decide_content(
+            &file,
+            &Software::Quilt,
+            "1.21.4",
+            "1.21.4",
+            ContentLookup::NotNeeded,
+        );
+        assert!(matches!(decision, ContentDecision::Keep { .. }));
+    }
+
+    #[test]
+    fn a_matching_target_build_moves_the_file() {
+        let file = content_file(ContentFamily::Plugins, "Plugin.jar");
+        let decision = decide_content(
+            &file,
+            &Software::Fabric,
+            "1.21.4",
+            "1.21.4",
+            ContentLookup::Match {
+                version: Box::new(version("v2", "1.21.4", "fabric")),
+                file: Box::new(VersionFile {
+                    url: "https://example.test/mod.jar".to_string(),
+                    filename: "Mod.jar".to_string(),
+                    primary: true,
+                    size: 10,
+                }),
+                game_version: "1.21.4".to_string(),
+            },
+        );
+        match decision {
+            ContentDecision::Move { candidate, .. } => {
+                assert_eq!(candidate.file.filename, "Mod.jar");
+                assert_eq!(candidate.game_version, "1.21.4");
+            }
+            other => panic!("expected a move, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_target_build_disables_the_file() {
+        let file = content_file(ContentFamily::Plugins, "Plugin.jar");
+        let decision = decide_content(
+            &file,
+            &Software::Forge,
+            "1.21.4",
+            "1.21.4",
+            ContentLookup::NoMatch,
+        );
+        match decision {
+            ContentDecision::Disable { reason } => {
+                assert!(reason.contains("No mod build"));
+                assert!(reason.contains("cannot load"));
+            }
+            other => panic!("expected a disable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unavailable_check_disables_instead_of_guessing() {
+        let file = content_file(ContentFamily::Mods, "Example.jar");
+        let decision = decide_content(
+            &file,
+            &Software::Fabric,
+            "1.21.4",
+            "1.21.4",
+            ContentLookup::Unavailable("network down".to_string()),
+        );
+        match decision {
+            ContentDecision::Disable { reason } => {
+                assert!(reason.contains("Could not check Modrinth"));
+                assert!(reason.contains("disabled"));
+            }
+            other => panic!("expected a disable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_plugin_is_never_kept_for_a_mod_loader_without_a_build() {
+        let file = content_file(ContentFamily::Plugins, "Plugin.jar");
+        let decision = decide_content(
+            &file,
+            &Software::NeoForge,
+            "1.21.4",
+            "1.21.4",
+            ContentLookup::UnknownProject,
+        );
+        assert!(matches!(decision, ContentDecision::Disable { .. }));
+    }
+
+    #[test]
+    fn downgrade_warning_only_appears_for_a_newer_world() {
+        assert!(downgrade_warning(Some("1.21.5"), "1.21.4").is_some());
+        assert!(downgrade_warning(Some("1.21.4"), "1.21.4").is_none());
+        assert!(downgrade_warning(Some("1.21.3"), "1.21.4").is_none());
+        assert!(downgrade_warning(None, "1.21.4").is_none());
+    }
+
+    #[test]
+    fn report_round_trips_through_disk() {
+        let dir = scratch("report");
+        let path = report_path(&dir, "server/one");
+        let report = Report {
+            source_version: "1.21.4".to_string(),
+            target_version: "1.21.5".to_string(),
+            software: Software::Fabric,
+            backup: dir.join("backup.zip"),
+            previous_jar: None,
+            assets: Assets::default(),
+            target_jar: "fabric-server-launch.jar".to_string(),
+            target_launch_args: String::new(),
+            loader_build: Some("0.20.1".to_string()),
+            world_version: Some("1.21.4".to_string()),
+            downgrade_warning: None,
+            content: vec![ContentOutcome {
+                file: "Example.jar".to_string(),
+                project: "Example".to_string(),
+                action: ContentAction::Kept,
+                reason: "same family".to_string(),
+                new_file: None,
+            }],
+            notes: vec!["note".to_string()],
+            completed_at_unix: 1,
+        };
+        save_report(&path, &report).unwrap();
+        assert_eq!(load_report(&path), Some(report));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -400,7 +1475,7 @@ mod tests {
     }
 
     /// Serves one version metadata document and one jar over loopback, so the
-    /// complete migration path is exercised without Mojang or a 50 MB download.
+    /// complete switch path is exercised without Mojang or a 50 MB download.
     fn tiny_download_server() -> (String, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -430,8 +1505,18 @@ mod tests {
         (format!("http://{address}/meta"), handle)
     }
 
+    fn test_context<'a>(dir: &'a Path, runner: &'a loader::InstallerRunner) -> SwitchContext<'a> {
+        SwitchContext {
+            java: None,
+            installer_runner: runner,
+            modrinth_base: "http://127.0.0.1:9",
+            app_data: dir,
+            server_id: "test",
+        }
+    }
+
     #[test]
-    fn migration_replaces_the_jar_and_keeps_every_asset() {
+    fn migration_replaces_the_jar_and_keeps_worlds() {
         let dir = scratch("migrate");
         asset_fixture(&dir);
         let (url, server) = tiny_download_server();
@@ -440,6 +1525,8 @@ mod tests {
             kind: "release".to_string(),
             url,
         };
+        let runner: loader::InstallerRunner = Arc::new(|_| Ok(()));
+        let context = test_context(&dir, &runner);
         let mut notes = Vec::new();
         let report = migrate(
             &dir,
@@ -447,6 +1534,7 @@ mod tests {
             "26.3",
             &entry,
             Software::Vanilla,
+            &context,
             &mut |_, note| notes.push(note.to_string()),
         )
         .unwrap();
@@ -454,6 +1542,12 @@ mod tests {
 
         assert_eq!(report.target_version, "1.21.5");
         assert_eq!(report.assets, inspect(&dir));
+        assert_eq!(report.assets.worlds, vec!["world", "world_nether"]);
+        assert_eq!(report.assets.players, 2);
+        assert_eq!(report.assets.plugins, 0);
+        assert_eq!(report.assets.mods, 0);
+        assert!(dir.join("plugins-disabled/TestPlugin.jar").is_file());
+        assert!(dir.join("mods-disabled/ExampleMod.jar").is_file());
         let installed = fs::read(dir.join("server.jar")).unwrap();
         assert!(installed.len() > 4096);
         assert!(zip::ZipArchive::new(Cursor::new(installed)).is_ok());
@@ -479,6 +1573,8 @@ mod tests {
             .expect("1.21.5 in Mojang's list");
         let dir = scratch("live-paper");
         asset_fixture(&dir);
+        let runner: loader::InstallerRunner = Arc::new(|_| Ok(()));
+        let context = test_context(&dir, &runner);
         let mut steps = Vec::new();
         let report = migrate(
             &dir,
@@ -486,6 +1582,7 @@ mod tests {
             "26.3",
             &entry,
             Software::Paper,
+            &context,
             &mut |_, note| steps.push(note.to_string()),
         )
         .expect("Paper migration");

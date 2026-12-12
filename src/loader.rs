@@ -783,6 +783,13 @@ impl Prepared {
         &self.staging
     }
 
+    /// The jar and launch arguments the installer produced. A switch copies
+    /// these into the existing server folder instead of committing the staging
+    /// folder as a new server.
+    pub fn prepared_config(&self) -> &ServerConfig {
+        &self.config
+    }
+
     /// Renames the completely prepared folder into place. The destination must
     /// be absent or an existing empty directory; nothing is registered in the
     /// server list before this returns.

@@ -18,7 +18,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Setup").size(15.0).strong());
                 ui.label(
-                    RichText::new("migration, presets and multiworld")
+                    RichText::new("switch, presets and multiworld")
                         .size(11.5)
                         .color(theme::MUTED),
                 );
@@ -29,8 +29,11 @@ impl App {
                     if theme::ghost_button(ui, "Server presets").clicked() {
                         self.open_presets(id);
                     }
-                    if theme::ghost_button(ui, "Migrate version").clicked() {
+                    if theme::ghost_button(ui, "Switch software").clicked() {
                         self.open_migration(id);
+                    }
+                    if theme::ghost_button(ui, "Last switch report").clicked() {
+                        self.open_switch_report(id);
                     }
                 });
             });
@@ -144,8 +147,10 @@ impl App {
             }
             ui.label(
                 RichText::new(
-                    "Migration keeps worlds, player data, plugins, mods and packs, \
-                     makes a safety backup first, and can switch Vanilla ↔ Paper.",
+                    "Switch keeps worlds, player data, plugins, mods and packs, makes a \
+                     safety backup first, and can move between Vanilla, Paper, Fabric, \
+                     Quilt, Forge and NeoForge. Content is checked against Modrinth; \
+                     files without a matching build are disabled, never deleted.",
                 )
                 .size(10.5)
                 .color(theme::MUTED),
@@ -155,6 +160,7 @@ impl App {
 
     pub fn setup_dialogs(&mut self, ctx: &egui::Context) {
         self.migration_dialog(ctx);
+        self.switch_report_dialog(ctx);
         self.presets_dialog(ctx);
         self.multiworld_dialog(ctx);
     }
@@ -180,8 +186,9 @@ impl App {
         let mut migrate = false;
         let mut cancel = false;
         let mut retry = false;
+        let mut stop_requested = false;
 
-        egui::Window::new("Migrate server")
+        egui::Window::new("Switch server software")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -212,7 +219,8 @@ impl App {
                     RichText::new(
                         "Everything in the server folder is kept: worlds and player data, plugins, \
                          mods, resource packs, whitelist/ops and configuration. A safety backup \
-                         of the folder is written before the jar changes.",
+                         of the folder is written before the software changes. The world is never \
+                         regenerated.",
                     )
                     .size(11.5)
                     .color(theme::MUTED),
@@ -221,16 +229,27 @@ impl App {
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(format!(
-                        "Carried across: {} worlds · {} players · {} plugins · {} mods · {} resource packs · {} configs",
-                        assets.worlds.len(),
-                        assets.players,
-                        assets.plugins,
-                        assets.mods,
-                        assets.resource_packs,
-                        assets.config_files
+                        "Carried across: {} · {} · {} · {} · {} · {}",
+                        count_label(assets.worlds.len(), "world", "worlds"),
+                        count_label(assets.players, "player", "players"),
+                        count_label(assets.plugins, "plugin", "plugins"),
+                        count_label(assets.mods, "mod", "mods"),
+                        count_label(assets.resource_packs, "resource pack", "resource packs"),
+                        count_label(assets.config_files, "config", "configs")
                     ))
                     .size(11.5)
                     .color(theme::ACCENT),
+                );
+
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Content check: {} and {} will be checked against Modrinth for the target loader and version. A matching build moves; a file without one goes to plugins-disabled/ or mods-disabled/ and is reported with the reason.",
+                        count_label(assets.plugins, "plugin", "plugins"),
+                        count_label(assets.mods, "mod", "mods")
+                    ))
+                    .size(10.5)
+                    .color(theme::MUTED),
                 );
 
                 ui.add_space(10.0);
@@ -317,9 +336,9 @@ impl App {
                 );
                 ui.label(
                     RichText::new(
-                        "Vanilla and Paper are installed automatically. Forge, Fabric and Quilt \
-                         folders keep their mods and config, but this dialog does not install a \
-                         loader jar.",
+                        "All six targets are installed automatically. The latest stable loader \
+                         build is chosen from the official loader source. Quilt, Forge and \
+                         NeoForge need a matching Java runtime for their installer.",
                     )
                     .size(10.0)
                     .color(theme::MUTED),
@@ -348,11 +367,16 @@ impl App {
 
                 if running {
                     ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Stop the server before migrating.")
-                            .size(11.0)
-                            .color(theme::RED),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Stop the server before switching its software.")
+                                .size(11.0)
+                                .color(theme::RED),
+                        );
+                        if theme::ghost_button(ui, "Stop server").clicked() {
+                            stop_requested = true;
+                        }
+                    });
                 } else if busy {
                     ui.add_space(6.0);
                     ui.label(
@@ -362,27 +386,29 @@ impl App {
                     );
                 }
                 ui.add_space(6.0);
-                ui.label(
-                    RichText::new(
-                        "Downgrades are not guaranteed by Minecraft: old servers can open newer \
-                         worlds, but may lose newer blocks/entities. The pre-migration backup is \
-                         your rollback. Plugins that do not support the target version can fail; \
-                         they are copied unchanged for you to update.",
-                    )
-                    .size(10.5)
-                    .color(theme::AMBER),
+                let downgrade = migration::downgrade_warning(
+                    world_version.as_deref(),
+                    &self.migration.target_version,
                 );
-                if let Some(world_version) = &world_version {
-                    if world_import::version_is_newer(world_version, &self.migration.target_version) {
-                        ui.label(
-                            RichText::new(format!(
-                                "This server's world was saved by Minecraft {world_version}, but the target is {}. An older server cannot read newer chunks: they are dropped and regenerated, and the log says 'chunk data will be lost'. Safe path: keep the server on {world_version} and keep the original world untouched.",
-                                self.migration.target_version
-                            ))
+                if let Some(warning) = &downgrade {
+                    ui.label(
+                        RichText::new(warning)
                             .size(10.5)
                             .color(theme::AMBER),
-                        );
-                    }
+                    );
+                    ui.checkbox(
+                        &mut self.migration.acknowledge_downgrade,
+                        "I understand the downgrade risk and want to switch anyway",
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "The switch keeps the world and its player data. A safety backup is \
+                             written before any file changes.",
+                        )
+                        .size(10.5)
+                        .color(theme::MUTED),
+                    );
                 }
 
                 ui.add_space(10.0);
@@ -392,6 +418,7 @@ impl App {
                         && !busy
                         && (source_supported || self.migration.acknowledge_loader)
                         && !self.migration.target_version.is_empty()
+                        && (downgrade.is_none() || self.migration.acknowledge_downgrade)
                         && !self.jobs.iter().any(|job| {
                             !job.finished
                                 && matches!(
@@ -403,7 +430,7 @@ impl App {
                         .add_enabled(
                             ready,
                             egui::Button::new(
-                                RichText::new("Migrate now")
+                                RichText::new("Switch server")
                                     .color(if ready {
                                         egui::Color32::from_rgb(12, 22, 12)
                                     } else {
@@ -431,6 +458,9 @@ impl App {
 
         if retry {
             self.retry_versions();
+        }
+        if stop_requested {
+            self.stop_server(&id);
         }
         if migrate {
             self.show_migration = false;
@@ -764,4 +794,8 @@ impl App {
             self.show_multiworld = false;
         }
     }
+}
+
+fn count_label(count: usize, singular: &str, plural: &str) -> String {
+    format!("{count} {}", if count == 1 { singular } else { plural })
 }

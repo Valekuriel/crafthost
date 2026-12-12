@@ -1,0 +1,196 @@
+use egui::{Align2, RichText};
+
+use crate::app::App;
+use crate::migration::{ContentAction, Report};
+use crate::theme;
+
+impl App {
+    /// The saved switch report. It is opened after a switch and from the Setup
+    /// card later, so the owner can read what happened after the moment passes.
+    pub fn switch_report_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_switch_report {
+            return;
+        }
+        let mut open = true;
+        let mut close = false;
+        let report = self.switch_report.clone();
+        let error = self.switch_report_error.clone();
+        egui::Window::new("Switch report")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(700.0)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_width(680.0);
+                if let Some(error) = &error {
+                    ui.label(RichText::new(error).size(11.5).color(theme::RED));
+                }
+                if let Some(report) = &report {
+                    report_body(ui, report);
+                } else if error.is_none() {
+                    ui.label(
+                        RichText::new("No saved switch report exists for this server yet.")
+                            .size(11.5)
+                            .color(theme::MUTED),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.separator();
+                if theme::ghost_button(ui, "Close").clicked() {
+                    close = true;
+                }
+            });
+        if close || !open {
+            self.show_switch_report = false;
+        }
+    }
+}
+
+fn report_body(ui: &mut egui::Ui, report: &Report) {
+    ui.label(
+        RichText::new(format!(
+            "{} to Minecraft {} ({})",
+            report.source_version,
+            report.target_version,
+            report.software.label()
+        ))
+        .size(15.0)
+        .strong(),
+    );
+    ui.label(
+        RichText::new(format!(
+            "{} · {} · {} checked",
+            count_label(report.assets.worlds.len(), "world", "worlds"),
+            count_label(report.assets.players, "player", "players"),
+            count_label(report.content.len(), "content file", "content files")
+        ))
+        .size(11.0)
+        .color(theme::MUTED),
+    );
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(format!(
+            "Safety backup: {}",
+            report
+                .backup
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| report.backup.display().to_string())
+        ))
+        .size(10.5)
+        .color(theme::MUTED),
+    );
+    if let Some(build) = &report.loader_build {
+        ui.label(
+            RichText::new(format!("Loader build: {build}"))
+                .size(10.5)
+                .color(theme::MUTED),
+        );
+    }
+    if let Some(world) = &report.world_version {
+        ui.label(
+            RichText::new(format!("World version: {world}"))
+                .size(10.5)
+                .color(theme::MUTED),
+        );
+    }
+    if let Some(warning) = &report.downgrade_warning {
+        ui.add_space(4.0);
+        ui.label(RichText::new(warning).size(10.5).color(theme::AMBER));
+    }
+
+    let moved = report
+        .content
+        .iter()
+        .filter(|outcome| outcome.action == ContentAction::Moved)
+        .count();
+    let kept = report
+        .content
+        .iter()
+        .filter(|outcome| outcome.action == ContentAction::Kept)
+        .count();
+    let disabled = report
+        .content
+        .iter()
+        .filter(|outcome| outcome.action == ContentAction::Disabled)
+        .count();
+    let skipped = report
+        .content
+        .iter()
+        .filter(|outcome| outcome.action == ContentAction::Skipped)
+        .count();
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(format!(
+            "Content: {moved} moved · {kept} kept · {disabled} disabled · {skipped} skipped"
+        ))
+        .size(11.5)
+        .color(theme::ACCENT),
+    );
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.label(RichText::new("Per file").size(12.0).strong());
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .max_height(360.0)
+        .show(ui, |ui| {
+            if report.content.is_empty() {
+                ui.label(
+                    RichText::new("No active plugins or mods were found.")
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+            }
+            for outcome in &report.content {
+                let color = match outcome.action {
+                    ContentAction::Moved => theme::ACCENT,
+                    ContentAction::Kept => theme::MUTED,
+                    ContentAction::Disabled => theme::AMBER,
+                    ContentAction::Skipped => theme::RED,
+                };
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(outcome.action.label().to_uppercase())
+                            .size(9.5)
+                            .strong()
+                            .color(color),
+                    );
+                    ui.label(RichText::new(&outcome.file).size(11.5).strong());
+                    if outcome.project != outcome.file {
+                        ui.label(
+                            RichText::new(format!("· {}", outcome.project))
+                                .size(10.5)
+                                .color(theme::MUTED),
+                        );
+                    }
+                });
+                ui.label(
+                    RichText::new(&outcome.reason)
+                        .size(10.5)
+                        .color(theme::MUTED),
+                );
+                if let Some(new_file) = &outcome.new_file {
+                    ui.label(
+                        RichText::new(format!("New file: {new_file}"))
+                            .size(10.0)
+                            .color(theme::MUTED),
+                    );
+                }
+            }
+        });
+
+    if !report.notes.is_empty() {
+        ui.add_space(6.0);
+        ui.separator();
+        for note in &report.notes {
+            ui.label(RichText::new(note).size(10.5).color(theme::MUTED));
+        }
+    }
+}
+
+fn count_label(count: usize, singular: &str, plural: &str) -> String {
+    format!("{count} {}", if count == 1 { singular } else { plural })
+}
