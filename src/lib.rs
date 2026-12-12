@@ -25,6 +25,7 @@ pub mod playit;
 pub mod presets;
 pub mod pro;
 pub mod process_state;
+pub mod resources;
 pub mod runtime;
 pub mod schedule;
 pub mod software;

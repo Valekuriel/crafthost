@@ -1284,6 +1284,8 @@ pub struct App {
     /// Minecraft player faces for the Players tab: disk cache plus background
     /// fetches. A miss draws initials until the face is ready.
     pub player_faces: crate::player_skin::PlayerFaceCache,
+    /// Background CPU, RAM and disk samples for the selected server and PC.
+    pub resources: crate::resources::ResourceMonitor,
     pub jobs: Vec<Job>,
     /// Grace period after the console accepts `stop` before deletion kills the
     /// process. Injectable so tests can exercise the graceful path quickly.
@@ -1540,6 +1542,7 @@ impl App {
             feedback: crate::feedback::FeedbackUi::default(),
             icons: crate::icons::IconCache::default(),
             player_faces: crate::player_skin::PlayerFaceCache::new(crate::model::player_faces_dir()),
+            resources: crate::resources::ResourceMonitor::new(),
             jobs: Vec::new(),
             delete_grace: Duration::from_secs(10),
             restore_failures: Vec::new(),

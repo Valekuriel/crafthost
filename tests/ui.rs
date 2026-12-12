@@ -419,6 +419,23 @@ fn make_app(ctx: &egui::Context, servers: Vec<ServerConfig>) -> App {
             ..Default::default()
         },
     );
+    // Snapshot baselines must not contain this machine's live load. The real
+    // monitor is exercised by the resource unit tests and at run time.
+    app.resources = crafthost::resources::ResourceMonitor::fixed_for_test(
+        crafthost::resources::ResourceSample {
+            server: Some(crafthost::resources::ServerUsage {
+                cpu_percent: Some(12.3),
+                ram_bytes: Some(1536 * 1024 * 1024),
+                disk_bytes: Some(4608 * 1024 * 1024),
+            }),
+            system: crafthost::resources::SystemUsage {
+                cpu_percent: Some(18.4),
+                ram_used_bytes: Some(12 * 1024 * 1024 * 1024),
+                ram_total_bytes: Some(32 * 1024 * 1024 * 1024),
+                disk_free_bytes: Some(180 * 1024 * 1024 * 1024),
+            },
+        },
+    );
     // Most tests exercise the server view. The separate server-list screen has
     // its own test; production starts on the list.
     app.show_server_list = !has_servers;

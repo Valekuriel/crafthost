@@ -15,6 +15,8 @@ pub const LABEL_MUTED: Color32 = Color32::from_rgb(169, 164, 156);
 pub const ACCENT: Color32 = Color32::from_rgb(104, 196, 92);
 pub const ACCENT_DIM: Color32 = Color32::from_rgb(45, 78, 44);
 pub const AMBER: Color32 = Color32::from_rgb(235, 173, 76);
+/// The resource monitor's requested amber accent (`#d9a441`).
+pub const RESOURCE_AMBER: Color32 = Color32::from_rgb(217, 164, 65);
 pub const RED: Color32 = Color32::from_rgb(226, 96, 96);
 pub const BLUE: Color32 = Color32::from_rgb(108, 166, 232);
 pub const SCROLL_TRACK: Color32 = PANEL;

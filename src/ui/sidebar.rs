@@ -7,6 +7,12 @@ use crate::theme;
 impl App {
     pub fn sidebar(&mut self, ui: &mut egui::Ui) {
         let show_list = self.show_server_list;
+        self.resources.poll();
+        if show_list {
+            // Keep the worker measuring the PC, but not a server that is no
+            // longer on screen.
+            self.resources.watch(None, None);
+        }
         let mut go_list = false;
         let all = egui::Frame::new()
             .fill(if show_list {
@@ -104,12 +110,13 @@ impl App {
             .collect();
 
         let mut pick: Option<String> = None;
+        let reserve = if show_list { 104.0 } else { 235.0 };
 
         theme::scroll_area(
             ui,
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .max_height(ui.available_height() - 104.0),
+                .max_height((ui.available_height() - reserve).max(90.0)),
             |ui| {
                 if rows.is_empty() {
                     ui.add_space(10.0);
@@ -186,15 +193,28 @@ impl App {
             self.open_server(&id);
         }
 
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.add_space(2.0);
-            if theme::ghost_button(ui, "Import Minecraft world").clicked() {
-                self.open_import_menu();
-            }
-            ui.add_space(4.0);
+        if !show_list {
+            self.resource_panel(ui);
+            ui.add_space(6.0);
             if theme::primary_button(ui, "+ New server").clicked() {
                 self.open_new_server();
             }
-        });
+            ui.add_space(4.0);
+            if theme::ghost_button(ui, "Import Minecraft world").clicked() {
+                self.open_import_menu();
+            }
+        } else {
+            // Keep the existing server-list footer pinned to the bottom.
+            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                ui.add_space(2.0);
+                if theme::ghost_button(ui, "Import Minecraft world").clicked() {
+                    self.open_import_menu();
+                }
+                ui.add_space(4.0);
+                if theme::primary_button(ui, "+ New server").clicked() {
+                    self.open_new_server();
+                }
+            });
+        }
     }
 }
