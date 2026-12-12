@@ -15,7 +15,7 @@ use crate::runtime::{read_log_tail, Status};
 
 const RESET: &str = "\x1b[0m";
 
-const DESKTOP_ENTRY: &str = "Desktop öffnen";
+const DESKTOP_ENTRY: &str = "Open desktop";
 
 pub fn run(out: &mut dyn Write, _err: &mut dyn Write) -> Result<(), Failure> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -613,7 +613,7 @@ fn draw_server(app: &mut App, id: &str, action: usize, frame: &mut String) {
         "Live logs",
         "Backup now",
         "Backups",
-        "Desktop öffnen",
+        "Open desktop",
         "Back",
     ];
     for (index, label) in actions.iter().enumerate() {

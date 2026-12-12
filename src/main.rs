@@ -65,6 +65,10 @@ fn main() {
         std::process::exit(crafthost::cli::run(std::slice::from_mut(&mut command)));
     }
 
+    // An installed copy makes its own CLI work on first start and after every
+    // update. A copy with portable.txt next to the exe stays out of PATH.
+    let _ = crafthost::cli::ensure_cli_path_on_start();
+
     let options = crafthost::window::native_options();
     if let Err(error) = eframe::run_native(
         crafthost::window::APP_NAME,

@@ -1300,7 +1300,7 @@ fn title_bar_has_its_own_controls_without_stealing_header_buttons() {
     for label in [
         "CRAFTHOST",
         "Minecraft server manager",
-        "CLI öffnen",
+        "Open CLI",
         "Minimize window",
         "Maximize window",
         "Close window",
@@ -1367,7 +1367,7 @@ fn top_bar_keeps_fixed_height_and_even_spacing() {
     let logo = bounds(&small, "Crafthost logo");
     let brand = bounds(&small, "CRAFTHOST");
     let settings = bounds(&small, "Crafthost settings");
-    let cli = bounds(&small, "CLI öffnen");
+    let cli = bounds(&small, "Open CLI");
     let runtimes = bounds(&small, "3 runtimes");
     let java = bounds(&small, "Java 25");
     let minimize = bounds(&small, "Minimize window");
@@ -1431,7 +1431,7 @@ fn top_bar_keeps_fixed_height_and_even_spacing() {
     let brand = bounds(&wide, "CRAFTHOST");
     let subtitle = bounds(&wide, "Minecraft server manager");
     let settings = bounds(&wide, "Crafthost settings");
-    let cli = bounds(&wide, "CLI öffnen");
+    let cli = bounds(&wide, "Open CLI");
     let minimize = bounds(&wide, "Minimize window");
     let close = bounds(&wide, "Close window");
     for (name, rect) in [
@@ -18252,6 +18252,7 @@ fn update_test_manifest(
         sha256: asset.sha256.clone(),
         size: asset.size,
         notes: "Test release notes for the in-app updater.".to_string(),
+        mandatory: false,
         linux: crafthost::update::LinuxAssets {
             appimage: Some(asset.clone()),
             deb: Some(asset.clone()),
@@ -18352,6 +18353,42 @@ fn linux_manual_update_check_uses_the_same_feed() {
         Some("9.9.9")
     );
     server.join().unwrap();
+}
+
+#[test]
+fn mandatory_update_blocks_the_app_and_a_failed_download_can_be_deferred() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("mandatory-update");
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config("mandatory", "Mandatory", &dir)]);
+    let mut manifest = update_test_manifest(
+        "9.9.9",
+        "https://example.com/Crafthost-9.9.9.exe",
+        b"update bytes",
+    );
+    manifest.mandatory = true;
+    app.update.found = Some(manifest);
+    app.update.checked = true;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label("Mandatory update");
+    harness.get_by_label("Update now");
+    assert!(
+        harness.query_by_label("Start server").is_none(),
+        "the normal app must not be usable behind the mandatory screen"
+    );
+
+    harness.state_mut().update.error = Some("network went away".to_string());
+    harness.state_mut().update.error_title = "Update download failed".to_string();
+    harness.run_steps(2);
+    harness.get_by_label("Retry download");
+    harness.get_by_label("Continue for this session").click();
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("Mandatory update").is_none(),
+        "a failed download can be postponed for this session"
+    );
 }
 
 #[test]

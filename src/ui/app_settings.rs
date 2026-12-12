@@ -50,6 +50,8 @@ impl App {
                         ui.add_space(8.0);
                         self.update_card(ui);
                         ui.add_space(8.0);
+                        self.command_line_card(ui);
+                        ui.add_space(8.0);
                         self.curseforge_card(ui);
                         ui.add_space(8.0);
                         self.feedback_card(ui);
@@ -111,6 +113,82 @@ impl App {
             theme::set_scheme(chosen);
             theme::install(ui.ctx());
             ui.ctx().request_repaint();
+        }
+    }
+
+    /// PATH is the only setup step the CLI needs on Windows. Show the stored
+    /// state, not a guess from this process, and let one button repair it.
+    fn command_line_card(&mut self, ui: &mut egui::Ui) {
+        use crate::cli::{self, CliPathStatus};
+        let status = self
+            .cli_path
+            .get_or_insert_with(cli::cli_path_status)
+            .clone();
+        let mut fix = false;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            card_header(
+                ui,
+                "Command line",
+                "The CLI uses the same exe as the desktop app",
+                |_| {},
+            );
+            match &status {
+                CliPathStatus::InPath => ui.label(
+                    RichText::new(
+                        "On PATH. A freshly opened terminal can run: crafthost list",
+                    )
+                    .size(11.0)
+                    .color(theme::accent()),
+                ),
+                CliPathStatus::NotInPath => ui.label(
+                    RichText::new(
+                        "Not on PATH yet. New terminals cannot find crafthost until this is fixed.",
+                    )
+                    .size(11.0)
+                    .color(theme::red()),
+                ),
+                CliPathStatus::Portable => ui.label(
+                    RichText::new(
+                        "Portable copy. The app keeps PATH unchanged by design. Run crafthost.exe from this folder to use the CLI.",
+                    )
+                    .size(11.0)
+                    .color(theme::muted()),
+                ),
+                CliPathStatus::Unsupported => ui.label(
+                    RichText::new(
+                        "PATH setup is automatic only on Windows. On Linux, start crafthost from the folder on your PATH.",
+                    )
+                    .size(11.0)
+                    .color(theme::muted()),
+                ),
+                CliPathStatus::Error(error) => ui.label(
+                    RichText::new(format!("Could not read the user PATH: {error}"))
+                        .size(11.0)
+                        .color(theme::red()),
+                ),
+            };
+            if matches!(status, CliPathStatus::NotInPath | CliPathStatus::Error(_)) {
+                ui.add_space(3.0);
+                if theme::primary_button(ui, "Fix PATH").clicked() {
+                    fix = true;
+                }
+            }
+        });
+        if fix {
+            match cli::repair_cli_path() {
+                Ok(_) => {
+                    self.cli_path = Some(cli::cli_path_status());
+                    self.toast(
+                        "PATH updated. Open a new terminal, then run: crafthost list",
+                        false,
+                    );
+                }
+                Err(error) => {
+                    self.cli_path = Some(CliPathStatus::Error(error.clone()));
+                    self.toast(format!("Could not fix PATH: {error}"), true);
+                }
+            }
         }
     }
 
@@ -288,9 +366,11 @@ impl App {
         let checking = self.update.check.running();
         let found = self.update.found.clone();
         let ready = self.update.ready.is_some();
-        let skipped = found
-            .as_ref()
-            .is_some_and(|manifest| manifest.version == self.update.skipped);
+        let mandatory = found.as_ref().is_some_and(|manifest| manifest.mandatory);
+        let skipped = !mandatory
+            && found
+                .as_ref()
+                .is_some_and(|manifest| manifest.version == self.update.skipped);
         let blockers = self.update_blockers();
         let mut check = false;
         let mut download = false;
@@ -482,7 +562,7 @@ impl App {
                         if theme::primary_button(ui, "Install and restart").clicked() {
                             install = true;
                         }
-                        if theme::ghost_button(ui, "Update on exit").clicked() {
+                        if !mandatory && theme::ghost_button(ui, "Update on exit").clicked() {
                             defer = true;
                         }
                     } else if self.update.download.is_none()
@@ -494,7 +574,9 @@ impl App {
                         if theme::ghost_button(ui, "Don't skip this version").clicked() {
                             skip = Some(false);
                         }
-                    } else if theme::ghost_button(ui, "Skip this version").clicked() {
+                    } else if !mandatory
+                        && theme::ghost_button(ui, "Skip this version").clicked()
+                    {
                         skip = Some(true);
                     }
                 });
@@ -555,6 +637,139 @@ impl App {
             self.set_update_skipped(skipped);
         }
     }
+
+    /// A mandatory update owns the whole window: version, one update button
+    /// and no skip. A failed download can be put off for this session so a bad
+    /// network never locks the owner out of local servers.
+    pub fn mandatory_update_screen(&mut self, ctx: &egui::Context) -> bool {
+        let Some(manifest) = self.update.found.clone() else {
+            return false;
+        };
+        if !manifest.mandatory || self.update.mandatory_continue {
+            return false;
+        }
+        crate::ui::title_bar::show(ctx, |_| {});
+        let progress = self.update.download.as_ref().and_then(|download| {
+            download
+                .progress
+                .lock()
+                .ok()
+                .map(|guard| (guard.fraction, guard.message.clone()))
+        });
+        let ready = self.update.ready.is_some();
+        let failed =
+            self.update.error.is_some() && self.update.error_title == "Update download failed";
+        let mut update_now = false;
+        let mut retry = false;
+        let mut keep_working = false;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::bg()))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(74.0);
+                    ui.label(
+                        RichText::new("Mandatory update")
+                            .size(30.0)
+                            .strong()
+                            .color(theme::text_strong()),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Crafthost {} is required before you can use this version.",
+                            manifest.version
+                        ))
+                        .size(15.0)
+                        .color(theme::text()),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "This computer has {}. The update keeps your servers and settings.",
+                            crate::update::current_version()
+                        ))
+                        .size(11.5)
+                        .color(theme::muted()),
+                    );
+                    ui.add_space(16.0);
+                    egui::Frame::new()
+                        .fill(theme::panel())
+                        .stroke(egui::Stroke::new(1.0_f32, theme::line()))
+                        .inner_margin(egui::Margin::same(18))
+                        .show(ui, |ui| {
+                            ui.set_width(520.0);
+                            if let Some(notes) = update_notes(&manifest.notes) {
+                                ui.label(RichText::new(notes).size(11.0).color(theme::muted()));
+                                ui.add_space(10.0);
+                            }
+                            if let Some((fraction, message)) = &progress {
+                                ui.add(
+                                    egui::ProgressBar::new(*fraction)
+                                        .desired_height(8.0)
+                                        .fill(theme::accent()),
+                                );
+                                ui.label(RichText::new(message).size(10.5).color(theme::muted()));
+                                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                            } else if failed {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "The download failed: {}",
+                                        self.update.error.as_deref().unwrap_or("unknown error")
+                                    ))
+                                    .size(11.0)
+                                    .color(theme::red()),
+                                );
+                                ui.add_space(8.0);
+                                if theme::primary_button(ui, "Retry download").clicked() {
+                                    retry = true;
+                                }
+                                if theme::ghost_button(ui, "Continue for this session").clicked() {
+                                    keep_working = true;
+                                }
+                            } else if ready {
+                                ui.label(
+                                    RichText::new(
+                                        "The update is downloaded and its SHA-256 is verified.",
+                                    )
+                                    .size(11.0)
+                                    .color(theme::accent()),
+                                );
+                                ui.add_space(8.0);
+                                if theme::primary_button(ui, "Update now").clicked() {
+                                    update_now = true;
+                                }
+                            } else if theme::primary_button(ui, "Update now").clicked() {
+                                update_now = true;
+                            }
+                        });
+                });
+            });
+        if retry {
+            self.begin_update_download();
+        }
+        if update_now {
+            if self.update.ready.is_some() {
+                self.request_update_install();
+            } else {
+                self.begin_update_download();
+            }
+        }
+        if keep_working {
+            self.update.mandatory_continue = true;
+            self.toast(
+                "The mandatory update is postponed for this session. It will be required on the next start.",
+                false,
+            );
+        }
+        true
+    }
+}
+
+fn update_notes(notes: &str) -> Option<String> {
+    let notes = notes.trim();
+    if notes.is_empty() {
+        return None;
+    }
+    Some(shorten_update_notes(notes))
 }
 
 /// The About area. It uses the package version and the one module that owns

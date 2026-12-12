@@ -11,14 +11,11 @@ fn main() {
         // Keep both the brand, not the package tagline, so the prompt says
         // Crafthost and not "Native desktop manager for Minecraft servers".
         resource.set("ProductName", "Crafthost");
-        resource.set("CompanyName", "LittleNightmareServices");
+        resource.set("CompanyName", "Valekuriel");
         resource.set("FileDescription", "Crafthost");
         resource.set("OriginalFilename", "crafthost.exe");
         resource.set("InternalName", "crafthost");
-        resource.set(
-            "LegalCopyright",
-            "Copyright (c) 2026 LittleNightmareServices",
-        );
+        resource.set("LegalCopyright", "Copyright (c) 2026 Valekuriel");
         resource.set("ProductVersion", &version);
         resource.set("FileVersion", &version);
         resource

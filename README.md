@@ -61,8 +61,8 @@ same background jobs. `create` uses `<data folder>/servers/<name>` unless
 for invalid arguments. Errors are one line and include a one-line hint.
 
 `crafthost tui` opens the arrow-key menu with the server list, start/stop, live
-logs, backups and the entry `Desktop öffnen`. The desktop title bar has the
-matching `CLI öffnen` button, which opens a separate terminal running that same
+logs, backups and the entry `Open desktop`. The desktop title bar has the
+matching `Open CLI` button, which opens a separate terminal running that same
 menu. Long commands print background progress and can be interrupted with
 Ctrl+C.
 

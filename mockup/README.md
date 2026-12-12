@@ -59,7 +59,7 @@ live and keeps the wording close to the app:
 
 - The current app lists servers in the sidebar and has no separate server-list
   screen. The mockup adds that screen.
-- The server list shows one online and one stopped server. LittleNightmareServices
+- The server list shows one online and one stopped server. SecondServer
   is a status example; the mockup has no second detail view. Its sidebar link
   returns to the list.
 - Test join is a button in the server header that opens a window today. The

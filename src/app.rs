@@ -816,6 +816,9 @@ pub struct UpdateUi {
     pub notice: Option<String>,
     pub notified_version: String,
     pub pending_on_exit: bool,
+    /// Set only after a mandatory download failed and the user chose to keep
+    /// working. It lasts for this session; the next launch blocks again.
+    pub mandatory_continue: bool,
     /// The app-level settings window owns Crafthost's own updates. The global
     /// top bar opens it on every screen, never a server's Settings tab.
     pub settings_open: bool,
@@ -840,6 +843,7 @@ impl Default for UpdateUi {
             notice: None,
             notified_version: String::new(),
             pending_on_exit: false,
+            mandatory_continue: false,
             settings_open: false,
         }
     }
@@ -1318,6 +1322,8 @@ pub struct App {
     /// URL; production always uses the HTTPS constant in `update`.
     pub update_manifest_url: String,
     pub update: UpdateUi,
+    /// Last PATH state shown in App settings. `None` asks for a fresh read.
+    pub cli_path: Option<crate::cli::CliPathStatus>,
     /// Terms/Privacy and What's new, armed once per version at startup.
     pub startup: StartupUi,
     /// In-app feedback shares the website's one form, route and inbox.
@@ -1601,6 +1607,7 @@ impl App {
             catalog_base: "https://api.modrinth.com/v2".to_string(),
             update_manifest_url: update::MANIFEST_URL.to_string(),
             update: UpdateUi::default(),
+            cli_path: None,
             startup: StartupUi::default(),
             feedback: crate::feedback::FeedbackUi::default(),
             icons: crate::icons::IconCache::default(),
@@ -2060,6 +2067,9 @@ impl App {
         let Some(manifest) = self.update.found.clone() else {
             return;
         };
+        if manifest.mandatory {
+            return;
+        }
         self.update.skipped = if skipped {
             manifest.version.clone()
         } else {
@@ -9011,7 +9021,13 @@ impl App {
                 .creation_flags(CREATE_NEW_CONSOLE)
                 .spawn()
             {
-                self.toast(format!("Could not open the CLI: {error}"), true);
+                self.toast(
+                    format!(
+                        "Could not open a terminal ({error}). Run this in PowerShell: & '{}' tui",
+                        exe.display()
+                    ),
+                    true,
+                );
             }
         }
         #[cfg(not(windows))]
@@ -9064,7 +9080,10 @@ impl App {
             }
             if !opened {
                 self.toast(
-                    "Could not open a terminal. Run crafthost tui in a terminal.",
+                    format!(
+                        "Could not open a terminal. Run this in a terminal: '{}' tui",
+                        exe.display()
+                    ),
                     true,
                 );
             }
@@ -9461,7 +9480,7 @@ impl App {
         if theme::ghost_button(ui, "Crafthost settings").clicked() {
             self.update.settings_open = true;
         }
-        if theme::ghost_button(ui, "CLI öffnen").clicked() {
+        if theme::ghost_button(ui, "Open CLI").clicked() {
             self.open_cli_terminal();
         }
         let scanning = self.java.running() && self.java_list.is_empty();
@@ -10346,6 +10365,10 @@ impl App {
                 );
                 self.ctx.request_repaint();
             }
+            return;
+        }
+
+        if self.mandatory_update_screen(ctx) {
             return;
         }
 

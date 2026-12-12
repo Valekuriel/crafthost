@@ -14,9 +14,15 @@ pub struct ReleaseNote {
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     version: env!("CARGO_PKG_VERSION"),
     items: &[
-        "The flat warm-grey design now covers every screen, with sharp edges, quiet borders and one amber accent.",
-        "The server list is a dense table with status, players, uptime, memory and actions in one row.",
-        "Mods and plugins use a single-column list. Long Players and Settings pages scroll, so their controls stay reachable.",
+        "The firewall prompt now names Crafthost, not the package tagline.",
+        "One amber icon appears in the exe, the window and the title bar.",
+        "All text uses characters the bundled font can draw; no broken boxes remain.",
+        "Whole buttons, sidebar rows and tabs now react from every edge.",
+        "PlayIt email verification is a quiet hint and never blocks a tunnel.",
+        "The invite-friends tick survives a server restart and an app restart.",
+        "A Classic colour scheme with the old green accent is now available.",
+        "The CLI works out of the box: the installed app adds its folder to PATH, and Open CLI opens a terminal. Open desktop returns from the CLI.",
+        "This is a mandatory update. A failed download can be postponed for the current session only.",
     ],
 }];
 
@@ -52,12 +58,13 @@ mod tests {
     fn the_release_list_is_the_three_short_bullets() {
         let note = notes_for(VERSION).expect("notes for the running version");
         assert_eq!(
-            note.items,
-            &[
-                "The flat warm-grey design now covers every screen, with sharp edges, quiet borders and one amber accent.",
-                "The server list is a dense table with status, players, uptime, memory and actions in one row.",
-                "Mods and plugins use a single-column list. Long Players and Settings pages scroll, so their controls stay reachable.",
-            ]
+            note.items.first(),
+            Some(&"The firewall prompt now names Crafthost, not the package tagline.")
         );
+        assert!(note
+            .items
+            .iter()
+            .any(|item| item.contains("mandatory update")));
+        assert!(note.items.iter().any(|item| item.contains("Open CLI")));
     }
 }

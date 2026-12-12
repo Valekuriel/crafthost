@@ -1238,6 +1238,101 @@ pub fn display_available() -> bool {
     }
 }
 
+/// What the desktop shows for the CLI on PATH. It is read from the Windows
+/// user environment, not from this process, so it survives an update and a
+/// newly opened terminal sees the same value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CliPathStatus {
+    InPath,
+    NotInPath,
+    /// A `portable.txt` file next to the exe opts out of any PATH change.
+    Portable,
+    Unsupported,
+    Error(String),
+}
+
+pub fn cli_path_portable() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(folder) = exe.parent() else {
+        return false;
+    };
+    folder.join("portable.txt").is_file() || folder.join("crafthost-portable.txt").is_file()
+}
+
+/// First-start and post-update repair. The current exe folder is added once;
+/// a portable copy is never touched. Returns whether PATH changed.
+pub fn ensure_cli_path_on_start() -> Result<bool, String> {
+    if cli_path_portable() {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        let folder = current_folder()?;
+        let entries = split_path(&read_user_path().map_err(|error| error.message)?);
+        if entries.iter().any(|entry| path_equal(entry, &folder)) {
+            return Ok(false);
+        }
+        let mut entries = entries;
+        entries.insert(0, folder);
+        write_user_path(&join_path(&entries)).map_err(|error| error.message)?;
+        Ok(true)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(false)
+    }
+}
+
+/// The status line in App settings. It reports the stored user PATH even when
+/// this process was started before a repair, so the card can say what a new
+/// terminal will see.
+pub fn cli_path_status() -> CliPathStatus {
+    if cli_path_portable() {
+        return CliPathStatus::Portable;
+    }
+    #[cfg(windows)]
+    {
+        let folder = match current_folder() {
+            Ok(folder) => folder,
+            Err(error) => return CliPathStatus::Error(error),
+        };
+        match read_user_path() {
+            Ok(path) => {
+                if split_path(&path)
+                    .iter()
+                    .any(|entry| path_equal(entry, &folder))
+                {
+                    CliPathStatus::InPath
+                } else {
+                    CliPathStatus::NotInPath
+                }
+            }
+            Err(error) => CliPathStatus::Error(error.message),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        CliPathStatus::Unsupported
+    }
+}
+
+/// The Fix PATH button. It is separate from first-start setup so a user can
+/// repair a removed entry without restarting the app.
+pub fn repair_cli_path() -> Result<bool, String> {
+    ensure_cli_path_on_start()
+}
+
+#[cfg(windows)]
+fn current_folder() -> Result<String, String> {
+    std::env::current_exe()
+        .map_err(|error| format!("could not find the program folder: {error}"))?
+        .parent()
+        .map(|folder| folder.to_string_lossy().into_owned())
+        .ok_or_else(|| "could not find the program folder.".to_string())
+}
+
 #[cfg(windows)]
 fn mode_install(out: &mut dyn Write) -> Result<(), Failure> {
     let folder = std::env::current_exe()
@@ -1329,7 +1424,6 @@ fn path_equal(left: &str, right: &str) -> bool {
 }
 
 #[cfg(windows)]
-#[cfg(windows)]
 fn read_user_path() -> Result<String, Failure> {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegQueryValueExW, KEY_QUERY_VALUE, REG_EXPAND_SZ, REG_SZ,
@@ -1396,7 +1490,7 @@ fn read_user_path() -> Result<String, Failure> {
 }
 
 #[cfg(windows)]
-fn write_user_path(value: &str) -> Result<(), Failure> {
+pub(crate) fn write_user_path(value: &str) -> Result<(), Failure> {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegDeleteValueW, RegSetValueExW, KEY_SET_VALUE, REG_EXPAND_SZ,
     };

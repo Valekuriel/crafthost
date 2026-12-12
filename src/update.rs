@@ -61,6 +61,11 @@ pub struct UpdateManifest {
     pub size: u64,
     #[serde(default)]
     pub notes: String,
+    /// A mandatory release blocks the normal UI until it is installed. It is
+    /// honoured on Windows and Linux; a failed download can be deferred for
+    /// the rest of the session.
+    #[serde(default)]
+    pub mandatory: bool,
     #[serde(default)]
     pub linux: LinuxAssets,
 }
@@ -1192,6 +1197,7 @@ mod tests {
             sha256: asset.sha256.clone(),
             size: asset.size,
             notes: String::new(),
+            mandatory: false,
             linux: LinuxAssets {
                 appimage: Some(asset.clone()),
                 deb: Some(asset.clone()),
