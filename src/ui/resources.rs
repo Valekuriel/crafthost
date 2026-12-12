@@ -25,12 +25,15 @@ impl App {
         let view = ResourceView::from_sample(self.resources.last(), status.is_active());
         ui.add_space(8.0);
         let response = egui::Frame::new()
-            .fill(theme::CARD)
-            .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
-            // The monitor is deliberately angular, unlike the rounded cards.
-            .corner_radius(egui::CornerRadius::ZERO)
-            .inner_margin(egui::Margin::symmetric(9, 7))
+            .fill(egui::Color32::TRANSPARENT)
+            .inner_margin(egui::Margin::symmetric(0, 7))
             .show(ui, |ui| {
+                let rect = ui.max_rect();
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.top(),
+                    egui::Stroke::new(1.0_f32, theme::LINE),
+                );
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {

@@ -1068,14 +1068,14 @@ fn file_row(
 
     let painter = ui.painter();
     if selected {
-        painter.rect_filled(rect, 5.0, theme::CARD_SELECTED);
+        painter.rect_filled(rect, 0.0, theme::CARD_SELECTED);
         painter.rect_filled(
             Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())),
-            2.0,
+            0.0,
             theme::ACCENT,
         );
     } else if hovered {
-        painter.rect_filled(rect, 5.0, theme::CARD_HOVER);
+        painter.rect_filled(rect, 0.0, theme::CARD_HOVER);
     }
     painter.hline(
         rect.x_range(),
@@ -1094,7 +1094,7 @@ fn file_row(
 
     let name_font = FontId::monospace(12.0);
     let name_color = if selected {
-        Color32::WHITE
+        theme::TEXT_STRONG
     } else if entry.kind == EntryKind::Directory {
         theme::BLUE
     } else {
@@ -1212,7 +1212,7 @@ fn elide_text(ui: &egui::Ui, text: &str, font: &FontId, width: f32) -> String {
     let measured = |candidate: &str| {
         ui.fonts(|fonts| {
             fonts
-                .layout_no_wrap(candidate.to_owned(), font.clone(), Color32::WHITE)
+                .layout_no_wrap(candidate.to_owned(), font.clone(), theme::TEXT)
                 .size()
                 .x
         })

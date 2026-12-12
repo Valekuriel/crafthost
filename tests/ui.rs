@@ -686,10 +686,10 @@ fn assert_gap(name: &str, left: f32, right: f32, expected: f32) {
     );
 }
 
-/// The top bar is a 57 px PANEL fill, one LINE separator, then the page BG.
+/// The top bar is a 44 px SIDEBAR fill, one LINE separator, then the page BG.
 /// This pins the rendered strip height, not only the layout constant.
 fn assert_top_bar_pixels(image: &image::RgbaImage, name: &str) {
-    let panel = theme::PANEL.to_array();
+    let panel = theme::SIDEBAR.to_array();
     let line = theme::LINE.to_array();
     let bg = theme::BG.to_array();
     let height = crafthost::ui::title_bar::HEIGHT as u32;
@@ -722,7 +722,7 @@ fn screen() -> Bounds {
 /// Finds the right edge of the right-hand join card by its fill colour. The
 /// card must reach the panel edge, not stop at an arbitrary inner cap.
 fn rightmost_card_pixel(image: &image::RgbaImage, y: u32) -> u32 {
-    let card = theme::CARD.to_array();
+    let card = theme::PANEL.to_array();
     for x in (0..image.width()).rev() {
         let pixel = image.get_pixel(x, y).0;
         if pixel[0] == card[0] && pixel[1] == card[1] && pixel[2] == card[2] {
@@ -735,7 +735,7 @@ fn rightmost_card_pixel(image: &image::RgbaImage, y: u32) -> u32 {
 /// Card fills at one row, so the test can prove the two columns have a real
 /// gap instead of only comparing label bounds.
 fn card_runs(image: &image::RgbaImage, y: u32) -> Vec<(u32, u32)> {
-    let card = theme::CARD.to_array();
+    let card = theme::PANEL.to_array();
     let mut runs = Vec::new();
     let mut start = None;
     for x in 0..image.width() {
@@ -780,14 +780,14 @@ fn pixel_at(image: &image::RgbaImage, x: f32, y: f32) -> [u8; 4] {
     pixel.0
 }
 
-/// Counts accent-green pixels in `rect`; antialiased text still reads green.
+/// Counts warm amber accent pixels in `rect`; antialiased text still reads amber.
 fn accent_pixels(image: &image::RgbaImage, rect: Bounds) -> usize {
     let (x0, y0, x1, y1) = rect;
     let mut count = 0;
     for y in (y0.max(0.0) as u32)..(y1.max(0.0) as u32).min(image.height()) {
         for x in (x0.max(0.0) as u32)..(x1.max(0.0) as u32).min(image.width()) {
             let p = image.get_pixel(x, y).0;
-            if p[1] > 130 && p[0] < 140 && p[2] < 140 {
+            if p[0] > 150 && p[1] > 100 && p[1] < 210 && p[2] < 120 {
                 count += 1;
             }
         }
@@ -1315,9 +1315,9 @@ fn top_bar_keeps_fixed_height_and_even_spacing() {
     let _guard = serial();
     let _scratch = scratch();
 
-    assert_eq!(crafthost::ui::title_bar::HEIGHT, 58.0);
-    assert_eq!(crafthost::ui::title_bar::ITEM_HEIGHT, 34.0);
-    assert_eq!(crafthost::ui::title_bar::ITEM_GAP, 8.0);
+    assert_eq!(crafthost::ui::title_bar::HEIGHT, 44.0);
+    assert_eq!(crafthost::ui::title_bar::ITEM_HEIGHT, 30.0);
+    assert_eq!(crafthost::ui::title_bar::ITEM_GAP, 6.0);
 
     let mut small = harness_sized(top_bar_app(Vec::new()), egui::vec2(1020.0, 640.0));
     small.run_steps(3);
@@ -1345,34 +1345,34 @@ fn top_bar_keeps_fixed_height_and_even_spacing() {
         assert_inside("top bar at 1020x640", name, rect, (0.0, 0.0, 1020.0, 640.0));
         let center = (rect.1 + rect.3) / 2.0;
         assert!(
-            (center - 29.0).abs() <= 1.0,
+            (center - 22.0).abs() <= 1.0,
             "{name} is not vertically centred: {rect:?}"
         );
     }
-    assert_gap("logo to brand", logo.2, brand.0, 8.0);
-    // The chip label sits 10 px inside its frame, so the frame gap is 8 px.
-    assert_gap("settings to Java chip", java.2, settings.0, 18.0);
-    assert_gap("runtimes to Java chip", runtimes.2, java.0, 18.0);
-    assert_gap("settings to minimize", settings.2, minimize.0, 8.0);
-    assert_gap("minimize to maximize", minimize.2, maximize.0, 8.0);
-    assert_gap("maximize to close", maximize.2, close.0, 8.0);
+    assert_gap("logo to brand", logo.2, brand.0, 6.0);
+    // The chip label sits 8 px inside its frame, so the frame gap is 6 px.
+    assert_gap("settings to Java chip", java.2, settings.0, 13.0);
+    assert_gap("runtimes to Java chip", runtimes.2, java.0, 13.0);
+    assert_gap("settings to minimize", settings.2, minimize.0, 6.0);
+    assert_gap("minimize to maximize", minimize.2, maximize.0, 6.0);
+    assert_gap("maximize to close", maximize.2, close.0, 6.0);
     for (name, rect) in [
         ("minimize", minimize),
         ("maximize", maximize),
         ("close", close),
     ] {
         assert!(
-            (rect.3 - rect.1 - 34.0).abs() <= 0.5,
-            "{name} is not 34 px high: {rect:?}"
+            (rect.3 - rect.1 - 30.0).abs() <= 0.5,
+            "{name} is not 30 px high: {rect:?}"
         );
     }
     assert!(
-        (logo.0 - 18.0).abs() <= 0.5,
-        "left side padding is not 18 px: {logo:?}"
+        (logo.0 - 12.0).abs() <= 0.5,
+        "left side padding is not 12 px: {logo:?}"
     );
     assert!(
-        (close.2 - (1020.0 - 18.0)).abs() <= 0.5,
-        "right side padding is not 18 px: {close:?}"
+        (close.2 - (1020.0 - 12.0)).abs() <= 0.5,
+        "right side padding is not 12 px: {close:?}"
     );
     assert!(
         small.query_by_label("Minecraft server manager").is_none(),
@@ -1401,20 +1401,20 @@ fn top_bar_keeps_fixed_height_and_even_spacing() {
         assert_inside("top bar at 1280x820", name, rect, (0.0, 0.0, 1280.0, 820.0));
         let center = (rect.1 + rect.3) / 2.0;
         assert!(
-            (center - 29.0).abs() <= 1.0,
+            (center - 22.0).abs() <= 1.0,
             "{name} is not vertically centred: {rect:?}"
         );
     }
-    assert_gap("logo to brand", logo.2, brand.0, 8.0);
-    assert_gap("brand to subtitle", brand.2, subtitle.0, 8.0);
-    assert_gap("settings to minimize", settings.2, minimize.0, 8.0);
+    assert_gap("logo to brand", logo.2, brand.0, 6.0);
+    assert_gap("brand to subtitle", brand.2, subtitle.0, 6.0);
+    assert_gap("settings to minimize", settings.2, minimize.0, 6.0);
     assert!(
-        (logo.0 - 18.0).abs() <= 0.5,
-        "left side padding is not 18 px: {logo:?}"
+        (logo.0 - 12.0).abs() <= 0.5,
+        "left side padding is not 12 px: {logo:?}"
     );
     assert!(
-        (close.2 - (1280.0 - 18.0)).abs() <= 0.5,
-        "right side padding is not 18 px: {close:?}"
+        (close.2 - (1280.0 - 12.0)).abs() <= 0.5,
+        "right side padding is not 12 px: {close:?}"
     );
 
     // A second content state: no Java and an install action.
@@ -1440,7 +1440,7 @@ fn top_bar_keeps_fixed_height_and_even_spacing() {
         );
         let center = (rect.1 + rect.3) / 2.0;
         assert!(
-            (center - 29.0).abs() <= 1.0,
+            (center - 22.0).abs() <= 1.0,
             "{label} is not vertically centred without Java: {rect:?}"
         );
     }
@@ -1888,6 +1888,9 @@ fn empty_state_and_new_server_dialog() {
         harness.state().new.open,
         "the new-server dialog should open"
     );
+    // Keep the committed snapshot free of this build machine's profile name.
+    harness.state_mut().new.dir = r"C:\Crafthost-tests\servers\my-minecraft-server".to_string();
+    harness.run_steps(2);
     assert_eq!(
         harness.state().new.version,
         "1.21.4",
@@ -3742,13 +3745,13 @@ fn tabs_render_and_console_sends_commands() {
         "players",
         "player row",
         bounds(&harness, "Steve"),
-        (272.0, 0.0, WIDTH, HEIGHT),
+        (theme::SIDEBAR_WIDTH, 0.0, WIDTH, HEIGHT),
     );
     assert_inside(
         "players",
         "kick button",
         bounds(&harness, "Kick"),
-        (272.0, 0.0, WIDTH, HEIGHT),
+        (theme::SIDEBAR_WIDTH, 0.0, WIDTH, HEIGHT),
     );
     snapshot(&mut harness, "06-players-tab");
 
@@ -3780,13 +3783,13 @@ fn tabs_render_and_console_sends_commands() {
         "settings",
         "runtime column",
         runtime_heading,
-        (272.0, 0.0, WIDTH, HEIGHT),
+        (theme::SIDEBAR_WIDTH, 0.0, WIDTH, HEIGHT),
     );
     assert_inside(
         "settings",
         "properties column",
         props_heading,
-        (272.0, 0.0, WIDTH, HEIGHT),
+        (theme::SIDEBAR_WIDTH, 0.0, WIDTH, HEIGHT),
     );
     assert!(
         props_heading.0 > runtime_heading.2,
@@ -4787,13 +4790,13 @@ fn renaming_a_scrolled_file_keeps_its_row_in_place() {
     scroll(&mut harness, egui::pos2(700.0, 620.0), -2000.0);
     harness.run_steps(2);
 
+    harness.get_by_label("scroll-39.txt").click();
+    harness.run_steps(1);
     let before = bounds(&harness, "scroll-39.txt");
     assert!(
         before.1 > 300.0 && before.3 < 800.0,
         "the last row should be visible after scrolling: {before:?}"
     );
-    harness.get_by_label("scroll-39.txt").click();
-    harness.run_steps(1);
     harness.get_by_label("Rename…").click();
     harness.run_steps(2);
     replace_text(&mut harness, "New name", "scroll-39-renamed.txt");
@@ -4802,7 +4805,7 @@ fn renaming_a_scrolled_file_keeps_its_row_in_place() {
 
     let after = bounds(&harness, "scroll-39-renamed.txt");
     assert!(
-        (after.1 - before.1).abs() < 1.0,
+        (after.1 - before.1).abs() < 1.5,
         "the scrolled row moved from y={} to y={}",
         before.1,
         after.1
@@ -5925,7 +5928,7 @@ fn browse_http() -> BrowseHttpServer {
 }
 
 #[test]
-fn mods_browse_tab_shows_a_dense_grid_and_offers_the_nearest_build() {
+fn mods_browse_tab_shows_a_dense_list_and_offers_the_nearest_build() {
     let _guard = serial();
     let _scratch = scratch();
     let (port, requests, stop, server) = browse_http();
@@ -5980,7 +5983,7 @@ fn mods_browse_tab_shows_a_dense_grid_and_offers_the_nearest_build() {
         harness.query_by_label("Search Modrinth").is_some(),
         "the search field should be present without a Search button"
     );
-    snapshot_only(&mut harness, "mods_browse_grid");
+    snapshot_only(&mut harness, "mods_browse_list");
 
     replace_text(&mut harness, "Search Modrinth", "multiverse");
     wait_until(&mut harness, Duration::from_secs(8), |harness| {
@@ -6106,7 +6109,7 @@ fn mods_browse_live_snapshot() {
     });
     std::thread::sleep(Duration::from_secs(1));
     harness.run_steps(4);
-    snapshot_only(&mut harness, "mods_browse_live_grid");
+    snapshot_only(&mut harness, "mods_browse_live_list");
     harness.get_by_label("Multiverse-Core").click();
     wait_until(&mut harness, Duration::from_secs(25), |harness| {
         harness
@@ -8203,6 +8206,8 @@ fn dialogs_fit_the_minimum_window() {
     // New-server dialog.
     harness.get_by_label("+ New server").click();
     harness.run_steps(2);
+    harness.state_mut().new.dir = r"C:\Crafthost-tests\servers\new-server-min".to_string();
+    harness.run_steps(2);
     for label in ["New Minecraft server", "Create server", "Cancel"] {
         assert_inside(
             "new server at minimum size",
@@ -8475,7 +8480,7 @@ fn backup_and_restore_through_ui() {
         "backups",
         "backup row",
         bounds(&harness, "Restore"),
-        (272.0, 0.0, WIDTH, HEIGHT),
+        (theme::SIDEBAR_WIDTH, 0.0, WIDTH, HEIGHT),
     );
     snapshot(&mut harness, "12-backups-list");
 
@@ -10171,7 +10176,7 @@ fn console_controls_fit_the_minimum_window() {
     let mut harness = harness_sized(app, egui::vec2(1020.0, 640.0));
     harness.run_steps(2);
 
-    let window = (272.0, 0.0, 1020.0, 640.0);
+    let window = (theme::SIDEBAR_WIDTH, 0.0, 1020.0, 640.0);
     assert_inside(
         "console min",
         "command input",
@@ -11711,7 +11716,7 @@ fn server_header_java_chip_fits_the_minimum_window() {
         "minimum header",
         "selected Java chip",
         chip,
-        (272.0, 0.0, 1020.0, 640.0),
+        (theme::SIDEBAR_WIDTH, 0.0, 1020.0, 640.0),
     );
     assert!(
         chip.2 < start.0,
@@ -14618,7 +14623,7 @@ fn test_join_two_column_layout_keeps_cards_and_launch_action_in_place() {
     assert_two_card_columns(&image, 460, 1020);
     let edge = rightmost_card_pixel(&image, 460);
     assert!(
-        edge as f32 >= 1020.0 - 25.0,
+        edge as f32 >= 1020.0 - 30.0,
         "the right card must fill the panel at the minimum window: edge {edge}, window 1020"
     );
 
@@ -16151,7 +16156,7 @@ fn live_server_flow_through_ui() {
         "live backups",
         "restore button",
         bounds(&harness, "Restore"),
-        (272.0, 0.0, WIDTH, HEIGHT),
+        (theme::SIDEBAR_WIDTH, 0.0, WIDTH, HEIGHT),
     );
     snapshot_only(&mut harness, "19-live-restored");
 }

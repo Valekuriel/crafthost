@@ -206,7 +206,7 @@ impl App {
                     egui::Frame::new()
                         .fill(theme::CARD)
                         .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
-                        .corner_radius(8)
+                        .corner_radius(egui::CornerRadius::ZERO)
                         .inner_margin(egui::Margin::symmetric(12, 9))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -248,8 +248,9 @@ impl App {
                                                         },
                                                     ),
                                                 )
-                                                .fill(egui::Color32::from_rgb(42, 48, 55))
-                                                .corner_radius(6),
+                                                .fill(theme::CARD)
+                                                .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
+                                                .corner_radius(egui::CornerRadius::ZERO),
                                             )
                                             .on_disabled_hover_text(if busy {
                                                 "Wait for the background job to finish before restoring."

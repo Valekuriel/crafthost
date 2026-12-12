@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use egui::{Align, Color32, Layout, RichText};
+use egui::{Align, Layout, RichText};
 
 use crate::backup::{self, BackupInfo, BackupRunOutcome};
 use crate::catalog;
@@ -9395,18 +9395,18 @@ impl App {
     }
 
     fn empty_state(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(60.0);
+        ui.add_space(28.0);
         ui.vertical_centered(|ui| {
             let (tile, _) =
-                ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
-            ui.painter().rect_filled(tile, 18.0, theme::CARD);
+                ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
+            ui.painter().rect_filled(tile, 0, theme::CARD);
             ui.painter().rect_stroke(
                 tile,
-                18.0,
+                0,
                 egui::Stroke::new(1.0_f32, theme::LINE),
                 egui::StrokeKind::Inside,
             );
-            crate::ui::title_bar::paint_logo(ui, tile.shrink(20.0));
+            crate::ui::title_bar::paint_logo(ui, tile.shrink(12.0));
             ui.add_space(6.0);
             // A painted eyebrow keeps the brand in the title bar the only
             // accessible "CRAFTHOST" label on the empty screen.
@@ -9420,17 +9420,22 @@ impl App {
                 theme::ACCENT,
             );
             ui.add_space(2.0);
-            ui.label(RichText::new("No servers yet").size(24.0).strong());
-            ui.add_space(6.0);
+            ui.label(
+                RichText::new("No servers yet")
+                    .size(20.0)
+                    .strong()
+                    .color(theme::TEXT_STRONG),
+            );
+            ui.add_space(4.0);
             ui.label(
                 RichText::new(
                     "Create a server with one click, or add an existing server folder.\n\
                      Crafthost downloads the vanilla jar, keeps the console live and backs up your worlds.",
                 )
-                .size(13.0)
+                .size(11.5)
                 .color(theme::MUTED),
             );
-            ui.add_space(18.0);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let total = 620.0;
                 let pad = (ui.available_width() - total).max(0.0) / 2.0;
@@ -9686,24 +9691,34 @@ impl App {
     }
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         let tabs = [
-            (Tab::Console, "Console", "Live output"),
-            (Tab::Players, "Players", "Whitelist & ops"),
-            (Tab::Mods, "Mods & Plugins", "Search & install"),
-            (Tab::Files, "Files", "Browse & edit"),
-            (Tab::Backups, "Backups", "World archives"),
-            (Tab::Settings, "Settings", "Runtime & config"),
-            (Tab::Join, "Test join", "Ping & launch"),
+            (Tab::Console, "Console"),
+            (Tab::Players, "Players"),
+            (Tab::Mods, "Mods & Plugins"),
+            (Tab::Files, "Files"),
+            (Tab::Backups, "Backups"),
+            (Tab::Settings, "Settings"),
+            (Tab::Join, "Test join"),
         ];
         let mut chosen: Option<Tab> = None;
-        ui.columns(7, |cols| {
-            for (index, (tab, label, subtitle)) in tabs.iter().enumerate() {
-                if tab_tile(&mut cols[index], label, subtitle, self.tab == *tab).clicked() {
-                    chosen = Some(*tab);
+        let mut strip = ui.available_rect_before_wrap();
+        strip.set_height(theme::TAB_HEIGHT);
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(strip), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (tab, label) in tabs {
+                    if tab_button(ui, label, self.tab == tab).clicked() {
+                        chosen = Some(tab);
+                    }
                 }
-            }
+            });
         });
+        let line = egui::Rect::from_min_max(
+            egui::pos2(strip.left(), strip.bottom() - 1.0),
+            egui::pos2(strip.right(), strip.bottom()),
+        );
+        ui.painter().rect_filled(line, 0, theme::LINE);
         if let Some(tab) = chosen {
             if tab == Tab::Join {
                 if let Some(id) = self.selected.clone() {
@@ -9812,30 +9827,15 @@ impl App {
         let mut action: Option<&str> = None;
         let mut open_list = false;
         egui::Frame::new()
-            .fill(theme::CARD)
-            .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
-            .corner_radius(12)
-            .inner_margin(egui::Margin::symmetric(16, 14))
+            .fill(theme::BG)
+            .inner_margin(egui::Margin::symmetric(0, 6))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let rect = ui.max_rect();
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 2.0)),
-                    0,
-                    theme::ACCENT,
-                );
-                ui.painter().text(
-                    rect.right_top() + egui::vec2(-18.0, 10.0),
-                    egui::Align2::RIGHT_TOP,
-                    cfg.name.chars().next().unwrap_or('C').to_string(),
-                    egui::FontId::proportional(92.0),
-                    theme::ACCENT.gamma_multiply(0.06),
-                );
                 ui.horizontal(|ui| {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Servers").size(10.5).color(theme::MUTED),
+                                RichText::new("Servers").size(9.5).color(theme::MUTED),
                             )
                             .frame(false),
                         )
@@ -9843,14 +9843,19 @@ impl App {
                     {
                         open_list = true;
                     }
-                    ui.label(RichText::new("/").size(10.5).color(theme::MUTED));
-                    ui.label(RichText::new(&cfg.name).size(10.5).color(theme::TEXT));
+                    ui.label(RichText::new("/").size(9.5).color(theme::MUTED));
+                    ui.label(RichText::new(&cfg.name).size(9.5).color(theme::TEXT));
                 });
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&cfg.name).size(26.0).strong());
+                            ui.label(
+                                RichText::new(&cfg.name)
+                                    .size(22.0)
+                                    .strong()
+                                    .color(theme::TEXT_STRONG),
+                            );
                             theme::chip(ui, status.label(), status.color());
                             // A start/stop is not a background job, so give the
                             // status chip a moving indicator of its own instead
@@ -9879,7 +9884,7 @@ impl App {
                         });
                         ui.label(
                             RichText::new(cfg.dir.to_string_lossy().to_string())
-                                .size(11.5)
+                                .size(9.5)
                                 .color(theme::MUTED),
                         );
                         if cfg.tunnel_enabled {
@@ -9937,60 +9942,68 @@ impl App {
                 });
             });
 
-        theme::inset().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let uptime_text = match uptime {
-                    Some(secs) => format_duration(secs),
-                    None => "—".to_string(),
-                };
-                small_stat(ui, "Uptime", &uptime_text);
-                small_stat(ui, "Online", &players.to_string());
-                small_stat(ui, "Memory", &format!("{} MB", cfg.memory_max_mb));
-                let jar_ready = cfg.has_launch_target();
-                let jar_state = if jar_ready { "ready" } else { "missing" };
-                let color = if jar_ready {
-                    theme::MUTED
-                } else {
-                    theme::AMBER
-                };
-                ui.label(
-                    RichText::new(if cfg.launch_args.trim().is_empty() {
-                        "Jar"
+        egui::Frame::new()
+            .fill(theme::PANEL)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let rect = ui.max_rect();
+                let hairline = egui::Stroke::new(1.0_f32, theme::LINE);
+                ui.painter().hline(rect.x_range(), rect.top(), hairline);
+                ui.painter()
+                    .hline(rect.x_range(), rect.bottom() - 0.5, hairline);
+                ui.horizontal(|ui| {
+                    let uptime_text = match uptime {
+                        Some(secs) => format_duration(secs),
+                        None => "—".to_string(),
+                    };
+                    small_stat(ui, "Uptime", &uptime_text);
+                    small_stat(ui, "Online", &players.to_string());
+                    small_stat(ui, "Memory", &format!("{} MB", cfg.memory_max_mb));
+                    let jar_ready = cfg.has_launch_target();
+                    let jar_state = if jar_ready { "ready" } else { "missing" };
+                    let color = if jar_ready {
+                        theme::MUTED
                     } else {
-                        "Launch"
-                    })
-                    .size(11.0)
-                    .color(theme::MUTED),
-                );
-                ui.label(RichText::new(jar_state).size(11.0).color(color));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if theme::ghost_button(ui, "Open folder").clicked() {
-                        minecraft::reveal_dir(&cfg.dir);
-                    }
-                    if !cfg.has_launch_target()
-                        && !self.jobs.iter().any(|j| j.server.as_deref() == Some(id))
-                        && theme::ghost_button(ui, "Download jar").clicked()
-                    {
-                        let wanted = cfg.version.clone();
-                        if wanted.is_empty() {
-                            // A fresh import has no version yet. There is
-                            // nothing to download until one is picked, and
-                            // the new-server form is not the place to pick
-                            // it: send the user to the version picker.
-                            self.tab = Tab::Settings;
-                            self.ensure_versions();
-                            self.toast(
-                                "Choose a Minecraft version in Settings, then press Download.",
-                                false,
-                            );
+                        theme::AMBER
+                    };
+                    ui.label(
+                        RichText::new(if cfg.launch_args.trim().is_empty() {
+                            "Jar"
                         } else {
-                            self.download_version(id, wanted);
+                            "Launch"
+                        })
+                        .size(11.0)
+                        .color(theme::MUTED),
+                    );
+                    ui.label(RichText::new(jar_state).size(11.0).color(color));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::ghost_button(ui, "Open folder").clicked() {
+                            minecraft::reveal_dir(&cfg.dir);
                         }
-                    }
+                        if !cfg.has_launch_target()
+                            && !self.jobs.iter().any(|j| j.server.as_deref() == Some(id))
+                            && theme::ghost_button(ui, "Download jar").clicked()
+                        {
+                            let wanted = cfg.version.clone();
+                            if wanted.is_empty() {
+                                // A fresh import has no version yet. There is
+                                // nothing to download until one is picked, and
+                                // the new-server form is not the place to pick
+                                // it: send the user to the version picker.
+                                self.tab = Tab::Settings;
+                                self.ensure_versions();
+                                self.toast(
+                                    "Choose a Minecraft version in Settings, then press Download.",
+                                    false,
+                                );
+                            } else {
+                                self.download_version(id, wanted);
+                            }
+                        }
+                    });
                 });
             });
-        });
 
         if open_list {
             self.show_server_list = true;
@@ -10009,47 +10022,46 @@ impl App {
 }
 
 fn small_stat(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.label(RichText::new(label).size(11.0).color(theme::MUTED));
-    ui.label(RichText::new(value).size(11.0).color(theme::TEXT).strong());
-    ui.add_space(10.0);
+    ui.label(RichText::new(label).size(9.5).color(theme::MUTED));
+    ui.label(RichText::new(value).size(10.5).color(theme::TEXT).strong());
+    ui.add_space(9.0);
 }
 
 /// One tile in the server view's section bar. The button owns the click and
 /// the accessible name; the frame only supplies the selected tile look.
-fn tab_tile(ui: &mut egui::Ui, label: &str, subtitle: &str, selected: bool) -> egui::Response {
-    let frame = egui::Frame::new()
+fn tab_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    let response = ui.add_sized(
+        egui::vec2(0.0, theme::TAB_HEIGHT),
+        egui::Button::new(RichText::new(label).size(11.5).color(if selected {
+            theme::ACCENT
+        } else {
+            theme::MUTED
+        }))
         .fill(if selected {
             theme::CARD_SELECTED
         } else {
-            theme::CARD
+            egui::Color32::TRANSPARENT
         })
-        .stroke(egui::Stroke::new(
-            1.0_f32,
-            if selected { theme::ACCENT } else { theme::LINE },
-        ))
-        .corner_radius(9)
-        .inner_margin(egui::Margin::symmetric(8, 7));
-    frame
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.vertical_centered(|ui| {
-                let response = ui.add(
-                    egui::Button::new(RichText::new(label).size(12.0).strong().color(
-                        if selected {
-                            Color32::WHITE
-                        } else {
-                            theme::TEXT
-                        },
-                    ))
-                    .frame(false)
-                    .min_size(egui::vec2(ui.available_width(), 18.0)),
-                );
-                ui.label(RichText::new(subtitle).size(9.0).color(theme::MUTED));
-                response
-            })
-            .inner
-        })
-        .inner
+        .stroke(egui::Stroke::NONE)
+        .corner_radius(egui::CornerRadius::ZERO),
+    );
+    let underline = egui::Rect::from_min_max(
+        egui::pos2(response.rect.left(), response.rect.bottom() - 2.0),
+        egui::pos2(response.rect.right(), response.rect.bottom()),
+    );
+    if selected {
+        ui.painter().rect_filled(underline, 0, theme::ACCENT);
+    } else if response.hovered() {
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(
+                response.rect.min,
+                egui::pos2(response.rect.right(), response.rect.bottom() - 2.0),
+            ),
+            0,
+            theme::CARD_HOVER.gamma_multiply(0.5),
+        );
+    }
+    response
 }
 
 pub fn format_duration(secs: u64) -> String {
@@ -10195,8 +10207,8 @@ impl App {
                 egui::TopBottomPanel::top("action-error")
                     .frame(
                         egui::Frame::new()
-                            .fill(theme::RED.gamma_multiply(0.14))
-                            .inner_margin(egui::Margin::symmetric(18, 7)),
+                            .fill(theme::RED_DIM)
+                            .inner_margin(egui::Margin::symmetric(theme::PAGE_MARGIN_X, 6)),
                     )
                     .show(ctx, |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -10236,7 +10248,7 @@ impl App {
                 .frame(
                     egui::Frame::new()
                         .fill(theme::PANEL)
-                        .inner_margin(egui::Margin::symmetric(18, 6)),
+                        .inner_margin(egui::Margin::symmetric(theme::PAGE_MARGIN_X, 6)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -10258,12 +10270,14 @@ impl App {
         }
 
         egui::SidePanel::left("servers")
-            .exact_width(272.0)
+            .exact_width(theme::SIDEBAR_WIDTH)
             .resizable(false)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::PANEL)
-                    .inner_margin(egui::Margin::symmetric(14, 12)),
+                    .fill(theme::SIDEBAR)
+                    .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
+                    .inner_margin(egui::Margin::symmetric(10, 10)),
             )
             .show(ctx, |ui| self.sidebar(ui));
 
@@ -10271,7 +10285,10 @@ impl App {
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG)
-                    .inner_margin(egui::Margin::symmetric(18, 14)),
+                    .inner_margin(egui::Margin::symmetric(
+                        theme::PAGE_MARGIN_X,
+                        theme::PAGE_MARGIN_Y,
+                    )),
             )
             .show(ctx, |ui| self.main_panel(ui));
 

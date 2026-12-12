@@ -735,8 +735,6 @@ fn middle(
         }
         return !browse.page.running() && browse.next_offset < browse.total as usize;
     }
-    let width = ui.available_width();
-    let columns = ((width + 8.0) / 300.0).floor().clamp(1.0, 3.0) as usize;
     let scroll_height = (ui.available_height() - 6.0).max(160.0);
     let output = theme::scroll_area(
         ui,
@@ -745,22 +743,8 @@ fn middle(
             .max_height(scroll_height),
         |ui| {
             let hits = browse.results.clone();
-            for row in hits.chunks(columns) {
-                ui.columns(columns, |cols| {
-                    for (index, hit) in row.iter().enumerate() {
-                        grid_card(
-                            &mut cols[index],
-                            browse,
-                            icons,
-                            hit,
-                            server_version,
-                            root,
-                            world,
-                            actions,
-                        );
-                    }
-                });
-                ui.add_space(2.0);
+            for hit in &hits {
+                browse_row(ui, browse, icons, hit, server_version, root, world, actions);
             }
         },
     );
@@ -768,7 +752,7 @@ fn middle(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn grid_card(
+fn browse_row(
     ui: &mut egui::Ui,
     browse: &BrowseUi,
     icons: &mut IconCache,
@@ -779,15 +763,20 @@ fn grid_card(
     actions: &mut Vec<Action>,
 ) {
     let frame = egui::Frame::new()
-        .fill(theme::PANEL)
-        .stroke(Stroke::new(1.0_f32, theme::LINE.gamma_multiply(0.55)))
-        .inner_margin(egui::Margin::symmetric(9, 8));
+        .fill(egui::Color32::TRANSPARENT)
+        .inner_margin(egui::Margin::symmetric(4, 7));
     let response = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
+        let rect = ui.max_rect();
+        ui.painter().hline(
+            rect.x_range(),
+            rect.bottom() - 0.5,
+            Stroke::new(1.0_f32, theme::LINE),
+        );
         ui.horizontal(|ui| {
             if !hit.icon_url.trim().is_empty() {
                 if let Some(texture) = icons.texture(ui.ctx(), &hit.icon_url) {
-                    ui.add(egui::Image::new(&texture).fit_to_exact_size(egui::vec2(42.0, 42.0)));
+                    ui.add(egui::Image::new(&texture).fit_to_exact_size(egui::vec2(26.0, 26.0)));
                 }
             }
             ui.vertical(|ui| {
@@ -817,6 +806,8 @@ fn grid_card(
                         .truncate(),
                     );
                 }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (label, color) = hit_state(browse, hit, server_version, root, world);
                 ui.label(RichText::new(label).size(9.5).color(color));
             });
@@ -1359,10 +1350,15 @@ fn installed(
         |ui| {
             for row in rows {
                 egui::Frame::new()
-                    .fill(theme::PANEL)
-                    .stroke(Stroke::new(1.0_f32, theme::LINE.gamma_multiply(0.55)))
-                    .inner_margin(egui::Margin::symmetric(9, 6))
+                    .fill(egui::Color32::TRANSPARENT)
+                    .inner_margin(egui::Margin::symmetric(4, 5))
                     .show(ui, |ui| {
+                        let rect = ui.max_rect();
+                        ui.painter().hline(
+                            rect.x_range(),
+                            rect.bottom() - 0.5,
+                            Stroke::new(1.0_f32, theme::LINE),
+                        );
                         ui.horizontal(|ui| {
                             if browse.kind == ContentKind::ResourcePacks {
                                 let mut selected = browse

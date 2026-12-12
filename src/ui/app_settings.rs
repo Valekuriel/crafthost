@@ -30,16 +30,14 @@ impl App {
             .default_width(660.0)
             .show(ctx, |ui| {
                 ui.set_width(640.0);
-                ui.label(RichText::new("Crafthost").size(20.0).strong());
                 ui.label(
                     RichText::new(
-                        "Native Minecraft server manager for Windows. These settings apply to \
-                         the whole app, not to any one server.",
+                        "Settings for the whole app, not for one server. Changes are kept on this computer.",
                     )
-                    .size(11.0)
+                    .size(10.5)
                     .color(theme::MUTED),
                 );
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 theme::scroll_area(
                     ui,
                     egui::ScrollArea::vertical()

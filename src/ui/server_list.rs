@@ -1,13 +1,11 @@
-//! The separate server-list screen. It shows every configured server as a
-//! card, with the same status and actions the server view uses.
+//! Dense server library. One row per server, table columns instead of cards.
 
-use egui::RichText;
+use egui::{Align, Layout, RichText};
 
 use crate::app::{format_duration, App};
 use crate::java_runtime;
 use crate::minecraft::{JavaInstall, Properties};
 use crate::model::ServerConfig;
-use crate::runtime::Status;
 use crate::theme;
 
 enum ListAction {
@@ -16,15 +14,33 @@ enum ListAction {
     Stop,
 }
 
-fn stat(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.vertical(|ui| {
-        ui.label(RichText::new(label).size(9.5).strong().color(theme::MUTED));
-        ui.label(RichText::new(value).size(12.5).color(theme::TEXT));
-    });
-    ui.add_space(18.0);
+const STATUS_W: f32 = 82.0;
+const PLAYERS_W: f32 = 64.0;
+const UPTIME_W: f32 = 70.0;
+const MEMORY_W: f32 = 82.0;
+const ACTIONS_W: f32 = 164.0;
+const ROW_H: f32 = 46.0;
+
+fn col(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, ROW_H),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_height(ROW_H);
+            ui.set_min_width(width);
+            ui.set_max_width(width);
+            add(ui);
+        },
+    );
 }
 
-fn server_card(
+fn header_cell(ui: &mut egui::Ui, width: f32, text: &str) {
+    col(ui, width, |ui| {
+        ui.label(RichText::new(text).size(9.0).strong().color(theme::MUTED));
+    });
+}
+
+fn server_row(
     ui: &mut egui::Ui,
     app: &App,
     cfg: &ServerConfig,
@@ -47,73 +63,100 @@ fn server_card(
         .map(|info| info.manifest.major)
         .or_else(|| app.java_list.first().and_then(JavaInstall::major));
 
-    theme::card().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&cfg.name).size(18.0).strong());
-            theme::chip(ui, status.label(), status.color());
-            if matches!(status, Status::Starting | Status::Stopping) {
-                ui.add(egui::Spinner::new().size(12.0));
-            }
-        });
-        ui.label(
-            RichText::new(cfg.dir.to_string_lossy().to_string())
-                .size(10.0)
-                .color(theme::MUTED),
-        );
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            if !cfg.software.is_empty() {
-                theme::chip(ui, &cfg.software, theme::BLUE);
-            }
-            if !cfg.version.is_empty() {
-                theme::chip(ui, &format!("MC {}", cfg.version), theme::MUTED);
-            }
-            theme::chip(ui, &format!("port {port}"), theme::MUTED);
-            if let Some(java) = java {
-                theme::chip(ui, &format!("Java {java}"), theme::MUTED);
-            }
-        });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            stat(
-                ui,
-                "Players",
-                &match players {
-                    Some(players) => format!("{players} / {max_players}"),
-                    None if status.is_active() => "unknown".to_string(),
-                    None => "—".to_string(),
-                },
+    egui::Frame::new()
+        .fill(egui::Color32::TRANSPARENT)
+        .inner_margin(egui::Margin::symmetric(0, 0))
+        .show(ui, |ui| {
+            let rect = ui.max_rect();
+            ui.painter().hline(
+                rect.x_range(),
+                rect.bottom() - 0.5,
+                egui::Stroke::new(1.0_f32, theme::LINE),
             );
-            stat(
-                ui,
-                "Uptime",
-                &uptime
-                    .map(format_duration)
-                    .unwrap_or_else(|| "—".to_string()),
-            );
-            stat(ui, "Memory", &format!("{} MB", cfg.memory_max_mb));
+            ui.horizontal(|ui| {
+                let fixed = STATUS_W + PLAYERS_W + UPTIME_W + MEMORY_W + ACTIONS_W + 5.0 * 6.0;
+                let name_w = (ui.available_width() - fixed).max(150.0);
+                col(ui, name_w, |ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&cfg.name).size(13.0).strong());
+                        let meta = if cfg.software.is_empty() || cfg.version.is_empty() {
+                            cfg.dir.to_string_lossy().to_string()
+                        } else {
+                            format!("{} · Minecraft {} · port {port}", cfg.software, cfg.version)
+                        };
+                        ui.add(
+                            egui::Label::new(RichText::new(meta).size(9.5).color(theme::MUTED))
+                                .truncate(),
+                        );
+                    });
+                });
+                col(ui, STATUS_W, |ui| {
+                    ui.horizontal(|ui| {
+                        let (dot, _) =
+                            ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot.center(), 3.0, status.color());
+                        ui.label(
+                            RichText::new(status.label())
+                                .size(10.5)
+                                .color(status.color()),
+                        );
+                    });
+                });
+                col(ui, PLAYERS_W, |ui| {
+                    let text = match players {
+                        Some(players) => format!("{players} / {max_players}"),
+                        None if status.is_active() => "—".to_string(),
+                        None => "0 / ".to_string() + &max_players.to_string(),
+                    };
+                    ui.label(RichText::new(text).size(10.5).color(theme::TEXT));
+                });
+                col(ui, UPTIME_W, |ui| {
+                    ui.label(
+                        RichText::new(
+                            uptime
+                                .map(format_duration)
+                                .unwrap_or_else(|| "—".to_string()),
+                        )
+                        .size(10.5)
+                        .color(theme::MUTED),
+                    );
+                });
+                col(ui, MEMORY_W, |ui| {
+                    ui.label(
+                        RichText::new(format!("{} MB", cfg.memory_max_mb))
+                            .size(10.5)
+                            .color(theme::MUTED),
+                    )
+                    .on_hover_text(format!(
+                        "Java {}",
+                        java.map(|j| j.to_string())
+                            .unwrap_or_else(|| "unknown".to_string())
+                    ));
+                });
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ACTIONS_W, ROW_H),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        if status.is_active() {
+                            if theme::ghost_button(ui, "Stop").clicked() {
+                                *action = Some((cfg.id.clone(), ListAction::Stop));
+                            }
+                            if theme::ghost_button(ui, "Open console").clicked() {
+                                *action = Some((cfg.id.clone(), ListAction::Open));
+                            }
+                        } else {
+                            if theme::ghost_button(ui, "Open console").clicked() {
+                                *action = Some((cfg.id.clone(), ListAction::Open));
+                            }
+                            if theme::primary_button(ui, "Start").clicked() {
+                                *action = Some((cfg.id.clone(), ListAction::Start));
+                            }
+                        }
+                    },
+                );
+            });
         });
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if status.is_active() {
-                if theme::primary_button(ui, "Open console").clicked() {
-                    *action = Some((cfg.id.clone(), ListAction::Open));
-                }
-                if theme::ghost_button(ui, "Stop").clicked() {
-                    *action = Some((cfg.id.clone(), ListAction::Stop));
-                }
-            } else {
-                if theme::primary_button(ui, "Start").clicked() {
-                    *action = Some((cfg.id.clone(), ListAction::Start));
-                }
-                if theme::ghost_button(ui, "Open console").clicked() {
-                    *action = Some((cfg.id.clone(), ListAction::Open));
-                }
-            }
-        });
-    });
-    ui.add_space(10.0);
 }
 
 impl App {
@@ -123,29 +166,29 @@ impl App {
             ui.vertical(|ui| {
                 ui.label(
                     RichText::new("YOUR LIBRARY")
-                        .size(10.0)
+                        .size(9.0)
                         .strong()
                         .color(theme::ACCENT),
                 );
-                ui.label(RichText::new("Servers").size(26.0).strong());
+                theme::heading(ui, "Servers");
                 let count = self.cfg.servers.len();
                 ui.label(
                     RichText::new(format!(
-                        "{} server{} on this computer. Open one to see its console, players, files and backups.",
+                        "{} server{} on this computer. Select one to open its console, players, files and backups.",
                         count,
                         if count == 1 { "" } else { "s" }
                     ))
-                    .size(12.0)
+                    .size(10.5)
                     .color(theme::MUTED),
                 );
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if theme::primary_button(ui, "New server").clicked() {
                     open_new = true;
                 }
             });
         });
-        ui.add_space(12.0);
+        ui.add_space(theme::GROUP_GAP);
 
         let servers = self.cfg.servers.clone();
         let mut action: Option<(String, ListAction)> = None;
@@ -153,43 +196,41 @@ impl App {
             ui,
             egui::ScrollArea::vertical().auto_shrink([false, false]),
             |ui| {
-                if ui.available_width() >= 900.0 && servers.len() > 1 {
-                    let half = servers.len().div_ceil(2);
-                    ui.columns(2, |cols| {
-                        for (index, cfg) in servers.iter().enumerate() {
-                            let column = if index < half {
-                                &mut cols[0]
-                            } else {
-                                &mut cols[1]
-                            };
-                            server_card(column, self, cfg, &mut action);
-                        }
-                    });
-                } else {
-                    for cfg in &servers {
-                        server_card(ui, self, cfg, &mut action);
-                    }
+                ui.horizontal(|ui| {
+                    let fixed = STATUS_W + PLAYERS_W + UPTIME_W + MEMORY_W + ACTIONS_W + 5.0 * 6.0;
+                    let name_w = (ui.available_width() - fixed).max(150.0);
+                    header_cell(ui, name_w, "SERVER");
+                    header_cell(ui, STATUS_W, "STATUS");
+                    header_cell(ui, PLAYERS_W, "PLAYERS");
+                    header_cell(ui, UPTIME_W, "UPTIME");
+                    header_cell(ui, MEMORY_W, "MEMORY");
+                    header_cell(ui, ACTIONS_W, "ACTIONS");
+                });
+                for cfg in &servers {
+                    server_row(ui, self, cfg, &mut action);
                 }
 
-                ui.add_space(4.0);
+                ui.add_space(theme::GROUP_GAP);
                 let response = egui::Frame::new()
-                    .fill(theme::CARD)
+                    .fill(egui::Color32::TRANSPARENT)
                     .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
-                    .corner_radius(10)
-                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .inner_margin(egui::Margin::symmetric(10, 9))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("+").size(22.0).color(theme::ACCENT));
+                            ui.label(RichText::new("+").size(18.0).color(theme::ACCENT));
                             ui.vertical(|ui| {
-                                ui.label(RichText::new("Create a server").size(13.0).strong());
+                                ui.label(RichText::new("Create a server").size(12.0).strong());
                                 ui.label(
                                     RichText::new(
                                         "Vanilla, Paper, Fabric, Forge and more. Crafthost downloads and verifies the jar.",
                                     )
-                                    .size(10.5)
+                                    .size(10.0)
                                     .color(theme::MUTED),
                                 );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new("Open").size(10.5).color(theme::MUTED));
                             });
                         });
                     })

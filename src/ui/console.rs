@@ -6,7 +6,7 @@ use crate::theme;
 
 fn line_color(kind: LogKind) -> Color32 {
     match kind {
-        LogKind::Info => Color32::from_rgb(190, 200, 210),
+        LogKind::Info => theme::TEXT,
         LogKind::Warn => theme::AMBER,
         LogKind::Error => theme::RED,
         LogKind::System => theme::ACCENT,
@@ -133,7 +133,7 @@ impl App {
         egui::Frame::new()
             .fill(theme::INPUT)
             .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
-            .corner_radius(10)
+            .corner_radius(egui::CornerRadius::ZERO)
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -196,7 +196,7 @@ impl App {
                         .add(
                             egui::Button::new(RichText::new(quick).size(11.0).color(theme::MUTED))
                                 .fill(Color32::TRANSPARENT)
-                                .corner_radius(5),
+                                .corner_radius(egui::CornerRadius::ZERO),
                         )
                         .clicked()
                         && can_send

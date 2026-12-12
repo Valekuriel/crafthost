@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use egui::{Align2, Color32, RichText};
+use egui::{Align2, RichText};
 
 use super::common::card_header;
 
@@ -114,7 +114,7 @@ impl App {
                     for entry in &entries {
                         egui::Frame::new()
                             .fill(theme::CARD)
-                            .corner_radius(8)
+                            .corner_radius(egui::CornerRadius::ZERO)
                             .inner_margin(10)
                             .show(ui, |ui| {
                                 ui.set_width(510.0);
@@ -2346,7 +2346,7 @@ impl App {
                                         )
                                         .fill(theme::CARD)
                                         .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
-                                        .corner_radius(6)
+                                        .corner_radius(egui::CornerRadius::ZERO)
                                         .min_size(egui::vec2(ui.available_width(), 30.0)),
                                     )
                                     .clicked()
@@ -2598,7 +2598,7 @@ impl App {
                 lines * 14.0 + 46.0
             })
             .unwrap_or(0.0);
-        let scroll_height = (ctx.screen_rect().height() - 190.0 - error_height).clamp(150.0, 620.0);
+        let scroll_height = (ctx.screen_rect().height() - 170.0 - error_height).clamp(150.0, 620.0);
         let mut create = false;
         let mut cancel = false;
         let mut browse = false;
@@ -3381,11 +3381,13 @@ impl App {
                         .color(theme::MUTED),
                 );
                 let old_ram = self.new.ram;
-                ui.add(
-                    egui::Slider::new(&mut self.new.ram, 1024..=16384)
-                        .step_by(512.0)
-                        .show_value(false),
-                );
+                theme::slider_scope(ui, |ui| {
+                    ui.add(
+                        egui::Slider::new(&mut self.new.ram, 1024..=16384)
+                            .step_by(512.0)
+                            .show_value(false),
+                    )
+                });
                 if self.new.ram != old_ram {
                     self.new.ram_auto = false;
                 }
@@ -3810,7 +3812,7 @@ impl App {
                     egui::Frame::new()
                         .fill(theme::RED.gamma_multiply(0.12))
                         .stroke(egui::Stroke::new(1.0_f32, theme::RED.gamma_multiply(0.55)))
-                        .corner_radius(7)
+                        .corner_radius(egui::CornerRadius::ZERO)
                         .inner_margin(egui::Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -4211,7 +4213,7 @@ impl App {
                             egui::Button::new(
                                 RichText::new("Accept and start")
                                     .color(if ready {
-                                        Color32::from_rgb(12, 22, 12)
+                                        theme::ON_ACCENT
                                     } else {
                                         theme::MUTED
                                     })
@@ -4222,7 +4224,7 @@ impl App {
                             } else {
                                 theme::ACCENT_DIM
                             })
-                            .corner_radius(7)
+                            .corner_radius(egui::CornerRadius::ZERO)
                             .min_size(egui::vec2(0.0, 30.0)),
                         )
                         .clicked()

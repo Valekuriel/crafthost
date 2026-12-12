@@ -625,19 +625,23 @@ impl App {
                         });
 
                         ui.add_space(4.0);
-                        ui.add(
-                            egui::Slider::new(&mut cfg.memory_max_mb, 512..=16384)
-                                .step_by(256.0)
-                                .text("Maximum memory"),
-                        );
+                        theme::slider_scope(ui, |ui| {
+                            ui.add(
+                                egui::Slider::new(&mut cfg.memory_max_mb, 512..=16384)
+                                    .step_by(256.0)
+                                    .text("Maximum memory"),
+                            )
+                        });
                         if cfg.memory_min_mb > cfg.memory_max_mb {
                             cfg.memory_min_mb = cfg.memory_max_mb;
                         }
-                        ui.add(
-                            egui::Slider::new(&mut cfg.memory_min_mb, 256..=cfg.memory_max_mb)
-                                .step_by(256.0)
-                                .text("Initial memory"),
-                        );
+                        theme::slider_scope(ui, |ui| {
+                            ui.add(
+                                egui::Slider::new(&mut cfg.memory_min_mb, 256..=cfg.memory_max_mb)
+                                    .step_by(256.0)
+                                    .text("Initial memory"),
+                            )
+                        });
 
                         ui.add_space(4.0);
                         let java_label = ui
@@ -1058,41 +1062,45 @@ impl App {
 
                         ui.add_space(4.0);
                         let mut max_players = props.get_u32("max-players", 20);
-                        if ui
-                            .add(egui::Slider::new(&mut max_players, 1..=200).text("Max players"))
-                            .changed()
+                        if theme::slider_scope(ui, |ui| {
+                            ui.add(egui::Slider::new(&mut max_players, 1..=200).text("Max players"))
+                        })
+                        .changed()
                         {
                             props.set("max-players", max_players.to_string());
                         }
 
                         let mut view_distance = props.get_u32("view-distance", 10);
-                        if ui
-                            .add(
+                        if theme::slider_scope(ui, |ui| {
+                            ui.add(
                                 egui::Slider::new(&mut view_distance, 3..=32).text("View distance"),
                             )
-                            .changed()
+                        })
+                        .changed()
                         {
                             props.set("view-distance", view_distance.to_string());
                         }
 
                         let mut sim_distance = props.get_u32("simulation-distance", 10);
-                        if ui
-                            .add(
+                        if theme::slider_scope(ui, |ui| {
+                            ui.add(
                                 egui::Slider::new(&mut sim_distance, 3..=32)
                                     .text("Simulation distance"),
                             )
-                            .changed()
+                        })
+                        .changed()
                         {
                             props.set("simulation-distance", sim_distance.to_string());
                         }
 
                         let mut spawn_protection = props.get_u32("spawn-protection", 16);
-                        if ui
-                            .add(
+                        if theme::slider_scope(ui, |ui| {
+                            ui.add(
                                 egui::Slider::new(&mut spawn_protection, 0..=64)
                                     .text("Spawn protection"),
                             )
-                            .changed()
+                        })
+                        .changed()
                         {
                             props.set("spawn-protection", spawn_protection.to_string());
                         }

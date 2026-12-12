@@ -432,7 +432,7 @@ impl App {
                             egui::Button::new(
                                 RichText::new("Switch server")
                                     .color(if ready {
-                                        egui::Color32::from_rgb(12, 22, 12)
+                                        theme::ON_ACCENT
                                     } else {
                                         theme::MUTED
                                     })
@@ -443,7 +443,7 @@ impl App {
                             } else {
                                 theme::ACCENT_DIM
                             })
-                            .corner_radius(7)
+                            .corner_radius(egui::CornerRadius::ZERO)
                             .min_size(egui::vec2(0.0, 30.0)),
                         )
                         .clicked()
@@ -749,7 +749,7 @@ impl App {
                                 } else {
                                     theme::ACCENT_DIM
                                 })
-                                .corner_radius(7)
+                                .corner_radius(egui::CornerRadius::ZERO)
                                 .min_size(egui::vec2(0.0, 30.0)),
                         )
                         .clicked()

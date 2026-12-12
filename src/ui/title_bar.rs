@@ -7,22 +7,22 @@
 
 use egui::viewport::ResizeDirection;
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Layout, PointerButton, Pos2, Rect, RichText, Sense,
-    Stroke, StrokeKind, Ui, Vec2, ViewportCommand, WidgetInfo, WidgetType,
+    Align, CornerRadius, CursorIcon, Layout, PointerButton, Pos2, Rect, RichText, Sense, Stroke,
+    StrokeKind, Ui, Vec2, ViewportCommand, WidgetInfo, WidgetType,
 };
 
 use crate::theme;
 
-pub const HEIGHT: f32 = 58.0;
+pub const HEIGHT: f32 = 44.0;
 /// Every title-bar item is laid out inside this fixed row, so a taller label
 /// or button cannot change the strip height or push the row off centre.
-pub const ITEM_HEIGHT: f32 = 34.0;
+pub const ITEM_HEIGHT: f32 = 30.0;
 /// One gap for every pair of title-bar items, left to right.
-pub const ITEM_GAP: f32 = 8.0;
-const SIDE_PADDING: i8 = 18;
-const WINDOW_BUTTON_WIDTH: f32 = 46.0;
+pub const ITEM_GAP: f32 = 6.0;
+const SIDE_PADDING: i8 = 12;
+const WINDOW_BUTTON_WIDTH: f32 = 40.0;
 const RESIZE_EDGE: f32 = 5.0;
-const SUBTITLE_MIN_WIDTH: f32 = 1080.0;
+const SUBTITLE_MIN_WIDTH: f32 = 980.0;
 
 pub fn show(ctx: &egui::Context, content: impl FnOnce(&mut Ui)) {
     let maximized = ctx
@@ -32,13 +32,19 @@ pub fn show(ctx: &egui::Context, content: impl FnOnce(&mut Ui)) {
 
     egui::TopBottomPanel::top("topbar")
         .exact_height(HEIGHT)
+        .show_separator_line(false)
         .frame(
             egui::Frame::new()
-                .fill(theme::PANEL)
+                .fill(theme::SIDEBAR)
                 .inner_margin(egui::Margin::symmetric(SIDE_PADDING, 0)),
         )
         .show(ctx, |ui| {
             let rect = ui.max_rect();
+            ui.painter().hline(
+                rect.x_range(),
+                rect.bottom() - 0.5,
+                Stroke::new(1.0_f32, theme::LINE),
+            );
             // Leave the top few pixels to the resize edge. On a maximized
             // window there is no resize edge, so the whole strip can drag.
             let drag_rect = if maximized {
@@ -65,16 +71,16 @@ pub fn show(ctx: &egui::Context, content: impl FnOnce(&mut Ui)) {
             logo(&mut row);
             row.label(
                 RichText::new(crate::window::BRAND)
-                    .size(19.0)
+                    .size(16.5)
                     .strong()
-                    .color(theme::ACCENT),
+                    .color(theme::TEXT_STRONG),
             );
             // At the minimum window width the status toast and Java chip
             // need the room the subtitle would occupy.
             if row.available_width() >= SUBTITLE_MIN_WIDTH {
                 row.label(
                     RichText::new("Minecraft server manager")
-                        .size(12.0)
+                        .size(10.5)
                         .color(theme::MUTED),
                 );
             }
@@ -95,38 +101,35 @@ pub fn show(ctx: &egui::Context, content: impl FnOnce(&mut Ui)) {
 }
 
 fn logo(ui: &mut Ui) {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Image, true, "Crafthost logo"));
     paint_logo(ui, rect);
 }
 
-/// Draws the branded mark into an existing rectangle. The empty state uses it
-/// inside a rounded tile without allocating a second row.
+/// A flat server rack: three amber rails with a status square on each.
+/// No enclosing box, so the mark cannot read as a checkbox.
 pub(crate) fn paint_logo(ui: &Ui, rect: Rect) {
-    let texture = logo_texture(ui.ctx());
-    ui.painter().image(
-        texture.id(),
-        rect,
-        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-        Color32::WHITE,
-    );
-}
-
-/// The title-bar mark is the same embedded PNG as the window icon. Keeping the
-/// texture in context memory means the 256px image is decoded and uploaded once.
-fn logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
-    let id = egui::Id::new("crafthost-title-logo");
-    if let Some(texture) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id)) {
-        return texture;
+    let painter = ui.painter();
+    let unit = rect.height() / 20.0;
+    for row in 0..3 {
+        let y = rect.top() + (4.0 + row as f32 * 5.5) * unit;
+        painter.rect_filled(
+            Rect::from_min_size(
+                egui::pos2(rect.left() + 2.0 * unit, y - 2.0 * unit),
+                Vec2::splat(2.0 * unit),
+            ),
+            0,
+            theme::ACCENT,
+        );
+        painter.rect_filled(
+            Rect::from_min_size(
+                egui::pos2(rect.left() + 6.0 * unit, y - 0.75 * unit),
+                egui::vec2(12.0 * unit, 1.5 * unit),
+            ),
+            0,
+            theme::ACCENT.gamma_multiply(0.72),
+        );
     }
-    let icon = crate::window::icon();
-    let image = egui::ColorImage::from_rgba_unmultiplied(
-        [icon.width as usize, icon.height as usize],
-        &icon.rgba,
-    );
-    let texture = ctx.load_texture("crafthost-title-logo", image, egui::TextureOptions::LINEAR);
-    ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
-    texture
 }
 
 #[derive(Clone, Copy)]
@@ -162,29 +165,16 @@ fn control(ui: &mut Ui, kind: Control, label: &str) -> egui::Response {
 
     let hovered = response.hovered();
     let close = matches!(kind, Control::Close);
-    let fill = if close && hovered {
+    let icon_color = if close && hovered {
         theme::RED
     } else if hovered {
-        theme::CARD_HOVER
-    } else {
-        Color32::TRANSPARENT
-    };
-    let icon_color = if close && hovered {
-        Color32::WHITE
-    } else if hovered {
-        theme::TEXT
+        theme::TEXT_STRONG
     } else {
         theme::MUTED
     };
 
     let painter = ui.painter();
-    if fill != Color32::TRANSPARENT {
-        painter.rect_filled(
-            rect.shrink2(Vec2::new(2.0, 3.0)),
-            CornerRadius::same(5),
-            fill,
-        );
-    }
+    painter.rect_filled(rect, CornerRadius::ZERO, theme::SIDEBAR);
     let center = rect.center();
     let stroke = Stroke::new(1.5_f32, icon_color);
     match kind {
@@ -200,7 +190,7 @@ fn control(ui: &mut Ui, kind: Control, label: &str) -> egui::Response {
         Control::Maximize => {
             painter.rect_stroke(
                 Rect::from_center_size(center, Vec2::splat(10.0)),
-                CornerRadius::same(1),
+                CornerRadius::ZERO,
                 stroke,
                 StrokeKind::Inside,
             );
@@ -208,13 +198,13 @@ fn control(ui: &mut Ui, kind: Control, label: &str) -> egui::Response {
         Control::Restore => {
             painter.rect_stroke(
                 Rect::from_center_size(center + Vec2::new(2.0, -2.0), Vec2::splat(8.0)),
-                CornerRadius::same(1),
+                CornerRadius::ZERO,
                 stroke,
                 StrokeKind::Inside,
             );
             painter.rect_stroke(
                 Rect::from_center_size(center + Vec2::new(-2.0, 2.0), Vec2::splat(8.0)),
-                CornerRadius::same(1),
+                CornerRadius::ZERO,
                 stroke,
                 StrokeKind::Inside,
             );

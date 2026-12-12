@@ -13,7 +13,7 @@ enum PlayersAction {
 fn action_button(label: &str, color: egui::Color32) -> egui::Button<'static> {
     egui::Button::new(RichText::new(label).size(11.5).color(color))
         .fill(egui::Color32::TRANSPARENT)
-        .corner_radius(5)
+        .corner_radius(egui::CornerRadius::ZERO)
 }
 
 const HEAD_SIZE: f32 = 24.0;
@@ -64,6 +64,16 @@ fn attempts_label(attempts: u32) -> String {
 
 impl App {
     pub fn players_tab(&mut self, ui: &mut egui::Ui, id: &str) {
+        // The moderation card is longer than a 640 px window. Keep every row
+        // and action reachable instead of clipping them below the fold.
+        theme::scroll_area(
+            ui,
+            egui::ScrollArea::vertical().auto_shrink([false, false]),
+            |ui| self.players_content(ui, id),
+        );
+    }
+
+    fn players_content(&mut self, ui: &mut egui::Ui, id: &str) {
         // A duplicate config for an already-running folder has no process of
         // its own; show and command the runtime that owns the folder.
         let runtime_id = self.players_runtime_id(id);
@@ -424,8 +434,8 @@ impl App {
                     let response = ui.add_enabled(
                         enabled,
                         egui::Button::new(RichText::new(label).size(11.5).color(color))
-                            .fill(egui::Color32::from_rgb(42, 48, 55))
-                            .corner_radius(6),
+                            .fill(theme::CARD)
+                            .corner_radius(egui::CornerRadius::ZERO),
                     );
                     if response.on_disabled_hover_text(hint).clicked() {
                         action = Some(if verb == "whitelist add" {
