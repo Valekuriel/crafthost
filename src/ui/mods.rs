@@ -19,6 +19,7 @@ use crate::files::InstallDestination;
 use crate::icons::IconCache;
 use crate::minecraft::{human_bytes, Properties};
 use crate::mods::{self, InstalledFile};
+use crate::packs;
 use crate::runtime::Status;
 use crate::theme;
 
@@ -42,6 +43,9 @@ enum Action {
         enabled: bool,
     },
     Serve(String),
+    ServeSelected,
+    TogglePack(String, bool),
+    ShowDataPack(String),
     SaveServe,
     CancelServe,
     RefreshInstalled,
@@ -87,6 +91,11 @@ impl App {
             cat.browse.records_error = None;
             cat.browse.records_loaded = true;
         }
+        if !cat.browse.packs_loaded {
+            let path = packs::selection_path(&crate::model::data_dir(), id);
+            cat.browse.selected_packs = packs::load_selection(&path);
+            cat.browse.packs_loaded = true;
+        }
         ensure_search(&mut cat.browse, &base, &cfg.version, now);
         if cat.browse.dirty {
             let delay = (cat.browse.debounce_until - now).max(0.0);
@@ -124,18 +133,13 @@ impl App {
         for action in actions {
             match action {
                 Action::SelectKind(kind) => {
-                    cat.browse.kind = kind;
-                    cat.browse.loader = kind.default_loader(&cfg.software);
-                    cat.browse.category = None;
-                    cat.browse.game_version = None;
-                    cat.browse.detail = None;
-                    cat.browse.show_installed = false;
-                    cat.browse.dirty = true;
+                    cat.browse.select_kind(kind, &cfg.software, &cfg.version);
                     cat.browse.debounce_until = self.now;
                 }
                 Action::ShowInstalled(show) => {
                     cat.browse.show_installed = show;
                     cat.browse.detail = None;
+                    cat.browse.serve = None;
                 }
                 Action::OpenDetail(project) => {
                     let detail = BrowseDetail {
@@ -217,52 +221,72 @@ impl App {
                     }
                 }
                 Action::Serve(file_name) => {
-                    let path = cfg.dir.join("resourcepacks").join(&file_name);
-                    let sha1 = content_install::sha1_file(&path).unwrap_or_else(|error| error);
+                    let selected = vec![file_name];
+                    match self.build_serve_pack(&cfg.dir, id, &selected) {
+                        Ok(pack) => cat.browse.serve = Some(pack),
+                        Err(error) => self.toast(error, true),
+                    }
+                }
+                Action::ServeSelected => {
+                    if cat.browse.selected_packs.is_empty() {
+                        self.toast("Choose at least one resource pack first.", true);
+                    } else {
+                        let selected = cat.browse.selected_packs.clone();
+                        match self.build_serve_pack(&cfg.dir, id, &selected) {
+                            Ok(pack) => cat.browse.serve = Some(pack),
+                            Err(error) => self.toast(error, true),
+                        }
+                    }
+                }
+                Action::TogglePack(file_name, selected) => {
+                    if selected {
+                        if !cat
+                            .browse
+                            .selected_packs
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(&file_name))
+                        {
+                            cat.browse.selected_packs.push(file_name);
+                        }
+                    } else {
+                        cat.browse
+                            .selected_packs
+                            .retain(|name| !name.eq_ignore_ascii_case(&file_name));
+                    }
+                    cat.browse
+                        .selected_packs
+                        .sort_by_key(|name| name.to_ascii_lowercase());
+                    let path = packs::selection_path(&crate::model::data_dir(), id);
+                    if let Err(error) = packs::save_selection(&path, &cat.browse.selected_packs) {
+                        self.toast(error, true);
+                    }
+                }
+                Action::ShowDataPack(file_name) => {
                     cat.browse.serve = Some(ServePack {
+                        kind: ContentKind::DataPacks,
                         file_name,
+                        path: None,
                         url: String::new(),
                         require: false,
-                        sha1,
+                        sha1: String::new(),
+                        reason: String::new(),
+                        files: Vec::new(),
                         error: None,
                     });
                 }
                 Action::CancelServe => cat.browse.serve = None,
                 Action::SaveServe => {
                     if let Some(serve) = cat.browse.serve.clone() {
-                        match content_install::validate_public_url(&serve.url) {
-                            Ok(url) => {
-                                let path = cfg.dir.join("resourcepacks").join(&serve.file_name);
-                                match content_install::sha1_file(&path) {
-                                    Ok(sha1) => {
-                                        let mut props = Properties::load(&cfg.dir);
-                                        props.set("resource-pack", url);
-                                        props.set("resource-pack-sha1", sha1);
-                                        props.set_bool("require-resource-pack", serve.require);
-                                        match self.save_server_properties(id, &props) {
-                                            Ok(()) => {
-                                                cat.browse.serve = None;
-                                                self.toast(
-                                                    format!(
-                                                        "Serving {} to players. Restart the server to apply it.",
-                                                        serve.file_name
-                                                    ),
-                                                    false,
-                                                );
-                                            }
-                                            Err(error) => {
-                                                if let Some(open) = cat.browse.serve.as_mut() {
-                                                    open.error = Some(error);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(error) => {
-                                        if let Some(open) = cat.browse.serve.as_mut() {
-                                            open.error = Some(error);
-                                        }
-                                    }
-                                }
+                        match self.save_serve_pack(id, &serve) {
+                            Ok(()) => {
+                                cat.browse.serve = None;
+                                self.toast(
+                                    format!(
+                                        "Serving {} to players. Restart the server to apply it.",
+                                        serve.file_name
+                                    ),
+                                    false,
+                                );
                             }
                             Err(error) => {
                                 if let Some(open) = cat.browse.serve.as_mut() {
@@ -272,7 +296,11 @@ impl App {
                         }
                     }
                 }
-                Action::RefreshInstalled => cat.browse.records_loaded = false,
+                Action::RefreshInstalled => {
+                    cat.browse.records_loaded = false;
+                    cat.browse.packs_loaded = false;
+                    cat.browse.serve = None;
+                }
                 Action::RetryTags => {
                     cat.browse.tags_key = None;
                     cat.browse.tags = Async::new();
@@ -290,6 +318,55 @@ impl App {
             begin_search(&mut cat.browse, &base, offset);
         }
         self.server_ui.entry(id.to_string()).or_default().catalog = cat;
+    }
+
+    fn build_serve_pack(
+        &mut self,
+        dir: &Path,
+        id: &str,
+        files: &[String],
+    ) -> Result<ServePack, String> {
+        let built = packs::build_required(dir, &crate::model::data_dir(), id, files)?;
+        let (url, reason) = self.pack_url(id)?;
+        let file_name = if built.count == 1 {
+            files[0].clone()
+        } else {
+            format!("{} required packs", built.count)
+        };
+        Ok(ServePack {
+            kind: ContentKind::ResourcePacks,
+            file_name,
+            path: Some(built.path),
+            url,
+            require: false,
+            sha1: built.sha1,
+            reason,
+            files: files.to_vec(),
+            error: None,
+        })
+    }
+
+    fn save_serve_pack(&mut self, id: &str, serve: &ServePack) -> Result<(), String> {
+        if serve.kind != ContentKind::ResourcePacks {
+            return Err("A data pack is used by the world and has no download link.".to_string());
+        }
+        let path = serve
+            .path
+            .as_ref()
+            .ok_or_else(|| "Build the required pack first.".to_string())?;
+        let url = content_install::validate_public_url(&serve.url)?;
+        let sha1 = content_install::sha1_file(path)?;
+        let mut props = Properties::load(
+            &self
+                .cfg
+                .find(id)
+                .ok_or_else(|| "That server is no longer in the list.".to_string())?
+                .dir,
+        );
+        props.set("resource-pack", url);
+        props.set("resource-pack-sha1", sha1);
+        props.set_bool("require-resource-pack", serve.require);
+        self.save_server_properties(id, &props)
     }
 }
 
@@ -395,15 +472,17 @@ fn poll_page(browse: &mut BrowseUi) {
     }
     match result {
         Ok(page) => {
+            let mut hits = page.hits;
+            hits.retain(|hit| hit_matches_filters(hit, &browse.game_version, &browse.loader));
             if request.offset == 0 {
-                browse.results = page.hits;
+                browse.results = hits;
             } else {
                 let mut seen: std::collections::HashSet<String> = browse
                     .results
                     .iter()
                     .map(|hit| hit.project_id.clone())
                     .collect();
-                for hit in page.hits {
+                for hit in hits {
                     if seen.insert(hit.project_id.clone()) {
                         browse.results.push(hit);
                     }
@@ -590,7 +669,7 @@ fn middle(
     let mut sort = browse.sort;
     ui.horizontal(|ui| {
         let count = if browse.searched {
-            format!("{} results", browse.total)
+            format!("{} shown", browse.results.len())
         } else if browse.page.running() {
             "loading…".to_string()
         } else {
@@ -654,7 +733,7 @@ fn middle(
                 .color(theme::MUTED),
             );
         }
-        return false;
+        return !browse.page.running() && browse.next_offset < browse.total as usize;
     }
     let width = ui.available_width();
     let columns = ((width + 8.0) / 300.0).floor().clamp(1.0, 3.0) as usize;
@@ -754,6 +833,33 @@ fn grid_card(
     if click.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+}
+
+fn hit_matches_filters(
+    hit: &ProjectHit,
+    game_version: &Option<String>,
+    loader: &Option<String>,
+) -> bool {
+    if let Some(version) = game_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        if !hit.versions.is_empty() && !hit.has_game_version(version) {
+            return false;
+        }
+    }
+    if let Some(loader) = loader.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        if !hit.categories.is_empty()
+            && !hit
+                .categories
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(loader))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn hit_state(
@@ -1213,6 +1319,25 @@ fn installed(
         .size(10.0)
         .color(theme::MUTED),
     );
+    if browse.kind == ContentKind::ResourcePacks {
+        ui.horizontal(|ui| {
+            let count = browse.selected_packs.len();
+            if theme::primary_button_enabled(
+                ui,
+                &format!("Serve required pack ({count})"),
+                count > 0,
+            )
+            .clicked()
+            {
+                actions.push(Action::ServeSelected);
+            }
+            ui.label(
+                RichText::new("Top row wins when packs share a file.")
+                    .size(9.5)
+                    .color(theme::MUTED),
+            );
+        });
+    }
     let Some(rows) = installed_rows(root, browse.kind, world, &browse.records) else {
         ui.label(RichText::new("This content type has no server folder.").size(11.0));
         return;
@@ -1239,6 +1364,16 @@ fn installed(
                     .inner_margin(egui::Margin::symmetric(9, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            if browse.kind == ContentKind::ResourcePacks {
+                                let mut selected = browse
+                                    .selected_packs
+                                    .iter()
+                                    .any(|name| name.eq_ignore_ascii_case(&row.file_name));
+                                if ui.checkbox(&mut selected, "Use").changed() {
+                                    actions
+                                        .push(Action::TogglePack(row.file_name.clone(), selected));
+                                }
+                            }
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(&row.title).size(12.0).strong());
                                 let state = if row.disabled {
@@ -1267,10 +1402,14 @@ fn installed(
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if browse.kind == ContentKind::ResourcePacks
-                                    && theme::ghost_button(ui, "Serve this pack to players")
-                                        .clicked()
+                                    && theme::ghost_button(ui, "Serve this pack").clicked()
                                 {
                                     actions.push(Action::Serve(row.file_name.clone()));
+                                }
+                                if browse.kind == ContentKind::DataPacks
+                                    && theme::ghost_button(ui, "Data pack details").clicked()
+                                {
+                                    actions.push(Action::ShowDataPack(row.file_name.clone()));
                                 }
                                 if row.jar {
                                     let label = if row.disabled { "Enable" } else { "Disable" };
@@ -1302,7 +1441,7 @@ fn installed(
                 ui.add_space(2.0);
             }
             if let Some(serve) = browse.serve.clone() {
-                serve_panel(ui, browse, &serve, actions);
+                serve_panel(ui, browse, world, &serve, actions);
             }
         },
     );
@@ -1311,6 +1450,7 @@ fn installed(
 fn serve_panel(
     ui: &mut egui::Ui,
     browse: &mut BrowseUi,
+    world: &str,
     serve: &ServePack,
     actions: &mut Vec<Action>,
 ) {
@@ -1320,20 +1460,40 @@ fn serve_panel(
         .stroke(Stroke::new(1.0_f32, theme::AMBER.gamma_multiply(0.5)))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
+            if serve.kind == ContentKind::DataPacks {
+                ui.label(RichText::new("Data pack installed").size(12.0).strong());
+                ui.label(
+                    RichText::new(format!(
+                        "{} is active in {world}. Minecraft loads it when the world starts.",
+                        serve.file_name
+                    ))
+                    .size(10.0)
+                    .color(theme::MUTED),
+                );
+                if theme::ghost_button(ui, "Close").clicked() {
+                    actions.push(Action::CancelServe);
+                }
+                return;
+            }
+            let title = if serve.files.len() > 1 {
+                format!("Serve {} as one pack", serve.file_name)
+            } else {
+                format!("Serve {} to players", serve.file_name)
+            };
+            ui.label(RichText::new(title).size(12.0).strong());
             ui.label(
-                RichText::new(format!("Serve {} to players", serve.file_name))
-                    .size(12.0)
-                    .strong(),
+                RichText::new("Players get this pack when they join.")
+                    .size(10.0)
+                    .color(theme::MUTED),
             );
-            ui.label(
-                RichText::new(
-                    "Crafthost has no public file server for packs, and the playit tunnel forwards only the Minecraft port. Paste a public http:// or https:// URL where this file can be downloaded. A localhost URL is refused because other players cannot reach it.",
-                )
-                .size(10.0)
-                .color(theme::MUTED),
-            );
+            ui.label(RichText::new(&serve.reason).size(10.0).color(theme::MUTED));
             let mut url = serve.url.clone();
-            let field = theme::field(ui, "Public pack URL", "https://example.com/pack.zip", &mut url);
+            let field = theme::field(
+                ui,
+                "Pack link",
+                "http://host:port/packs/.../required.zip",
+                &mut url,
+            );
             if field.changed() {
                 if let Some(open) = browse.serve.as_mut() {
                     open.url = url;
@@ -1341,15 +1501,12 @@ fn serve_panel(
                 }
             }
             ui.label(
-                RichText::new(format!("resource-pack-sha1: {}", serve.sha1))
+                RichText::new(format!("SHA-1: {}", serve.sha1))
                     .size(9.5)
                     .color(theme::MUTED),
             );
             let mut require = serve.require;
-            if ui
-                .checkbox(&mut require, "Require this resource pack")
-                .changed()
-            {
+            if ui.checkbox(&mut require, "Require it").changed() {
                 if let Some(open) = browse.serve.as_mut() {
                     open.require = require;
                 }

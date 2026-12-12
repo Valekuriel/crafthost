@@ -26,6 +26,7 @@ use crate::migration::{self, Assets, Software};
 use crate::minecraft::{self, JavaInstall, Properties, VersionEntry};
 use crate::model::{AppConfig, PlayitTunnel, ServerConfig, TunnelProvider};
 use crate::multiworld::{self, WorldEnvironment, WorldSpec};
+use crate::pack_host;
 use crate::playit;
 use crate::presets::{self, ServerPreset};
 use crate::process_state;
@@ -292,6 +293,10 @@ pub struct BrowseUi {
     pub records_error: Option<String>,
     pub show_installed: bool,
     pub serve: Option<ServePack>,
+    /// Resource-pack ZIP names selected for the merged required pack, in the
+    /// order shown in the installed list. The first name wins.
+    pub selected_packs: Vec<String>,
+    pub packs_loaded: bool,
 }
 
 pub struct BrowseDetail {
@@ -304,10 +309,15 @@ pub struct BrowseDetail {
 
 #[derive(Clone)]
 pub struct ServePack {
+    pub kind: ContentKind,
     pub file_name: String,
+    /// The merged ZIP that the host serves. `None` for a data-pack details panel.
+    pub path: Option<std::path::PathBuf>,
     pub url: String,
     pub require: bool,
     pub sha1: String,
+    pub reason: String,
+    pub files: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -340,6 +350,8 @@ impl Default for BrowseUi {
             records_error: None,
             show_installed: false,
             serve: None,
+            selected_packs: Vec::new(),
+            packs_loaded: false,
         }
     }
 }
@@ -360,7 +372,7 @@ impl BrowseUi {
                 .unwrap_or(ContentKind::ResourcePacks);
         }
         self.prepared_for = Some(key);
-        self.game_version = None;
+        self.game_version = self.server_version(version);
         self.loader = self.kind.default_loader(software);
         self.category = None;
         self.query.clear();
@@ -375,7 +387,31 @@ impl BrowseUi {
         self.detail = None;
         self.show_installed = false;
         self.serve = None;
+        self.selected_packs.clear();
+        self.packs_loaded = false;
         self.records_loaded = false;
+    }
+
+    /// Starts a new content category on the server's own version and loader.
+    pub fn select_kind(&mut self, kind: ContentKind, software: &str, version: &str) {
+        self.kind = kind;
+        self.game_version = self.server_version(version);
+        self.loader = kind.default_loader(software);
+        self.category = None;
+        self.detail = None;
+        self.show_installed = false;
+        self.serve = None;
+        self.results.clear();
+        self.total = 0;
+        self.next_offset = 0;
+        self.searched = false;
+        self.error = None;
+        self.dirty = true;
+    }
+
+    fn server_version(&self, version: &str) -> Option<String> {
+        let version = version.trim();
+        (!version.is_empty()).then(|| version.to_string())
     }
 }
 
@@ -1322,6 +1358,10 @@ pub struct App {
     pub playit: playit::Playit,
     pub playit_pending: HashMap<String, PendingPlayit>,
     pub playit_servers: HashMap<String, playit::ServerTunnels>,
+    /// The HTTP host that serves merged required resource packs on the local
+    /// network. Started on demand; the port stays stable for this app run.
+    pub pack_host: Option<pack_host::PackHost>,
+    pub pack_host_error: Option<String>,
     /// Tests inject a local fake child; production starts system OpenSSH.
     pub tunnel_launcher: tunnel::Launcher,
     /// Java paths the user chose to start without a rule for this session; do
@@ -1570,6 +1610,8 @@ impl App {
             playit: playit::Playit::default(),
             playit_pending: HashMap::new(),
             playit_servers: HashMap::new(),
+            pack_host: None,
+            pack_host_error: None,
             tunnel_launcher: tunnel::production_launcher(),
             firewall_skipped: Vec::new(),
             firewall_override: None,
@@ -2823,6 +2865,7 @@ impl App {
                     ui.restart_at = None;
                     ui.started_port = Some(launch_port);
                 }
+                let _ = self.ensure_pack_host();
                 if cfg.tunnel_enabled {
                     self.start_tunnel(id);
                 }
@@ -2931,6 +2974,7 @@ impl App {
             .and_then(|ui| ui.started_port)
             .unwrap_or_else(|| Properties::load(&cfg.dir).port());
         let port = playit::local_port(&cfg, server_port);
+        let pack_port = self.ensure_pack_host().ok();
         let result: Arc<Mutex<Option<Result<playit::ServerTunnels, String>>>> =
             Arc::new(Mutex::new(None));
         let worker_result = result.clone();
@@ -2945,6 +2989,7 @@ impl App {
         );
         let server_id = id.to_string();
         let server_name = cfg.name.clone();
+        let pack_secret = secret.clone();
         let fallback = cfg.tunnel_fallback;
         let bedrock =
             (cfg.playit_bedrock && kind != playit::TunnelKind::RawUdp).then_some(cfg.bedrock_port);
@@ -2964,6 +3009,21 @@ impl App {
                 // Keep any tunnel that was already created. Stop only stops the
                 // agent; the next Start reuses the same address.
                 outcome = Err("tunnel setup was cancelled".to_string());
+            }
+            if let (Ok(tunnels), Some(pack_port)) = (outcome.as_mut(), pack_port) {
+                match playit::start_pack_tunnel(
+                    &api,
+                    &pack_secret,
+                    &server_id,
+                    &server_name,
+                    pack_port,
+                ) {
+                    Ok(tunnel) => tunnels.packs = Some(tunnel),
+                    Err(error) => {
+                        tunnels.warning =
+                            Some(format!("The resource-pack tunnel is not live yet: {error}"));
+                    }
+                }
             }
             if let Ok(mut slot) = worker_result.lock() {
                 *slot = Some(outcome);
@@ -3008,6 +3068,58 @@ impl App {
             let ids = ids.to_vec();
             std::thread::spawn(move || playit::delete_tunnels(&api, &secret, &ids));
         }
+    }
+
+    /// Starts the local pack host once and returns its stable port. A failure is
+    /// kept for the serve panel instead of blocking a server start.
+    pub fn ensure_pack_host(&mut self) -> Result<u16, String> {
+        if let Some(host) = &self.pack_host {
+            return Ok(host.port());
+        }
+        match pack_host::PackHost::start(crate::model::data_dir()) {
+            Ok(host) => {
+                let port = host.port();
+                self.pack_host = Some(host);
+                self.pack_host_error = None;
+                Ok(port)
+            }
+            Err(error) => {
+                self.pack_host_error = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    /// The address players should use right now. A raw-TCP playit tunnel that
+    /// points at the pack host wins; otherwise the local network address is the
+    /// valid one. The second value is the one-line reason shown in the panel.
+    pub fn pack_url(&mut self, id: &str) -> Result<(String, String), String> {
+        self.ensure_pack_host()?;
+        if let Some(address) = self
+            .playit_servers
+            .get(id)
+            .and_then(|server| server.packs.as_ref())
+            .map(|tunnel| tunnel.address.clone())
+        {
+            let url = self
+                .pack_host
+                .as_ref()
+                .map(|host| host.tunnel_url(id, &address))
+                .ok_or_else(|| "The resource-pack host is not ready.".to_string())?;
+            return Ok((
+                url,
+                "Tunnel link: it works for players outside your network.".to_string(),
+            ));
+        }
+        let url = self
+            .pack_host
+            .as_ref()
+            .map(|host| host.local_url(id))
+            .ok_or_else(|| "The resource-pack host is not ready.".to_string())?;
+        Ok((
+            url,
+            "Local network link: it works for players on the same network.".to_string(),
+        ))
     }
 
     pub fn tunnel_address(&self, id: &str) -> Option<String> {

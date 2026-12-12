@@ -509,6 +509,7 @@ impl Playit {
             .iter()
             .chain(tunnels.fallback.iter())
             .chain(tunnels.bedrock.iter())
+            .chain(tunnels.packs.iter())
             .map(|tunnel| tunnel.id.clone())
             .collect::<Vec<_>>();
         let address = tunnels
@@ -744,6 +745,8 @@ pub struct ServerTunnels {
     pub fallback: Option<PublicTunnel>,
     /// Optional raw UDP Bedrock companion for a Geyser Java server.
     pub bedrock: Option<PublicTunnel>,
+    /// Optional raw TCP tunnel for Crafthost's merged resource-pack host.
+    pub packs: Option<PublicTunnel>,
     pub warning: Option<String>,
 }
 
@@ -1268,6 +1271,11 @@ fn tunnel_name_bedrock(server_id: &str, name: &str) -> String {
     tunnel_name_with_suffix(server_id, name, " Bedrock")
 }
 
+/// A separate raw TCP tunnel carries Crafthost's merged resource pack.
+fn tunnel_name_packs(server_id: &str, name: &str) -> String {
+    tunnel_name_with_suffix(server_id, name, " Packs")
+}
+
 fn tunnel_name_with_suffix(server_id: &str, name: &str, suffix: &str) -> String {
     let mut cleaned: String = name
         .chars()
@@ -1773,6 +1781,52 @@ pub fn start_server_tunnels_with_bedrock(
     )
 }
 
+/// Creates or reuses the raw TCP tunnel for the merged pack host. It is
+/// optional: a failure leaves the game address working and is shown as a
+/// warning. The tunnel keeps its address across Starts.
+pub fn start_pack_tunnel(
+    api: &Api,
+    secret: &str,
+    server_id: &str,
+    name: &str,
+    port: u16,
+) -> Result<PublicTunnel, String> {
+    let run = rundata(api, secret)?;
+    if run.agent_id.trim().is_empty() {
+        return Err("playit.gg did not report this agent's id".to_string());
+    }
+    let existing = list_all(api, secret)?;
+    let pack_name = tunnel_name_packs(server_id, name);
+    let id = match existing.iter().find(|tunnel| tunnel.name == pack_name) {
+        Some(tunnel) => {
+            update_tunnel_port(api, secret, &tunnel.id, &run.agent_id, port)?;
+            tunnel.id.clone()
+        }
+        None => create_tunnel(
+            api,
+            secret,
+            &run.agent_id,
+            &pack_name,
+            port,
+            TunnelKind::RawTcp,
+        )?,
+    };
+    let started = Instant::now();
+    while started.elapsed() < ADDRESS_TIMEOUT {
+        if let Ok(tunnels) = list_all(api, secret) {
+            if let Some(tunnel) = public_tunnel(&tunnels, &id) {
+                return Ok(tunnel);
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    Err(
+        "playit.gg created the resource-pack tunnel but did not publish an address in time. \
+         The local network link still works."
+            .to_string(),
+    )
+}
+
 #[cfg(test)]
 fn wait_for_addresses_with_timeout(
     api: &Api,
@@ -1889,6 +1943,7 @@ fn wait_for_addresses_with_bedrock_timeout(
                             primary: Some(primary),
                             fallback,
                             bedrock,
+                            packs: None,
                             warning: join_warnings(
                                 join_warnings(fallback_refusal.clone(), bedrock_refusal.clone()),
                                 join_warnings(fallback_error.clone(), bedrock_error.clone()),
@@ -1934,6 +1989,7 @@ fn wait_for_addresses_with_bedrock_timeout(
             primary: Some(primary),
             fallback: None,
             bedrock,
+            packs: None,
             warning: join_warnings(
                 join_warnings(fallback_warning, bedrock_warning),
                 bedrock_error,
@@ -2451,6 +2507,7 @@ mod tests {
                 address: "fallback.joinmc.link:25565".to_string(),
             }),
             bedrock: None,
+            packs: None,
             warning: None,
         };
         playit.remember_tunnels("server-1", &tunnels);

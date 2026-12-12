@@ -2807,6 +2807,7 @@ fn new_servers_default_to_playit_and_playit_shows_primary_and_fallback() {
                 address: "quiet-forest-2.joinmc.link".to_string(),
             }),
             bedrock: None,
+            packs: None,
             warning: None,
         },
     );
@@ -2898,6 +2899,7 @@ fn playit_raw_tcp_keeps_the_public_address_ahead_of_the_raw_controls() {
             }),
             fallback: None,
             bedrock: None,
+            packs: None,
             warning: None,
         },
     );
@@ -3095,6 +3097,7 @@ fn playit_raw_udp_keeps_the_public_address_ahead_of_the_raw_controls() {
             }),
             fallback: None,
             bedrock: None,
+            packs: None,
             warning: None,
         },
     );
@@ -3152,6 +3155,7 @@ fn a_geyser_java_server_can_expose_bedrock_with_raw_udp() {
             }),
             fallback: None,
             bedrock: None,
+            packs: None,
             warning: None,
         },
     );
@@ -3176,6 +3180,7 @@ fn a_geyser_java_server_can_expose_bedrock_with_raw_udp() {
             }),
             fallback: None,
             bedrock: None,
+            packs: None,
             warning: None,
         },
     );
@@ -3226,6 +3231,7 @@ fn the_bedrock_companion_address_is_shown_with_the_java_address() {
                 id: "bedrock-udp".to_string(),
                 address: "calm-bedrock.joinmc.link:24566".to_string(),
             }),
+            packs: None,
             warning: None,
         },
     );
@@ -3274,6 +3280,7 @@ fn a_refused_bedrock_companion_can_be_turned_off_without_losing_java() {
             }),
             fallback: None,
             bedrock: None,
+            packs: None,
             warning: Some(warning.to_string()),
         },
     );
@@ -3489,6 +3496,7 @@ fn stopping_a_playit_server_keeps_its_tunnel_and_last_address() {
         }),
         fallback: None,
         bedrock: None,
+        packs: None,
         warning: None,
     };
     app.playit.remember_tunnels("playit-cleanup", &tunnels);
@@ -3521,6 +3529,7 @@ fn a_completed_pending_playit_tunnel_is_kept_when_the_server_stops() {
         }),
         fallback: None,
         bedrock: None,
+        packs: None,
         warning: None,
     }))));
     app.playit_pending.insert(
@@ -5846,18 +5855,29 @@ fn browse_http() -> BrowseHttpServer {
                             .and_then(|value| value.parse::<usize>().ok())
                             .unwrap_or(0);
                         let mut hits = Vec::new();
-                        for index in offset..(offset + 20).min(24) {
-                            let (slug, title) = if index == 0 {
-                                ("multiverse-core".to_string(), "Multiverse-Core".to_string())
+                        let total = 25;
+                        for index in offset..(offset + 20).min(total) {
+                            let (slug, title, versions) = if index == 0 {
+                                (
+                                    "multiverse-core".to_string(),
+                                    "Multiverse-Core".to_string(),
+                                    "26.4",
+                                )
+                            } else if index == 24 {
+                                ("legacy-pack".to_string(), "Legacy Pack".to_string(), "26.3")
                             } else {
-                                (format!("project-{index}"), format!("Test Project {index}"))
+                                (
+                                    format!("project-{index}"),
+                                    format!("Test Project {index}"),
+                                    "26.4",
+                                )
                             };
                             hits.push(format!(
-                                r#"{{"project_id":"id-{index}","slug":"{slug}","title":"{title}","description":"A small plugin that adds useful commands and a friendly admin menu.","author":"PlayerOne","downloads":12345,"icon_url":"","latest_version":"v1","versions":["26.3"],"categories":["paper","adventure"],"project_type":"plugin","server_side":"required"}}"#
+                                r#"{{"project_id":"id-{index}","slug":"{slug}","title":"{title}","description":"A small plugin that adds useful commands and a friendly admin menu.","author":"PlayerOne","downloads":12345,"icon_url":"","latest_version":"v1","versions":["{versions}"],"categories":["paper","adventure"],"project_type":"plugin","server_side":"required"}}"#
                             ));
                         }
                         let body = format!(
-                            r#"{{"hits":[{}],"total_hits":24,"offset":{offset},"limit":20}}"#,
+                            r#"{{"hits":[{}],"total_hits":{total},"offset":{offset},"limit":20}}"#,
                             hits.join(",")
                         );
                         browse_response(&mut stream, "application/json", body.as_bytes());
@@ -5929,13 +5949,29 @@ fn mods_browse_tab_shows_a_dense_grid_and_offers_the_nearest_build() {
     });
     render(&mut harness);
     assert!(harness.query_by_label("Multiverse-Core").is_some());
-    assert!(harness.query_by_label("24 results").is_some());
+    assert!(harness.query_by_label("20 shown").is_some());
     assert!(
         harness
-            .get_all_by_label("Not for this server version")
-            .next()
-            .is_some(),
-        "a project with no 26.4 build must say so in the grid"
+            .query_by_label("Not for this server version")
+            .is_none(),
+        "the server-version filter must hide projects that do not support 26.4"
+    );
+    let browse = &harness
+        .state()
+        .server_ui
+        .get("mods-browse")
+        .unwrap()
+        .catalog
+        .browse;
+    assert_eq!(
+        browse.game_version.as_deref(),
+        Some("26.4"),
+        "the game-version filter starts on the server's version"
+    );
+    assert_eq!(
+        browse.loader.as_deref(),
+        Some("paper"),
+        "the loader filter starts on the server's loader"
     );
     assert!(harness.query_by_label("Game version").is_some());
     assert!(harness.query_by_label("Loader").is_some());
@@ -6028,6 +6064,10 @@ fn mods_browse_tab_shows_a_dense_grid_and_offers_the_nearest_build() {
     render(&mut harness);
     assert!(harness.query_by_label("Test Project 23").is_some());
     assert!(
+        harness.query_by_label("Legacy Pack").is_none(),
+        "a project for another game version must not enter the filtered list"
+    );
+    assert!(
         requests
             .lock()
             .unwrap()
@@ -6081,13 +6121,40 @@ fn mods_browse_live_snapshot() {
     snapshot_only(&mut harness, "mods_browse_live_detail");
 }
 
+fn write_resource_pack(path: &Path, description: &str, files: &[(&str, &[u8])]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let file = fs::File::create(path).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("pack.mcmeta", options).unwrap();
+    zip.write_all(
+        format!(r#"{{"pack":{{"pack_format":15,"description":"{description}"}}}}"#).as_bytes(),
+    )
+    .unwrap();
+    for (name, bytes) in files {
+        zip.start_file(*name, options).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
 #[test]
-fn installed_resource_pack_can_be_served_with_a_real_hash() {
+fn several_required_resource_packs_are_merged_and_served_with_a_real_hash() {
     let _guard = serial();
     let _scratch = scratch();
     let dir = server_dir("mods-serve-pack");
-    fs::create_dir_all(dir.join("resourcepacks")).unwrap();
-    fs::write(dir.join("resourcepacks/Pack.zip"), b"PK\x03\x04pack").unwrap();
+    write_resource_pack(
+        &dir.join("resourcepacks/Alpha.zip"),
+        "Alpha",
+        &[("assets/shared.txt", b"alpha"), ("assets/a.txt", b"a")],
+    );
+    write_resource_pack(
+        &dir.join("resourcepacks/Zulu.zip"),
+        "Zulu",
+        &[("assets/shared.txt", b"zulu"), ("assets/z.txt", b"z")],
+    );
     fs::write(
         dir.join("server.properties"),
         "motd=Hello\nlevel-name=world\nrequire-resource-pack=false\n",
@@ -6105,27 +6172,124 @@ fn installed_resource_pack_can_be_served_with_a_real_hash() {
     harness.run_steps(2);
     harness.get_by_label("Installed").click();
     harness.run_steps(2);
-    assert!(harness.query_by_label("Pack.zip").is_some());
-    harness.get_by_label("Serve this pack to players").click();
-    harness.run_steps(2);
-    replace_text(
-        &mut harness,
-        "Public pack URL",
-        "https://example.com/packs/Pack.zip",
+    assert!(harness.query_by_label("Alpha.zip").is_some());
+    harness.get_all_by_label("Use").next().unwrap().click();
+    harness.run_steps(1);
+    harness.get_all_by_label("Use").last().unwrap().click();
+    harness.run_steps(1);
+    assert_eq!(
+        harness
+            .state()
+            .server_ui
+            .get("mods-serve-pack")
+            .unwrap()
+            .catalog
+            .browse
+            .selected_packs
+            .len(),
+        2,
+        "both resource packs must be selected"
     );
-    harness.get_by_label("Require this resource pack").click();
+    harness.run_steps(2);
+    harness.get_by_label("Serve required pack (2)").click();
+    harness.run_steps(2);
+    assert!(harness
+        .query_by_label("Serve 2 required packs as one pack")
+        .is_some());
+    assert!(harness.query_by_label("Pack link").is_some());
+    assert!(
+        harness
+            .query_by_label("https://example.com/pack.zip")
+            .is_none(),
+        "the link must be prefilled, not a placeholder"
+    );
+    assert!(harness
+        .query_by_label("Local network link: it works for players on the same network.")
+        .is_some());
+    snapshot_only(&mut harness, "mods_serve_required_pack");
+    harness.get_by_label("Require it").click();
     harness.run_steps(2);
     harness.get_by_label("Save and serve").click();
     harness.run_steps(3);
     let props = Properties::load(&dir);
-    assert_eq!(
-        props.get("resource-pack"),
-        Some("https://example.com/packs/Pack.zip")
+    let url = props.get("resource-pack").expect("pack URL");
+    assert!(
+        url.starts_with("http://") && url.ends_with("/packs/mods-serve-pack/required.zip"),
+        "the app must prefill its own reachable link: {url}"
     );
-    let expected = crafthost::content_install::sha1_file(&dir.join("resourcepacks/Pack.zip"))
-        .expect("real hash");
+    assert!(!url.contains("example.com"));
+    let merged = crafthost::model::data_dir().join("served-packs/mods-serve-pack/required.zip");
+    let expected = crafthost::content_install::sha1_file(&merged).expect("real merged hash");
     assert_eq!(props.get("resource-pack-sha1"), Some(expected.as_str()));
     assert!(props.get_bool("require-resource-pack", false));
+    let source = fs::File::open(&merged).unwrap();
+    let mut archive = zip::ZipArchive::new(source).unwrap();
+    let mut meta = 0;
+    for index in 0..archive.len() {
+        if archive.by_index(index).unwrap().name() == "pack.mcmeta" {
+            meta += 1;
+        }
+    }
+    assert_eq!(meta, 1, "the merged pack has exactly one pack.mcmeta");
+    let mut shared = String::new();
+    archive
+        .by_name("assets/shared.txt")
+        .unwrap()
+        .read_to_string(&mut shared)
+        .unwrap();
+    assert_eq!(shared, "alpha", "the top row wins when files collide");
+}
+
+#[test]
+fn a_data_pack_dialog_never_reuses_the_resource_pack_row() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("mods-pack-row");
+    write_resource_pack(
+        &dir.join("resourcepacks/Fast Better Grass.zip"),
+        "Grass",
+        &[("assets/grass.txt", b"grass")],
+    );
+    fs::create_dir_all(dir.join("world/datapacks")).unwrap();
+    fs::write(dir.join("world/datapacks/VeinMiner.zip"), b"PK\x03\x04data").unwrap();
+    let mut cfg = server_config("mods-pack-row", "Row Server", &dir);
+    cfg.software = "Paper".to_string();
+    cfg.version = "26.4".to_string();
+    let app = make_app(&egui::Context::default(), vec![cfg]);
+    let mut harness = harness(app);
+
+    harness.get_by_label("Mods & Plugins").click();
+    harness.run_steps(2);
+    harness.get_by_label("Resource Packs").click();
+    harness.run_steps(2);
+    harness.get_by_label("Installed").click();
+    harness.run_steps(2);
+    harness.get_by_label("Serve this pack").click();
+    harness.run_steps(2);
+    assert!(harness
+        .query_by_label("Serve Fast Better Grass.zip to players")
+        .is_some());
+
+    harness.get_by_label("Data Packs").click();
+    harness.run_steps(2);
+    harness.get_by_label("Installed").click();
+    harness.run_steps(2);
+    harness.get_by_label("Data pack details").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Data pack installed").is_some());
+    assert!(harness
+        .query_by_label(
+            "VeinMiner.zip is active in world. Minecraft loads it when the world starts."
+        )
+        .is_some());
+    assert!(
+        harness
+            .query_by_label("Serve Fast Better Grass.zip to players")
+            .is_none(),
+        "the data-pack dialog must use the clicked row, not the old resource pack"
+    );
+    assert!(harness.query_by_label("Pack link").is_none());
+    snapshot_only(&mut harness, "mods_data_pack_details");
 }
 
 #[test]
