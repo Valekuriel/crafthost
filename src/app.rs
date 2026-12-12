@@ -32,6 +32,7 @@ use crate::test_join::JoinCheck;
 use crate::theme;
 use crate::tunnel;
 use crate::update;
+use crate::world_import::{self, WorldSource};
 
 type JobWork = Box<dyn FnOnce(&mut dyn FnMut(f32, &str)) -> Result<(), String> + Send>;
 type FirewallRemover = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
@@ -568,6 +569,8 @@ pub(crate) struct DirectCreateRequest {
     pub players: u32,
     pub motd: String,
     pub world: String,
+    pub import_world: Option<WorldSource>,
+    pub whitelist_player: Option<String>,
     pub auto_start: bool,
 }
 
@@ -765,6 +768,12 @@ pub struct NewServerForm {
     pub invite_playit_bedrock: bool,
     pub start_after_create: bool,
     pub accept_eula: bool,
+    /// A single-player world that will be copied into the new server.
+    pub import_world: Option<WorldSource>,
+    /// Turn the whitelist on for this imported world.
+    pub whitelist: bool,
+    /// One player name to add when the whitelist is on.
+    pub whitelist_player: String,
 }
 
 impl Default for NewServerForm {
@@ -799,8 +808,18 @@ impl Default for NewServerForm {
             invite_playit_bedrock: false,
             start_after_create: true,
             accept_eula: true,
+            import_world: None,
+            whitelist: false,
+            whitelist_player: String::new(),
         }
     }
+}
+
+/// Worlds found in one picked folder or zip, waiting for a plain choice.
+pub struct ImportPickUi {
+    pub path: PathBuf,
+    pub worlds: Vec<WorldSource>,
+    pub selected: usize,
 }
 
 pub struct Toast {
@@ -1037,6 +1056,10 @@ pub struct App {
     pub show_server_list: bool,
 
     pub new: NewServerForm,
+    /// True while the small "server folder or Minecraft world?" chooser is open.
+    pub import_menu: bool,
+    /// Several worlds were found in the pick; the user must choose one.
+    pub import_pick: Option<ImportPickUi>,
     pub versions: Async<Vec<VersionEntry>>,
     pub version_list: Vec<VersionEntry>,
     /// Versions the *selected software source* actually publishes. The dialog
@@ -1318,6 +1341,8 @@ impl App {
             tab: Tab::Console,
             show_server_list: true,
             new: NewServerForm::default(),
+            import_menu: false,
+            import_pick: None,
             versions: Async::new(),
             version_list: Vec::new(),
             source_versions: Async::new(),
@@ -6757,6 +6782,57 @@ impl App {
         }
     }
 
+    /// Copies an imported world into the prepared server folder and returns
+    /// the name the server must use. A collision gets a suffix, never an
+    /// overwrite. A non-import server returns its existing world name.
+    fn copy_imported_world(
+        dir: &Path,
+        source: Option<&WorldSource>,
+        fallback: &str,
+        progress: &mut dyn FnMut(f32, &str),
+        base: f32,
+        span: f32,
+    ) -> Result<String, String> {
+        let Some(source) = source else {
+            return Ok(fallback.to_string());
+        };
+        progress(base, "Copying the Minecraft world into the server folder");
+        let installed = world_import::install(source, dir, &mut |done, total| {
+            let fraction = if total == 0 {
+                1.0
+            } else {
+                done as f32 / total as f32
+            };
+            progress(
+                base + span * fraction,
+                &format!("Copying the Minecraft world ({done} of {total} bytes)"),
+            );
+        })?;
+        progress(base + span, "Writing the world settings");
+        Ok(installed.name)
+    }
+
+    /// The world copy is complete. Keep its terrain neutral and add the first
+    /// whitelist player when the owner asked for one. A name that cannot be
+    /// resolved is a clear failure: an offline UUID would not let an online
+    /// player into a server that uses Mojang authentication.
+    fn finish_imported_world(
+        dir: &Path,
+        imported_name: &str,
+        whitelist_player: Option<&str>,
+    ) -> Result<(), String> {
+        world_import::neutralise_properties(dir, imported_name)?;
+        if let Some(name) = whitelist_player {
+            let uuid = crate::player_skin::fetch_uuid_by_name(name).map_err(|error| {
+                format!(
+                    "Could not find the Minecraft account {name} for the whitelist: {error}. Check the spelling and your internet connection, or turn the whitelist off and add the player after the server starts."
+                )
+            })?;
+            world_import::write_whitelist(dir, name, &uuid)?;
+        }
+        Ok(())
+    }
+
     /// Starts a loader creation after all validations. The folder itself is not
     /// touched until the job prepares a sibling staging directory. The new
     /// config is added only on success.
@@ -6848,6 +6924,11 @@ impl App {
         } else {
             self.new.world.trim().to_string()
         };
+        let import_world = self.new.import_world.clone();
+        let whitelist_player = self
+            .new
+            .whitelist
+            .then(|| self.new.whitelist_player.trim().to_string());
         let runner = self.installer_runner.clone();
         let commit_cancel = cancel.clone();
         let geyser = (self.new.geyser && software::geyser_compatible(flavor))
@@ -6856,7 +6937,15 @@ impl App {
         let geyser_cancel = cancel.clone();
         let slot = Arc::new(Mutex::new(None));
         let finish_slot = slot.clone();
-        let label = format!("Creating {} {} server", flavor.label(), game);
+        let label = if import_world.is_some() {
+            format!(
+                "Importing the world as a {} {} server",
+                flavor.label(),
+                game
+            )
+        } else {
+            format!("Creating {} {} server", flavor.label(), game)
+        };
         let progress = self.spawn_job(
             label.clone(),
             None,
@@ -6879,8 +6968,24 @@ impl App {
                         format!("could not apply the {} preset: {error:#}", preset.label())
                     })?;
                 }
+                let imported = import_world.as_ref().is_some();
+                let world = Self::copy_imported_world(
+                    prepared.path(),
+                    import_world.as_ref(),
+                    &world,
+                    progress,
+                    0.86,
+                    0.05,
+                )?;
                 presets::apply_identity(prepared.path(), port, players, &motd, &world)
                     .map_err(|error| format!("could not write server defaults: {error:#}"))?;
+                if imported {
+                    Self::finish_imported_world(
+                        prepared.path(),
+                        &world,
+                        whitelist_player.as_deref(),
+                    )?;
+                }
                 if let Some(bedrock_port) = geyser {
                     software::install_geyser(
                         prepared.path(),
@@ -6994,6 +7099,11 @@ impl App {
         } else {
             self.new.world.trim().to_string()
         };
+        let import_world = self.new.import_world.clone();
+        let whitelist_player = self
+            .new
+            .whitelist
+            .then(|| self.new.whitelist_player.trim().to_string());
         let geyser = (self.new.geyser && software::geyser_compatible(flavor))
             .then_some(self.new.bedrock_port);
         let geyser_game = if self.new.version.trim().is_empty() {
@@ -7010,7 +7120,15 @@ impl App {
         let slot = Arc::new(Mutex::new(None));
         let finish_slot = slot.clone();
         let worker_cancel = cancel.clone();
-        let label = format!("Creating {} {} server", flavor.label(), game);
+        let label = if import_world.is_some() {
+            format!(
+                "Importing the world as a {} {} server",
+                flavor.label(),
+                game
+            )
+        } else {
+            format!("Creating {} {} server", flavor.label(), game)
+        };
         let progress = self.spawn_job(
             label.clone(),
             None,
@@ -7049,8 +7167,24 @@ impl App {
                             format!("could not apply the {} preset: {error:#}", preset.label())
                         })?;
                     }
+                    let imported = import_world.as_ref().is_some();
+                    let world = Self::copy_imported_world(
+                        prepared.path(),
+                        import_world.as_ref(),
+                        &world,
+                        progress,
+                        0.86,
+                        0.05,
+                    )?;
                     presets::apply_identity(prepared.path(), port, players, &motd, &world)
                         .map_err(|error| format!("could not write server defaults: {error:#}"))?;
+                    if imported {
+                        Self::finish_imported_world(
+                            prepared.path(),
+                            &world,
+                            whitelist_player.as_deref(),
+                        )?;
+                    }
                 }
                 if let Some(bedrock_port) = geyser {
                     software::install_geyser(
@@ -7116,6 +7250,8 @@ impl App {
             players,
             motd,
             world,
+            import_world,
+            whitelist_player,
             auto_start,
         } = request;
         let id = config.id.clone();
@@ -7126,7 +7262,9 @@ impl App {
         } else {
             ServerFlavor::Vanilla
         };
-        let label = if paper {
+        let label = if import_world.is_some() {
+            format!("Importing the world as a Paper {version} server")
+        } else if paper {
             format!("Creating Paper {version} server")
         } else {
             format!("Creating Minecraft {version} server")
@@ -7190,8 +7328,20 @@ impl App {
                         format!("could not apply the {} preset: {error:#}", preset.label())
                     })?;
                 }
+                let imported = import_world.as_ref().is_some();
+                let world = Self::copy_imported_world(
+                    &work_dir,
+                    import_world.as_ref(),
+                    &world,
+                    progress,
+                    0.08,
+                    0.06,
+                )?;
                 presets::apply_identity(&work_dir, port, players, &motd, &world)
                     .map_err(|error| format!("could not write server.properties: {error:#}"))?;
+                if imported {
+                    Self::finish_imported_world(&work_dir, &world, whitelist_player.as_deref())?;
+                }
                 if worker_cancel.load(Ordering::SeqCst) {
                     return Err("Server creation was cancelled; nothing was added.".to_string());
                 }
@@ -7446,13 +7596,38 @@ impl App {
             self.toast(message, true);
             return;
         }
+        let imported_world = self.new.import_world.clone();
+        let whitelist_player = self
+            .new
+            .whitelist
+            .then(|| self.new.whitelist_player.trim().to_string());
         self.selected = Some(config.id.clone());
         self.show_server_list = false;
         self.load_server(&config.id);
         self.tab = Tab::Console;
         self.new = NewServerForm::default();
         self.action_error = None;
-        self.toast(format!("Created {} ({flavor_label})", config.name), false);
+        if let Some(source) = imported_world {
+            let level = Properties::load(&config.dir).level_name();
+            let destination = config.dir.join(&level);
+            let summary = format!(
+                "Imported world from {} to {}. The original world was not changed.",
+                source.source_text(),
+                destination.display()
+            );
+            self.runtime(&config.id)
+                .shared
+                .push(LogKind::System, summary.clone());
+            self.toast(summary, false);
+            if let Some(player) = whitelist_player {
+                self.runtime(&config.id).shared.push(
+                    LogKind::System,
+                    format!("Whitelist enabled and {player} was added."),
+                );
+            }
+        } else {
+            self.toast(format!("Created {} ({flavor_label})", config.name), false);
+        }
         let auto = self.pending_auto_start.as_deref() == Some(config.id.as_str());
         self.pending_auto_start = None;
         if auto {
@@ -8634,7 +8809,7 @@ impl App {
                     self.open_new_server();
                 }
                 if theme::ghost_button(ui, "Import folder").clicked() {
-                    self.import_folder();
+                    self.open_import_menu();
                 }
             });
         });
@@ -8669,6 +8844,90 @@ impl App {
         self.new.port_checked = None;
         self.new.open = true;
         self.ensure_versions();
+    }
+
+    /// The small chooser behind "Import existing folder". The server-folder
+    /// action below is unchanged; the world actions accept a world folder, a
+    /// saves folder, or a .zip of either.
+    pub fn open_import_menu(&mut self) {
+        self.import_menu = true;
+    }
+
+    pub fn pick_world_folder(&mut self) {
+        let Some(folder) = rfd::FileDialog::new()
+            .set_title("Choose a Minecraft world or saves folder")
+            .pick_folder()
+        else {
+            return;
+        };
+        self.accept_world_pick(folder);
+    }
+
+    pub fn pick_world_zip(&mut self) {
+        let Some(file) = rfd::FileDialog::new()
+            .set_title("Choose a Minecraft world .zip")
+            .add_filter("Minecraft world zip", &["zip"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.accept_world_pick(file);
+    }
+
+    fn accept_world_pick(&mut self, path: PathBuf) {
+        match world_import::scan(&path) {
+            Ok(mut worlds) if worlds.len() == 1 => {
+                let source = worlds.remove(0);
+                self.begin_world_import(source);
+            }
+            Ok(worlds) => {
+                self.import_pick = Some(ImportPickUi {
+                    path,
+                    worlds,
+                    selected: 0,
+                });
+            }
+            Err(error) => self.toast(error, true),
+        }
+    }
+
+    /// Prepares the existing New Server form for a world import. The user
+    /// still chooses software, version, port and memory there; the world is
+    /// copied when Create server runs.
+    pub fn begin_world_import(&mut self, source: WorldSource) {
+        let mut name = source.folder_name.trim().to_string();
+        if name.is_empty() || name.eq_ignore_ascii_case("world") {
+            name = "My Minecraft world".to_string();
+        }
+        let base = dirs::document_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Crafthost servers");
+        let reserved: Vec<u16> = self
+            .cfg
+            .servers
+            .iter()
+            .map(|server| minecraft::Properties::load(&server.dir).port())
+            .collect();
+        let form = NewServerForm {
+            name: name.clone(),
+            dir: base.join(sanitize(&name)).to_string_lossy().to_string(),
+            server_type: ServerFlavor::Paper,
+            version: self.releases.first().cloned().unwrap_or_default(),
+            world: source.folder_name.clone(),
+            import_world: Some(source),
+            port: minecraft::choose_free_port(25565, &reserved).unwrap_or(25565),
+            port_checked: None,
+            open: true,
+            ..NewServerForm::default()
+        };
+        self.new = form;
+        self.import_menu = false;
+        self.import_pick = None;
+        self.ensure_versions();
+        if self.new.version.is_empty() {
+            self.ensure_source_versions();
+        }
     }
 
     pub fn import_folder(&mut self) {
@@ -10122,5 +10381,55 @@ mod async_tests {
             slot.take().map(|result| result.expect("second result")),
             Some(2)
         );
+    }
+}
+
+#[cfg(test)]
+mod world_import_job_tests {
+    use super::*;
+    use crate::world_import::{WorldKind, WorldSource};
+
+    #[test]
+    fn an_imported_world_is_copied_under_a_safe_name_and_properties_keep_terrain() {
+        let root =
+            std::env::temp_dir().join(format!("crafthost-app-world-import-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let source_dir = root.join("source").join("April World");
+        fs::create_dir_all(source_dir.join("region")).unwrap();
+        fs::write(source_dir.join("level.dat"), b"not parsed for copying").unwrap();
+        fs::write(source_dir.join("region/r.0.0.mca"), b"terrain").unwrap();
+
+        let server = root.join("server");
+        fs::create_dir_all(server.join("April World")).unwrap();
+        fs::write(server.join("April World/keep.txt"), b"old").unwrap();
+        let source = WorldSource {
+            picked: root.join("source"),
+            kind: WorldKind::Folder(source_dir.clone()),
+            folder_name: "April World".to_string(),
+            level_name: "April".to_string(),
+        };
+
+        let name =
+            App::copy_imported_world(&server, Some(&source), "fallback", &mut |_, _| {}, 0.0, 1.0)
+                .unwrap();
+        assert_eq!(name, "April World-2");
+        assert!(server.join("April World-2/level.dat").is_file());
+        assert_eq!(
+            fs::read(server.join("April World/keep.txt")).unwrap(),
+            b"old"
+        );
+        assert_eq!(
+            fs::read(source_dir.join("region/r.0.0.mca")).unwrap(),
+            b"terrain",
+            "the source is still intact"
+        );
+
+        App::finish_imported_world(&server, &name, None).unwrap();
+        let props = Properties::load(&server);
+        assert_eq!(props.get("level-name"), Some("April World-2"));
+        assert_eq!(props.get("level-type"), Some("minecraft:normal"));
+        assert_eq!(props.get("generator-settings"), Some(""));
+        assert_eq!(props.get("level-seed"), Some(""));
+        let _ = fs::remove_dir_all(&root);
     }
 }

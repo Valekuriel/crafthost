@@ -119,6 +119,33 @@ fn normalize_uuid(raw: &str) -> Option<String> {
     Some(compact.to_ascii_lowercase())
 }
 
+/// The online UUID for a player name, used when a new server's whitelist
+/// names its first player. The server resolves the same profile when online
+/// mode is on. Callers fall back to the offline UUID when this fails.
+pub fn fetch_uuid_by_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if cache_key(name).is_none() {
+        return Err("invalid player name".to_string());
+    }
+    let profile = get_json(
+        &format!("{PROFILE_API}{}", encode_segment(name)),
+        MAX_PROFILE_BYTES,
+    )?;
+    let compact = profile
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .and_then(normalize_uuid)
+        .ok_or_else(|| "Mojang did not return a UUID".to_string())?;
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &compact[0..8],
+        &compact[8..12],
+        &compact[12..16],
+        &compact[16..20],
+        &compact[20..32]
+    ))
+}
+
 /// A cache file name. Minecraft names are ASCII letters, digits and `_`; this
 /// also accepts `-` so a fixture or an offline-mode name stays usable. Anything
 /// else is not cached and cannot escape the cache folder.

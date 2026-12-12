@@ -188,7 +188,7 @@ impl App {
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             ui.add_space(2.0);
             if theme::ghost_button(ui, "Import existing folder").clicked() {
-                self.import_folder();
+                self.open_import_menu();
             }
             ui.add_space(4.0);
             if theme::primary_button(ui, "+ New server").clicked() {

@@ -10,6 +10,8 @@ base64 = "0.23"
 chrono = "0.4"
 dirs = "5"
 eframe = "=0.31.1"
+# gzip-compressed level.dat (NBT). Already in the dependency tree through zip.
+flate2 = "1"
 egui = "=0.31.1"
 # Small project icons from the Modrinth CDN. Only the three formats the CDN
 # uses are enabled, so this stays a small decoder.

@@ -17,6 +17,7 @@ use crate::presets::{self, ServerPreset};
 use crate::runtime::Status;
 use crate::test_join::CheckResult;
 use crate::theme;
+use crate::world_import;
 
 /// A version choice states whether Crafthost must download it. Availability in
 /// a detected third-party launcher is shown too, but it never decides the list.
@@ -66,6 +67,8 @@ impl App {
         self.playit_setup_dialog(ctx);
         self.app_settings_dialog(ctx);
         self.feedback_dialog(ctx);
+        self.import_menu_dialog(ctx);
+        self.world_pick_dialog(ctx);
         self.java_runtimes_dialog(ctx);
     }
 
@@ -1954,6 +1957,133 @@ impl App {
         }
     }
 
+    fn import_menu_dialog(&mut self, ctx: &egui::Context) {
+        if !self.import_menu {
+            return;
+        }
+        let mut open = true;
+        let mut server = false;
+        let mut world_folder = false;
+        let mut world_zip = false;
+        let mut cancel = false;
+        egui::Window::new("Import into Crafthost")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(500.0)
+            .show(ctx, |ui| {
+                ui.set_width(480.0);
+                ui.label(
+                    RichText::new("What do you want to import?")
+                        .size(17.0)
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new(
+                        "A server folder already has a jar. A Minecraft world has a level.dat; Crafthost builds a new server around it.",
+                    )
+                    .size(11.0)
+                    .color(theme::MUTED),
+                );
+                ui.add_space(8.0);
+                if theme::primary_button(ui, "Minecraft server folder").clicked() {
+                    server = true;
+                }
+                ui.add_space(4.0);
+                if theme::ghost_button(ui, "Minecraft world folder or saves folder").clicked() {
+                    world_folder = true;
+                }
+                ui.add_space(4.0);
+                if theme::ghost_button(ui, "Minecraft world .zip").clicked() {
+                    world_zip = true;
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        "Worlds are copied, never moved. Crafthost asks which world when the pick contains more than one.",
+                    )
+                    .size(10.5)
+                    .color(theme::MUTED),
+                );
+                ui.add_space(6.0);
+                if theme::ghost_button(ui, "Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        if server {
+            self.import_menu = false;
+            self.import_folder();
+        } else if world_folder {
+            self.import_menu = false;
+            self.pick_world_folder();
+        } else if world_zip {
+            self.import_menu = false;
+            self.pick_world_zip();
+        } else if cancel || !open {
+            self.import_menu = false;
+        }
+    }
+
+    fn world_pick_dialog(&mut self, ctx: &egui::Context) {
+        if self.import_pick.is_none() {
+            return;
+        }
+        let mut chosen = None;
+        let mut cancel = false;
+        let mut open = true;
+        if let Some(pick) = self.import_pick.as_mut() {
+            egui::Window::new("Choose a world")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .default_width(620.0)
+                .show(ctx, |ui| {
+                    ui.set_width(600.0);
+                    ui.label(
+                        RichText::new("This pick contains more than one world")
+                            .size(16.0)
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(pick.path.display().to_string())
+                            .size(10.5)
+                            .color(theme::MUTED),
+                    );
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(360.0)
+                        .show(ui, |ui| {
+                            for (index, world) in pick.worlds.iter().enumerate() {
+                                let label = format!(
+                                    "{} (level.dat name: {})",
+                                    world.folder_name, world.level_name
+                                );
+                                if ui.selectable_label(pick.selected == index, label).clicked() {
+                                    pick.selected = index;
+                                }
+                            }
+                        });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if theme::primary_button(ui, "Import selected world").clicked() {
+                            chosen = pick.worlds.get(pick.selected).cloned();
+                        }
+                        if theme::ghost_button(ui, "Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+        }
+        if let Some(source) = chosen {
+            self.import_pick = None;
+            self.begin_world_import(source);
+        } else if cancel || !open {
+            self.import_pick = None;
+        }
+    }
+
     fn new_server_dialog(&mut self, ctx: &egui::Context) {
         if !self.new.open {
             return;
@@ -2147,6 +2277,90 @@ impl App {
                     ,
         |ui| {
                         ui.set_width(690.0);
+                if let Some(source) = self.new.import_world.clone() {
+                    let server_dir = PathBuf::from(self.new.dir.trim());
+                    let safe_name = world_import::safe_world_name(&source.folder_name);
+                    let effective = world_import::unique_world_name(&server_dir, &safe_name);
+                    theme::inset().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("Minecraft world import").size(13.0).strong());
+                        ui.label(
+                            RichText::new(format!("Source: {}", source.source_text()))
+                                .size(10.5)
+                                .color(theme::MUTED),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "World name in level.dat: {}",
+                                source.level_name
+                            ))
+                            .size(10.5)
+                            .color(theme::MUTED),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Destination: {}",
+                                server_dir.join(&effective).display()
+                            ))
+                            .size(10.5)
+                            .color(theme::TEXT),
+                        );
+                        if effective != safe_name {
+                            ui.label(
+                                RichText::new(format!(
+                                    "The folder {safe_name} already exists. The world will be renamed {effective} so nothing is overwritten."
+                                ))
+                                .size(10.5)
+                                .color(theme::AMBER),
+                            );
+                        } else if safe_name != source.folder_name {
+                            ui.label(
+                                RichText::new(format!(
+                                    "The world folder name is changed to {safe_name} because Windows does not allow some characters in it."
+                                ))
+                                .size(10.5)
+                                .color(theme::AMBER),
+                            );
+                        }
+                        ui.label(
+                            RichText::new("The original world is copied, never moved or written to.")
+                                .size(10.0)
+                                .color(theme::MUTED),
+                        );
+                        ui.label(
+                            RichText::new("The server loads the existing terrain.")
+                                .size(10.0)
+                                .color(theme::MUTED),
+                        );
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut self.new.whitelist,
+                            "Turn on the whitelist for this server",
+                        );
+                        if self.new.whitelist {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Player name to whitelist")
+                                        .size(10.5)
+                                        .color(theme::MUTED),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.new.whitelist_player)
+                                        .hint_text("Your Minecraft name")
+                                        .desired_width(180.0),
+                                );
+                            });
+                            ui.label(
+                                RichText::new(
+                                    "The name is added to whitelist.json when the server is created.",
+                                )
+                                .size(10.0)
+                                .color(theme::MUTED),
+                            );
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
                 theme::field(ui, "Server name", "My Minecraft server", &mut self.new.name);
                 if self.new.dir.trim().is_empty() {
                     self.new.dir = suggested_dir(&self.new.name).to_string_lossy().to_string();
@@ -2387,6 +2601,17 @@ impl App {
                     ,
         |ui| {
                         for flavor in ServerFlavor::ALL {
+                            if self.new.import_world.is_some()
+                                && !matches!(
+                                    flavor,
+                                    ServerFlavor::Paper
+                                        | ServerFlavor::Fabric
+                                        | ServerFlavor::Forge
+                                        | ServerFlavor::NeoForge
+                                )
+                            {
+                                continue;
+                            }
                             if ui
                                 .selectable_label(chosen_type == flavor, flavor.label())
                                 .clicked()
@@ -2792,11 +3017,19 @@ impl App {
                 ui.horizontal(|ui| {
                     if !self.new.server_type.is_proxy() {
                         ui.label(RichText::new("World name").size(11.0).color(theme::MUTED));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.new.world)
-                                .hint_text(presets::suggested_world(&self.new.name))
-                                .desired_width(140.0),
-                        );
+                        if let Some(source) = &self.new.import_world {
+                            ui.label(
+                                RichText::new(source.folder_name.clone())
+                                    .size(11.5)
+                                    .color(theme::TEXT),
+                            );
+                        } else {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new.world)
+                                    .hint_text(presets::suggested_world(&self.new.name))
+                                    .desired_width(140.0),
+                            );
+                        }
                     }
                     ui.label(RichText::new("MOTD").size(11.0).color(theme::MUTED));
                     ui.add(
@@ -3278,11 +3511,12 @@ impl App {
                 self.new.dir = dir.to_string_lossy().to_string();
             }
         }
-        if cancel {
-            self.new.open = false;
-        }
-        if !open {
-            self.new.open = false;
+        if cancel || !open {
+            if self.new.import_world.is_some() {
+                self.new = crate::app::NewServerForm::default();
+            } else {
+                self.new.open = false;
+            }
         }
         if retry_versions {
             self.retry_versions();
@@ -3348,6 +3582,40 @@ impl App {
         }
         let flavor = self.new.server_type;
         let software = flavor.software();
+        if self.new.import_world.is_some()
+            && !matches!(
+                flavor,
+                ServerFlavor::Paper
+                    | ServerFlavor::Fabric
+                    | ServerFlavor::Forge
+                    | ServerFlavor::NeoForge
+            )
+        {
+            self.new_server_failure(
+                "Choose Paper, Fabric, Forge or NeoForge for an imported world. The other server types do not load a Java world.",
+            );
+            return;
+        }
+        if let Some(source) = &self.new.import_world {
+            if let crate::world_import::WorldKind::Folder(world_dir) = &source.kind {
+                if dir.starts_with(world_dir) {
+                    self.new_server_failure(format!(
+                        "The server folder {} is inside the world folder {}. Choose a server folder outside the original world so it stays untouched.",
+                        dir.display(),
+                        world_dir.display()
+                    ));
+                    return;
+                }
+            }
+        }
+        if self.new.whitelist
+            && !crate::world_import::valid_player_name(self.new.whitelist_player.trim())
+        {
+            self.new_server_failure(
+                "The whitelist is on. Enter the player name to add (1 to 16 letters, digits or underscores), or turn the whitelist off.",
+            );
+            return;
+        }
         // Direct Vanilla/Paper creation checks the folder in its worker, so a
         // slow or offline target cannot freeze this frame. Loaders/proxies are
         // staged in a sibling folder and keep their preflight here.
@@ -3481,6 +3749,11 @@ impl App {
             self.new.world.trim().to_string()
         };
         let accept_eula = self.new.accept_eula;
+        let import_world = self.new.import_world.clone();
+        let whitelist_player = self
+            .new
+            .whitelist
+            .then(|| self.new.whitelist_player.trim().to_string());
         self.start_direct_create(DirectCreateRequest {
             config: cfg,
             entry,
@@ -3493,6 +3766,8 @@ impl App {
             players,
             motd,
             world,
+            import_world,
+            whitelist_player,
             auto_start,
         });
     }
