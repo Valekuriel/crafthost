@@ -6,6 +6,7 @@ use crate::minecraft;
 use crate::multiworld::{self, WorldEnvironment, WorldSpec};
 use crate::presets::ServerPreset;
 use crate::theme;
+use crate::world_import;
 
 impl App {
     /// Entry point at the top of Settings. The detailed flows live in dialogs
@@ -174,6 +175,7 @@ impl App {
         let running = self.live_status_of(&id).is_active();
         let busy = self.job_in_flight(&id);
         let source_supported = migration::Software::is_supported_software(&cfg.software);
+        let world_version = world_import::world_version(&cfg.dir);
         let mut open = true;
         let mut migrate = false;
         let mut cancel = false;
@@ -370,6 +372,18 @@ impl App {
                     .size(10.5)
                     .color(theme::AMBER),
                 );
+                if let Some(world_version) = &world_version {
+                    if world_import::version_is_newer(world_version, &self.migration.target_version) {
+                        ui.label(
+                            RichText::new(format!(
+                                "This server's world was saved by Minecraft {world_version}, but the target is {}. An older server cannot read newer chunks: they are dropped and regenerated, and the log says 'chunk data will be lost'. Safe path: keep the server on {world_version} and keep the original world untouched.",
+                                self.migration.target_version
+                            ))
+                            .size(10.5)
+                            .color(theme::AMBER),
+                        );
+                    }
+                }
 
                 ui.add_space(10.0);
                 ui.separator();

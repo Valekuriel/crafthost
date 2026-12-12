@@ -31,11 +31,11 @@ fn server_card(
     action: &mut Option<(String, ListAction)>,
 ) {
     let status = app.status_of(&cfg.id);
-    let players = app
-        .runtimes
-        .get(&cfg.id)
-        .map(|runtime| runtime.cache.players.len())
-        .unwrap_or(0);
+    let players = app.runtimes.get(&cfg.id).and_then(|runtime| {
+        runtime.cache.online_count.or_else(|| {
+            (!runtime.cache.players.is_empty()).then_some(runtime.cache.players.len() as u32)
+        })
+    });
     let uptime = app
         .runtimes
         .get(&cfg.id)
@@ -76,7 +76,15 @@ fn server_card(
         });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            stat(ui, "Players", &format!("{players} / {max_players}"));
+            stat(
+                ui,
+                "Players",
+                &match players {
+                    Some(players) => format!("{players} / {max_players}"),
+                    None if status.is_active() => "unknown".to_string(),
+                    None => "—".to_string(),
+                },
+            );
             stat(
                 ui,
                 "Uptime",

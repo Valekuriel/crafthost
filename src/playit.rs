@@ -171,6 +171,33 @@ impl Setup {
     }
 }
 
+/// What playit.gg says about the linked account. The app shows this as a
+/// warning only: an unverified account can still have a working tunnel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AccountState {
+    /// The account has not been linked on this Windows user yet.
+    #[default]
+    NotLinked,
+    /// Linked, but playit.gg has not answered the account probe yet.
+    Unknown,
+    /// Linked, but playit.gg says the email is not verified (or the account is
+    /// still a guest).
+    EmailNotVerified,
+    /// Linked and verified, but the account has no tunnel yet.
+    NoTunnel,
+    /// Linked and at least one tunnel exists on the account.
+    TunnelPresent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountInfo {
+    /// playit's `permissions.account_status` value.
+    pub status: String,
+    /// `None` when the tunnel list could not be read. The account status is
+    /// still useful, so a list failure must not hide an unverified email.
+    pub tunnel_count: Option<usize>,
+}
+
 /// One install-wide playit account/agent. The secret never appears in debug
 /// output or logs.
 pub struct Playit {
@@ -180,6 +207,12 @@ pub struct Playit {
     pub secret_error: Option<String>,
     pub agent: Option<Agent>,
     pub setup: Setup,
+    /// Last successful account probe. `None` means not checked yet.
+    pub account: Option<AccountInfo>,
+    pub account_error: Option<String>,
+    account_result: Arc<Mutex<Option<Result<AccountInfo, String>>>>,
+    account_running: bool,
+    account_probe_at: Option<Instant>,
 }
 
 impl Default for Playit {
@@ -195,16 +228,19 @@ impl Playit {
             Ok(secret) => (secret, None),
             Err(error) => (None, Some(error)),
         };
-        let playit = Self {
+        Self {
             paths,
             api,
             secret,
             secret_error,
             agent: None,
             setup: Setup::default(),
-        };
-        playit.cleanup_remembered_tunnels();
-        playit
+            account: None,
+            account_error: None,
+            account_result: Arc::new(Mutex::new(None)),
+            account_running: false,
+            account_probe_at: None,
+        }
     }
 
     pub fn linked(&self) -> bool {
@@ -219,6 +255,81 @@ impl Playit {
     pub fn set_secret_for_test(&mut self, secret: &str) {
         self.secret = Some(secret.to_string());
         self.secret_error = None;
+        self.account = None;
+        self.account_error = None;
+    }
+
+    /// Starts one background account probe. It asks playit for the account
+    /// status and the account-wide tunnel list, so the UI can tell "not
+    /// linked", "email not verified", "no tunnel" and "tunnel present" apart.
+    pub fn probe_account(&mut self) {
+        if self.account_running
+            || !self.linked()
+            || self
+                .account_probe_at
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+        {
+            return;
+        }
+        let Some(secret) = self.secret.clone() else {
+            return;
+        };
+        let api = self.api.clone();
+        let slot = self.account_result.clone();
+        self.account_running = true;
+        self.account_probe_at = Some(Instant::now());
+        self.account_error = None;
+        std::thread::spawn(move || {
+            let result = account_info(&api, &secret);
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(result);
+            }
+        });
+    }
+
+    /// Takes a finished account probe. Returns whether the state changed.
+    pub fn poll_account(&mut self) -> bool {
+        if !self.account_running {
+            return false;
+        }
+        let result = self
+            .account_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(result) = result else {
+            return false;
+        };
+        self.account_running = false;
+        match result {
+            Ok(info) => {
+                self.account = Some(info);
+                self.account_error = None;
+            }
+            Err(error) => self.account_error = Some(error),
+        }
+        true
+    }
+
+    pub fn account_state(&self) -> AccountState {
+        if !self.linked() {
+            return AccountState::NotLinked;
+        }
+        let Some(info) = &self.account else {
+            return AccountState::Unknown;
+        };
+        let status = info.status.trim().to_ascii_lowercase();
+        if matches!(
+            status.as_str(),
+            "email_not_verified" | "email-not-verified" | "guest" | "unverified"
+        ) {
+            return AccountState::EmailNotVerified;
+        }
+        match info.tunnel_count {
+            Some(0) => AccountState::NoTunnel,
+            Some(_) => AccountState::TunnelPresent,
+            None => AccountState::Unknown,
+        }
     }
 
     pub fn agent_installed(&self) -> bool {
@@ -303,6 +414,8 @@ impl Playit {
             Ok(secret) => {
                 self.secret = Some(secret);
                 self.secret_error = None;
+                self.account = None;
+                self.account_error = None;
                 if let Ok(mut progress) = self.setup.progress.lock() {
                     progress.phase = ClaimPhase::Linked;
                     progress.percent = 1.0;
@@ -381,10 +494,15 @@ impl Playit {
         let _ = fs::remove_file(self.paths.version_path());
         self.secret = None;
         self.secret_error = None;
+        self.account = None;
+        self.account_error = None;
+        self.account_probe_at = None;
     }
 
-    /// Remember tunnel ids until a startup can confirm their deletion. The ids
-    /// are not secret, and a crash must not leave free-plan slots occupied.
+    /// Saves the last known public address and tunnel ids for one server. This
+    /// is the server's playit state file: it survives Stop, app exit and a
+    /// crash, and it is never used to delete the tunnel. The ids are not
+    /// secret; the account secret stays in the DPAPI marker.
     pub fn remember_tunnels(&self, server_id: &str, tunnels: &ServerTunnels) {
         let ids = tunnels
             .primary
@@ -393,46 +511,32 @@ impl Playit {
             .chain(tunnels.bedrock.iter())
             .map(|tunnel| tunnel.id.clone())
             .collect::<Vec<_>>();
-        let mut registry = read_registry(&self.paths);
-        registry.insert("__owner".to_string(), json!(std::process::id()));
-        if ids.is_empty() {
-            registry.remove(server_id);
-        } else {
-            registry.insert(server_id.to_string(), json!(ids));
-        }
-        write_registry(&self.paths, &registry);
+        let address = tunnels
+            .primary
+            .as_ref()
+            .map(|tunnel| tunnel.address.clone())
+            .unwrap_or_default();
+        let mut state = read_registry(&self.paths);
+        state.insert(
+            server_id.to_string(),
+            json!({ "address": address, "tunnel_ids": ids }),
+        );
+        write_registry(&self.paths, &state);
+    }
+
+    /// The last address this server had, even while it is stopped.
+    pub fn last_address(&self, server_id: &str) -> Option<String> {
+        read_registry(&self.paths)
+            .get(server_id)
+            .and_then(|value| value.get("address"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|address| !address.is_empty())
+            .map(str::to_string)
     }
 
     pub fn clear_tunnel_registry(&self) {
         let _ = fs::remove_file(self.paths.registry_path());
-    }
-
-    fn cleanup_remembered_tunnels(&self) {
-        let Some(secret) = self.secret.clone() else {
-            return;
-        };
-        let registry = read_registry(&self.paths);
-        let owner = registry.get("__owner").and_then(Value::as_u64).unwrap_or(0) as u32;
-        if owner != 0 && owner != std::process::id() && process_alive(owner) {
-            // Another Crafthost is running and may still own these addresses.
-            return;
-        }
-        let ids: Vec<String> = registry
-            .values()
-            .flat_map(|value| value.as_array().into_iter().flatten())
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect();
-        if ids.is_empty() {
-            return;
-        }
-        let api = self.api.clone();
-        let path = self.paths.registry_path();
-        std::thread::spawn(move || {
-            if delete_tunnels(&api, &secret, &ids) {
-                let _ = fs::remove_file(path);
-            }
-        });
     }
 }
 
@@ -749,6 +853,10 @@ struct RunData {
 struct Permissions {
     #[serde(default)]
     has_premium: bool,
+    /// `guest`, `email_not_verified` (also seen as `email-not-verified`) or
+    /// `verified`. Kept as text so a new playit value is shown, not guessed.
+    #[serde(default)]
+    account_status: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1114,6 +1222,15 @@ fn rundata(api: &Api, secret: &str) -> Result<RunData, String> {
         .map_err(|error| format!("unexpected playit.gg agent data: {error}"))
 }
 
+fn account_info(api: &Api, secret: &str) -> Result<AccountInfo, String> {
+    let run = rundata(api, secret)?;
+    let tunnel_count = list_all(api, secret).ok().map(|tunnels| tunnels.len());
+    Ok(AccountInfo {
+        status: run.permissions.account_status,
+        tunnel_count,
+    })
+}
+
 pub fn claim_setup(api: &Api, code: &str) -> Result<String, String> {
     let data = post(
         api,
@@ -1145,8 +1262,8 @@ pub fn tunnel_name(server_id: &str, name: &str, fallback: bool) -> String {
     tunnel_name_with_suffix(server_id, name, if fallback { " fallback" } else { "" })
 }
 
-/// The raw UDP companion gets its own name so `/tunnels/list` and the stale
-/// cleanup prefix can identify it alongside the Java primary and fallback.
+/// The raw UDP companion gets its own name so `/tunnels/list` can find and
+/// reuse it alongside the Java primary and fallback.
 fn tunnel_name_bedrock(server_id: &str, name: &str) -> String {
     tunnel_name_with_suffix(server_id, name, " Bedrock")
 }
@@ -1467,10 +1584,11 @@ fn prepare_and_link(
     }
 }
 
-/// Starts/reuses no processes. It returns the created tunnels and their public
-/// addresses, and removes stale Crafthost tunnels for this server after a free
-/// account's refusal (or before creating a Premium replacement) so a previous
-/// crash cannot consume slots.
+/// Starts/reuses no processes. It returns the tunnels and their public
+/// addresses. An existing Crafthost tunnel for this server is reused by name
+/// and only its local port is updated, so the public address stays the same.
+/// Nothing is deleted here: Stop only stops the agent, and the next Start finds
+/// the same tunnel again.
 #[allow(clippy::too_many_arguments)]
 pub fn start_server_tunnels(
     api: &Api,
@@ -1506,65 +1624,11 @@ pub fn start_server_tunnels_with_bedrock(
     if run.agent_id.trim().is_empty() {
         return Err("playit.gg did not report this agent's id".to_string());
     }
-    let prefix = format!(
-        "Crafthost {} ",
-        server_id
-            .chars()
-            .filter(|ch| ch.is_ascii_alphanumeric())
-            .take(8)
-            .collect::<String>()
-    );
-
     let existing = list_all(api, secret)?;
-    let stale_ids = existing
-        .iter()
-        .filter(|tunnel| tunnel.name.starts_with(&prefix))
-        .map(|tunnel| tunnel.id.clone())
-        .collect::<Vec<_>>();
-
-    // Check the agent limit before deleting stale tunnels. The allocation view
-    // is needed again after cleanup for the port count, but an over-limit
-    // account must not lose its old addresses just to learn that it is over
-    // the agent cap.
-    let pre_cleanup = if run.permissions.has_premium && !stale_ids.is_empty() {
-        account_snapshot(api, secret)
-    } else {
-        None
-    };
-    if pre_cleanup.as_ref().is_some_and(|snapshot| {
-        snapshot
-            .tunnels
-            .iter()
-            .any(|tunnel| tunnel.agent_over_limit)
-    }) {
-        return Err(agent_over_limit_message("AgentOverLimit"));
-    }
-
     let primary_name = tunnel_name(server_id, name, false);
-
-    // For a free account asking for raw TCP, ask playit to create it before
-    // any cleanup so the exact API refusal (status/body) is preserved. This is
-    // expected to fail: raw TCP is Premium-only. If playit ever allows it, the
-    // returned id is reused as the primary and the old Crafthost tunnels are
-    // removed afterwards, so no duplicate addresses remain. A free Minecraft
-    // Java tunnel is expected to succeed, so it goes through the normal cleanup
-    // and create path.
-    let mut free_probe = None;
-    if !run.permissions.has_premium && matches!(kind, TunnelKind::RawTcp | TunnelKind::RawUdp) {
-        match create_tunnel(api, secret, &run.agent_id, &primary_name, port, kind) {
-            Ok(id) => free_probe = Some(id),
-            Err(error) => {
-                for id in &stale_ids {
-                    let _ = delete_tunnel(api, secret, id);
-                }
-                return Err(error);
-            }
-        }
-    }
-
-    for id in &stale_ids {
-        let _ = delete_tunnel(api, secret, id);
-    }
+    let fallback_name = tunnel_name(server_id, name, true);
+    let bedrock_name = tunnel_name_bedrock(server_id, name);
+    let primary_exists = existing.iter().any(|tunnel| tunnel.name == primary_name);
 
     // `/tunnels/list` returns playit's actual allowed/claimed TCP ports and
     // the account's AgentOverLimit flag. Do not guess a fixed free tunnel
@@ -1573,11 +1637,10 @@ pub fn start_server_tunnels_with_bedrock(
     // create/allocation response below report its own refusal.
     let mut fallback = fallback;
     let mut slot_warning = None;
-    // The allocation view is a port limit. A Minecraft Java tunnel is a
-    // game-specific tunnel, so do not preemptively refuse it from a TCP/UDP
-    // port count; let playit answer its own create request. Raw tunnels keep
-    // the documented preflight because they consume one of those ports.
-    if run.permissions.has_premium && matches!(kind, TunnelKind::RawTcp | TunnelKind::RawUdp) {
+    if !primary_exists
+        && run.permissions.has_premium
+        && matches!(kind, TunnelKind::RawTcp | TunnelKind::RawUdp)
+    {
         if let Some(snapshot) = account_snapshot(api, secret) {
             if snapshot
                 .tunnels
@@ -1600,7 +1663,8 @@ pub fn start_server_tunnels_with_bedrock(
                         plan_refusal("AccountPortLimitReached", Some((claimed, allowed))).unwrap(),
                     );
                 }
-                if fallback && available < 2 {
+                let fallback_exists = existing.iter().any(|tunnel| tunnel.name == fallback_name);
+                if fallback && !fallback_exists && available < 2 {
                     fallback = false;
                     slot_warning = Some(format!(
                         "The primary address will be created, but playit.gg reports only {available} of \
@@ -1613,12 +1677,16 @@ pub fn start_server_tunnels_with_bedrock(
         }
     }
 
-    let primary_id = match free_probe {
-        Some(id) => id,
+    let primary_id = match existing.iter().find(|tunnel| tunnel.name == primary_name) {
+        Some(tunnel) => {
+            update_tunnel_port(api, secret, &tunnel.id, &run.agent_id, port)?;
+            tunnel.id.clone()
+        }
         None => create_tunnel(api, secret, &run.agent_id, &primary_name, port, kind)?,
     };
     if cancel.load(Ordering::SeqCst) {
-        let _ = delete_tunnel(api, secret, &primary_id);
+        // Keep the tunnel: the next Start reuses it instead of asking playit
+        // for a new address.
         return Err("tunnel setup was cancelled".to_string());
     }
     let mut bedrock_id = None;
@@ -1628,15 +1696,22 @@ pub fn start_server_tunnels_with_bedrock(
         // same listener twice. The companion exists for Geyser Java servers
         // that want to keep their free Java address.
         if kind != TunnelKind::RawUdp {
-            let name = tunnel_name_bedrock(server_id, name);
-            match create_tunnel(
-                api,
-                secret,
-                &run.agent_id,
-                &name,
-                bedrock_port,
-                TunnelKind::RawUdp,
-            ) {
+            let existing_bedrock = existing.iter().find(|tunnel| tunnel.name == bedrock_name);
+            let result = match existing_bedrock {
+                Some(tunnel) => {
+                    update_tunnel_port(api, secret, &tunnel.id, &run.agent_id, bedrock_port)
+                        .map(|()| tunnel.id.clone())
+                }
+                None => create_tunnel(
+                    api,
+                    secret,
+                    &run.agent_id,
+                    &bedrock_name,
+                    bedrock_port,
+                    TunnelKind::RawUdp,
+                ),
+            };
+            match result {
                 Ok(id) => bedrock_id = Some(id),
                 Err(error) => {
                     bedrock_warning = Some(format!(
@@ -1652,18 +1727,19 @@ pub fn start_server_tunnels_with_bedrock(
         }
     }
     if cancel.load(Ordering::SeqCst) {
-        let _ = delete_tunnel(api, secret, &primary_id);
-        if let Some(id) = &bedrock_id {
-            let _ = delete_tunnel(api, secret, id);
-        }
         return Err("tunnel setup was cancelled".to_string());
     }
     let fallback_id = if fallback {
-        let name = tunnel_name(server_id, name, true);
-        match create_tunnel(api, secret, &run.agent_id, &name, port, kind) {
+        let existing_fallback = existing.iter().find(|tunnel| tunnel.name == fallback_name);
+        let result = match existing_fallback {
+            Some(tunnel) => update_tunnel_port(api, secret, &tunnel.id, &run.agent_id, port)
+                .map(|()| tunnel.id.clone()),
+            None => create_tunnel(api, secret, &run.agent_id, &fallback_name, port, kind),
+        };
+        match result {
             Ok(id) => Some(id),
             Err(error) => {
-                let mut tunnels = match wait_for_addresses_with_bedrock(
+                let mut tunnels = wait_for_addresses_with_bedrock(
                     api,
                     secret,
                     &primary_id,
@@ -1672,21 +1748,12 @@ pub fn start_server_tunnels_with_bedrock(
                     cancel,
                     slot_warning.clone().or(Some(error.clone())),
                     bedrock_warning.clone(),
-                ) {
-                    Ok(tunnels) => tunnels,
-                    Err(wait_error) => {
-                        let _ = delete_tunnel(api, secret, &primary_id);
-                        if let Some(id) = &bedrock_id {
-                            let _ = delete_tunnel(api, secret, id);
-                        }
-                        return Err(wait_error);
-                    }
-                };
+                )?;
                 tunnels.warning = join_warnings(
                     tunnels.warning,
                     Some(format!(
-                    "The primary address is live, but the fallback could not be created: {error}"
-                )),
+                        "The primary address is live, but the fallback could not be created: {error}"
+                    )),
                 );
                 return Ok(tunnels);
             }
@@ -1694,7 +1761,7 @@ pub fn start_server_tunnels_with_bedrock(
     } else {
         None
     };
-    match wait_for_addresses_with_bedrock(
+    wait_for_addresses_with_bedrock(
         api,
         secret,
         &primary_id,
@@ -1703,19 +1770,7 @@ pub fn start_server_tunnels_with_bedrock(
         cancel,
         slot_warning,
         bedrock_warning,
-    ) {
-        Ok(tunnels) => Ok(tunnels),
-        Err(error) => {
-            let _ = delete_tunnel(api, secret, &primary_id);
-            if let Some(id) = fallback_id {
-                let _ = delete_tunnel(api, secret, &id);
-            }
-            if let Some(id) = bedrock_id {
-                let _ = delete_tunnel(api, secret, &id);
-            }
-            Err(error)
-        }
-    }
+    )
 }
 
 #[cfg(test)]
@@ -1799,9 +1854,9 @@ fn wait_for_addresses_with_bedrock_timeout(
                     if let Some(tunnel) = tunnels.iter().find(|tunnel| tunnel.id == id) {
                         if let Some(refusal) = tunnel_refusal(tunnel) {
                             // A failed optional fallback must not take the
-                            // working primary down with it. Remove it now and
-                            // keep its exact playit reason for the warning.
-                            let _ = delete_tunnel(api, secret, id);
+                            // working primary down with it. Keep the tunnel on
+                            // disk so the next Start can reuse its address, and
+                            // keep playit's exact reason for the warning.
                             fallback_id = None;
                             fallback_refusal = Some(format!(
                                 "The primary address is live, but playit.gg refused the fallback: {refusal}"
@@ -1815,7 +1870,7 @@ fn wait_for_addresses_with_bedrock_timeout(
                             // The Bedrock companion is optional. A refusal must
                             // leave the Java address live and surface playit's
                             // exact reason instead of failing the whole setup.
-                            let _ = delete_tunnel(api, secret, id);
+                            // The tunnel stays for the next Start.
                             bedrock_id = None;
                             bedrock_refusal = Some(format!(
                                 "The primary address is live, but playit.gg refused the Bedrock UDP tunnel: {refusal}"
@@ -1860,25 +1915,18 @@ fn wait_for_addresses_with_bedrock_timeout(
     let last = last.unwrap_or_default();
     if let Some(primary) = public_tunnel(&last, primary_id) {
         // The optional fallback must never take the working primary address
-        // down with it. Remove the half-created fallback and tell the user.
-        if let Some(id) = fallback_id {
-            let _ = delete_tunnel(api, secret, id);
-        }
+        // down with it. Leave the half-created tunnels in place so the next
+        // Start can reuse their addresses, and tell the user.
         let bedrock = bedrock_id.and_then(|id| public_tunnel(&last, id));
-        if bedrock.is_none() {
-            if let Some(id) = bedrock_id {
-                let _ = delete_tunnel(api, secret, id);
-            }
-        }
         let fallback_warning = fallback_refusal.or_else(|| {
             fallback_id.map(|_| {
-                "The primary address is live, but the fallback tunnel did not publish an address in time. The fallback was removed; try enabling it again later."
+                "The primary address is live, but the fallback tunnel did not publish an address in time. It stays saved for the next Start; try enabling it again later."
                     .to_string()
             })
         });
         let bedrock_warning = bedrock_refusal.or_else(|| {
             (bedrock_id.is_some() && bedrock.is_none()).then(|| {
-                "The primary address is live, but the Bedrock UDP tunnel did not publish an address in time. It was removed; try again later."
+                "The primary address is live, but the Bedrock UDP tunnel did not publish an address in time. It stays saved for the next Start; try again later."
                     .to_string()
             })
         });
@@ -2004,6 +2052,30 @@ pub fn create_tunnel(
         .ok_or_else(|| "playit.gg did not return a tunnel id".to_string())
 }
 
+/// Points an existing tunnel at the current local port. Reusing the tunnel is
+/// what keeps the public address stable across server starts.
+fn update_tunnel_port(
+    api: &Api,
+    secret: &str,
+    id: &str,
+    agent_id: &str,
+    port: u16,
+) -> Result<(), String> {
+    post(
+        api,
+        "/tunnels/update",
+        Some(secret),
+        &json!({
+            "tunnel_id": id,
+            "local_ip": "127.0.0.1",
+            "local_port": port,
+            "agent_id": agent_id,
+            "enabled": true,
+        }),
+    )
+    .map(|_| ())
+}
+
 pub fn delete_tunnel(api: &Api, secret: &str, id: &str) -> Result<(), String> {
     match post(
         api,
@@ -2018,8 +2090,8 @@ pub fn delete_tunnel(api: &Api, secret: &str, id: &str) -> Result<(), String> {
     }
 }
 
-/// Best-effort cleanup used by server stop/delete and cancellation. Returns
-/// whether every id is confirmed gone so the startup registry can be cleared.
+/// Best-effort cleanup for an explicit account re-link. Normal Stop never
+/// calls this: the tunnel and its address must survive for the next Start.
 pub fn delete_tunnels(api: &Api, secret: &str, ids: &[String]) -> bool {
     let mut all = true;
     for id in ids {
@@ -2043,29 +2115,6 @@ fn write_registry(paths: &Paths, registry: &serde_json::Map<String, Value>) {
     if let Ok(text) = serde_json::to_string(registry) {
         let _ = fs::write(paths.registry_path(), text);
     }
-}
-
-#[cfg(windows)]
-fn process_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-    if pid == 0 {
-        return false;
-    }
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if handle.is_null() {
-        false
-    } else {
-        unsafe {
-            CloseHandle(handle);
-        }
-        true
-    }
-}
-
-#[cfg(not(windows))]
-fn process_alive(_pid: u32) -> bool {
-    false
 }
 
 fn random_claim_code() -> String {
@@ -2383,7 +2432,7 @@ mod tests {
     }
 
     #[test]
-    fn tunnel_ids_are_remembered_for_startup_cleanup_without_the_secret() {
+    fn tunnel_ids_and_the_last_address_are_saved_without_the_secret() {
         let root = std::env::temp_dir().join(format!(
             "crafthost-playit-registry-{}-{}",
             std::process::id(),
@@ -2409,6 +2458,15 @@ mod tests {
         assert!(stored.contains("primary-id"));
         assert!(stored.contains("fallback-id"));
         assert!(!stored.contains("secret"));
+        assert_eq!(
+            playit.last_address("server-1").as_deref(),
+            Some("primary.joinmc.link:25565")
+        );
+        let reloaded = Playit::new(Paths::at(&root), Api::default());
+        assert_eq!(
+            reloaded.last_address("server-1").as_deref(),
+            Some("primary.joinmc.link:25565")
+        );
         playit.clear_tunnel_registry();
         assert!(!paths.registry_path().exists());
         let _ = fs::remove_dir_all(&root);
@@ -3114,20 +3172,141 @@ mod tests {
     }
 
     #[test]
+    fn an_existing_tunnel_is_reused_and_only_its_local_port_is_updated() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_thread = seen.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                seen_thread.lock().unwrap().push(request.clone());
+                let body = if request.contains("/v1/agents/rundata") {
+                    r#"{"status":"success","data":{"agent_id":"agent-1","permissions":{"has_premium":false}}}"#
+                } else if request.contains("/tunnels/update") {
+                    r#"{"status":"success","data":null}"#
+                } else if request.contains("/v1/tunnels/list") {
+                    r#"{"status":"success","data":{"tunnels":[{"id":"stable-1","name":"Crafthost s1 Server","tunnel_type":"minecraft-java","connect_addresses":[{"type":"auto","value":{"address":"quiet-forest.joinmc.link"}}]}]}}"#
+                } else {
+                    r#"{"status":"success","data":null}"#
+                };
+                reply(&mut stream, 200, body);
+            }
+        });
+        let api = Api::at(format!("http://127.0.0.1:{port}"));
+        let tunnels = start_server_tunnels(
+            &api,
+            "secret",
+            "s1",
+            "Server",
+            25566,
+            TunnelKind::MinecraftJava,
+            false,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(
+            tunnels
+                .primary
+                .as_ref()
+                .map(|tunnel| tunnel.address.as_str()),
+            Some("quiet-forest.joinmc.link")
+        );
+        server.join().unwrap();
+        let requests = seen.lock().unwrap();
+        assert!(!requests
+            .iter()
+            .any(|request| request.contains("/v1/tunnels/create")));
+        assert!(!requests
+            .iter()
+            .any(|request| request.contains("/tunnels/delete")));
+        let update = requests
+            .iter()
+            .find(|request| request.contains("/tunnels/update"))
+            .expect("the existing tunnel must be updated");
+        assert!(update.contains("stable-1"));
+        assert!(update.contains("\"local_port\":25566"));
+        assert!(update.contains("\"agent_id\":\"agent-1\""));
+    }
+
+    #[test]
+    fn account_probe_reads_the_permission_status_and_tunnel_count() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                let body = if request.contains("/v1/agents/rundata") {
+                    r#"{"status":"success","data":{"agent_id":"agent-1","permissions":{"has_premium":false,"account_status":"email_not_verified"}}}"#
+                } else {
+                    r#"{"status":"success","data":{"tunnels":[]}}"#
+                };
+                reply(&mut stream, 200, body);
+            }
+        });
+        let api = Api::at(format!("http://127.0.0.1:{port}"));
+        let info = account_info(&api, "secret").unwrap();
+        assert_eq!(info.status, "email_not_verified");
+        assert_eq!(info.tunnel_count, Some(0));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn account_state_distinguishes_unverified_no_tunnel_and_tunnel_present() {
+        let root = std::env::temp_dir().join(format!(
+            "crafthost-playit-account-{}-{}",
+            std::process::id(),
+            random_claim_code()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mut playit = Playit::new(Paths::at(&root), Api::default());
+        assert_eq!(playit.account_state(), AccountState::NotLinked);
+        playit.set_secret_for_test("secret");
+        assert_eq!(playit.account_state(), AccountState::Unknown);
+        playit.account = Some(AccountInfo {
+            status: "email_not_verified".to_string(),
+            tunnel_count: Some(0),
+        });
+        assert_eq!(playit.account_state(), AccountState::EmailNotVerified);
+        playit.account = Some(AccountInfo {
+            status: "verified".to_string(),
+            tunnel_count: Some(0),
+        });
+        assert_eq!(playit.account_state(), AccountState::NoTunnel);
+        playit.account = Some(AccountInfo {
+            status: "verified".to_string(),
+            tunnel_count: Some(1),
+        });
+        assert_eq!(playit.account_state(), AccountState::TunnelPresent);
+        playit.account = Some(AccountInfo {
+            status: "verified".to_string(),
+            tunnel_count: None,
+        });
+        assert_eq!(playit.account_state(), AccountState::Unknown);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_free_java_server_creates_the_java_tunnel_without_a_preemptive_paywall() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_thread = seen.clone();
         let server = std::thread::spawn(move || {
-            for _ in 0..5 {
+            let mut created = false;
+            for _ in 0..4 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let request = read_request(&mut stream);
                 seen_thread.lock().unwrap().push(request.clone());
                 let body = if request.contains("/v1/agents/rundata") {
                     r#"{"status":"success","data":{"agent_id":"agent-1","permissions":{"has_premium":false}}}"#
                 } else if request.contains("/v1/tunnels/create") {
+                    created = true;
                     r#"{"status":"success","data":{"id":"primary"}}"#
+                } else if request.contains("/v1/tunnels/list") && !created {
+                    r#"{"status":"success","data":{"tunnels":[]}}"#
                 } else if request.contains("/v1/tunnels/list") {
                     r#"{"status":"success","data":{"tunnels":[{"id":"primary","name":"Crafthost s1 Server","tunnel_type":"minecraft-java","connect_addresses":[{"type":"auto","value":{"address":"quiet-forest.joinmc.link"}}]}]}}"#
                 } else {
@@ -3413,13 +3592,13 @@ mod tests {
     }
 
     #[test]
-    fn a_fallback_without_an_address_keeps_the_primary_and_removes_the_fallback() {
+    fn a_fallback_without_an_address_keeps_the_primary_and_keeps_the_fallback() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_thread = seen.clone();
         let server = std::thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..1 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let request = read_request(&mut stream);
                 seen_thread.lock().unwrap().push(request.clone());
@@ -3460,7 +3639,8 @@ mod tests {
             .contains("did not publish an address"));
         server.join().unwrap();
         let requests = seen.lock().unwrap();
-        assert!(requests[1].contains("/tunnels/delete"));
-        assert!(requests[1].contains("fallback"));
+        assert!(!requests
+            .iter()
+            .any(|request| request.contains("/tunnels/delete")));
     }
 }

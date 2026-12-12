@@ -4,13 +4,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Align, Color32, Layout, RichText};
 
 use crate::backup::{self, BackupInfo, BackupRunOutcome};
 use crate::catalog;
 use crate::client_provision;
+use crate::content_install::{self, InstallContentKind, InstallRecord};
+use crate::content_source::{
+    ContentKind, ProjectHit, ProjectVersion, SearchPage, SearchRequest, Sort, TagData,
+};
 use crate::files::{self, FilesState};
 use crate::firewall;
 use crate::installed;
@@ -247,6 +251,132 @@ pub struct CatalogUi {
     pub installed_scanned: bool,
     /// File name waiting for the delete confirmation.
     pub pending_delete: Option<String>,
+    /// The Modrinth browse tab. It is separate from the older one-shot search
+    /// state above so a page can be browsed without starting the old flow.
+    pub browse: BrowseUi,
+}
+
+/// Per-server browse state. Network work and the selected project's version
+/// list live on `Async` threads; the frame never waits for Modrinth.
+pub struct BrowseUi {
+    /// `(server id, software, version)` this state was last prepared for.
+    pub prepared_for: Option<(String, String, String)>,
+    pub kind: ContentKind,
+    pub query: String,
+    pub sort: Sort,
+    /// Empty means any game version. The server's own version is still shown
+    /// and used for the nearest-build decision.
+    pub game_version: Option<String>,
+    pub loader: Option<String>,
+    pub category: Option<String>,
+    pub results: Vec<ProjectHit>,
+    pub total: u64,
+    /// Raw source offset for the next page. It advances by the requested
+    /// limit, not by visible hits, so client-side filtering cannot make the
+    /// same page load again forever.
+    pub next_offset: usize,
+    pub page: Async<SearchPage>,
+    pub page_request: Option<SearchRequest>,
+    pub error: Option<String>,
+    pub searched: bool,
+    /// A query or filter changed and the debounced reload is due.
+    pub dirty: bool,
+    pub debounce_until: f64,
+    pub tags: Async<TagData>,
+    pub tags_data: Option<TagData>,
+    pub tags_error: Option<String>,
+    pub tags_key: Option<String>,
+    pub detail: Option<BrowseDetail>,
+    pub records: Vec<InstallRecord>,
+    pub records_loaded: bool,
+    pub records_error: Option<String>,
+    pub show_installed: bool,
+    pub serve: Option<ServePack>,
+}
+
+pub struct BrowseDetail {
+    pub project: ProjectHit,
+    pub versions: Async<Vec<ProjectVersion>>,
+    pub versions_data: Vec<ProjectVersion>,
+    pub error: Option<String>,
+    pub loaded: bool,
+}
+
+#[derive(Clone)]
+pub struct ServePack {
+    pub file_name: String,
+    pub url: String,
+    pub require: bool,
+    pub sha1: String,
+    pub error: Option<String>,
+}
+
+impl Default for BrowseUi {
+    fn default() -> Self {
+        Self {
+            prepared_for: None,
+            kind: ContentKind::Mods,
+            query: String::new(),
+            sort: Sort::Relevance,
+            game_version: None,
+            loader: None,
+            category: None,
+            results: Vec::new(),
+            total: 0,
+            next_offset: 0,
+            page: Async::new(),
+            page_request: None,
+            error: None,
+            searched: false,
+            dirty: true,
+            debounce_until: 0.0,
+            tags: Async::new(),
+            tags_data: None,
+            tags_error: None,
+            tags_key: None,
+            detail: None,
+            records: Vec::new(),
+            records_loaded: false,
+            records_error: None,
+            show_installed: false,
+            serve: None,
+        }
+    }
+}
+
+impl BrowseUi {
+    /// Resets only when the server software or version changed. A tab switch
+    /// keeps the page, query and filters.
+    pub fn prepare(&mut self, id: &str, software: &str, version: &str, now: f64) {
+        let key = (id.to_string(), software.to_string(), version.to_string());
+        if self.prepared_for.as_ref() == Some(&key) {
+            return;
+        }
+        let available = ContentKind::available_for(software);
+        if !available.contains(&self.kind) {
+            self.kind = available
+                .first()
+                .copied()
+                .unwrap_or(ContentKind::ResourcePacks);
+        }
+        self.prepared_for = Some(key);
+        self.game_version = None;
+        self.loader = self.kind.default_loader(software);
+        self.category = None;
+        self.query.clear();
+        self.sort = Sort::Relevance;
+        self.results.clear();
+        self.total = 0;
+        self.next_offset = 0;
+        self.error = None;
+        self.searched = false;
+        self.dirty = true;
+        self.debounce_until = now;
+        self.detail = None;
+        self.show_installed = false;
+        self.serve = None;
+        self.records_loaded = false;
+    }
 }
 
 impl Default for CatalogUi {
@@ -282,6 +412,7 @@ impl Default for CatalogUi {
             installed_error: None,
             installed_scanned: false,
             pending_delete: None,
+            browse: BrowseUi::default(),
         }
     }
 }
@@ -338,35 +469,6 @@ impl CatalogUi {
         self.dependencies_loaded_for = None;
         self.installed_scanned = false;
         self.pending_delete = None;
-    }
-}
-
-/// Download scratch space outside the server folder. It is removed on every
-/// path, including a failed download or a rejected JAR.
-struct CatalogTempDir {
-    path: PathBuf,
-}
-
-impl CatalogTempDir {
-    fn new() -> Result<Self, String> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "crafthost-catalog-{}-{}",
-            std::process::id(),
-            nanos
-        ));
-        fs::create_dir_all(&path)
-            .map_err(|error| format!("could not create a temporary download folder: {error}"))?;
-        Ok(Self { path })
-    }
-}
-
-impl Drop for CatalogTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -960,6 +1062,15 @@ pub enum JobKind {
         /// Cancels the bounded catalog downloads before they can touch the folder.
         cancel: Arc<AtomicBool>,
     },
+    /// One browsed resource, data pack, plugin or mod. The record is written
+    /// only after the file has landed in its final folder.
+    ContentInstall {
+        server_id: String,
+        relative: PathBuf,
+        record: Box<InstallRecord>,
+        record_path: PathBuf,
+        cancel: Arc<AtomicBool>,
+    },
     /// A staged Fabric/Quilt/Forge/NeoForge creation. The config slot is filled
     /// only after every artifact is in place and the staging folder has been
     /// renamed into the target, so a failed job registers nothing.
@@ -1055,12 +1166,21 @@ impl Job {
             | JobKind::SoftwareCreate { cancel, .. }
             | JobKind::DirectCreate { cancel, .. }
             | JobKind::CatalogInstall { cancel, .. }
+            | JobKind::ContentInstall { cancel, .. }
             | JobKind::Multiworld { cancel, .. } => {
                 cancel.store(true, Ordering::SeqCst);
             }
             _ => {}
         }
     }
+}
+
+pub(crate) struct ContentInstallPlan {
+    pub url: String,
+    pub kind: InstallContentKind,
+    pub world: String,
+    pub overwrite: bool,
+    pub record: InstallRecord,
 }
 
 pub struct App {
@@ -1080,6 +1200,11 @@ pub struct App {
     pub import_menu: bool,
     /// Several worlds were found in the pick; the user must choose one.
     pub import_pick: Option<ImportPickUi>,
+    /// Worlds found on this PC for the import list. The scan runs off the UI
+    /// thread because launcher folders can be large.
+    pub world_scan: Async<Vec<WorldSource>>,
+    pub world_scan_result: Vec<WorldSource>,
+    pub world_scan_error: Option<String>,
     pub versions: Async<Vec<VersionEntry>>,
     pub version_list: Vec<VersionEntry>,
     /// Versions the *selected software source* actually publishes. The dialog
@@ -1371,6 +1496,9 @@ impl App {
             new: NewServerForm::default(),
             import_menu: false,
             import_pick: None,
+            world_scan: Async::new(),
+            world_scan_result: Vec::new(),
+            world_scan_error: None,
             versions: Async::new(),
             version_list: Vec::new(),
             source_versions: Async::new(),
@@ -1681,7 +1809,21 @@ impl App {
     /// equal to this version means the user already accepted or closed it.
     fn arm_startup_windows(&mut self) {
         let version = crate::version::VERSION;
-        self.startup.terms_open = self.cfg.accepted_terms_version.trim() != version;
+        let terms_hash = crate::legal::terms_hash();
+        let privacy_hash = crate::legal::privacy_hash();
+        // Older configs only stored the app version. If that version is the
+        // current one, treat the current text as accepted and store its hashes
+        // now; this is what stops the window from returning after acceptance.
+        if self.cfg.accepted_terms_version.trim() == version
+            && (self.cfg.accepted_terms_hash.trim().is_empty()
+                || self.cfg.accepted_privacy_hash.trim().is_empty())
+        {
+            self.cfg.accepted_terms_hash = terms_hash.clone();
+            self.cfg.accepted_privacy_hash = privacy_hash.clone();
+            self.cfg.save();
+        }
+        self.startup.terms_open = self.cfg.accepted_terms_hash.trim() != terms_hash
+            || self.cfg.accepted_privacy_hash.trim() != privacy_hash;
         self.startup.whats_new_open = self.cfg.seen_whats_new_version.trim() != version;
         self.startup.note_lines = None;
         self.startup.notes_error = None;
@@ -1721,6 +1863,8 @@ impl App {
 
     pub fn accept_terms(&mut self) {
         self.cfg.accepted_terms_version = crate::version::VERSION.to_string();
+        self.cfg.accepted_terms_hash = crate::legal::terms_hash();
+        self.cfg.accepted_privacy_hash = crate::legal::privacy_hash();
         self.cfg.save();
         self.startup.terms_open = false;
         self.ctx.request_repaint();
@@ -1884,7 +2028,9 @@ impl App {
                 JobKind::Restore { .. } => "a restore",
                 JobKind::Migration { .. } => "a migration",
                 JobKind::ServerDownload { .. } => "a server download",
-                JobKind::CatalogInstall { .. } => "a mod or plugin install",
+                JobKind::CatalogInstall { .. } | JobKind::ContentInstall { .. } => {
+                    "a content install"
+                }
                 JobKind::InstallFile { .. } => "a file install",
                 JobKind::Backup { .. } => "a backup",
                 JobKind::Multiworld { .. } => "a Multiverse install",
@@ -2796,16 +2942,8 @@ impl App {
                 &worker_cancelled,
             );
             if worker_cancelled.load(Ordering::SeqCst) {
-                if let Ok(tunnels) = outcome.as_ref() {
-                    let ids = tunnels
-                        .primary
-                        .iter()
-                        .chain(tunnels.fallback.iter())
-                        .chain(tunnels.bedrock.iter())
-                        .map(|tunnel| tunnel.id.clone())
-                        .collect::<Vec<_>>();
-                    playit::delete_tunnels(&api, &secret, &ids);
-                }
+                // Keep any tunnel that was already created. Stop only stops the
+                // agent; the next Start reuses the same address.
                 outcome = Err("tunnel setup was cancelled".to_string());
             }
             if let Ok(mut slot) = worker_result.lock() {
@@ -2831,23 +2969,12 @@ impl App {
     }
 
     fn stop_playit_tunnel(&mut self, id: &str) {
-        let mut ids = Vec::new();
+        // Stop only the agent process. The tunnel, its public address and the
+        // saved state stay on playit.gg, so the next Start reuses them.
         if let Some(pending) = self.playit_pending.remove(id) {
             pending.cancelled.store(true, Ordering::SeqCst);
-            if let Ok(mut slot) = pending.result.lock() {
-                if let Some(Ok(tunnels)) = slot.take() {
-                    ids.extend(tunnels.primary.iter().map(|tunnel| tunnel.id.clone()));
-                    ids.extend(tunnels.fallback.iter().map(|tunnel| tunnel.id.clone()));
-                    ids.extend(tunnels.bedrock.iter().map(|tunnel| tunnel.id.clone()));
-                }
-            }
         }
-        if let Some(server) = self.playit_servers.remove(id) {
-            ids.extend(server.primary.iter().map(|tunnel| tunnel.id.clone()));
-            ids.extend(server.fallback.iter().map(|tunnel| tunnel.id.clone()));
-            ids.extend(server.bedrock.iter().map(|tunnel| tunnel.id.clone()));
-        }
-        self.delete_playit_ids(&ids);
+        self.playit_servers.remove(id);
         if self.playit_servers.is_empty() && self.playit_pending.is_empty() {
             self.playit.stop_agent();
         }
@@ -2866,11 +2993,22 @@ impl App {
 
     pub fn tunnel_address(&self, id: &str) -> Option<String> {
         if let Some(server) = self.playit_servers.get(id) {
-            return server.primary.as_ref().map(|tunnel| tunnel.address.clone());
+            if let Some(primary) = &server.primary {
+                return Some(primary.address.clone());
+            }
         }
-        self.tunnels
+        if let Some(address) = self
+            .tunnels
             .get(id)
             .and_then(|tunnel| tunnel.public_address())
+        {
+            return Some(address);
+        }
+        let playit = self
+            .cfg
+            .find(id)
+            .is_some_and(|cfg| cfg.tunnel_provider == TunnelProvider::Playit);
+        playit.then(|| self.playit.last_address(id)).flatten()
     }
 
     /// After a claim finishes while servers are already running, start the
@@ -3794,6 +3932,7 @@ impl App {
             | JobKind::SoftwareCreate { cancel, .. }
             | JobKind::DirectCreate { cancel, .. }
             | JobKind::CatalogInstall { cancel, .. }
+            | JobKind::ContentInstall { cancel, .. }
             | JobKind::Multiworld { cancel, .. } => cancel.clone(),
             _ => Arc::new(AtomicBool::new(false)),
         };
@@ -3840,160 +3979,103 @@ impl App {
         );
     }
 
-    /// Downloads one Modrinth project and its required files to an isolated
-    /// temp folder, verifies each file is a real JAR, then hands each one to
-    /// the existing safe install plan/copy. The caller owns the running-server
-    /// and folder-job guards, exactly like the manual install path. One job
-    /// writes the whole set, so two required files cannot race each other.
-    pub(crate) fn start_catalog_install(
-        &mut self,
-        server_id: &str,
-        request: catalog::InstallRequest,
-    ) {
+    /// Downloads one browsed archive, then hands it to the safe content copy.
+    /// The record is saved only after the final file exists.
+    pub(crate) fn start_content_install(&mut self, server_id: &str, plan: ContentInstallPlan) {
+        if self.live_status_of(server_id).is_active() {
+            self.toast("Stop the server before changing content files.", true);
+            return;
+        }
+        if self.job_in_flight(server_id) {
+            self.toast(
+                "Wait for the background job to finish before changing files.",
+                true,
+            );
+            return;
+        }
         let Some(cfg) = self.cfg.find(server_id).cloned() else {
             return;
         };
-        let mut planned: Vec<(catalog::InstallItem, PathBuf)> = Vec::new();
-        for item in &request.items {
-            if item.size > files::MAX_INSTALL_BYTES {
-                self.toast(
-                    format!(
-                        "That {} is larger than the {} MiB install limit.",
-                        request.project,
-                        files::MAX_INSTALL_BYTES / (1024 * 1024)
-                    ),
-                    true,
-                );
+        let name = match content_install::sanitize_install_name(&plan.record.file_name) {
+            Ok(name) => name,
+            Err(error) => {
+                self.toast(error, true);
                 return;
             }
-            let file_name = match files::sanitize_install_name(&item.file_name) {
-                Ok(name) => name,
-                Err(error) => {
-                    self.toast(error.to_string(), true);
-                    return;
-                }
-            };
-            if !file_name.to_ascii_lowercase().ends_with(".jar") {
-                self.toast("Modrinth files must be plugin or mod JARs.", true);
-                return;
-            }
-            let relative = match files::destination_relative(request.destination, &file_name) {
-                Ok(relative) => relative,
-                Err(error) => {
-                    self.toast(error.to_string(), true);
-                    return;
-                }
-            };
-            if planned.iter().any(|(_, existing)| *existing == relative) {
-                continue;
-            }
-            // Keep the sanitised name for the temp file too. The original API
-            // name is never used as a path.
-            let item = catalog::InstallItem {
-                file_name,
-                ..item.clone()
-            };
-            planned.push((item, relative));
-        }
-        if planned.is_empty() {
-            self.toast("The update contained no installable files.", true);
-            return;
-        }
-        let relatives: Vec<PathBuf> = planned
-            .iter()
-            .map(|(_, relative)| relative.clone())
-            .collect();
-        let count = planned.len();
-        let project = request.project.clone();
-        let label = if count == 1 {
-            format!("Installing {project} from Modrinth")
-        } else {
-            format!(
-                "Installing {project} and {} required files from Modrinth",
-                count - 1
-            )
         };
+        let folder = match plan.kind.server_folder(&cfg.dir, &plan.world) {
+            Ok(folder) => folder,
+            Err(error) => {
+                self.toast(error, true);
+                return;
+            }
+        };
+        let relative = folder
+            .strip_prefix(&cfg.dir)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|_| folder.clone())
+            .join(&name);
+        let mut record = plan.record;
+        record.file_name = name.clone();
+        let record_path = content_install::metadata_path(&crate::model::data_dir(), server_id);
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
-        let destination = request.destination;
-        let overwrite = request.overwrite;
-        let kind = JobKind::CatalogInstall {
+        let kind = JobKind::ContentInstall {
             server_id: server_id.to_string(),
-            relatives: relatives.clone(),
-            project: project.clone(),
+            relative: relative.clone(),
+            record: Box::new(record.clone()),
+            record_path,
             cancel: cancel.clone(),
         };
+        let label = format!("Installing {} from Modrinth", record.title);
+        let url = plan.url;
+        let target_kind = plan.kind;
+        let world = plan.world;
+        let overwrite = plan.overwrite;
         self.spawn_job(
             label,
             Some(server_id.to_string()),
             Some(cfg.dir.clone()),
             kind,
             Box::new(move |progress| {
-                let temp = CatalogTempDir::new()?;
-                // Download and verify every file before the first copy. A
-                // failed dependency download must not leave a mod without its
-                // library in the server folder.
-                let download_share = 0.7 / count as f32;
-                let mut sources = Vec::with_capacity(count);
-                for (index, (item, _relative)) in planned.iter().enumerate() {
-                    let base = index as f32 * download_share;
-                    progress(
-                        base,
-                        &format!("Downloading {} ({} of {count})", item.file_name, index + 1),
-                    );
-                    let source = temp.path.join(&item.file_name);
+                let temp_root = std::env::temp_dir().join(format!(
+                    "crafthost-content-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos()
+                ));
+                fs::create_dir_all(&temp_root)
+                    .map_err(|error| format!("Could not prepare the download: {error}"))?;
+                let source = temp_root.join(&name);
+                let result = (|| {
+                    progress(0.0, &format!("Downloading {name}"));
                     minecraft::download_to_limited_cancellable(
-                        &item.url,
+                        &url,
                         &source,
-                        Some(files::MAX_INSTALL_BYTES),
+                        Some(content_install::MAX_INSTALL_BYTES),
                         &worker_cancel,
-                        &mut |fraction, note| progress(base + fraction * download_share, note),
+                        &mut |fraction, note| progress(fraction * 0.85, note),
                     )
-                    .map_err(|error| {
-                        format!("Download failed for {}: {error:#}", item.file_name)
-                    })?;
-                    if !catalog::is_jar_archive(&source) {
-                        return Err(format!(
-                            "Modrinth did not return a valid plugin/mod JAR for {}.",
-                            item.file_name
-                        ));
-                    }
-                    sources.push(source);
-                }
-                if worker_cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Err("Install cancelled.".to_string());
-                }
-                // Plan every destination before writing any of them, so a
-                // rejected path cannot leave half of the set installed.
-                let mut plans = Vec::with_capacity(count);
-                for (source, (_item, _relative)) in sources.iter().zip(&planned) {
-                    let plan = files::plan_install(&cfg.dir, source, destination, overwrite)
-                        .map_err(|error| error.to_string())?;
-                    plans.push(plan);
-                }
-                let copy_share = 0.3 / count as f32;
-                if worker_cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Err("Install cancelled.".to_string());
-                }
-                crate::catalog_install::copy_with_rollback(&plans, &temp.path, |index, plan| {
-                    if worker_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    .map_err(|error| format!("Download failed for {name}: {error:#}"))?;
+                    if worker_cancel.load(Ordering::Relaxed) {
                         return Err("Install cancelled.".to_string());
                     }
-                    let base = 0.7 + index as f32 * copy_share;
-                    progress(
-                        base,
-                        &format!(
-                            "Installing {} ({} of {count})",
-                            planned[index].0.file_name,
-                            index + 1
-                        ),
-                    );
-                    files::copy_install(plan, &mut |fraction, note| {
-                        progress(base + fraction * copy_share, note)
-                    })
-                    .map_err(|error| error.to_string())
-                })?;
-                Ok(())
+                    progress(0.9, &format!("Installing {name}"));
+                    content_install::install_file(
+                        &source,
+                        &cfg.dir,
+                        target_kind,
+                        &world,
+                        &name,
+                        overwrite,
+                    )?;
+                    progress(1.0, &format!("Installed {name}"));
+                    Ok(())
+                })();
+                let _ = fs::remove_dir_all(&temp_root);
+                result
             }),
         );
     }
@@ -4672,7 +4754,9 @@ impl App {
             !job.finished
                 && matches!(
                     &job.kind,
-                    JobKind::InstallFile { .. } | JobKind::CatalogInstall { .. }
+                    JobKind::InstallFile { .. }
+                        | JobKind::CatalogInstall { .. }
+                        | JobKind::ContentInstall { .. }
                 )
                 && job_in_dir(job, &dir)
         })
@@ -8189,6 +8273,40 @@ impl App {
                             // user opened while the install was running.
                         }
                     }
+                    JobKind::ContentInstall {
+                        server_id,
+                        relative,
+                        record,
+                        record_path,
+                        ..
+                    } => {
+                        let folder = relative
+                            .parent()
+                            .map(files::display_relative)
+                            .unwrap_or_default();
+                        match content_install::record_install(&record_path, (*record).clone()) {
+                            Ok(()) => self.toast(
+                                format!(
+                                    "Installed {} from Modrinth into {folder}.",
+                                    record.title
+                                ),
+                                false,
+                            ),
+                            Err(error) => self.toast(
+                                format!(
+                                    "Installed {} into {folder}, but its source record could not be saved: {error}",
+                                    record.title
+                                ),
+                                true,
+                            ),
+                        }
+                        if let Some(state) = self.server_ui.get_mut(&server_id) {
+                            state.files.relative =
+                                relative.parent().map(Path::to_path_buf).unwrap_or_default();
+                            state.files.reload_requested = true;
+                            state.catalog.browse.records_loaded = false;
+                        }
+                    }
                     JobKind::CatalogInstall {
                         server_id,
                         relatives,
@@ -8742,17 +8860,9 @@ impl App {
                 .unwrap_or(true);
             match result {
                 Ok(tunnels) if cancelled => {
-                    if let Some(secret) = self.playit.secret().map(str::to_string) {
-                        let api = self.playit.api.clone();
-                        let ids = tunnels
-                            .primary
-                            .iter()
-                            .chain(tunnels.fallback.iter())
-                            .chain(tunnels.bedrock.iter())
-                            .map(|tunnel| tunnel.id.clone())
-                            .collect::<Vec<_>>();
-                        std::thread::spawn(move || playit::delete_tunnels(&api, &secret, &ids));
-                    }
+                    // A tunnel created while the server stopped stays on
+                    // playit.gg for the next Start; only the agent stops.
+                    let _ = tunnels;
                 }
                 Ok(tunnels) => {
                     self.tunnel_errors.remove(&id);
@@ -8808,10 +8918,14 @@ impl App {
             match result {
                 Ok(()) => {
                     self.toast("playit.gg is linked; invite tunnels are ready.", false);
+                    self.playit.probe_account();
                     self.start_waiting_playit_tunnels();
                 }
                 Err(error) => self.toast(format!("playit.gg setup failed: {error}"), true),
             }
+        }
+        if self.playit.poll_account() {
+            self.ctx.request_repaint();
         }
         self.poll_async();
         self.poll_jobs();
@@ -9070,7 +9184,7 @@ impl App {
                 if theme::primary_button(ui, "Create a server").clicked() {
                     self.open_new_server();
                 }
-                if theme::ghost_button(ui, "Import folder").clicked() {
+                if theme::ghost_button(ui, "Import Minecraft world").clicked() {
                     self.open_import_menu();
                 }
             });
@@ -9108,11 +9222,19 @@ impl App {
         self.ensure_versions();
     }
 
-    /// The small chooser behind "Import existing folder". The server-folder
-    /// action below is unchanged; the world actions accept a world folder, a
-    /// saves folder, or a .zip of either.
+    /// The chooser behind "Import Minecraft world". The world list is first;
+    /// the server-folder action below is unchanged. The world actions accept a
+    /// world folder, a saves folder, or a .zip of either.
     pub fn open_import_menu(&mut self) {
         self.import_menu = true;
+        self.start_world_scan();
+    }
+
+    pub fn start_world_scan(&mut self) {
+        self.world_scan_result.clear();
+        self.world_scan_error = None;
+        self.world_scan.spawn(|| Ok(world_import::scan_all()));
+        self.ctx.request_repaint();
     }
 
     pub fn pick_world_folder(&mut self) {
@@ -9175,7 +9297,14 @@ impl App {
             name: name.clone(),
             dir: base.join(sanitize(&name)).to_string_lossy().to_string(),
             server_type: ServerFlavor::Paper,
-            version: self.releases.first().cloned().unwrap_or_default(),
+            // Start on the world's own version when it is available. This is
+            // the safe path: an older server cannot read newer chunks.
+            version: source
+                .version
+                .clone()
+                .filter(|version| self.releases.contains(version))
+                .or_else(|| self.releases.first().cloned())
+                .unwrap_or_default(),
             world: source.folder_name.clone(),
             import_world: Some(source),
             port: minecraft::choose_free_port(25565, &reserved).unwrap_or(25565),
@@ -9295,13 +9424,9 @@ impl App {
             }
             Tab::Files => self.files_tab(ui, &id),
             Tab::Backups => self.backups_tab(ui, &id),
-            Tab::Mods => {
-                // Search results, the dependency review and the installed list
-                // can be taller than the window. Keep every action reachable.
-                theme::scroll_area(ui, egui::ScrollArea::vertical(), |ui| {
-                    self.mods_tab(ui, &id)
-                });
-            }
+            // The browse tab owns the full height so its result grid can
+            // scroll and load the next page without nesting scroll areas.
+            Tab::Mods => self.mods_tab(ui, &id),
             Tab::Join => self.join_tab(ui, &id),
         }
     }
@@ -10669,6 +10794,10 @@ mod world_import_job_tests {
             kind: WorldKind::Folder(source_dir.clone()),
             folder_name: "April World".to_string(),
             level_name: "April".to_string(),
+            version: None,
+            size_bytes: 0,
+            modified: None,
+            origin: "Other folder".to_string(),
         };
 
         let name =

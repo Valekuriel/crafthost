@@ -3,6 +3,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -129,6 +130,28 @@ pub fn one_token_player_name(name: &str) -> bool {
 /// stay disabled.
 pub fn targetable_player_name(name: &str) -> bool {
     one_token_player_name(name) && !name.trim_start().starts_with('@')
+}
+
+/// Reads the server's own `list` reply. Vanilla, Paper and most proxies use
+/// `There are N of a max of M players online: A, B`; BungeeCord omits the max.
+/// An empty name list is a real zero, not an unknown count.
+pub fn parse_list_names(text: &str) -> Option<Vec<String>> {
+    let message = log_message(text).trim();
+    let lower = message.to_ascii_lowercase();
+    if !lower.starts_with("there are ") {
+        return None;
+    }
+    let marker = "players online:";
+    let index = lower.find(marker)?;
+    let names = message[index + marker.len()..].trim();
+    Some(
+        names
+            .split(',')
+            .map(str::trim)
+            .filter(|name| one_token_player_name(name))
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 /// The exact server replies to `whitelist on/off`. Chat lines and plugin text
@@ -507,6 +530,9 @@ pub struct Inner {
     pub next_capture_id: u64,
     pub status: Status,
     pub players: Vec<Player>,
+    /// The server's own status ping count. `None` means unknown, not zero.
+    pub online_count: Option<u32>,
+    pub online_count_at: Option<Instant>,
     /// Join attempts refused by the whitelist in this session.
     pub refused: Vec<RefusedJoin>,
     /// Names known to be on the whitelist, seeded from whitelist.json.
@@ -550,6 +576,8 @@ impl Default for Inner {
             next_capture_id: 1,
             status: Status::Stopped,
             players: Vec::new(),
+            online_count: None,
+            online_count_at: None,
             refused: Vec::new(),
             whitelisted: Vec::new(),
             whitelist_add: None,
@@ -659,7 +687,18 @@ impl Shared {
             g.status = Status::Stopping;
         }
         if let Some((_, msg)) = text.rsplit_once("]: ") {
-            if let Some(name) = msg.strip_suffix(" joined the game") {
+            if let Some(names) = parse_list_names(msg) {
+                // The server's own list is authoritative for names and count.
+                g.players = names
+                    .iter()
+                    .map(|name| Player {
+                        name: name.clone(),
+                        joined: chrono::Local::now().format("%H:%M:%S").to_string(),
+                    })
+                    .collect();
+                g.online_count = Some(names.len() as u32);
+                g.online_count_at = Some(Instant::now());
+            } else if let Some(name) = msg.strip_suffix(" joined the game") {
                 let name = name.trim();
                 if one_token_player_name(name) && !g.players.iter().any(|p| p.name == name) {
                     g.players.push(Player {
@@ -667,9 +706,13 @@ impl Shared {
                         joined: chrono::Local::now().format("%H:%M:%S").to_string(),
                     });
                 }
+                g.online_count = Some(g.players.len() as u32);
+                g.online_count_at = Some(Instant::now());
             } else if let Some(name) = msg.strip_suffix(" left the game") {
                 let name = name.trim();
                 g.players.retain(|p| p.name != name);
+                g.online_count = Some(g.players.len() as u32);
+                g.online_count_at = Some(Instant::now());
             }
         }
 
@@ -788,6 +831,8 @@ fn spawn_external_watcher(
             g.started_unix_ms = None;
             g.stopped_at = Some(Instant::now());
             g.players.clear();
+            g.online_count = None;
+            g.online_count_at = None;
             g.whitelist_add = None;
             g.outstanding_whitelist_adds.clear();
             g.generation = g.generation.wrapping_add(1);
@@ -994,6 +1039,8 @@ pub struct Cache {
     pub status: Status,
     pub logs: Vec<LogLine>,
     pub players: Vec<Player>,
+    pub online_count: Option<u32>,
+    pub online_count_at: Option<Instant>,
     pub refused: Vec<RefusedJoin>,
     pub whitelisted: Vec<String>,
     pub whitelist_add: Option<String>,
@@ -1083,9 +1130,21 @@ pub struct Runtime {
     pub shared: Arc<Shared>,
     cached_rev: u64,
     pub cache: Cache,
+    /// One in-flight server-list ping for the Players tab. It runs off the UI
+    /// thread so a slow or silent server cannot freeze a frame.
+    player_probe: Option<PlayerProbe>,
+    /// When the last probe started. This throttles the status ping to once per
+    /// five seconds instead of one request per repaint.
+    player_probe_at: Option<Instant>,
     /// Where this runtime writes the detached-process description. Tests use a
     /// scratch folder; production uses `%APPDATA%\Crafthost\server-state`.
     state_root: PathBuf,
+}
+
+struct PlayerProbe {
+    receiver: Receiver<Option<u32>>,
+    started: Instant,
+    port: u16,
 }
 
 impl Drop for Runtime {
@@ -1105,6 +1164,8 @@ impl Default for Cache {
             status: Status::Stopped,
             logs: Vec::new(),
             players: Vec::new(),
+            online_count: None,
+            online_count_at: None,
             refused: Vec::new(),
             whitelisted: Vec::new(),
             whitelist_add: None,
@@ -1137,6 +1198,8 @@ impl Runtime {
             shared,
             cached_rev: 0,
             cache: Cache::default(),
+            player_probe: None,
+            player_probe_at: None,
             state_root,
         }
     }
@@ -1151,6 +1214,8 @@ impl Runtime {
         let g = self.shared.lock();
         self.cache.status = g.status;
         self.cache.players = g.players.clone();
+        self.cache.online_count = g.online_count;
+        self.cache.online_count_at = g.online_count_at;
         self.cache.refused = g.refused.clone();
         self.cache.whitelisted = g.whitelisted.clone();
         self.cache.whitelist_add = g.whitelist_add.as_ref().map(|pending| pending.name.clone());
@@ -1162,6 +1227,82 @@ impl Runtime {
         self.cache.external = g.external;
         let skip = g.logs.len().saturating_sub(VISIBLE_LOGS);
         self.cache.logs = g.logs.iter().skip(skip).cloned().collect();
+    }
+
+    /// Forces the next Players frame to ask the server again instead of
+    /// waiting for the periodic probe.
+    pub fn request_player_probe(&mut self) {
+        self.player_probe = None;
+        self.player_probe_at = None;
+    }
+
+    /// Polls or starts one Minecraft Server List Ping. The ping gives the
+    /// server's own online count even when this runtime has no console stdin
+    /// (a reattached server). A failed ping leaves the count unknown, never 0.
+    pub fn probe_players(&mut self, port: u16) {
+        if !self.cache.status.is_active() {
+            self.player_probe = None;
+            self.player_probe_at = None;
+            return;
+        }
+        let probe_state = self.player_probe.as_ref().map(|probe| {
+            if probe.port != port {
+                None
+            } else {
+                Some((probe.receiver.try_recv(), probe.started.elapsed()))
+            }
+        });
+        match probe_state {
+            Some(None) => self.player_probe = None,
+            Some(Some((Ok(count), _))) => {
+                self.player_probe = None;
+                self.set_online_count(count);
+            }
+            Some(Some((Err(TryRecvError::Empty), elapsed))) => {
+                if elapsed < Duration::from_secs(5) {
+                    return;
+                }
+                self.player_probe = None;
+            }
+            Some(Some((Err(TryRecvError::Disconnected), _))) => {
+                self.player_probe = None;
+                self.set_online_count(None);
+            }
+            None => {}
+        }
+        if self.cache.status != Status::Running {
+            return;
+        }
+        if self
+            .player_probe_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+        {
+            return;
+        }
+        self.player_probe_at = Some(Instant::now());
+        let (tx, rx) = mpsc::channel();
+        let address = format!("127.0.0.1:{port}");
+        std::thread::spawn(move || {
+            let count = crate::status::check(&address)
+                .ok()
+                .and_then(|status| status.players_online);
+            let _ = tx.send(count);
+        });
+        self.player_probe = Some(PlayerProbe {
+            receiver: rx,
+            started: Instant::now(),
+            port,
+        });
+    }
+
+    fn set_online_count(&mut self, count: Option<u32>) {
+        {
+            let mut g = self.shared.lock();
+            g.online_count = count;
+            g.online_count_at = count.map(|_| Instant::now());
+        }
+        self.shared.bump();
+        self.refresh();
     }
 
     pub fn status(&self) -> Status {
@@ -1379,6 +1520,8 @@ impl Runtime {
             g.generation = g.generation.wrapping_add(1);
             generation = g.generation;
             g.players.clear();
+            g.online_count = None;
+            g.online_count_at = None;
             // The whitelist file is the server's own source of truth. Read it
             // on every launch so a player added while stopped is not offered
             // for whitelisting again. A malformed file keeps the known list.
@@ -1452,6 +1595,8 @@ impl Runtime {
                     }
                     g.stopped_at = Some(Instant::now());
                     g.players.clear();
+                    g.online_count = None;
+                    g.online_count_at = None;
                     g.whitelist_add = None;
                     g.outstanding_whitelist_adds.clear();
                     let crashed = !g.user_stopped && !status.success();
@@ -1768,6 +1913,8 @@ impl Runtime {
             g.stopped_at = Some(Instant::now());
             g.exit_note = Some("the server was stopped from Crafthost".to_string());
             g.players.clear();
+            g.online_count = None;
+            g.online_count_at = None;
             g.whitelist_add = None;
             g.outstanding_whitelist_adds.clear();
             process_state::remove_in(&self.state_root, &state.id);
@@ -1870,6 +2017,8 @@ impl Runtime {
             g.stopped_at = Some(Instant::now());
             g.exit_note = Some("the server was killed from Crafthost".to_string());
             g.players.clear();
+            g.online_count = None;
+            g.online_count_at = None;
             g.whitelist_add = None;
             g.outstanding_whitelist_adds.clear();
             process_state::remove_in(&self.state_root, &state.id);
@@ -1902,6 +2051,8 @@ impl Runtime {
             g.status = Status::Stopped;
             g.stopped_at = Some(Instant::now());
             g.players.clear();
+            g.online_count = None;
+            g.online_count_at = None;
             g.whitelist_add = None;
             g.outstanding_whitelist_adds.clear();
             push_line(
@@ -1919,6 +2070,8 @@ impl Runtime {
         }
         // No process may leave a stale player list behind.
         g.players.clear();
+        g.online_count = None;
+        g.online_count_at = None;
         g.whitelist_add = None;
         g.outstanding_whitelist_adds.clear();
         drop(g);
@@ -1946,6 +2099,8 @@ impl Runtime {
             g.generation = g.generation.wrapping_add(1);
             generation = g.generation;
             g.players.clear();
+            g.online_count = None;
+            g.online_count_at = None;
             g.whitelist_add = None;
             g.outstanding_whitelist_adds.clear();
             if let Some(names) = minecraft::whitelist_names(&cfg.dir) {
@@ -2009,6 +2164,8 @@ impl Runtime {
             g.external = false;
             g.server_process = None;
             g.players.clear();
+            g.online_count = None;
+            g.online_count_at = None;
             g.whitelist_add = None;
             g.outstanding_whitelist_adds.clear();
             push_line(
@@ -2377,6 +2534,51 @@ mod log_tests {
         assert!(
             parse_refused_join("[12:00:00] [Server thread/INFO]: Alex joined the game").is_none()
         );
+    }
+
+    #[test]
+    fn the_servers_list_reply_sets_names_and_a_known_count() {
+        assert_eq!(
+            parse_list_names(
+                "[12:00:00] [Server thread/INFO]: There are 2 of a max of 20 players online: Alex, Steve"
+            ),
+            Some(vec!["Alex".to_string(), "Steve".to_string()])
+        );
+        assert_eq!(
+            parse_list_names(
+                "[12:00:00] [Server thread/INFO]: There are 0 of a max of 20 players online:"
+            ),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            parse_list_names("[12:00:00] [Server thread/INFO]: There are 1 players online: Alex"),
+            Some(vec!["Alex".to_string()])
+        );
+        assert!(parse_list_names("[12:00:00] [Server thread/INFO]: <Alex> hello").is_none());
+
+        let ctx = egui::Context::default();
+        let mut runtime = Runtime::new(&ctx);
+        runtime.shared.lock().status = Status::Running;
+        runtime.shared.ingest(
+            "[12:00:00] [Server thread/INFO]: There are 2 of a max of 20 players online: Alex, Steve",
+        );
+        runtime.refresh();
+        assert_eq!(runtime.cache.online_count, Some(2));
+        assert_eq!(runtime.cache.players.len(), 2);
+        runtime
+            .shared
+            .ingest("[12:00:01] [Server thread/INFO]: There are 0 of a max of 20 players online:");
+        runtime.refresh();
+        assert_eq!(runtime.cache.online_count, Some(0));
+        assert!(runtime.cache.players.is_empty());
+    }
+
+    #[test]
+    fn a_stopped_runtime_has_an_unknown_player_count_not_zero() {
+        let ctx = egui::Context::default();
+        let mut runtime = Runtime::new(&ctx);
+        runtime.refresh();
+        assert_eq!(runtime.cache.online_count, None);
     }
 
     #[test]

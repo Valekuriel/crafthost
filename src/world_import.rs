@@ -5,9 +5,11 @@
 //! chosen world is copied into the new server folder, and an existing folder
 //! with the same name is never overwritten.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use flate2::read::GzDecoder;
 use serde_json::Value;
@@ -26,6 +28,15 @@ pub struct WorldSource {
     pub folder_name: String,
     /// The world's own name from `level.dat`. Falls back to `folder_name`.
     pub level_name: String,
+    /// The game version stored in `level.dat` (`Data.Version.Name`), when the
+    /// world has one. Older worlds may not.
+    pub version: Option<String>,
+    /// Total size of the world folder, or the archive size for a `.zip`.
+    pub size_bytes: u64,
+    /// Newest change time in the world folder, or the archive's own time.
+    pub modified: Option<SystemTime>,
+    /// Plain source label for the import list.
+    pub origin: String,
 }
 
 #[derive(Clone, Debug)]
@@ -73,6 +84,114 @@ pub fn scan(path: &Path) -> Result<Vec<WorldSource>, String> {
     }
 }
 
+/// Finds worlds in the usual launcher folders on this PC. The list is newest
+/// first. It is deliberately shallow: known `saves` folders plus one level of
+/// launcher folders under the user's AppData and home folder, never a full
+/// disk walk.
+pub fn scan_all() -> Vec<WorldSource> {
+    let mut roots = Vec::new();
+    let mut bases = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let appdata = PathBuf::from(appdata);
+        roots.push(appdata.join(".minecraft/saves"));
+        roots.push(appdata.join("OneClient/saves"));
+        roots.push(appdata.join("OneClient/.minecraft/saves"));
+        roots.push(appdata.join("NoRisk/saves"));
+        roots.push(appdata.join("NoRiskClient/saves"));
+        roots.push(appdata.join("NoRisk/.minecraft/saves"));
+        roots.push(appdata.join("Lunar Client/saves"));
+        roots.push(appdata.join(".lunarclient/saves"));
+        roots.push(appdata.join("Dawn/saves"));
+        roots.push(appdata.join("DawnClient/saves"));
+        bases.push(appdata);
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        let home = PathBuf::from(home);
+        roots.push(home.join(".minecraft/saves"));
+        roots.push(home.join("OneClient/saves"));
+        roots.push(home.join("NoRisk/saves"));
+        roots.push(home.join(".lunarclient/saves"));
+        roots.push(home.join("Dawn/saves"));
+        bases.push(home);
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let local = PathBuf::from(local);
+        roots.push(local.join(".minecraft/saves"));
+        roots.push(local.join("OneClient/saves"));
+        roots.push(local.join("NoRisk/saves"));
+        roots.push(local.join("Dawn/saves"));
+        bases.push(local);
+    }
+    // Launchers move their folders. Look one level under each base for a
+    // `saves` folder or a nested `.minecraft/saves` folder.
+    for base in &bases {
+        let Ok(entries) = fs::read_dir(base) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            roots.push(path.join("saves"));
+            roots.push(path.join(".minecraft/saves"));
+        }
+    }
+    roots.sort();
+    roots.dedup();
+
+    let mut worlds = Vec::new();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        if let Ok(mut found) = scan(&root) {
+            worlds.append(&mut found);
+        }
+    }
+    worlds.sort_by(|left, right| {
+        right
+            .modified
+            .cmp(&left.modified)
+            .then_with(|| left.level_name.cmp(&right.level_name))
+    });
+    let mut seen = HashSet::new();
+    worlds.retain(|world| seen.insert(world_identity(world)));
+    worlds
+}
+
+fn world_identity(world: &WorldSource) -> String {
+    match &world.kind {
+        WorldKind::Folder(path) => path
+            .canonicalize()
+            .unwrap_or_else(|_| path.clone())
+            .to_string_lossy()
+            .to_ascii_lowercase(),
+        WorldKind::Zip { archive, prefix } => format!(
+            "{}#{}",
+            archive.to_string_lossy().to_ascii_lowercase(),
+            prefix
+        ),
+    }
+}
+
+fn origin_for(path: &Path) -> String {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if lower.contains("oneclient") {
+        "OneClient".to_string()
+    } else if lower.contains("norisk") {
+        "NoRisk".to_string()
+    } else if lower.contains("lunar") {
+        "Lunar Client".to_string()
+    } else if lower.contains("dawn") {
+        "Dawn".to_string()
+    } else if lower.contains(".minecraft") {
+        "Minecraft launcher".to_string()
+    } else {
+        "Other folder".to_string()
+    }
+}
+
 fn is_zip(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
@@ -108,9 +227,11 @@ fn scan_folder(root: &Path) -> Result<Vec<WorldSource>, String> {
         }
     }
     worlds.sort_by(|left, right| {
-        left.folder_name
-            .to_ascii_lowercase()
-            .cmp(&right.folder_name.to_ascii_lowercase())
+        right.modified.cmp(&left.modified).then_with(|| {
+            left.folder_name
+                .to_ascii_lowercase()
+                .cmp(&right.folder_name.to_ascii_lowercase())
+        })
     });
     if worlds.is_empty() {
         return Err(format!(
@@ -122,12 +243,12 @@ fn scan_folder(root: &Path) -> Result<Vec<WorldSource>, String> {
     Ok(worlds)
 }
 
-fn read_level_dat(path: &Path) -> Option<String> {
+fn read_level_dat(path: &Path) -> Option<LevelInfo> {
     if fs::metadata(path).ok()?.len() > 64 * 1024 * 1024 {
         return None;
     }
     let bytes = fs::read(path).ok()?;
-    level_name_from_bytes(&bytes)
+    level_info_from_bytes(&bytes)
 }
 
 fn folder_world(picked: &Path, world_dir: &Path) -> WorldSource {
@@ -135,15 +256,50 @@ fn folder_world(picked: &Path, world_dir: &Path) -> WorldSource {
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| "world".to_string());
-    let level_name = read_level_dat(&world_dir.join("level.dat"))
-        .and_then(|name| clean_level_name(&name))
+    let info = read_level_dat(&world_dir.join("level.dat"));
+    let level_name = info
+        .as_ref()
+        .and_then(|info| info.name.as_deref())
+        .and_then(clean_level_name)
         .unwrap_or_else(|| folder_name.clone());
+    let (size_bytes, modified) = world_stats(world_dir);
     WorldSource {
         picked: picked.to_path_buf(),
         kind: WorldKind::Folder(world_dir.to_path_buf()),
         folder_name,
         level_name,
+        version: info.and_then(|info| info.version),
+        size_bytes,
+        modified,
+        origin: origin_for(picked),
     }
+}
+
+fn world_stats(path: &Path) -> (u64, Option<SystemTime>) {
+    fn walk(path: &Path, size: &mut u64, modified: &mut Option<SystemTime>) {
+        let Ok(entries) = fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if let Ok(time) = meta.modified() {
+                if modified.is_none_or(|current| time > current) {
+                    *modified = Some(time);
+                }
+            }
+            if meta.is_dir() {
+                walk(&entry.path(), size, modified);
+            } else if meta.is_file() {
+                *size = size.saturating_add(meta.len());
+            }
+        }
+    }
+    let mut size = 0;
+    let mut modified = None;
+    walk(path, &mut size, &mut modified);
+    (size, modified)
 }
 
 fn scan_zip(path: &Path) -> Result<Vec<WorldSource>, String> {
@@ -198,9 +354,14 @@ fn scan_zip(path: &Path) -> Result<Vec<WorldSource>, String> {
                 .unwrap_or("world")
                 .to_string()
         };
-        let level_name = level_name_from_bytes(&bytes)
-            .and_then(|name| clean_level_name(&name))
+        let info = level_info_from_bytes(&bytes);
+        let level_name = info
+            .as_ref()
+            .and_then(|info| info.name.as_deref())
+            .and_then(clean_level_name)
             .unwrap_or_else(|| folder_name.clone());
+        let modified = fs::metadata(path).and_then(|meta| meta.modified()).ok();
+        let size_bytes = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
         worlds.push(WorldSource {
             picked: path.to_path_buf(),
             kind: WorldKind::Zip {
@@ -209,6 +370,10 @@ fn scan_zip(path: &Path) -> Result<Vec<WorldSource>, String> {
             },
             folder_name,
             level_name,
+            version: info.and_then(|info| info.version),
+            size_bytes,
+            modified,
+            origin: "World .zip".to_string(),
         });
     }
     if worlds.is_empty() {
@@ -511,6 +676,38 @@ fn world_name_exists(server_dir: &Path, name: &str) -> bool {
     })
 }
 
+/// The version of the world a server folder currently uses. Reads the
+/// `level-name` property, then that world's `level.dat`.
+pub fn world_version(server_dir: &Path) -> Option<String> {
+    let props = Properties::load(server_dir);
+    let name = props.get("level-name").unwrap_or("world");
+    read_level_dat(&server_dir.join(name).join("level.dat"))
+        .and_then(|info| info.version)
+        .and_then(|version| clean_level_name(&version))
+}
+
+/// True when `world` is newer than `server`. Both are plain version names such
+/// as `1.21.4` or `26.4`; an unparseable name never produces a warning.
+pub fn version_is_newer(world: &str, server: &str) -> bool {
+    match (version_parts(world), version_parts(server)) {
+        (Some(world), Some(server)) => world > server,
+        _ => false,
+    }
+}
+
+fn version_parts(version: &str) -> Option<Vec<u64>> {
+    let version = version.trim().trim_start_matches('v');
+    let core = version.split(['-', '+']).next()?.trim();
+    if core.is_empty() {
+        return None;
+    }
+    let parts = core
+        .split('.')
+        .map(|part| part.parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    (!parts.is_empty()).then_some(parts)
+}
+
 /// Writes the keys that keep the imported terrain. The world's own
 /// `level.dat` is the source of terrain; these values only stop the server
 /// from choosing a generator or seed for the folder.
@@ -572,8 +769,15 @@ pub fn valid_player_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-/// Reads `Data.LevelName` from a gzip or raw NBT `level.dat`.
-pub fn level_name_from_bytes(bytes: &[u8]) -> Option<String> {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LevelInfo {
+    pub name: Option<String>,
+    pub version: Option<String>,
+}
+
+/// Reads `Data.LevelName` and `Data.Version.Name` from a gzip or raw NBT
+/// `level.dat`. Older worlds have no Version compound; their version is None.
+pub fn level_info_from_bytes(bytes: &[u8]) -> Option<LevelInfo> {
     let raw = if bytes.starts_with(&[0x1f, 0x8b]) {
         let mut decoder = GzDecoder::new(bytes).take(64 * 1024 * 1024);
         let mut out = Vec::new();
@@ -582,10 +786,14 @@ pub fn level_name_from_bytes(bytes: &[u8]) -> Option<String> {
     } else {
         bytes.to_vec()
     };
-    nbt_level_name(&raw)
+    nbt_level_info(&raw)
 }
 
-fn nbt_level_name(data: &[u8]) -> Option<String> {
+pub fn level_name_from_bytes(bytes: &[u8]) -> Option<String> {
+    level_info_from_bytes(bytes).and_then(|info| info.name)
+}
+
+fn nbt_level_info(data: &[u8]) -> Option<LevelInfo> {
     let mut reader = NbtReader {
         data,
         pos: 0,
@@ -595,9 +803,9 @@ fn nbt_level_name(data: &[u8]) -> Option<String> {
         return None;
     }
     reader.string().ok()?;
-    let mut found = None;
-    reader.compound(1, &mut found).ok()?;
-    found
+    let mut info = LevelInfo::default();
+    reader.compound(1, &mut info, false).ok()?;
+    Some(info)
 }
 
 struct NbtReader<'a> {
@@ -642,7 +850,7 @@ impl NbtReader<'_> {
         Ok(String::from_utf8_lossy(bytes).into_owned())
     }
 
-    fn compound(&mut self, depth: u8, found: &mut Option<String>) -> Result<(), ()> {
+    fn compound(&mut self, depth: u8, info: &mut LevelInfo, in_version: bool) -> Result<(), ()> {
         if depth > 64 {
             return Err(());
         }
@@ -658,16 +866,30 @@ impl NbtReader<'_> {
             let name = self.string()?;
             if kind == 8 {
                 let value = self.string()?;
-                if name == "LevelName" && found.is_none() && !value.trim().is_empty() {
-                    *found = Some(value);
+                if name == "LevelName" && info.name.is_none() && !value.trim().is_empty() {
+                    info.name = Some(value);
+                } else if in_version
+                    && name == "Name"
+                    && info.version.is_none()
+                    && !value.trim().is_empty()
+                {
+                    info.version = Some(value);
                 }
+            } else if kind == 10 {
+                self.compound(depth + 1, info, in_version || name == "Version")?;
             } else {
-                self.payload(kind, depth + 1, found)?;
+                self.payload(kind, depth + 1, info, in_version)?;
             }
         }
     }
 
-    fn payload(&mut self, kind: u8, depth: u8, found: &mut Option<String>) -> Result<(), ()> {
+    fn payload(
+        &mut self,
+        kind: u8,
+        depth: u8,
+        info: &mut LevelInfo,
+        in_version: bool,
+    ) -> Result<(), ()> {
         match kind {
             1 => self.take(1).map(|_| ()),
             2 => self.take(2).map(|_| ()),
@@ -688,11 +910,11 @@ impl NbtReader<'_> {
                     return Err(());
                 }
                 for _ in 0..len {
-                    self.payload(element, depth + 1, found)?;
+                    self.payload(element, depth + 1, info, in_version)?;
                 }
                 Ok(())
             }
-            10 => self.compound(depth + 1, found),
+            10 => self.compound(depth + 1, info, in_version),
             11 => {
                 let len = self.i32()?;
                 if len < 0 {
@@ -732,6 +954,10 @@ mod tests {
     }
 
     fn level_dat(name: &str) -> Vec<u8> {
+        level_dat_with_version(name, None)
+    }
+
+    fn level_dat_with_version(name: &str, version: Option<&str>) -> Vec<u8> {
         let mut nbt = vec![10, 0, 0];
         nbt.extend([10, 0, 4]);
         nbt.extend(b"Data");
@@ -740,6 +966,16 @@ mod tests {
         let bytes = name.as_bytes();
         nbt.extend((bytes.len() as u16).to_be_bytes());
         nbt.extend(bytes);
+        if let Some(version) = version {
+            nbt.extend([10, 0, 7]);
+            nbt.extend(b"Version");
+            nbt.extend([8, 0, 4]);
+            nbt.extend(b"Name");
+            let bytes = version.as_bytes();
+            nbt.extend((bytes.len() as u16).to_be_bytes());
+            nbt.extend(bytes);
+            nbt.push(0);
+        }
         nbt.push(0);
         nbt.push(0);
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -775,6 +1011,34 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_world_version_from_level_dat_and_compares_it() {
+        let info = level_info_from_bytes(&level_dat_with_version("April", Some("26.4"))).unwrap();
+        assert_eq!(info.name.as_deref(), Some("April"));
+        assert_eq!(info.version.as_deref(), Some("26.4"));
+        assert!(version_is_newer("26.4", "26.3"));
+        assert!(version_is_newer("1.21.4", "1.21.3"));
+        assert!(!version_is_newer("26.3", "26.4"));
+        assert!(!version_is_newer("26.4", "26.4"));
+        assert!(!version_is_newer("unknown", "26.3"));
+    }
+
+    #[test]
+    fn world_version_reads_the_current_world_named_in_server_properties() {
+        let root = scratch("server-version");
+        fs::create_dir_all(root.join("April/region")).unwrap();
+        fs::write(
+            root.join("April/level.dat"),
+            level_dat_with_version("April", Some("26.4")),
+        )
+        .unwrap();
+        let mut props = Properties::load(&root);
+        props.set("level-name", "April");
+        props.save(&root).unwrap();
+        assert_eq!(world_version(&root).as_deref(), Some("26.4"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_world_folder_is_one_world_and_keeps_its_folder_name() {
         let root = scratch("one");
         let world = root.join("April World");
@@ -793,10 +1057,16 @@ mod tests {
         write_world(&root.join("saves/Second"), "Second world");
         let found = scan(&root).unwrap();
         assert_eq!(found.len(), 2);
-        assert_eq!(found[0].folder_name, "First");
-        assert_eq!(found[0].level_name, "First world");
-        assert_eq!(found[1].folder_name, "Second");
-        assert_eq!(found[1].level_name, "Second world");
+        let first = found
+            .iter()
+            .find(|world| world.folder_name == "First")
+            .unwrap();
+        assert_eq!(first.level_name, "First world");
+        let second = found
+            .iter()
+            .find(|world| world.folder_name == "Second")
+            .unwrap();
+        assert_eq!(second.level_name, "Second world");
         let _ = fs::remove_dir_all(&root);
     }
 

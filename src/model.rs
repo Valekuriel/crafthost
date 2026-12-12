@@ -267,9 +267,13 @@ pub struct AppConfig {
     /// again on the next start, and a manual run also counts as done.
     pub java_cleanup_version: String,
     /// The version of the Terms of Use and Privacy Policy the user accepted.
-    /// Empty on a fresh install and after "Not now", so the window returns on
-    /// the next start until the user accepts it.
+    /// Kept for older configs; the hashes below decide whether the window
+    /// returns.
     pub accepted_terms_version: String,
+    /// SHA-256 of the Terms text the user accepted. Empty until accepted.
+    pub accepted_terms_hash: String,
+    /// SHA-256 of the Privacy text the user accepted. Empty until accepted.
+    pub accepted_privacy_hash: String,
     /// The app version whose What's new window the user closed. Empty until
     /// then, so a fresh install and an update each show it once.
     pub seen_whats_new_version: String,

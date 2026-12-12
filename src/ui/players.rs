@@ -70,8 +70,20 @@ impl App {
         if let Some(error) = self.runtime(&runtime_id).take_whitelist_error() {
             self.toast(error, true);
         }
-        let (players, status, refused, whitelisted, adding) = {
+        let port = self
+            .server_ui
+            .get(&runtime_id)
+            .and_then(|ui| ui.started_port)
+            .or_else(|| {
+                self.cfg
+                    .find(&runtime_id)
+                    .map(|cfg| crate::minecraft::Properties::load(&cfg.dir).port())
+            })
+            .unwrap_or(25565);
+        let (players, status, refused, whitelisted, adding, online_count, online_count_at) = {
             let runtime = self.runtime(&runtime_id);
+            runtime.refresh();
+            runtime.probe_players(port);
             runtime.refresh();
             (
                 runtime.cache.players.clone(),
@@ -79,6 +91,21 @@ impl App {
                 runtime.cache.refused.clone(),
                 runtime.cache.whitelisted.clone(),
                 runtime.cache.whitelist_add.clone(),
+                runtime.cache.online_count,
+                runtime.cache.online_count_at,
+            )
+        };
+        // A count older than 15 seconds is not evidence that nobody is online.
+        let fresh_count = online_count.filter(|_| {
+            online_count_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(15))
+        });
+        let known_count = if players.is_empty() {
+            fresh_count
+        } else {
+            Some(
+                fresh_count
+                    .unwrap_or(players.len() as u32)
+                    .max(players.len() as u32),
             )
         };
         // A refused player can still be let in another way (OP, or the
@@ -109,7 +136,14 @@ impl App {
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("Online players").size(14.0).strong());
-            theme::chip(ui, &format!("{} online", players.len()), theme::ACCENT);
+            match known_count {
+                Some(count) => {
+                    theme::chip(ui, &format!("{count} online"), theme::ACCENT);
+                }
+                None => {
+                    theme::chip(ui, "online count unknown", theme::MUTED);
+                }
+            }
             if !status.is_active() {
                 theme::chip(ui, "server offline", theme::MUTED);
             }
@@ -121,7 +155,10 @@ impl App {
                     )
                     .clicked()
                 {
-                    action = Some(PlayersAction::Command("list".to_string()));
+                    self.runtime(&runtime_id).request_player_probe();
+                    if self.runtime(&runtime_id).can_accept_commands() {
+                        action = Some(PlayersAction::Command("list".to_string()));
+                    }
                     refresh_faces = true;
                 }
             });
@@ -129,20 +166,42 @@ impl App {
         if refresh_faces {
             self.player_faces.retry_failed();
         }
+        if let Some(count) = known_count {
+            if !players.is_empty() && count as usize > players.len() {
+                ui.label(
+                    RichText::new(format!(
+                        "The server says {count} players are online; names are known for {} of them.",
+                        players.len()
+                    ))
+                    .size(10.5)
+                    .color(theme::MUTED),
+                );
+            }
+        }
         ui.add_space(4.0);
 
         theme::inset().show(ui, |ui| {
             ui.set_width(ui.available_width());
             if players.is_empty() {
-                ui.label(
-                    RichText::new(if status.is_active() {
-                        "Nobody is connected right now. Player joins and leaves show up here instantly."
-                    } else {
-                        "Start the server to see who connects."
-                    })
-                    .size(12.5)
-                    .color(theme::MUTED),
-                );
+                let message = if !status.is_active() {
+                    "Start the server to see who connects.".to_string()
+                } else {
+                    match known_count {
+                        Some(0) => {
+                            "Nobody is connected right now. The server's own status ping says 0 players."
+                                .to_string()
+                        }
+                        Some(count) => format!(
+                            "The server says {count} player{} are online, but it did not give their names. A reattached server has no console input; the count still comes from the server itself.",
+                            if count == 1 { "" } else { "s" }
+                        ),
+                        None => {
+                            "Online count unknown. Crafthost could not query the server, so this does not mean nobody is connected."
+                                .to_string()
+                        }
+                    }
+                };
+                ui.label(RichText::new(message).size(12.5).color(theme::MUTED));
             } else {
                 egui::Grid::new("players_grid")
                     .num_columns(4)

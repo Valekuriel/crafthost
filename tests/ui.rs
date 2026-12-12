@@ -2811,6 +2811,12 @@ fn new_servers_default_to_playit_and_playit_shows_primary_and_fallback() {
         "Use raw TCP instead (Premium; for a custom non-Java TCP port)",
     );
     let fallback = bounds(&harness, "FALLBACK ADDRESS · quiet-forest-2.joinmc.link");
+    let dashboard = bounds(&harness, "Open Playit dashboard");
+    assert_inside("join invite", "playit dashboard", dashboard, screen());
+    assert!(
+        dashboard.1 < raw_tcp.1,
+        "the dashboard action must stay with the tunnel settings: {dashboard:?} vs {raw_tcp:?}"
+    );
     for (what, rect) in [
         ("invite eyebrow", eyebrow),
         ("public address", address),
@@ -3446,104 +3452,51 @@ fn playit_claim_dialog_shows_the_code_browser_button_and_retry_state() {
 }
 
 #[test]
-fn stopping_a_playit_server_deletes_its_tunnel_on_the_account() {
+fn stopping_a_playit_server_keeps_its_tunnel_and_last_address() {
     let _guard = serial();
     let _scratch = scratch();
     let dir = server_dir("playit-cleanup");
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let seen = Arc::new(Mutex::new(String::new()));
-    let seen_thread = seen.clone();
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut request = Vec::new();
-        let mut buffer = [0u8; 4096];
-        while let Ok(read) = stream.read(&mut buffer) {
-            if read == 0 {
-                break;
-            }
-            request.extend_from_slice(&buffer[..read]);
-            if String::from_utf8_lossy(&request).contains("tunnel-cleanup") {
-                break;
-            }
-        }
-        *seen_thread.lock().unwrap() = String::from_utf8_lossy(&request).to_string();
-        let body = r#"{"status":"success","data":null}"#;
-        let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        stream.write_all(header.as_bytes()).unwrap();
-        stream.write_all(body.as_bytes()).unwrap();
-    });
     let ctx = egui::Context::default();
     let mut app = make_app(&ctx, vec![server_config("playit-cleanup", "Cleanup", &dir)]);
     app.playit.set_secret_for_test(&"ab".repeat(32));
-    app.playit.api = playit::Api::at(format!("http://127.0.0.1:{port}"));
-    app.playit_servers.insert(
-        "playit-cleanup".to_string(),
-        playit::ServerTunnels {
-            primary: Some(playit::PublicTunnel {
-                id: "tunnel-cleanup".to_string(),
-                address: "cleanup.joinmc.link:25565".to_string(),
-            }),
-            fallback: None,
-            bedrock: None,
-            warning: None,
-        },
-    );
+    let state_root = std::env::temp_dir().join(format!(
+        "crafthost-playit-stop-state-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&state_root);
+    app.playit.paths = playit::Paths::at(&state_root);
+    let tunnels = playit::ServerTunnels {
+        primary: Some(playit::PublicTunnel {
+            id: "tunnel-cleanup".to_string(),
+            address: "cleanup.joinmc.link:25565".to_string(),
+        }),
+        fallback: None,
+        bedrock: None,
+        warning: None,
+    };
+    app.playit.remember_tunnels("playit-cleanup", &tunnels);
+    app.playit_servers
+        .insert("playit-cleanup".to_string(), tunnels);
     app.stop_tunnel("playit-cleanup");
-    server.join().unwrap();
-    let request = seen.lock().unwrap();
-    assert!(request.contains("/tunnels/delete"));
-    assert!(request.contains("tunnel-cleanup"));
     assert!(app.playit_servers.is_empty());
+    assert_eq!(
+        app.playit.last_address("playit-cleanup").as_deref(),
+        Some("cleanup.joinmc.link:25565")
+    );
+    let _ = std::fs::remove_dir_all(&state_root);
 }
 
 #[test]
-fn a_completed_pending_playit_tunnel_is_deleted_when_the_server_stops() {
+fn a_completed_pending_playit_tunnel_is_kept_when_the_server_stops() {
     let _guard = serial();
     let _scratch = scratch();
     let dir = server_dir("playit-pending-cleanup");
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let seen = Arc::new(Mutex::new(String::new()));
-    let seen_thread = seen.clone();
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut request = Vec::new();
-        let mut buffer = [0u8; 4096];
-        while let Ok(read) = stream.read(&mut buffer) {
-            if read == 0 {
-                break;
-            }
-            request.extend_from_slice(&buffer[..read]);
-            if String::from_utf8_lossy(&request).contains("pending-tunnel") {
-                break;
-            }
-        }
-        *seen_thread.lock().unwrap() = String::from_utf8_lossy(&request).to_string();
-        let body = r#"{"status":"success","data":null}"#;
-        let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        stream.write_all(header.as_bytes()).unwrap();
-        stream.write_all(body.as_bytes()).unwrap();
-    });
     let ctx = egui::Context::default();
     let mut app = make_app(
         &ctx,
         vec![server_config("playit-pending-cleanup", "Pending", &dir)],
     );
     app.playit.set_secret_for_test(&"ab".repeat(32));
-    app.playit.api = playit::Api::at(format!("http://127.0.0.1:{port}"));
     let result = Arc::new(Mutex::new(Some(Ok(playit::ServerTunnels {
         primary: Some(playit::PublicTunnel {
             id: "pending-tunnel".to_string(),
@@ -3561,9 +3514,8 @@ fn a_completed_pending_playit_tunnel_is_deleted_when_the_server_stops() {
         },
     );
     app.stop_tunnel("playit-pending-cleanup");
-    server.join().unwrap();
-    assert!(seen.lock().unwrap().contains("/tunnels/delete"));
     assert!(app.playit_pending.is_empty());
+    assert!(app.playit_servers.is_empty());
 }
 
 #[test]
@@ -5798,551 +5750,9 @@ fn files_installs_a_plugin_jar_and_refuses_unsafe_states() {
     assert_eq!(files.install_destination, InstallDestination::Mods);
 }
 
-fn catalog_jar(label: &str) -> Vec<u8> {
-    let mut cursor = Cursor::new(Vec::new());
-    {
-        let mut writer = zip::ZipWriter::new(&mut cursor);
-        writer
-            .start_file(
-                "plugin.yml",
-                zip::write::SimpleFileOptions::default()
-                    .compression_method(zip::CompressionMethod::Stored),
-            )
-            .unwrap();
-        writer
-            .write_all(format!("name: CatalogTest-{label}").as_bytes())
-            .unwrap();
-        writer.finish().unwrap();
-    }
-    cursor.into_inner()
-}
-
-/// Serves a Modrinth-style search, one version and two downloadable JARs over
-/// loopback. The catalog widget test therefore exercises the real HTTP parsing,
-/// download and install paths without contacting Modrinth.
-struct CatalogMock {
-    slug: &'static str,
-    title: &'static str,
-    description: &'static str,
-    project_type: &'static str,
-    loader: &'static str,
-    file_name: &'static str,
-    dependency: Option<&'static str>,
-    fail_dependency_download: bool,
-    corrupt_dependency: bool,
-}
-
-impl CatalogMock {
-    fn plugin() -> Self {
-        Self {
-            slug: "test-plugin",
-            title: "Test Plugin",
-            description: "Test description",
-            project_type: "plugin",
-            loader: "paper",
-            file_name: "TestPlugin-1.0.0.jar",
-            dependency: None,
-            fail_dependency_download: false,
-            corrupt_dependency: false,
-        }
-    }
-
-    fn plugin_with_dependency() -> Self {
-        Self {
-            dependency: Some("test-dependency"),
-            ..Self::plugin()
-        }
-    }
-
-    fn plugin_with_dependency_failing_download() -> Self {
-        Self {
-            fail_dependency_download: true,
-            ..Self::plugin_with_dependency()
-        }
-    }
-
-    fn plugin_with_dependency_corrupt() -> Self {
-        Self {
-            corrupt_dependency: true,
-            ..Self::plugin_with_dependency()
-        }
-    }
-
-    fn fabric_mod() -> Self {
-        Self {
-            slug: "test-mod",
-            title: "Test Mod",
-            description: "A server mod",
-            project_type: "mod",
-            loader: "fabric",
-            file_name: "TestMod-1.0.0.jar",
-            dependency: None,
-            fail_dependency_download: false,
-            corrupt_dependency: false,
-        }
-    }
-}
-
-fn catalog_http(
-    first_jar: Vec<u8>,
-    second_jar: Vec<u8>,
-    connections: usize,
-    mock: CatalogMock,
-) -> (u16, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let CatalogMock {
-        slug,
-        title,
-        description,
-        project_type,
-        loader,
-        file_name,
-        dependency,
-        fail_dependency_download,
-        corrupt_dependency,
-    } = mock;
-    let main_dependencies = if dependency.is_some() {
-        r#","dependencies":[{"project_id":"dep000000000000","version_id":null,"dependency_type":"required"},{"project_id":null,"version_id":null,"dependency_type":"optional"}]"#
-    } else {
-        ""
-    };
-    let dependency_slug = dependency.unwrap_or("");
-    let dependency_meta = format!(
-        r#"{{"id":"dep000000000000","slug":"{dependency_slug}","title":"Test Dependency","description":"Required library","downloads":50,"project_type":"{project_type}","server_side":"required"}}"#
-    );
-    let dependency_versions = format!(
-        r#"[{{"id":"depv1","name":"Test Dependency 1.0.0","version_number":"1.0.0","version_type":"release","game_versions":["1.21.4"],"loaders":["{loader}"],"environment":"server_only","files":[{{"url":"http://{address}/download/TestDependency-1.0.0.jar","filename":"TestDependency-1.0.0.jar","primary":true,"size":{}}}]}}]"#,
-        first_jar.len()
-    );
-    let dependency_meta_path = "/project/dep000000000000".to_string();
-    let dependency_version_path = format!("/project/{dependency_slug}/version");
-    let dependency_download_path = "/download/TestDependency-1.0.0.jar".to_string();
-    let search = format!(
-        r#"{{"hits":[{{"slug":"client-only","title":"Client Only Mod","description":"Renders on the client only","downloads":999,"project_type":"mod","server_side":"unsupported"}},{{"slug":"{slug}","title":"{title}","description":"{description}","downloads":1234,"project_type":"{project_type}","server_side":"required"}}]}}"#
-    );
-    let versions = format!(
-        r#"[{{"id":"v1","name":"{title} 1.0.0","version_number":"1.0.0","version_type":"release","game_versions":["1.21.4"],"loaders":["{loader}"],"environment":"server_only"{main_dependencies},"files":[{{"url":"http://{address}/download/{file_name}","filename":"{file_name}","primary":true,"size":{}}}]}}]"#,
-        first_jar.len()
-    );
-    let version_path = format!("/project/{slug}/version");
-    let download_path = format!("/download/{file_name}");
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let recorded = requests.clone();
-    let handle = std::thread::spawn(move || {
-        let mut downloads = 0usize;
-        for stream in listener.incoming().take(connections) {
-            let mut stream = stream.unwrap();
-            let path = read_request_path(&mut stream);
-            recorded.lock().unwrap().push(path.clone());
-            let path = path.split('?').next().unwrap_or("/");
-            let (status, content_type, body) = if path == "/search" {
-                ("200 OK", "application/json", search.as_bytes().to_vec())
-            } else if path == version_path.as_str() {
-                ("200 OK", "application/json", versions.as_bytes().to_vec())
-            } else if path == dependency_meta_path.as_str() {
-                (
-                    "200 OK",
-                    "application/json",
-                    dependency_meta.as_bytes().to_vec(),
-                )
-            } else if path == dependency_version_path.as_str() {
-                (
-                    "200 OK",
-                    "application/json",
-                    dependency_versions.as_bytes().to_vec(),
-                )
-            } else if path == dependency_download_path.as_str() {
-                if fail_dependency_download {
-                    (
-                        "500 Internal Server Error",
-                        "text/plain",
-                        b"download failed".to_vec(),
-                    )
-                } else if corrupt_dependency {
-                    (
-                        "200 OK",
-                        "application/java-archive",
-                        b"this is not a jar".to_vec(),
-                    )
-                } else {
-                    ("200 OK", "application/java-archive", first_jar.clone())
-                }
-            } else if path == download_path.as_str() {
-                let body = if downloads == 0 {
-                    first_jar.clone()
-                } else {
-                    second_jar.clone()
-                };
-                downloads += 1;
-                ("200 OK", "application/java-archive", body)
-            } else {
-                ("404 Not Found", "text/plain", b"not found".to_vec())
-            };
-            write_response(&mut stream, status, content_type, &body);
-        }
-    });
-    (address.port(), requests, handle)
-}
-
-#[test]
-fn mods_tab_searches_installs_and_installs_the_required_dependency() {
-    let _guard = serial();
-    let _scratch = scratch();
-    let jar = catalog_jar("dependency-main");
-    let (port, requests, server) = catalog_http(
-        jar.clone(),
-        jar.clone(),
-        6,
-        CatalogMock::plugin_with_dependency(),
-    );
-    let dir = server_dir("mods-tab-install");
-    let mut cfg = server_config("mods-tab-install", "Mods Tab", &dir);
-    cfg.software = "Paper".to_string();
-    let mut app = make_app(&egui::Context::default(), vec![cfg]);
-    app.catalog_base = format!("http://127.0.0.1:{port}");
-    let mut harness = harness(app);
-
-    harness.get_by_label("Mods & Plugins").click();
-    harness.run_steps(2);
-    assert_eq!(harness.state().tab, Tab::Mods);
-    replace_text(&mut harness, "Modrinth search", "test");
-    harness.get_by_label("Search Modrinth").click();
-    harness.run_steps(2);
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness.query_by_label("Select Test Plugin").is_some()
-    });
-    assert!(harness.query_by_label("Test description").is_some());
-    assert!(harness
-        .query_by_label("unknown author · 1.2k downloads")
-        .is_some());
-    assert!(
-        harness.query_by_label("Choose Client Only Mod").is_none(),
-        "the new tab must also skip client-only search hits"
-    );
-    harness.get_by_label("Select Test Plugin").click();
-    harness.run_steps(2);
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness
-            .query_by_label("Install TestPlugin-1.0.0.jar + 1 required")
-            .is_some()
-    });
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness.query_by_label("1.0.0").is_some()
-    });
-    assert!(
-        harness
-            .query_by_label("• Test Dependency · 1.0.0 (TestDependency-1.0.0.jar)")
-            .is_some(),
-        "a required dependency and its file must be shown before install"
-    );
-    harness
-        .get_by_label("Install TestPlugin-1.0.0.jar + 1 required")
-        .click();
-    harness.run_steps(2);
-    wait_for_jobs(&mut harness, 5000);
-
-    assert_eq!(
-        fs::read(dir.join("plugins/TestPlugin-1.0.0.jar")).unwrap(),
-        jar
-    );
-    assert_eq!(
-        fs::read(dir.join("plugins/TestDependency-1.0.0.jar")).unwrap(),
-        jar
-    );
-    assert!(
-        harness.state().toasts.iter().any(|toast| toast
-            .text
-            .contains("Installed Test Plugin and 1 required file(s) from Modrinth into plugins.")),
-        "the install should report the required file too"
-    );
-
-    let requests = requests.lock().unwrap();
-    assert!(requests[0].starts_with("/search?"));
-    assert!(requests[0].contains("project_type%3Aplugin"));
-    assert!(requests[1].starts_with("/project/test-plugin/version?"));
-    assert!(requests[2].starts_with("/project/dep000000000000"));
-    assert!(requests[3].starts_with("/project/test-dependency/version?"));
-    assert!(requests[4].starts_with("/download/TestPlugin-1.0.0.jar"));
-    assert!(requests[5].starts_with("/download/TestDependency-1.0.0.jar"));
-    drop(requests);
-    server.join().unwrap();
-}
-
-#[test]
-fn mods_tab_disables_enables_and_deletes_an_installed_file() {
-    let _guard = serial();
-    let _scratch = scratch();
-    let dir = server_dir("mods-tab-files");
-    fs::create_dir_all(dir.join("plugins")).unwrap();
-    fs::write(dir.join("plugins/Toggle.jar"), b"jar bytes").unwrap();
-    let mut cfg = server_config("mods-tab-files", "Mods Files", &dir);
-    cfg.software = "Paper".to_string();
-    let app = make_app(&egui::Context::default(), vec![cfg]);
-    let mut harness = harness(app);
-
-    harness.get_by_label("Mods & Plugins").click();
-    harness.run_steps(2);
-    assert!(harness.query_by_label("Toggle.jar").is_some());
-    harness.get_by_label("Disable").click();
-    harness.run_steps(2);
-    assert!(!dir.join("plugins/Toggle.jar").exists());
-    assert!(dir.join("plugins/Toggle.jar.disabled").exists());
-    assert!(
-        harness
-            .state()
-            .toasts
-            .iter()
-            .any(|toast| toast.text == "Disabled Toggle.jar."),
-        "the disabled file must be named in the toast"
-    );
-
-    harness.get_by_label("Enable").click();
-    harness.run_steps(2);
-    assert!(dir.join("plugins/Toggle.jar").exists());
-    assert!(!dir.join("plugins/Toggle.jar.disabled").exists());
-
-    harness.get_by_label("Delete").click();
-    harness.run_steps(2);
-    assert!(
-        harness
-            .query_by_label(
-                "Delete Toggle.jar? This removes the file from the server folder and cannot be undone."
-            )
-            .is_some(),
-        "delete must ask for confirmation first"
-    );
-    harness.get_by_label("Delete file").click();
-    harness.run_steps(2);
-    assert!(!dir.join("plugins/Toggle.jar").exists());
-    assert!(
-        harness
-            .state()
-            .toasts
-            .iter()
-            .any(|toast| toast.text == "Deleted Toggle.jar."),
-        "the delete toast must name the file"
-    );
-}
-
-#[test]
-fn mods_tab_filters_rows_and_warns_before_enabling_a_running_mod() {
-    let _guard = serial();
-    let _scratch = scratch();
-    let dir = server_dir("mods-filter-warning");
-    fs::create_dir_all(dir.join("plugins")).unwrap();
-    fs::write(dir.join("plugins/Alpha.jar"), b"alpha").unwrap();
-    fs::write(dir.join("plugins/Off.jar.disabled"), b"off").unwrap();
-    fs::write(dir.join("plugins/Quiet.jar.disabled"), b"quiet").unwrap();
-    let mut cfg = server_config("mods-filter-warning", "Mods Filter", &dir);
-    cfg.software = "Paper".to_string();
-    let app = make_app(&egui::Context::default(), vec![cfg]);
-    let mut harness = harness(app);
-
-    harness.get_by_label("Mods & Plugins").click();
-    harness.run_steps(2);
-    {
-        let catalog = &mut harness
-            .state_mut()
-            .server_ui
-            .entry("mods-filter-warning".to_string())
-            .or_default()
-            .catalog;
-        catalog.results = vec![crafthost::catalog::Project {
-            project_id: "search-project".to_string(),
-            slug: "search-project".to_string(),
-            title: "Search Project".to_string(),
-            description: "A filtered row".to_string(),
-            downloads: 1,
-            author: "Alice".to_string(),
-            icon_url: String::new(),
-            server_side: Some("required".to_string()),
-        }];
-        catalog.searched = true;
-    }
-    harness.run_steps(2);
-
-    assert_eq!(
-        harness.get_all_by_label("not loaded").count(),
-        2,
-        "each disabled file is present but not loaded"
-    );
-    assert!(
-        harness.query_by_label("Alpha.jar").is_some()
-            && harness.query_by_label("Off.jar").is_some()
-            && harness.query_by_label("Quiet.jar").is_some(),
-        "all installed files must start visible"
-    );
-
-    harness.get_by_label("Enabled").click();
-    harness.run_steps(2);
-    assert!(harness.query_by_label("Alpha.jar").is_some());
-    assert!(harness.query_by_label("Off.jar").is_none());
-    assert!(harness.query_by_label("Quiet.jar").is_none());
-    harness.get_by_label("Not loaded").click();
-    harness.run_steps(2);
-    assert!(harness.query_by_label("Alpha.jar").is_none());
-    assert!(harness.query_by_label("Off.jar").is_some());
-    assert!(harness.query_by_label("Quiet.jar").is_some());
-    harness.get_by_label("All").click();
-    harness.run_steps(2);
-
-    replace_text(&mut harness, "Filter mods", "alice");
-    harness.run_steps(2);
-    assert!(
-        harness.query_by_label("Select Search Project").is_some(),
-        "the author must match a result row"
-    );
-    assert!(harness.query_by_label("Alpha.jar").is_none());
-
-    replace_text(&mut harness, "Filter mods", "SEARCH-PROJECT");
-    harness.run_steps(2);
-    assert!(
-        harness.query_by_label("Select Search Project").is_some(),
-        "the slug must match without case"
-    );
-
-    replace_text(&mut harness, "Filter mods", "OFF");
-    harness.run_steps(2);
-    assert!(harness.query_by_label("Off.jar").is_some());
-    assert!(harness.query_by_label("Alpha.jar").is_none());
-    assert!(harness.query_by_label("Select Search Project").is_none());
-
-    replace_text(&mut harness, "Filter mods", "missing");
-    harness.run_steps(2);
-    assert_eq!(
-        harness.get_all_by_label("no matches").count(),
-        2,
-        "the result list and the installed list must each explain the empty filter"
-    );
-
-    {
-        harness.get_by_label("Filter mods").focus();
-    }
-    harness.run_steps(2);
-    harness.press_key_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
-    harness.run_steps(2);
-    harness.press_key(egui::Key::Backspace);
-    harness.run_steps(2);
-    assert!(
-        harness.query_by_label("Alpha.jar").is_some()
-            && harness.query_by_label("Off.jar").is_some()
-            && harness.query_by_label("Quiet.jar").is_some()
-            && harness.query_by_label("Select Search Project").is_some(),
-        "clearing the filter must restore both lists"
-    );
-
-    replace_text(&mut harness, "Filter mods", "quiet");
-    harness.run_steps(2);
-    harness.get_by_label("Enable").click();
-    harness.run_steps(2);
-    assert!(dir.join("plugins/Quiet.jar").is_file());
-    assert!(
-        harness
-            .query_by_label("The server must restart before this mod loads.")
-            .is_none(),
-        "a stopped server needs no restart warning"
-    );
-
-    harness
-        .state_mut()
-        .runtime("mods-filter-warning")
-        .shared
-        .lock()
-        .status = Status::Running;
-    harness.run_steps(2);
-    replace_text(&mut harness, "Filter mods", "off");
-    harness.run_steps(2);
-    assert!(harness.query_by_label("Off.jar").is_some());
-    assert!(
-        harness
-            .query_by_label("The server must restart before this mod loads.")
-            .is_none(),
-        "the warning must wait for an Enable click"
-    );
-    harness.get_by_label("Enable").click();
-    harness.run_steps(2);
-    assert!(
-        harness
-            .query_by_label("The server must restart before this mod loads.")
-            .is_some(),
-        "a running server must warn before the file is enabled"
-    );
-    assert!(dir.join("plugins/Off.jar.disabled").is_file());
-    assert!(!dir.join("plugins/Off.jar").exists());
-
-    harness.get_by_label("Cancel").click();
-    harness.run_steps(2);
-    assert!(
-        harness
-            .query_by_label("The server must restart before this mod loads.")
-            .is_none(),
-        "Cancel must remove the warning"
-    );
-    assert!(
-        dir.join("plugins/Off.jar.disabled").is_file(),
-        "Cancel must leave the mod disabled"
-    );
-    harness.get_by_label("Enable").click();
-    harness.run_steps(2);
-
-    harness.get_by_label("Enable mod").click();
-    harness.run_steps(2);
-    assert!(dir.join("plugins/Off.jar").is_file());
-    assert!(!dir.join("plugins/Off.jar.disabled").exists());
-    assert!(
-        harness
-            .query_by_label("The server must restart before this mod loads.")
-            .is_none(),
-        "the warning must clear after the confirmed enable"
-    );
-    assert!(
-        harness.query_by_label("not loaded").is_none(),
-        "the enabled row must stop showing the quiet state"
-    );
-}
-
-#[test]
-fn mods_tab_explains_the_curseforge_key_and_the_settings_field_exists() {
-    let _guard = serial();
-    let _scratch = scratch();
-    let dir = server_dir("mods-tab-curseforge");
-    let mut cfg = server_config("mods-tab-curseforge", "Mods CurseForge", &dir);
-    cfg.software = "Paper".to_string();
-    let mut app = make_app(&egui::Context::default(), vec![cfg]);
-    app.cfg.curseforge_api_key = "local-test-key".to_string();
-    let mut harness = harness(app);
-
-    harness.get_by_label("Mods & Plugins").click();
-    harness.run_steps(2);
-    harness.get_by_label("CurseForge").click();
-    harness.run_steps(2);
-    assert!(
-        harness
-            .query_by_label(
-                "CurseForge does not allow an app to download its files with the app's own key. Each user must get a free key from their own CurseForge account. The key stays on this computer and is sent only to the CurseForge API."
-            )
-            .is_some(),
-        "the tab must explain why CurseForge needs the user's own key"
-    );
-    assert!(
-        harness
-            .query_by_label("A key is saved on this computer. CurseForge search and install are not available in this build yet; Modrinth is ready now.")
-            .is_some(),
-        "with a key set, the tab must say what is and is not available"
-    );
-
-    harness.get_by_label("Crafthost settings").click();
-    harness.run_steps(2);
-    assert!(
-        harness.query_by_label("CurseForge API key").is_some(),
-        "the app settings must show the local CurseForge key field"
-    );
-}
-
-fn read_request_path(stream: &mut std::net::TcpStream) -> String {
+fn browse_request_path(stream: &mut std::net::TcpStream) -> String {
     let mut request = Vec::new();
-    let mut chunk = [0u8; 1024];
+    let mut chunk = [0u8; 2048];
     loop {
         let read = stream.read(&mut chunk).unwrap_or(0);
         if read == 0 {
@@ -6371,547 +5781,334 @@ fn write_response(stream: &mut std::net::TcpStream, status: &str, content_type: 
     stream.write_all(body).unwrap();
 }
 
-fn one_hit(slug: &str, title: &str) -> String {
-    format!(
-        r#"{{"hits":[{{"slug":"{slug}","title":"{title}","description":"Test description","downloads":10,"project_type":"plugin","server_side":"required"}}]}}"#
+fn browse_response(stream: &mut std::net::TcpStream, content_type: &str, body: &[u8]) {
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
     )
+    .unwrap();
+    stream.write_all(body).unwrap();
 }
 
-fn one_file_version(
-    address: std::net::SocketAddr,
-    title: &str,
-    number: &str,
-    file_name: &str,
-    size: usize,
-) -> String {
-    format!(
-        r#"[{{"id":"v1","name":"{title} {number}","version_number":"{number}","version_type":"release","game_versions":["1.21.4"],"loaders":["paper"],"environment":"server_only","files":[{{"url":"http://{address}/download/{file_name}","filename":"{file_name}","primary":true,"size":{size}}}]}}]"#
-    )
-}
-
-/// Holds the older `alpha` search open until the test releases it. The newer
-/// `beta` search must only run after the old response is thrown away.
-type CatalogHttp = (
+/// Serves the Modrinth v2 endpoints the browse tab uses. The project has only
+/// a 26.3 build, while the server is 26.4, so the nearest-version path is real.
+type BrowseHttpServer = (
     u16,
     Arc<Mutex<Vec<String>>>,
-    mpsc::Sender<()>,
+    Arc<AtomicBool>,
     std::thread::JoinHandle<()>,
 );
 
-fn catalog_http_stale_search(jar: Vec<u8>) -> CatalogHttp {
+fn browse_http() -> BrowseHttpServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let (release, wait_for_release) = mpsc::channel();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(Vec::new()));
-    let recorded = requests.clone();
-    let alpha = one_hit("alpha-project", "Alpha Project");
-    let beta = one_hit("beta-project", "Beta Project");
-    let beta_version = one_file_version(
-        address,
-        "Beta Project",
-        "2.0.0",
-        "Beta-2.0.0.jar",
-        jar.len(),
-    );
+    let seen = requests.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let keep_running = stop.clone();
     let handle = std::thread::spawn(move || {
-        for stream in listener.incoming().take(3) {
-            let mut stream = stream.unwrap();
-            let path = read_request_path(&mut stream);
-            recorded.lock().unwrap().push(path.clone());
-            if path.starts_with("/search") && path.contains("query=alpha") {
-                let _ = wait_for_release.recv();
-                write_response(&mut stream, "200 OK", "application/json", alpha.as_bytes());
-            } else if path.starts_with("/search") {
-                write_response(&mut stream, "200 OK", "application/json", beta.as_bytes());
-            } else if path.starts_with("/project/beta-project/version") {
-                write_response(
-                    &mut stream,
-                    "200 OK",
-                    "application/json",
-                    beta_version.as_bytes(),
-                );
-            } else if path == "/download/Beta-2.0.0.jar" {
-                write_response(&mut stream, "200 OK", "application/java-archive", &jar);
-            } else {
-                write_response(&mut stream, "404 Not Found", "text/plain", b"not found");
+        while !keep_running.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    // Windows can let an accepted socket inherit the listener's
+                    // nonblocking mode. Handle this request as a normal blocking
+                    // connection, or the request read can lose the path.
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let path = browse_request_path(&mut stream);
+                    seen.lock().unwrap().push(path.clone());
+                    if path.starts_with("/search") {
+                        let offset = path
+                            .split("offset=")
+                            .nth(1)
+                            .and_then(|value| value.split('&').next())
+                            .and_then(|value| value.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let mut hits = Vec::new();
+                        for index in offset..(offset + 20).min(24) {
+                            let (slug, title) = if index == 0 {
+                                ("multiverse-core".to_string(), "Multiverse-Core".to_string())
+                            } else {
+                                (format!("project-{index}"), format!("Test Project {index}"))
+                            };
+                            hits.push(format!(
+                                r#"{{"project_id":"id-{index}","slug":"{slug}","title":"{title}","description":"A small plugin that adds useful commands and a friendly admin menu.","author":"PlayerOne","downloads":12345,"icon_url":"","latest_version":"v1","versions":["26.3"],"categories":["paper","adventure"],"project_type":"plugin","server_side":"required"}}"#
+                            ));
+                        }
+                        let body = format!(
+                            r#"{{"hits":[{}],"total_hits":24,"offset":{offset},"limit":20}}"#,
+                            hits.join(",")
+                        );
+                        browse_response(&mut stream, "application/json", body.as_bytes());
+                    } else if path.starts_with("/tag/game_version") {
+                        browse_response(
+                            &mut stream,
+                            "application/json",
+                            br#"[{"game_version":"26.4","version_type":"release"},{"game_version":"26.3","version_type":"release"}]"#,
+                        );
+                    } else if path.starts_with("/tag/loader") {
+                        browse_response(
+                            &mut stream,
+                            "application/json",
+                            br#"[{"name":"paper","supported_project_types":["plugin"]},{"name":"fabric","supported_project_types":["mod"]}]"#,
+                        );
+                    } else if path.starts_with("/tag/category") {
+                        browse_response(
+                            &mut stream,
+                            "application/json",
+                            br#"[{"name":"Adventure","project_type":"plugin","header":"categories"}]"#,
+                        );
+                    } else if path.starts_with("/project/") && path.ends_with("/version") {
+                        let body = format!(
+                            r#"[{{"id":"v1","name":"Release","version_number":"5.4.1","version_type":"release","game_versions":["26.3"],"loaders":["paper"],"date_published":"2026-12-01T00:00:00Z","environment":"server","files":[{{"url":"http://127.0.0.1:{port}/download/Multiverse-Core-5.4.1.jar","filename":"Multiverse-Core-5.4.1.jar","primary":true,"size":1024}}],"dependencies":[]}}]"#
+                        );
+                        browse_response(&mut stream, "application/json", body.as_bytes());
+                    } else if path.starts_with("/download/") {
+                        browse_response(
+                            &mut stream,
+                            "application/java-archive",
+                            b"PK\x03\x04test-jar",
+                        );
+                    } else {
+                        browse_response(&mut stream, "text/plain", b"not found");
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
             }
         }
     });
-    (address.port(), requests, release, handle)
-}
-
-/// Returns to search hits whose versions are fetched one after the other. The
-/// alpha version is held open until the test releases it, so the beta select
-/// happens while that lookup is still running.
-fn catalog_http_select_race(jar: Vec<u8>, beta_has_file: bool) -> CatalogHttp {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let (release, wait_for_release) = mpsc::channel();
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let recorded = requests.clone();
-    let search = r#"{"hits":[{"slug":"alpha-project","title":"Alpha Project","description":"Alpha description","downloads":10,"project_type":"plugin","server_side":"required"},{"slug":"beta-project","title":"Beta Project","description":"Beta description","downloads":20,"project_type":"plugin","server_side":"required"}]}"#.to_string();
-    let alpha_version = one_file_version(
-        address,
-        "Alpha Project",
-        "1.0.0",
-        "Alpha-1.0.0.jar",
-        jar.len(),
-    );
-    let beta_version = if beta_has_file {
-        one_file_version(
-            address,
-            "Beta Project",
-            "2.0.0",
-            "Beta-2.0.0.jar",
-            jar.len(),
-        )
-    } else {
-        "[]".to_string()
-    };
-    // Each connection gets its own worker. The held alpha row must not stop
-    // the selected project's own request from being accepted and answered.
-    let connections = if beta_has_file { 4 } else { 3 };
-    let wait_for_release = Arc::new(Mutex::new(wait_for_release));
-    let handle = std::thread::spawn(move || {
-        let mut workers = Vec::new();
-        for stream in listener.incoming().take(connections) {
-            let mut stream = stream.unwrap();
-            let path = read_request_path(&mut stream);
-            recorded.lock().unwrap().push(path.clone());
-            let search = search.clone();
-            let alpha_version = alpha_version.clone();
-            let beta_version = beta_version.clone();
-            let jar = jar.clone();
-            let wait = wait_for_release.clone();
-            workers.push(std::thread::spawn(move || {
-                if path.starts_with("/search") {
-                    write_response(&mut stream, "200 OK", "application/json", search.as_bytes());
-                } else if path.starts_with("/project/alpha-project/version") {
-                    let receiver = wait.lock().unwrap();
-                    let _ = receiver.recv();
-                    write_response(
-                        &mut stream,
-                        "200 OK",
-                        "application/json",
-                        alpha_version.as_bytes(),
-                    );
-                } else if path.starts_with("/project/beta-project/version") {
-                    write_response(
-                        &mut stream,
-                        "200 OK",
-                        "application/json",
-                        beta_version.as_bytes(),
-                    );
-                } else if path == "/download/Beta-2.0.0.jar" {
-                    write_response(&mut stream, "200 OK", "application/java-archive", &jar);
-                } else {
-                    write_response(&mut stream, "404 Not Found", "text/plain", b"not found");
-                }
-            }));
-        }
-        for worker in workers {
-            let _ = worker.join();
-        }
-    });
-    (address.port(), requests, release, handle)
+    (port, requests, stop, handle)
 }
 
 #[test]
-fn files_browse_button_opens_the_mods_tab() {
+fn mods_browse_tab_shows_a_dense_grid_and_offers_the_nearest_build() {
     let _guard = serial();
     let _scratch = scratch();
-    let dir = server_dir("files-browse-mods");
-    let mut cfg = server_config("files-browse-mods", "Files Browse", &dir);
+    let (port, requests, stop, server) = browse_http();
+    let dir = server_dir("mods-browse");
+    let mut cfg = server_config("mods-browse", "Browse Server", &dir);
     cfg.software = "Paper".to_string();
+    cfg.version = "26.4".to_string();
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    app.catalog_base = format!("http://127.0.0.1:{port}");
+    let mut harness = harness(app);
+
+    harness.get_by_label("Mods & Plugins").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().tab, Tab::Mods);
+    wait_until(&mut harness, Duration::from_secs(8), |harness| {
+        harness
+            .state()
+            .server_ui
+            .get("mods-browse")
+            .is_some_and(|state| !state.catalog.browse.results.is_empty())
+    });
+    render(&mut harness);
+    assert!(harness.query_by_label("Multiverse-Core").is_some());
+    assert!(harness.query_by_label("24 results").is_some());
+    assert!(
+        harness
+            .get_all_by_label("Not for this server version")
+            .next()
+            .is_some(),
+        "a project with no 26.4 build must say so in the grid"
+    );
+    assert!(harness.query_by_label("Game version").is_some());
+    assert!(harness.query_by_label("Loader").is_some());
+    assert!(harness.query_by_label("Category").is_some());
+    assert!(
+        harness.query_by_label("Search Modrinth").is_some(),
+        "the search field should be present without a Search button"
+    );
+    snapshot_only(&mut harness, "mods_browse_grid");
+
+    replace_text(&mut harness, "Search Modrinth", "multiverse");
+    wait_until(&mut harness, Duration::from_secs(8), |harness| {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path.contains("query=multiverse"))
+            && harness
+                .state()
+                .server_ui
+                .get("mods-browse")
+                .is_some_and(|state| {
+                    state.catalog.browse.query == "multiverse"
+                        && !state.catalog.browse.page.running()
+                        && !state.catalog.browse.results.is_empty()
+                })
+    });
+    render(&mut harness);
+    harness.get_by_label("Multiverse-Core").click();
+    harness.run_steps(2);
+    wait_until(&mut harness, Duration::from_secs(8), |harness| {
+        harness
+            .state()
+            .server_ui
+            .get("mods-browse")
+            .and_then(|state| state.catalog.browse.detail.as_ref())
+            .is_some_and(|detail| detail.loaded && detail.error.is_none())
+    });
+    render(&mut harness);
+    assert!(harness
+        .query_by_label("Install Multiverse-Core-5.4.1.jar")
+        .is_some());
+    assert!(
+        harness
+            .get_all_by_label("Multiverse-Core has no build for Minecraft 26.4 — the nearest is 26.3 (build 5.4.1). It is older than this server.")
+            .next()
+            .is_some(),
+        "the detail view must name the nearest build and the version difference"
+    );
+    assert!(harness
+        .query_by_label("Change the server version in Settings")
+        .is_some());
+    snapshot_only(&mut harness, "mods_browse_detail");
+    harness
+        .get_by_label("Install Multiverse-Core-5.4.1.jar")
+        .click();
+    harness.run_steps(2);
+    let installed_file = dir.join("plugins/Multiverse-Core-5.4.1.jar");
+    wait_until(&mut harness, Duration::from_secs(8), |harness| {
+        !harness.state().jobs.is_empty() || installed_file.is_file()
+    });
+    wait_for_jobs(&mut harness, 8000);
+    assert!(installed_file.is_file());
+    let records =
+        crafthost::content_install::metadata_path(&crafthost::model::data_dir(), "mods-browse");
+    assert!(
+        records.is_file(),
+        "the installed source record must survive a restart"
+    );
+    harness.get_by_label("Back to results").click();
+    wait_until(&mut harness, Duration::from_secs(8), |harness| {
+        harness
+            .state()
+            .server_ui
+            .get("mods-browse")
+            .is_some_and(|state| state.catalog.browse.detail.is_none())
+    });
+    render(&mut harness);
+    for _ in 0..4 {
+        scroll(&mut harness, egui::pos2(800.0, 650.0), -600.0);
+        harness.run_steps(3);
+    }
+    wait_until(&mut harness, Duration::from_secs(8), |harness| {
+        harness
+            .state()
+            .server_ui
+            .get("mods-browse")
+            .is_some_and(|state| state.catalog.browse.results.len() >= 24)
+    });
+    render(&mut harness);
+    assert!(harness.query_by_label("Test Project 23").is_some());
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path.contains("offset=20")),
+        "reaching the end must request the next page"
+    );
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path.starts_with("/project/multiverse-core/version")),
+        "the detail view must ask the source for live versions"
+    );
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+}
+
+#[test]
+#[ignore = "hits the live Modrinth API; run only for a live layout screenshot"]
+fn mods_browse_live_snapshot() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("mods-browse-live");
+    let mut cfg = server_config("mods-browse-live", "Browse Live", &dir);
+    cfg.software = "Paper".to_string();
+    cfg.version = "26.4".to_string();
+    let app = make_app(&egui::Context::default(), vec![cfg]);
+    let mut harness = harness(app);
+    harness.get_by_label("Mods & Plugins").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "Search Modrinth", "Multiverse-Core");
+    wait_until(&mut harness, Duration::from_secs(25), |harness| {
+        harness.query_by_label("Multiverse-Core").is_some()
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    harness.run_steps(4);
+    snapshot_only(&mut harness, "mods_browse_live_grid");
+    harness.get_by_label("Multiverse-Core").click();
+    wait_until(&mut harness, Duration::from_secs(25), |harness| {
+        harness
+            .query_by_label("Install Multiverse-Core-5.8.3-pre.jar")
+            .is_some()
+            || harness
+                .query_by_label("Change the server version in Settings")
+                .is_some()
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    harness.run_steps(4);
+    snapshot_only(&mut harness, "mods_browse_live_detail");
+}
+
+#[test]
+fn installed_resource_pack_can_be_served_with_a_real_hash() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("mods-serve-pack");
+    fs::create_dir_all(dir.join("resourcepacks")).unwrap();
+    fs::write(dir.join("resourcepacks/Pack.zip"), b"PK\x03\x04pack").unwrap();
+    fs::write(
+        dir.join("server.properties"),
+        "motd=Hello\nlevel-name=world\nrequire-resource-pack=false\n",
+    )
+    .unwrap();
+    let mut cfg = server_config("mods-serve-pack", "Pack Server", &dir);
+    cfg.software = "Paper".to_string();
+    cfg.version = "26.4".to_string();
     let app = make_app(&egui::Context::default(), vec![cfg]);
     let mut harness = harness(app);
 
-    harness.get_by_label("Files").click();
+    harness.get_by_label("Mods & Plugins").click();
     harness.run_steps(2);
-    harness.get_by_label("Browse plugins").click();
+    harness.get_by_label("Resource Packs").click();
     harness.run_steps(2);
+    harness.get_by_label("Installed").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Pack.zip").is_some());
+    harness.get_by_label("Serve this pack to players").click();
+    harness.run_steps(2);
+    replace_text(
+        &mut harness,
+        "Public pack URL",
+        "https://example.com/packs/Pack.zip",
+    );
+    harness.get_by_label("Require this resource pack").click();
+    harness.run_steps(2);
+    harness.get_by_label("Save and serve").click();
+    harness.run_steps(3);
+    let props = Properties::load(&dir);
     assert_eq!(
-        harness.state().tab,
-        Tab::Mods,
-        "the old quick-browse button must land in the dependency-safe tab"
+        props.get("resource-pack"),
+        Some("https://example.com/packs/Pack.zip")
     );
-}
-
-#[test]
-fn a_stale_search_is_discarded_when_enter_starts_a_new_query() {
-    let _guard = serial();
-    let _scratch = scratch();
-    let jar = catalog_jar("stale-beta");
-    let (port, requests, release, server) = catalog_http_stale_search(jar.clone());
-    let dir = server_dir("mods-stale-search");
-    let mut cfg = server_config("mods-stale-search", "Mods Stale", &dir);
-    cfg.software = "Paper".to_string();
-    let mut app = make_app(&egui::Context::default(), vec![cfg]);
-    app.catalog_base = format!("http://127.0.0.1:{port}");
-    let mut harness = harness(app);
-
-    harness.get_by_label("Mods & Plugins").click();
-    harness.run_steps(2);
-    replace_text(&mut harness, "Modrinth search", "alpha");
-    harness.get_by_label("Search Modrinth").click();
-    wait_until(&mut harness, Duration::from_secs(5), |_| {
-        requests
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|path| path.contains("query=alpha"))
-    });
-
-    // The older response is still open. Enter must supersede it, not be
-    // swallowed until the older request ends.
-    replace_text(&mut harness, "Modrinth search", "beta");
-    harness.press_key(egui::Key::Enter);
-    harness.run_steps(2);
-    release.send(()).unwrap();
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness.query_by_label("Select Beta Project").is_some()
-    });
-    assert!(
-        harness.query_by_label("Select Alpha Project").is_none(),
-        "the alpha response belongs to the replaced query and must not be displayed"
-    );
-    let catalog = &harness.state().server_ui["mods-stale-search"].catalog;
-    assert_eq!(catalog.results.len(), 1);
-    assert_eq!(catalog.results[0].slug, "beta-project");
-    assert_eq!(
-        catalog.search_cache.len(),
-        1,
-        "the alpha result must not be cached under the beta query"
-    );
-
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness.query_by_label("2.0.0").is_some()
-    });
-    assert!(
-        !requests
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|path| path.starts_with("/project/alpha-project/version")),
-        "a discarded search must not start a version lookup for its row"
-    );
-    server.join().unwrap();
-}
-
-#[test]
-fn selecting_while_an_older_version_lookup_runs_still_gets_a_file() {
-    let _guard = serial();
-    let _scratch = scratch();
-    let jar = catalog_jar("select-race");
-    let (port, requests, release, server) = catalog_http_select_race(jar.clone(), true);
-    let dir = server_dir("mods-select-race");
-    let mut cfg = server_config("mods-select-race", "Mods Race", &dir);
-    cfg.software = "Paper".to_string();
-    let mut app = make_app(&egui::Context::default(), vec![cfg]);
-    app.catalog_base = format!("http://127.0.0.1:{port}");
-    let mut harness = harness(app);
-
-    harness.get_by_label("Mods & Plugins").click();
-    harness.run_steps(2);
-    replace_text(&mut harness, "Modrinth search", "test");
-    harness.get_by_label("Search Modrinth").click();
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness.query_by_label("Select Alpha Project").is_some()
-            && harness.query_by_label("Select Beta Project").is_some()
-    });
-    wait_until(&mut harness, Duration::from_secs(5), |_| {
-        requests
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|path| path.starts_with("/project/alpha-project/version"))
-    });
-
-    harness.get_by_label("Select Beta Project").click();
-    harness.run_steps(2);
-    // The alpha row is still held. The selected project's file version must
-    // arrive now, not wait for that unrelated row.
-    wait_until(&mut harness, Duration::from_secs(5), |_| {
-        requests
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|path| path.starts_with("/project/beta-project/version"))
-    });
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness.query_by_label("Install Beta-2.0.0.jar").is_some()
-    });
-    harness.get_by_label("Install Beta-2.0.0.jar").click();
-    harness.run_steps(2);
-    wait_for_jobs(&mut harness, 5000);
-    assert_eq!(fs::read(dir.join("plugins/Beta-2.0.0.jar")).unwrap(), jar);
-    release.send(()).unwrap();
-    server.join().unwrap();
-}
-
-#[test]
-fn selecting_a_project_with_no_compatible_file_shows_a_plain_error() {
-    let _guard = serial();
-    let _scratch = scratch();
-    let jar = catalog_jar("select-empty");
-    let (port, requests, release, server) = catalog_http_select_race(jar, false);
-    let dir = server_dir("mods-select-empty");
-    let mut cfg = server_config("mods-select-empty", "Mods Empty", &dir);
-    cfg.software = "Paper".to_string();
-    let mut app = make_app(&egui::Context::default(), vec![cfg]);
-    app.catalog_base = format!("http://127.0.0.1:{port}");
-    let mut harness = harness(app);
-
-    harness.get_by_label("Mods & Plugins").click();
-    harness.run_steps(2);
-    replace_text(&mut harness, "Modrinth search", "test");
-    harness.get_by_label("Search Modrinth").click();
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness.query_by_label("Select Beta Project").is_some()
-    });
-    wait_until(&mut harness, Duration::from_secs(5), |_| {
-        requests
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|path| path.starts_with("/project/alpha-project/version"))
-    });
-    harness.get_by_label("Select Beta Project").click();
-    harness.run_steps(2);
-    wait_until(&mut harness, Duration::from_secs(5), |_| {
-        requests
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|path| path.starts_with("/project/beta-project/version"))
-    });
-    // The plain error must arrive while the older alpha row is still held,
-    // not only after that unrelated row finishes.
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness
-            .query_by_label("Beta Project has no files for Minecraft 1.21.4 (paper/spigot/bukkit).")
-            .is_some()
-    });
-    assert!(
-        harness.query_by_label("Install Beta-2.0.0.jar").is_none(),
-        "a project with no compatible file must not offer an install"
-    );
-    release.send(()).unwrap();
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness.query_by_label("file unavailable").is_some()
-    });
-    server.join().unwrap();
-}
-
-#[test]
-fn a_failed_dependency_download_leaves_no_files_in_the_server_folder() {
-    let _guard = serial();
-    let _scratch = scratch();
-    let jar = catalog_jar("dependency-fail");
-    let (port, requests, server) = catalog_http(
-        jar.clone(),
-        jar.clone(),
-        6,
-        CatalogMock::plugin_with_dependency_failing_download(),
-    );
-    let dir = server_dir("mods-dependency-fail");
-    let mut cfg = server_config("mods-dependency-fail", "Mods Dependency Fail", &dir);
-    cfg.software = "Paper".to_string();
-    let mut app = make_app(&egui::Context::default(), vec![cfg]);
-    app.catalog_base = format!("http://127.0.0.1:{port}");
-    let mut harness = harness(app);
-
-    harness.get_by_label("Mods & Plugins").click();
-    harness.run_steps(2);
-    replace_text(&mut harness, "Modrinth search", "test");
-    harness.get_by_label("Search Modrinth").click();
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness.query_by_label("Select Test Plugin").is_some()
-    });
-    harness.get_by_label("Select Test Plugin").click();
-    harness.run_steps(2);
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness
-            .query_by_label("Install TestPlugin-1.0.0.jar + 1 required")
-            .is_some()
-    });
-    harness
-        .get_by_label("Install TestPlugin-1.0.0.jar + 1 required")
-        .click();
-    harness.run_steps(2);
-    wait_for_jobs(&mut harness, 5000);
-
-    assert!(
-        !dir.join("plugins/TestPlugin-1.0.0.jar").exists(),
-        "the main file must not stay when a required download fails"
-    );
-    assert!(
-        !dir.join("plugins/TestDependency-1.0.0.jar").exists(),
-        "the failed dependency must not be written"
-    );
-    assert!(
-        harness.state().toasts.iter().any(|toast| toast
-            .text
-            .contains("Download failed for TestDependency-1.0.0.jar")),
-        "the job must name the failed dependency download"
-    );
-    assert_eq!(requests.lock().unwrap().len(), 6);
-    server.join().unwrap();
-}
-
-#[test]
-fn a_corrupt_dependency_jar_leaves_no_files_in_the_server_folder() {
-    let _guard = serial();
-    let _scratch = scratch();
-    let jar = catalog_jar("dependency-corrupt");
-    let (port, requests, server) = catalog_http(
-        jar.clone(),
-        jar.clone(),
-        6,
-        CatalogMock::plugin_with_dependency_corrupt(),
-    );
-    let dir = server_dir("mods-dependency-corrupt");
-    let mut cfg = server_config("mods-dependency-corrupt", "Mods Dependency Corrupt", &dir);
-    cfg.software = "Paper".to_string();
-    let mut app = make_app(&egui::Context::default(), vec![cfg]);
-    app.catalog_base = format!("http://127.0.0.1:{port}");
-    let mut harness = harness(app);
-
-    harness.get_by_label("Mods & Plugins").click();
-    harness.run_steps(2);
-    replace_text(&mut harness, "Modrinth search", "test");
-    harness.get_by_label("Search Modrinth").click();
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness.query_by_label("Select Test Plugin").is_some()
-    });
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness.query_by_label("1.0.0").is_some()
-    });
-    harness.get_by_label("Select Test Plugin").click();
-    harness.run_steps(2);
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness
-            .query_by_label("Install TestPlugin-1.0.0.jar + 1 required")
-            .is_some()
-    });
-    harness
-        .get_by_label("Install TestPlugin-1.0.0.jar + 1 required")
-        .click();
-    harness.run_steps(2);
-    wait_for_jobs(&mut harness, 5000);
-
-    assert!(!dir.join("plugins/TestPlugin-1.0.0.jar").exists());
-    assert!(!dir.join("plugins/TestDependency-1.0.0.jar").exists());
-    assert!(
-        harness.state().toasts.iter().any(|toast| toast
-            .text
-            .contains("did not return a valid plugin/mod JAR for TestDependency-1.0.0.jar")),
-        "a corrupt dependency must fail before anything is copied"
-    );
-    assert_eq!(requests.lock().unwrap().len(), 6);
-    server.join().unwrap();
-}
-
-#[test]
-fn mods_tab_installs_a_fabric_mod_into_mods() {
-    let _guard = serial();
-    let _scratch = scratch();
-    let jar = catalog_jar("mods-tab-fabric");
-    let (port, requests, server) =
-        catalog_http(jar.clone(), jar.clone(), 3, CatalogMock::fabric_mod());
-    let dir = server_dir("mods-tab-fabric");
-    let mut cfg = server_config("mods-tab-fabric", "Mods Fabric", &dir);
-    cfg.software = "Fabric".to_string();
-    let mut app = make_app(&egui::Context::default(), vec![cfg]);
-    app.catalog_base = format!("http://127.0.0.1:{port}");
-    let mut harness = harness(app);
-
-    harness.get_by_label("Mods & Plugins").click();
-    harness.run_steps(2);
-    replace_text(&mut harness, "Modrinth search", "test");
-    harness.get_by_label("Search Modrinth").click();
-    harness.run_steps(2);
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness.query_by_label("Select Test Mod").is_some()
-    });
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness.query_by_label("1.0.0").is_some()
-    });
-    assert!(harness.query_by_label("Choose Client Only Mod").is_none());
-    harness.get_by_label("Select Test Mod").click();
-    harness.run_steps(2);
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness
-            .query_by_label("Install TestMod-1.0.0.jar")
-            .is_some()
-    });
-    harness.get_by_label("Install TestMod-1.0.0.jar").click();
-    harness.run_steps(2);
-    wait_for_jobs(&mut harness, 5000);
-
-    assert_eq!(fs::read(dir.join("mods/TestMod-1.0.0.jar")).unwrap(), jar);
-    assert!(
-        harness.state().toasts.iter().any(|toast| toast
-            .text
-            .contains("Installed Test Mod from Modrinth into mods.")),
-        "a Fabric install from the new tab must use the mods folder"
-    );
-    assert!(requests.lock().unwrap()[0].contains("project_type%3Amod"));
-    server.join().unwrap();
-}
-
-#[test]
-fn mods_tab_rejects_a_non_jar_download() {
-    let _guard = serial();
-    let _scratch = scratch();
-    let bad = b"this is not a jar".to_vec();
-    let (port, requests, server) = catalog_http(bad.clone(), bad, 3, CatalogMock::plugin());
-    let dir = server_dir("mods-tab-bad-jar");
-    let mut cfg = server_config("mods-tab-bad-jar", "Mods Bad Jar", &dir);
-    cfg.software = "Paper".to_string();
-    let mut app = make_app(&egui::Context::default(), vec![cfg]);
-    app.catalog_base = format!("http://127.0.0.1:{port}");
-    let mut harness = harness(app);
-
-    harness.get_by_label("Mods & Plugins").click();
-    harness.run_steps(2);
-    replace_text(&mut harness, "Modrinth search", "test");
-    harness.get_by_label("Search Modrinth").click();
-    harness.run_steps(2);
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness.query_by_label("Select Test Plugin").is_some()
-    });
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness.query_by_label("1.0.0").is_some()
-    });
-    harness.get_by_label("Select Test Plugin").click();
-    harness.run_steps(2);
-    wait_until(&mut harness, Duration::from_secs(5), |harness| {
-        harness
-            .query_by_label("Install TestPlugin-1.0.0.jar")
-            .is_some()
-    });
-    harness.get_by_label("Install TestPlugin-1.0.0.jar").click();
-    harness.run_steps(2);
-    wait_for_jobs(&mut harness, 5000);
-    assert!(
-        !dir.join("plugins/TestPlugin-1.0.0.jar").exists(),
-        "non-JAR bytes must never become a plugin file"
-    );
-    assert!(
-        harness
-            .state()
-            .toasts
-            .iter()
-            .any(|toast| toast.text.contains("did not return a valid plugin/mod JAR")),
-        "the new tab must explain the invalid archive"
-    );
-    assert_eq!(
-        requests.lock().unwrap().len(),
-        3,
-        "no retry or second download"
-    );
-    server.join().unwrap();
+    let expected = crafthost::content_install::sha1_file(&dir.join("resourcepacks/Pack.zip"))
+        .expect("real hash");
+    assert_eq!(props.get("resource-pack-sha1"), Some(expected.as_str()));
+    assert!(props.get_bool("require-resource-pack", false));
 }
 
 #[test]
@@ -19184,6 +18381,11 @@ fn startup_windows_show_once_for_a_fresh_install_and_survive_restart() {
 
     let saved = AppConfig::load();
     assert_eq!(saved.accepted_terms_version, crafthost::version::VERSION);
+    assert_eq!(saved.accepted_terms_hash, crafthost::legal::terms_hash());
+    assert_eq!(
+        saved.accepted_privacy_hash,
+        crafthost::legal::privacy_hash()
+    );
     assert_eq!(saved.seen_whats_new_version, crafthost::version::VERSION);
     server.join().unwrap();
     drop(first_harness);
@@ -19196,6 +18398,25 @@ fn startup_windows_show_once_for_a_fresh_install_and_survive_restart() {
     assert!(second_harness.query_by_label("Accept").is_none());
     assert!(second_harness.query_by_label(&whats_new_label()).is_none());
     second_harness.get_by_label("Crafthost settings");
+}
+
+#[test]
+fn terms_return_when_the_accepted_text_hash_changes() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+    let mut cfg = startup_config(crafthost::version::VERSION, crafthost::version::VERSION);
+    cfg.accepted_terms_hash = "old-terms-text".to_string();
+    cfg.accepted_privacy_hash = crafthost::legal::privacy_hash();
+    let app = startup_app(&ctx, cfg);
+    assert!(
+        app.startup.terms_open,
+        "a changed Terms text must show the window again"
+    );
+    assert!(
+        !app.startup.whats_new_open,
+        "What's new stays once per version"
+    );
 }
 
 #[test]

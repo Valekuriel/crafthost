@@ -1,41 +1,60 @@
-//! The per-server "Mods & Plugins" tab.
+//! The per-server Modrinth browse tab.
 //!
-//! Search, one chosen file and its required dependencies all use the existing
-//! Modrinth catalog and the existing guarded install job. Nothing here writes
-//! into the server folder itself.
+//! The left column chooses a content type from the server software. The middle
+//! is a dense result grid with a debounced text search, sorting and endless
+//! scrolling. The right column is filled only from Modrinth's live tag lists.
+//! Selecting a result opens its real version list and the nearest-build choice.
 
 use std::path::Path;
 use std::time::Duration;
 
-use egui::{Align2, RichText};
+use egui::{Align, Color32, Layout, RichText, Sense, Stroke};
 
-use crate::app::{App, Async, CatalogUi};
-use crate::catalog::{self, CatalogMode};
-use crate::files::{self, InstallDestination};
+use crate::app::{App, Async, BrowseDetail, BrowseUi, ContentInstallPlan, ServePack, Tab};
+use crate::content_install::{self, InstallContentKind, InstallRecord};
+use crate::content_source::{
+    self, ContentKind, ProjectHit, SearchRequest, Sort, VersionChoice, VersionRelation,
+};
+use crate::files::InstallDestination;
 use crate::icons::IconCache;
-use crate::join;
-use crate::minecraft::human_bytes;
-use crate::mods::{self, InstalledFile, LoadFilter, Provider};
+use crate::minecraft::{human_bytes, Properties};
+use crate::mods::{self, InstalledFile};
 use crate::runtime::Status;
 use crate::theme;
 
-const CHANGE_RUNNING: &str = "Stop the server before changing plugins or mods.";
-const CHANGE_BUSY: &str = "Wait for the background job to finish before changing files.";
-const RESTART_WARNING: &str = "The server must restart before this mod loads.";
+const PAGE_SIZE: usize = 20;
+const DEBOUNCE_SECONDS: f64 = 0.35;
 
-enum ModsAction {
-    SetProvider(Provider),
-    Search,
-    Select(catalog::Project),
-    ClearSelection,
-    Install { overwrite: bool },
-    Toggle { file: InstalledFile, enabled: bool },
-    ConfirmEnable,
-    CancelEnable,
-    AskDelete(InstalledFile),
-    ConfirmDelete,
-    CancelDelete,
-    OpenKeyPage,
+enum Action {
+    SelectKind(ContentKind),
+    ShowInstalled(bool),
+    OpenDetail(ProjectHit),
+    Back,
+    Settings,
+    Install {
+        project: ProjectHit,
+        choice: Box<VersionChoice>,
+        kind: InstallContentKind,
+        overwrite: bool,
+    },
+    Toggle {
+        file: InstalledFile,
+        enabled: bool,
+    },
+    Serve(String),
+    SaveServe,
+    CancelServe,
+    RefreshInstalled,
+    RetryTags,
+}
+
+struct InstalledRow {
+    title: String,
+    file_name: String,
+    size: u64,
+    disabled: bool,
+    jar: bool,
+    record: Option<InstallRecord>,
 }
 
 impl App {
@@ -43,79 +62,147 @@ impl App {
         let Some(cfg) = self.cfg.find(id).cloned() else {
             return;
         };
-        let version = cfg.version.trim().to_string();
-        let status = self.live_status_of(id);
-        let busy = self.job_in_flight(id);
-        let base = self.catalog_base.clone();
-        let key = self.cfg.curseforge_api_key.clone();
-        let root = cfg.dir.clone();
-        let mut cat =
-            std::mem::take(&mut self.server_ui.entry(id.to_string()).or_default().catalog);
-
-        if version.is_empty() || CatalogMode::for_software(&cfg.software).is_none() {
-            explain_unavailable(ui, &cfg.software, &version);
-            self.server_ui.entry(id.to_string()).or_default().catalog = cat;
+        let available = ContentKind::available_for(&cfg.software);
+        if available.is_empty() {
+            unavailable(ui, &cfg.software, &cfg.version);
             return;
         }
-        let mode = CatalogMode::for_software(&cfg.software).expect("checked above");
-        let destination = mode.destination();
-        cat.reset_for(mode, &version);
-
-        poll_search(&mut cat, &base);
-        launch_pending_search(&mut cat, &base);
-        let row_activity = poll_row_requests(&mut cat);
-        poll_candidate(&mut cat);
-        poll_dependencies(&mut cat);
-        ensure_candidate(&mut cat, mode, &version, &base);
-        ensure_dependencies(&mut cat, &base);
-        if !cat.installed_scanned {
-            refresh_installed(&mut cat, &root, destination);
+        let now = self.now;
+        let mut cat =
+            std::mem::take(&mut self.server_ui.entry(id.to_string()).or_default().catalog);
+        cat.browse.prepare(id, &cfg.software, &cfg.version, now);
+        if !available.contains(&cat.browse.kind) {
+            cat.browse.kind = available[0];
+            cat.browse.loader = cat.browse.kind.default_loader(&cfg.software);
+            cat.browse.dirty = true;
         }
-        if cat.search.running()
-            || !cat.row_requests.is_empty()
-            || row_activity
-            || cat.versions.running()
-            || cat.dependencies_request.running()
+        let base = self.catalog_base.clone();
+        ensure_tags(&mut cat.browse, &base);
+        poll_tags(&mut cat.browse);
+        poll_page(&mut cat.browse);
+        poll_detail(&mut cat.browse);
+        if !cat.browse.records_loaded {
+            let path = content_install::metadata_path(&crate::model::data_dir(), id);
+            cat.browse.records = content_install::load_records(&path);
+            cat.browse.records_error = None;
+            cat.browse.records_loaded = true;
+        }
+        ensure_search(&mut cat.browse, &base, &cfg.version, now);
+        if cat.browse.dirty {
+            let delay = (cat.browse.debounce_until - now).max(0.0);
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64(delay.min(0.35)));
+        }
+        if cat.browse.page.running()
+            || cat.browse.tags.running()
+            || cat
+                .browse
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.versions.running())
         {
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            ui.ctx().request_repaint_after(Duration::from_millis(80));
         }
 
+        let world = Properties::load(&cfg.dir).level_name();
+        let status = self.live_status_of(id);
+        let busy = self.job_in_flight(id);
         let mut actions = Vec::new();
-        let icons = &mut self.icons;
-        render(
+        let at_end = render(
             ui,
-            &mut cat,
-            icons,
-            mode,
-            &version,
-            destination,
-            &root,
+            &mut cat.browse,
+            &mut self.icons,
+            &available,
+            &cfg.software,
+            &cfg.version,
+            &cfg.dir,
+            &world,
             status,
             busy,
-            &key,
             &mut actions,
         );
-
         for action in actions {
             match action {
-                ModsAction::SetProvider(provider) => cat.set_provider(provider),
-                ModsAction::Search => start_search(&mut cat, mode, &version, &base),
-                ModsAction::Select(project) => {
-                    start_candidate(&mut cat, mode, &version, &base, project)
+                Action::SelectKind(kind) => {
+                    cat.browse.kind = kind;
+                    cat.browse.loader = kind.default_loader(&cfg.software);
+                    cat.browse.category = None;
+                    cat.browse.game_version = None;
+                    cat.browse.detail = None;
+                    cat.browse.show_installed = false;
+                    cat.browse.dirty = true;
+                    cat.browse.debounce_until = self.now;
                 }
-                ModsAction::ClearSelection => clear_selection(&mut cat),
-                ModsAction::Install { overwrite } => {
-                    if let Some(request) = install_request(&cat, destination, overwrite) {
-                        self.handle_catalog_install(id, request);
-                        cat.installed_scanned = false;
-                    }
+                Action::ShowInstalled(show) => {
+                    cat.browse.show_installed = show;
+                    cat.browse.detail = None;
                 }
-                ModsAction::Toggle { file, enabled } => {
-                    if enabled && status.is_active() {
-                        cat.pending_enable = Some(file.name);
-                        ui.ctx().request_repaint();
-                    } else if guard_change(self, ui, status, busy) {
-                        match mods::set_enabled(&root, destination, &file, enabled) {
+                Action::OpenDetail(project) => {
+                    let detail = BrowseDetail {
+                        project,
+                        versions: Async::new(),
+                        versions_data: Vec::new(),
+                        error: None,
+                        loaded: false,
+                    };
+                    let slug = detail.project.slug.clone();
+                    let base = base.clone();
+                    detail.versions.spawn(move || {
+                        content_source::project_versions(&base, &slug)
+                            .map_err(|error| format!("{error:#}"))
+                    });
+                    cat.browse.detail = Some(detail);
+                    cat.browse.show_installed = false;
+                }
+                Action::Back => cat.browse.detail = None,
+                Action::Settings => {
+                    self.tab = Tab::Settings;
+                    cat.browse.detail = None;
+                }
+                Action::Install {
+                    project,
+                    choice,
+                    kind,
+                    overwrite,
+                } => {
+                    let choice = *choice;
+                    let record = InstallRecord {
+                        project_id: project.project_id.clone(),
+                        slug: project.slug.clone(),
+                        title: project.title.clone(),
+                        version_id: choice.version.id.clone(),
+                        version_number: choice.version.version_number.clone(),
+                        game_version: choice.game_version.clone(),
+                        loader: choice.version.loaders.join("/"),
+                        kind,
+                        file_name: choice.file.filename.clone(),
+                        installed_at_unix: content_install::now_unix(),
+                    };
+                    let plan = ContentInstallPlan {
+                        url: choice.file.url.clone(),
+                        kind,
+                        world: world.clone(),
+                        overwrite,
+                        record,
+                    };
+                    self.start_content_install(id, plan);
+                    cat.browse.records_loaded = false;
+                }
+                Action::Toggle { file, enabled } => {
+                    if status.is_active() {
+                        self.toast("Stop the server before changing content files.", true);
+                    } else if busy {
+                        self.toast(
+                            "Wait for the background job to finish before changing files.",
+                            true,
+                        );
+                    } else {
+                        let destination = if cat.browse.kind == ContentKind::Mods {
+                            InstallDestination::Mods
+                        } else {
+                            InstallDestination::Plugins
+                        };
+                        match mods::set_enabled(&cfg.dir, destination, &file, enabled) {
                             Ok(()) => self.toast(
                                 format!(
                                     "{} {}.",
@@ -126,490 +213,256 @@ impl App {
                             ),
                             Err(error) => self.toast(error, true),
                         }
-                        refresh_installed(&mut cat, &root, destination);
+                        cat.browse.records_loaded = false;
                     }
                 }
-                ModsAction::ConfirmEnable => {
-                    let file = cat
-                        .pending_enable
-                        .as_deref()
-                        .and_then(|name| cat.installed.iter().find(|file| file.name == name))
-                        .cloned();
-                    cat.pending_enable = None;
-                    if let Some(file) = file {
-                        if busy {
-                            self.toast(CHANGE_BUSY, true);
-                            ui.ctx().request_repaint();
-                        } else {
-                            match mods::set_enabled(&root, destination, &file, true) {
-                                Ok(()) => {
-                                    self.toast(format!("Enabled {}.", file.display_name()), false)
+                Action::Serve(file_name) => {
+                    let path = cfg.dir.join("resourcepacks").join(&file_name);
+                    let sha1 = content_install::sha1_file(&path).unwrap_or_else(|error| error);
+                    cat.browse.serve = Some(ServePack {
+                        file_name,
+                        url: String::new(),
+                        require: false,
+                        sha1,
+                        error: None,
+                    });
+                }
+                Action::CancelServe => cat.browse.serve = None,
+                Action::SaveServe => {
+                    if let Some(serve) = cat.browse.serve.clone() {
+                        match content_install::validate_public_url(&serve.url) {
+                            Ok(url) => {
+                                let path = cfg.dir.join("resourcepacks").join(&serve.file_name);
+                                match content_install::sha1_file(&path) {
+                                    Ok(sha1) => {
+                                        let mut props = Properties::load(&cfg.dir);
+                                        props.set("resource-pack", url);
+                                        props.set("resource-pack-sha1", sha1);
+                                        props.set_bool("require-resource-pack", serve.require);
+                                        match self.save_server_properties(id, &props) {
+                                            Ok(()) => {
+                                                cat.browse.serve = None;
+                                                self.toast(
+                                                    format!(
+                                                        "Serving {} to players. Restart the server to apply it.",
+                                                        serve.file_name
+                                                    ),
+                                                    false,
+                                                );
+                                            }
+                                            Err(error) => {
+                                                if let Some(open) = cat.browse.serve.as_mut() {
+                                                    open.error = Some(error);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(error) => {
+                                        if let Some(open) = cat.browse.serve.as_mut() {
+                                            open.error = Some(error);
+                                        }
+                                    }
                                 }
-                                Err(error) => self.toast(error, true),
                             }
-                            refresh_installed(&mut cat, &root, destination);
+                            Err(error) => {
+                                if let Some(open) = cat.browse.serve.as_mut() {
+                                    open.error = Some(error);
+                                }
+                            }
                         }
                     }
                 }
-                ModsAction::CancelEnable => cat.pending_enable = None,
-                ModsAction::AskDelete(file) => cat.pending_delete = Some(file.name),
-                ModsAction::CancelDelete => cat.pending_delete = None,
-                ModsAction::ConfirmDelete => {
-                    if guard_change(self, ui, status, busy) {
-                        if let Some(file) = cat
-                            .pending_delete
-                            .as_deref()
-                            .and_then(|name| cat.installed.iter().find(|file| file.name == name))
-                        {
-                            match mods::delete(&root, destination, file) {
-                                Ok(()) => {
-                                    self.toast(format!("Deleted {}.", file.display_name()), false)
-                                }
-                                Err(error) => self.toast(error, true),
-                            }
-                        }
-                        cat.pending_delete = None;
-                        refresh_installed(&mut cat, &root, destination);
-                    }
-                }
-                ModsAction::OpenKeyPage => {
-                    if let Err(error) = join::open_url(Provider::CurseForge.key_url()) {
-                        self.toast(error, true);
-                    }
+                Action::RefreshInstalled => cat.browse.records_loaded = false,
+                Action::RetryTags => {
+                    cat.browse.tags_key = None;
+                    cat.browse.tags = Async::new();
+                    cat.browse.tags_error = None;
                 }
             }
+        }
+        if at_end
+            && !cat.browse.dirty
+            && !cat.browse.page.running()
+            && cat.browse.error.is_none()
+            && cat.browse.next_offset < cat.browse.total as usize
+        {
+            let offset = cat.browse.next_offset;
+            begin_search(&mut cat.browse, &base, offset);
         }
         self.server_ui.entry(id.to_string()).or_default().catalog = cat;
     }
 }
 
-fn guard_change(app: &mut App, ui: &egui::Ui, status: Status, busy: bool) -> bool {
-    if status.is_active() {
-        app.toast(CHANGE_RUNNING, true);
-        ui.ctx().request_repaint();
-        return false;
-    }
-    if busy {
-        app.toast(CHANGE_BUSY, true);
-        ui.ctx().request_repaint();
-        return false;
-    }
-    true
-}
-
-fn explain_unavailable(ui: &mut egui::Ui, software: &str, version: &str) {
-    ui.label(RichText::new("Mods & Plugins").size(15.0).strong());
-    ui.add_space(4.0);
-    theme::card().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        if version.is_empty() {
-            ui.label(
-                RichText::new(
-                    "Set this server's Minecraft version in Settings before browsing plugins or mods. Crafthost will not offer a file that may not load.",
-                )
-                .size(12.0)
-                .color(theme::TEXT),
-            );
+fn unavailable(ui: &mut egui::Ui, software: &str, version: &str) {
+    ui.label(RichText::new("Browse content").size(16.0).strong());
+    ui.add_space(5.0);
+    ui.label(
+        RichText::new(if version.trim().is_empty() {
+            "Set this server's Minecraft version in Settings before browsing content.".to_string()
         } else {
-            ui.label(
-                RichText::new(format!(
-                    "Crafthost manages plugins for Paper, Purpur, Pufferfish, Leaf and Spigot, and mods for Fabric, Quilt, Forge and NeoForge. This server is {software}. Folia needs Folia-only plugins and is not managed here yet."
-                ))
-                .size(12.0)
-                .color(theme::TEXT),
-            );
+            format!(
+                "Crafthost browses server content for Paper, Spigot, Bukkit, Purpur, Pufferfish, Leaf, Fabric, Forge, NeoForge and Quilt. This server is {software}."
+            )
+        })
+        .size(12.0)
+        .color(theme::TEXT),
+    );
+}
+
+fn ensure_tags(browse: &mut BrowseUi, base: &str) {
+    if browse.tags_key.as_deref() == Some(base) || browse.tags.running() {
+        return;
+    }
+    browse.tags_key = Some(base.to_string());
+    let base = base.to_string();
+    browse
+        .tags
+        .spawn(move || content_source::load_tags(&base).map_err(|error| format!("{error:#}")));
+}
+
+fn poll_tags(browse: &mut BrowseUi) {
+    let Some(result) = browse.tags.take() else {
+        return;
+    };
+    match result {
+        Ok(tags) => {
+            browse.tags_data = Some(tags);
+            browse.tags_error = None;
         }
+        Err(error) => {
+            browse.tags_error = Some(error);
+        }
+    }
+}
+
+fn current_request(browse: &BrowseUi, offset: usize) -> SearchRequest {
+    SearchRequest {
+        kind: browse.kind,
+        query: browse.query.clone(),
+        game_version: browse.game_version.clone(),
+        loader: browse.loader.clone(),
+        category: browse.category.clone(),
+        sort: browse.sort,
+        offset,
+        limit: PAGE_SIZE,
+    }
+}
+
+fn request_is_current(browse: &BrowseUi, request: &SearchRequest) -> bool {
+    request.kind == browse.kind
+        && request.query == browse.query
+        && request.game_version == browse.game_version
+        && request.loader == browse.loader
+        && request.category == browse.category
+        && request.sort == browse.sort
+}
+
+fn ensure_search(browse: &mut BrowseUi, base: &str, _server_version: &str, now: f64) {
+    if !browse.dirty || browse.page.running() || browse.show_installed {
+        return;
+    }
+    if now < browse.debounce_until {
+        return;
+    }
+    begin_search(browse, base, 0);
+}
+
+fn begin_search(browse: &mut BrowseUi, base: &str, offset: usize) {
+    let request = current_request(browse, offset);
+    if offset == 0 {
+        browse.results.clear();
+        browse.total = 0;
+    }
+    browse.error = None;
+    browse.page_request = Some(request.clone());
+    browse.dirty = false;
+    let base = base.to_string();
+    browse.page.spawn(move || {
+        content_source::search(&base, &request).map_err(|error| format!("{error:#}"))
     });
 }
 
-fn search_key(mode: CatalogMode, version: &str, query: &str) -> String {
-    format!(
-        "{}|{}|{}",
-        mode.loader_label(),
-        version,
-        query.trim().to_ascii_lowercase()
-    )
-}
-
-fn candidate_key(mode: CatalogMode, version: &str, slug: &str) -> (CatalogMode, String, String) {
-    (mode, version.to_string(), slug.to_string())
-}
-
-fn row_key(mode: CatalogMode, version: &str, slug: &str) -> String {
-    format!("{}|{}|{}", mode.loader_label(), version, slug)
-}
-
-/// Throws away a response that belongs to an older query. The owner may have
-/// pressed Enter for a newer query while this one was still in flight.
-fn poll_search(cat: &mut CatalogUi, base: &str) {
-    let Some(result) = cat.search.take() else {
+fn poll_page(browse: &mut BrowseUi) {
+    let Some(result) = browse.page.take() else {
         return;
     };
-    let Some((mode, version, query)) = cat.search_for.take() else {
+    let Some(request) = browse.page_request.take() else {
         return;
     };
-    if cat.search_pending.is_some() || query != cat.query.trim() {
+    if !request_is_current(browse, &request) {
+        browse.dirty = true;
         return;
     }
     match result {
-        Ok(projects) => {
-            if cat.search_cache.len() > 40 {
-                cat.search_cache.clear();
-            }
-            cat.search_cache
-                .insert(search_key(mode, &version, &query), projects.clone());
-            cat.results = projects;
-            cat.error = None;
-            cat.searched = true;
-            let projects = cat.results.clone();
-            start_row_lookup(cat, base, mode, &version, &projects);
-        }
-        Err(error) => {
-            cat.results.clear();
-            cat.error = Some(error);
-            cat.searched = true;
-        }
-    }
-}
-
-/// Starts the newest pending query, but only when no older request is still in
-/// flight. A cached query is shown without a request.
-fn launch_pending_search(cat: &mut CatalogUi, base: &str) {
-    if cat.search.running() {
-        return;
-    }
-    let Some((mode, version, query)) = cat.search_pending.take() else {
-        return;
-    };
-    if let Some(cached) = cat.search_cache.get(&search_key(mode, &version, &query)) {
-        cat.results = cached.clone();
-        cat.error = None;
-        cat.searched = true;
-        cat.search_for = None;
-        let projects = cat.results.clone();
-        start_row_lookup(cat, base, mode, &version, &projects);
-        return;
-    }
-    cat.search_for = Some((mode, version.clone(), query.clone()));
-    let base = base.to_string();
-    cat.search.spawn(move || {
-        catalog::search(&base, &query, mode, &version).map_err(|error| format!("{error:#}"))
-    });
-}
-
-/// Starts one request per search row that has no known file yet. Each row
-/// finishes on its own, so a slow project cannot hide the versions of the
-/// other rows. Results are cached by mode/version/slug, so a late response
-/// can only fill the row it actually belongs to.
-fn start_row_lookup(
-    cat: &mut CatalogUi,
-    base: &str,
-    mode: CatalogMode,
-    version: &str,
-    projects: &[catalog::Project],
-) {
-    for project in projects {
-        let key = row_key(mode, version, &project.slug);
-        // A known file is reused. A previous failure is retried on a new search.
-        if matches!(cat.row_cache.get(&key), Some(Ok(_))) {
-            continue;
-        }
-        if cat.row_requests.contains_key(&key) {
-            continue;
-        }
-        let base = base.to_string();
-        let game_version = version.to_string();
-        let project = project.clone();
-        let request = Async::new();
-        request.spawn(move || {
-            let result = catalog::latest_candidate(&base, &project, mode, &game_version)
-                .map_err(|error| format!("{error:#}"));
-            Ok(catalog::RowCandidate {
-                mode,
-                game_version,
-                slug: project.slug,
-                result,
-            })
-        });
-        cat.row_requests.insert(key, request);
-    }
-}
-
-/// Applies every finished row request. Returns true when this frame changed
-/// something, so the UI asks for another frame after the last thread finishes.
-fn poll_row_requests(cat: &mut CatalogUi) -> bool {
-    let finished: Vec<(String, Result<catalog::RowCandidate, String>)> = cat
-        .row_requests
-        .iter()
-        .filter_map(|(key, request)| request.take().map(|result| (key.clone(), result)))
-        .collect();
-    if finished.is_empty() {
-        return false;
-    }
-    for (key, result) in finished {
-        cat.row_requests.remove(&key);
-        match result {
-            Ok(row) => apply_row(cat, row),
-            Err(error) => {
-                if cat.row_cache.len() > 240 {
-                    cat.row_cache.clear();
-                }
-                cat.row_cache.insert(key.clone(), Err(error.clone()));
-                let selected_key = cat.selected.as_ref().map(|project| {
-                    row_key(
-                        cat.mode.unwrap_or(CatalogMode::Plugins),
-                        &cat.version,
-                        &project.slug,
-                    )
-                });
-                if selected_key.as_deref() == Some(key.as_str()) && cat.candidate.is_none() {
-                    cat.version_error = Some(error);
+        Ok(page) => {
+            if request.offset == 0 {
+                browse.results = page.hits;
+            } else {
+                let mut seen: std::collections::HashSet<String> = browse
+                    .results
+                    .iter()
+                    .map(|hit| hit.project_id.clone())
+                    .collect();
+                for hit in page.hits {
+                    if seen.insert(hit.project_id.clone()) {
+                        browse.results.push(hit);
+                    }
                 }
             }
+            browse.total = page.total_hits;
+            browse.next_offset = request.offset.saturating_add(request.limit);
+            browse.searched = true;
+            browse.error = None;
         }
-    }
-    true
-}
-
-fn apply_row(cat: &mut CatalogUi, row: catalog::RowCandidate) {
-    if cat.row_cache.len() > 240 {
-        cat.row_cache.clear();
-    }
-    let key = row_key(row.mode, &row.game_version, &row.slug);
-    cat.row_cache.insert(key, row.result.clone());
-    let selected = cat
-        .selected
-        .as_ref()
-        .is_some_and(|project| project.slug == row.slug);
-    let same_server = cat.mode == Some(row.mode) && cat.version == row.game_version;
-    if selected && same_server && cat.candidate.is_none() {
-        match row.result {
-            Ok(candidate) => {
-                cat.candidate = Some(candidate);
-                cat.version_error = None;
+        Err(error) => {
+            if request.offset == 0 {
+                browse.results.clear();
             }
-            Err(error) => cat.version_error = Some(error),
+            browse.error = Some(error);
+            browse.searched = true;
         }
     }
 }
 
-fn poll_candidate(cat: &mut CatalogUi) {
-    let Some(result) = cat.versions.take() else {
+fn poll_detail(browse: &mut BrowseUi) {
+    let Some(detail) = browse.detail.as_mut() else {
         return;
     };
-    let expected = cat.selected.as_ref().map(|project| {
-        candidate_key(
-            cat.mode.unwrap_or(CatalogMode::Plugins),
-            &cat.version,
-            &project.slug,
-        )
-    });
-    let Some(requested) = cat.candidate_for.take() else {
+    let Some(result) = detail.versions.take() else {
         return;
     };
-    if Some(requested.clone()) != expected {
-        return;
-    }
     match result {
-        Ok(candidate) if requested.2 == candidate.slug => {
-            cat.candidate = Some(candidate);
-            cat.version_error = None;
-        }
-        Ok(_) => {}
-        Err(error) => {
-            cat.candidate = None;
-            cat.version_error = Some(error);
-        }
-    }
-}
-
-/// Keeps trying until the selected file's required dependencies are known.
-/// A selection can change while an older lookup is still running; the older
-/// result is thrown away and this starts the lookup for the new file.
-fn ensure_dependencies(cat: &mut CatalogUi, base: &str) {
-    let Some(candidate) = &cat.candidate else {
-        return;
-    };
-    let mode = cat.mode.unwrap_or(CatalogMode::Plugins);
-    let key = candidate_key(mode, &cat.version, &candidate.slug);
-    if cat.dependencies_loaded_for.as_ref() == Some(&key) || cat.dependencies_request.running() {
-        return;
-    }
-    if cat.dependencies_for.as_ref() == Some(&key) {
-        // Our current lookup already ended without a usable result.
-        return;
-    }
-    let base = base.to_string();
-    let candidate = candidate.clone();
-    let version = cat.version.clone();
-    cat.dependencies.clear();
-    cat.dependencies_error = None;
-    cat.dependencies_for = Some(key);
-    cat.dependencies_request
-        .spawn(move || Ok(catalog::resolve_required(&base, &candidate, mode, &version)));
-}
-
-fn poll_dependencies(cat: &mut CatalogUi) {
-    let Some(result) = cat.dependencies_request.take() else {
-        return;
-    };
-    let Some(requested) = cat.dependencies_for.take() else {
-        return;
-    };
-    let Some(selected) = &cat.selected else {
-        return;
-    };
-    if requested.1 != cat.version || requested.2 != selected.slug {
-        return;
-    }
-    match result {
-        Ok(dependencies) => {
-            cat.dependencies = dependencies;
-            cat.dependencies_error = None;
-            cat.dependencies_loaded_for = Some(requested);
+        Ok(versions) => {
+            detail.versions_data = versions;
+            detail.loaded = true;
+            detail.error = None;
         }
         Err(error) => {
-            cat.dependencies.clear();
-            cat.dependencies_error = Some(error);
-            cat.dependencies_for = Some(requested);
+            detail.error = Some(error);
+            detail.loaded = true;
         }
     }
-}
-
-fn start_search(cat: &mut CatalogUi, mode: CatalogMode, version: &str, base: &str) {
-    let query = cat.query.trim().to_string();
-    if query.is_empty() {
-        cat.results.clear();
-        cat.error = None;
-        cat.searched = false;
-        cat.search_pending = None;
-        return;
-    }
-    let key = (mode, version.to_string(), query);
-    if cat.search_pending.as_ref() == Some(&key)
-        || (cat.search.running() && cat.search_for.as_ref() == Some(&key))
-    {
-        return;
-    }
-    // The old rows belong to the old query. Do not show them under the new
-    // query while its request is in flight.
-    cat.results.clear();
-    cat.error = None;
-    cat.searched = false;
-    // This key supersedes any older in-flight search. The older response is
-    // thrown away by poll_search, then this key starts.
-    cat.search_pending = Some(key);
-    launch_pending_search(cat, base);
-}
-
-fn start_candidate(
-    cat: &mut CatalogUi,
-    mode: CatalogMode,
-    version: &str,
-    base: &str,
-    project: catalog::Project,
-) {
-    clear_selection(cat);
-    cat.selected = Some(project.clone());
-    if let Some(cached) = cat
-        .row_cache
-        .get(&row_key(mode, version, &project.slug))
-        .cloned()
-    {
-        match cached {
-            Ok(candidate) => cat.candidate = Some(candidate),
-            Err(error) => cat.version_error = Some(error),
-        }
-        return;
-    }
-    ensure_candidate(cat, mode, version, base);
-}
-
-/// Starts the version lookup for the selected project when none is in flight.
-/// A second Select can arrive while an older lookup is running: that result is
-/// thrown away, and the next frame starts the lookup for the new project.
-fn ensure_candidate(cat: &mut CatalogUi, mode: CatalogMode, version: &str, base: &str) {
-    let Some(project) = cat.selected.clone() else {
-        return;
-    };
-    if cat.candidate.is_some()
-        || cat.version_error.is_some()
-        || cat.candidate_for.is_some()
-        || cat.versions.running()
-        || cat
-            .row_requests
-            .contains_key(&row_key(mode, version, &project.slug))
-    {
-        return;
-    }
-    cat.candidate_for = Some(candidate_key(mode, version, &project.slug));
-    let base = base.to_string();
-    let version = version.to_string();
-    cat.versions.spawn(move || {
-        catalog::latest_candidate(&base, &project, mode, &version)
-            .map_err(|error| format!("{error:#}"))
-    });
-}
-
-fn clear_selection(cat: &mut CatalogUi) {
-    cat.selected = None;
-    cat.candidate = None;
-    cat.version_error = None;
-    cat.candidate_for = None;
-    cat.dependencies.clear();
-    cat.dependencies_error = None;
-    cat.dependencies_for = None;
-    cat.dependencies_loaded_for = None;
-}
-
-fn refresh_installed(cat: &mut CatalogUi, root: &Path, destination: InstallDestination) {
-    match mods::scan(root, destination) {
-        Ok(files) => {
-            cat.installed = files;
-            cat.installed_error = None;
-        }
-        Err(error) => {
-            cat.installed.clear();
-            cat.installed_error = Some(error);
-        }
-    }
-    cat.installed_scanned = true;
-    cat.pending_delete = None;
-    cat.pending_enable = None;
-}
-
-fn install_request(
-    cat: &CatalogUi,
-    destination: InstallDestination,
-    overwrite: bool,
-) -> Option<catalog::InstallRequest> {
-    let candidate = cat.candidate.as_ref()?;
-    Some(
-        candidate
-            .request(destination, overwrite)
-            .with_required(&cat.dependencies),
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render(
     ui: &mut egui::Ui,
-    cat: &mut CatalogUi,
+    browse: &mut BrowseUi,
     icons: &mut IconCache,
-    mode: CatalogMode,
-    version: &str,
-    destination: InstallDestination,
+    available: &[ContentKind],
+    software: &str,
+    server_version: &str,
     root: &Path,
+    world: &str,
     status: Status,
     busy: bool,
-    curseforge_key: &str,
-    actions: &mut Vec<ModsAction>,
-) {
-    ui.label(RichText::new("Mods & Plugins").size(15.0).strong());
-    ui.horizontal_wrapped(|ui| {
-        theme::chip(ui, &format!("Minecraft {version}"), theme::MUTED);
-        theme::chip(ui, mode.loader_title(), theme::MUTED);
-        theme::chip(ui, destination.folder(), theme::MUTED);
+    actions: &mut Vec<Action>,
+) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Browse").size(17.0).strong());
+        theme::chip(ui, "Modrinth", theme::AMBER);
+        theme::chip(ui, &format!("Minecraft {server_version}"), theme::MUTED);
+        theme::chip(ui, loader_label(software), theme::MUTED);
         if status.is_active() {
             theme::chip(ui, "server running", theme::AMBER);
         }
@@ -617,651 +470,1014 @@ fn render(
             theme::chip(ui, "folder busy", theme::AMBER);
         }
     });
+    ui.add_space(2.0);
+    let body_height = (ui.available_height() - 8.0).max(180.0);
+    let mut at_end = false;
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(152.0, body_height),
+            Layout::top_down(Align::Min),
+            |ui| categories(ui, browse, available, actions),
+        );
+        ui.add(egui::Separator::default().vertical());
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width() - 198.0, body_height),
+            Layout::top_down(Align::Min),
+            |ui| {
+                at_end = middle(
+                    ui,
+                    browse,
+                    icons,
+                    server_version,
+                    root,
+                    world,
+                    status,
+                    busy,
+                    actions,
+                );
+            },
+        );
+        ui.add(egui::Separator::default().vertical());
+        ui.allocate_ui_with_layout(
+            egui::vec2(184.0, body_height),
+            Layout::top_down(Align::Min),
+            |ui| filters(ui, browse, actions),
+        );
+    });
+    at_end
+}
+
+fn categories(
+    ui: &mut egui::Ui,
+    browse: &mut BrowseUi,
+    available: &[ContentKind],
+    actions: &mut Vec<Action>,
+) {
+    ui.add_space(4.0);
+    ui.label(RichText::new("CATEGORIES").size(9.5).color(theme::MUTED));
+    ui.add_space(3.0);
+    for kind in available {
+        let active = browse.kind == *kind && !browse.show_installed;
+        let color = if active { theme::AMBER } else { theme::TEXT };
+        let response =
+            ui.selectable_label(active, RichText::new(kind.label()).size(12.0).color(color));
+        if active {
+            let rect = response.rect;
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(rect.left() - 7.0, rect.top() + 2.0),
+                    egui::vec2(2.0, rect.height() - 4.0),
+                ),
+                0.0,
+                theme::AMBER,
+            );
+        }
+        if response.clicked() {
+            actions.push(Action::SelectKind(*kind));
+        }
+    }
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(6.0);
+    let installed = browse.show_installed;
+    if ui
+        .selectable_label(
+            installed,
+            RichText::new("Installed").size(12.0).color(if installed {
+                theme::AMBER
+            } else {
+                theme::TEXT
+            }),
+        )
+        .clicked()
+    {
+        actions.push(Action::ShowInstalled(!installed));
+    }
+    ui.add_space(4.0);
+    if theme::ghost_button(ui, "Refresh folder").clicked() {
+        actions.push(Action::RefreshInstalled);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn middle(
+    ui: &mut egui::Ui,
+    browse: &mut BrowseUi,
+    icons: &mut IconCache,
+    server_version: &str,
+    root: &Path,
+    world: &str,
+    status: Status,
+    busy: bool,
+    actions: &mut Vec<Action>,
+) -> bool {
+    if browse.show_installed {
+        installed(ui, browse, root, world, status, busy, actions);
+        return false;
+    }
+    let field = theme::field(
+        ui,
+        "Search Modrinth",
+        "Search projects by name, author or what they do",
+        &mut browse.query,
+    );
+    if field.changed() {
+        browse.dirty = true;
+        browse.debounce_until = ui.input(|input| input.time) + DEBOUNCE_SECONDS;
+        browse.detail = None;
+    }
+    ui.add_space(2.0);
+    let mut sort = browse.sort;
+    ui.horizontal(|ui| {
+        let count = if browse.searched {
+            format!("{} results", browse.total)
+        } else if browse.page.running() {
+            "loading…".to_string()
+        } else {
+            "browse".to_string()
+        };
+        ui.label(RichText::new(count).size(11.0).color(theme::MUTED));
+        if browse.page.running() {
+            ui.spinner();
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            theme::combo_box(
+                ui,
+                egui::ComboBox::from_id_salt("browse-sort")
+                    .selected_text(sort.label())
+                    .width(120.0),
+                |ui| {
+                    for option in Sort::ALL {
+                        if ui
+                            .selectable_label(sort == option, option.label())
+                            .clicked()
+                        {
+                            sort = option;
+                        }
+                    }
+                },
+            );
+            ui.label(RichText::new("Sort").size(10.5).color(theme::MUTED));
+        });
+    });
+    if sort != browse.sort {
+        browse.sort = sort;
+        browse.dirty = true;
+        browse.debounce_until = 0.0;
+    }
+    if let Some(error) = &browse.error {
+        ui.label(RichText::new(error).size(11.0).color(theme::RED));
+    }
+    if browse.detail.is_some() {
+        detail(
+            ui,
+            browse,
+            root,
+            world,
+            server_version,
+            status,
+            busy,
+            actions,
+        );
+        return false;
+    }
+    if browse.results.is_empty() {
+        if !browse.page.running() && browse.error.is_none() {
+            ui.add_space(24.0);
+            ui.label(
+                RichText::new(if browse.searched {
+                    "No projects matched this search."
+                } else {
+                    "Type to browse Modrinth."
+                })
+                .size(12.0)
+                .color(theme::MUTED),
+            );
+        }
+        return false;
+    }
+    let width = ui.available_width();
+    let columns = ((width + 8.0) / 300.0).floor().clamp(1.0, 3.0) as usize;
+    let scroll_height = (ui.available_height() - 6.0).max(160.0);
+    let output = theme::scroll_area(
+        ui,
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .max_height(scroll_height),
+        |ui| {
+            let hits = browse.results.clone();
+            for row in hits.chunks(columns) {
+                ui.columns(columns, |cols| {
+                    for (index, hit) in row.iter().enumerate() {
+                        grid_card(
+                            &mut cols[index],
+                            browse,
+                            icons,
+                            hit,
+                            server_version,
+                            root,
+                            world,
+                            actions,
+                        );
+                    }
+                });
+                ui.add_space(2.0);
+            }
+        },
+    );
+    output.state.offset.y + output.inner_rect.height() >= output.content_size.y - 16.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grid_card(
+    ui: &mut egui::Ui,
+    browse: &BrowseUi,
+    icons: &mut IconCache,
+    hit: &ProjectHit,
+    server_version: &str,
+    root: &Path,
+    world: &str,
+    actions: &mut Vec<Action>,
+) {
+    let frame = egui::Frame::new()
+        .fill(theme::PANEL)
+        .stroke(Stroke::new(1.0_f32, theme::LINE.gamma_multiply(0.55)))
+        .inner_margin(egui::Margin::symmetric(9, 8));
+    let response = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            if !hit.icon_url.trim().is_empty() {
+                if let Some(texture) = icons.texture(ui.ctx(), &hit.icon_url) {
+                    ui.add(egui::Image::new(&texture).fit_to_exact_size(egui::vec2(42.0, 42.0)));
+                }
+            }
+            ui.vertical(|ui| {
+                let title = ui.add(
+                    egui::Button::new(RichText::new(&hit.title).size(12.5).strong()).frame(false),
+                );
+                if title.clicked() {
+                    actions.push(Action::OpenDetail(hit.clone()));
+                }
+                let author = if hit.author.trim().is_empty() {
+                    "unknown author"
+                } else {
+                    hit.author.as_str()
+                };
+                ui.label(
+                    RichText::new(format!("{author} · {} downloads", hit.downloads_label()))
+                        .size(10.0)
+                        .color(theme::MUTED),
+                );
+                if !hit.description.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(shorten(&hit.description, 150))
+                                .size(10.0)
+                                .color(theme::MUTED),
+                        )
+                        .truncate(),
+                    );
+                }
+                let (label, color) = hit_state(browse, hit, server_version, root, world);
+                ui.label(RichText::new(label).size(9.5).color(color));
+            });
+        });
+    });
+    let click = ui.interact(
+        response.response.rect,
+        ui.make_persistent_id(("browse-hit", &hit.slug)),
+        Sense::click(),
+    );
+    if click.clicked() {
+        actions.push(Action::OpenDetail(hit.clone()));
+    }
+    if click.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+}
+
+fn hit_state(
+    browse: &BrowseUi,
+    hit: &ProjectHit,
+    server_version: &str,
+    root: &Path,
+    world: &str,
+) -> (&'static str, Color32) {
+    let expected_kind = install_kind(browse.kind);
+    let record = browse
+        .records
+        .iter()
+        .find(|record| record.kind == expected_kind && record.slug.eq_ignore_ascii_case(&hit.slug));
+    if let Some(record) = record {
+        if record_file_exists(root, record, world) {
+            if !hit.latest_version.is_empty() && record.version_id != hit.latest_version {
+                return ("Update available", theme::AMBER);
+            }
+            return ("Installed", theme::ACCENT);
+        }
+    }
+    if !hit.versions.is_empty() && !hit.has_game_version(server_version) {
+        return ("Not for this server version", theme::AMBER);
+    }
+    ("Available", theme::MUTED)
+}
+
+fn record_file_exists(root: &Path, record: &InstallRecord, world: &str) -> bool {
+    record
+        .kind
+        .server_folder(root, world)
+        .ok()
+        .is_some_and(|folder| folder.join(&record.file_name).is_file())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detail(
+    ui: &mut egui::Ui,
+    browse: &mut BrowseUi,
+    root: &Path,
+    world: &str,
+    server_version: &str,
+    status: Status,
+    busy: bool,
+    actions: &mut Vec<Action>,
+) {
+    let kind = browse.kind;
+    let Some(detail) = browse.detail.as_mut() else {
+        return;
+    };
+    ui.horizontal(|ui| {
+        if theme::ghost_button(ui, "Back to results").clicked() {
+            actions.push(Action::Back);
+        }
+        ui.label(RichText::new(&detail.project.title).size(15.0).strong());
+    });
+    if let Some(error) = &detail.error {
+        ui.label(RichText::new(error).size(11.0).color(theme::RED));
+        return;
+    }
+    if !detail.loaded {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new("Reading live versions from Modrinth…").size(11.0));
+        });
+        return;
+    }
+    ui.label(
+        RichText::new(&detail.project.description)
+            .size(11.5)
+            .color(theme::TEXT),
+    );
+    if let Some(record) = browse.records.iter().find(|record| {
+        record.slug.eq_ignore_ascii_case(&detail.project.slug) && record.kind == install_kind(kind)
+    }) {
+        ui.label(
+            RichText::new(format!(
+                "Installed build {} for Minecraft {}.",
+                record.version_number, record.game_version
+            ))
+            .size(10.0)
+            .color(theme::ACCENT),
+        );
+    }
     ui.label(
         RichText::new(format!(
-            "Search {}s that match this server, then install the file Crafthost chooses. Only files for Minecraft {version} on {} are offered.",
-            mode.noun(),
-            mode.loader_title()
+            "by {} · {} downloads · {} versions",
+            if detail.project.author.is_empty() {
+                "unknown author"
+            } else {
+                &detail.project.author
+            },
+            detail.project.downloads_label(),
+            detail.versions_data.len()
         ))
         .size(10.5)
         .color(theme::MUTED),
     );
-    ui.add_space(4.0);
-
-    ui.horizontal(|ui| {
-        for provider in [Provider::Modrinth, Provider::CurseForge] {
-            let selected = cat.provider == provider;
-            if ui.selectable_label(selected, provider.label()).clicked() && !selected {
-                actions.push(ModsAction::SetProvider(provider));
-            }
-        }
-    });
-    ui.add_space(2.0);
-    if render_filter(ui, cat) {
-        cat.pending_enable = None;
-    }
-
-    if cat.provider == Provider::CurseForge {
-        render_curseforge(ui, curseforge_key, actions);
-    } else {
-        render_search(ui, cat, icons, mode, version, actions);
-        render_selection(ui, cat, destination, root, status, busy, actions);
-    }
-    render_installed(ui, cat, status, busy, actions);
-}
-
-/// The live text filter for both current catalog results and installed files.
-/// It starts no request; the Search Modrinth button still starts one.
-fn render_filter(ui: &mut egui::Ui, cat: &mut CatalogUi) -> bool {
-    let changed = theme::field(
-        ui,
-        "Filter mods",
-        "Filter by name, slug or author",
-        &mut cat.filter,
-    )
-    .changed();
-    ui.add_space(2.0);
-    changed
-}
-
-fn render_curseforge(ui: &mut egui::Ui, key: &str, actions: &mut Vec<ModsAction>) {
-    theme::card().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new("CurseForge needs your own API key").size(13.0).strong());
+    ui.add_space(5.0);
+    if !kind.server_installable() {
         ui.label(
             RichText::new(
-                "CurseForge does not allow an app to download its files with the app's own key. Each user must get a free key from their own CurseForge account. The key stays on this computer and is sent only to the CurseForge API.",
+                "This is client-side content. Crafthost can show it, but it does not install it into a server folder.",
             )
+            .size(11.0)
+            .color(theme::AMBER),
+        );
+        version_list(ui, &detail.versions_data);
+        return;
+    }
+    let loader = browse.loader.as_deref().unwrap_or("");
+    let nearest =
+        content_source::nearest_versions_for(kind, &detail.versions_data, loader, server_version);
+    let Some(choice) = nearest.chosen else {
+        ui.label(
+            RichText::new(format!(
+                "{} has no {} build for any Minecraft version. Change the filters or open the project on Modrinth.",
+                detail.project.title,
+                loader_label_for(loader)
+            ))
+            .size(11.0)
+            .color(theme::RED),
+        );
+        version_list(ui, &detail.versions_data);
+        return;
+    };
+    if choice.exact {
+        ui.label(
+            RichText::new(format!(
+                "Build {} is for Minecraft {} and {}.",
+                choice.version.version_number,
+                choice.game_version,
+                loader_label_for(loader)
+            ))
             .size(11.0)
             .color(theme::TEXT),
         );
-        ui.add_space(4.0);
-        if key.trim().is_empty() {
-            ui.label(
-                RichText::new("Add the key in Crafthost settings, in the CurseForge card.")
-                    .size(10.5)
-                    .color(theme::MUTED),
-            );
-            if theme::primary_button(ui, "Get a free key").clicked() {
-                actions.push(ModsAction::OpenKeyPage);
-            }
-        } else {
-            ui.label(
-                RichText::new(
-                    "A key is saved on this computer. CurseForge search and install are not available in this build yet; Modrinth is ready now.",
-                )
-                .size(10.5)
-                .color(theme::AMBER),
-            );
-            if theme::ghost_button(ui, "Open the CurseForge key page").clicked() {
-                actions.push(ModsAction::OpenKeyPage);
-            }
-        }
-    });
-}
-
-fn render_search(
-    ui: &mut egui::Ui,
-    cat: &mut CatalogUi,
-    icons: &mut IconCache,
-    mode: CatalogMode,
-    version: &str,
-    actions: &mut Vec<ModsAction>,
-) {
-    let field = theme::field(
-        ui,
-        "Modrinth search",
-        &format!("Search {} by name", mode.heading()),
-        &mut cat.query,
-    );
-    if field.changed() {
-        cat.results.clear();
-        cat.error = None;
-        cat.searched = false;
-        // A query typed after Enter was pressed replaces that pending search.
-        cat.search_pending = None;
-        clear_selection(cat);
-    }
-    ui.horizontal(|ui| {
-        if !cat.search.running() && theme::primary_button(ui, "Search Modrinth").clicked() {
-            actions.push(ModsAction::Search);
-        }
-        if (field.has_focus() || field.lost_focus())
-            && ui.input(|input| input.key_pressed(egui::Key::Enter))
-        {
-            // This also works while an older search is still in flight. The
-            // older response is discarded and this query starts next.
-            actions.push(ModsAction::Search);
-        }
-        ui.label(
-            RichText::new(
-                "Results are cached in memory. Only this server's version and loader are searched.",
-            )
-            .size(10.5)
-            .color(theme::MUTED),
-        );
-    });
-
-    if cat.search.running() {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(
-                RichText::new("Searching Modrinth…")
-                    .size(11.0)
-                    .color(theme::MUTED),
-            );
-        });
-    }
-    if let Some(error) = &cat.error {
-        ui.label(RichText::new(error).size(11.0).color(theme::RED));
-    }
-    let visible: Vec<&catalog::Project> = cat
-        .results
-        .iter()
-        .filter(|project| {
-            mods::matches_filter(
-                &cat.filter,
-                &project.title,
-                &project.slug,
-                &project.author,
-                LoadFilter::All,
-                true,
-            )
-        })
-        .collect();
-    if cat.searched && !cat.search.running() && cat.error.is_none() {
-        if cat.results.is_empty() {
-            ui.label(
-                RichText::new("No projects matched that search for this server.")
-                    .size(11.0)
-                    .color(theme::MUTED),
-            );
-        } else if visible.is_empty() {
-            ui.label(RichText::new("no matches").size(11.0).color(theme::MUTED));
-        }
-    }
-
-    for project in visible {
-        ui.add_space(3.0);
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let texture = icons.texture(ui.ctx(), &project.icon_url);
-                match texture {
-                    Some(texture) => {
-                        ui.add(
-                            egui::Image::new(&texture).fit_to_exact_size(egui::vec2(38.0, 38.0)),
-                        );
-                    }
-                    None => {
-                        let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
-                        ui.painter().rect_filled(rect, 8.0, theme::CARD_HOVER);
-                        let initial = project
-                            .title
-                            .chars()
-                            .next()
-                            .unwrap_or('?')
-                            .to_uppercase()
-                            .to_string();
-                        ui.painter().text(
-                            rect.center(),
-                            Align2::CENTER_CENTER,
-                            initial,
-                            egui::FontId::proportional(18.0),
-                            theme::ACCENT,
-                        );
-                    }
-                }
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(&project.title).size(13.0).strong());
-                    let author = if project.author.trim().is_empty() {
-                        "unknown author".to_string()
-                    } else {
-                        project.author.clone()
-                    };
-                    ui.label(
-                        RichText::new(format!(
-                            "{author} · {} downloads",
-                            project.downloads_label()
-                        ))
-                        .size(10.5)
-                        .color(theme::MUTED),
-                    );
-                    if !project.description.is_empty() {
-                        ui.label(
-                            RichText::new(&project.description)
-                                .size(10.5)
-                                .color(theme::MUTED),
-                        );
-                    }
-                    ui.horizontal(|ui| {
-                        theme::chip(ui, &format!("Minecraft {version}"), theme::MUTED);
-                        theme::chip(ui, mode.loader_title(), theme::MUTED);
-                        match cat.row_cache.get(&row_key(mode, version, &project.slug)) {
-                            Some(Ok(candidate)) => {
-                                theme::chip(ui, &candidate.version, theme::BLUE);
-                            }
-                            Some(Err(_)) => {
-                                theme::chip(ui, "file unavailable", theme::AMBER);
-                            }
-                            None => {
-                                ui.label(
-                                    RichText::new("file version…")
-                                        .size(10.0)
-                                        .color(theme::MUTED),
-                                );
-                            }
-                        }
-                    });
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::ghost_button(ui, &format!("Select {}", project.title)).clicked() {
-                        actions.push(ModsAction::Select(project.clone()));
-                    }
-                });
-            });
-        });
-    }
-}
-
-fn render_selection(
-    ui: &mut egui::Ui,
-    cat: &mut CatalogUi,
-    destination: InstallDestination,
-    root: &Path,
-    status: Status,
-    busy: bool,
-    actions: &mut Vec<ModsAction>,
-) {
-    let Some(selected) = cat.selected.clone() else {
-        return;
-    };
-    ui.add_space(6.0);
-    theme::card().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Selected: {}", selected.title)).size(13.0).strong());
-            if theme::ghost_button(ui, "Cancel selection").clicked() {
-                actions.push(ModsAction::ClearSelection);
-            }
-        });
-        let still_looking = (cat.versions.running()
-            || cat.selected.as_ref().is_some_and(|project| {
-                cat.row_requests.contains_key(&row_key(
-                    cat.mode.unwrap_or(CatalogMode::Plugins),
-                    &cat.version,
-                    &project.slug,
-                ))
-            }))
-            && cat.candidate.is_none()
-            && cat.version_error.is_none();
-        if still_looking {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(
-                    RichText::new("Finding a compatible file…")
-                        .size(11.0)
-                        .color(theme::MUTED),
-                );
-            });
-        }
-        if let Some(error) = &cat.version_error {
-            ui.label(RichText::new(error).size(11.0).color(theme::RED));
-        }
-        let Some(candidate) = cat.candidate.clone() else {
-            return;
-        };
+    } else {
         ui.label(
             RichText::new(format!(
-                "File: {} · version {} · {}",
-                candidate.file_name,
-                candidate.version,
-                human_bytes(candidate.size)
-            ))
-            .size(11.5)
-            .color(theme::TEXT),
-        );
-        ui.label(
-            RichText::new(format!(
-                "Installs into {}/ with the file name Modrinth gives.",
-                destination.folder()
-            ))
-            .size(10.5)
-            .color(theme::MUTED),
-        );
-
-        let key = candidate_key(
-            cat.mode.unwrap_or(CatalogMode::Plugins),
-            &cat.version,
-            &candidate.slug,
-        );
-        let deps_ready = cat.dependencies_loaded_for.as_ref() == Some(&key);
-        let deps_failed = cat.dependencies_error.is_some();
-        ui.add_space(4.0);
-        if deps_failed {
-            if let Some(error) = &cat.dependencies_error {
-                ui.label(RichText::new(error).size(11.0).color(theme::RED));
-            }
-        } else if !deps_ready {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(
-                    RichText::new("Checking required dependencies…")
-                        .size(11.0)
-                        .color(theme::MUTED),
-                );
-            });
-        } else {
-            if cat.dependencies.is_empty() {
-                ui.label(
-                    RichText::new("No required dependencies.")
-                        .size(11.0)
-                        .color(theme::MUTED),
-                );
-            } else {
-                ui.label(RichText::new("Required dependencies").size(11.5).strong());
-                for dependency in &cat.dependencies {
-                    match &dependency.candidate {
-                        Some(file) => {
-                            ui.label(
-                                RichText::new(format!(
-                                    "• {} · {} ({})",
-                                    dependency.title, file.version, file.file_name
-                                ))
-                                .size(10.5)
-                                .color(theme::TEXT),
-                            );
-                        }
-                        None => {
-                            ui.label(
-                                RichText::new(format!(
-                                    "• {}: {}",
-                                    dependency.title,
-                                    dependency
-                                        .error
-                                        .clone()
-                                        .unwrap_or_else(|| "no compatible file".to_string())
-                                ))
-                                .size(10.5)
-                                .color(theme::RED),
-                            );
-                        }
-                    }
+                "{} has no build for Minecraft {server_version} — the nearest is {} (build {}). It is {}.",
+                detail.project.title,
+                choice.game_version,
+                choice.version.version_number,
+                match choice.relation {
+                    VersionRelation::Older => "older than this server",
+                    VersionRelation::Newer => "newer than this server",
+                    VersionRelation::Exact => "the same version",
                 }
-                ui.label(
-                    RichText::new(
-                        "Required dependencies are installed with this file. Optional dependencies are not installed automatically.",
-                    )
-                    .size(10.5)
-                    .color(theme::MUTED),
-                );
-            }
-        }
-
-        if status.is_active() {
-            ui.label(RichText::new(CHANGE_RUNNING).size(10.5).color(theme::AMBER));
-        }
-        if busy {
-            ui.label(RichText::new(CHANGE_BUSY).size(10.5).color(theme::AMBER));
-        }
-
-        if deps_ready && !status.is_active() && !busy {
-            let mut names = vec![candidate.file_name.clone()];
-            names.extend(
-                cat.dependencies
-                    .iter()
-                    .filter_map(|dependency| dependency.candidate.as_ref())
-                    .map(|file| file.file_name.clone()),
-            );
-            let mut exists = false;
-            let mut bad_target = None;
-            for name in &names {
-                match files::destination_relative(destination, name) {
-                    Ok(relative) => {
-                        let target = root.join(relative);
-                        if target.exists() {
-                            exists = true;
-                            if !target.is_file() {
-                                bad_target = Some(name.clone());
-                            }
-                        }
-                    }
-                    Err(error) => bad_target = Some(format!("{name}: {error}")),
-                }
-            }
-            let missing: Vec<&str> = cat
-                .dependencies
-                .iter()
-                .filter(|dependency| dependency.candidate.is_none())
-                .map(|dependency| dependency.title.as_str())
-                .collect();
-            if !missing.is_empty() {
+            ))
+            .size(11.0)
+            .color(theme::AMBER),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if let Some(older) = &nearest.older {
                 ui.label(
                     RichText::new(format!(
-                        "Install cannot continue until these required dependencies have a compatible file: {}.",
-                        missing.join(", ")
+                        "Nearest older: {} (build {})",
+                        older.game_version, older.version.version_number
                     ))
-                    .size(11.0)
-                    .color(theme::RED),
+                    .size(10.0)
+                    .color(theme::MUTED),
                 );
-            } else if let Some(name) = bad_target {
-                ui.label(
-                    RichText::new(format!("Cannot install {name} into this folder."))
-                        .size(11.0)
-                        .color(theme::RED),
-                );
-            } else {
-                let extra = names.len().saturating_sub(1);
-                let label = if exists {
-                    if extra == 0 {
-                        format!("Replace {}", candidate.file_name)
-                    } else {
-                        format!("Replace {} + {extra} required", candidate.file_name)
-                    }
-                } else if extra == 0 {
-                    format!("Install {}", candidate.file_name)
-                } else {
-                    format!("Install {} + {extra} required", candidate.file_name)
-                };
-                if exists {
-                    ui.label(
-                        RichText::new("A file with this name already exists. Replace it?")
-                            .size(10.5)
-                            .color(theme::AMBER),
-                    );
-                }
-                let clicked = if exists {
-                    theme::danger_button(ui, &label)
-                } else {
-                    theme::primary_button(ui, &label)
-                };
-                if clicked.clicked() {
-                    actions.push(ModsAction::Install { overwrite: exists });
-                }
             }
+            if let Some(newer) = &nearest.newer {
+                ui.label(
+                    RichText::new(format!(
+                        "Nearest newer: {} (build {})",
+                        newer.game_version, newer.version.version_number
+                    ))
+                    .size(10.0)
+                    .color(theme::MUTED),
+                );
+            }
+        });
+    }
+    let install_kind = install_kind(kind);
+    let target_folder = install_kind.server_folder(root, world);
+    let target = target_folder
+        .as_ref()
+        .ok()
+        .map(|folder| folder.join(&choice.file.filename));
+    let overwrite = target.as_ref().is_some_and(|path| path.exists());
+    ui.label(
+        RichText::new(format!(
+            "File: {} · {} · installs into {}",
+            choice.file.filename,
+            human_bytes(choice.file.size),
+            install_kind.folder_label(world)
+        ))
+        .size(10.0)
+        .color(theme::MUTED),
+    );
+    if status.is_active() {
+        ui.label(
+            RichText::new("Stop the server before installing this content.")
+                .size(10.0)
+                .color(theme::AMBER),
+        );
+    }
+    if busy {
+        ui.label(
+            RichText::new("Wait for the current background job to finish.")
+                .size(10.0)
+                .color(theme::AMBER),
+        );
+    }
+    ui.horizontal(|ui| {
+        let label = if overwrite {
+            format!("Replace {}", choice.file.filename)
+        } else {
+            format!("Install {}", choice.file.filename)
+        };
+        if theme::primary_button_enabled(ui, &label, !status.is_active() && !busy).clicked() {
+            actions.push(Action::Install {
+                project: detail.project.clone(),
+                choice: Box::new(choice.clone()),
+                kind: install_kind,
+                overwrite,
+            });
+        }
+        if !choice.exact
+            && theme::ghost_button(ui, "Change the server version in Settings").clicked()
+        {
+            actions.push(Action::Settings);
         }
     });
+    version_list(ui, &detail.versions_data);
 }
 
-fn render_installed(
+fn version_list(ui: &mut egui::Ui, versions: &[crate::content_source::ProjectVersion]) {
+    ui.add_space(8.0);
+    ui.label(RichText::new("Versions").size(11.5).strong());
+    theme::scroll_area(
+        ui,
+        egui::ScrollArea::vertical()
+            .max_height(170.0)
+            .auto_shrink([false, true]),
+        |ui| {
+            for version in versions.iter().take(40) {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(&version.version_number)
+                            .size(10.5)
+                            .color(theme::TEXT),
+                    );
+                    ui.label(
+                        RichText::new(shorten(
+                            &format!(
+                                "{} · {}",
+                                version.version_type,
+                                game_versions_summary(&version.game_versions)
+                            ),
+                            90,
+                        ))
+                        .size(9.5)
+                        .color(theme::MUTED),
+                    );
+                });
+            }
+        },
+    );
+}
+
+fn game_versions_summary(versions: &[String]) -> String {
+    let shown = versions
+        .iter()
+        .take(4)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if versions.len() > 4 {
+        format!("{shown} +{}", versions.len() - 4)
+    } else {
+        shown
+    }
+}
+
+fn filters(ui: &mut egui::Ui, browse: &mut BrowseUi, actions: &mut Vec<Action>) {
+    ui.add_space(4.0);
+    ui.label(RichText::new("FILTERS").size(9.5).color(theme::MUTED));
+    ui.add_space(3.0);
+    let tags = browse.tags_data.clone();
+    let mut game_version = browse.game_version.clone().unwrap_or_default();
+    let mut loader = browse.loader.clone().unwrap_or_default();
+    let mut category = browse.category.clone().unwrap_or_default();
+    let mut changed = false;
+
+    let versions = tags
+        .as_ref()
+        .map(|tags| tags.game_versions.clone())
+        .unwrap_or_default();
+    ui.label(RichText::new("Game version").size(10.5).color(theme::MUTED));
+    theme::combo_box(
+        ui,
+        egui::ComboBox::from_id_salt("browse-version")
+            .selected_text(if game_version.is_empty() {
+                "Any version".to_string()
+            } else {
+                game_version.clone()
+            })
+            .width(160.0),
+        |ui| {
+            if ui
+                .selectable_label(game_version.is_empty(), "Any version")
+                .clicked()
+            {
+                game_version.clear();
+                changed = true;
+            }
+            for version in &versions {
+                if ui
+                    .selectable_label(&game_version == version, version)
+                    .clicked()
+                {
+                    game_version = version.clone();
+                    changed = true;
+                }
+            }
+        },
+    );
+
+    let loaders: Vec<String> = tags
+        .as_ref()
+        .map(|tags| {
+            let mut names: Vec<String> = tags
+                .loaders
+                .iter()
+                .filter(|loader| {
+                    loader
+                        .supported_project_types
+                        .iter()
+                        .any(|kind| kind == browse.kind.project_type())
+                })
+                .map(|loader| loader.name.clone())
+                .collect();
+            names.sort();
+            names.dedup();
+            names
+        })
+        .unwrap_or_default();
+    ui.add_space(4.0);
+    ui.label(RichText::new("Loader").size(10.5).color(theme::MUTED));
+    theme::combo_box(
+        ui,
+        egui::ComboBox::from_id_salt("browse-loader")
+            .selected_text(if loader.is_empty() {
+                "Any loader".to_string()
+            } else {
+                loader.clone()
+            })
+            .width(160.0),
+        |ui| {
+            if ui
+                .selectable_label(loader.is_empty(), "Any loader")
+                .clicked()
+            {
+                loader.clear();
+                changed = true;
+            }
+            for name in &loaders {
+                if ui.selectable_label(&loader == name, name).clicked() {
+                    loader = name.clone();
+                    changed = true;
+                }
+            }
+        },
+    );
+
+    let categories: Vec<String> = tags
+        .as_ref()
+        .map(|tags| {
+            let mut names: Vec<String> = tags
+                .categories
+                .iter()
+                .filter(|category| category.project_type == browse.kind.project_type())
+                .map(|category| category.name.clone())
+                .collect();
+            names.sort();
+            names.dedup();
+            names
+        })
+        .unwrap_or_default();
+    ui.add_space(4.0);
+    ui.label(RichText::new("Category").size(10.5).color(theme::MUTED));
+    theme::combo_box(
+        ui,
+        egui::ComboBox::from_id_salt("browse-category")
+            .selected_text(if category.is_empty() {
+                "Any category".to_string()
+            } else {
+                category.clone()
+            })
+            .width(160.0),
+        |ui| {
+            if ui
+                .selectable_label(category.is_empty(), "Any category")
+                .clicked()
+            {
+                category.clear();
+                changed = true;
+            }
+            for name in &categories {
+                if ui.selectable_label(&category == name, name).clicked() {
+                    category = name.clone();
+                    changed = true;
+                }
+            }
+        },
+    );
+    if let Some(error) = &browse.tags_error {
+        ui.add_space(5.0);
+        ui.label(
+            RichText::new("Filters unavailable")
+                .size(10.0)
+                .color(theme::RED),
+        );
+        ui.label(RichText::new(error).size(9.5).color(theme::MUTED));
+        if theme::ghost_button(ui, "Retry filters").clicked() {
+            actions.push(Action::RetryTags);
+        }
+    }
+    if changed {
+        browse.game_version = (!game_version.is_empty()).then_some(game_version);
+        browse.loader = (!loader.is_empty()).then_some(loader);
+        browse.category = (!category.is_empty()).then_some(category);
+        browse.dirty = true;
+        browse.debounce_until = 0.0;
+        browse.detail = None;
+    }
+}
+
+fn installed(
     ui: &mut egui::Ui,
-    cat: &mut CatalogUi,
+    browse: &mut BrowseUi,
+    root: &Path,
+    world: &str,
     status: Status,
     busy: bool,
-    actions: &mut Vec<ModsAction>,
+    actions: &mut Vec<Action>,
 ) {
-    // A warning belongs only to a live server. If it stopped while the row was
-    // waiting, the next Enable can happen without asking again.
-    if !status.is_active() || busy {
-        cat.pending_enable = None;
-    }
-    let visible: Vec<InstalledFile> = cat
-        .installed
-        .iter()
-        .filter(|file| {
-            mods::matches_filter(
-                &cat.filter,
-                file.display_name(),
-                &file.base_name,
-                "",
-                cat.load_filter,
-                !file.disabled,
-            )
-        })
-        .cloned()
-        .collect();
-
-    ui.add_space(10.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Installed").size(13.0).strong());
-        let count = if visible.len() == 1 {
-            "1 file".to_string()
-        } else {
-            format!("{} files", visible.len())
-        };
-        theme::chip(ui, &count, theme::MUTED);
-        for filter in LoadFilter::ALL {
-            if ui
-                .selectable_label(cat.load_filter == filter, filter.label())
-                .clicked()
-                && cat.load_filter != filter
-            {
-                cat.load_filter = filter;
-                cat.pending_enable = None;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Installed").size(15.0).strong());
+        theme::chip(ui, browse.kind.label(), theme::MUTED);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if theme::ghost_button(ui, "Close").clicked() {
+                actions.push(Action::ShowInstalled(false));
             }
-        }
+        });
     });
-    if let Some(error) = &cat.installed_error {
-        ui.label(RichText::new(error).size(11.0).color(theme::RED));
-    }
-    if let Some(name) = cat.pending_enable.as_deref() {
-        let display = cat
-            .installed
-            .iter()
-            .find(|file| file.name == name)
-            .map(InstalledFile::display_name)
-            .unwrap_or(name)
-            .to_string();
-        theme::inset().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(format!("Enable {display}?"))
-                    .size(11.0)
-                    .color(theme::TEXT),
-            );
-            ui.label(
-                RichText::new(RESTART_WARNING)
-                    .size(11.0)
-                    .color(theme::AMBER),
-            );
-            ui.horizontal(|ui| {
-                if theme::primary_button(ui, "Enable mod").clicked() {
-                    actions.push(ModsAction::ConfirmEnable);
-                }
-                if theme::ghost_button(ui, "Cancel").clicked() {
-                    actions.push(ModsAction::CancelEnable);
-                }
-            });
-        });
-    }
-    if let Some(name) = &cat.pending_delete {
-        let display = cat
-            .installed
-            .iter()
-            .find(|file| &file.name == name)
-            .map(InstalledFile::display_name)
-            .unwrap_or(name);
-        theme::inset().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(format!(
-                    "Delete {display}? This removes the file from the server folder and cannot be undone."
-                ))
-                .size(11.0)
-                .color(theme::AMBER),
-            );
-            ui.horizontal(|ui| {
-                if theme::danger_button(ui, "Delete file").clicked() {
-                    actions.push(ModsAction::ConfirmDelete);
-                }
-                if theme::ghost_button(ui, "Cancel").clicked() {
-                    actions.push(ModsAction::CancelDelete);
-                }
-            });
-        });
-    }
-    if cat.installed.is_empty() && cat.installed_error.is_none() {
+    ui.label(
+        RichText::new(format!(
+            "Files here are read from {}. A restart keeps the real file and the saved source record.",
+            install_kind(browse.kind).folder_label(world)
+        ))
+        .size(10.0)
+        .color(theme::MUTED),
+    );
+    let Some(rows) = installed_rows(root, browse.kind, world, &browse.records) else {
+        ui.label(RichText::new("This content type has no server folder.").size(11.0));
+        return;
+    };
+    if rows.is_empty() {
         ui.label(
-            RichText::new("No plugin or mod JARs in this folder yet.")
+            RichText::new("Nothing installed for this category yet.")
                 .size(11.0)
                 .color(theme::MUTED),
         );
         return;
     }
-    if visible.is_empty() {
-        if cat.installed_error.is_none() {
-            ui.label(RichText::new("no matches").size(11.0).color(theme::MUTED));
-        }
-        return;
-    }
-    for file in &visible {
-        theme::inset().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(file.display_name()).size(12.0).strong());
-                installed_state(ui, file);
-                ui.label(
-                    RichText::new(human_bytes(file.size))
-                        .size(10.5)
-                        .color(theme::MUTED),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if busy {
-                        ui.label(RichText::new("folder busy").size(10.0).color(theme::AMBER));
-                    } else if status.is_active() {
-                        if file.disabled {
-                            if theme::ghost_button(ui, "Enable").clicked() {
-                                actions.push(ModsAction::Toggle {
-                                    file: file.clone(),
-                                    enabled: true,
-                                });
-                            }
-                        } else {
-                            ui.label(
-                                RichText::new("stop the server first")
-                                    .size(10.0)
-                                    .color(theme::AMBER),
-                            );
-                        }
-                    } else {
-                        if theme::ghost_button(ui, "Delete").clicked() {
-                            actions.push(ModsAction::AskDelete(file.clone()));
-                        }
-                        let label = if file.disabled { "Enable" } else { "Disable" };
-                        if theme::ghost_button(ui, label).clicked() {
-                            actions.push(ModsAction::Toggle {
-                                file: file.clone(),
-                                enabled: file.disabled,
+    let height = ui.available_height().max(120.0);
+    theme::scroll_area(
+        ui,
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .max_height(height),
+        |ui| {
+            for row in rows {
+                egui::Frame::new()
+                    .fill(theme::PANEL)
+                    .stroke(Stroke::new(1.0_f32, theme::LINE.gamma_multiply(0.55)))
+                    .inner_margin(egui::Margin::symmetric(9, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&row.title).size(12.0).strong());
+                                let state = if row.disabled {
+                                    "not loaded"
+                                } else {
+                                    "installed"
+                                };
+                                let build = row
+                                    .record
+                                    .as_ref()
+                                    .map(|record| format!(" · build {}", record.version_number))
+                                    .unwrap_or_default();
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} · {} · {state}{build}",
+                                        row.file_name,
+                                        human_bytes(row.size)
+                                    ))
+                                    .size(9.5)
+                                    .color(if row.disabled {
+                                        theme::AMBER
+                                    } else {
+                                        theme::MUTED
+                                    }),
+                                );
                             });
-                        }
-                    }
-                });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if browse.kind == ContentKind::ResourcePacks
+                                    && theme::ghost_button(ui, "Serve this pack to players")
+                                        .clicked()
+                                {
+                                    actions.push(Action::Serve(row.file_name.clone()));
+                                }
+                                if row.jar {
+                                    let label = if row.disabled { "Enable" } else { "Disable" };
+                                    let file = InstalledFile {
+                                        name: row.file_name.clone(),
+                                        base_name: row
+                                            .file_name
+                                            .trim_end_matches(".disabled")
+                                            .to_string(),
+                                        disabled: row.disabled,
+                                        size: row.size,
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            !status.is_active() && !busy,
+                                            egui::Button::new(label).frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(Action::Toggle {
+                                            file,
+                                            enabled: row.disabled,
+                                        });
+                                    }
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(2.0);
+            }
+            if let Some(serve) = browse.serve.clone() {
+                serve_panel(ui, browse, &serve, actions);
+            }
+        },
+    );
+}
+
+fn serve_panel(
+    ui: &mut egui::Ui,
+    browse: &mut BrowseUi,
+    serve: &ServePack,
+    actions: &mut Vec<Action>,
+) {
+    ui.add_space(8.0);
+    egui::Frame::new()
+        .fill(theme::INPUT)
+        .stroke(Stroke::new(1.0_f32, theme::AMBER.gamma_multiply(0.5)))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(format!("Serve {} to players", serve.file_name))
+                    .size(12.0)
+                    .strong(),
+            );
+            ui.label(
+                RichText::new(
+                    "Crafthost has no public file server for packs, and the playit tunnel forwards only the Minecraft port. Paste a public http:// or https:// URL where this file can be downloaded. A localhost URL is refused because other players cannot reach it.",
+                )
+                .size(10.0)
+                .color(theme::MUTED),
+            );
+            let mut url = serve.url.clone();
+            let field = theme::field(ui, "Public pack URL", "https://example.com/pack.zip", &mut url);
+            if field.changed() {
+                if let Some(open) = browse.serve.as_mut() {
+                    open.url = url;
+                    open.error = None;
+                }
+            }
+            ui.label(
+                RichText::new(format!("resource-pack-sha1: {}", serve.sha1))
+                    .size(9.5)
+                    .color(theme::MUTED),
+            );
+            let mut require = serve.require;
+            if ui
+                .checkbox(&mut require, "Require this resource pack")
+                .changed()
+            {
+                if let Some(open) = browse.serve.as_mut() {
+                    open.require = require;
+                }
+            }
+            if let Some(error) = &serve.error {
+                ui.label(RichText::new(error).size(10.0).color(theme::RED));
+            }
+            ui.horizontal(|ui| {
+                if theme::primary_button(ui, "Save and serve").clicked() {
+                    actions.push(Action::SaveServe);
+                }
+                if theme::ghost_button(ui, "Cancel").clicked() {
+                    actions.push(Action::CancelServe);
+                }
             });
         });
+}
+
+fn installed_rows(
+    root: &Path,
+    kind: ContentKind,
+    world: &str,
+    records: &[InstallRecord],
+) -> Option<Vec<InstalledRow>> {
+    let install = install_kind(kind);
+    let folder = install.server_folder(root, world).ok()?;
+    let mut rows = Vec::new();
+    if kind == ContentKind::Plugins || kind == ContentKind::Mods {
+        let destination = if kind == ContentKind::Plugins {
+            InstallDestination::Plugins
+        } else {
+            InstallDestination::Mods
+        };
+        let files = mods::scan(root, destination).unwrap_or_default();
+        for file in files {
+            let record = records.iter().find(|record| {
+                record.kind == install
+                    && (record.file_name.eq_ignore_ascii_case(&file.name)
+                        || record.file_name.eq_ignore_ascii_case(&file.base_name))
+            });
+            rows.push(InstalledRow {
+                title: record
+                    .map(|record| record.title.clone())
+                    .unwrap_or_else(|| file.display_name().to_string()),
+                file_name: file.name.clone(),
+                size: file.size,
+                disabled: file.disabled,
+                jar: true,
+                record: record.cloned(),
+            });
+        }
+    } else {
+        let mut files: Vec<_> = std::fs::read_dir(&folder)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|file| file.is_file()))
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let lower = name.to_ascii_lowercase();
+                if lower.ends_with(".zip") {
+                    let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+                    Some((name, size))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        files.sort_by_key(|a| a.0.to_ascii_lowercase());
+        for (name, size) in files {
+            let record = records.iter().find(|record| {
+                record.kind == install && record.file_name.eq_ignore_ascii_case(&name)
+            });
+            rows.push(InstalledRow {
+                title: record
+                    .map(|record| record.title.clone())
+                    .unwrap_or_else(|| name.clone()),
+                file_name: name,
+                size,
+                disabled: false,
+                jar: false,
+                record: record.cloned(),
+            });
+        }
+    }
+    Some(rows)
+}
+
+fn shorten(text: &str, max_chars: usize) -> String {
+    let mut shortened: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        shortened.push('…');
+    }
+    shortened
+}
+
+fn install_kind(kind: ContentKind) -> InstallContentKind {
+    match kind {
+        ContentKind::Mods => InstallContentKind::Mods,
+        ContentKind::Plugins => InstallContentKind::Plugins,
+        ContentKind::DataPacks => InstallContentKind::DataPacks,
+        ContentKind::ResourcePacks => InstallContentKind::ResourcePacks,
+        ContentKind::Modpacks => InstallContentKind::Modpacks,
+        ContentKind::Shaders => InstallContentKind::Shaders,
     }
 }
 
-/// The one row-state treatment. A disabled file is present on disk but will
-/// not load; it gets a quiet label instead of the enabled chip.
-fn installed_state(ui: &mut egui::Ui, file: &InstalledFile) {
-    if file.disabled {
-        ui.label(
-            RichText::new(file.state_label())
-                .size(10.5)
-                .color(theme::LABEL_MUTED),
-        );
+fn loader_label(software: &str) -> &'static str {
+    match software.trim().to_ascii_lowercase().as_str() {
+        "paper" => "Paper",
+        "spigot" => "Spigot",
+        "bukkit" => "Bukkit",
+        "purpur" => "Purpur",
+        "pufferfish" => "Pufferfish",
+        "leaf" => "Leaf",
+        "fabric" => "Fabric",
+        "forge" => "Forge",
+        "neoforge" => "NeoForge",
+        "quilt" => "Quilt",
+        _ => "Server",
+    }
+}
+
+fn loader_label_for(loader: &str) -> String {
+    if loader.trim().is_empty() {
+        "this server".to_string()
     } else {
-        theme::chip(ui, file.state_label(), theme::ACCENT);
+        loader.to_string()
     }
 }

@@ -6,7 +6,7 @@ use egui::{Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Vec2};
 
 use crate::app::{App, Tab};
 use crate::backup::human_size;
-use crate::catalog::{self, CatalogMode};
+use crate::catalog::CatalogMode;
 use crate::files::{self, EntryKind, FileEditor, FilesState, InstallDestination};
 use crate::minecraft::Properties;
 use crate::runtime::Status;
@@ -176,20 +176,6 @@ impl App {
         if let Some((text, error)) = notice {
             self.toast(text, error);
         }
-    }
-
-    pub(crate) fn handle_catalog_install(&mut self, id: &str, request: catalog::InstallRequest) {
-        // The catalog writes into the same folder as the manual installer, so
-        // it shares every guard and refusal instead of inventing a second path.
-        if self.live_status_of(id).is_active() {
-            self.toast(INSTALL_RUNNING, true);
-            return;
-        }
-        if self.job_in_flight(id) {
-            self.toast(INSTALL_BUSY, true);
-            return;
-        }
-        self.start_catalog_install(id, request);
     }
 
     fn handle_install_request(&mut self, id: &str, request: InstallIntent) {

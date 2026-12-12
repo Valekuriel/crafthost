@@ -786,33 +786,29 @@ Files
   server folder, and Start waits for an install job. Stop the server and wait for
   any folder job first; on success the Files tab navigates to the destination
   and the job reports the installed path.
-- *Browse plugins* or *Browse mods* searches Modrinth from the Files tab and
-  installs one compatible file without opening a browser. A Paper server shows
-  plugins; Fabric, Forge, Quilt and NeoForge servers show mods for their exact
-  loader. The search sends the server's Minecraft version and loader category,
-  so a Fabric server does not even see a Forge-only project; Quilt searches
-  Quilt and Fabric-tagged mods because Quilt loads many of them. The separate
-  version lookup filters by the same game version and loader as the final
-  check. Client-only projects (`server_side: unsupported`, such as Sodium) are
-  dropped before they reach the results, and a version whose Modrinth
-  `environment` is `client_only`, `singleplayer_only`,
-  `client_only_server_optional` or `unknown` is never selected, even when it is
-  the newest release. The newest compatible release with a usable JAR is
-  chosen; if its only files are incompatible or oversized, a compatible
-  secondary or beta file can be used. A versionless server has no catalog
-  entry, because compatibility would be a guess. Search and version requests
-  have a bounded 12-second total timeout, so a silent API cannot leave the
-  panel searching forever.
-- A catalog install downloads to a temporary folder outside the server, checks
-  the 250 MiB limit while streaming, rejects a stalled download after 30
-  seconds without a read (and has a one-hour absolute cap), verifies that the
-  bytes are a real JAR, then uses the same sanitized destination, atomic copy,
-  running-server check and folder-job check as *Install file*. An existing file
-  is shown as *Replace …* and requires an explicit click. Failure reopens the
-  catalog with the chosen file still visible; success navigates to `plugins/`
-  or `mods/` and names the project in the toast. The catalog does not resolve
-  dependencies or download configs; add those files through the normal editor
-  or installer.
+- The *Mods & Plugins* tab is a Modrinth browser built into the app. The left
+  column follows the server type: Paper, Spigot, Bukkit, Purpur, Pufferfish and
+  Leaf get Plugins, Data Packs and Resource Packs; Fabric, Forge, NeoForge and
+  Quilt get Mods, Modpacks, Resource Packs and Shaders. The middle is a dense
+  result grid with a debounced text search, no Search button, four sort orders
+  and endless scrolling. The right filters are filled from Modrinth's live
+  game-version, loader and category responses, never a fixed compatibility
+  list.
+- A project's detail view loads every published version. When the server's
+  exact Minecraft version is absent, it names the nearest older or newer build
+  and the difference, offers that build for install, and links to Settings for
+  a server-version change. Install writes only to `plugins/`, `mods/`,
+  `<world>/datapacks/` (shown as `datapacks/<world>/datapacks/`) or
+  `resourcepacks/`; modpacks and shaders are browse-only. Downloads use the
+  same 250 MiB limit, archive check and atomic copy as *Install file*.
+- Installed state comes from the real server folder plus a per-server source
+  record under the app data folder, so a restart still shows the installed
+  build and whether Modrinth reports a newer version. A resource pack row has
+  *Serve this pack to players*: it writes the public URL and the real file SHA-1
+  to `resource-pack` and `resource-pack-sha1`, with a checkbox for
+  `require-resource-pack`. Crafthost has no public pack HTTP server and the
+  playit tunnel forwards only the Minecraft port, so the owner must paste a
+  reachable public URL; localhost URLs are refused rather than written.
 - Every path is relative to the server folder and checked component by
   component; `..`, absolute paths, Windows reserved names, and symlinks or
   junctions that resolve outside the folder are refused. Deleting a symlink
@@ -998,10 +994,6 @@ both structure and pixels:
 | `files_editor_reload_recovers_a_file_settings_saved_underneath_it` | with `server.properties` open in the Files editor, Settings saves a different port; the stale save is refused, *Reload file* physically adopts the new disk content and clears the dirty state, and the following save succeeds |
 | `files_case_variant_server_properties_refreshes_the_port` (Windows) | a root `Server.properties` is treated as the Settings-owned file; saving through the real editor refreshes the stopped header port and the Test join address |
 | `files_installs_a_plugin_jar_and_refuses_unsafe_states` | the real *Install file* panel copies a JAR from outside the server folder into `plugins/` in a background job, writes the exact bytes, navigates to `plugins/` and shows the file, requires an explicit *Replace* and swaps the bytes on a second install; it also installs a `.zip` into `mods/` and creates that missing folder, leaves no temp or backup files, fits 1020x640, refuses while the selected server or a duplicate config for the same folder is Running or a restore job is in flight, and blocks Start while an install job is in flight |
-| `files_modrinth_catalog_installs_replaces_and_refuses_a_busy_folder` | the real catalog panel searches a loopback Modrinth-style API through the real text field and buttons, filters a client-only hit, verifies the version/loader/category request, downloads and installs the exact returned plugin JAR into `plugins/`, navigates to the file and reports the project; the retained candidate then requires *Replace* when the file exists, refuses while a folder job is in flight, replaces the bytes after the job clears, and leaves no install temp files |
-| `files_modrinth_catalog_refuses_while_the_server_is_running` | a Running server shows the install warning and the real catalog install button refuses with the same specific toast as the manual installer, with no download request made |
-| `files_modrinth_catalog_installs_a_fabric_mod_at_the_minimum_window` | a Fabric server opens the catalog, filters a client-only Modrinth hit, sends `project_type:mod` plus `categories:fabric` and `loaders:["fabric"]`, downloads and installs the exact returned mod JAR into `mods/`, navigates there, reports the project, and fits its search and install controls in 1020x640 |
-| `files_modrinth_catalog_rejects_a_non_jar_download` | the real catalog job downloads an advertised plugin response that is not a ZIP/JAR, refuses it with the specific archive error, leaves no plugin file, and does not retry the download |
 | `settings_edits_save_and_dialogs_render` | MOTD edit + save, Hardcore/Command blocks toggles, no invented property keys, delete/soft-remove dialog, EULA cancel and accept (writes `eula.txt`) |
 | `delete_server_removes_files_backups_tunnel_jobs_and_config` | a fake live tunnel child, finished job bookkeeping and a saved schedule are present; hard delete closes the tunnel, removes the folder, in-folder and legacy external backups, the recorded old and current Java firewall rules, the config entry and schedules, and a rebuilt app does not restore the server; the tunnel process is gone |
 | `delete_cancels_and_awaits_real_folder_workers` | one worker honours cancellation and writes a final marker; a second ignores cancellation for 120 ms. Hard delete cancels/joins both before removing anything, then the folder, config entry and job records stay gone |

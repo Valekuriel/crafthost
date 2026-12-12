@@ -225,6 +225,7 @@ impl App {
         let mut cancel = false;
         let mut relink = false;
         let mut open_claim = false;
+        let mut open_dashboard = false;
         egui::Window::new("playit.gg setup")
             .collapsible(false)
             .resizable(false)
@@ -337,11 +338,17 @@ impl App {
                 if linked && !active && theme::ghost_button(ui, "Link a different playit.gg account").clicked() {
                     relink = true;
                 }
+                if theme::ghost_button(ui, "Open Playit dashboard").clicked() {
+                    open_dashboard = true;
+                }
             });
         if open_claim {
             if let Some(url) = url {
                 ctx.open_url(egui::OpenUrl::new_tab(url));
             }
+        }
+        if open_dashboard {
+            ctx.open_url(egui::OpenUrl::new_tab("https://playit.gg/account/tunnels"));
         }
         if retry {
             self.playit.begin_setup();
@@ -524,6 +531,9 @@ impl App {
         let Some(cfg) = self.cfg.find(&id).cloned() else {
             return;
         };
+        // Ask playit for the account status and tunnel count once when Test
+        // join opens. The answer is a warning, never a start blocker.
+        self.playit.probe_account();
         // The version catalog is loaded lazily: a status-only dialog never
         // starts a Mojang request, and switching to the Crafthost client loads
         // it on the next frame.
@@ -603,6 +613,7 @@ impl App {
         let mut copy_playit_fallback = false;
         let mut copy_playit_bedrock = false;
         let mut open_playit_setup = false;
+        let mut open_playit_dashboard = false;
         let mut relink_playit = false;
         let mut retry_tunnel = false;
         let mut use_pinggy = false;
@@ -616,6 +627,8 @@ impl App {
         let bedrock_server = playit::is_bedrock_server(&cfg.software);
         let playit_linked = self.playit.linked();
         let playit_installed = self.playit.agent_installed();
+        let playit_state = self.playit.account_state();
+        let playit_account_error = self.playit.account_error.clone();
         let pinggy_expiry = self.pinggy_expiry(&id);
         let tunnel_error = self
             .tunnel_errors
@@ -636,8 +649,17 @@ impl App {
             "off"
         } else {
             match cfg.tunnel_provider {
-                crate::model::TunnelProvider::Playit if playit_linked => "playit.gg linked",
-                crate::model::TunnelProvider::Playit => "playit.gg not linked",
+                crate::model::TunnelProvider::Playit => match playit_state {
+                    crate::playit::AccountState::EmailNotVerified => {
+                        "playit.gg linked · email not verified"
+                    }
+                    crate::playit::AccountState::NoTunnel => "playit.gg linked · no tunnel yet",
+                    crate::playit::AccountState::TunnelPresent => {
+                        "playit.gg linked · tunnel present"
+                    }
+                    crate::playit::AccountState::Unknown => "playit.gg linked · checking account",
+                    crate::playit::AccountState::NotLinked => "playit.gg not linked",
+                },
                 crate::model::TunnelProvider::Pinggy => "Pinggy quick tunnel",
             }
         };
@@ -813,6 +835,17 @@ impl App {
                     "Invite friends",
                     |_| invite_note.to_string(),
                     |ui| {
+                    ui.horizontal(|ui| {
+                        if theme::ghost_button(ui, "Open Playit dashboard").clicked() {
+                            open_playit_dashboard = true;
+                        }
+                        if playit_linked
+                            && playit_installed
+                            && theme::ghost_button(ui, "Re-link playit.gg").clicked()
+                        {
+                            relink_playit = true;
+                        }
+                    });
                     ui.checkbox(&mut tunnel_toggle, "Invite friends without port forwarding");
                     if tunnel_toggle {
                         ui.horizontal_wrapped(|ui| {
@@ -844,27 +877,93 @@ impl App {
                         );
                         match tunnel_provider {
                             crate::model::TunnelProvider::Playit => {
-                                if !playit_linked || !playit_installed {
+                                if !playit_linked {
                                     ui.label(
+                                        RichText::new(
+                                            "playit.gg is not linked yet. Setup opens a claim page once for this Windows user; there is no config file to edit.",
+                                        )
+                                        .size(9.8)
+                                        .color(theme::AMBER),
+                                    );
+                                    if theme::ghost_button(ui, "Set up playit.gg").clicked() {
+                                        open_playit_setup = true;
+                                    }
+                                } else if !playit_installed {
+                                    ui.label(
+                                        RichText::new(
+                                            "The playit.gg agent is missing. Re-run setup to reinstall the official agent for this Windows user.",
+                                        )
+                                        .size(9.8)
+                                        .color(theme::AMBER),
+                                    );
+                                    if theme::ghost_button(ui, "Set up playit.gg").clicked() {
+                                        open_playit_setup = true;
+                                    }
+                                } else {
+                                    match playit_state {
+                                        crate::playit::AccountState::EmailNotVerified => {
+                                            ui.label(
                                                 RichText::new(
-                                                    if playit_linked {
-                                                        "The playit.gg agent is missing. Re-run setup to reinstall the official agent for this Windows user."
-                                                    } else {
-                                                        "playit.gg is not linked yet. Setup opens a claim page once for this Windows user; there is no config file to edit."
-                                                    },
+                                                    "Linked, but playit.gg says the email is not verified yet. Verify it in the dashboard. This is a warning only: the tunnel can still work, and Crafthost never blocks the server start for it.",
                                                 )
                                                 .size(9.8)
                                                 .color(theme::AMBER),
                                             );
-                                    if theme::ghost_button(ui, "Set up playit.gg").clicked() {
-                                        open_playit_setup = true;
+                                        }
+                                        crate::playit::AccountState::NoTunnel => {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Linked. The account has no playit.gg tunnel yet. Crafthost creates one when the server starts, or you can create one in the dashboard.",
+                                                )
+                                                .size(9.8)
+                                                .color(theme::MUTED),
+                                            );
+                                        }
+                                        crate::playit::AccountState::TunnelPresent => {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Linked. A playit.gg tunnel is present on the account.",
+                                                )
+                                                .size(9.8)
+                                                .color(theme::ACCENT),
+                                            );
+                                        }
+                                        crate::playit::AccountState::Unknown => {
+                                            if playit_account_error.is_some() {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Linked, but playit.gg's account status and tunnel list could not be read. This is a warning only; the server can still start.",
+                                                    )
+                                                    .size(9.8)
+                                                    .color(theme::AMBER),
+                                                );
+                                            } else {
+                                                ui.horizontal(|ui| {
+                                                    ui.spinner();
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "Checking the playit.gg account…",
+                                                        )
+                                                        .size(9.8)
+                                                        .color(theme::MUTED),
+                                                    );
+                                                });
+                                                ui.ctx().request_repaint_after(
+                                                    std::time::Duration::from_secs(1),
+                                                );
+                                            }
+                                        }
+                                        crate::playit::AccountState::NotLinked => {}
                                     }
-                                }
-                                if playit_linked
-                                    && playit_installed
-                                    && theme::ghost_button(ui, "Re-link playit.gg").clicked()
-                                {
-                                    relink_playit = true;
+                                    if let Some(error) = &playit_account_error {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Could not check the playit.gg account: {error}"
+                                            ))
+                                            .size(9.8)
+                                            .color(theme::MUTED),
+                                        );
+                                    }
                                 }
                                 let mut raw_tcp = playit_tunnel == crate::model::PlayitTunnel::RawTcp;
                                 let mut raw_udp = playit_tunnel == crate::model::PlayitTunnel::RawUdp;
@@ -1939,6 +2038,9 @@ impl App {
         if open_playit_setup {
             self.playit.begin_setup();
         }
+        if open_playit_dashboard {
+            ctx.open_url(egui::OpenUrl::new_tab("https://playit.gg/account/tunnels"));
+        }
         if relink_playit {
             self.relink_playit();
         }
@@ -2151,57 +2253,142 @@ impl App {
         if !self.import_menu {
             return;
         }
+        if let Some(result) = self.world_scan.take() {
+            match result {
+                Ok(worlds) => {
+                    self.world_scan_result = worlds;
+                    self.world_scan_error = None;
+                }
+                Err(error) => {
+                    self.world_scan_result.clear();
+                    self.world_scan_error = Some(error);
+                }
+            }
+        }
+        let scanning = self.world_scan.running();
         let mut open = true;
         let mut server = false;
         let mut world_folder = false;
         let mut world_zip = false;
         let mut cancel = false;
-        egui::Window::new("Import into Crafthost")
+        let mut chosen = None;
+        egui::Window::new("Import Minecraft world")
             .open(&mut open)
             .collapsible(false)
-            .resizable(false)
+            .resizable(true)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(500.0)
+            .default_width(760.0)
             .show(ctx, |ui| {
-                ui.set_width(480.0);
+                ui.set_width(740.0);
                 ui.label(
-                    RichText::new("What do you want to import?")
+                    RichText::new("Worlds found on this PC")
                         .size(17.0)
                         .strong(),
                 );
                 ui.label(
                     RichText::new(
-                        "A server folder already has a jar. A Minecraft world has a level.dat; Crafthost builds a new server around it.",
+                        "Newest first. Click a world to build a new server around it. The original is copied, never moved or written to.",
                     )
                     .size(11.0)
                     .color(theme::MUTED),
                 );
                 ui.add_space(8.0);
-                if theme::primary_button(ui, "Minecraft server folder").clicked() {
-                    server = true;
+                if scanning {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(
+                                "Looking in the Minecraft launcher, OneClient, NoRisk, Lunar, Dawn and other .minecraft folders…",
+                            )
+                            .size(11.0)
+                            .color(theme::MUTED),
+                        );
+                    });
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(250));
+                } else if let Some(error) = &self.world_scan_error {
+                    ui.label(RichText::new(error).size(11.0).color(theme::AMBER));
                 }
-                ui.add_space(4.0);
-                if theme::ghost_button(ui, "Minecraft world folder or saves folder").clicked() {
-                    world_folder = true;
-                }
-                ui.add_space(4.0);
-                if theme::ghost_button(ui, "Minecraft world .zip").clicked() {
-                    world_zip = true;
+                if !scanning && self.world_scan_result.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "No worlds were found in the usual launcher folders. Choose a world folder or a .zip below.",
+                        )
+                        .size(11.0)
+                        .color(theme::MUTED),
+                    );
+                } else if !self.world_scan_result.is_empty() {
+                    egui::ScrollArea::vertical()
+                        .max_height(340.0)
+                        .show(ui, |ui| {
+                            for world in &self.world_scan_result {
+                                let version = world.version.as_deref().unwrap_or("unknown");
+                                let date = world
+                                    .modified
+                                    .map(|time| {
+                                        chrono::DateTime::<chrono::Local>::from(time)
+                                            .format("%Y-%m-%d %H:%M")
+                                            .to_string()
+                                    })
+                                    .unwrap_or_else(|| "unknown date".to_string());
+                                let label = format!(
+                                    "{}  ·  {}  ·  MC {}  ·  {}  ·  {}",
+                                    world.level_name,
+                                    world.origin,
+                                    version,
+                                    minecraft::human_bytes(world.size_bytes),
+                                    date
+                                );
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(label).size(12.0).color(theme::TEXT),
+                                        )
+                                        .fill(theme::CARD)
+                                        .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
+                                        .corner_radius(6)
+                                        .min_size(egui::vec2(ui.available_width(), 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    chosen = Some(world.clone());
+                                }
+                                ui.add_space(3.0);
+                            }
+                        });
                 }
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new(
-                        "Worlds are copied, never moved. Crafthost asks which world when the pick contains more than one.",
-                    )
-                    .size(10.5)
-                    .color(theme::MUTED),
+                    RichText::new("Manual pick")
+                        .size(11.0)
+                        .strong()
+                        .color(theme::MUTED),
                 );
+                ui.horizontal(|ui| {
+                    if theme::ghost_button(ui, "Choose a world folder…").clicked() {
+                        world_folder = true;
+                    }
+                    if theme::ghost_button(ui, "Choose a world .zip…").clicked() {
+                        world_zip = true;
+                    }
+                    if theme::ghost_button(ui, "Rescan").clicked() {
+                        self.start_world_scan();
+                    }
+                });
                 ui.add_space(6.0);
-                if theme::ghost_button(ui, "Cancel").clicked() {
-                    cancel = true;
-                }
+                ui.horizontal(|ui| {
+                    if theme::ghost_button(ui, "Minecraft server folder").clicked() {
+                        server = true;
+                    }
+                    if theme::ghost_button(ui, "Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
             });
-        if server {
+        if let Some(source) = chosen {
+            self.import_menu = false;
+            self.begin_world_import(source);
+        } else if server {
             self.import_menu = false;
             self.import_folder();
         } else if world_folder {
@@ -2487,6 +2674,23 @@ impl App {
                             .size(10.5)
                             .color(theme::MUTED),
                         );
+                        if let Some(world_version) = &source.version {
+                            ui.label(
+                                RichText::new(format!("World version: {world_version}"))
+                                    .size(10.5)
+                                    .color(theme::MUTED),
+                            );
+                            if world_import::version_is_newer(world_version, &self.new.version) {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "This world was saved by Minecraft {world_version}, but this server will run {}. An older server cannot read newer chunks: they are dropped and regenerated, and the log says 'chunk data will be lost'. Safe path: choose {world_version} for the server and keep the original world untouched.",
+                                        self.new.version
+                                    ))
+                                    .size(10.5)
+                                    .color(theme::AMBER),
+                                );
+                            }
+                        }
                         ui.label(
                             RichText::new(format!(
                                 "Destination: {}",
@@ -4392,6 +4596,34 @@ fn join_invite_address(
                             "playit.gg is creating the tunnel and waiting for an address…",
                         )
                         .size(10.5)
+                        .color(theme::MUTED),
+                    );
+                });
+            } else if let Some(last) = info.tunnel_address {
+                theme::inset().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("LAST KNOWN PLAYIT ADDRESS")
+                            .size(10.0)
+                            .strong()
+                            .color(theme::MUTED),
+                    );
+                    ui.label(
+                        RichText::new(last)
+                            .monospace()
+                            .size(15.0)
+                            .color(theme::MUTED),
+                    );
+                    ui.horizontal(|ui| {
+                        if theme::ghost_button(ui, "Copy last playit address").clicked() {
+                            *copy_primary = true;
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "The server is stopped. Crafthost keeps this address and reuses the same playit.gg tunnel on the next start. Free playit addresses can change; if playit gives a new one, the new address is shown when it is live.",
+                        )
+                        .size(9.8)
                         .color(theme::MUTED),
                     );
                 });

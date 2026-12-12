@@ -27,6 +27,17 @@ Crafthost is free. There are no ads and no income from it. The app may check for
 
 These terms may change when a new version is released. If you do not agree with them, do not use Crafthost."#;
 
+/// A stable hash of the accepted text. The startup window compares this, not
+/// only the app version, so a text change brings the window back while an
+/// unchanged text never does.
+pub fn terms_hash() -> String {
+    crate::minecraft::sha256_hex(TERMS.as_bytes())
+}
+
+pub fn privacy_hash() -> String {
+    crate::minecraft::sha256_hex(PRIVACY.as_bytes())
+}
+
 /// Privacy Policy. One constant, shown by the About card and the startup Terms window.
 pub const PRIVACY: &str = r#"Crafthost collects nothing. There is no telemetry, no analytics, no crash reports and no account. You do not sign in, and the app does not build a profile of you.
 
@@ -44,6 +55,15 @@ mod tests {
 
     fn words(text: &str) -> usize {
         text.split_whitespace().count()
+    }
+
+    #[test]
+    fn accepted_text_hashes_are_stable_and_document_specific() {
+        assert_eq!(terms_hash(), terms_hash());
+        assert_eq!(privacy_hash(), privacy_hash());
+        assert_ne!(terms_hash(), privacy_hash());
+        assert_eq!(terms_hash().len(), 64);
+        assert_eq!(privacy_hash().len(), 64);
     }
 
     #[test]

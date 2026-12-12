@@ -76,17 +76,18 @@ impl App {
         });
         ui.add_space(6.0);
 
-        let rows: Vec<(String, String, Status, String, usize)> = self
+        let rows: Vec<(String, String, Status, String, Option<u32>)> = self
             .cfg
             .servers
             .iter()
             .map(|server| {
                 let status = self.status_of(&server.id);
-                let players = self
-                    .runtimes
-                    .get(&server.id)
-                    .map(|runtime| runtime.cache.players.len())
-                    .unwrap_or(0);
+                let players = self.runtimes.get(&server.id).and_then(|runtime| {
+                    runtime.cache.online_count.or_else(|| {
+                        (!runtime.cache.players.is_empty())
+                            .then_some(runtime.cache.players.len() as u32)
+                    })
+                });
                 let meta = if server.software.is_empty() || server.version.is_empty() {
                     status.label().to_string()
                 } else {
@@ -156,7 +157,7 @@ impl App {
                                     );
                                     ui.label(RichText::new(meta).size(10.5).color(theme::MUTED));
                                 });
-                                if *players > 0 {
+                                if let Some(players) = players.filter(|players| *players > 0) {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         theme::chip(ui, &players.to_string(), theme::ACCENT);
                                     });
@@ -187,7 +188,7 @@ impl App {
 
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             ui.add_space(2.0);
-            if theme::ghost_button(ui, "Import existing folder").clicked() {
+            if theme::ghost_button(ui, "Import Minecraft world").clicked() {
                 self.open_import_menu();
             }
             ui.add_space(4.0);
