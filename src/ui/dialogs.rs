@@ -66,8 +66,6 @@ impl App {
         self.playit_setup_dialog(ctx);
         self.app_settings_dialog(ctx);
         self.feedback_dialog(ctx);
-        self.close_running_dialog(ctx);
-        self.update_running_dialog(ctx);
         self.java_runtimes_dialog(ctx);
     }
 
@@ -205,126 +203,6 @@ impl App {
         }
         if close || !open {
             self.java_runtimes_open = false;
-        }
-    }
-
-    fn close_running_dialog(&mut self, ctx: &egui::Context) {
-        if !self.close.show_prompt {
-            return;
-        }
-        let servers = self.running_server_names();
-        let mut stop_and_quit = false;
-        let mut keep_running = false;
-        egui::Window::new("Close Crafthost?")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(460.0)
-            .show(ctx, |ui| {
-                ui.set_width(440.0);
-                ui.label(RichText::new("Servers are still running").size(17.0).strong());
-                ui.label(
-                    RichText::new(
-                        "Crafthost can close safely only after these servers have stopped. Each one gets a normal Stop and the window waits for it to exit.",
-                    )
-                    .size(11.5)
-                    .color(theme::MUTED),
-                );
-                ui.add_space(4.0);
-                for name in &servers {
-                    ui.label(RichText::new(format!("• {name}")).size(12.0).color(theme::TEXT));
-                }
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("Save your world before continuing. This can take a few seconds.")
-                        .size(10.5)
-                        .color(theme::MUTED),
-                );
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if theme::primary_button(ui, "Stop servers & quit").clicked() {
-                        stop_and_quit = true;
-                    }
-                    if theme::ghost_button(ui, "Keep running").clicked() {
-                        keep_running = true;
-                    }
-                });
-            });
-        if stop_and_quit {
-            self.confirm_close_and_stop_servers();
-        }
-        if keep_running {
-            self.cancel_close_prompt();
-        }
-    }
-
-    fn update_running_dialog(&mut self, ctx: &egui::Context) {
-        if !self.update.show_running_prompt {
-            return;
-        }
-        let version = self
-            .update
-            .ready_manifest
-            .as_ref()
-            .or(self.update.found.as_ref())
-            .map(|manifest| manifest.version.clone())
-            .unwrap_or_else(|| "the new version".to_string());
-        let servers = self.update_running_server_names();
-        let mut defer = false;
-        let mut stop_and_update = false;
-        let mut cancel = false;
-        egui::Window::new("Install Crafthost update?")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(500.0)
-            .show(ctx, |ui| {
-                ui.set_width(480.0);
-                ui.label(
-                    RichText::new(format!("Install Crafthost {version}"))
-                        .size(17.0)
-                        .strong(),
-                );
-                ui.label(
-                    RichText::new(
-                        "Crafthost must close to replace its executable. These servers are running now:",
-                    )
-                    .size(11.5)
-                    .color(theme::MUTED),
-                );
-                ui.add_space(4.0);
-                for name in &servers {
-                    ui.label(RichText::new(format!("• {name}")).size(12.0).color(theme::TEXT));
-                }
-                ui.add_space(6.0);
-                let explain = if self.update.close_after_defer {
-                    "You already chose Update on exit, and Crafthost is closing now. Choosing Update on exit stops these servers with a normal Stop, then replaces the executable. Stop servers & update now does the same immediately."
-                } else {
-                    "Update on exit is the safe choice: the verified update is installed after you close Crafthost. Stopping these servers now is required for either choice, and a normal Stop is attempted first."
-                };
-                ui.label(RichText::new(explain).size(10.5).color(theme::MUTED));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if theme::primary_button(ui, "Update on exit").clicked() {
-                        defer = true;
-                    }
-                    if theme::danger_button(ui, "Stop servers & update now").clicked() {
-                        stop_and_update = true;
-                    }
-                    if theme::ghost_button(ui, "Cancel").clicked() {
-                        cancel = true;
-                    }
-                });
-            });
-        if defer {
-            self.defer_update_to_exit();
-        }
-        if stop_and_update {
-            self.confirm_update_install();
-        }
-        if cancel {
-            self.update.show_running_prompt = false;
-            self.update.close_after_defer = false;
         }
     }
 

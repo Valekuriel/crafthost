@@ -23,6 +23,7 @@ use crate::model::{AppConfig, PlayitTunnel, ServerConfig, TunnelProvider};
 use crate::multiworld::{self, WorldEnvironment, WorldSpec};
 use crate::playit;
 use crate::presets::{self, ServerPreset};
+use crate::process_state;
 use crate::runtime::{self, LogKind, Runtime, Status, StopOutcome};
 use crate::schedule::{self, ServerSchedules};
 use crate::software;
@@ -649,28 +650,10 @@ pub struct UpdateUi {
     pub last_success: String,
     pub notice: Option<String>,
     pub notified_version: String,
-    pub show_running_prompt: bool,
     pub pending_on_exit: bool,
-    /// The user closed the window while an update was pending. If a server is
-    /// running, the confirmation dialog must be shown once more before closing.
-    pub close_after_defer: bool,
-    /// Servers that were asked to stop and must reach Stopped before the helper
-    /// may replace the exe. The deadline prevents an update hanging forever.
-    pub stop_ids: Vec<String>,
-    pub stop_deadline: Option<std::time::Instant>,
     /// The app-level settings window owns Crafthost's own updates. The global
     /// top bar opens it on every screen, never a server's Settings tab.
     pub settings_open: bool,
-}
-
-/// A close request that must wait for the live servers to stop. The native
-/// close event is cancelled while this is active, so neither a second click on
-/// the title-bar X nor an Alt+F4 can bypass the confirmation.
-#[derive(Default)]
-pub struct CloseUi {
-    pub show_prompt: bool,
-    pub stop_ids: Vec<String>,
-    pub stop_deadline: Option<std::time::Instant>,
 }
 
 impl Default for UpdateUi {
@@ -691,11 +674,7 @@ impl Default for UpdateUi {
             last_success: preferences.last_success_version,
             notice: None,
             notified_version: String::new(),
-            show_running_prompt: false,
             pending_on_exit: false,
-            close_after_defer: false,
-            stop_ids: Vec::new(),
-            stop_deadline: None,
             settings_open: false,
         }
     }
@@ -1137,9 +1116,6 @@ pub struct App {
     /// Minecraft player faces for the Players tab: disk cache plus background
     /// fetches. A miss draws initials until the face is ready.
     pub player_faces: crate::player_skin::PlayerFaceCache,
-    /// Close confirmation and graceful-stop state for live servers.
-    pub close: CloseUi,
-
     pub jobs: Vec<Job>,
     /// Grace period after the console accepts `stop` before deletion kills the
     /// process. Injectable so tests can exercise the graceful path quickly.
@@ -1383,7 +1359,6 @@ impl App {
             feedback: crate::feedback::FeedbackUi::default(),
             icons: crate::icons::IconCache::default(),
             player_faces: crate::player_skin::PlayerFaceCache::new(crate::model::player_faces_dir()),
-            close: CloseUi::default(),
             jobs: Vec::new(),
             delete_grace: Duration::from_secs(10),
             restore_failures: Vec::new(),
@@ -1440,7 +1415,71 @@ impl App {
         for id in ids {
             app.load_server(&id);
         }
+        app.reattach_saved_servers();
         app
+    }
+
+    /// Adopts every server that kept running after the last Crafthost session.
+    /// A saved PID is trusted only when its process creation time also matches;
+    /// anything else is reported as an unexpected stop with the log tail.
+    fn reattach_saved_servers(&mut self) {
+        for cfg in self.cfg.servers.clone() {
+            let state = match process_state::load(&cfg.id) {
+                Ok(Some(state)) => state,
+                Ok(None) => continue,
+                Err(error) => {
+                    process_state::discard(&cfg.id);
+                    self.toast(
+                        format!("A saved server state was unreadable and was removed: {error}"),
+                        true,
+                    );
+                    continue;
+                }
+            };
+            if state.id != cfg.id || state.dir != cfg.dir {
+                // The entry no longer describes the saved process.
+                process_state::discard(&cfg.id);
+                continue;
+            }
+            // This runtime owns the same folder the state was loaded from, so
+            // stopping a reattached server removes the real state file.
+            let mut runtime = Runtime::with_state_dir(&self.ctx, process_state::state_dir());
+            match process_state::check(&state) {
+                process_state::ProcessCheck::Alive => {
+                    runtime.reattach(&cfg, &state);
+                    self.runtimes.insert(cfg.id.clone(), runtime);
+                    if let Some(ui) = self.server_ui.get_mut(&cfg.id) {
+                        ui.started_port = Some(state.port);
+                    }
+                    self.toast(
+                        format!(
+                            "Reattached to {} (PID {}). Servers keep running when Crafthost closes.",
+                            cfg.name, state.pid
+                        ),
+                        false,
+                    );
+                }
+                check => {
+                    let reason = match check {
+                        process_state::ProcessCheck::Missing => "the process is gone",
+                        process_state::ProcessCheck::StartTimeChanged => {
+                            "the PID now belongs to a different process"
+                        }
+                        process_state::ProcessCheck::Alive => unreachable!(),
+                    };
+                    runtime.recover_stopped(&cfg, &state, reason);
+                    self.runtimes.insert(cfg.id.clone(), runtime);
+                    process_state::discard(&cfg.id);
+                    self.toast(
+                        format!(
+                            "{} stopped unexpectedly while Crafthost was closed. Its last log lines are in the console.",
+                            cfg.name
+                        ),
+                        true,
+                    );
+                }
+            }
+        }
     }
 
     pub fn runtime(&mut self, id: &str) -> &mut Runtime {
@@ -1806,34 +1845,9 @@ impl App {
         blockers
     }
 
-    fn update_running_servers(&self) -> Vec<(String, String)> {
-        let mut servers = Vec::new();
-        for cfg in &self.cfg.servers {
-            if !self.live_status_of(&cfg.id).is_active() {
-                continue;
-            }
-            // Config IDs are distinct even when two servers share a display
-            // name or a folder; every affected entry must be named.
-            servers.push((cfg.id.clone(), cfg.name.clone()));
-        }
-        servers
-    }
-
-    pub fn update_running_server_names(&self) -> Vec<String> {
-        self.running_server_names()
-    }
-
-    /// Display names for live runtimes. This is shared by the updater and a
-    /// normal quit; neither owns the other's close decision.
-    pub fn running_server_names(&self) -> Vec<String> {
-        self.update_running_servers()
-            .into_iter()
-            .map(|(_, name)| name)
-            .collect()
-    }
-
-    /// Ask before restarting when a server is live. The UI then offers
-    /// "Update on exit" as the non-disruptive choice.
+    /// Installing an update never stops a server. The update helper waits for
+    /// this process to exit, replaces the exe, and relaunches; detached servers
+    /// keep running and reattach on the next start.
     pub fn request_update_install(&mut self) {
         if self.update.ready.is_none() {
             return;
@@ -1848,109 +1862,9 @@ impl App {
             );
             return;
         }
-        if self.update_running_servers().is_empty() {
-            self.perform_update();
-        } else {
-            self.update.show_running_prompt = true;
-        }
-    }
-
-    /// Explicit confirmation from the running-server dialog. Servers are stopped
-    /// first; the app then exits and the helper swaps the executable.
-    pub fn confirm_update_install(&mut self) {
-        self.update.show_running_prompt = false;
-        self.update.close_after_defer = false;
-        self.begin_update_after_stop();
-    }
-
-    /// Stop every live server normally, then wait for it to reach Stopped
-    /// before the helper may replace the exe. The app stays open during the
-    /// wait, so the runtime can save and exit instead of being torn down.
-    pub fn begin_update_after_stop(&mut self) {
-        let running = self.update_running_servers();
-        if running.is_empty() {
-            self.perform_update();
-            return;
-        }
-        if !self.update_blockers().is_empty() {
-            self.toast(
-                format!(
-                    "Wait for {} to finish before installing the app update.",
-                    self.update_blockers().join(", ")
-                ),
-                true,
-            );
-            return;
-        }
-        self.update.stop_ids = running.iter().map(|(id, _)| id.clone()).collect();
-        self.update.stop_deadline = Some(std::time::Instant::now() + Duration::from_secs(30));
-        let names: Vec<String> = running.into_iter().map(|(_, name)| name).collect();
-        for id in self.update.stop_ids.clone() {
-            self.stop_server(&id);
-        }
-        self.toast(
-            format!(
-                "Stopping {} before installing the update. Crafthost will stay open until the servers have exited.",
-                names.join(", ")
-            ),
-            false,
-        );
-        self.ctx.request_repaint();
-    }
-
-    pub fn cancel_update_stop(&mut self) {
-        if self.update.stop_deadline.is_none() {
-            return;
-        }
-        self.update.stop_ids.clear();
-        self.update.stop_deadline = None;
-        self.update.pending_on_exit = false;
-        self.update.close_after_defer = false;
-        self.ctx
-            .send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        self.toast(
-            "Update cancelled. Servers that were already asked to stop will finish stopping.",
-            false,
-        );
-    }
-
-    fn poll_update_stop(&mut self, ctx: &egui::Context) {
-        let Some(deadline) = self.update.stop_deadline else {
-            return;
-        };
-        let still_running: Vec<String> = self
-            .update
-            .stop_ids
-            .iter()
-            .filter(|id| self.live_status_of(id).is_active())
-            .cloned()
-            .collect();
-        if !still_running.is_empty() {
-            if std::time::Instant::now() < deadline {
-                ctx.request_repaint_after(Duration::from_millis(200));
-                return;
-            }
-            self.update.stop_ids.clear();
-            self.update.stop_deadline = None;
-            self.update.pending_on_exit = false;
-            // Do not let a still-pending window-close request tear down the
-            // server that just failed to stop.
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.toast(
-                "The update was cancelled because a server did not finish stopping. Stop it manually, then try again.",
-                true,
-            );
-            return;
-        }
-        self.update.stop_ids.clear();
-        self.update.stop_deadline = None;
         self.perform_update();
     }
 
-    /// The card's "Update on exit" is also a restart decision: when servers
-    /// are live, route it through the same named-server confirmation as
-    /// "Install and restart". The confirmation dialog calls
-    /// `defer_update_to_exit` after the user has seen the list.
     pub fn request_update_on_exit(&mut self) {
         if self.update.ready.is_none() {
             return;
@@ -1965,11 +1879,7 @@ impl App {
             );
             return;
         }
-        if self.update_running_servers().is_empty() {
-            self.defer_update_to_exit();
-        } else {
-            self.update.show_running_prompt = true;
-        }
+        self.defer_update_to_exit();
     }
 
     pub fn defer_update_to_exit(&mut self) {
@@ -1986,25 +1896,11 @@ impl App {
             );
             return;
         }
-        self.update.show_running_prompt = false;
         self.update.pending_on_exit = true;
-        let names = self.update_running_server_names();
-        let suffix = if names.is_empty() {
-            String::new()
-        } else {
-            format!(" It will stop {} when Crafthost closes.", names.join(", "))
-        };
         self.toast(
-            format!("The verified update will install when Crafthost closes.{suffix}"),
+            "The verified update will install when Crafthost closes. Running servers keep running.",
             false,
         );
-        // The close path re-opened this dialog because servers were still live.
-        // Now that the user has seen the names and chosen the safe action, finish
-        // the close instead of waiting for another Alt+F4.
-        if self.update.close_after_defer {
-            self.update.close_after_defer = false;
-            self.begin_update_after_stop();
-        }
     }
 
     fn perform_update(&mut self) -> bool {
@@ -2022,8 +1918,6 @@ impl App {
             );
             return false;
         }
-        self.update.stop_ids.clear();
-        self.update.stop_deadline = None;
         let blockers = self.update_blockers();
         if !blockers.is_empty() {
             self.toast(
@@ -2075,10 +1969,8 @@ impl App {
             return false;
         }
         self.update.pending_on_exit = false;
-        self.update.show_running_prompt = false;
-        self.update.close_after_defer = false;
         self.toast(
-            "Crafthost is restarting to finish the verified update.",
+            "Crafthost is restarting to finish the verified update. Running servers keep running.",
             false,
         );
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2089,14 +1981,6 @@ impl App {
         if !self.update.pending_on_exit || !ctx.input(|input| input.viewport().close_requested()) {
             return false;
         }
-        if self.update.stop_deadline.is_some() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.toast(
-                "Crafthost is waiting for the servers to finish stopping before it updates.",
-                false,
-            );
-            return false;
-        }
         if !self.can_close() || !self.update_blockers().is_empty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.toast(
@@ -2105,100 +1989,7 @@ impl App {
             );
             return false;
         }
-        if !self.prepare_pending_update_for_close() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            return false;
-        }
-        true
-    }
-
-    /// The close-time half of the deferred update. Returns true only when the
-    /// app may close and the helper has been launched. If a server started
-    /// after the deferral, this re-opens the named-server dialog instead.
-    pub fn prepare_pending_update_for_close(&mut self) -> bool {
-        if self.update_blockers().is_empty() && !self.update_running_servers().is_empty() {
-            // Never stop a server at close time without naming it again.
-            self.update.show_running_prompt = true;
-            self.update.close_after_defer = true;
-            return false;
-        }
         self.perform_update()
-    }
-
-    /// A close request with live servers waits here until they have stopped.
-    /// This is deliberately separate from the updater's stop list: a normal
-    /// quit must never launch an update helper.
-    fn poll_close_stop(&mut self, ctx: &egui::Context) {
-        let Some(deadline) = self.close.stop_deadline else {
-            return;
-        };
-        let now = std::time::Instant::now();
-        let still_running: Vec<String> = self
-            .close
-            .stop_ids
-            .iter()
-            .filter(|id| self.live_status_of(id).is_active())
-            .cloned()
-            .collect();
-        if still_running.is_empty() && self.can_close() {
-            self.close.stop_ids.clear();
-            self.close.stop_deadline = None;
-            self.close.show_prompt = false;
-            // The original close was cancelled so this dialog could run. Ask
-            // the viewport to close again now that it is safe.
-            self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
-        if now < deadline {
-            ctx.request_repaint_after(Duration::from_millis(200));
-            return;
-        }
-        self.close.stop_ids.clear();
-        self.close.stop_deadline = None;
-        self.close.show_prompt = false;
-        self.ctx
-            .send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        self.toast(
-            "Crafthost is staying open because shutdown work did not finish. Finish or cancel the remaining server or background task, then close again.",
-            true,
-        );
-    }
-
-    /// Starts the normal server Stop sequence, then lets `poll_close_stop`
-    /// request the actual close once every runtime has exited.
-    pub fn confirm_close_and_stop_servers(&mut self) {
-        self.close.show_prompt = false;
-        let running = self.update_running_servers();
-        if running.is_empty() {
-            if self.can_close() {
-                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            } else {
-                self.toast(
-                    "Crafthost cannot close while background work is running. Wait for it to finish, then close again.",
-                    true,
-                );
-            }
-            return;
-        }
-        self.close.stop_ids = running.iter().map(|(id, _)| id.clone()).collect();
-        self.close.stop_deadline = Some(std::time::Instant::now() + Duration::from_secs(30));
-        let names: Vec<String> = running.into_iter().map(|(_, name)| name).collect();
-        for id in self.close.stop_ids.clone() {
-            self.stop_server(&id);
-        }
-        self.toast(
-            format!(
-                "Stopping {} before closing Crafthost. The window stays open until they have exited.",
-                names.join(", ")
-            ),
-            false,
-        );
-        self.ctx.request_repaint();
-    }
-
-    pub fn cancel_close_prompt(&mut self) {
-        self.close.show_prompt = false;
-        self.toast("Close cancelled. The servers are still running.", false);
     }
 
     fn poll_update(&mut self) {
@@ -2804,7 +2595,7 @@ impl App {
         let launch_port = Properties::load(&cfg.dir).port();
         let java_major = self.java_major(selected_java);
         let runtime = self.runtime(id);
-        match runtime.start(&cfg, selected_java, java_major) {
+        match runtime.start(&cfg, selected_java, java_major, launch_port) {
             Ok(()) => {
                 if let Some(ui) = self.server_ui.get_mut(id) {
                     ui.restart_at = None;
@@ -3845,7 +3636,6 @@ impl App {
             && self.playit_pending.is_empty()
             && !self.playit.setup.active
             && self.update.download.is_none()
-            && self.update.stop_deadline.is_none()
             && !self.jobs.iter().any(|job| {
                 !job.finished
                     && matches!(
@@ -5801,7 +5591,7 @@ impl App {
             Status::Stopping => {
                 self.join.error = Some("Wait for the server to finish stopping.".to_string());
             }
-            Status::Stopped => {
+            Status::Stopped | Status::StoppedUnexpectedly => {
                 self.start_server(id);
                 let waiting_for_eula = self.eula_prompt.as_deref() == Some(id);
                 let waiting_for_firewall = self
@@ -8352,8 +8142,6 @@ impl App {
         self.now = ctx.input(|i| i.time);
         self.maybe_start_java_cleanup();
         self.poll_java_cleanup();
-        self.poll_update_stop(ctx);
-        self.poll_close_stop(ctx);
         if let Some(notice) = self.update.notice.take() {
             self.toast(notice, false);
         }
@@ -8550,6 +8338,33 @@ impl App {
             }
             if self.playit_servers.is_empty() && self.playit_pending.is_empty() {
                 self.playit.stop_agent();
+            }
+        }
+        // Keep the saved process description current while a relay is known.
+        // A reattached server may still be running before its relay starts, so
+        // this never erases the last address; it only records a new one.
+        for id in self
+            .cfg
+            .servers
+            .iter()
+            .map(|cfg| cfg.id.clone())
+            .collect::<Vec<_>>()
+        {
+            if !self.status_of(&id).is_active() {
+                continue;
+            }
+            let address = self
+                .tunnels
+                .get(&id)
+                .and_then(tunnel::Tunnel::public_address)
+                .or_else(|| {
+                    self.playit_servers
+                        .get(&id)
+                        .and_then(|tunnels| tunnels.primary.as_ref())
+                        .map(|tunnel| tunnel.address.clone())
+                });
+            if let Some(runtime) = self.runtimes.get(&id) {
+                runtime.note_tunnel_address(address);
             }
         }
         if let Some(result) = self.playit.poll_setup() {
@@ -9402,60 +9217,41 @@ impl App {
         }
 
         let close_requested = ctx.input(|i| i.viewport().close_requested());
-        if close_requested {
-            if self.update.show_running_prompt {
-                // The update dialog owns this decision; a title-bar close must
-                // not dismiss it or exit behind it.
-                if !self.update.close_after_defer {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                }
-            } else if self.close.stop_deadline.is_some() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.toast(
-                    "Crafthost is stopping the servers before it closes. Wait for them to finish.",
-                    false,
-                );
-            } else if !self.update.pending_on_exit && !self.can_close() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                let create_running = self.jobs.iter().any(|job| {
-                    !job.finished
-                        && matches!(
-                            &job.kind,
-                            JobKind::LoaderCreate { .. }
-                                | JobKind::SoftwareCreate { .. }
-                                | JobKind::DirectCreate { .. }
-                        )
-                });
-                let download_running = self.jobs.iter().any(|job| {
-                    !job.finished && matches!(&job.kind, JobKind::ServerDownload { .. })
-                });
-                let java_running = self
-                    .jobs
-                    .iter()
-                    .any(|job| !job.finished && matches!(&job.kind, JobKind::Java { .. }));
-                let tunnel_running = !self.tunnel_pending.is_empty();
-                let update_running = self.update.download.is_some();
-                let message = if update_running {
-                    "The app update is still downloading. Cancel it in Crafthost settings, or wait for it to finish, before closing."
-                } else if create_running {
-                    "A server is still being created. Use Cancel install in the New Server dialog, or wait for it to finish, before closing."
-                } else if download_running {
-                    "A server jar is still downloading. Wait for it to finish, or cancel it in the job banner, before closing."
-                } else if java_running {
-                    "Java is still being downloaded or installed. Wait for the progress dialog to finish before closing."
-                } else if tunnel_running {
-                    "The invite tunnel is connecting. Wait a moment for it to finish or fail before closing."
-                } else {
-                    "A restore or migration is running. Wait for it to finish before closing."
-                };
-                self.toast(message, true);
-            } else if !self.update.pending_on_exit
-                && self.can_close()
-                && !self.update_running_servers().is_empty()
-            {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.close.show_prompt = true;
-            }
+        if close_requested && !self.update.pending_on_exit && !self.can_close() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            let create_running = self.jobs.iter().any(|job| {
+                !job.finished
+                    && matches!(
+                        &job.kind,
+                        JobKind::LoaderCreate { .. }
+                            | JobKind::SoftwareCreate { .. }
+                            | JobKind::DirectCreate { .. }
+                    )
+            });
+            let download_running = self
+                .jobs
+                .iter()
+                .any(|job| !job.finished && matches!(&job.kind, JobKind::ServerDownload { .. }));
+            let java_running = self
+                .jobs
+                .iter()
+                .any(|job| !job.finished && matches!(&job.kind, JobKind::Java { .. }));
+            let tunnel_running = !self.tunnel_pending.is_empty();
+            let update_running = self.update.download.is_some();
+            let message = if update_running {
+                "The app update is still downloading. Cancel it in Crafthost settings, or wait for it to finish, before closing."
+            } else if create_running {
+                "A server is still being created. Use Cancel install in the New Server dialog, or wait for it to finish, before closing."
+            } else if download_running {
+                "A server jar is still downloading. Wait for it to finish, or cancel it in the job banner, before closing."
+            } else if java_running {
+                "Java is still being downloaded or installed. Wait for the progress dialog to finish before closing."
+            } else if tunnel_running {
+                "The invite tunnel is connecting. Wait a moment for it to finish or fail before closing."
+            } else {
+                "A restore or migration is running. Wait for it to finish before closing."
+            };
+            self.toast(message, true);
         }
 
         if self.startup.terms_open || self.startup.whats_new_open {

@@ -25,6 +25,7 @@ use crafthost::model::{config_path, AppConfig, ServerConfig, TunnelProvider};
 use crafthost::player_skin::{Face, FetchedFace, SkinCache, SkinFetcher};
 use crafthost::playit;
 use crafthost::presets::ServerPreset;
+use crafthost::process_state::{self, ServerProcessState};
 use crafthost::runtime::{LogKind, LogLine, Player, Runtime, Shared, Status};
 use crafthost::schedule::{RestartMode, ServerSchedules};
 use crafthost::software::SourceCatalog;
@@ -1523,12 +1524,10 @@ fn title_bar_close_reaches_the_close_path_without_servers() {
         commands.is_empty(),
         "a close with no live server must pass without extra viewport requests: {commands:?}"
     );
-    assert!(!harness.state().close.show_prompt);
-    assert!(!harness.state().update.show_running_prompt);
 }
 
 #[test]
-fn title_bar_close_with_a_running_server_asks_before_stopping_it() {
+fn title_bar_close_with_a_running_server_keeps_it_running() {
     let _guard = serial();
     let _scratch = scratch();
     let dir = server_dir("close-running");
@@ -1545,299 +1544,98 @@ fn title_bar_close_with_a_running_server_asks_before_stopping_it() {
     );
     request_viewport_close(&mut harness);
     let commands = viewport_commands(&harness);
-    assert_eq!(
-        commands,
-        vec![egui::ViewportCommand::CancelClose],
-        "the running-server confirmation must cancel and do nothing else"
+    assert!(
+        !commands.contains(&egui::ViewportCommand::CancelClose),
+        "a running server must not hold the window open: {commands:?}"
     );
-    assert!(harness.state().close.show_prompt);
-    for label in [
-        "Close Crafthost?",
-        "Servers are still running",
-        "• Close Running",
-        "Stop servers & quit",
-        "Keep running",
-    ] {
-        assert!(
-            harness.query_by_label(label).is_some(),
-            "the running-server close prompt should expose {label}"
-        );
-    }
-
-    // A second X while the dialog is open must not slip past it.
-    request_viewport_close(&mut harness);
-    let commands = viewport_commands(&harness);
-    assert_eq!(
-        commands,
-        vec![egui::ViewportCommand::CancelClose],
-        "a second close while the prompt is open must cancel and do nothing else"
-    );
-    assert!(harness.state().close.show_prompt);
-
-    // The centered window settles its height after the first layout pass.
-    harness.run_steps(2);
-    click_window_control(&mut harness, "Stop servers & quit");
-    assert!(!harness.state().close.show_prompt);
     assert_eq!(
         harness.state().live_status_of("close-running"),
-        Status::Stopped,
-        "confirming must actually send the runtime its normal Stop"
+        Status::Running,
+        "closing the window must not stop the server"
     );
     assert!(
-        harness.state().runtimes["close-running"]
+        !harness.state().runtimes["close-running"]
             .shared
             .lock()
             .user_stopped,
-        "the runtime must record an intentional stop, not a crash or kill"
+        "closing must not send the server a stop"
     );
-    assert_eq!(
-        harness.state().close.stop_ids,
-        vec!["close-running".to_string()]
+}
+
+#[test]
+fn close_is_refused_only_while_a_blocking_job_is_running() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("close-blocked");
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config("close-blocked", "Blocked Server", &dir)],
     );
-    // Simulate the real Stopping window: a close while the runtime is still
-    // active must be cancelled, not turned into a second close request.
-    harness
-        .state_mut()
-        .runtime("close-running")
-        .shared
-        .lock()
-        .status = Status::Running;
+    app.runtime("close-blocked").shared.lock().status = Status::Running;
+    let mut harness = harness(app);
+
+    let job = running_job(
+        Some("close-blocked"),
+        Some(&dir),
+        JobKind::Restore {
+            server_id: "close-blocked".to_string(),
+            archive_name: "backup.zip".to_string(),
+        },
+    );
+    harness.state_mut().jobs.push(job);
     request_viewport_close(&mut harness);
     let commands = viewport_commands(&harness);
     assert_eq!(
         commands,
         vec![egui::ViewportCommand::CancelClose],
-        "a close while the server is stopping must cancel and do nothing else"
+        "a restore must keep the window open, but not for the server"
     );
-    harness
-        .state_mut()
-        .runtime("close-running")
-        .shared
-        .lock()
-        .status = Status::Stopped;
-    harness.run_steps(1);
-    let commands = viewport_commands(&harness);
-    assert_eq!(
-        commands,
-        vec![egui::ViewportCommand::Close],
-        "after the runtime reports stopped, the app must request close"
-    );
-    request_viewport_close(&mut harness);
     assert!(
-        !viewport_commands(&harness)
+        harness
+            .state()
+            .toasts
             .iter()
-            .any(|command| matches!(command, egui::ViewportCommand::CancelClose)),
-        "the confirmed close must now pass through the normal close path"
+            .any(|toast| toast.error && toast.text.contains("restore or migration")),
+        "the refused close should name the blocking work"
     );
-}
-
-#[test]
-fn running_server_close_prompt_fits_the_minimum_window_and_can_be_kept_open() {
-    let _guard = serial();
-    let _scratch = scratch();
-    let dir = server_dir("close-keep-running");
-    let mut app = make_app(
-        &egui::Context::default(),
-        vec![server_config("close-keep-running", "Keep Running", &dir)],
-    );
-    app.runtime("close-keep-running").shared.lock().status = Status::Running;
-    let mut harness = harness_sized(app, egui::vec2(1020.0, 640.0));
-
     assert_eq!(
-        click_window_control(&mut harness, "Close window"),
-        vec![egui::ViewportCommand::Close]
-    );
-    request_viewport_close(&mut harness);
-    harness.run_steps(2);
-    assert!(harness.state().close.show_prompt);
-    let area = (0.0, 0.0, 1020.0, 640.0);
-    for label in [
-        "Close Crafthost?",
-        "Servers are still running",
-        "• Keep Running",
-        "Stop servers & quit",
-        "Keep running",
-    ] {
-        assert_inside("close prompt", label, bounds(&harness, label), area);
-    }
-    click_window_control(&mut harness, "Keep running");
-    assert!(!harness.state().close.show_prompt);
-    assert!(harness.state().close.stop_ids.is_empty());
-    assert_eq!(
-        harness.state().status_of("close-keep-running"),
+        harness.state().live_status_of("close-blocked"),
         Status::Running,
-        "cancelling the close must leave the server alone"
+        "even a refused close must not stop the server"
     );
 }
 
 #[test]
-fn close_wait_times_out_without_exiting_when_a_job_blocks_can_close() {
+fn update_on_exit_leaves_running_servers_alone() {
     let _guard = serial();
     let _scratch = scratch();
-    let dir = server_dir("close-timeout");
+    let dir = server_dir("update-on-exit");
+    let ctx = egui::Context::default();
     let mut app = make_app(
-        &egui::Context::default(),
-        vec![server_config("close-timeout", "Timeout Server", &dir)],
+        &ctx,
+        vec![server_config("update-on-exit", "Still Running", &dir)],
     );
-    app.runtime("close-timeout").shared.lock().status = Status::Running;
-    let mut harness = harness(app);
+    app.runtime("update-on-exit").shared.lock().status = Status::Running;
+    app.update.ready = Some(PathBuf::from("verified-update.exe"));
 
-    assert_eq!(
-        click_window_control(&mut harness, "Close window"),
-        vec![egui::ViewportCommand::Close]
-    );
-    request_viewport_close(&mut harness);
-    harness.run_steps(2);
-    click_window_control(&mut harness, "Stop servers & quit");
-    assert_eq!(
-        harness.state().live_status_of("close-timeout"),
-        Status::Stopped
-    );
+    app.request_update_on_exit();
 
-    // The server is gone, but a restore job keeps can_close false. The close
-    // must wait rather than racing the worker that is touching the folder.
-    let job = running_job(
-        Some("close-timeout"),
-        Some(&dir),
-        JobKind::Restore {
-            server_id: "close-timeout".to_string(),
-            archive_name: "backup.zip".to_string(),
-        },
+    assert!(app.update.pending_on_exit);
+    assert_eq!(
+        app.live_status_of("update-on-exit"),
+        Status::Running,
+        "deferring an update must not stop a running server"
     );
-    harness.state_mut().jobs.push(job);
-    harness.run_steps(1);
-    let commands = viewport_commands(&harness);
     assert!(
-        !commands.contains(&egui::ViewportCommand::Close),
-        "a blocking job must keep the close from firing: {commands:?}"
-    );
-    assert!(harness.state().close.stop_deadline.is_some());
-
-    // Do not wait thirty real seconds in a UI test; move the safety deadline
-    // into the past and prove the timeout cancels instead of exiting.
-    harness.state_mut().close.stop_deadline = Some(Instant::now() - Duration::from_secs(1));
-    harness.run_steps(1);
-    let commands = viewport_commands(&harness);
-    assert_eq!(
-        commands,
-        vec![egui::ViewportCommand::CancelClose],
-        "the expired close wait must cancel and do nothing else"
-    );
-    assert!(harness.state().close.stop_ids.is_empty());
-    assert!(!harness.state().close.show_prompt);
-    assert!(
-        harness
-            .state()
-            .toasts
+        app.toasts
             .iter()
-            .any(|toast| toast.error && toast.text.contains("shutdown work did not finish")),
-        "the timeout should explain why the app stayed open"
-    );
-}
-
-#[test]
-fn close_confirm_refuses_to_exit_when_a_blocking_job_appeared() {
-    let _guard = serial();
-    let _scratch = scratch();
-    let dir = server_dir("close-race");
-    let mut app = make_app(
-        &egui::Context::default(),
-        vec![server_config("close-race", "Close Race", &dir)],
-    );
-    app.runtime("close-race").shared.lock().status = Status::Running;
-    let mut harness = harness(app);
-
-    assert_eq!(
-        click_window_control(&mut harness, "Close window"),
-        vec![egui::ViewportCommand::Close]
-    );
-    request_viewport_close(&mut harness);
-    harness.run_steps(2);
-
-    // The server stops while the prompt is open, then a restore job starts.
-    harness
-        .state_mut()
-        .runtime("close-race")
-        .shared
-        .lock()
-        .status = Status::Stopped;
-    let job = running_job(
-        Some("close-race"),
-        Some(&dir),
-        JobKind::Restore {
-            server_id: "close-race".to_string(),
-            archive_name: "backup.zip".to_string(),
-        },
-    );
-    harness.state_mut().jobs.push(job);
-    harness.run_steps(2);
-    let commands = click_window_control(&mut harness, "Stop servers & quit");
-    assert!(
-        !commands.contains(&egui::ViewportCommand::Close),
-        "the empty-running branch must respect can_close: {commands:?}"
-    );
-    assert!(!harness.state().close.show_prompt);
-    assert!(harness.state().close.stop_ids.is_empty());
-    assert!(
-        harness
-            .state()
-            .toasts
+            .any(|toast| toast.text.contains("Running servers keep running")),
+        "the deferred update should say that servers stay up: {:?}",
+        app.toasts
             .iter()
-            .any(|toast| toast.error && toast.text.contains("background work")),
-        "the refused close should explain the blocking job"
+            .map(|toast| &toast.text)
+            .collect::<Vec<_>>()
     );
-}
-
-#[test]
-fn title_bar_close_with_a_pending_update_reopens_the_update_confirmation() {
-    let _guard = serial();
-    let _scratch = scratch();
-    let dir = server_dir("close-update");
-    let mut app = make_app(
-        &egui::Context::default(),
-        vec![server_config("close-update", "Update Running", &dir)],
-    );
-    app.runtime("close-update").shared.lock().status = Status::Running;
-    app.update.pending_on_exit = true;
-    let mut harness = harness(app);
-
-    assert_eq!(
-        click_window_control(&mut harness, "Close window"),
-        vec![egui::ViewportCommand::Close]
-    );
-    request_viewport_close(&mut harness);
-    let commands = viewport_commands(&harness);
-    assert_eq!(
-        commands,
-        vec![egui::ViewportCommand::CancelClose],
-        "the pending-update confirmation must cancel exactly once and not exit"
-    );
-    assert!(harness.state().update.show_running_prompt);
-    assert!(harness.state().update.close_after_defer);
-    assert!(
-        !harness.state().close.show_prompt,
-        "the normal-close prompt must not stack behind the update prompt"
-    );
-    for label in [
-        "Install Crafthost update?",
-        "Update on exit",
-        "Stop servers & update now",
-    ] {
-        assert!(
-            harness.query_by_label(label).is_some(),
-            "the pending-update confirmation should expose {label}"
-        );
-    }
-
-    // A second X while the update dialog is open must keep it open, not exit.
-    request_viewport_close(&mut harness);
-    assert_eq!(
-        viewport_commands(&harness),
-        vec![egui::ViewportCommand::CancelClose],
-        "a second close while the update dialog is open must cancel exactly once"
-    );
-    assert!(harness.state().update.show_running_prompt);
-    assert!(harness.state().update.close_after_defer);
 }
 
 #[test]
@@ -3882,6 +3680,7 @@ fn tabs_render_and_console_sends_commands() {
         let runtime = app.runtime("tabs");
         let mut inner = runtime.shared.lock();
         inner.status = Status::Running;
+        inner.stdin = Some(Box::new(FailingStdin));
         inner.started_at = Some(Instant::now() - Duration::from_secs(3725));
         inner.players.push(Player {
             name: "Steve".to_string(),
@@ -10844,13 +10643,13 @@ fn console_scrollback_survives_a_real_restart_and_stays_per_server() {
         let runtime = app.runtime(id_a);
         cfg.pro_launch_override = first.to_string();
         runtime
-            .start(&cfg, program, None)
+            .start(&cfg, program, None, 25565)
             .expect("the first real run starts");
         wait_for_real_output(runtime, "first-run");
 
         cfg.pro_launch_override = second.to_string();
         runtime
-            .start(&cfg, program, None)
+            .start(&cfg, program, None, 25565)
             .expect("the second real run starts");
         wait_for_real_output(runtime, "second-run");
     }
@@ -10885,7 +10684,10 @@ fn console_scrollback_survives_a_real_restart_and_stays_per_server() {
     // A real draft typed for A must not follow the user to B.
     {
         let runtime = harness.state_mut().runtime(id_a);
-        runtime.shared.lock().status = Status::Running;
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(FailingStdin));
+        drop(inner);
         runtime.shared.bump();
     }
     harness.run_steps(2);
@@ -18895,7 +18697,7 @@ fn update_download_verifies_hash_and_exposes_a_ready_staged_file() {
 }
 
 #[test]
-fn update_install_asks_before_restarting_a_running_server_and_can_wait_for_exit() {
+fn update_on_exit_with_a_running_server_keeps_it_running() {
     let _guard = serial();
     let _scratch = scratch();
 
@@ -18908,38 +18710,25 @@ fn update_install_asks_before_restarting_a_running_server_and_can_wait_for_exit(
     let runtime = Runtime::new(&ctx);
     runtime.shared.lock().status = Status::Running;
     app.runtimes.insert("update-running".to_string(), runtime);
-    let bytes = b"staged update";
-    let staged = java_runtime::runtime_root(&dir).join("unused");
-    let _ = staged;
-    let ready = update::staged_path("9.9.9");
-    fs::create_dir_all(ready.parent().unwrap()).unwrap();
-    fs::write(&ready, bytes).unwrap();
-    let manifest = update_test_manifest(
-        "9.9.9",
-        "https://crafthost-ra09ml.freebuff.site/downloads/Crafthost-9.9.9.exe",
-        bytes,
-    );
-    app.update.found = Some(manifest.clone());
-    app.update.ready = Some(ready);
-    app.update.ready_manifest = Some(manifest);
-    // Both card actions must go through the same named-server prompt.
+    app.update.ready = Some(update::staged_path("9.9.9"));
+
     app.request_update_on_exit();
-    assert!(
-        app.update.show_running_prompt,
-        "a running server must open a confirmation dialog, not restart silently"
-    );
-    assert_eq!(
-        app.update_running_server_names(),
-        vec!["Running Server".to_string()]
-    );
-    app.defer_update_to_exit();
+
     assert!(app.update.pending_on_exit);
-    assert!(!app.update.show_running_prompt);
+    assert_eq!(
+        app.live_status_of("update-running"),
+        Status::Running,
+        "the update must not stop a running server"
+    );
+    assert!(
+        !app.runtimes["update-running"].shared.lock().user_stopped,
+        "the update path must not send a stop command"
+    );
     assert!(
         app.toasts
             .iter()
-            .any(|toast| toast.text.contains("when Crafthost closes")),
-        "the deferred install should be explained: {:?}",
+            .any(|toast| toast.text.contains("Running servers keep running")),
+        "the deferred install should explain that servers stay up: {:?}",
         app.toasts
             .iter()
             .map(|toast| &toast.text)
@@ -18978,10 +18767,6 @@ fn update_install_is_refused_while_a_runtime_job_is_mid_flight() {
     app.jobs.push(job);
     app.request_update_install();
     assert!(
-        !app.update.show_running_prompt,
-        "the running-server dialog must not hide a hard blocker"
-    );
-    assert!(
         app.toasts
             .iter()
             .any(|toast| toast.text.contains("Java runtime install")),
@@ -18991,71 +18776,6 @@ fn update_install_is_refused_while_a_runtime_job_is_mid_flight() {
             .map(|toast| &toast.text)
             .collect::<Vec<_>>()
     );
-}
-
-#[test]
-fn deferred_update_asks_again_if_a_server_started_before_close() {
-    let _guard = serial();
-    let _scratch = scratch();
-
-    let dir = server_dir("update-deferred-close");
-    let ctx = egui::Context::default();
-    let mut app = make_app(
-        &ctx,
-        vec![server_config(
-            "update-deferred-close",
-            "Started Later",
-            &dir,
-        )],
-    );
-    app.update.pending_on_exit = true;
-    assert!(app.update_running_server_names().is_empty());
-
-    let runtime = Runtime::new(&ctx);
-    runtime.shared.lock().status = Status::Running;
-    app.runtimes
-        .insert("update-deferred-close".to_string(), runtime);
-
-    assert!(
-        !app.prepare_pending_update_for_close(),
-        "the close must be refused until the later-started server is named"
-    );
-    assert!(app.update.show_running_prompt);
-    assert!(app.update.close_after_defer);
-    assert_eq!(
-        app.update_running_server_names(),
-        vec!["Started Later".to_string()]
-    );
-}
-
-#[test]
-fn update_waits_for_the_named_server_to_reach_stopped() {
-    let _guard = serial();
-    let _scratch = scratch();
-
-    let dir = server_dir("update-graceful-stop");
-    let ctx = egui::Context::default();
-    let mut app = make_app(
-        &ctx,
-        vec![server_config("update-graceful-stop", "Saving Server", &dir)],
-    );
-    let runtime = Runtime::new(&ctx);
-    runtime.shared.lock().status = Status::Running;
-    app.runtimes
-        .insert("update-graceful-stop".to_string(), runtime);
-
-    app.confirm_update_install();
-
-    assert!(
-        app.update.stop_deadline.is_some(),
-        "the app must stay open while the server stops"
-    );
-    assert_eq!(
-        app.update.stop_ids,
-        vec!["update-graceful-stop".to_string()]
-    );
-    assert!(!app.update.show_running_prompt);
-    assert!(!app.update.close_after_defer);
 }
 
 #[test]
@@ -21985,4 +21705,145 @@ fn deleting_a_server_forgets_its_refused_joins() {
         !app.runtimes.contains_key(id),
         "deleting the server must drop its session-only refused joins"
     );
+}
+
+// ------------------------------------------------------- detached processes
+
+fn saved_process(id: &str, dir: &Path, pid: u32, start_time: u64) -> ServerProcessState {
+    let mut state = ServerProcessState::new(
+        id,
+        "Saved Server",
+        dir,
+        &dir.join("server.jar"),
+        pid,
+        start_time,
+        25566,
+        1024,
+        3072,
+    );
+    state.log_path = dir.join("logs").join("latest.log");
+    state.tunnel = Some("quiet-forest.joinmc.link".to_string());
+    state
+}
+
+#[test]
+fn startup_reattaches_to_a_live_saved_process_with_its_log_tail() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let id = "reattach-live";
+    let dir = server_dir(id);
+    fs::create_dir_all(dir.join("logs")).unwrap();
+    {
+        let mut file = fs::File::create(dir.join("logs/latest.log")).unwrap();
+        writeln!(
+            file,
+            "[12:00:00] [Server thread/INFO]: Done (1.234s)! For help, type help"
+        )
+        .unwrap();
+    }
+    let pid = std::process::id();
+    let start = process_state::process_start_time(pid).expect("test process creation time");
+    let mut state = saved_process(id, &dir, pid, start);
+    state.started_unix_ms = process_state::unix_ms().saturating_sub(120_000);
+    process_state::write(&state).unwrap();
+
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, vec![server_config(id, "Saved Server", &dir)]);
+
+    assert_eq!(app.status_of(id), Status::Running);
+    let runtime = app
+        .runtimes
+        .get(id)
+        .expect("the saved server was reattached");
+    assert!(runtime.is_reattached());
+    assert_eq!(runtime.pid(), Some(pid));
+    assert!(!runtime.can_accept_commands());
+    assert_eq!(app.server_ui[id].started_port, Some(25566));
+    assert!(runtime.uptime_secs().unwrap_or(0) >= 119);
+    let logs: Vec<&str> = runtime
+        .cache
+        .logs
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect();
+    assert!(logs.iter().any(|line| line.contains("Reattached to")));
+    assert!(logs.iter().any(|line| line.contains("Done (1.234s)")));
+    assert!(logs
+        .iter()
+        .any(|line| line.contains("Last known public address: quiet-forest.joinmc.link")));
+    assert!(
+        process_state::load(id).unwrap().is_some(),
+        "a live server keeps its state file"
+    );
+
+    process_state::discard(id);
+}
+
+#[test]
+fn startup_reports_a_start_time_mismatch_as_stopped_unexpectedly() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let id = "reattach-pid-reuse";
+    let dir = server_dir(id);
+    fs::create_dir_all(dir.join("logs")).unwrap();
+    {
+        let mut file = fs::File::create(dir.join("logs/latest.log")).unwrap();
+        writeln!(file, "[12:00:00] [Server thread/INFO]: the last crash line").unwrap();
+    }
+    let pid = std::process::id();
+    let start = process_state::process_start_time(pid).expect("test process creation time");
+    let state = saved_process(id, &dir, pid, start.wrapping_add(1));
+    process_state::write(&state).unwrap();
+
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, vec![server_config(id, "Saved Server", &dir)]);
+
+    assert_eq!(app.status_of(id), Status::StoppedUnexpectedly);
+    let runtime = app.runtimes.get(id).expect("the dead server has a runtime");
+    assert!(runtime.cache.crashed);
+    assert!(
+        runtime
+            .cache
+            .exit_note
+            .as_deref()
+            .is_some_and(|note| note.contains("different process")),
+        "the reason must name the PID mismatch: {:?}",
+        runtime.cache.exit_note
+    );
+    let logs: Vec<&str> = runtime
+        .cache
+        .logs
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect();
+    assert!(logs.iter().any(|line| line.contains("the last crash line")));
+    assert!(logs
+        .iter()
+        .any(|line| line.contains("stopped unexpectedly while Crafthost was closed")));
+    assert!(
+        process_state::load(id).unwrap().is_none(),
+        "the report is shown once, then the stale state is removed"
+    );
+}
+
+#[test]
+fn startup_reports_a_gone_pid_as_stopped_unexpectedly() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let id = "reattach-gone";
+    let dir = server_dir(id);
+    let state = saved_process(id, &dir, u32::MAX, 1);
+    process_state::write(&state).unwrap();
+
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, vec![server_config(id, "Saved Server", &dir)]);
+
+    assert_eq!(app.status_of(id), Status::StoppedUnexpectedly);
+    let runtime = app.runtimes.get(id).expect("the dead server has a runtime");
+    assert!(runtime
+        .cache
+        .exit_note
+        .as_deref()
+        .is_some_and(|note| note.contains("gone")));
+    assert!(process_state::load(id).unwrap().is_none());
 }

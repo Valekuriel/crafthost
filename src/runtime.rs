@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::minecraft;
 use crate::model::ServerConfig;
+use crate::process_state::{self, ServerProcessState};
 use crate::theme;
 
 pub const MAX_LOGS: usize = 6000;
@@ -28,6 +29,9 @@ const LOG_TAIL_BYTES: u64 = 512 * 1024;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
     Stopped,
+    /// The saved process was gone on the next start, or it exited while the
+    /// app was attached. It is not running, and the reason stays visible.
+    StoppedUnexpectedly,
     Starting,
     Running,
     Stopping,
@@ -37,6 +41,7 @@ impl Status {
     pub fn label(&self) -> &'static str {
         match self {
             Status::Stopped => "Offline",
+            Status::StoppedUnexpectedly => "Stopped unexpectedly",
             Status::Starting => "Starting",
             Status::Running => "Online",
             Status::Stopping => "Stopping",
@@ -46,6 +51,7 @@ impl Status {
     pub fn color(&self) -> egui::Color32 {
         match self {
             Status::Stopped => theme::MUTED,
+            Status::StoppedUnexpectedly => theme::RED,
             Status::Starting => theme::AMBER,
             Status::Running => theme::ACCENT,
             Status::Stopping => theme::AMBER,
@@ -53,7 +59,7 @@ impl Status {
     }
 
     pub fn is_active(&self) -> bool {
-        !matches!(self, Status::Stopped)
+        matches!(self, Status::Starting | Status::Running | Status::Stopping)
     }
 }
 
@@ -519,6 +525,13 @@ pub struct Inner {
     pub started_at: Option<Instant>,
     pub stopped_at: Option<Instant>,
     pub child: Option<Child>,
+    /// A detached process reattached after an app restart. It has no child
+    /// handle and no stdin; Stop terminates the recorded PID instead.
+    pub server_process: Option<ServerProcessState>,
+    pub external: bool,
+    /// Wall-clock launch time, used for uptime after a reattach. `started_at`
+    /// (an Instant) cannot be reconstructed from a saved file.
+    pub started_unix_ms: Option<u64>,
     /// A trait object so tests can capture what the queue sends without a JVM.
     pub stdin: Option<Box<dyn Write + Send>>,
     /// Config the current/last process was launched with.
@@ -548,6 +561,9 @@ impl Default for Inner {
             started_at: None,
             stopped_at: None,
             child: None,
+            server_process: None,
+            external: false,
+            started_unix_ms: None,
             stdin: None,
             started_with: None,
             generation: 0,
@@ -728,6 +744,114 @@ fn buffer_line(inner: &mut Inner, line: LogLine) {
     }
 }
 
+/// Follows a server's own log while the app only has the detached process.
+/// The tail already imported by `reattach` sets the starting offset, so old
+/// lines are never shown twice. A rotated (shorter) file restarts at zero.
+fn spawn_external_watcher(
+    shared: Arc<Shared>,
+    state: ServerProcessState,
+    generation: u64,
+    state_root: PathBuf,
+) {
+    std::thread::spawn(move || {
+        let mut offset = std::fs::metadata(&state.log_path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let mut partial = Vec::new();
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            {
+                let g = shared.lock();
+                if g.generation != generation || !g.external {
+                    return;
+                }
+            }
+            read_new_log_lines(&state.log_path, &mut offset, &mut partial, |line| {
+                shared.ingest(&line);
+            });
+            if process_state::is_alive(&state) {
+                continue;
+            }
+            // One last read catches output written between the poll and exit.
+            read_new_log_lines(&state.log_path, &mut offset, &mut partial, |line| {
+                shared.ingest(&line);
+            });
+            let mut g = shared.lock();
+            if g.generation != generation || !g.external {
+                return;
+            }
+            g.status = Status::StoppedUnexpectedly;
+            g.crashed = true;
+            g.exit_note = Some("the process exited while Crafthost was attached".to_string());
+            g.external = false;
+            g.server_process = None;
+            g.started_unix_ms = None;
+            g.stopped_at = Some(Instant::now());
+            g.players.clear();
+            g.whitelist_add = None;
+            g.outstanding_whitelist_adds.clear();
+            g.generation = g.generation.wrapping_add(1);
+            push_line(
+                &mut g,
+                LogLine {
+                    text: "Server stopped unexpectedly (the process exited).".to_string(),
+                    kind: LogKind::Error,
+                    seq: 0,
+                    history: false,
+                },
+            );
+            process_state::remove_in(&state_root, &state.id);
+            drop(g);
+            shared.bump();
+            return;
+        }
+    });
+}
+
+fn read_new_log_lines(
+    path: &Path,
+    offset: &mut u64,
+    partial: &mut Vec<u8>,
+    mut emit: impl FnMut(String),
+) {
+    use std::fs::File;
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(mut file) = File::open(path) else {
+        return;
+    };
+    let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    if len < *offset {
+        *offset = 0;
+        partial.clear();
+    }
+    if len == *offset {
+        return;
+    }
+    if file.seek(SeekFrom::Start(*offset)).is_err() {
+        return;
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return;
+    }
+    *offset = offset.saturating_add(bytes.len() as u64);
+    partial.extend_from_slice(&bytes);
+    while let Some(position) = partial.iter().position(|byte| *byte == b'\n') {
+        let line: Vec<u8> = partial.drain(..=position).collect();
+        let text = String::from_utf8_lossy(&line[..line.len().saturating_sub(1)])
+            .trim_end_matches('\r')
+            .to_string();
+        if !text.is_empty() {
+            emit(text);
+        }
+    }
+    // A corrupt or endless line must not grow memory without bound.
+    if partial.len() > 64 * 1024 {
+        partial.clear();
+    }
+}
+
 /// Reads the last `max_lines` lines of a server log without loading the whole
 /// file. Only the final [`LOG_TAIL_BYTES`] are read; a line cut by the seek is
 /// discarded so the first line is always complete. When
@@ -876,7 +1000,9 @@ pub struct Cache {
     pub crashed: bool,
     pub exit_note: Option<String>,
     pub started_at: Option<Instant>,
+    pub started_unix_ms: Option<u64>,
     pub stopped_at: Option<Instant>,
+    pub external: bool,
 }
 
 /// The exact argument list handed to Java. Pro mode can replace the whole
@@ -957,18 +1083,19 @@ pub struct Runtime {
     pub shared: Arc<Shared>,
     cached_rev: u64,
     pub cache: Cache,
+    /// Where this runtime writes the detached-process description. Tests use a
+    /// scratch folder; production uses `%APPDATA%\Crafthost\server-state`.
+    state_root: PathBuf,
 }
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        // Never leave a server process behind when the panel (or a test) goes away.
-        let mut inner = self.shared.lock();
-        inner.user_stopped = true;
-        inner.generation = inner.generation.wrapping_add(1);
-        if let Some(child) = inner.child.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        // Stop this runtime's watcher and waiter threads. A real JVM is NOT
+        // killed: surviving an app close is the point of the state file.
+        let mut g = self.shared.lock();
+        g.generation = g.generation.wrapping_add(1);
+        g.external = false;
+        g.server_process = None;
     }
 }
 
@@ -984,19 +1111,33 @@ impl Default for Cache {
             crashed: false,
             exit_note: None,
             started_at: None,
+            started_unix_ms: None,
             stopped_at: None,
+            external: false,
         }
     }
 }
 
 impl Runtime {
     pub fn new(ctx: &egui::Context) -> Self {
+        #[cfg(test)]
+        let state_root =
+            std::env::temp_dir().join(format!("crafthost-runtime-state-{}", std::process::id()));
+        #[cfg(not(test))]
+        let state_root = process_state::state_dir();
+        Self::with_state_dir(ctx, state_root)
+    }
+
+    /// The app always uses the real data folder. Unit tests use a scratch
+    /// folder so a fake launch never writes into the owner's profile.
+    pub fn with_state_dir(ctx: &egui::Context, state_root: PathBuf) -> Self {
         let shared = Shared::new();
         shared.set_ctx(ctx);
         Self {
             shared,
             cached_rev: 0,
             cache: Cache::default(),
+            state_root,
         }
     }
 
@@ -1016,7 +1157,9 @@ impl Runtime {
         self.cache.crashed = g.crashed;
         self.cache.exit_note = g.exit_note.clone();
         self.cache.started_at = g.started_at;
+        self.cache.started_unix_ms = g.started_unix_ms;
         self.cache.stopped_at = g.stopped_at;
+        self.cache.external = g.external;
         let skip = g.logs.len().saturating_sub(VISIBLE_LOGS);
         self.cache.logs = g.logs.iter().skip(skip).cloned().collect();
     }
@@ -1098,9 +1241,24 @@ impl Runtime {
         self.shared.lock().status
     }
 
-    /// OS id of the server process, if one is attached.
+    /// OS id of the server process, if one is attached or reattached.
     pub fn pid(&self) -> Option<u32> {
-        self.shared.lock().child.as_ref().map(|child| child.id())
+        let g = self.shared.lock();
+        g.child
+            .as_ref()
+            .map(Child::id)
+            .or_else(|| g.server_process.as_ref().map(|state| state.pid))
+    }
+
+    /// True when this runtime adopted a process started by an earlier app
+    /// session. Such a server has no stdin, so console input is unavailable
+    /// until it is restarted from Crafthost.
+    pub fn is_reattached(&self) -> bool {
+        self.shared.lock().external
+    }
+
+    pub fn can_accept_commands(&self) -> bool {
+        self.shared.lock().stdin.is_some()
     }
 
     /// Config the current/last process was launched with (not the current draft).
@@ -1109,10 +1267,18 @@ impl Runtime {
     }
 
     pub fn uptime_secs(&self) -> Option<u64> {
-        match self.cache.status {
-            Status::Stopped => None,
-            _ => self.cache.started_at.map(|t| t.elapsed().as_secs()),
+        if !self.cache.status.is_active() {
+            return None;
         }
+        if let Some(started) = self.cache.started_unix_ms {
+            return Some(
+                process_state::unix_ms()
+                    .saturating_sub(started)
+                    .checked_div(1000)
+                    .unwrap_or(0),
+            );
+        }
+        self.cache.started_at.map(|t| t.elapsed().as_secs())
     }
 
     pub fn start(
@@ -1120,6 +1286,7 @@ impl Runtime {
         cfg: &ServerConfig,
         java: &str,
         java_major: Option<u32>,
+        port: u16,
     ) -> Result<(), String> {
         {
             let g = self.shared.lock();
@@ -1149,6 +1316,45 @@ impl Runtime {
             .spawn()
             .map_err(|e| format!("Could not launch Java ({java}): {e}"))?;
 
+        // A bare PID is not an identity: Windows reuses PIDs. Record the exact
+        // process creation time before the JVM can outlive this app. A process
+        // that already exited (for example a bad command) needs no reattach
+        // file; its waiter reports the exit.
+        let pid = child.id();
+        let mut start_time = None;
+        for _ in 0..20 {
+            if let Some(time) = process_state::process_start_time(pid) {
+                start_time = Some(time);
+                break;
+            }
+            if child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let state = start_time.map(|start_time| {
+            ServerProcessState::new(
+                &cfg.id,
+                &cfg.name,
+                &cfg.dir,
+                &cfg.jar_path(),
+                pid,
+                start_time,
+                port,
+                cfg.memory_min_mb,
+                cfg.memory_max_mb,
+            )
+        });
+        if let Some(state) = &state {
+            if let Err(error) = process_state::write_in(&self.state_root, state) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "Could not save the server state ({error}). The server was stopped."
+                ));
+            }
+        }
+
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
@@ -1160,11 +1366,14 @@ impl Runtime {
                 .take()
                 .map(|stdin| Box::new(stdin) as Box<dyn Write + Send>);
             g.child = Some(child);
+            g.server_process = state;
+            g.external = false;
             g.status = Status::Starting;
             g.crashed = false;
             g.user_stopped = false;
             g.exit_note = None;
             g.started_at = Some(Instant::now());
+            g.started_unix_ms = Some(process_state::unix_ms());
             g.stopped_at = None;
             g.started_with = Some(cfg.clone());
             g.generation = g.generation.wrapping_add(1);
@@ -1200,6 +1409,7 @@ impl Runtime {
         self.shared.bump();
         self.shared
             .push(LogKind::System, format!("Launching \"{}\" ...", cfg.name));
+        let state_root = self.state_root.clone();
 
         if let Some(stdout) = stdout {
             let shared = self.shared.clone();
@@ -1232,13 +1442,25 @@ impl Runtime {
                 Ok(Some(status)) => {
                     g.child = None;
                     g.stdin = None;
-                    g.status = Status::Stopped;
+                    g.external = false;
+                    g.started_unix_ms = None;
+                    if let Some(saved) = g.server_process.take() {
+                        // The app saw this exit, clean or not, so it owns the
+                        // report now. A file left for the next start would
+                        // repeat the same news.
+                        process_state::remove_in(&state_root, &saved.id);
+                    }
                     g.stopped_at = Some(Instant::now());
                     g.players.clear();
                     g.whitelist_add = None;
                     g.outstanding_whitelist_adds.clear();
                     let crashed = !g.user_stopped && !status.success();
                     g.crashed = crashed;
+                    if crashed {
+                        g.status = Status::StoppedUnexpectedly;
+                    } else {
+                        g.status = Status::Stopped;
+                    }
                     g.exit_note = Some(match status.code() {
                         Some(code) => format!("process exited with code {code}"),
                         None => "process was terminated".to_string(),
@@ -1271,6 +1493,11 @@ impl Runtime {
                 Err(_) => {
                     g.child = None;
                     g.stdin = None;
+                    g.external = false;
+                    g.started_unix_ms = None;
+                    if let Some(saved) = g.server_process.take() {
+                        process_state::remove_in(&state_root, &saved.id);
+                    }
                     g.status = Status::Stopped;
                     g.outstanding_whitelist_adds.clear();
                     drop(g);
@@ -1516,6 +1743,47 @@ impl Runtime {
         if !g.status.is_active() {
             return StopOutcome::NotRunning;
         }
+        if let Some(state) = g.server_process.clone().filter(|_| g.external) {
+            g.user_stopped = true;
+            drop(g);
+            let stopped = process_state::terminate(&state);
+            let mut g = self.shared.lock();
+            if !stopped {
+                g.user_stopped = false;
+                g.status = Status::Running;
+                drop(g);
+                self.shared.bump();
+                return StopOutcome::Failed(
+                    "could not stop the reattached server process; it is still running".to_string(),
+                );
+            }
+            // The watcher must not report this intentional stop as a crash.
+            g.generation = g.generation.wrapping_add(1);
+            g.external = false;
+            g.server_process = None;
+            g.stdin = None;
+            g.started_unix_ms = None;
+            g.status = Status::Stopped;
+            g.crashed = false;
+            g.stopped_at = Some(Instant::now());
+            g.exit_note = Some("the server was stopped from Crafthost".to_string());
+            g.players.clear();
+            g.whitelist_add = None;
+            g.outstanding_whitelist_adds.clear();
+            process_state::remove_in(&self.state_root, &state.id);
+            push_line(
+                &mut g,
+                LogLine {
+                    text: "Server process stopped.".to_string(),
+                    kind: LogKind::System,
+                    seq: 0,
+                    history: false,
+                },
+            );
+            drop(g);
+            self.shared.bump();
+            return StopOutcome::Sent;
+        }
         g.user_stopped = true;
         // BungeeCord shuts down with `end`, not the Bukkit/Vanilla `stop`.
         let stop_command = if g
@@ -1580,9 +1848,52 @@ impl Runtime {
     /// state immediately and no child survives this call.
     pub fn kill(&self) {
         let mut g = self.shared.lock();
+        if let Some(state) = g.server_process.clone().filter(|_| g.external) {
+            g.user_stopped = true;
+            drop(g);
+            let stopped = process_state::terminate(&state);
+            let mut g = self.shared.lock();
+            if !stopped {
+                g.user_stopped = false;
+                drop(g);
+                self.shared
+                    .push(LogKind::Error, "Could not stop the server process.");
+                return;
+            }
+            g.generation = g.generation.wrapping_add(1);
+            g.external = false;
+            g.server_process = None;
+            g.stdin = None;
+            g.started_unix_ms = None;
+            g.status = Status::Stopped;
+            g.crashed = false;
+            g.stopped_at = Some(Instant::now());
+            g.exit_note = Some("the server was killed from Crafthost".to_string());
+            g.players.clear();
+            g.whitelist_add = None;
+            g.outstanding_whitelist_adds.clear();
+            process_state::remove_in(&self.state_root, &state.id);
+            push_line(
+                &mut g,
+                LogLine {
+                    text: "Process killed.".to_string(),
+                    kind: LogKind::Warn,
+                    seq: 0,
+                    history: false,
+                },
+            );
+            drop(g);
+            self.shared.bump();
+            return;
+        }
         g.user_stopped = true;
         // The waiter for this child must not mistake a later launch for its own.
         g.generation = g.generation.wrapping_add(1);
+        // The waiter will not run for this generation, so this path owns the
+        // state file it would otherwise remove.
+        if let Some(saved) = g.server_process.take() {
+            process_state::remove_in(&self.state_root, &saved.id);
+        }
         if let Some(mut child) = g.child.take() {
             self.shared.kills.fetch_add(1, Ordering::SeqCst);
             g.stdin = None;
@@ -1612,6 +1923,131 @@ impl Runtime {
         g.outstanding_whitelist_adds.clear();
         drop(g);
         self.shared.bump();
+    }
+
+    /// Adopts a process that is still running after Crafthost closed. The
+    /// caller has already checked the PID and start time. The last log lines
+    /// come back, new lines are followed from the file, and Stop terminates
+    /// the recorded process because there is no stdin to send `stop` to.
+    pub fn reattach(&mut self, cfg: &ServerConfig, state: &ServerProcessState) {
+        let generation;
+        {
+            let mut g = self.shared.lock();
+            g.status = Status::Running;
+            g.crashed = false;
+            g.user_stopped = false;
+            g.exit_note = None;
+            g.started_at = None;
+            g.started_unix_ms = Some(state.started_unix_ms);
+            g.stopped_at = None;
+            g.started_with = Some(cfg.clone());
+            g.external = true;
+            g.server_process = Some(state.clone());
+            g.generation = g.generation.wrapping_add(1);
+            generation = g.generation;
+            g.players.clear();
+            g.whitelist_add = None;
+            g.outstanding_whitelist_adds.clear();
+            if let Some(names) = minecraft::whitelist_names(&cfg.dir) {
+                g.whitelisted = names;
+            }
+        }
+        self.shared.push(
+            LogKind::System,
+            format!(
+                "Reattached to {} (PID {}) from an earlier Crafthost session.",
+                cfg.name, state.pid
+            ),
+        );
+        match read_log_tail(&state.log_path, 400, true) {
+            Ok(lines) => self.import_log("latest.log before reattach", &lines),
+            Err(_) => self.shared.push(
+                LogKind::Warn,
+                "The reattached server has no readable latest.log yet.",
+            ),
+        }
+        if let Some(address) = &state.tunnel {
+            self.shared.push(
+                LogKind::System,
+                format!(
+                    "Last known public address: {address} (the relay is not running until it is started again)."
+                ),
+            );
+        }
+        self.shared.push(
+            LogKind::System,
+            "Console input is unavailable for a reattached server. Stop and start it from Crafthost to type commands.",
+        );
+        spawn_external_watcher(
+            self.shared.clone(),
+            state.clone(),
+            generation,
+            self.state_root.clone(),
+        );
+        self.refresh();
+    }
+
+    /// A saved process that is gone. Its last log lines are loaded and the
+    /// status says plainly that it did not stop normally.
+    pub fn recover_stopped(
+        &mut self,
+        cfg: &ServerConfig,
+        state: &ServerProcessState,
+        reason: &str,
+    ) {
+        let lines = read_log_tail(&state.log_path, 60, false).unwrap_or_default();
+        {
+            let mut g = self.shared.lock();
+            g.status = Status::StoppedUnexpectedly;
+            g.crashed = true;
+            g.user_stopped = false;
+            g.exit_note = Some(reason.to_string());
+            g.started_at = None;
+            g.started_unix_ms = None;
+            g.stopped_at = Some(Instant::now());
+            g.started_with = Some(cfg.clone());
+            g.external = false;
+            g.server_process = None;
+            g.players.clear();
+            g.whitelist_add = None;
+            g.outstanding_whitelist_adds.clear();
+            push_line(
+                &mut g,
+                LogLine {
+                    text: format!(
+                        "{} stopped unexpectedly while Crafthost was closed: {reason}.",
+                        cfg.name
+                    ),
+                    kind: LogKind::Error,
+                    seq: 0,
+                    history: false,
+                },
+            );
+        }
+        self.shared.bump();
+        if !lines.is_empty() {
+            self.import_log("last lines before the app restarted", &lines);
+        }
+        self.refresh();
+    }
+
+    /// Keeps the saved tunnel address current without making it a reason to
+    /// rewrite the state on every frame.
+    pub fn note_tunnel_address(&self, address: Option<String>) {
+        let Some(address) = address else {
+            return;
+        };
+        let mut g = self.shared.lock();
+        let Some(state) = g.server_process.as_mut() else {
+            return;
+        };
+        if state.tunnel.as_deref() == Some(address.as_str()) {
+            return;
+        }
+        state.tunnel = Some(address);
+        let saved = state.clone();
+        drop(g);
+        let _ = process_state::write_in(&self.state_root, &saved);
     }
 
     pub fn clear_logs(&self) {
@@ -2422,7 +2858,9 @@ mod live_tests {
 
         let ctx = egui::Context::default();
         let mut runtime = Runtime::new(&ctx);
-        runtime.start(&cfg, &java, Some(21)).expect("start server");
+        runtime
+            .start(&cfg, &java, Some(21), 25565)
+            .expect("start server");
 
         let deadline = Instant::now() + Duration::from_secs(240);
         let mut ready = false;
@@ -2541,7 +2979,7 @@ mod live_tests {
         let ctx = egui::Context::default();
         let mut runtime = Runtime::new(&ctx);
         runtime
-            .start(&cfg, &java, Some(21))
+            .start(&cfg, &java, Some(21), 25565)
             .expect("start Paper server");
         let deadline = Instant::now() + Duration::from_secs(300);
         let mut ready = false;
@@ -2655,7 +3093,9 @@ mod live_tests {
 
         let ctx = egui::Context::default();
         let mut runtime = Runtime::new(&ctx);
-        runtime.start(&cfg, &java, Some(21)).expect("start server");
+        runtime
+            .start(&cfg, &java, Some(21), 25565)
+            .expect("start server");
 
         let deadline = Instant::now() + Duration::from_secs(300);
         while Instant::now() < deadline {
@@ -2887,7 +3327,7 @@ fn main() {
         let ctx = egui::Context::default();
         let runtime = Runtime::new(&ctx);
         runtime
-            .start(&cfg, &helper.to_string_lossy(), None)
+            .start(&cfg, &helper.to_string_lossy(), None, 25565)
             .expect("the custom launch starts");
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2919,5 +3359,126 @@ fn main() {
         cfg.dir = std::env::temp_dir();
         assert!(!cfg.has_launch_target());
         assert_eq!(cfg.launch_description(), "@libraries/missing/win_args.txt");
+    }
+}
+
+#[cfg(test)]
+mod detached_tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn a_real_start_saves_the_identity_and_a_kill_removes_it() {
+        let dir =
+            std::env::temp_dir().join(format!("crafthost-start-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root =
+            std::env::temp_dir().join(format!("crafthost-start-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mut cfg = ServerConfig::new("State file", dir.clone());
+        cfg.id = "state-file".to_string();
+        cfg.pro_mode = true;
+        cfg.pro_launch_override = "-n 30 127.0.0.1".to_string();
+
+        let ctx = egui::Context::default();
+        let runtime = Runtime::with_state_dir(&ctx, root.clone());
+        runtime
+            .start(&cfg, "ping", None, 25565)
+            .expect("the real fake server starts");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let state = loop {
+            if let Some(state) = process_state::load_from(&root, &cfg.id).unwrap() {
+                break state;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no state file was saved"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(state.pid, runtime.pid().unwrap());
+        assert_eq!(state.port, 25565);
+        assert_eq!(state.memory_min_mb, cfg.memory_min_mb);
+        assert_eq!(state.memory_max_mb, cfg.memory_max_mb);
+        assert_eq!(state.jar_path, cfg.jar_path());
+        assert_eq!(state.log_path, dir.join("logs").join("latest.log"));
+        assert_eq!(state.dir, dir);
+        assert!(process_state::is_alive(&state));
+
+        runtime.kill();
+        assert!(
+            !process_state::is_alive(&state),
+            "kill must end the process"
+        );
+        assert!(
+            process_state::load_from(&root, &cfg.id).unwrap().is_none(),
+            "kill removes the state file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_reattached_process_is_identified_and_stopped_by_its_saved_identity() {
+        let dir =
+            std::env::temp_dir().join(format!("crafthost-reattach-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("a real child starts");
+        let pid = child.id();
+        let start = process_state::process_start_time(pid).expect("child creation time");
+
+        let mut cfg = ServerConfig::new("Reattach stop", dir.clone());
+        cfg.id = "reattach-stop".to_string();
+        let mut state = ServerProcessState::new(
+            &cfg.id,
+            &cfg.name,
+            &cfg.dir,
+            &cfg.jar_path(),
+            pid,
+            start,
+            25565,
+            cfg.memory_min_mb,
+            cfg.memory_max_mb,
+        );
+        state.log_path = dir.join("logs").join("latest.log");
+
+        let root =
+            std::env::temp_dir().join(format!("crafthost-reattach-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        process_state::write_in(&root, &state).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut runtime = Runtime::with_state_dir(&ctx, root.clone());
+        runtime.reattach(&cfg, &state);
+
+        assert_eq!(runtime.live_status(), Status::Running);
+        assert_eq!(runtime.pid(), Some(pid));
+        assert!(runtime.is_reattached());
+        assert!(!runtime.can_accept_commands());
+
+        assert_eq!(runtime.stop(), StopOutcome::Sent);
+        assert!(
+            !process_state::is_alive(&state),
+            "Stop must end the real process"
+        );
+        assert!(!runtime.live_status().is_active());
+        assert!(
+            process_state::load_from(&root, &cfg.id).unwrap().is_none(),
+            "a stopped server removes its state file"
+        );
+
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

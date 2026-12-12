@@ -241,14 +241,12 @@ impl App {
             .as_ref()
             .is_some_and(|manifest| manifest.version == self.update.skipped);
         let blockers = self.update_blockers();
-        let running = self.update_running_server_names();
         let mut check = false;
         let mut download = false;
         let mut install = false;
         let mut defer = false;
         let mut skip: Option<bool> = None;
         let mut cancel_download = false;
-        let mut cancel_stop = false;
 
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -277,20 +275,6 @@ impl App {
                     );
                 }
             });
-
-            if self.update.stop_deadline.is_some() {
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(
-                        "Waiting for the affected servers to finish stopping before installing the update. The app stays open until they exit.",
-                    )
-                    .size(11.0)
-                    .color(theme::ACCENT),
-                );
-                if theme::ghost_button(ui, "Cancel update").clicked() {
-                    cancel_stop = true;
-                }
-            }
 
             ui.add_space(4.0);
             if checking {
@@ -396,12 +380,11 @@ impl App {
                     .size(10.5)
                     .color(theme::MUTED),
                 );
-            } else if !running.is_empty() {
+            } else {
                 ui.label(
-                    RichText::new(format!(
-                        "Running servers will be named before Crafthost restarts: {}.",
-                        running.join(", ")
-                    ))
+                    RichText::new(
+                        "Running servers keep running while Crafthost installs the update and restarts. They reattach when Crafthost opens again.",
+                    )
                     .size(10.5)
                     .color(theme::MUTED),
                 );
@@ -448,9 +431,6 @@ impl App {
         }
         if cancel_download {
             self.cancel_update_download();
-        }
-        if cancel_stop {
-            self.cancel_update_stop();
         }
         if install {
             self.request_update_install();
