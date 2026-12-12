@@ -14,10 +14,9 @@ pub struct ReleaseNote {
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     version: env!("CARGO_PKG_VERSION"),
     items: &[
-        "The Pro mode block in the server settings is now its own section and no longer sits between the Java settings and the action buttons.",
-        "The top bar keeps the same height and the same even spacing on every tab again.",
-        "The Players tab now shows each player's real Minecraft head, with cached faces and initials as a fallback.",
-        "Scroll bars now match the app style instead of the default bright ones.",
+        "Running servers keep running when Crafthost closes, updates or crashes, and the app reattaches to them with their console after a restart; a server that died meanwhile is shown as stopped unexpectedly with its last log lines.",
+        "\"Import existing folder\" also takes a Minecraft world: a world folder, a whole `saves` folder or a `.zip`, and builds a ready server from it with `level-name` set, the world copied and never moved, and a name collision resolved by renaming.",
+        "Crafthost finds installed Minecraft clients (Lunar, Dawn, OneClient, NoRisk, Badlion) by itself and offers them in Test Join, with direct server join where the client supports it and an honest \"opens the client only\" where it does not; a client can be switched off with one click.",
     ],
 }];
 
@@ -50,15 +49,14 @@ mod tests {
     }
 
     #[test]
-    fn the_release_list_is_the_four_short_bullets() {
+    fn the_release_list_is_the_three_short_bullets() {
         let note = notes_for(VERSION).expect("notes for the running version");
         assert_eq!(
             note.items,
             &[
-                "The Pro mode block in the server settings is now its own section and no longer sits between the Java settings and the action buttons.",
-                "The top bar keeps the same height and the same even spacing on every tab again.",
-                "The Players tab now shows each player's real Minecraft head, with cached faces and initials as a fallback.",
-                "Scroll bars now match the app style instead of the default bright ones.",
+                "Running servers keep running when Crafthost closes, updates or crashes, and the app reattaches to them with their console after a restart; a server that died meanwhile is shown as stopped unexpectedly with its last log lines.",
+                "\"Import existing folder\" also takes a Minecraft world: a world folder, a whole `saves` folder or a `.zip`, and builds a ready server from it with `level-name` set, the world copied and never moved, and a name collision resolved by renaming.",
+                "Crafthost finds installed Minecraft clients (Lunar, Dawn, OneClient, NoRisk, Badlion) by itself and offers them in Test Join, with direct server join where the client supports it and an honest \"opens the client only\" where it does not; a client can be switched off with one click.",
             ]
         );
     }

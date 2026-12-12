@@ -27,15 +27,12 @@ attached for logs.
 `target/release` binary, and a rebuild is not byte-identical to the recorded
 release artifact.
 
-What's new in 0.2.4
+What's new in 0.2.5
 -------------------
 
-- Pro mode in the server settings is its own section now and no longer sits
-  between the Java settings and the action buttons.
-- The top bar keeps the same height and even spacing on every tab again.
-- The Players tab shows each player's real Minecraft head, with cached faces and
-  a fallback to initials.
-- Scroll bars match the app style instead of the default bright ones.
+- Running servers keep running when Crafthost closes, updates or crashes, and the app reattaches to them with their console after a restart; a server that died meanwhile is shown as stopped unexpectedly with its last log lines.
+- "Import existing folder" also takes a Minecraft world: a world folder, a whole `saves` folder or a `.zip`, and builds a ready server from it with `level-name` set, the world copied and never moved, and a name collision resolved by renaming.
+- Crafthost finds installed Minecraft clients (Lunar, Dawn, OneClient, NoRisk, Badlion) by itself and offers them in Test Join, with direct server join where the client supports it and an honest "opens the client only" where it does not; a client can be switched off with one click.
 
 Java runtime
 ------------

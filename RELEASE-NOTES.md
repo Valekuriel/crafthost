@@ -4,6 +4,29 @@ These are the release bodies for the Windows builds already published on the
 Crafthost website. The attached binaries are those published artifacts. The
 repository source is the current source tree.
 
+## v0.2.5 — 12 December 2026
+
+- Running servers keep running when Crafthost closes, updates or crashes, and the app reattaches to them with their console after a restart; a server that died meanwhile is shown as stopped unexpectedly with its last log lines.
+- "Import existing folder" also takes a Minecraft world: a world folder, a whole `saves` folder or a `.zip`, and builds a ready server from it with `level-name` set, the world copied and never moved, and a name collision resolved by renaming.
+- Crafthost finds installed Minecraft clients (Lunar, Dawn, OneClient, NoRisk, Badlion) by itself and offers them in Test Join, with direct server join where the client supports it and an honest "opens the client only" where it does not; a client can be switched off with one click.
+
+Asset: `crafthost-0.2.5-windows-x64.exe`
+
+- Size: 14,273,536 bytes
+- SHA-256: `1316daf089d5877f58f33ad382b4372729cd46a89038970a2b6314258ab083e6`
+
+## v0.2.4 — 12 December 2026
+
+- Pro mode in the server settings is its own section now and no longer sits between the Java settings and the action buttons.
+- The top bar keeps the same height and even spacing on every tab again.
+- The Players tab shows each player's real Minecraft head, with cached faces and a fallback to initials.
+- Scroll bars match the app style instead of the default bright ones.
+
+Asset: `crafthost-0.2.4-windows-x64.exe`
+
+- Size: 13,999,616 bytes
+- SHA-256: `00092467a3f451c14c0b74f310ab196e9d1251a0355b8595a56d19cf672e36b6`
+
 ## v0.2.3 — 11 December 2026
 
 - **Mods & Plugins: search and filter.** See which mods the server has not
