@@ -8344,7 +8344,16 @@ fn dialogs_fit_the_minimum_window() {
     // App-level settings fit the minimum window and open from the top bar.
     harness.get_by_label("Crafthost settings").click();
     harness.run_steps(2);
-    for label in ["Updates", "Current version", "Check for updates", "Close"] {
+    let update_labels: &[&str] = if crafthost::platform::app_updates_supported() {
+        &["Updates", "Current version", "Check for updates", "Close"]
+    } else {
+        &[
+            "Updates",
+            "App updates are not available on Linux yet",
+            "Close",
+        ]
+    };
+    for label in update_labels {
         assert_inside(
             "app settings at minimum size",
             label,
@@ -15339,8 +15348,16 @@ fn a_running_test_client_hides_the_launch_action_until_stopped() {
     runtime.shared.lock().status = Status::Running;
     runtime.cache.status = Status::Running;
     app.open_join("join-running-client");
+    #[cfg(windows)]
     let child = std::process::Command::new("cmd")
         .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    #[cfg(not(windows))]
+    let child = std::process::Command::new("sh")
+        .args(["-c", "sleep 30"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -18127,6 +18144,7 @@ fn update_test_manifest(
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn manual_update_check_finds_the_site_manifest_and_remembers_a_skip() {
     let _guard = serial();
@@ -18173,6 +18191,25 @@ fn manual_update_check_finds_the_site_manifest_and_remembers_a_skip() {
 
     let reloaded = App::with_config(&ctx, AppConfig::load());
     assert_eq!(reloaded.update.skipped, "9.9.9");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_manual_update_check_is_a_noop_instead_of_downloading_windows_code() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("linux-update-noop");
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("linux-update-noop", "No update", &dir)],
+    );
+    app.update_manifest_url = "http://127.0.0.1:1/unreachable".to_string();
+    app.check_for_updates(true);
+    assert!(!app.update.check.running());
+    assert!(!app.update.auto_check_pending);
+    assert!(app.update.found.is_none());
+    assert!(app.update.error.is_none());
 }
 
 #[test]
@@ -18578,6 +18615,7 @@ fn crafthost_settings_snapshot_shows_current_and_available_versions() {
     snapshot(&mut harness, "30-update-available");
 }
 
+#[cfg(windows)]
 #[test]
 fn crafthost_settings_shows_the_version_installed_by_the_update_helper() {
     let _guard = serial();
@@ -19122,6 +19160,7 @@ fn about_area_shows_the_version_license_footer_and_both_legal_texts() {
     snapshot_only(&mut harness, "31b-crafthost-about");
 }
 
+#[cfg(windows)]
 #[test]
 fn update_error_heading_distinguishes_download_from_check_failure() {
     let _guard = serial();
@@ -20474,8 +20513,13 @@ fn server_settings_do_not_show_app_update_controls() {
     harness.get_by_label("Crafthost settings").click();
     harness.run_steps(2);
     harness.get_by_label("Updates");
-    harness.get_by_label("Check for updates");
-    harness.get_by_label("Skip this version");
+    if crafthost::platform::app_updates_supported() {
+        harness.get_by_label("Check for updates");
+        harness.get_by_label("Skip this version");
+    } else {
+        harness.get_by_label("App updates are not available on Linux yet");
+        assert!(harness.query_by_label("Check for updates").is_none());
+    }
 }
 
 const REFUSED_JOIN_LINE: &str = "[12:00:04] [Server thread/INFO]: Disconnecting com.mojang.authlib.GameProfile@57dff0eb[id=6e2001c6-ae2c-4cb9-8508-bd7813fd3b72,name=Alex,properties={},legacy=false] (/192.168.1.13:50343): You are not white-listed on this server!";
