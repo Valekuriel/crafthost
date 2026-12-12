@@ -1,0 +1,1712 @@
+//! Headless command line front end.
+//!
+//! Every server action goes through the same `App` methods the desktop UI
+//! calls. This module only parses arguments, formats output and pumps the app
+//! while a background job runs.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::app::App;
+use crate::loader::ServerFlavor;
+use crate::minecraft::Properties;
+use crate::model::{data_dir, AppConfig, ServerConfig};
+use crate::runtime::{read_log_tail, Status};
+
+pub const HELP: &str = "\
+Crafthost - Minecraft server manager
+
+Usage:
+  crafthost                         Open the desktop app
+  crafthost <command> [options]     Run a command
+  crafthost tui                     Open the terminal interface
+
+Commands:
+  list                              List servers and their state
+  status <server>                   Show one server
+  start <server>                    Start a server
+  stop <server>                     Stop a server
+  restart <server>                  Restart a running server
+  logs <server> [--follow]          Show the latest log, optionally follow it
+  create <name> --software <s> --version <v> --port <p> --ram <size>
+                                    Create a server in the Crafthost data folder
+  backup <server>                   Back up a server's world
+  mode install                      Add the program folder to the Windows PATH
+  mode portable [--path <dir>]      Remove the program folder from the PATH
+  open                              Open the desktop app
+  completions <shell>               Install tab completion (bash, zsh, fish,
+                                    powershell)
+  tui                               Open the terminal interface
+
+Options:
+  --help                            Show this help
+  --version                         Show the Crafthost version
+
+Server names are not case-sensitive.
+Create options:
+  --software  paper | vanilla | fabric | quilt | forge | neoforge
+  --version   Minecraft version such as 1.21.4, or latest
+  --port      Server port, 1024 to 65535
+  --ram       Maximum memory, for example 4G or 4096M
+  --dir       Optional folder; default is <data folder>/servers/<name>
+
+Exit codes: 0 success, 1 operation failed, 2 invalid command.
+";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    List,
+    Status(String),
+    Start(String),
+    Stop(String),
+    Restart(String),
+    Logs { server: String, follow: bool },
+    Create(CreateOptions),
+    Backup(String),
+    ModeInstall,
+    ModePortable { path: Option<PathBuf> },
+    Open,
+    Completions(String),
+    Tui,
+    Help,
+    Version,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateOptions {
+    pub name: String,
+    pub software: String,
+    pub version: String,
+    pub port: u16,
+    pub ram_mb: u32,
+    pub dir: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct Failure {
+    pub message: String,
+    pub hint: Option<String>,
+}
+
+impl Failure {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            hint: None,
+        }
+    }
+
+    pub fn hint(message: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            hint: Some(hint.into()),
+        }
+    }
+}
+
+fn usage(message: impl Into<String>, hint: impl Into<String>) -> Failure {
+    Failure::hint(message, hint)
+}
+
+/// CLI entry point. Returns the process exit code.
+pub fn run(args: &[OsString]) -> i32 {
+    let stdout = io::stdout();
+    let stderr = io::stderr();
+    let mut out = stdout.lock();
+    let mut err = stderr.lock();
+    run_with(args, AppConfig::load(), &mut out, &mut err)
+}
+
+/// Runs one command against an explicit configuration. Tests use this to
+/// address a scratch folder without changing the process environment.
+pub fn run_with(
+    args: &[OsString],
+    config: AppConfig,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let args: Vec<String> = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let command = match parse_args(&args) {
+        Ok(command) => command,
+        Err(error) => {
+            let _ = writeln!(err, "error: {}", one_line(&error.message));
+            if let Some(hint) = error.hint {
+                let _ = writeln!(err, "hint: {}", one_line(&hint));
+            }
+            return 2;
+        }
+    };
+    match execute(command, config, out, err) {
+        Ok(()) => 0,
+        Err(error) => {
+            let _ = writeln!(err, "error: {}", one_line(&error.message));
+            if let Some(hint) = error.hint {
+                let _ = writeln!(err, "hint: {}", one_line(&hint));
+            }
+            1
+        }
+    }
+}
+
+fn one_line(message: &str) -> String {
+    message.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn parse_args(args: &[String]) -> Result<Command, Failure> {
+    let Some(first) = args.first() else {
+        return Ok(Command::Help);
+    };
+    match first.as_str() {
+        "--help" | "-h" | "help" => Ok(Command::Help),
+        "--version" | "-V" | "version" => Ok(Command::Version),
+        "list" => {
+            expect_no_extra(args, 1, "list")?;
+            Ok(Command::List)
+        }
+        "status" => Ok(Command::Status(one_server(args, "status")?)),
+        "start" => Ok(Command::Start(one_server(args, "start")?)),
+        "stop" => Ok(Command::Stop(one_server(args, "stop")?)),
+        "restart" => Ok(Command::Restart(one_server(args, "restart")?)),
+        "backup" => Ok(Command::Backup(one_server(args, "backup")?)),
+        "logs" => {
+            let Some(server) = args.get(1) else {
+                return Err(usage(
+                    "logs needs a server name.",
+                    "Use: crafthost logs <server> [--follow]",
+                ));
+            };
+            let mut follow = false;
+            for arg in &args[2..] {
+                match arg.as_str() {
+                    "--follow" => follow = true,
+                    other => {
+                        return Err(usage(
+                            format!("unknown option for logs: {other}"),
+                            "Use: crafthost logs <server> [--follow]",
+                        ))
+                    }
+                }
+            }
+            if server.trim().is_empty() {
+                return Err(usage(
+                    "logs needs a server name.",
+                    "Use: crafthost logs <server> [--follow]",
+                ));
+            }
+            Ok(Command::Logs {
+                server: server.clone(),
+                follow,
+            })
+        }
+        "create" => parse_create(&args[1..]).map(Command::Create),
+        "mode" => parse_mode(&args[1..]),
+        "open" => {
+            expect_no_extra(args, 1, "open")?;
+            Ok(Command::Open)
+        }
+        "completions" => {
+            let Some(shell) = args.get(1) else {
+                return Err(usage(
+                    "completions needs a shell.",
+                    "Use: crafthost completions <bash|zsh|fish|powershell>",
+                ));
+            };
+            let shell = shell.to_ascii_lowercase();
+            if !matches!(shell.as_str(), "bash" | "zsh" | "fish" | "powershell") {
+                return Err(usage(
+                    format!("unsupported shell: {shell}"),
+                    "Use: crafthost completions <bash|zsh|fish|powershell>",
+                ));
+            }
+            expect_no_extra(args, 2, "completions")?;
+            Ok(Command::Completions(shell))
+        }
+        "tui" => {
+            expect_no_extra(args, 1, "tui")?;
+            Ok(Command::Tui)
+        }
+        other => Err(usage(
+            format!("unknown command: {other}"),
+            "Run crafthost --help to see the available commands.",
+        )),
+    }
+}
+
+fn expect_no_extra(args: &[String], count: usize, name: &str) -> Result<(), Failure> {
+    if args.len() > count {
+        Err(usage(
+            format!("{name} does not take more arguments."),
+            format!("Run crafthost {name} without extra arguments."),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn one_server(args: &[String], name: &str) -> Result<String, Failure> {
+    let Some(server) = args.get(1) else {
+        return Err(usage(
+            format!("{name} needs a server name."),
+            format!("Use: crafthost {name} <server>"),
+        ));
+    };
+    if server.trim().is_empty() {
+        return Err(usage(
+            format!("{name} needs a server name."),
+            format!("Use: crafthost {name} <server>"),
+        ));
+    }
+    expect_no_extra(args, 2, name)?;
+    Ok(server.clone())
+}
+
+fn parse_create(args: &[String]) -> Result<CreateOptions, Failure> {
+    let Some(name) = args.first() else {
+        return Err(usage(
+            "create needs a server name.",
+            "Use: crafthost create <name> --software paper --version 1.21.4 --port 25565 --ram 4G",
+        ));
+    };
+    if name.starts_with('-') || name.trim().is_empty() {
+        return Err(usage(
+            "create needs a server name first.",
+            "Use: crafthost create <name> --software paper --version 1.21.4 --port 25565 --ram 4G",
+        ));
+    }
+    let mut software = None;
+    let mut version = None;
+    let mut port = None;
+    let mut ram = None;
+    let mut dir = None;
+    let mut index = 1;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        let Some(value) = args.get(index + 1) else {
+            return Err(usage(
+                format!("{flag} needs a value."),
+                "Run crafthost --help to see the create options.",
+            ));
+        };
+        match flag {
+            "--software" => software = Some(value.clone()),
+            "--version" => version = Some(value.clone()),
+            "--port" => {
+                port = Some(value.parse::<u16>().map_err(|_| {
+                    usage(
+                        format!("invalid port: {value}"),
+                        "Use a whole number between 1024 and 65535.",
+                    )
+                })?)
+            }
+            "--ram" => ram = Some(parse_ram(value)?),
+            "--dir" => dir = Some(PathBuf::from(value)),
+            other => {
+                return Err(usage(
+                    format!("unknown option for create: {other}"),
+                    "Use --software <paper|vanilla|fabric|quilt|forge|neoforge> --version <v> --port <p> --ram <size>.",
+                ))
+            }
+        }
+        index += 2;
+    }
+    let software = software.ok_or_else(|| {
+        usage(
+            "create needs --software.",
+            "Use --software paper, vanilla, fabric, quilt, forge or neoforge.",
+        )
+    })?;
+    let version = version.ok_or_else(|| {
+        usage(
+            "create needs --version.",
+            "Use a Minecraft version such as 1.21.4, or latest.",
+        )
+    })?;
+    let port = port.ok_or_else(|| {
+        usage(
+            "create needs --port.",
+            "Use a port between 1024 and 65535, for example 25565.",
+        )
+    })?;
+    let ram_mb = ram.ok_or_else(|| {
+        usage(
+            "create needs --ram.",
+            "Use the maximum memory, for example 4G or 4096M.",
+        )
+    })?;
+    if port < 1024 {
+        return Err(usage(
+            "the port must be between 1024 and 65535.",
+            "Choose a port such as 25565.",
+        ));
+    }
+    let software = software.to_ascii_lowercase();
+    if !matches!(
+        software.as_str(),
+        "paper" | "vanilla" | "fabric" | "quilt" | "forge" | "neoforge"
+    ) {
+        return Err(usage(
+            format!("unsupported software: {software}"),
+            "Use paper, vanilla, fabric, quilt, forge or neoforge.",
+        ));
+    }
+    Ok(CreateOptions {
+        name: name.trim().to_string(),
+        software,
+        version: version.trim().to_string(),
+        port,
+        ram_mb,
+        dir,
+    })
+}
+
+fn parse_mode(args: &[String]) -> Result<Command, Failure> {
+    let Some(mode) = args.first() else {
+        return Err(usage(
+            "mode needs install or portable.",
+            "Use: crafthost mode install, or crafthost mode portable --path <dir>",
+        ));
+    };
+    match mode.as_str() {
+        "install" => {
+            if args.len() > 1 {
+                return Err(usage(
+                    "mode install does not take more arguments.",
+                    "Use: crafthost mode install",
+                ));
+            }
+            Ok(Command::ModeInstall)
+        }
+        "portable" => {
+            let mut path = None;
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--path" => {
+                        let Some(value) = args.get(index + 1) else {
+                            return Err(usage(
+                                "--path needs a folder.",
+                                "Use: crafthost mode portable --path <dir>",
+                            ));
+                        };
+                        path = Some(PathBuf::from(value));
+                        index += 2;
+                    }
+                    other => {
+                        return Err(usage(
+                            format!("unknown option for mode portable: {other}"),
+                            "Use: crafthost mode portable --path <dir>",
+                        ))
+                    }
+                }
+            }
+            Ok(Command::ModePortable { path })
+        }
+        other => Err(usage(
+            format!("unknown mode: {other}"),
+            "Use: crafthost mode install, or crafthost mode portable --path <dir>",
+        )),
+    }
+}
+
+fn parse_ram(value: &str) -> Result<u32, Failure> {
+    let text = value.trim().to_ascii_lowercase();
+    let (number, factor) = if let Some(number) = text.strip_suffix('g') {
+        (number, 1024)
+    } else if let Some(number) = text.strip_suffix("gb") {
+        (number, 1024)
+    } else if let Some(number) = text.strip_suffix('m') {
+        (number, 1)
+    } else if let Some(number) = text.strip_suffix("mb") {
+        (number, 1)
+    } else {
+        (text.as_str(), 1)
+    };
+    let amount = number.trim().parse::<u32>().map_err(|_| {
+        usage(
+            format!("invalid memory size: {value}"),
+            "Use a size such as 4G, 4096M or 4096.",
+        )
+    })?;
+    let mb = amount.saturating_mul(factor);
+    if !(512..=262_144).contains(&mb) {
+        return Err(usage(
+            "the memory size must be between 512M and 256G.",
+            "Use a size such as 4G.",
+        ));
+    }
+    Ok(mb)
+}
+
+fn execute(
+    command: Command,
+    config: AppConfig,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), Failure> {
+    match command {
+        Command::Help => {
+            let _ = write!(out, "{HELP}");
+            Ok(())
+        }
+        Command::Version => {
+            let _ = writeln!(out, "{}", crate::version::version_line());
+            Ok(())
+        }
+        Command::List => {
+            let mut app = headless_app(config);
+            app.cli_poll();
+            print_list(&app, out)
+        }
+        Command::Status(name) => {
+            let mut app = headless_app(config);
+            app.cli_poll();
+            let id = resolve_server(&app.cfg, &name)?;
+            print_status(&mut app, &id, out)
+        }
+        Command::Start(name) => {
+            let mut app = headless_app(config);
+            app.cli_poll();
+            let id = resolve_server(&app.cfg, &name)?;
+            start_and_wait(&mut app, &id, out)
+        }
+        Command::Stop(name) => {
+            let mut app = headless_app(config);
+            app.cli_poll();
+            let id = resolve_server(&app.cfg, &name)?;
+            stop_and_wait(&mut app, &id, out)
+        }
+        Command::Restart(name) => {
+            let mut app = headless_app(config);
+            app.cli_poll();
+            let id = resolve_server(&app.cfg, &name)?;
+            restart_and_wait(&mut app, &id, out)
+        }
+        Command::Logs { server, follow } => {
+            let mut app = headless_app(config);
+            app.cli_poll();
+            let id = resolve_server(&app.cfg, &server)?;
+            print_logs(&mut app, &id, follow, out)
+        }
+        Command::Create(options) => {
+            let mut app = headless_app(config);
+            create_server(&mut app, options, out)
+        }
+        Command::Backup(name) => {
+            let mut app = headless_app(config);
+            app.cli_poll();
+            let id = resolve_server(&app.cfg, &name)?;
+            backup_and_wait(&mut app, &id, out)
+        }
+        Command::ModeInstall => mode_install(out),
+        Command::ModePortable { path } => mode_portable(path.as_deref(), out),
+        Command::Open => open_desktop(out),
+        Command::Completions(shell) => install_completions(&shell, out),
+        Command::Tui => crate::tui::run(out, err),
+    }
+}
+
+fn headless_app(config: AppConfig) -> App {
+    App::with_config(&egui::Context::default(), config)
+}
+
+fn resolve_server(config: &AppConfig, name: &str) -> Result<String, Failure> {
+    let matches: Vec<&ServerConfig> = config
+        .servers
+        .iter()
+        .filter(|server| server.name.eq_ignore_ascii_case(name.trim()))
+        .collect();
+    match matches.as_slice() {
+        [] => Err(Failure::hint(
+            format!("no server is named {name}."),
+            "Run crafthost list to see the configured server names.",
+        )),
+        [server] => Ok(server.id.clone()),
+        _ => Err(Failure::hint(
+            format!("more than one server is named {name}."),
+            "Rename one of the duplicate entries in the desktop app and try again.",
+        )),
+    }
+}
+
+fn print_list(app: &App, out: &mut dyn Write) -> Result<(), Failure> {
+    if app.cfg.servers.is_empty() {
+        let _ = writeln!(out, "No servers are configured.");
+        let _ = writeln!(
+            out,
+            "Create one with: crafthost create <name> --software paper --version <v> --port <p> --ram <size>"
+        );
+        return Ok(());
+    }
+    let _ = writeln!(
+        out,
+        "{:<24} {:<20} {:<10} {:<10} {:>5}",
+        "NAME", "STATE", "VERSION", "SOFTWARE", "PORT"
+    );
+    for server in &app.cfg.servers {
+        let state = app.status_of(&server.id);
+        let port = Properties::load(&server.dir).port();
+        let _ = writeln!(
+            out,
+            "{:<24} {:<20} {:<10} {:<10} {:>5}",
+            server.name,
+            state.label(),
+            if server.version.is_empty() {
+                "-"
+            } else {
+                server.version.as_str()
+            },
+            if server.software.is_empty() {
+                "-"
+            } else {
+                server.software.as_str()
+            },
+            port
+        );
+    }
+    Ok(())
+}
+
+fn print_status(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), Failure> {
+    let server = app
+        .cfg
+        .find(id)
+        .cloned()
+        .ok_or_else(|| Failure::new("that server is no longer configured."))?;
+    let state = app.live_status_of(id);
+    let port = Properties::load(&server.dir).port();
+    let (pid, uptime, players) = app
+        .runtimes
+        .get(id)
+        .map(|runtime| {
+            (
+                runtime.pid(),
+                runtime.uptime_secs(),
+                runtime.cache.online_count,
+            )
+        })
+        .unwrap_or((None, None, None));
+    let _ = writeln!(out, "Name: {}", server.name);
+    let _ = writeln!(out, "State: {}", state.label());
+    let _ = writeln!(
+        out,
+        "Software: {} {}",
+        if server.software.is_empty() {
+            "-"
+        } else {
+            server.software.as_str()
+        },
+        if server.version.is_empty() {
+            "-"
+        } else {
+            server.version.as_str()
+        }
+    );
+    let _ = writeln!(out, "Folder: {}", server.dir.display());
+    let _ = writeln!(out, "Port: {port}");
+    let _ = writeln!(out, "Memory: {} MB", server.memory_max_mb);
+    if let Some(pid) = pid {
+        let _ = writeln!(out, "PID: {pid}");
+    }
+    if let Some(uptime) = uptime {
+        let _ = writeln!(out, "Uptime: {}", format_duration(uptime));
+    }
+    if let Some(players) = players {
+        let _ = writeln!(out, "Players online: {players}");
+    }
+    if let Some(note) = app
+        .runtimes
+        .get(id)
+        .and_then(|runtime| runtime.cache.exit_note.clone())
+    {
+        let _ = writeln!(out, "Last exit: {note}");
+    }
+    Ok(())
+}
+
+fn format_duration(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let seconds = seconds % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes}m {seconds}s")
+    } else if minutes > 0 {
+        format!("{minutes}m {seconds}s")
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+fn print_jobs(app: &App, seen: &mut HashMap<String, String>, out: &mut dyn Write) {
+    for job in &app.jobs {
+        if job.finished {
+            continue;
+        }
+        let Ok(progress) = job.progress.lock() else {
+            continue;
+        };
+        let key = format!("{}:{}", job.label, progress.message);
+        if seen.insert(job.label.clone(), key.clone()).as_deref() == Some(key.as_str()) {
+            continue;
+        }
+        let percent = (progress.fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let _ = writeln!(out, "  [{percent:>3}%] {}: {}", job.label, progress.message);
+        let _ = out.flush();
+    }
+}
+
+fn start_and_wait(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), Failure> {
+    let name = cfg_name(app, id)?;
+    if app.live_status_of(id).is_active() {
+        return Err(Failure::hint(
+            format!("{name} is already running."),
+            format!("Use crafthost stop \"{name}\" before starting it again."),
+        ));
+    }
+    let _ = writeln!(out, "Starting {name}...");
+    let _ = out.flush();
+    app.action_error = None;
+    app.start_server_with_firewall(id, false);
+    let deadline = Instant::now() + Duration::from_secs(600);
+    let mut seen = HashMap::new();
+    let mut quiet_since = Instant::now();
+    loop {
+        app.cli_poll();
+        print_jobs(app, &mut seen, out);
+        if let Some(error) = app.action_error.take() {
+            return Err(Failure::hint(
+                format!("{name} did not start: {error}"),
+                format!("Run crafthost logs \"{name}\" to see the server output."),
+            ));
+        }
+        if app.eula_prompt.as_deref() == Some(id) {
+            let eula = app
+                .cfg
+                .find(id)
+                .map(|server| server.dir.join("eula.txt"))
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "eula.txt in the server folder".to_string());
+            return Err(Failure::hint(
+                format!("{name} needs the Minecraft EULA to be accepted."),
+                format!("Set eula=true in {eula} once, then run start again."),
+            ));
+        }
+        if app
+            .firewall_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.server_id == id)
+        {
+            return Err(Failure::hint(
+                format!("{name} is waiting for a Windows Firewall decision."),
+                "Open the desktop app once and answer the firewall question. Then start it from the CLI again.",
+            ));
+        }
+        let state = app.live_status_of(id);
+        if state == Status::Running {
+            let _ = writeln!(out, "{name} is online.");
+            return Ok(());
+        }
+        if !state.is_active() {
+            let busy = app.jobs.iter().any(|job| !job.finished);
+            if !busy {
+                if quiet_since.elapsed() > Duration::from_secs(4) {
+                    return Err(Failure::hint(
+                        format!("{name} stopped before it became online."),
+                        format!("Run crafthost logs \"{name}\" to see the reason."),
+                    ));
+                }
+            } else {
+                quiet_since = Instant::now();
+            }
+        } else {
+            quiet_since = Instant::now();
+        }
+        if Instant::now() >= deadline {
+            return Err(Failure::hint(
+                format!("{name} did not become online within 10 minutes."),
+                format!("Check crafthost status \"{name}\" and its logs, then try again."),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn stop_and_wait(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), Failure> {
+    let name = cfg_name(app, id)?;
+    if !app.live_status_of(id).is_active() {
+        let _ = writeln!(out, "{name} is already offline.");
+        return Ok(());
+    }
+    let _ = writeln!(out, "Stopping {name}...");
+    let _ = out.flush();
+    app.stop_server(id);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        app.cli_poll();
+        if !app.live_status_of(id).is_active() {
+            let _ = writeln!(out, "{name} is offline.");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(Failure::hint(
+        format!("{name} did not stop within 60 seconds."),
+        format!("Run crafthost status \"{name}\" to check it, or stop it from the desktop app."),
+    ))
+}
+
+fn restart_and_wait(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), Failure> {
+    let name = cfg_name(app, id)?;
+    if !app.live_status_of(id).is_active() {
+        return Err(Failure::hint(
+            format!("{name} is not running, so there is nothing to restart."),
+            format!("Start it with: crafthost start \"{name}\""),
+        ));
+    }
+    let _ = writeln!(out, "Restarting {name}...");
+    let _ = out.flush();
+    app.action_error = None;
+    if let crate::schedule::RestartResult::Failed(error) = app.restart_server(id) {
+        return Err(Failure::hint(
+            format!("{name} could not be restarted: {error}"),
+            format!("Run crafthost logs \"{name}\" to see the server output."),
+        ));
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        app.cli_poll();
+        if !app.live_status_of(id).is_active() {
+            return start_and_wait(app, id, out);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(Failure::hint(
+        format!("{name} did not stop for the restart within 60 seconds."),
+        format!("Run crafthost status \"{name}\" for its current state."),
+    ))
+}
+
+fn backup_and_wait(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), Failure> {
+    let name = cfg_name(app, id)?;
+    let _ = writeln!(out, "Backing up {name}...");
+    let _ = out.flush();
+    app.create_backup(id);
+    let progress = app
+        .jobs
+        .iter()
+        .find(|job| {
+            !job.finished
+                && matches!(&job.kind, crate::app::JobKind::Backup { server_id, .. } if server_id == id)
+        })
+        .map(|job| job.progress.clone())
+        .ok_or_else(|| {
+            Failure::hint(
+                format!("{name} cannot start a backup right now."),
+                "Wait for any running job on this server to finish, then try again.",
+            )
+        })?;
+    let deadline = Instant::now() + Duration::from_secs(900);
+    let mut seen = HashMap::new();
+    loop {
+        app.cli_poll();
+        print_jobs(app, &mut seen, out);
+        let (done, message, error) = {
+            let Ok(guard) = progress.lock() else {
+                return Err(Failure::new("the backup progress was lost."));
+            };
+            (guard.done, guard.message.clone(), guard.error.clone())
+        };
+        if done {
+            if let Some(error) = error {
+                return Err(Failure::hint(
+                    format!("the backup of {name} failed: {error}"),
+                    "Check free disk space and that the server folder is writable, then try again.",
+                ));
+            }
+            let _ = writeln!(out, "Backup of {name} finished: {message}");
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(Failure::hint(
+                format!("the backup of {name} did not finish within 15 minutes."),
+                "Check free disk space, then try again from the desktop app.",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn print_logs(app: &mut App, id: &str, follow: bool, out: &mut dyn Write) -> Result<(), Failure> {
+    let cfg = app
+        .cfg
+        .find(id)
+        .cloned()
+        .ok_or_else(|| Failure::new("that server is no longer configured."))?;
+    let path = cfg.dir.join("logs").join("latest.log");
+    let active = app.live_status_of(id).is_active();
+    let lines = match read_log_tail(&path, 200, active) {
+        Ok(lines) => lines,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(Failure::hint(
+                format!("{} has no logs/latest.log yet.", cfg.name),
+                format!("Start it once with: crafthost start \"{}\"", cfg.name),
+            ))
+        }
+        Err(error) => {
+            return Err(Failure::hint(
+                format!("could not read {}: {error}", path.display()),
+                "Check that the server folder is readable.",
+            ))
+        }
+    };
+    for line in &lines {
+        let _ = writeln!(out, "{line}");
+    }
+    let _ = out.flush();
+    if !follow {
+        return Ok(());
+    }
+    follow_log(&path, out)
+}
+
+fn follow_log(path: &Path, out: &mut dyn Write) -> Result<(), Failure> {
+    let deadline = Instant::now() + Duration::from_secs(60 * 60 * 24);
+    let mut position = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    let mut pending = Vec::new();
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(250));
+        let Ok(meta) = fs::metadata(path) else {
+            continue;
+        };
+        if meta.len() < position {
+            position = 0;
+            pending.clear();
+        }
+        if meta.len() == position {
+            continue;
+        }
+        let Ok(mut file) = fs::File::open(path) else {
+            continue;
+        };
+        if file.seek(SeekFrom::Start(position)).is_err() {
+            continue;
+        }
+        let mut chunk = Vec::new();
+        if file.read_to_end(&mut chunk).is_err() {
+            continue;
+        }
+        position += chunk.len() as u64;
+        pending.extend_from_slice(&chunk);
+        while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = pending.drain(..=end).collect();
+            let text = String::from_utf8_lossy(&line);
+            let _ = writeln!(out, "{}", text.trim_end_matches(['\r', '\n']));
+        }
+        let _ = out.flush();
+    }
+    Ok(())
+}
+
+fn create_server(
+    app: &mut App,
+    options: CreateOptions,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
+    let flavor = ServerFlavor::from_software(&options.software).ok_or_else(|| {
+        usage(
+            format!("unsupported software: {}", options.software),
+            "Use paper, vanilla, fabric, quilt, forge or neoforge.",
+        )
+    })?;
+    if !matches!(
+        flavor,
+        ServerFlavor::Vanilla
+            | ServerFlavor::Paper
+            | ServerFlavor::Fabric
+            | ServerFlavor::Quilt
+            | ServerFlavor::Forge
+            | ServerFlavor::NeoForge
+    ) {
+        return Err(usage(
+            format!("unsupported software: {}", options.software),
+            "Use paper, vanilla, fabric, quilt, forge or neoforge.",
+        ));
+    }
+    if app
+        .cfg
+        .servers
+        .iter()
+        .any(|server| server.name.eq_ignore_ascii_case(&options.name))
+    {
+        return Err(Failure::hint(
+            format!("a server is already named {}.", options.name),
+            "Choose another name, or remove the existing server in the desktop app.",
+        ));
+    }
+    let folder = options
+        .dir
+        .clone()
+        .unwrap_or_else(|| data_dir().join("servers").join(folder_name(&options.name)));
+    if folder.exists() {
+        let occupied = fs::read_dir(&folder)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(true);
+        if occupied {
+            return Err(Failure::hint(
+                format!("the folder {} already has files in it.", folder.display()),
+                "Choose an empty folder with --dir, or remove the files first.",
+            ));
+        }
+    }
+    let reserved: Vec<u16> = app
+        .cfg
+        .servers
+        .iter()
+        .map(|server| Properties::load(&server.dir).port())
+        .collect();
+    if reserved.contains(&options.port) || !crate::minecraft::port_is_available(options.port) {
+        let owner = crate::minecraft::port_owner(options.port)
+            .map(|owner| format!(" ({owner})"))
+            .unwrap_or_default();
+        return Err(Failure::hint(
+            format!("port {} is already in use{owner}.", options.port),
+            "Choose another port with --port.",
+        ));
+    }
+
+    let _ = writeln!(out, "Loading the Minecraft version list...");
+    let _ = out.flush();
+    let versions = crate::minecraft::fetch_versions().map_err(|error| {
+        Failure::hint(
+            format!("could not load the Minecraft version list: {error:#}"),
+            "Check the internet connection, then try again.",
+        )
+    })?;
+    let version = if options.version.eq_ignore_ascii_case("latest") {
+        versions
+            .first()
+            .map(|entry| entry.id.clone())
+            .ok_or_else(|| Failure::new("Mojang returned an empty version list."))?
+    } else {
+        versions
+            .iter()
+            .find(|entry| entry.id.eq_ignore_ascii_case(&options.version))
+            .map(|entry| entry.id.clone())
+            .ok_or_else(|| {
+                Failure::hint(
+                    format!(
+                        "Minecraft {} is not in Mojang's version list.",
+                        options.version
+                    ),
+                    "Run the command again with a released version such as 1.21.4.",
+                )
+            })?
+    };
+    app.version_list = versions.clone();
+    app.releases = versions.into_iter().map(|entry| entry.id).collect();
+
+    let mut loader_version = String::new();
+    if flavor.needs_loader() {
+        let _ = writeln!(out, "Detecting Java...");
+        let _ = out.flush();
+        app.java_list = crate::java_runtime::scan_available(&app.cfg.servers);
+        if flavor.needs_java_installer() && app.java_list.is_empty() {
+            let major = crate::loader::required_java_for_game(&version);
+            let _ = writeln!(
+                out,
+                "Downloading Java {major} for the {} installer...",
+                flavor.label()
+            );
+            let _ = out.flush();
+            app.install_java_shared(major);
+            let deadline = Instant::now() + Duration::from_secs(15 * 60);
+            let mut seen = HashMap::new();
+            while app.java_list.is_empty() {
+                app.cli_poll();
+                print_jobs(app, &mut seen, out);
+                if let Some(error) = app.java_setup.error.clone() {
+                    return Err(Failure::hint(
+                        format!("could not install Java {major}: {error}"),
+                        "Install Java with the desktop app, then run create again.",
+                    ));
+                }
+                if Instant::now() >= deadline {
+                    return Err(Failure::hint(
+                        format!("downloading Java {major} did not finish within 15 minutes."),
+                        "Check the internet connection, then try again.",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+        if app.java_list.is_empty() {
+            return Err(Failure::hint(
+                format!(
+                    "{} needs a Java runtime to run its installer.",
+                    flavor.label()
+                ),
+                "Install Java from the desktop app's Java card, then run create again.",
+            ));
+        }
+        let _ = writeln!(
+            out,
+            "Loading {} versions for Minecraft {version}...",
+            flavor.label()
+        );
+        let _ = out.flush();
+        let key = crate::loader::LoaderKey {
+            flavor,
+            game: version.clone(),
+        };
+        let catalog = crate::loader::fetch_catalog(flavor, &version, &app.loader_sources).map_err(
+            |error| {
+                Failure::hint(
+                    format!("could not load {} versions: {error:#}", flavor.label()),
+                    "Check the internet connection, or choose another Minecraft version.",
+                )
+            },
+        )?;
+        let Some(first) = catalog.versions.first() else {
+            return Err(Failure::hint(
+                format!("{} has no build for Minecraft {version}.", flavor.label()),
+                "Choose another Minecraft version.",
+            ));
+        };
+        loader_version = first.id.clone();
+        app.loader_key = Some(key);
+        app.loader_catalog = catalog;
+    }
+
+    app.new = crate::app::NewServerForm {
+        name: options.name.clone(),
+        dir: folder.display().to_string(),
+        version: version.clone(),
+        server_type: flavor,
+        loader_version,
+        ram: options.ram_mb,
+        ram_auto: false,
+        port: options.port,
+        port_auto: false,
+        accept_eula: true,
+        start_after_create: false,
+        experimental: false,
+        ..crate::app::NewServerForm::default()
+    };
+
+    let _ = writeln!(
+        out,
+        "Creating {} {} server {} in {}...",
+        flavor.label(),
+        version,
+        options.name,
+        folder.display()
+    );
+    let _ = out.flush();
+    app.create_server();
+    if app.new.pending.is_none() {
+        return Err(Failure::hint(
+            app.new
+                .error
+                .clone()
+                .unwrap_or_else(|| "the server could not be created.".to_string()),
+            format!("Check the folder {} and try again.", folder.display()),
+        ));
+    }
+    let progress = app
+        .new
+        .pending
+        .as_ref()
+        .map(|pending| pending.progress.clone());
+    let deadline = Instant::now() + Duration::from_secs(20 * 60);
+    let mut seen = HashMap::new();
+    loop {
+        app.cli_poll();
+        print_jobs(app, &mut seen, out);
+        if app.new.pending.is_none() {
+            let created = app.cfg.servers.iter().any(|server| server.dir == folder);
+            if created {
+                let _ = writeln!(
+                    out,
+                    "Created {} ({}, Minecraft {}).",
+                    options.name,
+                    flavor.label(),
+                    version
+                );
+                let _ = writeln!(out, "Folder: {}", folder.display());
+                let _ = writeln!(out, "Start it with: crafthost start \"{}\"", options.name);
+                return Ok(());
+            }
+            let detail = app
+                .new
+                .error
+                .clone()
+                .or_else(|| {
+                    progress.as_ref().and_then(|progress| {
+                        progress.lock().ok().and_then(|guard| guard.error.clone())
+                    })
+                })
+                .unwrap_or_else(|| "the server creation failed.".to_string());
+            return Err(Failure::hint(
+                detail,
+                format!(
+                    "Check the folder {} and the internet connection, then try again.",
+                    folder.display()
+                ),
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(Failure::hint(
+                format!(
+                    "creating {} did not finish within 20 minutes.",
+                    options.name
+                ),
+                "Check the internet connection, then try again.",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn folder_name(name: &str) -> String {
+    let mut out = String::new();
+    for character in name.chars() {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+            out.push(character);
+        } else {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches(['-', '.']).to_string();
+    if trimmed.is_empty() {
+        "minecraft-server".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn cfg_name(app: &App, id: &str) -> Result<String, Failure> {
+    app.cfg
+        .find(id)
+        .map(|server| server.name.clone())
+        .ok_or_else(|| Failure::new("that server is no longer configured."))
+}
+
+fn open_desktop(out: &mut dyn Write) -> Result<(), Failure> {
+    if !display_available() {
+        return Err(Failure::hint(
+            "the desktop app needs a display, and none is available.",
+            "Use crafthost tui in this terminal instead.",
+        ));
+    }
+    let exe = std::env::current_exe()
+        .map_err(|error| Failure::new(format!("could not find the Crafthost program: {error}")))?;
+    std::process::Command::new(exe)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| {
+            Failure::hint(
+                format!("could not open the desktop app: {error}"),
+                "Start Crafthost without arguments from your desktop.",
+            )
+        })?;
+    let _ = writeln!(out, "Opened the Crafthost desktop app.");
+    Ok(())
+}
+
+pub fn display_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let display = std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty());
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
+        display || wayland
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+#[cfg(windows)]
+fn mode_install(out: &mut dyn Write) -> Result<(), Failure> {
+    let folder = std::env::current_exe()
+        .map_err(|error| Failure::new(format!("could not find the program folder: {error}")))?
+        .parent()
+        .ok_or_else(|| Failure::new("could not find the program folder."))?
+        .to_path_buf();
+    let path = read_user_path()?;
+    let mut entries = split_path(&path);
+    if entries
+        .iter()
+        .any(|entry| path_equal(entry, &folder.to_string_lossy()))
+    {
+        let _ = writeln!(out, "{} is already in the user PATH.", folder.display());
+        return Ok(());
+    }
+    entries.push(folder.to_string_lossy().into_owned());
+    write_user_path(&join_path(&entries))?;
+    let _ = writeln!(out, "Added {} to the user PATH.", folder.display());
+    let _ = writeln!(out, "Open a new terminal, then run: crafthost list");
+    Ok(())
+}
+
+#[cfg(windows)]
+fn mode_portable(path: Option<&Path>, out: &mut dyn Write) -> Result<(), Failure> {
+    let folder = match path {
+        Some(path) => path.to_path_buf(),
+        None => std::env::current_exe()
+            .map_err(|error| Failure::new(format!("could not find the program folder: {error}")))?
+            .parent()
+            .ok_or_else(|| Failure::new("could not find the program folder."))?
+            .to_path_buf(),
+    };
+    let folder_text = folder.to_string_lossy().into_owned();
+    let mut entries = split_path(&read_user_path()?);
+    let before = entries.len();
+    entries.retain(|entry| !path_equal(entry, &folder_text));
+    if entries.len() == before {
+        let _ = writeln!(out, "{} is not in the user PATH.", folder.display());
+        return Ok(());
+    }
+    write_user_path(&join_path(&entries))?;
+    let _ = writeln!(out, "Removed {} from the user PATH.", folder.display());
+    let _ = writeln!(out, "Open a new terminal for the change to take effect.");
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn mode_install(_out: &mut dyn Write) -> Result<(), Failure> {
+    Err(Failure::hint(
+        "mode install changes the Windows user PATH and is not available on this system.",
+        "Run crafthost from your shell, or add the binary folder to PATH in your shell profile.",
+    ))
+}
+
+#[cfg(not(windows))]
+fn mode_portable(_path: Option<&Path>, _out: &mut dyn Write) -> Result<(), Failure> {
+    Err(Failure::hint(
+        "mode portable changes the Windows user PATH and is not available on this system.",
+        "Remove the binary folder from PATH in your shell profile.",
+    ))
+}
+
+#[cfg(windows)]
+fn split_path(value: &str) -> Vec<String> {
+    value
+        .split(';')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(windows)]
+fn join_path(entries: &[String]) -> String {
+    entries.join(";")
+}
+
+#[cfg(windows)]
+fn path_equal(left: &str, right: &str) -> bool {
+    let clean = |value: &str| {
+        value
+            .trim()
+            .trim_matches('"')
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase()
+    };
+    clean(left) == clean(right)
+}
+
+#[cfg(windows)]
+fn read_user_path() -> Result<String, Failure> {
+    // Query the whole key, not /v Path: a missing value must read as an empty
+    // PATH, while an access error must stop install instead of overwriting it.
+    let output = std::process::Command::new("reg")
+        .args(["query", r"HKCU\Environment"])
+        .output()
+        .map_err(|error| Failure::new(format!("could not read the user PATH: {error}")))?;
+    if !output.status.success() {
+        return Err(Failure::hint(
+            "Windows did not let Crafthost read the user PATH.",
+            "Run the command again from your own account, or set the PATH in Windows Settings.",
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some((name, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case("Path") {
+            continue;
+        }
+        let rest = rest.trim_start();
+        let Some(kind) = rest.split_whitespace().next() else {
+            continue;
+        };
+        if !kind.starts_with("REG_") {
+            continue;
+        }
+        return Ok(rest[kind.len()..].trim().to_string());
+    }
+    Ok(String::new())
+}
+
+#[cfg(windows)]
+fn write_user_path(value: &str) -> Result<(), Failure> {
+    let status = if value.is_empty() {
+        std::process::Command::new("reg")
+            .args(["delete", r"HKCU\Environment", "/v", "Path", "/f"])
+            .status()
+    } else {
+        std::process::Command::new("reg")
+            .args([
+                "add",
+                r"HKCU\Environment",
+                "/v",
+                "Path",
+                "/t",
+                "REG_EXPAND_SZ",
+                "/d",
+                value,
+                "/f",
+            ])
+            .status()
+    }
+    .map_err(|error| Failure::new(format!("could not update the user PATH: {error}")))?;
+    if !status.success() {
+        return Err(Failure::hint(
+            "Windows did not accept the user PATH change.",
+            "Run the command again, or set the user PATH in Windows Settings.",
+        ));
+    }
+    Ok(())
+}
+
+fn install_completions(shell: &str, out: &mut dyn Write) -> Result<(), Failure> {
+    let home = dirs::home_dir().ok_or_else(|| {
+        Failure::hint(
+            "could not find your home folder.",
+            "Set HOME and run the command again.",
+        )
+    })?;
+    match shell {
+        "bash" => {
+            let script = home
+                .join(".config")
+                .join("crafthost")
+                .join("completions")
+                .join("crafthost.bash");
+            write_file(&script, BASH_COMPLETION)?;
+            let block = format!(
+                "# >>> crafthost completion >>>\n. \"{}\"\n# <<< crafthost completion <<<\n",
+                shell_path(&script)
+            );
+            install_block(&home.join(".bashrc"), &block)?;
+            let _ = writeln!(out, "Installed bash completion in {}", script.display());
+        }
+        "zsh" => {
+            let script = home
+                .join(".config")
+                .join("crafthost")
+                .join("completions")
+                .join("crafthost.zsh");
+            write_file(&script, ZSH_COMPLETION)?;
+            let block = format!(
+                "# >>> crafthost completion >>>\nautoload -Uz compinit\ncompinit\n. \"{}\"\n# <<< crafthost completion <<<\n",
+                shell_path(&script)
+            );
+            install_block(&home.join(".zshrc"), &block)?;
+            let _ = writeln!(out, "Installed zsh completion in {}", script.display());
+        }
+        "fish" => {
+            let script = home
+                .join(".config")
+                .join("fish")
+                .join("completions")
+                .join("crafthost.fish");
+            write_file(&script, FISH_COMPLETION)?;
+            let _ = writeln!(out, "Installed fish completion in {}", script.display());
+        }
+        "powershell" => {
+            let script = home
+                .join(".config")
+                .join("crafthost")
+                .join("completions")
+                .join("crafthost.ps1");
+            write_file(&script, POWERSHELL_COMPLETION)?;
+            let profile = powershell_profile()?;
+            let block = format!(
+                "# >>> crafthost completion >>>\n. '{}'\n# <<< crafthost completion <<<\n",
+                script.display().to_string().replace('\'', "''")
+            );
+            install_block(&profile, &block)?;
+            let _ = writeln!(
+                out,
+                "Installed PowerShell completion in {}",
+                script.display()
+            );
+        }
+        other => {
+            return Err(usage(
+                format!("unsupported shell: {other}"),
+                "Use bash, zsh, fish or powershell.",
+            ))
+        }
+    }
+    let _ = writeln!(out, "Open a new terminal to use it.");
+    Ok(())
+}
+
+fn write_file(path: &Path, content: &str) -> Result<(), Failure> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            Failure::new(format!("could not create {}: {error}", parent.display()))
+        })?;
+    }
+    fs::write(path, content)
+        .map_err(|error| Failure::new(format!("could not write {}: {error}", path.display())))
+}
+
+fn install_block(path: &Path, block: &str) -> Result<(), Failure> {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let start = "# >>> crafthost completion >>>";
+    let end = "# <<< crafthost completion <<<";
+    let mut cleaned = String::new();
+    let mut inside = false;
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line == start {
+            inside = true;
+            continue;
+        }
+        if line == end {
+            inside = false;
+            continue;
+        }
+        if !inside {
+            cleaned.push_str(line);
+            cleaned.push('\n');
+        }
+    }
+    if !cleaned.is_empty() && !cleaned.ends_with('\n') {
+        cleaned.push('\n');
+    }
+    cleaned.push_str(block);
+    write_file(path, &cleaned)
+}
+
+fn shell_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn powershell_profile() -> Result<PathBuf, Failure> {
+    for program in ["powershell", "pwsh"] {
+        let output = std::process::Command::new(program)
+            .args(["-NoProfile", "-Command", "$PROFILE.CurrentUserAllHosts"])
+            .output();
+        if let Ok(output) = output {
+            if output.status.success() {
+                let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !path.is_empty() {
+                    return Ok(PathBuf::from(path));
+                }
+            }
+        }
+    }
+    Err(Failure::hint(
+        "could not find the PowerShell profile.",
+        "Run crafthost completions powershell from a machine with PowerShell installed.",
+    ))
+}
+
+const BASH_COMPLETION: &str = r#"_crafthost() {
+    local cur prev commands
+    COMPREPLY=()
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    commands="list status start stop restart logs create backup mode open completions tui help"
+    case "$prev" in
+        mode) COMPREPLY=( $(compgen -W "install portable" -- "$cur") ); return 0;;
+        completions) COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "$cur") ); return 0;;
+        --software) COMPREPLY=( $(compgen -W "paper vanilla fabric quilt forge neoforge" -- "$cur") ); return 0;;
+        --ram) COMPREPLY=( $(compgen -W "2G 4G 6G 8G" -- "$cur") ); return 0;;
+    esac
+    if [ "$COMP_CWORD" -eq 1 ]; then
+        COMPREPLY=( $(compgen -W "$commands --help --version" -- "$cur") )
+        return 0
+    fi
+    case "${COMP_WORDS[1]}" in
+        logs) COMPREPLY=( $(compgen -W "--follow" -- "$cur") );;
+        create) COMPREPLY=( $(compgen -W "--software --version --port --ram --dir" -- "$cur") );;
+        mode) COMPREPLY=( $(compgen -W "install portable --path" -- "$cur") );;
+    esac
+}
+complete -F _crafthost crafthost
+"#;
+
+const ZSH_COMPLETION: &str = r#"#compdef crafthost
+_crafthost() {
+    local -a commands
+    commands=(
+        'list:List servers'
+        'status:Show one server'
+        'start:Start a server'
+        'stop:Stop a server'
+        'restart:Restart a running server'
+        'logs:Show server logs'
+        'create:Create a server'
+        'backup:Back up a server'
+        'mode:Install or remove the PATH entry'
+        'open:Open the desktop app'
+        'completions:Install tab completion'
+        'tui:Open the terminal interface'
+    )
+    _arguments -C '1: :->command' '*::arg:->args'
+    case $state in
+        command) _describe 'command' commands;;
+        args)
+            case $words[1] in
+                mode) _values 'mode' install portable;;
+                completions) _values 'shell' bash zsh fish powershell;;
+                create) _arguments '--software[server software]:software:(paper vanilla fabric quilt forge neoforge)' '--version[Minecraft version]:version:' '--port[server port]:port:' '--ram[maximum memory]:size:' '--dir[server folder]:folder:_directories';;
+                logs) _arguments '--follow[follow new log lines]';;
+            esac;;
+    esac
+}
+compdef _crafthost crafthost
+"#;
+
+const FISH_COMPLETION: &str = r#"complete -c crafthost -f
+complete -c crafthost -n '__fish_use_subcommand' -a list -d 'List servers'
+complete -c crafthost -n '__fish_use_subcommand' -a status -d 'Show one server'
+complete -c crafthost -n '__fish_use_subcommand' -a start -d 'Start a server'
+complete -c crafthost -n '__fish_use_subcommand' -a stop -d 'Stop a server'
+complete -c crafthost -n '__fish_use_subcommand' -a restart -d 'Restart a running server'
+complete -c crafthost -n '__fish_use_subcommand' -a logs -d 'Show server logs'
+complete -c crafthost -n '__fish_use_subcommand' -a create -d 'Create a server'
+complete -c crafthost -n '__fish_use_subcommand' -a backup -d 'Back up a server'
+complete -c crafthost -n '__fish_use_subcommand' -a mode -d 'Change the Windows PATH mode'
+complete -c crafthost -n '__fish_use_subcommand' -a open -d 'Open the desktop app'
+complete -c crafthost -n '__fish_use_subcommand' -a completions -d 'Install tab completion'
+complete -c crafthost -n '__fish_use_subcommand' -a tui -d 'Open the terminal interface'
+complete -c crafthost -n '__fish_seen_subcommand_from mode' -a 'install portable'
+complete -c crafthost -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish powershell'
+complete -c crafthost -n '__fish_seen_subcommand_from create' -l software -a 'paper vanilla fabric quilt forge neoforge'
+complete -c crafthost -n '__fish_seen_subcommand_from create' -l version -d 'Minecraft version'
+complete -c crafthost -n '__fish_seen_subcommand_from create' -l port -d 'Server port'
+complete -c crafthost -n '__fish_seen_subcommand_from create' -l ram -d 'Maximum memory'
+complete -c crafthost -n '__fish_seen_subcommand_from logs' -l follow -d 'Follow new log lines'
+"#;
+
+const POWERSHELL_COMPLETION: &str = r#"Register-ArgumentCompleter -Native -CommandName crafthost -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $commands = @('list', 'status', 'start', 'stop', 'restart', 'logs', 'create', 'backup', 'mode', 'open', 'completions', 'tui')
+    $words = $commandAst.ToString().Split(' ')
+    $choices = if ($words.Count -le 1) { $commands } else {
+        switch ($words[1]) {
+            'mode' { @('install', 'portable') }
+            'completions' { @('bash', 'zsh', 'fish', 'powershell') }
+            'create' { @('--software', '--version', '--port', '--ram', '--dir') }
+            'logs' { @('--follow') }
+            default { @() }
+        }
+    }
+    $choices | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+    }
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_the_documented_commands() {
+        let parse = |args: &[&str]| {
+            parse_args(
+                &args
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(parse(&["list"]).unwrap(), Command::List);
+        assert_eq!(
+            parse(&["status", "My Server"]).unwrap(),
+            Command::Status("My Server".to_string())
+        );
+        assert_eq!(
+            parse(&["logs", "alpha", "--follow"]).unwrap(),
+            Command::Logs {
+                server: "alpha".to_string(),
+                follow: true
+            }
+        );
+        let create = parse(&[
+            "create",
+            "Alpha",
+            "--software",
+            "fabric",
+            "--version",
+            "1.21.4",
+            "--port",
+            "25565",
+            "--ram",
+            "4G",
+        ])
+        .unwrap();
+        assert_eq!(
+            create,
+            Command::Create(CreateOptions {
+                name: "Alpha".to_string(),
+                software: "fabric".to_string(),
+                version: "1.21.4".to_string(),
+                port: 25565,
+                ram_mb: 4096,
+                dir: None,
+            })
+        );
+        assert_eq!(
+            parse(&["mode", "portable", "--path", "C:/Tools"]).unwrap(),
+            Command::ModePortable {
+                path: Some(PathBuf::from("C:/Tools"))
+            }
+        );
+    }
+
+    #[test]
+    fn bad_arguments_are_usage_errors() {
+        let parse = |args: &[&str]| {
+            parse_args(
+                &args
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert!(parse(&["nope"]).is_err());
+        assert!(parse(&["status"]).is_err());
+        assert!(parse(&["create", "x", "--software", "spigot"]).is_err());
+        assert!(parse(&["create", "x", "--software", "paper"]).is_err());
+        assert!(parse(&["logs", "x", "--wat"]).is_err());
+        assert_eq!(parse(&["--version"]).unwrap(), Command::Version);
+    }
+
+    #[test]
+    fn memory_sizes_accept_gigabytes_megabytes_and_plain_numbers() {
+        assert_eq!(parse_ram("4G").unwrap(), 4096);
+        assert_eq!(parse_ram("4096M").unwrap(), 4096);
+        assert_eq!(parse_ram("4096").unwrap(), 4096);
+        assert!(parse_ram("1").is_err());
+        assert!(parse_ram("lots").is_err());
+    }
+}

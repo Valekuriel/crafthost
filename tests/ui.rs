@@ -1299,6 +1299,7 @@ fn title_bar_has_its_own_controls_without_stealing_header_buttons() {
     for label in [
         "CRAFTHOST",
         "Minecraft server manager",
+        "CLI öffnen",
         "Minimize window",
         "Maximize window",
         "Close window",
@@ -1334,6 +1335,7 @@ fn top_bar_keeps_fixed_height_and_even_spacing() {
     let logo = bounds(&small, "Crafthost logo");
     let brand = bounds(&small, "CRAFTHOST");
     let settings = bounds(&small, "Crafthost settings");
+    let cli = bounds(&small, "CLI öffnen");
     let runtimes = bounds(&small, "3 runtimes");
     let java = bounds(&small, "Java 25");
     let minimize = bounds(&small, "Minimize window");
@@ -1343,6 +1345,7 @@ fn top_bar_keeps_fixed_height_and_even_spacing() {
         ("logo", logo),
         ("brand", brand),
         ("settings", settings),
+        ("cli", cli),
         ("runtimes", runtimes),
         ("java", java),
         ("minimize", minimize),
@@ -1358,7 +1361,8 @@ fn top_bar_keeps_fixed_height_and_even_spacing() {
     }
     assert_gap("logo to brand", logo.2, brand.0, 6.0);
     // The chip label sits 8 px inside its frame, so the frame gap is 6 px.
-    assert_gap("settings to Java chip", java.2, settings.0, 13.0);
+    assert_gap("settings to CLI", cli.2, settings.0, 6.0);
+    assert_gap("CLI to Java chip", java.2, cli.0, 13.0);
     assert_gap("runtimes to Java chip", runtimes.2, java.0, 13.0);
     assert_gap("settings to minimize", settings.2, minimize.0, 6.0);
     assert_gap("minimize to maximize", minimize.2, maximize.0, 6.0);
@@ -1395,6 +1399,7 @@ fn top_bar_keeps_fixed_height_and_even_spacing() {
     let brand = bounds(&wide, "CRAFTHOST");
     let subtitle = bounds(&wide, "Minecraft server manager");
     let settings = bounds(&wide, "Crafthost settings");
+    let cli = bounds(&wide, "CLI öffnen");
     let minimize = bounds(&wide, "Minimize window");
     let close = bounds(&wide, "Close window");
     for (name, rect) in [
@@ -1402,6 +1407,7 @@ fn top_bar_keeps_fixed_height_and_even_spacing() {
         ("brand", brand),
         ("subtitle", subtitle),
         ("settings", settings),
+        ("cli", cli),
         ("minimize", minimize),
         ("close", close),
     ] {
@@ -1414,6 +1420,7 @@ fn top_bar_keeps_fixed_height_and_even_spacing() {
     }
     assert_gap("logo to brand", logo.2, brand.0, 6.0);
     assert_gap("brand to subtitle", brand.2, subtitle.0, 6.0);
+    assert_gap("settings to CLI", cli.2, settings.0, 6.0);
     assert_gap("settings to minimize", settings.2, minimize.0, 6.0);
     assert!(
         (logo.0 - 12.0).abs() <= 0.5,

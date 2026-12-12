@@ -31,6 +31,47 @@ On Ubuntu, install the native libraries listed in
 `.github/workflows/linux.yml`. Debug builds also work (`cargo build && cargo
 run`); on Windows they keep a console window attached for logs.
 
+Command line and SSH
+--------------------
+
+The same executable has a headless command line. No arguments opens the
+desktop app; any argument runs a command, and a terminal without a display
+starts the interactive terminal UI instead. On Windows the release executable
+keeps the GUI subsystem and attaches to the parent cmd or PowerShell console
+when arguments are present, so a double click still opens the window.
+
+    crafthost list
+    crafthost status <server>
+    crafthost start <server>
+    crafthost stop <server>
+    crafthost restart <server>
+    crafthost logs <server> [--follow]
+    crafthost create <name> --software <paper|vanilla|fabric|quilt|forge|neoforge> --version <v> --port <p> --ram <size>
+    crafthost backup <server>
+    crafthost mode install
+    crafthost mode portable [--path <dir>]
+    crafthost open
+    crafthost completions <bash|zsh|fish|powershell>
+    crafthost tui
+
+Server names are case-insensitive. Every command calls the same `App` and
+`Runtime` methods as the desktop UI; the CLI only formats output and pumps the
+same background jobs. `create` uses `<data folder>/servers/<name>` unless
+`--dir` is given. Exit codes are 0 for success, 1 for an operation error and 2
+for invalid arguments. Errors are one line and include a one-line hint.
+
+`crafthost tui` opens the arrow-key menu with the server list, start/stop, live
+logs, backups and the entry `Desktop öffnen`. The desktop title bar has the
+matching `CLI öffnen` button, which opens a separate terminal running that same
+menu. Long commands print background progress and can be interrupted with
+Ctrl+C.
+
+`mode install` adds the executable's folder to the Windows user PATH;
+`mode portable` removes it again. Neither asks you to edit PATH by hand. On
+Linux, change PATH in your shell profile instead. `completions` writes the
+shell-specific script and, for bash, zsh and PowerShell, adds one marked block
+that sources it. Open a new terminal after installing completion.
+
 Linux support
 --------------
 

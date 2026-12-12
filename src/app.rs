@@ -8945,6 +8945,96 @@ impl App {
         }
     }
 
+    /// Pumps backgrounds and runtime snapshots without drawing a frame. The
+    /// CLI uses this so an operation follows the exact same job and runtime
+    /// paths as the desktop app.
+    pub fn cli_poll(&mut self) {
+        for runtime in self.runtimes.values_mut() {
+            runtime.refresh();
+        }
+        self.poll_async();
+        self.poll_jobs();
+    }
+
+    /// Opens a separate terminal running `crafthost tui`. The desktop keeps
+    /// running; the CLI talks to the same config and reattached servers.
+    pub fn open_cli_terminal(&mut self) {
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => {
+                self.toast(format!("Could not open the CLI: {error}"), true);
+                return;
+            }
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            if let Err(error) = std::process::Command::new(&exe)
+                .arg("tui")
+                .creation_flags(CREATE_NEW_CONSOLE)
+                .spawn()
+            {
+                self.toast(format!("Could not open the CLI: {error}"), true);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let mut launches: Vec<(String, Vec<String>)> = Vec::new();
+            if let Ok(terminal) = std::env::var("TERMINAL") {
+                if !terminal.trim().is_empty() {
+                    launches.push((
+                        terminal,
+                        vec![
+                            "-e".to_string(),
+                            exe.display().to_string(),
+                            "tui".to_string(),
+                        ],
+                    ));
+                }
+            }
+            for program in [
+                "x-terminal-emulator",
+                "gnome-terminal",
+                "konsole",
+                "xfce4-terminal",
+                "xterm",
+            ] {
+                let args = if program == "gnome-terminal" || program == "xfce4-terminal" {
+                    vec![
+                        "--".to_string(),
+                        exe.display().to_string(),
+                        "tui".to_string(),
+                    ]
+                } else {
+                    vec![
+                        "-e".to_string(),
+                        exe.display().to_string(),
+                        "tui".to_string(),
+                    ]
+                };
+                launches.push((program.to_string(), args));
+            }
+            let mut opened = false;
+            for (program, args) in launches {
+                if std::process::Command::new(&program)
+                    .args(args)
+                    .spawn()
+                    .is_ok()
+                {
+                    opened = true;
+                    break;
+                }
+            }
+            if !opened {
+                self.toast(
+                    "Could not open a terminal. Run crafthost tui in a terminal.",
+                    true,
+                );
+            }
+        }
+    }
+
     pub fn tick(&mut self, ctx: &egui::Context) {
         self.now = ctx.input(|i| i.time);
         self.maybe_start_java_cleanup();
@@ -9321,6 +9411,9 @@ impl App {
         // rendered to their left in the same right-to-left layout.
         if theme::ghost_button(ui, "Crafthost settings").clicked() {
             self.update.settings_open = true;
+        }
+        if theme::ghost_button(ui, "CLI öffnen").clicked() {
+            self.open_cli_terminal();
         }
         let scanning = self.java.running() && self.java_list.is_empty();
         if scanning {

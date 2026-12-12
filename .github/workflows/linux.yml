@@ -66,6 +66,9 @@ jobs:
       - name: Run headless UI tests
         run: xvfb-run -a cargo test --test ui
 
+      - name: Run CLI tests
+        run: cargo test --test cli
+
       - name: Build the Linux x64 release binary
         run: cargo build --release
 
@@ -74,6 +77,7 @@ jobs:
           CRAFTHOST_DATA_DIR: /tmp/crafthost-smoke-data
         run: |
           ./target/release/crafthost --version
+          ./target/release/crafthost list
           set +e
           xvfb-run -a timeout 12 ./target/release/crafthost > /tmp/crafthost-start.log 2>&1
           status=$?

@@ -3955,7 +3955,7 @@ impl App {
         }
     }
 
-    fn create_server(&mut self) {
+    pub fn create_server(&mut self) {
         if self.new.pending.is_some() {
             self.new_server_failure(
                 "A server creation is already running. Wait for it to finish before starting another.",
