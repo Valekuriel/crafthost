@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use crate::minecraft::Properties;
+use crate::minecraft::{PropLine, Properties};
 
 /// Minecraft shows at most 59 characters on each MOTD line. Formatting codes
 /// (`§` plus one character) do not use a visible slot.
@@ -274,11 +274,36 @@ pub fn decode(value: &str) -> String {
     out
 }
 
+/// Parse the terminal editor's single-line form. The two MOTD lines are
+/// separated by the two characters `\n`; the same `§` codes are allowed. A
+/// third line is refused here, because the game can only show two.
+pub fn from_editor_line(input: &str) -> Result<String, String> {
+    let value = decode(input);
+    if value.lines().count() > 2 {
+        return Err("The MOTD can have two lines. Use one \\n between them.".to_string());
+    }
+    Ok(value)
+}
+
 /// Write only the MOTD into server.properties, keeping every other key and
-/// comment in the file. This is used by the dedicated Save MOTD button.
+/// comment in the file. This is shared by the desktop Save MOTD button and the
+/// terminal editor. A malformed file with more than one `motd` key is reduced
+/// to one key; every other key and the file order stay as they were.
 pub fn save_to(dir: &Path, value: &str) -> Result<(), String> {
     let mut props = Properties::load(dir);
     props.set("motd", encode(value));
+    let mut seen = false;
+    props.lines.retain(|line| match line {
+        PropLine::Entry(key, _) if key == "motd" => {
+            if seen {
+                false
+            } else {
+                seen = true;
+                true
+            }
+        }
+        _ => true,
+    });
     props
         .save(dir)
         .map_err(|error| format!("Could not write server.properties: {error}"))
@@ -373,6 +398,65 @@ mod tests {
             Properties::load(&dir).get_or("motd", ""),
             "§6Hello\\n§7second"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_terminal_line_round_trips_two_lines_and_formats() {
+        let value = "§6Hello\n§lWorld";
+        let input = encode(value);
+        assert_eq!(input, "§6Hello\\n§lWorld");
+        assert_eq!(from_editor_line(&input).unwrap(), value);
+        assert_eq!(
+            from_editor_line("A Minecraft server").unwrap(),
+            "A Minecraft server"
+        );
+        assert_eq!(from_editor_line("").unwrap(), "");
+        assert!(from_editor_line("one\\ntwo\\nthree")
+            .unwrap_err()
+            .contains("two lines"));
+    }
+
+    #[test]
+    fn saving_keeps_the_exact_order_and_adds_a_missing_key() {
+        let dir = scratch("order");
+        fs::write(
+            dir.join("server.properties"),
+            "# hand written\nmax-players=8\nonline-mode=false\n",
+        )
+        .unwrap();
+        save_to(&dir, "§6Hello\n§7World").unwrap();
+        let text = fs::read_to_string(dir.join("server.properties")).unwrap();
+        assert_eq!(
+            text,
+            "# hand written\nmax-players=8\nonline-mode=false\nmotd=§6Hello\\n§7World\n"
+        );
+        assert_eq!(text.matches("motd=").count(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saving_replaces_one_key_even_when_the_file_has_a_duplicate() {
+        let dir = scratch("duplicate");
+        fs::write(
+            dir.join("server.properties"),
+            "motd=old\nmax-players=8\nmotd=stale\n",
+        )
+        .unwrap();
+        save_to(&dir, "new").unwrap();
+        let text = fs::read_to_string(dir.join("server.properties")).unwrap();
+        assert_eq!(text.matches("motd=").count(), 1, "{text}");
+        assert_eq!(text, "motd=new\nmax-players=8\n");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_save_error_is_reported() {
+        let dir = scratch("error");
+        let file = dir.join("not-a-folder");
+        fs::write(&file, "x").unwrap();
+        let error = save_to(&file, "hello").unwrap_err();
+        assert!(error.contains("server.properties"), "{error}");
         let _ = fs::remove_dir_all(dir);
     }
 

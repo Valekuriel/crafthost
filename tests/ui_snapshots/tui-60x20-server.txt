@@ -7,11 +7,11 @@ Folder servers\My Minecraft server
 
 > Start server
   Live logs
+  MOTD
   Backup now
   Backups
   Open desktop
   Back
-
 
 
 

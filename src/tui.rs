@@ -15,6 +15,7 @@ use crate::backup;
 use crate::cli::{self, Failure};
 use crate::minecraft::Properties;
 use crate::model::AppConfig;
+use crate::motd;
 use crate::runtime::{read_log_tail, Status};
 
 const RESET: &str = "\x1b[0m";
@@ -26,6 +27,10 @@ const DESKTOP_ENTRY: &str = "Open desktop";
 const FIXED_ROWS: usize = 6;
 const MIN_COLUMNS: usize = 60;
 const MIN_ROWS: usize = 15;
+/// A paste cannot make the editor grow without a limit.
+const MOTD_INPUT_LIMIT: usize = 512;
+/// The server action that opens the MOTD editor.
+const MOTD_ACTION: usize = 2;
 /// The list column never grows past the old 62 cells, even on a wide window.
 const MAX_FRAME_WIDTH: usize = 62;
 const ENTER_SCREEN: &str = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H";
@@ -48,6 +53,7 @@ pub fn run(out: &mut dyn Write, _err: &mut dyn Write) -> Result<(), Failure> {
             message: None,
             dirty: true,
             painted: Vec::new(),
+            motd: None,
         };
         let keys = spawn_reader();
         let mut data = DataLoader::new();
@@ -88,6 +94,16 @@ struct View {
     dirty: bool,
     /// The last frame, used to repaint only rows that changed.
     painted: Vec<String>,
+    /// The editor draft while `screen` is `Screen::Motd`.
+    motd: Option<MotdDraft>,
+}
+
+/// The one-line MOTD draft. `input` keeps raw bytes so a terminal's UTF-8
+/// section sign arrives intact; it is always shown through a lossy string.
+struct MotdDraft {
+    server_id: String,
+    current: String,
+    input: Vec<u8>,
 }
 
 struct Terminal {
@@ -300,11 +316,13 @@ fn linux_size() -> Option<Size> {
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Screen {
     Main,
     Server(String),
     Logs(String),
     Backups(String),
+    Motd(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -322,6 +340,8 @@ impl From<&Screen> for LoadScreen {
             Screen::Server(_) => Self::Server,
             Screen::Logs(id) => Self::Logs(id.clone()),
             Screen::Backups(id) => Self::Backups(id.clone()),
+            // The editor reads its own small properties file on entry.
+            Screen::Motd(_) => Self::Server,
         }
     }
 }
@@ -496,6 +516,7 @@ fn event_loop(
                 view.selected,
                 view.action,
                 view.message.as_ref(),
+                view.motd.as_ref(),
                 size,
             );
             paint(
@@ -541,12 +562,15 @@ fn event_loop(
                 if escape_at.is_some_and(|at| at.elapsed() > Duration::from_millis(40)) {
                     escape.clear();
                     escape_at = None;
-                    if matches!(view.screen, Screen::Main) {
+                    match view.screen.clone() {
                         // A bare Escape on the main screen leaves the menu.
-                        return Ok(());
+                        Screen::Main => return Ok(()),
+                        Screen::Motd(_) => cancel_motd(view),
+                        _ => {
+                            view.screen = Screen::Main;
+                            view.action = 0;
+                        }
                     }
-                    view.screen = Screen::Main;
-                    view.action = 0;
                     view.dirty = true;
                 }
             }
@@ -557,8 +581,14 @@ fn event_loop(
 
 /// Returns `(quit, changed)`. This function touches memory only.
 fn apply_key(app: &mut App, view: &mut View, key: Key) -> (bool, bool) {
+    if let Screen::Motd(id) = view.screen.clone() {
+        return apply_motd_key(app, view, &id, key);
+    }
     match key {
         Key::Quit => (true, false),
+        Key::Char(b'q') => (true, false),
+        Key::Char(b'r') => (false, true),
+        Key::Char(_) => (false, false),
         Key::Up => match view.screen {
             Screen::Main => {
                 let next = view.selected.saturating_sub(1);
@@ -592,13 +622,7 @@ fn apply_key(app: &mut App, view: &mut View, key: Key) -> (bool, bool) {
             }
         },
         Key::Enter => {
-            if handle_enter(
-                app,
-                &mut view.screen,
-                view.selected,
-                view.action,
-                &mut view.message,
-            ) {
+            if handle_enter(app, view) {
                 return (true, false);
             }
             view.action = 0;
@@ -612,13 +636,87 @@ fn apply_key(app: &mut App, view: &mut View, key: Key) -> (bool, bool) {
                 (false, true)
             }
         },
-        Key::Refresh => (false, true),
         Key::Ignore => (false, false),
     }
 }
 
+/// Keys inside the MOTD editor. Text goes into the one-line draft; Enter saves
+/// and a bare Escape cancels in the event loop. `Ctrl+C` still quits.
+fn apply_motd_key(app: &mut App, view: &mut View, id: &str, key: Key) -> (bool, bool) {
+    match key {
+        Key::Quit => (true, false),
+        Key::Char(byte) => {
+            let Some(draft) = view.motd.as_mut().filter(|draft| draft.server_id == id) else {
+                return (false, false);
+            };
+            if draft.input.len() >= MOTD_INPUT_LIMIT {
+                return (false, false);
+            }
+            draft.input.push(byte);
+            (false, true)
+        }
+        Key::Back => {
+            let Some(draft) = view.motd.as_mut().filter(|draft| draft.server_id == id) else {
+                return (false, false);
+            };
+            let mut len = draft.input.len();
+            while len > 0 {
+                len -= 1;
+                if draft.input[len] & 0xC0 != 0x80 {
+                    draft.input.truncate(len);
+                    break;
+                }
+            }
+            (false, true)
+        }
+        Key::Enter => {
+            let Some(draft) = view.motd.as_ref().filter(|draft| draft.server_id == id) else {
+                view.message = Some(("The MOTD editor is not ready.".to_string(), true));
+                return (false, true);
+            };
+            let input = String::from_utf8_lossy(&draft.input).to_string();
+            let value = match motd::from_editor_line(&input) {
+                Ok(value) => value,
+                Err(error) => {
+                    view.message = Some((error, true));
+                    return (false, true);
+                }
+            };
+            let Some(dir) = app.cfg.find(id).map(|server| server.dir.clone()) else {
+                view.message = Some(("This server is no longer configured.".to_string(), true));
+                return (false, true);
+            };
+            match motd::save_to(&dir, &value) {
+                Ok(()) => {
+                    view.screen = Screen::Server(id.to_string());
+                    view.action = MOTD_ACTION;
+                    view.motd = None;
+                    view.message = Some((
+                        "MOTD saved. Restart the server to show it.".to_string(),
+                        false,
+                    ));
+                }
+                Err(error) => view.message = Some((error, true)),
+            }
+            (false, true)
+        }
+        _ => (false, false),
+    }
+}
+
+/// Leaves the editor without touching server.properties. The saved MOTD is
+/// still the current one on the server screen.
+fn cancel_motd(view: &mut View) {
+    if let Screen::Motd(id) = &view.screen {
+        view.screen = Screen::Server(id.clone());
+        view.action = MOTD_ACTION;
+        view.motd = None;
+        view.message = Some(("MOTD not saved.".to_string(), false));
+    }
+}
+
 fn collect_key(byte: u8, escape: &mut Vec<u8>, escape_at: &mut Option<Instant>) -> Option<Key> {
-    if byte == 0x03 || byte == b'q' && escape.is_empty() {
+    if byte == 0x03 {
         return Some(Key::Quit);
     }
     if byte == 0x1b {
@@ -649,7 +747,7 @@ fn collect_key(byte: u8, escape: &mut Vec<u8>, escape_at: &mut Option<Instant>) 
     match byte {
         b'\r' | b'\n' => Some(Key::Enter),
         0x7f | 0x08 => Some(Key::Back),
-        b'r' => Some(Key::Refresh),
+        byte if byte >= 0x20 => Some(Key::Char(byte)),
         _ => Some(Key::Ignore),
     }
 }
@@ -661,7 +759,7 @@ enum Key {
     Down,
     Enter,
     Back,
-    Refresh,
+    Char(u8),
     Ignore,
 }
 
@@ -672,90 +770,101 @@ fn main_len(app: &App) -> usize {
 fn action_len(screen: &Screen) -> usize {
     match screen {
         Screen::Main => 0,
-        Screen::Server(_) => 6,
+        Screen::Server(_) => 7,
         Screen::Logs(_) => 0,
         Screen::Backups(_) => 2,
+        Screen::Motd(_) => 0,
     }
 }
 
 /// Returns true when the whole TUI should close.
-fn handle_enter(
-    app: &mut App,
-    screen: &mut Screen,
-    selected: usize,
-    action: usize,
-    message: &mut Option<(String, bool)>,
-) -> bool {
+fn handle_enter(app: &mut App, view: &mut View) -> bool {
+    let screen = view.screen.clone();
     match screen {
         Screen::Main => {
-            if let Some(server) = app.cfg.servers.get(selected) {
+            if let Some(server) = app.cfg.servers.get(view.selected) {
                 let id = server.id.clone();
-                *screen = Screen::Server(id);
+                view.screen = Screen::Server(id);
             } else {
                 match spawn_desktop() {
                     Ok(()) => return true,
-                    Err(error) => *message = Some((error, true)),
+                    Err(error) => view.message = Some((error, true)),
                 }
             }
             false
         }
         Screen::Server(id) => {
-            let id = id.clone();
             let name = app
                 .cfg
                 .find(&id)
                 .map(|server| server.name.clone())
                 .unwrap_or_else(|| id.clone());
-            match action {
+            match view.action {
                 0 => {
                     if app.live_status_of(&id).is_active() {
                         app.stop_server(&id);
-                        *message = Some((format!("Stopping {name}..."), false));
+                        view.message = Some((format!("Stopping {name}..."), false));
                     } else {
                         app.action_error = None;
                         app.start_server_with_firewall(&id, false);
-                        *message = Some((format!("Starting {name}..."), false));
+                        view.message = Some((format!("Starting {name}..."), false));
                     }
                 }
-                1 => *screen = Screen::Logs(id),
-                2 => {
+                1 => view.screen = Screen::Logs(id),
+                MOTD_ACTION => open_motd(app, view, &id),
+                3 => {
                     app.create_backup(&id);
-                    *message = Some((format!("Backing up {name}..."), false));
+                    view.message = Some((format!("Backing up {name}..."), false));
                 }
-                3 => *screen = Screen::Backups(id),
-                4 => {
+                4 => view.screen = Screen::Backups(id),
+                5 => {
                     if cli::display_available() {
                         match spawn_desktop() {
                             Ok(()) => return true,
-                            Err(error) => *message = Some((error, true)),
+                            Err(error) => view.message = Some((error, true)),
                         }
                     } else {
-                        *message = Some(("The desktop app needs a display.".to_string(), true));
+                        view.message = Some(("The desktop app needs a display.".to_string(), true));
                     }
                 }
-                _ => {
-                    *screen = Screen::Main;
-                }
+                _ => view.screen = Screen::Main,
             }
             false
         }
         Screen::Backups(id) => {
-            let id = id.clone();
-            if action == 0 {
+            if view.action == 0 {
                 let name = app
                     .cfg
                     .find(&id)
                     .map(|server| server.name.clone())
                     .unwrap_or_else(|| id.clone());
                 app.create_backup(&id);
-                *message = Some((format!("Backing up {name}..."), false));
+                view.message = Some((format!("Backing up {name}..."), false));
             } else {
-                *screen = Screen::Main;
+                view.screen = Screen::Main;
             }
             false
         }
-        Screen::Logs(_) => false,
+        Screen::Logs(_) | Screen::Motd(_) => false,
     }
+}
+
+/// Loads the current MOTD and turns it into the editor's one-line form. The
+/// draft is only written to server.properties when the user presses Enter.
+fn open_motd(app: &App, view: &mut View, id: &str) {
+    let Some(server) = app.cfg.find(id) else {
+        view.message = Some(("This server is no longer configured.".to_string(), true));
+        return;
+    };
+    let props = Properties::load(&server.dir);
+    let current = motd::decode(&props.get_or("motd", "A Minecraft server"));
+    view.motd = Some(MotdDraft {
+        server_id: id.to_string(),
+        input: motd::encode(&current).into_bytes(),
+        current,
+    });
+    view.screen = Screen::Motd(id.to_string());
+    view.message = None;
 }
 
 fn spawn_desktop() -> Result<(), String> {
@@ -773,6 +882,7 @@ fn spawn_desktop() -> Result<(), String> {
         .map_err(|error| format!("Could not open the desktop app: {error}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn frame(
     app: &App,
     data: &DataLoader,
@@ -780,6 +890,7 @@ fn frame(
     selected: usize,
     action: usize,
     message: Option<&(String, bool)>,
+    motd_draft: Option<&MotdDraft>,
     size: Size,
 ) -> Vec<String> {
     let colors = crate::theme::tui();
@@ -801,6 +912,7 @@ fn frame(
         Screen::Server(id) => draw_server(app, data, screen, id, action, width),
         Screen::Logs(id) => draw_logs(app, data, screen, id, width),
         Screen::Backups(id) => draw_backups(app, data, screen, id, action, width),
+        Screen::Motd(id) => draw_motd(app, motd_draft, id, width),
     };
     let content_rows = size.rows - FIXED_ROWS;
     let start = content_start(body.lines.len(), body.focus, content_rows);
@@ -945,6 +1057,11 @@ fn hint_text(screen: &Screen, width: usize) -> String {
             ("[Enter]", "run"),
             ("[Esc]", "back"),
         ],
+        Screen::Motd(_) => &[
+            ("[Enter]", "save"),
+            ("[Esc]", "cancel"),
+            ("[Ctrl+C]", "quit"),
+        ],
     };
     let mut text = String::new();
     for (keys, action) in groups {
@@ -958,7 +1075,7 @@ fn hint_text(screen: &Screen, width: usize) -> String {
         }
         text.push_str(&piece);
     }
-    if text.is_empty() && width >= "[q] quit".len() {
+    if text.is_empty() && !matches!(screen, Screen::Motd(_)) && width >= "[q] quit".len() {
         text.push_str("[q] quit");
     }
     text
@@ -1097,6 +1214,7 @@ fn draw_server(
     let actions = [
         toggle,
         "Live logs",
+        "MOTD",
         "Backup now",
         "Backups",
         "Open desktop",
@@ -1105,6 +1223,71 @@ fn draw_server(
     for (index, label) in actions.iter().enumerate() {
         body.row(index == action, &format!("{c_text}{label}{RESET}"));
     }
+    body
+}
+
+/// The small MOTD editor: the saved lines, a live preview of the draft, and
+/// one input line. The `§` codes are rendered where the terminal can show
+/// them; obfuscated text is shown as plain letters.
+fn draw_motd(app: &App, draft: Option<&MotdDraft>, id: &str, width: usize) -> Body {
+    let colors = crate::theme::tui();
+    let c_accent = colors.accent;
+    let c_muted = colors.muted;
+    let c_red = colors.red;
+    let c_strong = colors.strong;
+    let c_text = colors.text;
+    let mut body = Body::new(width);
+    let Some(server) = app.cfg.find(id) else {
+        body.text(format!(
+            "{c_red}This server is no longer configured.{RESET}"
+        ));
+        return body;
+    };
+    body.text(format!(
+        "{c_strong}MOTD{RESET}  {c_muted}{}{RESET}",
+        server.name
+    ));
+    let Some(draft) = draft.filter(|draft| draft.server_id == id) else {
+        body.text(format!(
+            "{c_muted}The editor is not ready. Press Esc.{RESET}"
+        ));
+        return body;
+    };
+
+    let (current1, current2) = motd::first_two_lines(&draft.current);
+    body.text(ansi_line(&current1));
+    body.text(ansi_line(&current2));
+    body.text(format!("{c_muted}Preview{RESET}"));
+
+    let input = String::from_utf8_lossy(&draft.input);
+    let value = motd::decode(&input);
+    let (preview1, preview2) = motd::first_two_lines(&value);
+    body.text(ansi_line(&preview1));
+    body.text(ansi_line(&preview2));
+
+    body.text(format!(
+        "{c_muted}Edit  type \\n between the two lines{RESET}"
+    ));
+    body.text(format!(
+        "{c_accent}> {c_text}{}{c_accent}_{RESET}",
+        tail(&input, width.saturating_sub(3))
+    ));
+    // The input stays visible when the window is tight; the warning is below.
+    body.focus = Some(body.lines.len() - 1);
+
+    let counts = format!(
+        "{c_muted}Line 1: {} / {}   Line 2: {} / {}{RESET}",
+        motd::visible_len(&preview1),
+        motd::LINE_LIMIT,
+        motd::visible_len(&preview2),
+        motd::LINE_LIMIT
+    );
+    let warning = motd::warnings(&value)
+        .into_iter()
+        .next()
+        .map(|warning| format!("{c_accent}{warning}{RESET}"))
+        .unwrap_or(counts);
+    body.text(warning);
     body
 }
 
@@ -1192,6 +1375,54 @@ fn draw_backups(
     body.text("");
     body.row(action == 1, &format!("{c_text}Back{RESET}"));
     body
+}
+
+/// One MOTD line as terminal text. Every span resets, so a colour cannot
+/// leak into the next row. Obfuscated text is shown as its plain letters.
+fn ansi_line(line: &str) -> String {
+    let mut out = String::new();
+    for span in motd::spans(line) {
+        out.push_str(&format!(
+            "\x1b[38;2;{};{};{}m",
+            span.color[0], span.color[1], span.color[2]
+        ));
+        if span.bold {
+            out.push_str("\x1b[1m");
+        }
+        if span.italic {
+            out.push_str("\x1b[3m");
+        }
+        if span.underline {
+            out.push_str("\x1b[4m");
+        }
+        if span.strike {
+            out.push_str("\x1b[9m");
+        }
+        // A stored tab or other control must not move the cursor outside
+        // this row; a plain space keeps the layout intact.
+        out.extend(
+            span.text
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch }),
+        );
+        out.push_str(RESET);
+    }
+    out
+}
+
+/// Keeps the end of a long input visible while the caret stays at the end.
+fn tail(text: &str, width: usize) -> String {
+    let count = text.chars().count();
+    if count <= width {
+        return text.to_string();
+    }
+    if width <= 3 {
+        return String::new();
+    }
+    let keep = width - 3;
+    let mut out = String::from("...");
+    out.extend(text.chars().skip(count - keep));
+    out
 }
 
 fn visible_len(text: &str) -> usize {
@@ -1307,6 +1538,7 @@ mod tests {
             selected,
             0,
             None,
+            None,
             Size {
                 columns: 80,
                 rows: 24,
@@ -1322,6 +1554,16 @@ mod tests {
             message: None,
             dirty: true,
             painted: Vec::new(),
+            motd: None,
+        }
+    }
+
+    fn motd_draft(id: &str) -> MotdDraft {
+        let current = "§6Welcome to §fMy Server\n§7Survival · Friendly · Everyone".to_string();
+        MotdDraft {
+            server_id: id.to_string(),
+            input: motd::encode(&current).into_bytes(),
+            current,
         }
     }
 
@@ -1502,7 +1744,9 @@ mod tests {
             let footer = size.rows - 1;
             assert!(!lines[footer].is_empty(), "the footer is empty");
             assert!(
-                lines[footer].contains("[q] quit") || lines[footer].contains("[Esc] back"),
+                lines[footer].contains("[q] quit")
+                    || lines[footer].contains("[Esc] back")
+                    || lines[footer].contains("[Esc] cancel"),
                 "the last row is not a key hint: {:?}",
                 lines[footer]
             );
@@ -1510,7 +1754,10 @@ mod tests {
                 assert!(
                     !line.contains("[Up/Down]")
                         && !line.contains("[q] quit")
-                        && !line.contains("[Esc] back"),
+                        && !line.contains("[Esc] back")
+                        && !line.contains("[Esc] cancel")
+                        && !line.contains("[Enter] save")
+                        && !line.contains("[Ctrl+C] quit"),
                     "a hint escaped to row {}: {line:?}",
                     index + 1
                 );
@@ -1581,18 +1828,137 @@ mod tests {
         let (app, temp) = test_app();
         let data = DataLoader::new();
         let id = app.cfg.servers[0].id.clone();
+        let draft = motd_draft(&id);
         let screens = [
             Screen::Main,
             Screen::Server(id.clone()),
             Screen::Logs(id.clone()),
-            Screen::Backups(id),
+            Screen::Backups(id.clone()),
+            Screen::Motd(id),
         ];
         for size in sizes() {
             for screen in &screens {
-                let lines = frame(&app, &data, screen, 0, 0, None, size);
+                let editor = matches!(screen, Screen::Motd(_)).then_some(&draft);
+                let lines = frame(&app, &data, screen, 0, 0, None, editor, size);
                 check_frame(&lines, size);
             }
         }
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn the_motd_editor_saves_two_lines_and_keeps_other_keys() {
+        let (mut app, temp) = test_app();
+        std::fs::write(temp.join("server.properties"), "motd=Old\nmax-players=8\n").unwrap();
+        let id = app.cfg.servers[0].id.clone();
+        let mut view = view();
+        view.screen = Screen::Server(id.clone());
+        view.action = MOTD_ACTION;
+        assert!(!handle_enter(&mut app, &mut view));
+        assert_eq!(view.screen, Screen::Motd(id.clone()));
+
+        for _ in 0..3 {
+            apply_key(&mut app, &mut view, Key::Back);
+        }
+        for byte in "§6Hello\\n§7World".bytes() {
+            apply_key(&mut app, &mut view, Key::Char(byte));
+        }
+        // The saved line stays visible while the preview follows the draft.
+        let data = DataLoader::new();
+        let lines = frame(
+            &app,
+            &data,
+            &view.screen,
+            0,
+            0,
+            None,
+            view.motd.as_ref(),
+            Size {
+                columns: 80,
+                rows: 24,
+            },
+        );
+        let preview = plain(&lines);
+        assert!(preview.contains("Old"), "{preview}");
+        assert!(
+            preview.contains("Hello") && preview.contains("World"),
+            "{preview}"
+        );
+
+        let (quit, changed) = apply_key(&mut app, &mut view, Key::Enter);
+        assert!(!quit);
+        assert!(changed);
+        assert_eq!(view.screen, Screen::Server(id.clone()));
+        assert!(view
+            .message
+            .as_ref()
+            .is_some_and(|(text, error)| !error && text.contains("Restart")));
+
+        let text = std::fs::read_to_string(temp.join("server.properties")).unwrap();
+        assert_eq!(text, "motd=§6Hello\\n§7World\nmax-players=8\n");
+        assert_eq!(text.matches("motd=").count(), 1);
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn escaping_the_motd_editor_keeps_the_file_as_it_was() {
+        let (mut app, temp) = test_app();
+        std::fs::write(temp.join("server.properties"), "motd=Old\n").unwrap();
+        let id = app.cfg.servers[0].id.clone();
+        let mut view = view();
+        view.screen = Screen::Server(id.clone());
+        view.action = MOTD_ACTION;
+        handle_enter(&mut app, &mut view);
+        for byte in "Changed".bytes() {
+            apply_key(&mut app, &mut view, Key::Char(byte));
+        }
+        cancel_motd(&mut view);
+        assert_eq!(view.screen, Screen::Server(id));
+        assert_eq!(
+            std::fs::read_to_string(temp.join("server.properties")).unwrap(),
+            "motd=Old\n"
+        );
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn the_motd_editor_warns_at_59_visible_characters() {
+        let (app, temp) = test_app();
+        let data = DataLoader::new();
+        let id = app.cfg.servers[0].id.clone();
+        let mut draft = motd_draft(&id);
+        draft.input = vec![b'a'; motd::LINE_LIMIT + 1];
+        let size = Size {
+            columns: 80,
+            rows: 24,
+        };
+        let lines = frame(
+            &app,
+            &data,
+            &Screen::Motd(id.clone()),
+            0,
+            0,
+            None,
+            Some(&draft),
+            size,
+        );
+        let text = plain(&lines);
+        assert!(text.contains("Line 1 is 60 characters"), "{text}");
+
+        draft.input = vec![b'a'; motd::LINE_LIMIT];
+        let lines = frame(
+            &app,
+            &data,
+            &Screen::Motd(id),
+            0,
+            0,
+            None,
+            Some(&draft),
+            size,
+        );
+        let text = plain(&lines);
+        assert!(!text.contains("Line 1 is 59 characters"), "{text}");
+        assert!(text.contains("Line 1: 59 / 59"), "{text}");
         let _ = std::fs::remove_dir_all(temp);
     }
 
@@ -1604,7 +1970,7 @@ mod tests {
             columns: 60,
             rows: 20,
         };
-        let lines = frame(&app, &data, &Screen::Main, 0, 0, None, size);
+        let lines = frame(&app, &data, &Screen::Main, 0, 0, None, None, size);
         check_frame(&lines, size);
         let mut out = Vec::new();
         let mut previous = Vec::new();
@@ -1632,7 +1998,8 @@ mod tests {
             Screen::Main,
             Screen::Server(id.clone()),
             Screen::Logs(id.clone()),
-            Screen::Backups(id),
+            Screen::Backups(id.clone()),
+            Screen::Motd(id),
         ];
         let full = [
             "[Up/Down] select",
@@ -1640,6 +2007,9 @@ mod tests {
             "[Enter] run",
             "[Esc] back",
             "[q] quit",
+            "[Enter] save",
+            "[Esc] cancel",
+            "[Ctrl+C] quit",
         ];
         for screen in &screens {
             for width in 8..=80 {
@@ -1657,7 +2027,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_quits_like_q() {
+    fn ctrl_c_quits_and_q_is_text_inside_the_motd_editor() {
         let mut escape = Vec::new();
         let mut at = None;
         assert!(matches!(
@@ -1666,7 +2036,7 @@ mod tests {
         ));
         assert!(matches!(
             collect_key(b'q', &mut escape, &mut at),
-            Some(Key::Quit)
+            Some(Key::Char(b'q'))
         ));
     }
 
@@ -1795,7 +2165,7 @@ mod tests {
             columns: 60,
             rows: 20,
         };
-        let lines = frame(&app, &data, &Screen::Main, 0, 0, None, size);
+        let lines = frame(&app, &data, &Screen::Main, 0, 0, None, None, size);
         let mut out = Vec::new();
         let mut previous = Vec::new();
         enter_screen(&mut out);
@@ -1903,11 +2273,40 @@ mod tests {
                     columns: 60,
                     rows: 20,
                 },
-                Screen::Backups(id),
+                Screen::Backups(id.clone()),
             ),
         ];
         for (name, size, screen) in cases {
-            let lines = frame(&app, &data, &screen, 0, 0, None, size);
+            let lines = frame(&app, &data, &screen, 0, 0, None, None, size);
+            snapshot(name, &lines, size);
+        }
+        let draft = motd_draft(&id);
+        for (name, size) in [
+            (
+                "tui-80x24-motd.txt",
+                Size {
+                    columns: 80,
+                    rows: 24,
+                },
+            ),
+            (
+                "tui-60x15-motd.txt",
+                Size {
+                    columns: 60,
+                    rows: 15,
+                },
+            ),
+        ] {
+            let lines = frame(
+                &app,
+                &data,
+                &Screen::Motd(id.clone()),
+                0,
+                0,
+                None,
+                Some(&draft),
+                size,
+            );
             snapshot(name, &lines, size);
         }
     }
