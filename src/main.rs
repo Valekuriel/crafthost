@@ -9,17 +9,14 @@ fn main() {
 
     // A GUI-subsystem executable has no console of its own. Attach to the
     // parent console before any output, so --version and CLI errors are seen
-    // in cmd and PowerShell.
+    // in cmd and PowerShell. A double click has no parent console, so this
+    // still opens the window.
     #[cfg(windows)]
-    let console_cp = if !args.is_empty() {
-        attach_parent_console()
-    } else {
-        None
-    };
+    let console_cp = attach_parent_console();
 
     // A relaunch after an update carries an internal flag. Remove it before
     // CLI dispatch, so the new desktop process opens the window as intended.
-    let _ = crafthost::update::strip_updated_args(&mut args);
+    let updated_relaunch = crafthost::update::strip_updated_args(&mut args).is_some();
 
     // An explicit version query must not open a window or touch server state.
     if args.first().and_then(|arg| arg.to_str()) == Some("--version")
@@ -52,17 +49,25 @@ fn main() {
         std::process::exit(code);
     }
 
-    // On a Linux box without a display the window cannot start. In an
-    // interactive terminal show the CLI menu; otherwise print the help text.
+    // No arguments in a terminal shows the short help and exits 0. A desktop
+    // double click has no terminal, so it still opens the window below. An
+    // update relaunch opens the window even when it inherited a terminal.
+    if !updated_relaunch {
+        use std::io::IsTerminal;
+        if std::io::stdout().is_terminal() {
+            print!("{}", crafthost::cli::HELP);
+            #[cfg(windows)]
+            restore_console_cp(console_cp);
+            return;
+        }
+    }
+
+    // On a Linux box without a display the window cannot start. Print the
+    // help instead of failing with an invisible error.
     #[cfg(target_os = "linux")]
     if !crafthost::cli::display_available() {
-        use std::io::IsTerminal;
-        let mut command = if std::io::stdin().is_terminal() {
-            OsString::from("tui")
-        } else {
-            OsString::from("--help")
-        };
-        std::process::exit(crafthost::cli::run(std::slice::from_mut(&mut command)));
+        print!("{}", crafthost::cli::HELP);
+        return;
     }
 
     // An installed copy makes its own CLI work on first start and after every

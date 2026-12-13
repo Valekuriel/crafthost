@@ -3,11 +3,14 @@
 //! It uses the same `App` instance and server actions as the desktop app. The
 //! only terminal-specific code is raw key input, ANSI painting and the menu.
 
+use std::collections::HashMap;
 use std::io::{self, IsTerminal, Read, Write};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use crate::app::App;
+use crate::backup;
 use crate::cli::{self, Failure};
 use crate::minecraft::Properties;
 use crate::model::AppConfig;
@@ -31,10 +34,12 @@ pub fn run(out: &mut dyn Write, _err: &mut dyn Write) -> Result<(), Failure> {
         selected: 0,
         action: 0,
         message: None,
-        last_draw: Instant::now() - Duration::from_secs(1),
+        dirty: true,
+        painted: Vec::new(),
     };
     let keys = spawn_reader();
-    let result = event_loop(app, &mut view, &keys, out);
+    let mut data = DataLoader::new();
+    let result = event_loop(app, &mut view, &keys, &mut data, out);
     terminal.restore(out);
     result
 }
@@ -44,7 +49,9 @@ struct View {
     selected: usize,
     action: usize,
     message: Option<(String, bool)>,
-    last_draw: Instant,
+    dirty: bool,
+    /// The last frame, used to repaint only rows that changed.
+    painted: Vec<String>,
 }
 
 struct Terminal {
@@ -185,77 +192,225 @@ enum Screen {
     Backups(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LoadScreen {
+    Main,
+    Server,
+    Logs(String),
+    Backups(String),
+}
+
+impl From<&Screen> for LoadScreen {
+    fn from(screen: &Screen) -> Self {
+        match screen {
+            Screen::Main => Self::Main,
+            Screen::Server(_) => Self::Server,
+            Screen::Logs(id) => Self::Logs(id.clone()),
+            Screen::Backups(id) => Self::Backups(id.clone()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum LogState {
+    Lines(Vec<String>),
+    Missing,
+    Error(String),
+}
+
+#[derive(Clone, Debug, Default)]
+struct BackupRow {
+    name: String,
+    created: String,
+    size: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Loaded {
+    screen: Option<LoadScreen>,
+    ports: HashMap<String, u16>,
+    log: Option<LogState>,
+    backups: Vec<BackupRow>,
+}
+
+struct LoadRequest {
+    screen: LoadScreen,
+    servers: Vec<(String, PathBuf)>,
+    active: bool,
+}
+
+/// Disk reads for ports, logs and backups happen on this worker. The input and
+/// draw paths only look at the last finished snapshot.
+struct DataLoader {
+    requests: Sender<LoadRequest>,
+    loaded: Receiver<Loaded>,
+    latest: Loaded,
+    last_request: Instant,
+    last_screen: Option<LoadScreen>,
+}
+
+impl DataLoader {
+    fn new() -> Self {
+        let (requests, request_rx) = mpsc::channel::<LoadRequest>();
+        let (loaded_tx, loaded) = mpsc::channel::<Loaded>();
+        std::thread::Builder::new()
+            .name("crafthost-tui-data".to_string())
+            .spawn(move || {
+                while let Ok(request) = request_rx.recv() {
+                    if loaded_tx.send(load_data(&request)).is_err() {
+                        return;
+                    }
+                }
+            })
+            .ok();
+        Self {
+            requests,
+            loaded,
+            latest: Loaded::default(),
+            last_request: Instant::now() - Duration::from_secs(1),
+            last_screen: None,
+        }
+    }
+
+    /// Returns true when a new snapshot arrived. A request is sent on a screen
+    /// change and every half second while an open screen needs fresh data.
+    fn tick(&mut self, app: &App, screen: &Screen) -> bool {
+        let mut changed = false;
+        while let Ok(loaded) = self.loaded.try_recv() {
+            self.latest = loaded;
+            changed = true;
+        }
+        let target = LoadScreen::from(screen);
+        let screen_changed = self.last_screen.as_ref() != Some(&target);
+        if screen_changed || self.last_request.elapsed() >= Duration::from_millis(500) {
+            let active = match screen {
+                Screen::Logs(id) => app.live_status_of(id).is_active(),
+                _ => false,
+            };
+            let servers = app
+                .cfg
+                .servers
+                .iter()
+                .map(|server| (server.id.clone(), server.dir.clone()))
+                .collect();
+            let _ = self.requests.send(LoadRequest {
+                screen: target.clone(),
+                servers,
+                active,
+            });
+            self.last_screen = Some(target);
+            self.last_request = Instant::now();
+        }
+        changed
+    }
+
+    fn is_loaded(&self, screen: &Screen) -> bool {
+        self.latest.screen.as_ref() == Some(&LoadScreen::from(screen))
+    }
+}
+
+fn load_data(request: &LoadRequest) -> Loaded {
+    let ports = request
+        .servers
+        .iter()
+        .map(|(id, dir)| (id.clone(), Properties::load(dir).port()))
+        .collect();
+    let mut loaded = Loaded {
+        screen: Some(request.screen.clone()),
+        ports,
+        log: None,
+        backups: Vec::new(),
+    };
+    match &request.screen {
+        LoadScreen::Logs(id) => {
+            let Some((_, dir)) = request.servers.iter().find(|(server, _)| server == id) else {
+                loaded.log = Some(LogState::Missing);
+                return loaded;
+            };
+            let path = dir.join("logs").join("latest.log");
+            loaded.log = Some(match read_log_tail(&path, 18, request.active) {
+                Ok(lines) => LogState::Lines(lines),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => LogState::Missing,
+                Err(error) => LogState::Error(error.to_string()),
+            });
+        }
+        LoadScreen::Backups(id) => {
+            if let Some((_, dir)) = request.servers.iter().find(|(server, _)| server == id) {
+                loaded.backups = backup::list(dir)
+                    .into_iter()
+                    .map(|entry| BackupRow {
+                        name: entry.name,
+                        created: entry.created,
+                        size: entry.size,
+                    })
+                    .collect();
+            }
+        }
+        LoadScreen::Main | LoadScreen::Server => {}
+    }
+    loaded
+}
+
 fn event_loop(
     mut app: App,
     view: &mut View,
     keys: &Receiver<u8>,
+    data: &mut DataLoader,
     out: &mut dyn Write,
 ) -> Result<(), Failure> {
     let mut escape: Vec<u8> = Vec::new();
     let mut escape_at: Option<Instant> = None;
+    let mut last_poll = Instant::now() - Duration::from_millis(250);
     loop {
-        app.cli_poll();
-        if view.last_draw.elapsed() >= Duration::from_millis(250) {
-            draw(
-                &mut app,
+        // A key marks the view dirty below; the next pass paints it before any
+        // poll can run, so the highlight moves at once.
+        if view.dirty {
+            let lines = frame(
+                &app,
+                data,
                 &view.screen,
                 view.selected,
                 view.action,
                 view.message.as_ref(),
-                out,
-            )?;
-            view.last_draw = Instant::now();
+            );
+            paint(out, &mut view.painted, &lines)?;
+            view.dirty = false;
         }
-        match keys.recv_timeout(Duration::from_millis(120)) {
+        // Runtime and job polling is off the input and draw paths. It runs at
+        // most four times a second and only marks the view for a diff check.
+        if last_poll.elapsed() >= Duration::from_millis(250) {
+            app.cli_poll();
+            last_poll = Instant::now();
+            view.dirty = true;
+        }
+        if data.tick(&app, &view.screen) {
+            view.dirty = true;
+        }
+        if view.dirty {
+            let lines = frame(
+                &app,
+                data,
+                &view.screen,
+                view.selected,
+                view.action,
+                view.message.as_ref(),
+            );
+            paint(out, &mut view.painted, &lines)?;
+            view.dirty = false;
+        }
+        // The reader thread blocks on stdin. A key normally wakes this at once;
+        // the short timeout only finishes a bare Escape sequence.
+        match keys.recv_timeout(Duration::from_millis(16)) {
             Ok(byte) => {
                 let key = collect_key(byte, &mut escape, &mut escape_at);
                 let Some(key) = key else { continue };
-                match key {
-                    Key::Quit => return Ok(()),
-                    Key::Up => match view.screen {
-                        Screen::Main => view.selected = view.selected.saturating_sub(1),
-                        _ => view.action = view.action.saturating_sub(1),
-                    },
-                    Key::Down => match view.screen {
-                        Screen::Main => {
-                            let len = main_len(&app) + 1;
-                            if view.selected + 1 < len {
-                                view.selected += 1;
-                            }
-                        }
-                        _ => {
-                            let len = action_len(&view.screen);
-                            if view.action + 1 < len {
-                                view.action += 1;
-                            }
-                        }
-                    },
-                    Key::Enter => {
-                        if handle_enter(
-                            &mut app,
-                            &mut view.screen,
-                            view.selected,
-                            view.action,
-                            &mut view.message,
-                        ) {
-                            return Ok(());
-                        }
-                        view.action = 0;
-                    }
-                    Key::Back => match view.screen {
-                        Screen::Main => return Ok(()),
-                        _ => {
-                            view.screen = Screen::Main;
-                            view.action = 0;
-                        }
-                    },
-                    Key::Refresh => {}
-                    Key::Ignore => {
-                        if escape_at.is_some_and(|at| at.elapsed() > Duration::from_millis(40)) {
-                            escape.clear();
-                            escape_at = None;
-                        }
-                    }
+                let (quit, changed) = apply_key(&mut app, view, key);
+                if quit {
+                    return Ok(());
+                }
+                if changed {
+                    // Draw in this iteration, without waiting for a poll tick.
+                    view.dirty = true;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -268,10 +423,73 @@ fn event_loop(
                     }
                     view.screen = Screen::Main;
                     view.action = 0;
+                    view.dirty = true;
                 }
             }
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
+    }
+}
+
+/// Returns `(quit, changed)`. This function touches memory only.
+fn apply_key(app: &mut App, view: &mut View, key: Key) -> (bool, bool) {
+    match key {
+        Key::Quit => (true, false),
+        Key::Up => match view.screen {
+            Screen::Main => {
+                let next = view.selected.saturating_sub(1);
+                let changed = next != view.selected;
+                view.selected = next;
+                (false, changed)
+            }
+            _ => {
+                let next = view.action.saturating_sub(1);
+                let changed = next != view.action;
+                view.action = next;
+                (false, changed)
+            }
+        },
+        Key::Down => match view.screen {
+            Screen::Main => {
+                let len = main_len(app) + 1;
+                let changed = view.selected + 1 < len;
+                if changed {
+                    view.selected += 1;
+                }
+                (false, changed)
+            }
+            _ => {
+                let len = action_len(&view.screen);
+                let changed = view.action + 1 < len;
+                if changed {
+                    view.action += 1;
+                }
+                (false, changed)
+            }
+        },
+        Key::Enter => {
+            if handle_enter(
+                app,
+                &mut view.screen,
+                view.selected,
+                view.action,
+                &mut view.message,
+            ) {
+                return (true, false);
+            }
+            view.action = 0;
+            (false, true)
+        }
+        Key::Back => match view.screen {
+            Screen::Main => (true, false),
+            _ => {
+                view.screen = Screen::Main;
+                view.action = 0;
+                (false, true)
+            }
+        },
+        Key::Refresh => (false, true),
+        Key::Ignore => (false, false),
     }
 }
 
@@ -380,10 +598,7 @@ fn handle_enter(
                     app.create_backup(&id);
                     *message = Some((format!("Backing up {name}..."), false));
                 }
-                3 => {
-                    app.refresh_backups(&id);
-                    *screen = Screen::Backups(id);
-                }
+                3 => *screen = Screen::Backups(id),
                 4 => {
                     if cli::display_available() {
                         match spawn_desktop() {
@@ -409,7 +624,6 @@ fn handle_enter(
                     .map(|server| server.name.clone())
                     .unwrap_or_else(|| id.clone());
                 app.create_backup(&id);
-                app.refresh_backups(&id);
                 *message = Some((format!("Backing up {name}..."), false));
             } else {
                 *screen = Screen::Main;
@@ -435,21 +649,20 @@ fn spawn_desktop() -> Result<(), String> {
         .map_err(|error| format!("Could not open the desktop app: {error}"))
 }
 
-fn draw(
-    app: &mut App,
+fn frame(
+    app: &App,
+    data: &DataLoader,
     screen: &Screen,
     selected: usize,
     action: usize,
     message: Option<&(String, bool)>,
-    out: &mut dyn Write,
-) -> Result<(), Failure> {
+) -> Vec<String> {
     let colors = crate::theme::tui();
     let c_accent = colors.accent;
     let c_accent_dim = colors.accent_dim;
     let c_muted = colors.muted;
     let c_red = colors.red;
-    let mut frame = String::new();
-    frame.push_str("\x1b[2J\x1b[H");
+    let mut frame = Vec::new();
     line(
         &mut frame,
         &format!("{c_accent}CRAFTHOST{RESET}  {c_muted}terminal{RESET}"),
@@ -460,12 +673,10 @@ fn draw(
     );
     match screen {
         Screen::Main => draw_main(app, selected, &mut frame),
-        Screen::Server(id) => draw_server(app, id, action, &mut frame),
-        Screen::Logs(id) => draw_logs(app, id, &mut frame),
-        Screen::Backups(id) => draw_backups(app, id, action, &mut frame),
+        Screen::Server(id) => draw_server(app, data, screen, id, action, &mut frame),
+        Screen::Logs(id) => draw_logs(app, data, screen, id, &mut frame),
+        Screen::Backups(id) => draw_backups(app, data, screen, id, action, &mut frame),
     }
-    frame.push('\r');
-    frame.push('\n');
     if let Some((text, error)) = message {
         let color = if *error { c_red } else { c_accent };
         line(&mut frame, &format!("{color}{text}{RESET}"));
@@ -514,12 +725,42 @@ fn draw(
             &format!("{c_muted}[Up/Down] select   [Enter] run   [Esc] back{RESET}"),
         ),
     }
-    let _ = write!(out, "{frame}");
+    frame
+}
+
+/// Writes only rows whose text changed. The first frame clears and writes the
+/// whole screen; later frames address one row at a time.
+fn paint(out: &mut dyn Write, previous: &mut Vec<String>, lines: &[String]) -> Result<(), Failure> {
+    let mut buffer = String::new();
+    if previous.is_empty() {
+        buffer.push_str("\x1b[?25l\x1b[2J\x1b[H");
+        for (index, line) in lines.iter().enumerate() {
+            buffer.push_str(line);
+            if index + 1 < lines.len() {
+                buffer.push_str("\r\n");
+            }
+        }
+    } else {
+        for index in 0..previous.len().max(lines.len()) {
+            match lines.get(index) {
+                Some(line) if previous.get(index) != Some(line) => {
+                    buffer.push_str(&format!("\x1b[{};1H{line}\x1b[K", index + 1));
+                }
+                Some(_) => {}
+                None => buffer.push_str(&format!("\x1b[{};1H\x1b[K", index + 1)),
+            }
+        }
+    }
+    if buffer.is_empty() {
+        return Ok(());
+    }
+    let _ = write!(out, "{buffer}");
     let _ = out.flush();
+    *previous = lines.to_vec();
     Ok(())
 }
 
-fn draw_main(app: &App, selected: usize, frame: &mut String) {
+fn draw_main(app: &App, selected: usize, frame: &mut Vec<String>) {
     let colors = crate::theme::tui();
     let c_accent = colors.accent;
     let c_red = colors.red;
@@ -552,7 +793,14 @@ fn draw_main(app: &App, selected: usize, frame: &mut String) {
     );
 }
 
-fn draw_server(app: &mut App, id: &str, action: usize, frame: &mut String) {
+fn draw_server(
+    app: &App,
+    data: &DataLoader,
+    screen: &Screen,
+    id: &str,
+    action: usize,
+    frame: &mut Vec<String>,
+) {
     let colors = crate::theme::tui();
     let c_red = colors.red;
     let c_strong = colors.strong;
@@ -566,7 +814,15 @@ fn draw_server(app: &mut App, id: &str, action: usize, frame: &mut String) {
         return;
     };
     let status = app.status_of(id);
-    let port = Properties::load(&server.dir).port();
+    let port = if data.is_loaded(screen) {
+        data.latest
+            .ports
+            .get(id)
+            .map(|port| port.to_string())
+            .unwrap_or_else(|| "-".to_string())
+    } else {
+        "...".to_string()
+    };
     line(frame, &format!("{c_strong}{}{RESET}", server.name));
     line(
         frame,
@@ -621,7 +877,7 @@ fn draw_server(app: &mut App, id: &str, action: usize, frame: &mut String) {
     }
 }
 
-fn draw_logs(app: &App, id: &str, frame: &mut String) {
+fn draw_logs(app: &App, data: &DataLoader, screen: &Screen, id: &str, frame: &mut Vec<String>) {
     let colors = crate::theme::tui();
     let c_red = colors.red;
     let c_strong = colors.strong;
@@ -634,39 +890,48 @@ fn draw_logs(app: &App, id: &str, frame: &mut String) {
         );
         return;
     };
-    let path = server.dir.join("logs").join("latest.log");
-    let status = app.live_status_of(id);
     line(
         frame,
         &format!("{c_strong}Live log{RESET}  {c_muted}{}{RESET}", server.name),
     );
-    match read_log_tail(&path, 18, status.is_active()) {
-        Ok(lines) if lines.is_empty() => line(frame, &format!("{c_muted}The log is empty.{RESET}")),
-        Ok(lines) => {
+    if !data.is_loaded(screen) {
+        line(frame, &format!("{c_muted}Loading the log...{RESET}"));
+        return;
+    }
+    match &data.latest.log {
+        Some(LogState::Lines(lines)) if lines.is_empty() => {
+            line(frame, &format!("{c_muted}The log is empty.{RESET}"));
+        }
+        Some(LogState::Lines(lines)) => {
             for log in lines {
                 line(frame, &format!("{c_text}{log}{RESET}"));
             }
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            line(
-                frame,
-                &format!("{c_muted}No logs/latest.log yet. Start the server once.{RESET}"),
-            );
-        }
-        Err(error) => line(
+        Some(LogState::Missing) | None => line(
+            frame,
+            &format!("{c_muted}No logs/latest.log yet. Start the server once.{RESET}"),
+        ),
+        Some(LogState::Error(error)) => line(
             frame,
             &format!("{c_red}Could not read logs/latest.log: {error}{RESET}"),
         ),
     }
 }
 
-fn draw_backups(app: &mut App, id: &str, action: usize, frame: &mut String) {
+fn draw_backups(
+    app: &App,
+    data: &DataLoader,
+    screen: &Screen,
+    id: &str,
+    action: usize,
+    frame: &mut Vec<String>,
+) {
     let colors = crate::theme::tui();
     let c_red = colors.red;
     let c_strong = colors.strong;
     let c_muted = colors.muted;
     let c_text = colors.text;
-    let Some(server) = app.cfg.find(id).cloned() else {
+    let Some(server) = app.cfg.find(id) else {
         line(
             frame,
             &format!("{c_red}This server is no longer configured.{RESET}"),
@@ -677,31 +942,24 @@ fn draw_backups(app: &mut App, id: &str, action: usize, frame: &mut String) {
         frame,
         &format!("{c_strong}Backups{RESET}  {c_muted}{}{RESET}", server.name),
     );
-    app.refresh_backups(id);
-    let backups: Vec<(String, String, u64)> = app
-        .server_ui
-        .get(id)
-        .map(|ui| {
-            ui.backups
-                .iter()
-                .map(|backup| (backup.name.clone(), backup.created.clone(), backup.size))
-                .collect()
-        })
-        .unwrap_or_default();
     row(
         frame,
         action == 0,
         &format!("{c_text}Create backup now{RESET}"),
     );
-    if backups.is_empty() {
+    if !data.is_loaded(screen) {
+        line(frame, &format!("{c_muted}Loading backups...{RESET}"));
+    } else if data.latest.backups.is_empty() {
         line(frame, &format!("{c_muted}No backups yet.{RESET}"));
     } else {
-        for (name, created, size) in &backups {
+        for backup in &data.latest.backups {
             line(
                 frame,
                 &format!(
-                    "{c_text}{name}{RESET}  {c_muted}{created}  {} MB{RESET}",
-                    size / (1024 * 1024)
+                    "{c_text}{}{RESET}  {c_muted}{}  {} MB{RESET}",
+                    backup.name,
+                    backup.created,
+                    backup.size / (1024 * 1024)
                 ),
             );
         }
@@ -710,30 +968,30 @@ fn draw_backups(app: &mut App, id: &str, action: usize, frame: &mut String) {
     row(frame, action == 1, &format!("{c_text}Back{RESET}"));
 }
 
-fn line(frame: &mut String, text: &str) {
-    frame.push_str(text);
-    frame.push_str("\r\n");
+fn line(frame: &mut Vec<String>, text: &str) {
+    frame.push(text.to_string());
 }
 
-fn row(frame: &mut String, selected: bool, text: &str) {
+fn row(frame: &mut Vec<String>, selected: bool, text: &str) {
     let colors = crate::theme::tui();
     let c_accent = colors.accent;
     let c_selected = colors.selected;
     let width = 62usize;
     let visible = visible_len(text);
     let padding = " ".repeat(width.saturating_sub(visible));
+    let mut line = String::new();
     if selected {
-        frame.push_str(c_selected);
-        frame.push_str(c_accent);
-        frame.push_str("> ");
-        frame.push_str(text);
-        frame.push_str(&padding);
-        frame.push_str(RESET);
+        line.push_str(c_selected);
+        line.push_str(c_accent);
+        line.push_str("> ");
+        line.push_str(text);
+        line.push_str(&padding);
+        line.push_str(RESET);
     } else {
-        frame.push_str("  ");
-        frame.push_str(text);
+        line.push_str("  ");
+        line.push_str(text);
     }
-    frame.push_str("\r\n");
+    frame.push(line);
 }
 
 fn visible_len(text: &str) -> usize {
@@ -776,30 +1034,146 @@ fn spawn_reader() -> Receiver<u8> {
 mod tests {
     use super::*;
 
+    fn test_app() -> (App, PathBuf) {
+        let temp = std::env::temp_dir().join(format!(
+            "crafthost-tui-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+        let config = AppConfig {
+            servers: vec![crate::model::ServerConfig::new("Alpha", temp.clone())],
+            ..Default::default()
+        };
+        (App::with_config(&egui::Context::default(), config), temp)
+    }
+
+    fn render(app: &App, data: &DataLoader, screen: &Screen, selected: usize) -> Vec<String> {
+        frame(app, data, screen, selected, 0, None)
+    }
+
+    fn view() -> View {
+        View {
+            screen: Screen::Main,
+            selected: 0,
+            action: 0,
+            message: None,
+            dirty: true,
+            painted: Vec::new(),
+        }
+    }
+
     #[test]
     fn the_main_menu_uses_ascii_keys_and_the_exact_desktop_entry() {
-        let mut app = App::with_config(&egui::Context::default(), AppConfig::default());
-        let mut out = Vec::new();
-        draw(&mut app, &Screen::Main, 0, 0, None, &mut out).unwrap();
-        let text = String::from_utf8(out).unwrap();
+        let (app, temp) = test_app();
+        let data = DataLoader::new();
+        let lines = render(&app, &data, &Screen::Main, 0);
+        let text = lines.join("\n");
         assert!(text.contains(DESKTOP_ENTRY));
         assert!(text.contains("[Up/Down] select"));
         assert!(
             !text.contains("\u{2191}") && !text.contains("\u{2193}") && !text.contains("\u{2192}")
         );
+        let _ = std::fs::remove_dir_all(temp);
     }
 
     #[test]
     fn classic_scheme_paints_the_terminal_ui_green() {
-        let config = AppConfig {
-            color_scheme: crate::theme::ColorScheme::Classic,
-            ..Default::default()
-        };
-        let mut app = App::with_config(&egui::Context::default(), config);
+        let (app, temp) = test_app();
+        crate::theme::set_scheme(crate::theme::ColorScheme::Classic);
+        let data = DataLoader::new();
+        let lines = render(&app, &data, &Screen::Main, 0);
+        let text = lines.join("\n");
+        assert!(text.contains("\u{1b}[38;2;104;196;92m"));
+        assert!(!text.contains("\u{1b}[38;2;217;164;65m"));
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn one_key_press_repaints_only_the_changed_rows() {
+        let (mut app, temp) = test_app();
+        let data = DataLoader::new();
+        let mut view = view();
         let mut out = Vec::new();
-        draw(&mut app, &Screen::Main, 0, 0, None, &mut out).unwrap();
-        let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("\x1b[38;2;104;196;92m"));
-        assert!(!text.contains("\x1b[38;2;217;164;65m"));
+        paint(
+            &mut out,
+            &mut view.painted,
+            &render(&app, &data, &view.screen, 0),
+        )
+        .unwrap();
+        let before = out.len();
+        let (quit, changed) = apply_key(&mut app, &mut view, Key::Down);
+        assert!(!quit);
+        assert!(changed);
+        let started = Instant::now();
+        let lines = render(&app, &data, &view.screen, view.selected);
+        paint(&mut out, &mut view.painted, &lines).unwrap();
+        let elapsed = started.elapsed();
+        let repaint = String::from_utf8_lossy(&out[before..]).to_string();
+        assert!(
+            !repaint.contains("\u{1b}[2J"),
+            "a key press must not clear the screen"
+        );
+        assert!(repaint.contains("\u{1b}[4;1H"));
+        assert!(repaint.contains("\u{1b}[6;1H"));
+        assert_eq!(
+            repaint.matches(";1H").count(),
+            2,
+            "only the two changed rows"
+        );
+        eprintln!("key press to repaint: {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(100));
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[derive(Clone)]
+    struct SharedBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuffer {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn measure_new_key_latency() {
+        let (app, temp) = test_app();
+        let mut view_state = view();
+        let (tx, rx) = mpsc::channel();
+        let buffer = SharedBuffer(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let out = buffer.clone();
+        let handle = std::thread::spawn(move || {
+            let mut out = out;
+            let mut data = DataLoader::new();
+            event_loop(app, &mut view_state, &rx, &mut data, &mut out).unwrap();
+        });
+        let start = Instant::now();
+        while buffer.0.lock().unwrap().is_empty() && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let initial_len = buffer.0.lock().unwrap().len();
+        tx.send(0x1b).unwrap();
+        tx.send(b'B').unwrap();
+        let key_at = Instant::now();
+        let mut latency = None;
+        while key_at.elapsed() < Duration::from_secs(3) {
+            if buffer.0.lock().unwrap().len() > initial_len {
+                latency = Some(key_at.elapsed());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        tx.send(b'q').unwrap();
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(temp);
+        eprintln!("new key-to-redraw: {:?}", latency.expect("no redraw"));
+        assert!(latency.unwrap() < Duration::from_millis(100));
     }
 }

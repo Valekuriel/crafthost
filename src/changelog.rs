@@ -14,10 +14,11 @@ pub struct ReleaseNote {
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     version: env!("CARGO_PKG_VERSION"),
     items: &[
-        "crafthost list works in a new Windows terminal: the app installs a stable crafthost.exe and repairs the user PATH without duplicates or truncation.",
-        "Open CLI starts a shell with the app folder first on PATH, and App settings proves the command with a real shell check and a Fix PATH button.",
-        "The Server Assistant creates a server with Quick setup or a guided nine-step flow, with working defaults and live validation.",
-        "This is a mandatory update. A failed download can be postponed for the current session only.",
+        "crafthost create makes a server from flags, or asks the same questions as the Server Assistant with a default in brackets for every answer.",
+        "Create reuses the Assistant rules for the first free port, recommended memory, name and folder checks and the Java version. It can import a world, enable Pro Mode and accept the EULA.",
+        "crafthost with no arguments now prints the short help. crafthost cli is an alias for the terminal interface, gui opens the desktop app, and --help lists every command and alias.",
+        "The terminal interface reacts to arrow keys at once and repaints only the rows that changed. Ports, logs and backups load on a background thread instead of in the draw path.",
+        "This is a normal update, not a mandatory one.",
     ],
 }];
 
@@ -50,20 +51,18 @@ mod tests {
     }
 
     #[test]
-    fn the_release_list_names_the_cli_fix_and_the_assistant() {
+    fn the_release_list_names_create_the_aliases_and_the_tui_speed_fix() {
         let note = notes_for(VERSION).expect("notes for the running version");
         assert!(note
             .items
             .iter()
-            .any(|item| item.contains("crafthost list")));
-        assert!(note.items.iter().any(|item| item.contains("Open CLI")));
-        assert!(note
+            .any(|item| item.contains("crafthost create")));
+        assert!(note.items.iter().any(|item| item.contains("crafthost cli")));
+        assert!(note.items.iter().any(|item| item.contains("arrow keys")));
+        assert!(note.items.iter().any(|item| item.contains("normal update")));
+        assert!(!note
             .items
             .iter()
-            .any(|item| item.contains("Server Assistant")));
-        assert!(note
-            .items
-            .iter()
-            .any(|item| item.contains("mandatory update")));
+            .any(|item| item.to_lowercase().contains("mandatory update")));
     }
 }

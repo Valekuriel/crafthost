@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -15,16 +15,18 @@ use std::time::{Duration, Instant};
 use crate::app::App;
 use crate::loader::ServerFlavor;
 use crate::minecraft::Properties;
-use crate::model::{data_dir, AppConfig, ServerConfig};
+use crate::model::{AppConfig, ServerConfig};
 use crate::runtime::{read_log_tail, Status};
+use crate::wizard;
+use crate::world_import;
 
 pub const HELP: &str = "\
 Crafthost - Minecraft server manager
 
 Usage:
-  crafthost                         Open the desktop app
+  crafthost                         Show this help
   crafthost <command> [options]     Run a command
-  crafthost tui                     Open the terminal interface
+  crafthost cli                     Open the terminal interface
 
 Commands:
   list                              List servers and their state
@@ -33,28 +35,36 @@ Commands:
   stop <server>                     Stop a server
   restart <server>                  Restart a running server
   logs <server> [--follow]          Show the latest log, optionally follow it
-  create <name> --software <s> --version <v> --port <p> --ram <size>
-                                    Create a server in the Crafthost data folder
+  create [options]                  Create a server; without options it asks
+                                    the same questions as the Assistant
   backup <server>                   Back up a server's world
   mode install                      Add the program folder to the Windows PATH
   mode portable [--path <dir>]      Remove the program folder from the PATH
-  open                              Open the desktop app
+  gui, open                         Open the desktop app
   completions <shell>               Install tab completion (bash, zsh, fish,
                                     powershell)
-  tui                               Open the terminal interface
+  tui, cli                          Open the terminal interface
+
+Create options:
+  --name <name>                     Server name (or first plain argument)
+  --software <s>                    paper, vanilla, fabric, quilt, forge or
+                                    neoforge (default: paper)
+  --version <v>                     Minecraft version (default: latest stable)
+  --port <port>                     Port 1024 to 65535 (default: first free
+                                    port from 25565)
+  --ram <size>                      Maximum memory, for example 4G (default:
+                                    the Server Assistant recommendation)
+  --dir <folder>                    New or empty server folder
+  --world <new|path>                New world, or a world folder/.zip to
+                                    import (default: new)
+  --pro-mode                        Leave the jar and launch command to you
+  --accept-eula                     Accept the Minecraft EULA now
 
 Options:
   --help                            Show this help
   --version                         Show the Crafthost version
 
 Server names are not case-sensitive.
-Create options:
-  --software  paper | vanilla | fabric | quilt | forge | neoforge
-  --version   Minecraft version such as 1.21.4, or latest
-  --port      Server port, 1024 to 65535
-  --ram       Maximum memory, for example 4G or 4096M
-  --dir       Optional folder; default is <data folder>/servers/<name>
-
 Exit codes: 0 success, 1 operation failed, 2 invalid command.
 ";
 
@@ -77,14 +87,21 @@ pub enum Command {
     Version,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Answers for one `create` run. `None` means the flag was not given and the
+/// create path supplies the same default the Server Assistant would.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CreateOptions {
-    pub name: String,
-    pub software: String,
-    pub version: String,
-    pub port: u16,
-    pub ram_mb: u32,
+    pub name: Option<String>,
+    pub software: Option<String>,
+    pub version: Option<String>,
+    pub port: Option<u16>,
+    pub ram_mb: Option<u32>,
     pub dir: Option<PathBuf>,
+    pub world: Option<String>,
+    pub pro_mode: bool,
+    pub accept_eula: bool,
+    /// No arguments after `create`: ask the guided questions.
+    pub guided: bool,
 }
 
 #[derive(Debug)]
@@ -119,7 +136,8 @@ pub fn run(args: &[OsString]) -> i32 {
     let stderr = io::stderr();
     let mut out = stdout.lock();
     let mut err = stderr.lock();
-    run_with(args, AppConfig::load(), &mut out, &mut err)
+    let mut input = io::stdin().lock();
+    run_with_input(args, AppConfig::load(), &mut input, &mut out, &mut err)
 }
 
 /// Runs one command against an explicit configuration. Tests use this to
@@ -127,6 +145,19 @@ pub fn run(args: &[OsString]) -> i32 {
 pub fn run_with(
     args: &[OsString],
     config: AppConfig,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mut input = io::empty();
+    run_with_input(args, config, &mut input, out, err)
+}
+
+/// Runs one command with an explicit input reader, so guided create can be
+/// checked without a terminal.
+pub fn run_with_input(
+    args: &[OsString],
+    config: AppConfig,
+    input: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
@@ -144,7 +175,7 @@ pub fn run_with(
             return 2;
         }
     };
-    match execute(command, config, out, err) {
+    match execute(command, config, input, out, err) {
         Ok(()) => 0,
         Err(error) => {
             let _ = writeln!(err, "error: {}", one_line(&error.message));
@@ -208,8 +239,8 @@ pub fn parse_args(args: &[String]) -> Result<Command, Failure> {
         }
         "create" => parse_create(&args[1..]).map(Command::Create),
         "mode" => parse_mode(&args[1..]),
-        "open" => {
-            expect_no_extra(args, 1, "open")?;
+        "open" | "gui" => {
+            expect_no_extra(args, 1, first)?;
             Ok(Command::Open)
         }
         "completions" => {
@@ -229,8 +260,8 @@ pub fn parse_args(args: &[String]) -> Result<Command, Failure> {
             expect_no_extra(args, 2, "completions")?;
             Ok(Command::Completions(shell))
         }
-        "tui" => {
-            expect_no_extra(args, 1, "tui")?;
+        "tui" | "cli" => {
+            expect_no_extra(args, 1, first)?;
             Ok(Command::Tui)
         }
         other => Err(usage(
@@ -269,102 +300,127 @@ fn one_server(args: &[String], name: &str) -> Result<String, Failure> {
 }
 
 fn parse_create(args: &[String]) -> Result<CreateOptions, Failure> {
-    let Some(name) = args.first() else {
-        return Err(usage(
-            "create needs a server name.",
-            "Use: crafthost create <name> --software paper --version 1.21.4 --port 25565 --ram 4G",
-        ));
-    };
-    if name.starts_with('-') || name.trim().is_empty() {
-        return Err(usage(
-            "create needs a server name first.",
-            "Use: crafthost create <name> --software paper --version 1.21.4 --port 25565 --ram 4G",
-        ));
+    if args.is_empty() {
+        return Ok(CreateOptions {
+            guided: true,
+            ..CreateOptions::default()
+        });
     }
-    let mut software = None;
-    let mut version = None;
-    let mut port = None;
-    let mut ram = None;
-    let mut dir = None;
-    let mut index = 1;
+    let mut options = CreateOptions::default();
+    let mut index = 0;
     while index < args.len() {
         let flag = args[index].as_str();
+        match flag {
+            "--pro-mode" => {
+                options.pro_mode = true;
+                index += 1;
+                continue;
+            }
+            "--accept-eula" => {
+                options.accept_eula = true;
+                index += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if !flag.starts_with('-') {
+            if options.name.is_some() {
+                return Err(usage(
+                    format!("unexpected argument for create: {flag}"),
+                    "Put the name once, or use --name <name>. Run crafthost --help for the options.",
+                ));
+            }
+            options.name = Some(flag.trim().to_string());
+            index += 1;
+            continue;
+        }
         let Some(value) = args.get(index + 1) else {
             return Err(usage(
                 format!("{flag} needs a value."),
                 "Run crafthost --help to see the create options.",
             ));
         };
+        if value.starts_with("--") {
+            return Err(usage(
+                format!("{flag} needs a value."),
+                "Run crafthost --help to see the create options.",
+            ));
+        }
         match flag {
-            "--software" => software = Some(value.clone()),
-            "--version" => version = Some(value.clone()),
+            "--name" => options.name = Some(value.trim().to_string()),
+            "--software" => options.software = Some(value.clone()),
+            "--version" => options.version = Some(value.clone()),
             "--port" => {
-                port = Some(value.parse::<u16>().map_err(|_| {
+                options.port = Some(value.parse::<u16>().map_err(|_| {
                     usage(
                         format!("invalid port: {value}"),
                         "Use a whole number between 1024 and 65535.",
                     )
                 })?)
             }
-            "--ram" => ram = Some(parse_ram(value)?),
-            "--dir" => dir = Some(PathBuf::from(value)),
+            "--ram" => options.ram_mb = Some(parse_ram(value)?),
+            "--dir" => options.dir = Some(PathBuf::from(value)),
+            "--world" => options.world = Some(value.clone()),
             other => {
                 return Err(usage(
                     format!("unknown option for create: {other}"),
-                    "Use --software <paper|vanilla|fabric|quilt|forge|neoforge> --version <v> --port <p> --ram <size>.",
+                    "Use --name, --software, --version, --port, --ram, --dir, --world, --pro-mode or --accept-eula.",
                 ))
             }
         }
         index += 2;
     }
-    let software = software.ok_or_else(|| {
+    let name = options.name.as_ref().ok_or_else(|| {
         usage(
-            "create needs --software.",
-            "Use --software paper, vanilla, fabric, quilt, forge or neoforge.",
+            "create needs a server name.",
+            "Use --name <name>, or run crafthost create with no options for the guided prompt.",
         )
     })?;
-    let version = version.ok_or_else(|| {
-        usage(
-            "create needs --version.",
-            "Use a Minecraft version such as 1.21.4, or latest.",
-        )
-    })?;
-    let port = port.ok_or_else(|| {
-        usage(
-            "create needs --port.",
-            "Use a port between 1024 and 65535, for example 25565.",
-        )
-    })?;
-    let ram_mb = ram.ok_or_else(|| {
-        usage(
-            "create needs --ram.",
-            "Use the maximum memory, for example 4G or 4096M.",
-        )
-    })?;
-    if port < 1024 {
+    if name.trim().is_empty() {
         return Err(usage(
-            "the port must be between 1024 and 65535.",
-            "Choose a port such as 25565.",
+            "the server name is empty.",
+            "Use --name <name>, for example --name \"My server\".",
         ));
     }
-    let software = software.to_ascii_lowercase();
-    if !matches!(
-        software.as_str(),
-        "paper" | "vanilla" | "fabric" | "quilt" | "forge" | "neoforge"
-    ) {
-        return Err(usage(
-            format!("unsupported software: {software}"),
-            "Use paper, vanilla, fabric, quilt, forge or neoforge.",
-        ));
+    if let Some(software) = options.software.as_mut() {
+        *software = software.to_ascii_lowercase();
+        if !matches!(
+            software.as_str(),
+            "paper" | "vanilla" | "fabric" | "quilt" | "forge" | "neoforge"
+        ) {
+            return Err(usage(
+                format!("unsupported software: {software}"),
+                "Use paper, vanilla, fabric, quilt, forge or neoforge.",
+            ));
+        }
     }
-    Ok(CreateOptions {
-        name: name.trim().to_string(),
-        software,
-        version: version.trim().to_string(),
-        port,
-        ram_mb,
-        dir,
-    })
+    if let Some(version) = options.version.as_mut() {
+        *version = version.trim().to_string();
+        if version.is_empty() {
+            return Err(usage(
+                "the Minecraft version is empty.",
+                "Use --version 1.21.4, or --version latest.",
+            ));
+        }
+    }
+    if let Some(port) = options.port {
+        if !(1024..=65535).contains(&port) {
+            return Err(usage(
+                "the port must be between 1024 and 65535.",
+                "Choose a port such as 25565.",
+            ));
+        }
+    }
+    if let Some(world) = options.world.as_mut() {
+        *world = world.trim().to_string();
+        if world.is_empty() {
+            return Err(usage(
+                "--world needs a value.",
+                "Use --world new, or a world folder or .zip path.",
+            ));
+        }
+    }
+    Ok(options)
 }
 
 fn parse_mode(args: &[String]) -> Result<Command, Failure> {
@@ -448,6 +504,7 @@ fn parse_ram(value: &str) -> Result<u32, Failure> {
 fn execute(
     command: Command,
     config: AppConfig,
+    input: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Failure> {
@@ -497,7 +554,7 @@ fn execute(
         }
         Command::Create(options) => {
             let mut app = headless_app(config);
-            create_server(&mut app, options, out)
+            create_server(&mut app, options, input, out)
         }
         Command::Backup(name) => {
             let mut app = headless_app(config);
@@ -920,12 +977,46 @@ fn follow_log(path: &Path, out: &mut dyn Write) -> Result<(), Failure> {
 
 fn create_server(
     app: &mut App,
-    options: CreateOptions,
+    mut options: CreateOptions,
+    input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> Result<(), Failure> {
-    let flavor = ServerFlavor::from_software(&options.software).ok_or_else(|| {
+    if options.guided {
+        options = guided_create_options(&app.cfg, &wizard::default_base(), input, out)?;
+    }
+    let name = options
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            usage(
+                "create needs a server name.",
+                "Use --name <name>, or run crafthost create with no options.",
+            )
+        })?
+        .to_string();
+    if let Some(problem) = wizard::name_problem(&name) {
+        return Err(Failure::hint(
+            problem,
+            "Choose a name with letters and digits.",
+        ));
+    }
+    if app
+        .cfg
+        .servers
+        .iter()
+        .any(|server| same_server_name(&server.name, &name))
+    {
+        return Err(Failure::hint(
+            format!("a server is already named {name}."),
+            "Choose another name, or remove the existing server in the desktop app.",
+        ));
+    }
+    let software = options.software.as_deref().unwrap_or("paper");
+    let flavor = ServerFlavor::from_software(software).ok_or_else(|| {
         usage(
-            format!("unsupported software: {}", options.software),
+            format!("unsupported software: {software}"),
             "Use paper, vanilla, fabric, quilt, forge or neoforge.",
         )
     })?;
@@ -939,50 +1030,118 @@ fn create_server(
             | ServerFlavor::NeoForge
     ) {
         return Err(usage(
-            format!("unsupported software: {}", options.software),
+            format!("unsupported software: {software}"),
             "Use paper, vanilla, fabric, quilt, forge or neoforge.",
         ));
     }
-    if app
-        .cfg
-        .servers
-        .iter()
-        .any(|server| same_server_name(&server.name, &options.name))
-    {
-        return Err(Failure::hint(
-            format!("a server is already named {}.", options.name),
-            "Choose another name, or remove the existing server in the desktop app.",
-        ));
-    }
+
     let folder = options
         .dir
         .clone()
-        .unwrap_or_else(|| data_dir().join("servers").join(folder_name(&options.name)));
-    if folder.exists() {
-        let occupied = fs::read_dir(&folder)
-            .map(|mut entries| entries.next().is_some())
-            .unwrap_or(true);
-        if occupied {
-            return Err(Failure::hint(
-                format!("the folder {} already has files in it.", folder.display()),
-                "Choose an empty folder with --dir, or remove the files first.",
-            ));
-        }
+        .unwrap_or_else(|| wizard::default_folder(&wizard::default_base(), &name));
+    if let Some(problem) = wizard::folder_problem(&folder, &app.cfg.servers) {
+        return Err(Failure::hint(
+            format!("{problem} Folder: {}", folder.display()),
+            "Use --dir with a new or empty folder.",
+        ));
     }
-    let reserved: Vec<u16> = app
+
+    let reserved = reserved_ports(&app.cfg);
+    let port_was_default = options.port.is_none();
+    let port = options.port.unwrap_or_else(|| {
+        wizard::suggest_port(25565, &reserved, crate::minecraft::port_is_available)
+    });
+    let other_owner = app
         .cfg
         .servers
         .iter()
-        .map(|server| Properties::load(&server.dir).port())
-        .collect();
-    if reserved.contains(&options.port) || !crate::minecraft::port_is_available(options.port) {
-        let owner = crate::minecraft::port_owner(options.port)
-            .map(|owner| format!(" ({owner})"))
-            .unwrap_or_default();
+        .find(|server| Properties::load(&server.dir).port() == port)
+        .map(|server| server.name.as_str());
+    if let Some(problem) = wizard::port_problem(port, other_owner) {
         return Err(Failure::hint(
-            format!("port {} is already in use{owner}.", options.port),
-            "Choose another port with --port.",
+            problem,
+            if port_was_default {
+                "Port 25565 and the next ports are busy. Use --port with a free port."
+            } else {
+                "Choose another port with --port."
+            },
         ));
+    }
+
+    let total_ram_mb = total_ram_mb();
+    let players = wizard::Purpose::Friends.players();
+    let ram_mb = options
+        .ram_mb
+        .unwrap_or_else(|| wizard::recommend_ram(total_ram_mb, players, false));
+    if let Some(problem) = wizard::ram_problem(ram_mb, total_ram_mb, players, false) {
+        if u64::from(ram_mb) > total_ram_mb.saturating_sub(1024) {
+            return Err(Failure::hint(problem, "Use --ram with a smaller value."));
+        }
+        let _ = writeln!(out, "Note: {problem}");
+    }
+
+    let world = options.world.as_deref().map(str::trim).unwrap_or("new");
+    let import_world = if world.is_empty() || world.eq_ignore_ascii_case("new") {
+        None
+    } else {
+        if !matches!(
+            flavor,
+            ServerFlavor::Paper
+                | ServerFlavor::Fabric
+                | ServerFlavor::Forge
+                | ServerFlavor::NeoForge
+        ) {
+            return Err(usage(
+                format!("{} cannot import a Java world.", flavor.label()),
+                "Use Paper, Fabric, Forge or NeoForge with --world.",
+            ));
+        }
+        let path = PathBuf::from(world);
+        let worlds = world_import::scan(&path).map_err(|error| {
+            Failure::hint(
+                format!("could not use the world {world}: {error}"),
+                "Use --world new, a world folder, or a .zip of one.",
+            )
+        })?;
+        match worlds.as_slice() {
+            [] => {
+                return Err(Failure::hint(
+                    format!("no Minecraft world was found in {world}."),
+                    "Choose the world folder itself, or a saves folder with one world.",
+                ))
+            }
+            [source] => Some(source.clone()),
+            many => {
+                let names = many
+                    .iter()
+                    .take(6)
+                    .map(|source| source.folder_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(Failure::hint(
+                    format!(
+                        "{} contains {} worlds: {names}.",
+                        path.display(),
+                        many.len()
+                    ),
+                    "Pass one world folder directly with --world.",
+                ));
+            }
+        }
+    };
+    if let Some(source) = &import_world {
+        if let world_import::WorldKind::Folder(world_dir) = &source.kind {
+            if folder.starts_with(world_dir) {
+                return Err(Failure::hint(
+                    format!(
+                        "the server folder {} is inside the world folder {}.",
+                        folder.display(),
+                        world_dir.display()
+                    ),
+                    "Use --dir with a folder outside the original world.",
+                ));
+            }
+        }
     }
 
     let _ = writeln!(out, "Loading the Minecraft version list...");
@@ -993,28 +1152,28 @@ fn create_server(
             "Check the internet connection, then try again.",
         )
     })?;
-    let version = if options.version.eq_ignore_ascii_case("latest") {
+    let requested_version = options.version.as_deref().unwrap_or("latest");
+    let version = if requested_version.eq_ignore_ascii_case("latest") {
         versions
-            .first()
+            .iter()
+            .find(|entry| entry.kind == "release")
             .map(|entry| entry.id.clone())
-            .ok_or_else(|| Failure::new("Mojang returned an empty version list."))?
+            .ok_or_else(|| Failure::new("Mojang returned no stable version."))?
     } else {
         versions
             .iter()
-            .find(|entry| entry.id.eq_ignore_ascii_case(&options.version))
+            .find(|entry| entry.id.eq_ignore_ascii_case(requested_version))
             .map(|entry| entry.id.clone())
             .ok_or_else(|| {
                 Failure::hint(
-                    format!(
-                        "Minecraft {} is not in Mojang's version list.",
-                        options.version
-                    ),
+                    format!("Minecraft {requested_version} is not in Mojang's version list."),
                     "Run the command again with a released version such as 1.21.4.",
                 )
             })?
     };
     app.version_list = versions.clone();
     app.releases = versions.into_iter().map(|entry| entry.id).collect();
+    let java = wizard::required_java(&version);
 
     let mut loader_version = String::new();
     if flavor.needs_loader() {
@@ -1089,18 +1248,22 @@ fn create_server(
     }
 
     app.new = crate::app::NewServerForm {
-        name: options.name.clone(),
+        name: name.clone(),
         dir: folder.display().to_string(),
         version: version.clone(),
         server_type: flavor,
         loader_version,
-        ram: options.ram_mb,
+        ram: ram_mb,
         ram_auto: false,
-        port: options.port,
+        players,
+        port,
         port_auto: false,
-        accept_eula: true,
+        accept_eula: options.accept_eula,
         start_after_create: false,
         experimental: false,
+        import_world,
+        apply_pro_mode: options.pro_mode,
+        online_mode: Some(true),
         ..crate::app::NewServerForm::default()
     };
 
@@ -1109,7 +1272,7 @@ fn create_server(
         "Creating {} {} server {} in {}...",
         flavor.label(),
         version,
-        options.name,
+        name,
         folder.display()
     );
     let _ = out.flush();
@@ -1139,12 +1302,23 @@ fn create_server(
                 let _ = writeln!(
                     out,
                     "Created {} ({}, Minecraft {}).",
-                    options.name,
+                    name,
                     flavor.label(),
                     version
                 );
                 let _ = writeln!(out, "Folder: {}", folder.display());
-                let _ = writeln!(out, "Start it with: crafthost start \"{}\"", options.name);
+                let _ = writeln!(out, "Port: {port}");
+                let _ = writeln!(out, "Memory: {ram_mb} MB");
+                let _ = writeln!(out, "Java: {java}");
+                if !options.accept_eula {
+                    let _ = writeln!(
+                        out,
+                        "EULA: not accepted yet. Accept it on the first start, or create again with --accept-eula."
+                    );
+                }
+                let _ = writeln!(out, "Next:");
+                let _ = writeln!(out, "  crafthost list");
+                let _ = writeln!(out, "  crafthost start \"{name}\"");
                 return Ok(());
             }
             let detail = app
@@ -1167,10 +1341,7 @@ fn create_server(
         }
         if Instant::now() >= deadline {
             return Err(Failure::hint(
-                format!(
-                    "creating {} did not finish within 20 minutes.",
-                    options.name
-                ),
+                format!("creating {name} did not finish within 20 minutes."),
                 "Check the internet connection, then try again.",
             ));
         }
@@ -1178,20 +1349,209 @@ fn create_server(
     }
 }
 
-fn folder_name(name: &str) -> String {
-    let mut out = String::new();
-    for character in name.chars() {
-        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
-            out.push(character);
+fn reserved_ports(config: &AppConfig) -> Vec<u16> {
+    config
+        .servers
+        .iter()
+        .map(|server| Properties::load(&server.dir).port())
+        .collect()
+}
+
+fn total_ram_mb() -> u64 {
+    crate::platform::resources::system_ram()
+        .map(|(_, total)| total / (1024 * 1024))
+        .filter(|mb| *mb > 0)
+        .unwrap_or(8192)
+}
+
+/// The same defaults the Server Assistant starts with. The guided prompt and
+/// the flag path both call this, so port, memory and folder rules stay in one
+/// place.
+fn guided_create_options(
+    config: &AppConfig,
+    base: &Path,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<CreateOptions, Failure> {
+    let reserved = reserved_ports(config);
+    let total_ram = total_ram_mb();
+    let players = wizard::Purpose::Friends.players();
+    let default_name = guided_default_name(config, base);
+    let _ = writeln!(
+        out,
+        "Create a Minecraft server. Press Enter to use the value in brackets."
+    );
+
+    let name = loop {
+        let value = ask(input, out, "Name", &default_name)?;
+        match wizard::name_problem(&value) {
+            Some(problem) => {
+                let _ = writeln!(out, "  {problem}");
+            }
+            None => break value.trim().to_string(),
+        }
+    };
+    let software = loop {
+        let value = ask(
+            input,
+            out,
+            "Software (paper, vanilla, fabric, quilt, forge, neoforge)",
+            "paper",
+        )?;
+        let value = value.to_ascii_lowercase();
+        if matches!(
+            value.as_str(),
+            "paper" | "vanilla" | "fabric" | "quilt" | "forge" | "neoforge"
+        ) {
+            break value;
+        }
+        let _ = writeln!(
+            out,
+            "  Use paper, vanilla, fabric, quilt, forge or neoforge."
+        );
+    };
+    let version = ask(input, out, "Minecraft version (or latest)", "latest")?;
+    let port_default = wizard::suggest_port(25565, &reserved, crate::minecraft::port_is_available);
+    let port = loop {
+        let value = ask(input, out, "Port", &port_default.to_string())?;
+        let Ok(port) = value.parse::<u16>() else {
+            let _ = writeln!(out, "  Use a whole number between 1024 and 65535.");
+            continue;
+        };
+        let other_owner = config
+            .servers
+            .iter()
+            .find(|server| Properties::load(&server.dir).port() == port)
+            .map(|server| server.name.as_str());
+        match wizard::port_problem(port, other_owner) {
+            Some(problem) => {
+                let _ = writeln!(out, "  {problem}");
+            }
+            None => break port,
+        }
+    };
+    let ram_default = wizard::recommend_ram(total_ram, players, false);
+    let ram_mb = loop {
+        let value = ask(input, out, "Memory in MB", &ram_default.to_string())?;
+        let Ok(ram_mb) = parse_ram(&value) else {
+            let _ = writeln!(out, "  Use a size such as 4G, 4096M or 4096.");
+            continue;
+        };
+        if let Some(problem) = wizard::ram_problem(ram_mb, total_ram, players, false) {
+            if u64::from(ram_mb) > total_ram.saturating_sub(1024) {
+                let _ = writeln!(out, "  {problem}");
+                continue;
+            }
+            let _ = writeln!(out, "  Note: {problem}");
+        }
+        break ram_mb;
+    };
+    let folder_default = wizard::default_folder(base, &name);
+    let folder = loop {
+        let value = ask(
+            input,
+            out,
+            "Server folder",
+            &folder_default.display().to_string(),
+        )?;
+        let path = PathBuf::from(value);
+        match wizard::folder_problem(&path, &config.servers) {
+            Some(problem) => {
+                let _ = writeln!(out, "  {problem}");
+            }
+            None => break path,
+        }
+    };
+    let world = ask(input, out, "World (new, or a world folder/.zip)", "new")?;
+    let pro_mode = ask_yes(
+        input,
+        out,
+        "Pro Mode (leave the jar and launch to you)",
+        false,
+    )?;
+    let accept_eula = ask_yes(input, out, "Accept the Minecraft EULA now", false)?;
+
+    Ok(CreateOptions {
+        name: Some(name),
+        software: Some(software),
+        version: Some(version.trim().to_string()),
+        port: Some(port),
+        ram_mb: Some(ram_mb),
+        dir: Some(folder),
+        world: Some(world.trim().to_string()),
+        pro_mode,
+        accept_eula,
+        guided: true,
+    })
+}
+
+/// The usual default, with a number only when the name or its folder is
+/// already taken on this PC. Pressing Enter must always lead to a new server.
+fn guided_default_name(config: &AppConfig, base: &Path) -> String {
+    let base_name = "My Minecraft server";
+    for suffix in 1..=999 {
+        let name = if suffix == 1 {
+            base_name.to_string()
         } else {
-            out.push('-');
+            format!("{base_name} {suffix}")
+        };
+        let duplicate = config
+            .servers
+            .iter()
+            .any(|server| same_server_name(&server.name, &name));
+        let folder = wizard::default_folder(base, &name);
+        if !duplicate && wizard::folder_problem(&folder, &config.servers).is_none() {
+            return name;
         }
     }
-    let trimmed = out.trim_matches(['-', '.']).to_string();
-    if trimmed.is_empty() {
-        "minecraft-server".to_string()
+    base_name.to_string()
+}
+
+fn ask(
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    label: &str,
+    default: &str,
+) -> Result<String, Failure> {
+    let _ = write!(out, "{label} [{default}]: ");
+    let _ = out.flush();
+    let mut line = String::new();
+    let read = input.read_line(&mut line).map_err(|error| {
+        Failure::hint(
+            format!("could not read the answer: {error}"),
+            "Run crafthost create with flags when input is not available.",
+        )
+    })?;
+    if read == 0 {
+        return Err(usage(
+            "guided create reached the end of its input.",
+            "Run crafthost create --name <name> --software <s> ... with flags instead.",
+        ));
+    }
+    let value = line.trim();
+    Ok(if value.is_empty() {
+        default.to_string()
     } else {
-        trimmed
+        value.to_string()
+    })
+}
+
+fn ask_yes(
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    label: &str,
+    default: bool,
+) -> Result<bool, Failure> {
+    let default = if default { "yes" } else { "no" };
+    loop {
+        let value = ask(input, out, label, default)?.to_ascii_lowercase();
+        match value.as_str() {
+            "y" | "yes" | "true" | "1" => return Ok(true),
+            "n" | "no" | "false" | "0" => return Ok(false),
+            _ => {
+                let _ = writeln!(out, "  Answer yes or no.");
+            }
+        }
     }
 }
 
@@ -2261,12 +2621,16 @@ mod tests {
         assert_eq!(
             create,
             Command::Create(CreateOptions {
-                name: "Alpha".to_string(),
-                software: "fabric".to_string(),
-                version: "1.21.4".to_string(),
-                port: 25565,
-                ram_mb: 4096,
+                name: Some("Alpha".to_string()),
+                software: Some("fabric".to_string()),
+                version: Some("1.21.4".to_string()),
+                port: Some(25565),
+                ram_mb: Some(4096),
                 dir: None,
+                world: None,
+                pro_mode: false,
+                accept_eula: false,
+                guided: false,
             })
         );
         assert_eq!(
@@ -2290,7 +2654,7 @@ mod tests {
         assert!(parse(&["nope"]).is_err());
         assert!(parse(&["status"]).is_err());
         assert!(parse(&["create", "x", "--software", "spigot"]).is_err());
-        assert!(parse(&["create", "x", "--software", "paper"]).is_err());
+        assert!(parse(&["create", "--software", "paper"]).is_err());
         assert!(parse(&["logs", "x", "--wat"]).is_err());
         assert_eq!(parse(&["--version"]).unwrap(), Command::Version);
     }
@@ -2376,5 +2740,78 @@ mod tests {
         assert_eq!(clean_path_entry(r"C:\"), r"C:\");
         assert_eq!(clean_path_entry(r"C:\Tools\"), r"C:\Tools");
         assert_eq!(clean_path_entry(r#""C:\Tools""#), r"C:\Tools");
+    }
+
+    #[test]
+    fn guided_create_accepts_enter_for_every_default() {
+        use std::io::Cursor;
+
+        let config = AppConfig::default();
+        let base = std::env::temp_dir().join(format!("crafthost-guided-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut input = Cursor::new("\n\n\n\n\n\n\n\n\n");
+        let mut out = Vec::new();
+        let options = guided_create_options(&config, &base, &mut input, &mut out).unwrap();
+        assert_eq!(options.name.as_deref(), Some("My Minecraft server"));
+        assert_eq!(options.software.as_deref(), Some("paper"));
+        assert_eq!(options.version.as_deref(), Some("latest"));
+        let reserved = reserved_ports(&config);
+        let port = options.port.expect("a default port");
+        assert!((1024..=65535).contains(&port));
+        assert!(!reserved.contains(&port));
+        assert_eq!(
+            options.ram_mb,
+            Some(wizard::recommend_ram(
+                total_ram_mb(),
+                wizard::Purpose::Friends.players(),
+                false
+            ))
+        );
+        assert_eq!(
+            options.dir,
+            Some(wizard::default_folder(&base, "My Minecraft server"))
+        );
+        assert_eq!(options.world.as_deref(), Some("new"));
+        assert!(!options.pro_mode);
+        assert!(!options.accept_eula);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Name [My Minecraft server]: "), "{text}");
+        let _ = std::fs::remove_dir_all(base);
+        assert!(text.contains("Port ["));
+        assert!(text.contains("Memory in MB ["));
+        assert!(text.contains("World (new, or a world folder/.zip) [new]: "));
+    }
+
+    #[test]
+    fn guided_create_repeats_an_invalid_answer_then_uses_the_defaults() {
+        use std::io::Cursor;
+
+        let config = AppConfig::default();
+        let base =
+            std::env::temp_dir().join(format!("crafthost-guided-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut input = Cursor::new("bad/name\nGood server\nspigot\nfabric\n\n\n\n\n\n\n\n");
+        let mut out = Vec::new();
+        let options = guided_create_options(&config, &base, &mut input, &mut out).unwrap();
+        assert_eq!(options.name.as_deref(), Some("Good server"));
+        assert_eq!(options.software.as_deref(), Some("fabric"));
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Use letters, digits, spaces"), "{text}");
+        assert!(text.contains("Use paper, vanilla, fabric"), "{text}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn guided_create_reports_end_of_input_without_hanging() {
+        use std::io::Cursor;
+
+        let mut input = Cursor::new("");
+        let mut out = Vec::new();
+        let base =
+            std::env::temp_dir().join(format!("crafthost-guided-empty-{}", std::process::id()));
+        let error =
+            guided_create_options(&AppConfig::default(), &base, &mut input, &mut out).unwrap_err();
+        assert!(error.message.contains("end of its input"), "{error:?}");
+        assert!(error.hint.unwrap_or_default().contains("with flags"));
     }
 }

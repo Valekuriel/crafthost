@@ -107,6 +107,195 @@ fn arguments_parse_to_the_documented_commands() {
     ));
     assert!(parse(&["--help"]).is_ok());
     assert!(parse(&["--version"]).is_ok());
+    assert_eq!(parse(&["cli"]).unwrap(), Command::Tui);
+    assert_eq!(parse(&["tui"]).unwrap(), Command::Tui);
+    assert_eq!(parse(&["gui"]).unwrap(), Command::Open);
+    assert_eq!(parse(&["open"]).unwrap(), Command::Open);
+}
+
+#[test]
+fn no_arguments_shows_help_and_each_command_and_alias_is_listed() {
+    let (code, out, err) = run(&[], AppConfig::default());
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("Crafthost - Minecraft server manager"),
+        "{out}"
+    );
+    for name in [
+        "create",
+        "cli",
+        "tui",
+        "gui",
+        "open",
+        "--world",
+        "--pro-mode",
+        "--accept-eula",
+    ] {
+        assert!(out.contains(name), "help must list {name}: {out}");
+    }
+}
+
+#[test]
+fn create_defaults_are_left_for_the_assistant_to_fill() {
+    let parse = |args: &[&str]| {
+        parse_args(
+            &args
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        parse(&["create"]),
+        Command::Create(crafthost::cli::CreateOptions {
+            guided: true,
+            ..Default::default()
+        })
+    );
+    assert_eq!(
+        parse(&["create", "--name", "Alpha"]),
+        Command::Create(crafthost::cli::CreateOptions {
+            name: Some("Alpha".to_string()),
+            ..Default::default()
+        })
+    );
+    assert_eq!(
+        parse(&[
+            "create",
+            "--name",
+            "Alpha",
+            "--pro-mode",
+            "--accept-eula",
+            "--world",
+            "new",
+        ]),
+        Command::Create(crafthost::cli::CreateOptions {
+            name: Some("Alpha".to_string()),
+            world: Some("new".to_string()),
+            pro_mode: true,
+            accept_eula: true,
+            ..Default::default()
+        })
+    );
+}
+
+#[test]
+fn create_errors_before_any_network_or_folder_change() {
+    let scratch = Scratch::new();
+    let folder = scratch.0.join("empty");
+    fs::create_dir_all(&folder).unwrap();
+
+    let (code, _, err) = run(
+        &[
+            "create",
+            "--name",
+            "bad/name",
+            "--dir",
+            folder.to_str().unwrap(),
+        ],
+        AppConfig::default(),
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("error: Use letters, digits, spaces"), "{err}");
+
+    let (code, _, err) = run(
+        &["create", "--name", "Alpha", "--port", "80"],
+        AppConfig::default(),
+    );
+    assert_eq!(code, 2);
+    assert!(err.contains("between 1024 and 65535"), "{err}");
+
+    let (code, _, err) = run(
+        &["create", "--name", "Alpha", "--software", "spigot"],
+        AppConfig::default(),
+    );
+    assert_eq!(code, 2);
+    assert!(err.contains("unsupported software: spigot"), "{err}");
+
+    let (code, _, err) = run(&["create", "--software", "paper"], AppConfig::default());
+    assert_eq!(code, 2);
+    assert!(err.contains("create needs a server name"), "{err}");
+
+    let (code, _, err) = run(
+        &[
+            "create",
+            "--name",
+            "Alpha",
+            "--world",
+            folder.to_str().unwrap(),
+        ],
+        AppConfig::default(),
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("No level.dat was found"), "{err}");
+
+    let (code, _, err) = run(
+        &["create", "--name", "Alpha", "--ram", "200G"],
+        AppConfig::default(),
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("more memory than the computer"), "{err}");
+
+    let occupied = scratch.0.join("occupied");
+    fs::create_dir_all(&occupied).unwrap();
+    fs::write(occupied.join("server.properties"), "motd=hi\n").unwrap();
+    let (code, _, err) = run(
+        &[
+            "create",
+            "--name",
+            "Alpha",
+            "--dir",
+            occupied.to_str().unwrap(),
+        ],
+        AppConfig::default(),
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("not empty"), "{err}");
+
+    let alpha = server("Alpha", &scratch.0.join("servers").join("alpha"), 25566);
+    let (code, _, err) = run(
+        &[
+            "create",
+            "--name",
+            "Alpha",
+            "--dir",
+            scratch.0.join("fresh").to_str().unwrap(),
+        ],
+        AppConfig {
+            servers: vec![alpha],
+            ..Default::default()
+        },
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("already named Alpha"), "{err}");
+}
+
+#[test]
+fn a_busy_port_is_reported_before_the_version_download() {
+    use std::net::TcpListener;
+
+    let scratch = Scratch::new();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    if port < 1024 {
+        return;
+    }
+    let (code, _, err) = run(
+        &[
+            "create",
+            "--name",
+            "Alpha",
+            "--port",
+            &port.to_string(),
+            "--dir",
+            scratch.0.join("server").to_str().unwrap(),
+        ],
+        AppConfig::default(),
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("already in use"), "{err}");
+    drop(listener);
 }
 
 #[test]
