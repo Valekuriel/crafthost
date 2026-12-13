@@ -102,15 +102,15 @@ simulate an update, close the app and change that value. The file is
    settings window opens, so the panel does not block the app.
 4. Click `Close` in the panel. Close Crafthost and start it again without
    editing the file. Confirm the panel does not appear this time.
-5. Open `Crafthost settings`, scroll to `About Crafthost`, and click the small
-   `What's new` link. Confirm the same notes open again. Close the panel.
+5. Open `Crafthost settings` and click the small `What's new` link at the top.
+   Confirm the same notes open again. Close the panel.
 6. Fresh install check: close Crafthost, set `"last_version": ""`, and start
    the app. Confirm no notes panel appears. If the Terms window opens instead,
    accept it first and confirm that no notes panel follows.
 7. Waiting check: start a test server. While it shows `Starting`, open
-   `Crafthost settings` > `About Crafthost` and click `What's new`. Confirm no
-   panel appears yet. Wait until the server shows `Online`. Confirm the panel
-   appears then.
+   `Crafthost settings` and click `What's new` at the top. Confirm no panel
+   appears yet. Wait until the server shows `Online`. Confirm the panel appears
+   then.
 8. Focus check: set `"last_version": "0.3.4"` again and start Crafthost. Switch
    to another app, for example a text editor, before the panel draws. Confirm
    Crafthost stays behind the editor, the mouse does not move, no second window
@@ -123,3 +123,27 @@ simulate an update, close the app and change that value. The file is
    Linux sizes and SHA-256 values match the four release assets.
 3. Open the site download page. Confirm it offers 0.3.5 for Windows, `.deb`,
    `.rpm` and the AppImage.
+
+## 8. Window chrome and app icon
+
+1. Start Crafthost. Confirm the top is one flat row: the small amber rack mark
+   on the left, `CRAFTHOST` in amber, the subtitle at a wide window, and the
+   app's own minimise, maximise and close buttons on the right. There is no
+   second, native title bar.
+2. Drag the row to move the window. Confirm the window follows the pointer.
+3. Drag the window to the top edge of the screen. Confirm Windows maximises it,
+   or press `Win+Up`. Press `Win+Down` to restore.
+4. Press `Win+Left`. Confirm the window snaps to the left half. Press `Win+Right`
+   and confirm it snaps to the right half.
+5. Drag the bottom-right corner. Confirm the window resizes and the window
+   buttons stay at the right edge. Confirm the window cannot become smaller
+   than 1020×640.
+6. Double-click the row. Confirm it maximises. Double-click again to restore.
+7. Look at the taskbar and Alt-Tab. Confirm the amber rack icon. Open File
+   Explorer, find `Crafthost.exe`, and switch between small, medium, large and
+   extra-large icons. Confirm the mark stays sharp at each size and the 16px
+   icon does not look stretched.
+8. Open `Crafthost settings` and scroll to `About Crafthost`. Confirm it shows
+   `Version 0.3.5` and `Publisher: Valekuriel`, and nothing else.
+9. Confirm Crafthost stays behind other apps unless you click it. Confirm no
+   Windows Firewall prompt appears when the app starts.

@@ -69,11 +69,13 @@ pub fn show(ctx: &egui::Context, content: impl FnOnce(&mut Ui)) {
             );
             row.spacing_mut().item_spacing = Vec2::new(ITEM_GAP, 0.0);
             logo(&mut row);
+            // The wordmark is the amber anchor of the row; primary text stays
+            // cream elsewhere, so the accent does not spread into content.
             row.label(
                 RichText::new(crate::window::BRAND)
                     .size(16.5)
                     .strong()
-                    .color(theme::text_strong()),
+                    .color(theme::accent()),
             );
             // At the minimum window width the status toast and Java chip
             // need the room the subtitle would occupy.

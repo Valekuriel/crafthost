@@ -10,7 +10,7 @@ pub struct ReleaseNote {
 }
 
 /// What changed in each release that ships these notes. One constant owns the
-/// short list; the About card and tests read it from here.
+/// short list; the notes panel, the About link and tests read it from here.
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     version: env!("CARGO_PKG_VERSION"),
     items: &[

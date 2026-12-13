@@ -31,13 +31,19 @@ impl App {
             .default_width(660.0)
             .show(ctx, |ui| {
                 ui.set_width(640.0);
-                ui.label(
-                    RichText::new(
-                        "Settings for the whole app, not for one server. Changes are kept on this computer.",
-                    )
-                    .size(10.5)
-                    .color(theme::muted()),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "Settings for the whole app, not for one server. Changes are kept on this computer.",
+                        )
+                        .size(10.5)
+                        .color(theme::muted()),
+                    );
+                    // The notes stay one click away after the startup panel.
+                    if theme::chip_button(ui, "What's new").clicked() {
+                        open_whats_new = true;
+                    }
+                });
                 ui.add_space(6.0);
                 theme::scroll_area(
                     ui,
@@ -57,9 +63,7 @@ impl App {
                         ui.add_space(8.0);
                         self.feedback_card(ui);
                         ui.add_space(8.0);
-                        if about_card(ui) {
-                            open_whats_new = true;
-                        }
+                        about_card(ui);
                         ui.add_space(8.0);
                         self.java_cleanup_card(ui);
                     },
@@ -822,22 +826,15 @@ fn update_notes(notes: &str) -> Option<String> {
     Some(shorten_update_notes(notes))
 }
 
-/// The About area. It uses the package version and the one module that owns
-/// the legal texts, so neither is copied into UI code. The terms open in this
-/// window, not in a browser.
-fn about_card(ui: &mut egui::Ui) -> bool {
+/// The About area. It shows only the running version and the public name;
+/// the release notes open from the small link at the top of Settings.
+fn about_card(ui: &mut egui::Ui) {
     use crate::legal;
     use crate::version;
 
-    let mut open_whats_new = false;
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        card_header(
-            ui,
-            "About Crafthost",
-            "Version and the short legal texts",
-            |_ui| {},
-        );
+        card_header(ui, "About Crafthost", "Version and publisher", |_| {});
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!("Version {}", version::VERSION))
@@ -845,43 +842,10 @@ fn about_card(ui: &mut egui::Ui) -> bool {
                     .color(theme::muted()),
             );
             ui.label(
-                RichText::new(format!("Public name: {}", legal::PUBLIC_NAME))
+                RichText::new(format!("Publisher: {}", legal::PUBLIC_NAME))
                     .size(11.0)
                     .color(theme::muted()),
             );
-            // The notes stay one click away after the startup panel is closed.
-            if theme::chip_button(ui, "What's new").clicked() {
-                open_whats_new = true;
-            }
-        });
-        ui.label(
-            RichText::new(legal::LICENSE)
-                .size(10.5)
-                .color(theme::text()),
-        );
-        ui.label(
-            RichText::new(legal::FOOTER)
-                .size(10.5)
-                .color(theme::muted()),
-        );
-        ui.add_space(4.0);
-        // The two legal texts sit side by side and stay collapsed, like the
-        // approved layout. The notes open from the small link above.
-        ui.columns(2, |columns| {
-            for (index, (title, text)) in [
-                ("Terms of Use", legal::TERMS),
-                ("Privacy Policy", legal::PRIVACY),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                egui::CollapsingHeader::new(RichText::new(title).size(12.0).strong())
-                    .id_salt(title)
-                    .show(&mut columns[index], |ui| {
-                        ui.label(RichText::new(text).size(10.5).color(theme::muted()));
-                    });
-            }
         });
     });
-    open_whats_new
 }

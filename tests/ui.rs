@@ -19277,7 +19277,7 @@ fn crafthost_settings_is_available_without_creating_a_server() {
 }
 
 #[test]
-fn about_area_shows_the_version_license_footer_and_both_legal_texts() {
+fn about_shows_only_the_version_and_publisher() {
     let _guard = serial();
     let _scratch = scratch();
 
@@ -19292,16 +19292,32 @@ fn about_area_shows_the_version_license_footer_and_both_legal_texts() {
 
     harness.get_by_label("About Crafthost");
     harness.get_by_label(&format!("Version {}", crafthost::version::VERSION));
-    harness.get_by_label("What's new");
-    assert!(
-        harness.query_by_label("updated").is_none(),
-        "with_config must not arm the startup notes panel"
-    );
-    harness.get_by_label("Public name: Valekuriel");
-    harness.get_by_label(crafthost::legal::LICENSE);
-    harness.get_by_label(crafthost::legal::FOOTER);
+    harness.get_by_label("Publisher: Valekuriel");
+    for absent in [
+        "Terms of Use",
+        "Privacy Policy",
+        crafthost::legal::LICENSE,
+        crafthost::legal::FOOTER,
+    ] {
+        assert!(
+            harness.query_by_label(absent).is_none(),
+            "the About card must not repeat {absent}"
+        );
+    }
+}
 
-    // The small link opens the compiled notes inside this window.
+#[test]
+fn the_settings_whats_new_link_opens_the_compiled_notes() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, Vec::new());
+    app.update.settings_open = true;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    // The link sits at the top of Settings and stays visible after scrolling.
     harness.get_by_label("What's new").click();
     harness.run_steps(2);
     harness.get_by_label("updated");
@@ -19311,22 +19327,20 @@ fn about_area_shows_the_version_license_footer_and_both_legal_texts() {
     wait_until(&mut harness, Duration::from_secs(2), |harness| {
         !harness.state().startup.whats_new_open
     });
+    harness.run_steps(1);
+    harness.get_by_label("Appearance");
+}
 
-    // Privacy is last, so it is still on screen when it opens; Terms is above
-    // it, so opening Terms afterwards cannot push the header out of view.
-    harness.get_by_label("Privacy Policy").click();
+#[test]
+fn main_window_title_bar_render_for_release_notes() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let ctx = settled_ctx();
+    let app = make_app(&ctx, Vec::new());
+    let mut harness = harness(app);
     harness.run_steps(2);
-    assert!(
-        harness.query_by_label(crafthost::legal::PRIVACY).is_some(),
-        "the Privacy Policy must open in the app"
-    );
-    harness.get_by_label("Terms of Use").click();
-    harness.run_steps(2);
-    assert!(
-        harness.query_by_label(crafthost::legal::TERMS).is_some(),
-        "the Terms of Use must open in the app"
-    );
-    snapshot_only(&mut harness, "31b-crafthost-about");
+    snapshot(&mut harness, "46-main-window-title-bar");
 }
 
 #[cfg(windows)]
@@ -20147,7 +20161,12 @@ fn panicking_version_fetch_reports_the_reason_and_offers_retry() {
         .state_mut()
         .versions
         .spawn(|| panic!("simulated version fetch crash"));
-    harness.run_steps(4);
+    // The worker thread needs a scheduler slot; four frames can finish before
+    // it even starts on a loaded machine.
+    wait_until(&mut harness, Duration::from_secs(5), |harness| {
+        !harness.state().versions.running()
+    });
+    harness.run_steps(1);
 
     let state = harness.state();
     assert!(

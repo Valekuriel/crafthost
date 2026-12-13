@@ -1,8 +1,9 @@
 //! Native window setup shared by the executable and its icon resource.
 //!
 //! The app owns its title bar, so the native window is deliberately
-//! undecorated. The taskbar/Alt-Tab icon comes from the same 256px mark that
-//! `build.rs` embeds into the executable resource.
+//! undecorated. The window icon and the ICO that `build.rs` embeds into the
+//! executable use the same flat amber rack mark. Each size is drawn at its
+//! own pixel size, so Windows never stretches one bitmap.
 
 use egui::{IconData, ViewportBuilder};
 
@@ -12,6 +13,12 @@ pub const INITIAL_SIZE: [f32; 2] = [1300.0, 840.0];
 pub const MINIMUM_SIZE: [f32; 2] = [1020.0, 640.0];
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/crafthost-256.png");
+#[cfg(test)]
+const ICON_16_PNG: &[u8] = include_bytes!("../assets/crafthost-16.png");
+#[cfg(test)]
+const ICON_32_PNG: &[u8] = include_bytes!("../assets/crafthost-32.png");
+#[cfg(test)]
+const ICON_48_PNG: &[u8] = include_bytes!("../assets/crafthost-48.png");
 #[cfg(test)]
 const ICON_ICO: &[u8] = include_bytes!("../assets/crafthost.ico");
 
@@ -150,5 +157,21 @@ mod tests {
         assert_eq!(window_icon.width, executable_icon.width);
         assert_eq!(window_icon.height, executable_icon.height);
         assert_eq!(window_icon.rgba, executable_icon.rgba);
+    }
+
+    #[test]
+    fn every_reported_icon_size_is_its_own_bitmap_of_the_same_mark() {
+        // A stretched bitmap would fail one of these checks: the PNG must be
+        // exactly its size, and the ICO entry for that size must be identical.
+        for (bytes, size) in [(ICON_16_PNG, 16), (ICON_32_PNG, 32), (ICON_48_PNG, 48)] {
+            let png = decode_png(bytes);
+            assert_eq!((png.width, png.height), (size, size));
+            let ico = decode_png(ico_entry(ICON_ICO, size));
+            assert_eq!((ico.width, ico.height), (size, size));
+            assert_eq!(
+                png.rgba, ico.rgba,
+                "the {size}px PNG and the {size}px ICO entry must be the same mark"
+            );
+        }
     }
 }
