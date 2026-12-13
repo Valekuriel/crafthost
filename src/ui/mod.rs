@@ -17,3 +17,4 @@ pub mod sidebar;
 pub mod startup;
 pub mod switch;
 pub mod title_bar;
+pub mod wizard;

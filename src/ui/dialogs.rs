@@ -53,6 +53,7 @@ fn fallback_buttons(
 
 impl App {
     pub fn dialogs(&mut self, ctx: &egui::Context) {
+        self.wizard_dialog(ctx);
         self.new_server_dialog(ctx);
         // Draw the managed-Java progress after New Server so its Cancel/Retry
         // dialog is never hidden behind the form that opened it.

@@ -567,10 +567,11 @@ fn staged_path_for_kind(
 }
 
 /// Where a verified update is installed: beside the running executable, under
-/// the new release's name. Only the Windows updater installs an executable.
+/// the stable command name. The downloaded release keeps its version in the
+/// asset name, but PATH must always resolve `crafthost.exe`.
 #[cfg(windows)]
-fn installed_target(target: &Path, version: &str) -> PathBuf {
-    target.with_file_name(asset_name(version))
+fn installed_target(target: &Path, _version: &str) -> PathBuf {
+    target.with_file_name(crate::cli::INSTALLED_EXE_NAME)
 }
 
 /// A file that belongs to a release or an interrupted helper run. The running
@@ -1481,12 +1482,12 @@ mod tests {
     }
 
     #[test]
-    fn the_saved_and_installed_update_use_the_release_asset_name() {
+    fn the_download_keeps_its_version_but_the_installed_file_is_stable() {
         let dir = scratch("asset-name");
         assert_eq!(
             asset_name("9.9.9"),
             "crafthost-9.9.9-windows-x64.exe",
-            "one name for the download and the installed file"
+            "the downloaded asset keeps the release version"
         );
         assert_eq!(
             staged_path_for(&dir, "9.9.9"),
@@ -1495,7 +1496,8 @@ mod tests {
         #[cfg(windows)]
         assert_eq!(
             installed_target(Path::new("crafthost-0.2.1-windows-x64.exe"), "0.2.2"),
-            PathBuf::from("crafthost-0.2.2-windows-x64.exe")
+            PathBuf::from("crafthost.exe"),
+            "PATH always resolves the stable command name"
         );
         let _ = fs::remove_dir_all(dir);
     }
@@ -1535,6 +1537,16 @@ mod tests {
         assert!(run_helper_from_args(std::iter::empty()).is_none());
         assert!(run_helper_from_args([OsString::from("--not-the-helper")]).is_none());
         assert!(run_helper_from_args([OsString::from(HELPER_FLAG)]).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_update_installs_the_stable_command_name() {
+        let target = Path::new(r"C:\Apps\crafthost-0.3.0-windows-x64.exe");
+        assert_eq!(
+            installed_target(target, "0.3.1"),
+            PathBuf::from(r"C:\Apps\crafthost.exe")
+        );
     }
 
     #[cfg(windows)]

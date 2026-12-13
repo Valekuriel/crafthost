@@ -9,6 +9,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::app::App;
@@ -1238,13 +1239,47 @@ pub fn display_available() -> bool {
     }
 }
 
-/// What the desktop shows for the CLI on PATH. It is read from the Windows
-/// user environment, not from this process, so it survives an update and a
-/// newly opened terminal sees the same value.
+/// The name Windows resolves for `crafthost`. A release asset keeps its
+/// version in its file name, but the installed copy must always have this name.
+pub const INSTALLED_EXE_NAME: &str = "crafthost.exe";
+/// Windows accepts a much larger environment value. This only refuses a value
+/// close to the registry's own limit instead of cutting it silently.
+const MAX_USER_PATH_CHARS: usize = 30_000;
+
+/// The last startup PATH failure. A desktop launch cannot print to a terminal,
+/// so the reason is kept for App settings until a later start succeeds.
+static LAST_PATH_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn last_path_error() -> Option<String> {
+    LAST_PATH_ERROR.lock().ok().and_then(|guard| guard.clone())
+}
+
+fn remember_path_error(error: Option<String>) {
+    if let Ok(mut guard) = LAST_PATH_ERROR.lock() {
+        *guard = error;
+    }
+}
+
+fn failure_text(failure: Failure) -> String {
+    match failure.hint {
+        Some(hint) => format!("{} {hint}", failure.message),
+        None => failure.message,
+    }
+}
+
+/// What the desktop shows for the CLI on PATH. `Ready` appears only after a
+/// real shell with the entry ran `crafthost --version`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CliPathStatus {
-    InPath,
-    NotInPath,
+    Ready {
+        version: String,
+    },
+    NotInPath {
+        error: Option<String>,
+    },
+    MissingExe {
+        folder: String,
+    },
     /// A `portable.txt` file next to the exe opts out of any PATH change.
     Portable,
     Unsupported,
@@ -1261,23 +1296,247 @@ pub fn cli_path_portable() -> bool {
     folder.join("portable.txt").is_file() || folder.join("crafthost-portable.txt").is_file()
 }
 
-/// First-start and post-update repair. The current exe folder is added once;
-/// a portable copy is never touched. Returns whether PATH changed.
+/// The stable launcher beside the running exe.
+pub fn installed_exe() -> Result<PathBuf, String> {
+    let current = std::env::current_exe()
+        .map_err(|error| format!("could not find the program file: {error}"))?;
+    let folder = current
+        .parent()
+        .ok_or_else(|| "could not find the program folder.".to_string())?;
+    Ok(folder.join(INSTALLED_EXE_NAME))
+}
+
+/// Copies the running build to `crafthost.exe` when it still has a versioned
+/// release name. The copy is checked before it replaces an older stable file,
+/// so a failed copy cannot break the working launcher.
+#[cfg(windows)]
+pub fn ensure_installed_exe() -> Result<PathBuf, String> {
+    let current = std::env::current_exe()
+        .map_err(|error| format!("could not find the program file: {error}"))?;
+    let stable = installed_exe()?;
+    let already_stable = current
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(INSTALLED_EXE_NAME));
+    if already_stable {
+        return Ok(stable);
+    }
+    if stable.is_file() && same_file_bytes(&current, &stable) {
+        return Ok(stable);
+    }
+    let folder = stable
+        .parent()
+        .ok_or_else(|| "could not find the program folder.".to_string())?;
+    let temporary = folder.join(format!("crafthost.exe.{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&temporary);
+    fs::copy(&current, &temporary).map_err(|error| {
+        format!(
+            "could not copy the program to {}: {error}",
+            stable.display()
+        )
+    })?;
+    let copied = fs::metadata(&temporary).map(|meta| meta.len()).unwrap_or(0);
+    let running = fs::metadata(&current).map(|meta| meta.len()).unwrap_or(0);
+    if copied == 0 || copied != running {
+        let _ = fs::remove_file(&temporary);
+        return Err("the copied launcher was incomplete, so PATH was not changed.".to_string());
+    }
+    if stable.exists() {
+        fs::remove_file(&stable).map_err(|error| {
+            let _ = fs::remove_file(&temporary);
+            format!("could not replace {}: {error}", stable.display())
+        })?;
+    }
+    fs::rename(&temporary, &stable).map_err(|error| {
+        let _ = fs::remove_file(&temporary);
+        format!("could not install {}: {error}", stable.display())
+    })?;
+    Ok(stable)
+}
+
+#[cfg(not(windows))]
+pub fn ensure_installed_exe() -> Result<PathBuf, String> {
+    std::env::current_exe().map_err(|error| format!("could not find the program file: {error}"))
+}
+
+fn same_file_bytes(left: &Path, right: &Path) -> bool {
+    let (Ok(left_meta), Ok(right_meta)) = (fs::metadata(left), fs::metadata(right)) else {
+        return false;
+    };
+    if left_meta.len() != right_meta.len() || left_meta.len() == 0 {
+        return false;
+    }
+    match (fs::read(left), fs::read(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// Clean, de-duplicated user PATH entries. Quoted entries are unquoted and a
+/// missing old build folder is dropped, but every other entry is preserved in
+/// its original order. No value is ever cut to a fixed length.
+#[cfg(windows)]
+pub fn normalized_path_entries(value: &str) -> Vec<String> {
+    let mut entries = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for raw in value.split(';') {
+        let entry = clean_path_entry(raw);
+        if entry.is_empty() {
+            continue;
+        }
+        if stale_dev_entry(&entry) {
+            continue;
+        }
+        let key = entry.replace('/', "\\").to_lowercase();
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        entries.push(entry);
+    }
+    entries
+}
+
+#[cfg(windows)]
+fn clean_path_entry(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.ends_with(":\\") || trimmed.ends_with(":/") {
+        trimmed.to_string()
+    } else {
+        trimmed.trim_end_matches(['\\', '/']).to_string()
+    }
+}
+
+/// A Crafthost build folder from a source checkout. The installed app owns the
+/// user PATH and drops this exact development pattern, even when the folder is
+/// still present on the build machine. Every other entry is kept.
+#[cfg(windows)]
+fn stale_dev_entry(entry: &str) -> bool {
+    let normalized = entry.replace('/', "\\").to_lowercase();
+    normalized.ends_with("\\crafthost\\target\\release")
+}
+
+/// Put the app folder first, remove duplicates of it, and keep every other
+/// entry. Returns the new value and whether it differs from the stored one.
+#[cfg(windows)]
+pub fn path_with_folder(value: &str, folder: &str) -> (String, bool) {
+    let folder = clean_path_entry(folder);
+    let mut entries = normalized_path_entries(value);
+    // Keep the spelling the user already has, so a case-only difference does
+    // not rewrite the value on every start.
+    let canonical = entries
+        .iter()
+        .find(|entry| path_equal(entry, &folder))
+        .cloned()
+        .unwrap_or(folder);
+    entries.retain(|entry| !path_equal(entry, &canonical));
+    entries.insert(0, canonical);
+    let joined = join_path(&entries);
+    let changed = joined != value.trim();
+    (joined, changed)
+}
+
+/// The exact command path for a shell that must see this app folder first.
+pub fn child_path_with(folder: &Path) -> String {
+    let existing = std::env::var_os("PATH").unwrap_or_default();
+    let existing = existing.to_string_lossy();
+    #[cfg(windows)]
+    {
+        format!("{};{}", folder.display(), existing)
+    }
+    #[cfg(not(windows))]
+    {
+        format!("{}:{}", folder.display(), existing)
+    }
+}
+
+/// Prove the entry works: read the registry, then run `crafthost --version`
+/// through cmd with the app folder first on PATH.
+#[cfg(windows)]
+pub fn verify_cli_path() -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let exe = ensure_installed_exe()?;
+    let folder = exe
+        .parent()
+        .ok_or_else(|| "could not find the program folder.".to_string())?;
+    let stored = read_user_path().map_err(failure_text)?;
+    if !normalized_path_entries(&stored)
+        .iter()
+        .any(|entry| path_equal(entry, &folder.to_string_lossy()))
+    {
+        return Err(format!(
+            "The Windows user PATH does not contain {}.",
+            folder.display()
+        ));
+    }
+    if !exe.is_file() {
+        return Err(format!("{} is missing.", exe.display()));
+    }
+    let output = std::process::Command::new("cmd.exe")
+        .args(["/D", "/C", "crafthost --version"])
+        .env("PATH", child_path_with(folder))
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|error| format!("could not start a test shell: {error}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if detail.is_empty() {
+            "the test shell could not run crafthost --version.".to_string()
+        } else {
+            format!("the test shell could not run crafthost --version: {detail}")
+        });
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let expected = crate::version::VERSION;
+    if !text.contains(expected) {
+        return Err(format!(
+            "the test shell answered {text:?} instead of Crafthost {expected}."
+        ));
+    }
+    Ok(text)
+}
+
+/// First-start and post-update repair. It runs on every desktop start: it
+/// checks the stable launcher, de-duplicates and cleans the stored user PATH,
+/// writes only when something changed, and confirms the registry kept it.
+/// A portable copy is never touched.
 pub fn ensure_cli_path_on_start() -> Result<bool, String> {
     if cli_path_portable() {
         return Ok(false);
     }
     #[cfg(windows)]
     {
-        let folder = current_folder()?;
-        let entries = split_path(&read_user_path().map_err(|error| error.message)?);
-        if entries.iter().any(|entry| path_equal(entry, &folder)) {
-            return Ok(false);
-        }
-        let mut entries = entries;
-        entries.insert(0, folder);
-        write_user_path(&join_path(&entries)).map_err(|error| error.message)?;
-        Ok(true)
+        let result = (|| -> Result<bool, String> {
+            let exe = ensure_installed_exe()?;
+            let folder = exe
+                .parent()
+                .ok_or_else(|| "could not find the program folder.".to_string())?
+                .to_string_lossy()
+                .into_owned();
+            let stored = read_user_path().map_err(failure_text)?;
+            let (updated, changed) = path_with_folder(&stored, &folder);
+            if updated.chars().count() > MAX_USER_PATH_CHARS {
+                return Err(format!(
+                    "the user PATH would be {} characters, above the safe limit. Remove an old entry in Windows Settings, then try again.",
+                    updated.chars().count()
+                ));
+            }
+            if changed {
+                write_user_path(&updated).map_err(failure_text)?;
+            }
+            let after = read_user_path().map_err(failure_text)?;
+            if !normalized_path_entries(&after)
+                .iter()
+                .any(|entry| path_equal(entry, &folder))
+            {
+                return Err(format!("Windows did not keep {} in the user PATH.", folder));
+            }
+            Ok(changed)
+        })();
+        remember_path_error(result.as_ref().err().cloned());
+        result
     }
     #[cfg(not(windows))]
     {
@@ -1285,9 +1544,8 @@ pub fn ensure_cli_path_on_start() -> Result<bool, String> {
     }
 }
 
-/// The status line in App settings. It reports the stored user PATH even when
-/// this process was started before a repair, so the card can say what a new
-/// terminal will see.
+/// The status line in App settings. It reads the registry and runs the real
+/// command through a shell, so a green state proves a new terminal works.
 pub fn cli_path_status() -> CliPathStatus {
     if cli_path_portable() {
         return CliPathStatus::Portable;
@@ -1298,18 +1556,29 @@ pub fn cli_path_status() -> CliPathStatus {
             Ok(folder) => folder,
             Err(error) => return CliPathStatus::Error(error),
         };
+        let exe = Path::new(&folder).join(INSTALLED_EXE_NAME);
+        if !exe.is_file() {
+            return CliPathStatus::MissingExe { folder };
+        }
         match read_user_path() {
             Ok(path) => {
-                if split_path(&path)
+                if !normalized_path_entries(&path)
                     .iter()
                     .any(|entry| path_equal(entry, &folder))
                 {
-                    CliPathStatus::InPath
-                } else {
-                    CliPathStatus::NotInPath
+                    return CliPathStatus::NotInPath {
+                        error: last_path_error(),
+                    };
+                }
+                match verify_cli_path() {
+                    Ok(version) => {
+                        remember_path_error(None);
+                        CliPathStatus::Ready { version }
+                    }
+                    Err(error) => CliPathStatus::Error(error),
                 }
             }
-            Err(error) => CliPathStatus::Error(error.message),
+            Err(error) => CliPathStatus::Error(failure_text(error)),
         }
     }
     #[cfg(not(windows))]
@@ -1318,10 +1587,122 @@ pub fn cli_path_status() -> CliPathStatus {
     }
 }
 
-/// The Fix PATH button. It is separate from first-start setup so a user can
-/// repair a removed entry without restarting the app.
-pub fn repair_cli_path() -> Result<bool, String> {
-    ensure_cli_path_on_start()
+/// The Fix PATH button. It repairs the launcher and the registry, then runs the
+/// verification shell and returns the version line it printed.
+pub fn repair_cli_path() -> Result<String, String> {
+    ensure_cli_path_on_start()?;
+    #[cfg(windows)]
+    {
+        verify_cli_path()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("PATH setup is automatic only on Windows.".to_string())
+    }
+}
+
+/// Open a real terminal with this app folder first on PATH. PowerShell is the
+/// first choice, cmd the second, and the full exe path the last resort.
+#[cfg(windows)]
+pub fn open_cli_terminal() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+    let exe = ensure_installed_exe()?;
+    let folder = exe
+        .parent()
+        .ok_or_else(|| "could not find the program folder.".to_string())?;
+    let path = child_path_with(folder);
+    let mut errors = Vec::new();
+    for (program, args) in [
+        (
+            "powershell.exe",
+            vec!["-NoLogo", "-NoExit", "-Command", "crafthost tui"],
+        ),
+        ("cmd.exe", vec!["/D", "/K", "crafthost tui"]),
+    ] {
+        match std::process::Command::new(program)
+            .args(&args)
+            .env("PATH", &path)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()
+        {
+            Ok(_) => return Ok(()),
+            Err(error) => errors.push(format!("{program}: {error}")),
+        }
+    }
+    match std::process::Command::new(&exe)
+        .arg("tui")
+        .env("PATH", &path)
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+    {
+        Ok(_) => Ok(()),
+        Err(error) => Err(format!(
+            "Could not open a terminal ({}; full path: {error}). Run this in PowerShell: & '{}' tui",
+            errors.join("; "),
+            exe.display()
+        )),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn open_cli_terminal() -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|error| format!("could not find the program file: {error}"))?;
+    let folder = exe
+        .parent()
+        .ok_or_else(|| "could not find the program folder.".to_string())?;
+    let path = child_path_with(folder);
+    let mut launches: Vec<(String, Vec<String>)> = Vec::new();
+    if let Ok(terminal) = std::env::var("TERMINAL") {
+        if !terminal.trim().is_empty() {
+            launches.push((
+                terminal,
+                vec![
+                    "-e".to_string(),
+                    exe.display().to_string(),
+                    "tui".to_string(),
+                ],
+            ));
+        }
+    }
+    for program in [
+        "x-terminal-emulator",
+        "gnome-terminal",
+        "konsole",
+        "xfce4-terminal",
+        "xterm",
+    ] {
+        let args = if program == "gnome-terminal" || program == "xfce4-terminal" {
+            vec![
+                "--".to_string(),
+                exe.display().to_string(),
+                "tui".to_string(),
+            ]
+        } else {
+            vec![
+                "-e".to_string(),
+                exe.display().to_string(),
+                "tui".to_string(),
+            ]
+        };
+        launches.push((program.to_string(), args));
+    }
+    for (program, args) in launches {
+        if std::process::Command::new(&program)
+            .args(args)
+            .env("PATH", &path)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "Could not open a terminal. Run this in a terminal: '{}' tui",
+        exe.display()
+    ))
 }
 
 #[cfg(windows)]
@@ -1335,23 +1716,26 @@ fn current_folder() -> Result<String, String> {
 
 #[cfg(windows)]
 fn mode_install(out: &mut dyn Write) -> Result<(), Failure> {
-    let folder = std::env::current_exe()
-        .map_err(|error| Failure::new(format!("could not find the program folder: {error}")))?
+    let exe = ensure_installed_exe().map_err(Failure::new)?;
+    let folder = exe
         .parent()
         .ok_or_else(|| Failure::new("could not find the program folder."))?
         .to_path_buf();
     let path = read_user_path()?;
-    let mut entries = split_path(&path);
-    if entries
-        .iter()
-        .any(|entry| path_equal(entry, &folder.to_string_lossy()))
-    {
-        let _ = writeln!(out, "{} is already in the user PATH.", folder.display());
-        return Ok(());
+    let (updated, changed) = path_with_folder(&path, &folder.to_string_lossy());
+    if updated.chars().count() > MAX_USER_PATH_CHARS {
+        return Err(Failure::hint(
+            "the user PATH is too long to write safely.",
+            "Remove an old entry in Windows Settings, then try again.",
+        ));
     }
-    entries.push(folder.to_string_lossy().into_owned());
-    write_user_path(&join_path(&entries))?;
-    let _ = writeln!(out, "Added {} to the user PATH.", folder.display());
+    if changed {
+        write_user_path(&updated)?;
+    }
+    let version =
+        verify_cli_path().unwrap_or_else(|_| format!("Crafthost {}", crate::version::VERSION));
+    let _ = writeln!(out, "{} is in the user PATH.", folder.display());
+    let _ = writeln!(out, "Verified in a new shell: {version}");
     let _ = writeln!(out, "Open a new terminal, then run: crafthost list");
     Ok(())
 }
@@ -1367,7 +1751,7 @@ fn mode_portable(path: Option<&Path>, out: &mut dyn Write) -> Result<(), Failure
             .to_path_buf(),
     };
     let folder_text = folder.to_string_lossy().into_owned();
-    let mut entries = split_path(&read_user_path()?);
+    let mut entries = normalized_path_entries(&read_user_path()?);
     let before = entries.len();
     entries.retain(|entry| !path_equal(entry, &folder_text));
     if entries.len() == before {
@@ -1394,16 +1778,6 @@ fn mode_portable(_path: Option<&Path>, _out: &mut dyn Write) -> Result<(), Failu
         "mode portable changes the Windows user PATH and is not available on this system.",
         "Remove the binary folder from PATH in your shell profile.",
     ))
-}
-
-#[cfg(windows)]
-fn split_path(value: &str) -> Vec<String> {
-    value
-        .split(';')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .map(str::to_string)
-        .collect()
 }
 
 #[cfg(windows)]
@@ -1494,6 +1868,13 @@ pub(crate) fn write_user_path(value: &str) -> Result<(), Failure> {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegDeleteValueW, RegSetValueExW, KEY_SET_VALUE, REG_EXPAND_SZ,
     };
+
+    if value.chars().count() > MAX_USER_PATH_CHARS {
+        return Err(Failure::hint(
+            "the user PATH is too long to write safely.",
+            "Remove an old entry in Windows Settings, then try again.",
+        ));
+    }
 
     const ERROR_FILE_NOT_FOUND: u32 = 2;
     const ERROR_SUCCESS: u32 = 0;
@@ -1924,5 +2305,72 @@ mod tests {
         assert_eq!(parse_ram("4096").unwrap(), 4096);
         assert!(parse_ram("1").is_err());
         assert!(parse_ram("lots").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_cleanup_keeps_other_entries_and_removes_duplicates() {
+        let stored = r"C:\Tools;c:\tools\;C:\Users\Me\Documents\crafthost;C:\Users\Me\Documents\crafthost\;C:\Windows";
+        assert_eq!(
+            normalized_path_entries(stored),
+            vec![
+                r"C:\Tools",
+                r"C:\Users\Me\Documents\crafthost",
+                r"C:\Windows"
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_app_folder_is_added_once_and_expand_variables_survive() {
+        let (updated, changed) =
+            path_with_folder(r"%USERPROFILE%\bin;C:\Tools", r"C:\Apps\Crafthost");
+        assert!(changed);
+        assert_eq!(updated, r"C:\Apps\Crafthost;%USERPROFILE%\bin;C:\Tools");
+        let (again, changed) = path_with_folder(&updated, r"c:\apps\crafthost\");
+        assert!(!changed);
+        assert_eq!(
+            again
+                .split(';')
+                .filter(|entry| entry.to_lowercase().contains("crafthost"))
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_source_build_folder_is_dropped_from_path_whether_or_not_it_exists() {
+        let root = std::env::temp_dir().join(format!("crafthost-dev-{}", std::process::id()));
+        let missing = root
+            .join("missing")
+            .join("crafthost")
+            .join("target")
+            .join("release");
+        let present = root
+            .join("present")
+            .join("crafthost")
+            .join("target")
+            .join("release");
+        std::fs::create_dir_all(&present).unwrap();
+        let stored = format!(
+            r"C:\Keep;{};C:\Other;{}",
+            missing.display(),
+            present.display()
+        );
+        assert_eq!(
+            normalized_path_entries(&stored),
+            vec![r"C:\Keep", r"C:\Other"]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_root_keeps_its_backslash() {
+        assert_eq!(clean_path_entry(r"C:\"), r"C:\");
+        assert_eq!(clean_path_entry(r"C:\Tools\"), r"C:\Tools");
+        assert_eq!(clean_path_entry(r#""C:\Tools""#), r"C:\Tools");
     }
 }

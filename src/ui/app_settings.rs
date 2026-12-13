@@ -116,8 +116,9 @@ impl App {
         }
     }
 
-    /// PATH is the only setup step the CLI needs on Windows. Show the stored
-    /// state, not a guess from this process, and let one button repair it.
+    /// PATH is the only setup step the CLI needs on Windows. The card reads the
+    /// registry and runs `crafthost --version` through a real shell, so a green
+    /// state is proof that a new terminal can find the command.
     fn command_line_card(&mut self, ui: &mut egui::Ui) {
         use crate::cli::{self, CliPathStatus};
         let status = self
@@ -125,6 +126,7 @@ impl App {
             .get_or_insert_with(cli::cli_path_status)
             .clone();
         let mut fix = false;
+        let mut recheck = false;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             card_header(
@@ -134,53 +136,95 @@ impl App {
                 |_| {},
             );
             match &status {
-                CliPathStatus::InPath => ui.label(
-                    RichText::new(
-                        "On PATH. A freshly opened terminal can run: crafthost list",
-                    )
-                    .size(11.0)
-                    .color(theme::accent()),
-                ),
-                CliPathStatus::NotInPath => ui.label(
-                    RichText::new(
-                        "Not on PATH yet. New terminals cannot find crafthost until this is fixed.",
-                    )
-                    .size(11.0)
-                    .color(theme::red()),
-                ),
-                CliPathStatus::Portable => ui.label(
-                    RichText::new(
-                        "Portable copy. The app keeps PATH unchanged by design. Run crafthost.exe from this folder to use the CLI.",
-                    )
-                    .size(11.0)
-                    .color(theme::muted()),
-                ),
-                CliPathStatus::Unsupported => ui.label(
-                    RichText::new(
-                        "PATH setup is automatic only on Windows. On Linux, start crafthost from the folder on your PATH.",
-                    )
-                    .size(11.0)
-                    .color(theme::muted()),
-                ),
-                CliPathStatus::Error(error) => ui.label(
-                    RichText::new(format!("Could not read the user PATH: {error}"))
+                CliPathStatus::Ready { version } => {
+                    ui.label(
+                        RichText::new(format!(
+                            "On PATH. The check passed: {version} answered through a new shell."
+                        ))
+                        .size(11.0)
+                        .color(theme::accent()),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Open a new PowerShell or cmd window to run: crafthost list",
+                        )
+                        .size(10.5)
+                        .color(theme::muted()),
+                    );
+                }
+                CliPathStatus::NotInPath { error } => {
+                    ui.label(
+                        RichText::new(
+                            "The Crafthost folder is not in the Windows user PATH. New terminals cannot find the command.",
+                        )
                         .size(11.0)
                         .color(theme::red()),
-                ),
+                    );
+                    if let Some(error) = error {
+                        ui.label(
+                            RichText::new(error)
+                                .size(10.5)
+                                .color(theme::red()),
+                        );
+                    }
+                }
+                CliPathStatus::MissingExe { folder } => {
+                    ui.label(
+                        RichText::new(format!(
+                            "{folder} is on PATH, but crafthost.exe is missing. The release file has a version in its name, and Windows does not use it for the command name."
+                        ))
+                        .size(11.0)
+                        .color(theme::red()),
+                    );
+                }
+                CliPathStatus::Portable => {
+                    ui.label(
+                        RichText::new(
+                            "Portable copy. The app keeps PATH unchanged by design. Open CLI still starts a terminal with this folder on its own PATH.",
+                        )
+                        .size(11.0)
+                        .color(theme::muted()),
+                    );
+                }
+                CliPathStatus::Unsupported => {
+                    ui.label(
+                        RichText::new(
+                            "PATH setup is automatic only on Windows. On Linux, start crafthost from the folder on your PATH.",
+                        )
+                        .size(11.0)
+                        .color(theme::muted()),
+                    );
+                }
+                CliPathStatus::Error(error) => {
+                    ui.label(
+                        RichText::new(format!("The PATH check failed: {error}"))
+                            .size(11.0)
+                            .color(theme::red()),
+                    );
+                }
             };
-            if matches!(status, CliPathStatus::NotInPath | CliPathStatus::Error(_)) {
-                ui.add_space(3.0);
-                if theme::primary_button(ui, "Fix PATH").clicked() {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if !matches!(status, CliPathStatus::Ready { .. })
+                    && theme::primary_button(ui, "Fix PATH").clicked()
+                {
                     fix = true;
                 }
-            }
+                if theme::ghost_button(ui, "Check again").clicked() {
+                    recheck = true;
+                }
+            });
         });
+        if recheck {
+            self.cli_path = None;
+            ui.ctx().request_repaint();
+        }
         if fix {
             match cli::repair_cli_path() {
-                Ok(_) => {
-                    self.cli_path = Some(cli::cli_path_status());
+                Ok(version) => {
+                    self.cli_path = Some(CliPathStatus::Ready { version });
                     self.toast(
-                        "PATH updated. Open a new terminal, then run: crafthost list",
+                        "PATH fixed and checked. Open a new terminal, then run: crafthost list",
                         false,
                     );
                 }

@@ -42,4 +42,5 @@ pub mod ui;
 pub mod update;
 pub mod version;
 pub mod window;
+pub mod wizard;
 pub mod world_import;

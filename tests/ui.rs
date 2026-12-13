@@ -35,6 +35,7 @@ use crafthost::theme;
 use crafthost::tunnel;
 #[cfg(windows)]
 use crafthost::update;
+use crafthost::wizard::{Step, WorldChoice};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 
@@ -588,6 +589,46 @@ fn byte_check(image: &image::RgbaImage, name: &str, width: u32, height: u32) {
 fn save_png(image: &image::RgbaImage, dir: &Path, name: &str) {
     fs::create_dir_all(dir).unwrap();
     image.save(dir.join(format!("{name}.png"))).unwrap();
+}
+
+/// Release-note screenshots. These are saved, not compared, because the
+/// Assistant is new in 0.3.1 and has no earlier baseline.
+#[test]
+fn wizard_flow_render_for_release_notes() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.releases = vec!["1.21.4".to_string()];
+    app.open_server_assistant();
+    let mut harness = harness(app);
+
+    let start = snapshot_only(&mut harness, "wizard-start");
+    assert_eq!(start.width(), WIDTH as u32);
+    assert!(harness.query_by_label("Quick setup").is_some());
+    assert!(harness.query_by_label("Guided setup").is_some());
+
+    {
+        let w = &mut harness.state_mut().wizard;
+        w.step = Step::Review;
+        w.name = "Vanilla survival".to_string();
+        w.folder = "C:\\Minecraft\\Vanilla survival".to_string();
+        w.folder_auto = false;
+        w.software = ServerFlavor::Paper;
+        w.version = "1.21.4".to_string();
+        w.port = 25565;
+        w.players = 10;
+        w.ram_mb = 4096;
+        w.ram_auto = false;
+        w.world = WorldChoice::New;
+        w.online_mode = true;
+        w.whitelist = false;
+        w.pro_mode = false;
+    }
+    harness.run_steps(2);
+    let review = snapshot_only(&mut harness, "wizard-review");
+    assert_eq!(review.width(), WIDTH as u32);
+    assert!(harness.query_by_label("Create server").is_some());
 }
 
 fn compare_with_baseline(image: &image::RgbaImage, name: &str) {

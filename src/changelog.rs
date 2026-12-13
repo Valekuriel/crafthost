@@ -14,14 +14,9 @@ pub struct ReleaseNote {
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     version: env!("CARGO_PKG_VERSION"),
     items: &[
-        "The firewall prompt now names Crafthost, not the package tagline.",
-        "One amber icon appears in the exe, the window and the title bar.",
-        "All text uses characters the bundled font can draw; no broken boxes remain.",
-        "Whole buttons, sidebar rows and tabs now react from every edge.",
-        "PlayIt email verification is a quiet hint and never blocks a tunnel.",
-        "The invite-friends tick survives a server restart and an app restart.",
-        "A Classic colour scheme with the old green accent is now available.",
-        "The CLI works out of the box: the installed app adds its folder to PATH, and Open CLI opens a terminal. Open desktop returns from the CLI.",
+        "crafthost list works in a new Windows terminal: the app installs a stable crafthost.exe and repairs the user PATH without duplicates or truncation.",
+        "Open CLI starts a shell with the app folder first on PATH, and App settings proves the command with a real shell check and a Fix PATH button.",
+        "The Server Assistant creates a server with Quick setup or a guided nine-step flow, with working defaults and live validation.",
         "This is a mandatory update. A failed download can be postponed for the current session only.",
     ],
 }];
@@ -55,16 +50,20 @@ mod tests {
     }
 
     #[test]
-    fn the_release_list_is_the_three_short_bullets() {
+    fn the_release_list_names_the_cli_fix_and_the_assistant() {
         let note = notes_for(VERSION).expect("notes for the running version");
-        assert_eq!(
-            note.items.first(),
-            Some(&"The firewall prompt now names Crafthost, not the package tagline.")
-        );
+        assert!(note
+            .items
+            .iter()
+            .any(|item| item.contains("crafthost list")));
+        assert!(note.items.iter().any(|item| item.contains("Open CLI")));
+        assert!(note
+            .items
+            .iter()
+            .any(|item| item.contains("Server Assistant")));
         assert!(note
             .items
             .iter()
             .any(|item| item.contains("mandatory update")));
-        assert!(note.items.iter().any(|item| item.contains("Open CLI")));
     }
 }

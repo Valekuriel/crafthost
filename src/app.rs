@@ -934,6 +934,12 @@ pub struct NewServerForm {
     pub invite_playit_bedrock: bool,
     pub start_after_create: bool,
     pub accept_eula: bool,
+    /// Guide-selected access. `None` leaves `server.properties` untouched.
+    pub online_mode: Option<bool>,
+    /// Guide-selected whitelist. It is written without requiring player names.
+    pub apply_whitelist: bool,
+    /// Guide-selected Pro Mode, applied after the server is registered.
+    pub apply_pro_mode: bool,
     /// A single-player world that will be copied into the new server.
     pub import_world: Option<WorldSource>,
     /// Turn the whitelist on for this imported world.
@@ -974,6 +980,9 @@ impl Default for NewServerForm {
             invite_playit_bedrock: false,
             start_after_create: true,
             accept_eula: true,
+            online_mode: None,
+            apply_whitelist: false,
+            apply_pro_mode: false,
             import_world: None,
             whitelist: false,
             whitelist_player: String::new(),
@@ -1322,6 +1331,11 @@ pub struct App {
     /// URL; production always uses the HTTPS constant in `update`.
     pub update_manifest_url: String,
     pub update: UpdateUi,
+    /// Guided server creation. Quick setup and the step-by-step flow share it.
+    pub wizard: crate::wizard::Wizard,
+    /// The next created server opens Settings instead of the console. Set by
+    /// the guided flow and cleared when that creation finishes.
+    pub open_settings_after_create: bool,
     /// Last PATH state shown in App settings. `None` asks for a fresh read.
     pub cli_path: Option<crate::cli::CliPathStatus>,
     /// Terms/Privacy and What's new, armed once per version at startup.
@@ -1607,6 +1621,8 @@ impl App {
             catalog_base: "https://api.modrinth.com/v2".to_string(),
             update_manifest_url: update::MANIFEST_URL.to_string(),
             update: UpdateUi::default(),
+            wizard: crate::wizard::Wizard::default(),
+            open_settings_after_create: false,
             cli_path: None,
             startup: StartupUi::default(),
             feedback: crate::feedback::FeedbackUi::default(),
@@ -8185,6 +8201,11 @@ impl App {
         self.new.pending = None;
         self.initial_retry = None;
         let dir = config.dir.clone();
+        let online_mode = self.new.online_mode;
+        let apply_whitelist = self.new.apply_whitelist || self.new.whitelist;
+        let apply_pro = self.new.apply_pro_mode;
+        let open_settings = self.open_settings_after_create;
+        self.open_settings_after_create = false;
         if let Err(error) = self.try_add_server_config(config.clone()) {
             let reset = reset_created_folder(&dir, !created_dir);
             let removal = create_rollback_note(&dir, created_dir, reset);
@@ -8209,10 +8230,30 @@ impl App {
             .new
             .whitelist
             .then(|| self.new.whitelist_player.trim().to_string());
+        if online_mode.is_some() || apply_whitelist {
+            let mut props = Properties::load(&config.dir);
+            if let Some(online) = online_mode {
+                props.set_bool("online-mode", online);
+            }
+            if apply_whitelist {
+                props.set_bool("white-list", true);
+            }
+            let _ = props.save(&config.dir);
+        }
+        if apply_pro {
+            if let Some(stored) = self.cfg.find_mut(&config.id) {
+                stored.pro_mode = true;
+                self.cfg.save();
+            }
+        }
         self.selected = Some(config.id.clone());
         self.show_server_list = false;
         self.load_server(&config.id);
-        self.tab = Tab::Console;
+        self.tab = if open_settings {
+            Tab::Settings
+        } else {
+            Tab::Console
+        };
         self.new = NewServerForm::default();
         self.action_error = None;
         if let Some(source) = imported_world {
@@ -8234,7 +8275,17 @@ impl App {
                 );
             }
         } else {
-            self.toast(format!("Created {} ({flavor_label})", config.name), false);
+            self.toast(
+                if open_settings {
+                    format!(
+                        "Created {} ({}). Server settings are open. Press Start when you are ready.",
+                        config.name, flavor_label
+                    )
+                } else {
+                    format!("Created {} ({flavor_label})", config.name)
+                },
+                false,
+            );
         }
         let auto = self.pending_auto_start.as_deref() == Some(config.id.as_str());
         self.pending_auto_start = None;
@@ -9002,91 +9053,11 @@ impl App {
         self.poll_jobs();
     }
 
-    /// Opens a separate terminal running `crafthost tui`. The desktop keeps
-    /// running; the CLI talks to the same config and reattached servers.
+    /// Opens a terminal with this app folder first on PATH. The shell runs
+    /// `crafthost tui`, so the button works even if the global PATH is stale.
     pub fn open_cli_terminal(&mut self) {
-        let exe = match std::env::current_exe() {
-            Ok(exe) => exe,
-            Err(error) => {
-                self.toast(format!("Could not open the CLI: {error}"), true);
-                return;
-            }
-        };
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-            if let Err(error) = std::process::Command::new(&exe)
-                .arg("tui")
-                .creation_flags(CREATE_NEW_CONSOLE)
-                .spawn()
-            {
-                self.toast(
-                    format!(
-                        "Could not open a terminal ({error}). Run this in PowerShell: & '{}' tui",
-                        exe.display()
-                    ),
-                    true,
-                );
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let mut launches: Vec<(String, Vec<String>)> = Vec::new();
-            if let Ok(terminal) = std::env::var("TERMINAL") {
-                if !terminal.trim().is_empty() {
-                    launches.push((
-                        terminal,
-                        vec![
-                            "-e".to_string(),
-                            exe.display().to_string(),
-                            "tui".to_string(),
-                        ],
-                    ));
-                }
-            }
-            for program in [
-                "x-terminal-emulator",
-                "gnome-terminal",
-                "konsole",
-                "xfce4-terminal",
-                "xterm",
-            ] {
-                let args = if program == "gnome-terminal" || program == "xfce4-terminal" {
-                    vec![
-                        "--".to_string(),
-                        exe.display().to_string(),
-                        "tui".to_string(),
-                    ]
-                } else {
-                    vec![
-                        "-e".to_string(),
-                        exe.display().to_string(),
-                        "tui".to_string(),
-                    ]
-                };
-                launches.push((program.to_string(), args));
-            }
-            let mut opened = false;
-            for (program, args) in launches {
-                if std::process::Command::new(&program)
-                    .args(args)
-                    .spawn()
-                    .is_ok()
-                {
-                    opened = true;
-                    break;
-                }
-            }
-            if !opened {
-                self.toast(
-                    format!(
-                        "Could not open a terminal. Run this in a terminal: '{}' tui",
-                        exe.display()
-                    ),
-                    true,
-                );
-            }
+        if let Err(error) = crate::cli::open_cli_terminal() {
+            self.toast(error, true);
         }
     }
 
@@ -9608,6 +9579,9 @@ impl App {
                 if theme::primary_button(ui, "Create a server").clicked() {
                     self.open_new_server();
                 }
+                if theme::ghost_button(ui, "Server Assistant").clicked() {
+                    self.open_server_assistant();
+                }
                 if theme::ghost_button(ui, "Import Minecraft world").clicked() {
                     self.open_import_menu();
                 }
@@ -9615,6 +9589,9 @@ impl App {
         });
     }
 
+    /// The detailed form. The Server Assistant wraps this flow with a Quick
+    /// setup and a Guided setup entry; this form stays available for power
+    /// users, proxies and the world-import flow.
     pub fn open_new_server(&mut self) {
         let base = dirs::document_dir()
             .or_else(dirs::home_dir)
@@ -9640,6 +9617,7 @@ impl App {
             .iter()
             .map(|server| minecraft::Properties::load(&server.dir).port())
             .collect();
+        self.open_settings_after_create = false;
         self.new.port = minecraft::choose_free_port(25565, &reserved).unwrap_or(25565);
         self.new.port_checked = None;
         self.new.open = true;

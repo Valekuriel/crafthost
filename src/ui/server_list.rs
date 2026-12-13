@@ -162,6 +162,7 @@ fn server_row(
 impl App {
     pub fn server_list(&mut self, ui: &mut egui::Ui) {
         let mut open_new = false;
+        let mut open_assistant = false;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(
@@ -183,7 +184,10 @@ impl App {
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::primary_button(ui, "New server").clicked() {
+                if theme::primary_button(ui, "Server Assistant").clicked() {
+                    open_assistant = true;
+                }
+                if theme::ghost_button(ui, "New server").clicked() {
                     open_new = true;
                 }
             });
@@ -244,6 +248,9 @@ impl App {
 
         if open_new {
             self.open_new_server();
+        }
+        if open_assistant {
+            self.open_server_assistant();
         }
         if let Some((id, action)) = action {
             match action {
