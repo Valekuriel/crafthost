@@ -14,11 +14,11 @@ pub struct ReleaseNote {
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     version: env!("CARGO_PKG_VERSION"),
     items: &[
-        "New Dashboard tab: current CPU and RAM for every server, RAM as a percent of the server's own memory limit, and the server folder size in MB and GB.",
-        "The dashboard keeps the highest CPU and RAM since the app started, with the time of each peak. Samples run in the background with a timeout, so a slow server or a huge folder shows n/a and never freezes the app.",
-        "Mods & Plugins: Installed now lists every category at once and shows the folder each file landed in. Browsing starts on the server's own category, so no file needs a category choice.",
-        "The runtime line counts the build a server really uses once. Shared caches and extra copies no longer make one server look like three runtimes.",
-        "The built-in resource-pack host listens on 127.0.0.1 only. Lan sharing is a checkbox with the firewall warning beside it, so Windows asks for network access only after that click, never at startup and never from a test.",
+        "Server settings has a MOTD editor now. It previews the two lines as players see them in the server list, with every colour and format code, ready-made examples, and a warning when a line passes 59 visible characters.",
+        "Save MOTD writes only the MOTD to that server's server.properties. A running server reads it after a restart; /reload does not reread server.properties, and the card says so.",
+        "Server settings can set the icon too: choose PNG, JPEG or WebP, crop the centre square to 64×64, preview it, save it as server-icon.png, or remove the current one. Other formats are refused with a clear message.",
+        "The icon is always written as a fresh PNG in one atomic step. A running server shows it after its next restart.",
+        "Both cards keep the flat amber design. The app and its tests still listen on loopback only, so no firewall prompt appears.",
         "This is a normal feature update, not a mandatory one.",
     ],
 }];
@@ -52,18 +52,21 @@ mod tests {
     }
 
     #[test]
-    fn the_release_list_names_the_dashboard_and_the_two_fixes() {
+    fn the_release_list_names_the_motd_editor_and_the_server_icon() {
         let note = notes_for(VERSION).expect("notes for the running version");
-        assert!(note.items.iter().any(|item| item.contains("Dashboard")));
-        assert!(note.items.iter().any(|item| item.contains("Installed")));
+        assert!(note.items.iter().any(|item| item.contains("MOTD editor")));
         assert!(note
             .items
             .iter()
-            .any(|item| item.contains("runtime line counts")));
+            .any(|item| item.contains("server-icon.png")));
+        assert!(note
+            .items
+            .iter()
+            .any(|item| item.contains("/reload does not reread")));
         assert!(note
             .items
             .iter()
             .any(|item| item.contains("not a mandatory")));
-        assert!(note.items.iter().any(|item| item.contains("127.0.0.1")));
+        assert!(note.items.iter().any(|item| item.contains("loopback")));
     }
 }

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crafthost::app::{
     App, JobKind, JobProgress, JoinSource, NewServerForm, PendingPlayit, ProvisionEvent,
-    ProvisionJob, Tab, TestClient, Toast, WorldCommand, WorldCommandState,
+    ProvisionJob, ServerIconDraft, Tab, TestClient, Toast, WorldCommand, WorldCommandState,
 };
 use crafthost::backup;
 use crafthost::changelog;
@@ -28,6 +28,7 @@ use crafthost::presets::ServerPreset;
 use crafthost::process_state::{self, ServerProcessState};
 use crafthost::runtime::{LogKind, LogLine, Player, Runtime, Shared, Status};
 use crafthost::schedule::{RestartMode, ServerSchedules};
+use crafthost::server_icon;
 use crafthost::software::SourceCatalog;
 use crafthost::status::{ServerStatus, StatusErrorKind};
 use crafthost::test_join::CheckResult;
@@ -21777,6 +21778,155 @@ fn startup_reports_a_start_time_mismatch_as_stopped_unexpectedly() {
         process_state::load(id).unwrap().is_none(),
         "the report is shown once, then the stale state is removed"
     );
+}
+
+#[test]
+fn the_motd_editor_warns_about_the_line_limit_and_saves_two_lines() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("motd-editor");
+    let mut harness = harness(make_app(
+        &egui::Context::default(),
+        vec![server_config("motd-editor", "MOTD Editor", &dir)],
+    ));
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    scroll_label_to(&mut harness, "MOTD", 300.0);
+
+    // 60 visible characters plus a colour code: the code is free, the text is
+    // one over the game's 59-character line.
+    let long = format!("§6{}", "a".repeat(60));
+    replace_text(&mut harness, "MOTD", &long);
+    harness.run_steps(3);
+    assert!(harness
+        .query_by_label("Line 1 is 60 characters. Minecraft shows 59 characters per line.")
+        .is_some());
+
+    // A code button starts at the caret and leaves the warning alone.
+    harness.get_by_label("§e").click();
+    harness.run_steps(2);
+    let draft = harness
+        .state()
+        .server_ui
+        .get("motd-editor")
+        .unwrap()
+        .props
+        .get_or("motd", "");
+    assert!(
+        draft.ends_with("§e"),
+        "the code must land in the draft: {draft}"
+    );
+
+    scroll_label_to(&mut harness, "Save MOTD", 120.0);
+    harness.get_by_label("Save MOTD").click();
+    harness.run_steps(3);
+    let saved = fs::read_to_string(dir.join("server.properties")).unwrap();
+    assert_eq!(
+        saved
+            .lines()
+            .filter(|line| line.starts_with("motd="))
+            .count(),
+        1,
+        "the MOTD must stay one property line: {saved}"
+    );
+    assert!(saved.contains("motd=§6"), "{saved}");
+
+    // The ready-made two-line example is saved with the file's \n escape.
+    scroll_label_to(&mut harness, "Two lines", 500.0);
+    harness.get_by_label("Two lines").click();
+    harness.run_steps(2);
+    scroll_label_to(&mut harness, "Save MOTD", 120.0);
+    harness.get_by_label("Save MOTD").click();
+    harness.run_steps(3);
+    assert_eq!(
+        Properties::load(&dir).get_or("motd", ""),
+        "§eLine one\\n§bLine two"
+    );
+    let saved = fs::read_to_string(dir.join("server.properties")).unwrap();
+    assert!(
+        saved.contains("motd=§eLine one\\n§bLine two"),
+        "the second line must be escaped, not a raw newline: {saved}"
+    );
+    scroll_label_to(&mut harness, "Server list", 270.0);
+    snapshot(&mut harness, "43-settings-motd-editor");
+}
+
+#[test]
+fn the_server_icon_card_previews_saves_and_removes_it() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("server-icon");
+    let mut icon = image::RgbaImage::new(64, 64);
+    for (_, _, pixel) in icon.enumerate_pixels_mut() {
+        *pixel = image::Rgba([217, 164, 65, 255]);
+    }
+    image::DynamicImage::ImageRgba8(icon)
+        .save_with_format(dir.join("server-icon.png"), image::ImageFormat::Png)
+        .unwrap();
+
+    let mut harness = harness(make_app(
+        &egui::Context::default(),
+        vec![server_config("server-icon", "Icon Server", &dir)],
+    ));
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    scroll_label_to(&mut harness, "Server list", 270.0);
+    assert!(
+        harness.query_by_label("Current icon").is_some(),
+        "an existing server-icon.png must be shown"
+    );
+    snapshot(&mut harness, "44-settings-server-icon");
+
+    harness.get_by_label("Remove icon").click();
+    harness.run_steps(3);
+    assert!(!dir.join("server-icon.png").exists());
+    assert!(
+        harness.query_by_label("No server icon yet").is_some(),
+        "removal must update the card, not leave a stale preview"
+    );
+
+    // Seed the pending crop the file picker would create, then drive the real
+    // Save icon button: the source is a wide red/green/blue image, the written
+    // icon must be the green centre square.
+    let source = dir.join("wide-source.png");
+    let mut wide = image::RgbaImage::new(128, 64);
+    for (x, _, pixel) in wide.enumerate_pixels_mut() {
+        *pixel = if x < 32 {
+            image::Rgba([255, 0, 0, 255])
+        } else if x < 96 {
+            image::Rgba([0, 255, 0, 255])
+        } else {
+            image::Rgba([0, 0, 255, 255])
+        };
+    }
+    image::DynamicImage::ImageRgba8(wide)
+        .save_with_format(&source, image::ImageFormat::Png)
+        .unwrap();
+    let prepared = server_icon::prepare(&source).unwrap();
+    let texture = harness.ctx.load_texture(
+        "test-server-icon-draft",
+        egui::ColorImage::from_rgba_unmultiplied([64, 64], &prepared.rgba),
+        egui::TextureOptions::NEAREST,
+    );
+    harness.state_mut().icon_draft = Some(ServerIconDraft {
+        server_id: "server-icon".to_string(),
+        png: prepared.png,
+        texture,
+    });
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("New icon - not saved yet").is_some(),
+        "a pending crop must be called out before it is written"
+    );
+    harness.get_by_label("Save icon").click();
+    harness.run_steps(3);
+    let written = image::load_from_memory(&fs::read(dir.join("server-icon.png")).unwrap())
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(written.dimensions(), (64, 64));
+    assert_eq!(written.get_pixel(0, 0).0, [0, 255, 0, 255]);
+    assert!(harness.query_by_label("Current icon").is_some());
+    assert!(harness.state().icon_draft.is_none());
 }
 
 #[test]

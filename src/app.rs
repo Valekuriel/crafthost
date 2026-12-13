@@ -758,6 +758,14 @@ pub struct JavaSetupState {
     pub installed: Option<PathBuf>,
 }
 
+/// A picked server icon that is cropped but not written yet. It belongs to one
+/// server, so switching servers cannot save it into the wrong folder.
+pub struct ServerIconDraft {
+    pub server_id: String,
+    pub png: Vec<u8>,
+    pub texture: egui::TextureHandle,
+}
+
 /// One in-flight app update download. The thread owns the HTTP request; the
 /// UI only reads progress and can set the shared cancellation bit.
 pub struct UpdateDownload {
@@ -1398,6 +1406,11 @@ pub struct App {
     /// loopback, so Windows Firewall never asks about Crafthost. Only the
     /// explicit network-sharing checkbox in the serve panel turns it on.
     pub pack_lan: bool,
+    /// The MOTD caret as `(server id, character index)`. Code buttons insert
+    /// there instead of guessing where the owner wanted the colour to start.
+    pub motd_cursor: Option<(String, usize)>,
+    /// Picked server icon, already cropped to 64×64 PNG, waiting for Save.
+    pub icon_draft: Option<ServerIconDraft>,
     /// Tests inject a local fake child; production starts system OpenSSH.
     pub tunnel_launcher: tunnel::Launcher,
     /// Java paths the user chose to start without a rule for this session; do
@@ -1665,6 +1678,8 @@ impl App {
             pack_host: None,
             pack_host_error: None,
             pack_lan: false,
+            motd_cursor: None,
+            icon_draft: None,
             tunnel_launcher: tunnel::production_launcher(),
             firewall_skipped: Vec::new(),
             firewall_override: None,

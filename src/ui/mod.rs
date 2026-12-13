@@ -11,6 +11,7 @@ pub mod java_cleanup;
 pub mod mods;
 pub mod players;
 pub mod resources;
+pub mod server_identity;
 pub mod server_list;
 pub mod settings;
 pub mod setup;

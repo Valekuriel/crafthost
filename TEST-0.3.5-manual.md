@@ -1,0 +1,95 @@
+# Crafthost 0.3.5 manual test
+
+These checks need a real window. The coding agent did not run them, because the
+user is at the computer. Run them when the desktop is free. Every step is in
+English.
+
+Use a test server whose `server.properties` you can change. Stop it before the
+first check unless the step says otherwise.
+
+## 1. MOTD editor and preview
+
+1. Start the installed 0.3.5 app and select a test server.
+2. Open `Settings` and scroll past `Runtime` and `Server properties`. Confirm a
+   `Server list` card sits below them and above `Pro mode`.
+3. Confirm the card shows `MOTD` on the left and `Minecraft server list preview`
+   on the right.
+4. Type `§6Welcome to §fMy Server` on the first line. Confirm the preview shows
+   `Welcome to` in gold and `My Server` in white, on a dark entry with `0/20` and
+   the connection bars.
+5. Press Enter and type a second line, for example `§7A quiet place`.
+6. Confirm the preview shows both lines, in order, with their colours. Confirm
+   the line counter under the field shows each line's visible character count.
+7. Put the caret at the end of the second line and click `§e`. Confirm `§e`
+   appears at the caret and the line's count does not change. The code button
+   keeps the caret position, so click at the end of the line again before
+   typing.
+8. Click `§o`, click back in the editor at the end of the line and type a word.
+   Click `§n`, click back and type another. Confirm the preview shows the italic
+   and underline. The game's bold face is approximated in the preview by extra
+   width; the button still inserts `§l`.
+9. Click `Two lines`. Confirm the editor and the preview both show the
+   ready-made two-line example.
+10. Click `Formats` and `Plain`. Confirm each example fills the editor and the
+    preview at once.
+
+## 2. Line limit warning
+
+1. Put more than 59 visible characters on the first line, for example hold a
+   letter key. Confirm a warning appears above the card's footer, names line 1
+   and gives the real count.
+2. Confirm colour codes do not push the count over the limit. A line with
+   `§6` plus 59 letters must not warn.
+3. Shorten the line. Confirm the warning disappears.
+
+## 3. Save and reload behaviour
+
+1. With the server stopped, click `Save MOTD`.
+2. Open the server folder and check `server.properties`. Confirm the `motd` key
+   contains both lines with `\n` between them, stays on one physical line, and
+   every other key and comment is unchanged.
+3. Start the server. Open the Minecraft multiplayer list. Confirm the entry
+   shows the two lines exactly like the preview.
+4. Change the MOTD in Crafthost and click `Save MOTD` while the server runs.
+   Confirm the card says the change shows after a restart.
+5. Run `/reload` in the server console. Confirm the server list does not change.
+   This is expected: `/reload` does not reread server.properties.
+6. Restart the server. Confirm the new MOTD appears.
+
+## 4. Server icon
+
+1. In `Settings`, look at the icon area on the right of the `Server list` card.
+   If the server has no icon, it shows `No server icon yet`.
+2. Click `Choose image...` and pick a wide PNG or JPEG, not square.
+3. Confirm a square 64×64 preview appears. Confirm nothing is written to the
+   server folder before `Save icon` is clicked.
+4. Click `Cancel`. Confirm the old state returns and no new file appears.
+5. Pick the image again and click `Save icon`. Confirm `server-icon.png` exists
+   in the server folder and is 64×64.
+6. Start or restart the server, then refresh the multiplayer list. Confirm the
+   icon appears.
+7. Pick a `.gif` or `.bmp` file. Confirm Crafthost refuses it with a message
+   that names PNG, JPEG and WebP, and that the existing icon stays unchanged.
+8. Click `Remove icon`. Confirm `server-icon.png` is deleted and the card shows
+   `No server icon yet`.
+9. Start or restart the server. Confirm the multiplayer list no longer shows
+   the icon.
+
+## 5. Safety rules unchanged
+
+1. Make sure no Crafthost window is open. Start the installed 0.3.5 app.
+   Confirm Windows does not show a firewall prompt for Crafthost while it
+   starts or loads the server list.
+2. Start a server. Confirm no prompt names Crafthost. A prompt for Java can
+   appear only after the app's own firewall explanation and Start click.
+3. Open the MOTD editor and icon picker. Confirm no window is forced on top and
+   the mouse and keyboard stay free.
+4. Confirm every screenshot taken during this test is of Crafthost's own window.
+
+## 6. Update feed
+
+1. Open `https://crafthost-ra09ml.freebuff.site/updates.json`.
+2. Confirm `version` is `0.3.5`, `mandatory` is `false`, and the Windows and
+   Linux sizes and SHA-256 values match the four release assets.
+3. Open the site download page. Confirm it offers 0.3.5 for Windows, `.deb`,
+   `.rpm` and the AppImage.

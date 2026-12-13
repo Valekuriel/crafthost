@@ -79,6 +79,12 @@ impl IconCache {
 }
 
 impl IconCache {
+    /// Drop a cached local file after it changed or was removed. The next
+    /// `local_texture` reads the new bytes instead of showing the old icon.
+    pub fn forget_local(&mut self, path: &std::path::Path) {
+        self.entries.remove(&format!("file:{}", path.display()));
+    }
+
     /// Loads an icon that ships with an installed client. The file is local
     /// and small, so it is decoded once on the UI thread and cached like a
     /// remote icon. Unsupported formats show no icon rather than a guess.

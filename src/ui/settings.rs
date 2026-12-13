@@ -979,38 +979,19 @@ impl App {
                         });
 
                         let mut port = props.port();
-                        let motd_label = ui
-                            .horizontal(|ui| {
-                                ui.label(RichText::new("Port").size(12.0).color(theme::muted()));
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut port)
-                                            .range(1024..=65535)
-                                            .speed(1.0),
-                                    )
-                                    .changed()
-                                {
-                                    props.set("server-port", port.to_string());
-                                }
-                                ui.add_space(12.0);
-                                ui.label(RichText::new("MOTD").size(12.0).color(theme::muted()))
-                                    .id
-                            })
-                            .inner;
-
-                        ui.add_space(2.0);
-                        let mut motd = props.get_or("motd", "A Minecraft server");
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut motd)
-                                    .hint_text("Message of the day")
-                                    .desired_width(f32::INFINITY),
-                            )
-                            .labelled_by(motd_label)
-                            .changed()
-                        {
-                            props.set("motd", motd);
-                        }
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Port").size(12.0).color(theme::muted()));
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut port)
+                                        .range(1024..=65535)
+                                        .speed(1.0),
+                                )
+                                .changed()
+                            {
+                                props.set("server-port", port.to_string());
+                            }
+                        });
 
                         ui.add_space(4.0);
                         // Only write when the user picks a value: drawing the combo must
@@ -1190,6 +1171,10 @@ impl App {
                         );
                     });
                 });
+                ui.add_space(10.0);
+                // MOTD and icon are stored in the server folder, not in the app
+                // config. The card writes only when its own Save buttons click.
+                self.server_identity_card(ui, id, &stored.dir, &mut props);
                 ui.add_space(10.0);
                 egui::Frame::new()
                     .fill(theme::panel())
