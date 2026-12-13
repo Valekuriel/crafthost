@@ -1,3 +1,5 @@
+#![cfg(windows)]
+
 //! Headless check for the three PATH repair states.
 //!
 //! Run with a release executable:
