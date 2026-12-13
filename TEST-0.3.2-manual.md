@@ -1,4 +1,4 @@
-# Crafthost 0.3.2 manual test
+# Crafthost 0.3.3 manual test
 
 These checks need a real window or an interactive console. The coding agent did
 not run them, because the user was using the computer. Run them when the desktop
@@ -23,7 +23,7 @@ lists `create`, `cli`, `tui`, `gui`, `open`, `--world`, `--pro-mode` and
 3. Run `crafthost cli`. Confirm the terminal interface opens, then press `q`.
 4. Run `crafthost tui`. Confirm it opens the same interface, then press `q`.
 5. Run `crafthost gui`. Confirm the desktop window opens with the title
-   `Crafthost 0.3.2`.
+   `Crafthost 0.3.3`.
 6. Run `crafthost open`. Confirm the desktop window opens again.
 7. Run `crafthost nonsense`. Confirm the error says
    `unknown command: nonsense` and the hint says `Run crafthost --help`.
@@ -34,15 +34,15 @@ Use a test name and a new folder. This downloads a server JAR and needs the
 internet. Do not overwrite an existing server folder.
 
 1. In a new Command Prompt, run:
-   `crafthost create --name "Manual 0.3.2" --software paper --version latest --dir "%USERPROFILE%\Documents\Crafthost manual 0.3.2" --accept-eula`
+   `crafthost create --name "Manual 0.3.3" --software paper --version latest --dir "%USERPROFILE%\Documents\Crafthost manual 0.3.3" --accept-eula`
 2. Confirm the output names the folder, port, memory, Java version and these two
    next commands:
    - `crafthost list`
-   - `crafthost start "Manual 0.3.2"`
+   - `crafthost start "Manual 0.3.3"`
 3. Confirm that `eula.txt` in the new folder contains `eula=true`.
-4. Confirm that `crafthost list` shows `Manual 0.3.2` with state `Offline`.
-5. Run `crafthost start "Manual 0.3.2"`. Confirm it reaches `is online`, then run
-   `crafthost stop "Manual 0.3.2"`.
+4. Confirm that `crafthost list` shows `Manual 0.3.3` with state `Offline`.
+5. Run `crafthost start "Manual 0.3.3"`. Confirm it reaches `is online`, then run
+   `crafthost stop "Manual 0.3.3"`.
 6. Delete the test server in the desktop app when done. Keep the real servers.
 
 ## 4. Create guided defaults
@@ -100,14 +100,14 @@ not part of the headless number.
 
 These were not completed because the desktop was in use.
 
-1. Start the installed 0.3.2 app from the Start menu. Confirm the window title
-   says `Crafthost 0.3.2`.
-2. Open Settings or About. Confirm What's New shows the 0.3.2 notes: create,
-   aliases, help and the terminal speed fix.
+1. Start the installed 0.3.3 app from the Start menu. Confirm the window title
+   says `Crafthost 0.3.3`.
+2. Open Settings or About. Confirm What's New shows the 0.3.3 notes: the PATH
+   check fix and the clearer failure message.
 3. Click `Open CLI`. Confirm a PowerShell window opens and runs `crafthost tui`.
    Press `q`; confirm the desktop app stays alive.
 4. In a fresh Command Prompt, run `crafthost --version`. Confirm it prints
-   `Crafthost 0.3.2`.
+   `Crafthost 0.3.3`.
 5. Run `crafthost list`. Confirm the real servers appear, including
    `My Minecraft server`.
 6. Run `crafthost tui` in a fresh PowerShell. Confirm it opens and `q` returns to
@@ -119,7 +119,25 @@ These were not completed because the desktop was in use.
 ## 8. Update feed
 
 1. Open `https://crafthost-ra09ml.freebuff.site/updates.json`.
-2. Confirm `version` is `0.3.2`, `mandatory` is `false`, and the Windows and
+2. Confirm `version` is `0.3.3`, `mandatory` is `true`, and the Windows and
    Linux sizes and SHA-256 values match the four release assets.
-3. Open the site download page. Confirm it offers 0.3.2 for Windows, `.deb`,
+3. Open the site download page. Confirm it offers 0.3.3 for Windows, `.deb`,
    `.rpm` and the AppImage.
+
+## 9. Fix PATH in the real window (0.3.3)
+
+This is the only check that still needs a real window. Do not run it while the
+user is playing.
+
+1. Start the installed 0.3.3 app and open App Settings.
+2. Find the `Command line` card. Click `Check again`.
+3. Confirm the green line says:
+   `On PATH. The check passed: Crafthost 0.3.3 answered through a new shell.`
+4. Click `Fix PATH` if the card is not green. Confirm the repair finishes with
+   the same green line, without the old `answered ""` error.
+5. If it fails, confirm the error names all three facts:
+   - the command `cmd.exe /D /C "crafthost --version"`
+   - what came back, or the word `nothing`
+   - the exit code
+6. Open a new PowerShell and run `crafthost --version`. Confirm it prints
+   `Crafthost 0.3.3`.

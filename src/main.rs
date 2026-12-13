@@ -22,7 +22,10 @@ fn main() {
     if args.first().and_then(|arg| arg.to_str()) == Some("--version")
         || args.first().and_then(|arg| arg.to_str()) == Some("-V")
     {
-        println!("{}", crafthost::version::version_line());
+        use std::io::Write;
+        let mut stdout = std::io::stdout();
+        let _ = writeln!(stdout, "{}", crafthost::version::version_line());
+        let _ = stdout.flush();
         #[cfg(windows)]
         restore_console_cp(console_cp);
         return;
@@ -90,13 +93,22 @@ fn main() {
 /// prints there. A double click has no arguments and never reaches this path.
 #[cfg(windows)]
 fn attach_parent_console() -> Option<u32> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK, FILE_TYPE_PIPE};
     use windows_sys::Win32::System::Console::{
         AttachConsole, GetConsoleMode, GetConsoleOutputCP, GetConsoleWindow, GetStdHandle,
         SetConsoleMode, SetConsoleOutputCP, ATTACH_PARENT_PROCESS,
-        ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_OUTPUT_HANDLE,
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
     };
 
     unsafe {
+        // A redirected handle already has its destination. Attaching to a
+        // shell's hidden console here would replace the pipe or file with the
+        // console, and the caller would read nothing.
+        let redirected = |handle| matches!(GetFileType(handle), FILE_TYPE_PIPE | FILE_TYPE_DISK);
+        if redirected(GetStdHandle(STD_OUTPUT_HANDLE)) || redirected(GetStdHandle(STD_ERROR_HANDLE))
+        {
+            return None;
+        }
         if GetConsoleWindow().is_null() && AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
             return None;
         }

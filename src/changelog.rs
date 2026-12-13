@@ -14,11 +14,9 @@ pub struct ReleaseNote {
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     version: env!("CARGO_PKG_VERSION"),
     items: &[
-        "crafthost create makes a server from flags, or asks the same questions as the Server Assistant with a default in brackets for every answer.",
-        "Create reuses the Assistant rules for the first free port, recommended memory, name and folder checks and the Java version. It can import a world, enable Pro Mode and accept the EULA.",
-        "crafthost with no arguments now prints the short help. crafthost cli is an alias for the terminal interface, gui opens the desktop app, and --help lists every command and alias.",
-        "The terminal interface reacts to arrow keys at once and repaints only the rows that changed. Ports, logs and backups load on a background thread instead of in the draw path.",
-        "This is a normal update, not a mandatory one.",
+        "Fix PATH now proves the command again. The windowed program no longer attaches a shell console over redirected output, so the version check reads the real answer.",
+        "When the check fails, it names the exact command, what came back or that nothing came back, and the exit code.",
+        "This is a mandatory update. It fixes the PATH repair check.",
     ],
 }];
 
@@ -51,18 +49,14 @@ mod tests {
     }
 
     #[test]
-    fn the_release_list_names_create_the_aliases_and_the_tui_speed_fix() {
+    fn the_release_list_names_the_path_check_fix() {
         let note = notes_for(VERSION).expect("notes for the running version");
+        assert!(note.items.iter().any(|item| item.contains("Fix PATH")));
+        assert!(note.items.iter().any(|item| item.contains("exact command")));
+        assert!(note.items.iter().any(|item| item.contains("exit code")));
         assert!(note
             .items
             .iter()
-            .any(|item| item.contains("crafthost create")));
-        assert!(note.items.iter().any(|item| item.contains("crafthost cli")));
-        assert!(note.items.iter().any(|item| item.contains("arrow keys")));
-        assert!(note.items.iter().any(|item| item.contains("normal update")));
-        assert!(!note
-            .items
-            .iter()
-            .any(|item| item.to_lowercase().contains("mandatory update")));
+            .any(|item| item.contains("mandatory update")));
     }
 }

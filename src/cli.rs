@@ -1814,52 +1814,85 @@ pub fn child_path_with(folder: &Path) -> String {
     }
 }
 
-/// Prove the entry works: read the registry, then run `crafthost --version`
-/// through cmd with the app folder first on PATH.
+/// The exact command used by the PATH check. It goes through a real shell, so
+/// a pass proves that a new terminal can find `crafthost` on PATH.
 #[cfg(windows)]
-pub fn verify_cli_path() -> Result<String, String> {
+pub const VERIFY_COMMAND: &str = "cmd.exe /D /C \"crafthost --version\"";
+
+/// Prove the entry works with an explicit executable and stored PATH value.
+/// The production caller reads the real registry; tests use a scratch value so
+/// they never change the user's PATH.
+#[cfg(windows)]
+pub fn verify_cli_path_at(exe: &Path, stored: &str) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let exe = ensure_installed_exe()?;
     let folder = exe
         .parent()
         .ok_or_else(|| "could not find the program folder.".to_string())?;
-    let stored = read_user_path().map_err(failure_text)?;
-    if !normalized_path_entries(&stored)
+    if !normalized_path_entries(stored)
         .iter()
         .any(|entry| path_equal(entry, &folder.to_string_lossy()))
     {
         return Err(format!(
-            "The Windows user PATH does not contain {}.",
-            folder.display()
+            "The Windows user PATH does not contain {}, so {} was not run.",
+            folder.display(),
+            VERIFY_COMMAND
         ));
     }
     if !exe.is_file() {
-        return Err(format!("{} is missing.", exe.display()));
+        return Err(format!(
+            "{} is missing, so {} was not run.",
+            exe.display(),
+            VERIFY_COMMAND
+        ));
     }
     let output = std::process::Command::new("cmd.exe")
         .args(["/D", "/C", "crafthost --version"])
         .env("PATH", child_path_with(folder))
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|error| format!("could not start a test shell: {error}"))?;
+        .map_err(|error| format!("could not start {VERIFY_COMMAND}: {error}"))?;
+    let code = output
+        .status
+        .code()
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let stdout = visible_output(&output.stdout);
+    let stderr = visible_output(&output.stderr);
     if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if detail.is_empty() {
-            "the test shell could not run crafthost --version.".to_string()
-        } else {
-            format!("the test shell could not run crafthost --version: {detail}")
-        });
-    }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let expected = crate::version::VERSION;
-    if !text.contains(expected) {
         return Err(format!(
-            "the test shell answered {text:?} instead of Crafthost {expected}."
+            "The test command {VERIFY_COMMAND} exited with code {code}. stdout: {stdout}. stderr: {stderr}."
         ));
     }
-    Ok(text)
+    let text = String::from_utf8_lossy(&output.stdout);
+    let expected = crate::version::version_line();
+    let Some(answered) = text.lines().map(str::trim).find(|line| *line == expected) else {
+        return Err(format!(
+            "The test command {VERIFY_COMMAND} exited with code {code} but printed {stdout} instead of {expected}. stderr: {stderr}."
+        ));
+    };
+    Ok(answered.to_string())
+}
+
+#[cfg(windows)]
+fn visible_output(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim();
+    if text.is_empty() {
+        "nothing".to_string()
+    } else {
+        format!("{text:?}")
+    }
+}
+
+/// Prove the entry works: read the registry, then run `crafthost --version`
+/// through cmd with the app folder first on PATH.
+#[cfg(windows)]
+pub fn verify_cli_path() -> Result<String, String> {
+    let exe = ensure_installed_exe()?;
+    let stored = read_user_path().map_err(failure_text)?;
+    verify_cli_path_at(&exe, &stored)
 }
 
 /// First-start and post-update repair. It runs on every desktop start: it
