@@ -327,8 +327,16 @@ fn main() {
         return;
     }
     let out = std::env::var("CRAFTHOST_PRO_ARGS").unwrap();
-    let mut file = std::fs::File::create(out).unwrap();
-    for arg in args { writeln!(file, "{arg}").unwrap(); }
+    // Write the complete list to a temporary file, then rename it into place.
+    // The test waits for the final name, so it can never read a half-written
+    // file on a slow or loaded machine.
+    let temp = format!("{out}.tmp");
+    {
+        let mut file = std::fs::File::create(&temp).unwrap();
+        for arg in args { writeln!(file, "{arg}").unwrap(); }
+        file.sync_all().unwrap();
+    }
+    std::fs::rename(&temp, out).unwrap();
 }
 "#,
     )
