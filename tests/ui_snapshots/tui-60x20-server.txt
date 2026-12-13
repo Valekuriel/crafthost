@@ -1,0 +1,20 @@
+CRAFTHOST  terminal
+------------------------------------------------------------
+My Minecraft server
+State Offline              Port ...
+Software Vanilla
+Folder servers\My Minecraft server
+
+> Start server
+  Live logs
+  Backup now
+  Backups
+  Open desktop
+  Back
+
+
+
+
+
+------------------------------------------------------------
+[Up/Down] select   [Enter] run   [Esc] back   [q] quit

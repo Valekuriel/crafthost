@@ -1,0 +1,30 @@
+CRAFTHOST  terminal
+--------------------------------------------------------------
+Servers
+> My Minecraft server            Offline
+
+  Open desktop
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+--------------------------------------------------------------
+[Up/Down] select   [Enter] open   [q] quit

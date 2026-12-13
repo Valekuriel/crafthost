@@ -147,3 +147,24 @@ simulate an update, close the app and change that value. The file is
    `Version 0.3.5` and `Publisher: Valekuriel`, and nothing else.
 9. Confirm Crafthost stays behind other apps unless you click it. Confirm no
    Windows Firewall prompt appears when the app starts.
+
+## 9. Terminal interface at small sizes
+
+1. Open Windows PowerShell. Run `crafthost tui`.
+2. Resize the window to about 80 columns by 9 rows. Confirm the screen shows
+   only `Window too small. Need at least 60x15.` and no list, footer or other
+   text. Nothing may overlap.
+3. Press `q`. Confirm the PowerShell prompt is alone on a clean line. There
+   must be no `CRAFTHOST terminal`, no key hints and no frame left above it.
+4. Make the window at least 60 columns wide and 15 rows tall, for example
+   80x24. Confirm the header, the server list and `Open desktop`. The key
+   hints must be on the last row, not after the list.
+5. Resize the window while the list is open. Confirm the key hints move to the
+   new last row and no frame row is drawn below or beside it.
+6. Select the server and press `Enter`. Confirm the open-server view uses the
+   last row for its hints. Move down to `Back` and confirm the selected row
+   stays visible on a short window.
+7. Open `Live logs` and `Backups`. Confirm each screen keeps its hints on the
+   last row. Press `q`.
+8. Confirm the PowerShell prompt is again alone and clean, with nothing of the
+   terminal interface above it.
