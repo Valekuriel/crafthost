@@ -29,7 +29,8 @@ pub use crate::version::VERSION as CURRENT_VERSION;
 /// This cap keeps a malicious or broken manifest from filling the disk.
 pub const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024;
-const HTTP_TIMEOUT: Duration = Duration::from_secs(6);
+pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(6);
+pub(crate) const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 use crate::version::UPDATER_USER_AGENT as USER_AGENT;
 const HELPER_FLAG: &str = "--crafthost-apply-update";
 const UPDATED_FLAG: &str = "--crafthost-updated";
@@ -259,7 +260,7 @@ pub fn check(manifest_url: &str) -> Result<UpdateCheck, String> {
     }
     let mut response = ureq::get(manifest_url.trim())
         .config()
-        .timeout_connect(Some(Duration::from_secs(4)))
+        .timeout_connect(Some(HTTP_CONNECT_TIMEOUT))
         .timeout_recv_response(Some(HTTP_TIMEOUT))
         .timeout_global(Some(HTTP_TIMEOUT))
         .build()

@@ -10,6 +10,7 @@ pub mod dashboard;
 pub mod feedback;
 pub mod files;
 pub mod firewall;
+pub mod heartbeat;
 pub mod icons;
 pub mod installed;
 pub mod java_cleanup;

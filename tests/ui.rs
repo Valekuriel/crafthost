@@ -18909,7 +18909,7 @@ fn startup_config(last_version: &str) -> AppConfig {
 /// disabled, so no test reaches the network.
 fn startup_app(ctx: &egui::Context, cfg: AppConfig) -> App {
     cfg.save();
-    let mut app = App::new(ctx);
+    let mut app = App::new_without_heartbeat(ctx);
     app.update.auto_check_pending = false;
     app.java_auto_download = false;
     app.versions_attempted = true;
@@ -19225,7 +19225,7 @@ fn real_startup_records_the_version_once() {
         ..Default::default()
     };
     cfg.save();
-    let first = App::new(&ctx);
+    let first = App::new_without_heartbeat(&ctx);
     assert_eq!(first.cfg.last_version, crafthost::version::VERSION);
     assert!(
         first.startup.whats_new_open,
@@ -19233,7 +19233,7 @@ fn real_startup_records_the_version_once() {
     );
     drop(first);
 
-    let second = App::new(&ctx);
+    let second = App::new_without_heartbeat(&ctx);
     assert_eq!(second.cfg.last_version, crafthost::version::VERSION);
     assert!(
         !second.startup.whats_new_open,
@@ -19242,7 +19242,7 @@ fn real_startup_records_the_version_once() {
     drop(second);
 
     fs::remove_file(config_path()).expect("remove the scratch config");
-    let fresh = App::new(&ctx);
+    let fresh = App::new_without_heartbeat(&ctx);
     assert_eq!(fresh.cfg.last_version, crafthost::version::VERSION);
     assert!(
         !fresh.startup.whats_new_open,
@@ -19274,6 +19274,17 @@ fn crafthost_settings_is_available_without_creating_a_server() {
     harness.get_by_label("Updates");
     harness.get_by_label("Check for updates");
     snapshot(&mut harness, "31-crafthost-settings");
+
+    // The anonymous-usage switch is on by default and saves the off state.
+    assert!(harness.state().cfg.share_anonymous_usage.0);
+    harness
+        .get_by_label("Share anonymous usage (instance count)")
+        .click();
+    harness.run_steps(2);
+    assert!(!harness.state().cfg.share_anonymous_usage.0);
+    let stored: AppConfig =
+        serde_json::from_str(&fs::read_to_string(config_path()).unwrap()).unwrap();
+    assert!(!stored.share_anonymous_usage.0);
 }
 
 #[test]

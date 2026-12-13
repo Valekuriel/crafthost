@@ -246,6 +246,19 @@ impl ServerConfig {
     }
 }
 
+/// On/off switch for the anonymous instance heartbeat. It defaults to on,
+/// including for configs written before the field existed. The JSON value is a
+/// plain bool, not an object.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct AnonymousUsage(pub bool);
+
+impl Default for AnonymousUsage {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct AppConfig {
@@ -270,6 +283,9 @@ pub struct AppConfig {
     /// never shipped. It is stored only in this local config file and is sent
     /// only to the CurseForge API.
     pub curseforge_api_key: String,
+    /// Share a random install ID, the version and the OS for the live instance
+    /// count. On by default; no server names, folders or player data are sent.
+    pub share_anonymous_usage: AnonymousUsage,
     /// The version the app last ran. Written once per version at startup, so a
     /// first start after an update can show the new release notes once. Empty
     /// on a fresh install, which has no previous version.

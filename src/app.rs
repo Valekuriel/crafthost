@@ -1480,6 +1480,9 @@ pub struct App {
     /// the wall clock; fake-clock tests set `schedule_clock_fixed`.
     pub schedule_now: i64,
     pub schedule_clock_fixed: bool,
+    /// Anonymous instance heartbeat. Only `App::new` starts its worker; the CLI,
+    /// the terminal UI and headless tests keep the idle controller.
+    pub heartbeat: crate::heartbeat::Heartbeat,
     theme_applied: bool,
 }
 
@@ -1544,7 +1547,22 @@ fn normalized_runtime_edit(stored: &ServerConfig, mut edited: ServerConfig) -> S
 }
 
 impl App {
+    /// The desktop constructor. The heartbeat worker only waits and sends off
+    /// the UI thread, and its first request is due a few seconds later, so the
+    /// window paints first.
     pub fn new(ctx: &egui::Context) -> Self {
+        let mut app = Self::construct(ctx);
+        app.heartbeat = crate::heartbeat::Heartbeat::start(app.cfg.share_anonymous_usage.0);
+        app
+    }
+
+    /// The same app without the heartbeat worker. Headless tests use this so a
+    /// test run never sends an instance heartbeat to the real site.
+    pub fn new_without_heartbeat(ctx: &egui::Context) -> Self {
+        Self::construct(ctx)
+    }
+
+    fn construct(ctx: &egui::Context) -> Self {
         update::cleanup_stale();
         let mut app = Self::with_config(ctx, AppConfig::load());
         let updated = update::updated_notice();
@@ -1722,6 +1740,7 @@ impl App {
             now: 0.0,
             schedule_now: now,
             schedule_clock_fixed: false,
+            heartbeat: crate::heartbeat::Heartbeat::idle(),
             theme_applied: false,
         };
 
@@ -1933,6 +1952,17 @@ impl App {
             self.cfg.last_version = crate::version::VERSION.to_string();
             self.cfg.save();
         }
+    }
+
+    /// Applies the anonymous-usage switch at once: the config stores it, and
+    /// the worker stops or resumes before its next tick.
+    pub fn set_anonymous_usage(&mut self, enabled: bool) {
+        if self.cfg.share_anonymous_usage.0 == enabled {
+            return;
+        }
+        self.cfg.share_anonymous_usage = crate::model::AnonymousUsage(enabled);
+        self.cfg.save();
+        self.heartbeat.set_enabled(enabled);
     }
 
     /// Arms the two startup windows for the running version. A stored value

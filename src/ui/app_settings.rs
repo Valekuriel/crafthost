@@ -63,6 +63,8 @@ impl App {
                         ui.add_space(8.0);
                         self.feedback_card(ui);
                         ui.add_space(8.0);
+                        self.anonymous_usage_card(ui);
+                        ui.add_space(8.0);
                         about_card(ui);
                         ui.add_space(8.0);
                         self.java_cleanup_card(ui);
@@ -123,6 +125,36 @@ impl App {
             theme::set_scheme(chosen);
             theme::install(ui.ctx());
             ui.ctx().request_repaint();
+        }
+    }
+
+    /// Anonymous instance count. The note names every field the request
+    /// carries, so the switch is not a mystery. Off means no worker request at
+    /// all, not a request with an empty body.
+    fn anonymous_usage_card(&mut self, ui: &mut egui::Ui) {
+        let mut enabled = self.cfg.share_anonymous_usage.0;
+        let mut changed = false;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            card_header(
+                ui,
+                "Anonymous usage",
+                "Live instance count on the website",
+                |_| {},
+            );
+            changed = ui
+                .checkbox(&mut enabled, "Share anonymous usage (instance count)")
+                .changed();
+            ui.label(
+                RichText::new(
+                    "On by default. Crafthost sends only a random install ID, its version and the operating system. The count is used on the website. No server names, folders, player names or other machine details are sent.",
+                )
+                .size(10.5)
+                .color(theme::muted()),
+            );
+        });
+        if changed {
+            self.set_anonymous_usage(enabled);
         }
     }
 
