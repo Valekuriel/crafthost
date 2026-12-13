@@ -1244,6 +1244,7 @@ pub fn display_available() -> bool {
 pub const INSTALLED_EXE_NAME: &str = "crafthost.exe";
 /// Windows accepts a much larger environment value. This only refuses a value
 /// close to the registry's own limit instead of cutting it silently.
+#[cfg(windows)]
 const MAX_USER_PATH_CHARS: usize = 30_000;
 
 /// The last startup PATH failure. A desktop launch cannot print to a terminal,
@@ -1254,12 +1255,14 @@ pub fn last_path_error() -> Option<String> {
     LAST_PATH_ERROR.lock().ok().and_then(|guard| guard.clone())
 }
 
+#[cfg(windows)]
 fn remember_path_error(error: Option<String>) {
     if let Ok(mut guard) = LAST_PATH_ERROR.lock() {
         *guard = error;
     }
 }
 
+#[cfg(windows)]
 fn failure_text(failure: Failure) -> String {
     match failure.hint {
         Some(hint) => format!("{} {hint}", failure.message),
@@ -1359,6 +1362,7 @@ pub fn ensure_installed_exe() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|error| format!("could not find the program file: {error}"))
 }
 
+#[cfg(windows)]
 fn same_file_bytes(left: &Path, right: &Path) -> bool {
     let (Ok(left_meta), Ok(right_meta)) = (fs::metadata(left), fs::metadata(right)) else {
         return false;
