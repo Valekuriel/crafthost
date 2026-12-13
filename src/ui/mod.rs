@@ -3,6 +3,7 @@ mod common;
 pub mod app_settings;
 pub mod backups;
 pub mod console;
+pub mod dashboard;
 pub mod dialogs;
 pub mod feedback;
 pub mod files;

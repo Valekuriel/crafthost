@@ -1,0 +1,153 @@
+//! The Dashboard tab: one row for every server, with current CPU, RAM and disk
+//! and the peaks since the app started. It is an overview, not the live console.
+
+use egui::{RichText, Stroke};
+
+use crate::app::App;
+use crate::dashboard::{dashboard_row, DashboardRow};
+use crate::theme;
+
+impl App {
+    pub fn dashboard_tab(&mut self, ui: &mut egui::Ui, _id: &str) {
+        self.dashboard.poll();
+        let mut rows: Vec<(String, DashboardRow, String)> = Vec::new();
+        for server in &self.cfg.servers {
+            let status = self.status_of(&server.id);
+            let running = status.is_active();
+            let view = self.dashboard.view(&server.id, running);
+            let peaks = self
+                .dashboard_peaks
+                .get(&server.id)
+                .cloned()
+                .unwrap_or_default();
+            rows.push((
+                server.name.clone(),
+                dashboard_row(status.label(), running, &view, server.memory_max_mb, &peaks),
+                server.dir.to_string_lossy().to_string(),
+            ));
+        }
+
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Dashboard").size(15.0).strong());
+                theme::chip(ui, "All servers", theme::muted());
+                theme::chip(ui, "1 s", theme::muted());
+            });
+            ui.label(
+                RichText::new(
+                    "CPU and RAM update every second. Folder size updates every 30 seconds. \
+                     Peaks last until the app closes.",
+                )
+                .size(10.5)
+                .color(theme::muted()),
+            );
+            ui.add_space(8.0);
+
+            if rows.is_empty() {
+                ui.label(
+                    RichText::new("No servers yet. Create one to see it here.")
+                        .size(12.0)
+                        .color(theme::muted()),
+                );
+                return;
+            }
+
+            ui.columns(4, |columns| {
+                header(&mut columns[0], "SERVER");
+                header(&mut columns[1], "CPU");
+                header(&mut columns[2], "RAM");
+                header(&mut columns[3], "DISK");
+            });
+            ui.add_space(2.0);
+
+            for (name, row, dir) in rows {
+                egui::Frame::new()
+                    .fill(egui::Color32::TRANSPARENT)
+                    .inner_margin(egui::Margin::symmetric(0, 7))
+                    .show(ui, |ui| {
+                        let rect = ui.max_rect();
+                        ui.painter().hline(
+                            rect.x_range(),
+                            rect.bottom() - 0.5,
+                            Stroke::new(1.0_f32, theme::line()),
+                        );
+                        ui.columns(4, |columns| {
+                            columns[0].label(
+                                RichText::new(&name)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(theme::text_strong()),
+                            );
+                            columns[0].label(RichText::new(&row.status).size(9.5).color(
+                                if row.running {
+                                    theme::accent()
+                                } else {
+                                    theme::muted()
+                                },
+                            ));
+                            columns[1].label(
+                                RichText::new(&row.cpu)
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(theme::text()),
+                            );
+                            peak(&mut columns[1], &row.cpu_peak);
+                            columns[2].label(
+                                RichText::new(&row.ram)
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(theme::text()),
+                            );
+                            peak(&mut columns[2], &row.ram_peak);
+                            columns[3].label(
+                                RichText::new(&row.disk)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(theme::text()),
+                            );
+                        });
+                        ui.response().on_hover_text(format!(
+                            "{dir}\nMemory limit is shown as a percent of the server's own limit."
+                        ));
+                    });
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "A stopped server shows dashes for CPU and RAM. Its folder size stays visible.",
+                )
+                .size(10.0)
+                .color(theme::muted()),
+            );
+        });
+        ui.ctx()
+            .request_repaint_after(crate::dashboard::SAMPLE_INTERVAL);
+    }
+}
+
+fn header(ui: &mut egui::Ui, label: &str) {
+    ui.label(
+        RichText::new(label)
+            .size(9.0)
+            .strong()
+            .color(theme::muted()),
+    );
+}
+
+fn peak(ui: &mut egui::Ui, text: &str) {
+    let empty = text == "-";
+    ui.label(
+        RichText::new(if empty {
+            text.to_string()
+        } else {
+            format!("peak {text}")
+        })
+        .size(9.5)
+        .color(if empty {
+            theme::muted()
+        } else {
+            theme::accent()
+        }),
+    );
+}

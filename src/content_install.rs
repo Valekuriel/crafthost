@@ -362,6 +362,33 @@ pub struct ResourcePackWrite {
     pub require: bool,
 }
 
+/// True for a link that only reaches this computer. A pack URL like this is
+/// useful only for a client on this machine, so it is accepted only after the
+/// owner chose local-only sharing.
+pub fn is_loopback_url(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return false;
+    }
+    let Some((_, after)) = value.trim().split_once("://") else {
+        return false;
+    };
+    let authority = after.split(['/', '?', '#']).next().unwrap_or("").trim();
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    let host = if let Some(inside) = host_port.strip_prefix('[') {
+        inside.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "::1" | "localhost"
+    )
+}
+
 /// Accepts only an absolute HTTP(S) URL with a host that is not loopback.
 /// Returns the trimmed URL so the caller writes exactly what was validated.
 pub fn validate_public_url(value: &str) -> Result<String, String> {
@@ -624,6 +651,24 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn a_loopback_pack_link_is_recognised_and_stays_out_of_the_public_check() {
+        for url in [
+            "http://127.0.0.1:8080/packs/a/required.zip",
+            "http://localhost:1234/packs/a/required.zip",
+            "http://[::1]:9/packs/a/required.zip",
+        ] {
+            assert!(is_loopback_url(url), "{url} must be seen as local");
+            assert!(
+                validate_public_url(url).is_err(),
+                "{url} must not pass the public-URL check"
+            );
+        }
+        assert!(!is_loopback_url("http://192.168.1.5:8080/x"));
+        assert!(!is_loopback_url("http://example.com/127.0.0.1"));
+        assert!(!is_loopback_url("ftp://127.0.0.1/x"));
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let nanos = SystemTime::now()

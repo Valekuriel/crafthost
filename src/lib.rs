@@ -6,6 +6,7 @@ pub mod cli;
 pub mod client_provision;
 pub mod content_install;
 pub mod content_source;
+pub mod dashboard;
 pub mod feedback;
 pub mod files;
 pub mod firewall;

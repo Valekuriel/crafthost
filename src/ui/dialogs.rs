@@ -96,7 +96,8 @@ impl App {
                 ui.label(
                     RichText::new(
                         "These are the Java runtimes that really exist in Crafthost's folders. \
-                         The count in the top bar is this list, not the number of servers.",
+                         The count in the top bar is the runtime builds your servers use, \
+                         counted once; this list also shows shared download caches.",
                     )
                     .size(11.5)
                     .color(theme::muted()),

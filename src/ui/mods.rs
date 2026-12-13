@@ -41,6 +41,7 @@ enum Action {
     Toggle {
         file: InstalledFile,
         enabled: bool,
+        kind: ContentKind,
     },
     Serve(String),
     ServeSelected,
@@ -48,6 +49,7 @@ enum Action {
     ShowDataPack(String),
     SaveServe,
     CancelServe,
+    SetPackLan(bool),
     RefreshInstalled,
     RetryTags,
 }
@@ -55,6 +57,10 @@ enum Action {
 struct InstalledRow {
     title: String,
     file_name: String,
+    /// The real server-relative folder the file was read from.
+    folder: String,
+    /// The category that owns the folder. It is shown on every row.
+    kind: ContentKind,
     size: u64,
     disabled: bool,
     jar: bool,
@@ -74,6 +80,7 @@ impl App {
         let now = self.now;
         let mut cat =
             std::mem::take(&mut self.server_ui.entry(id.to_string()).or_default().catalog);
+        cat.browse.pack_lan = self.pack_lan;
         cat.browse.prepare(id, &cfg.software, &cfg.version, now);
         if !available.contains(&cat.browse.kind) {
             cat.browse.kind = available[0];
@@ -192,7 +199,11 @@ impl App {
                     self.start_content_install(id, plan);
                     cat.browse.records_loaded = false;
                 }
-                Action::Toggle { file, enabled } => {
+                Action::Toggle {
+                    file,
+                    enabled,
+                    kind,
+                } => {
                     if status.is_active() {
                         self.toast("Stop the server before changing content files.", true);
                     } else if busy {
@@ -201,11 +212,7 @@ impl App {
                             true,
                         );
                     } else {
-                        let destination = if cat.browse.kind == ContentKind::Mods {
-                            InstallDestination::Mods
-                        } else {
-                            InstallDestination::Plugins
-                        };
+                        let destination = destination_for(kind);
                         match mods::set_enabled(&cfg.dir, destination, &file, enabled) {
                             Ok(()) => self.toast(
                                 format!(
@@ -275,6 +282,25 @@ impl App {
                     });
                 }
                 Action::CancelServe => cat.browse.serve = None,
+                Action::SetPackLan(enabled) => {
+                    self.pack_lan = enabled;
+                    // Drop the old listener before the new bind, so the mode
+                    // cannot be half changed. A false value binds loopback and
+                    // cannot make Windows Firewall ask about Crafthost.
+                    self.pack_host = None;
+                    cat.browse.serve = None;
+                    match self.ensure_pack_host() {
+                        Ok(_) if enabled => self.toast(
+                            "Network sharing is on. Windows may ask for network access once.",
+                            false,
+                        ),
+                        Ok(_) => self.toast(
+                            "Network sharing is off. The pack link stays on this computer.",
+                            false,
+                        ),
+                        Err(error) => self.toast(error, true),
+                    }
+                }
                 Action::SaveServe => {
                     if let Some(serve) = cat.browse.serve.clone() {
                         match self.save_serve_pack(id, &serve) {
@@ -354,7 +380,14 @@ impl App {
             .path
             .as_ref()
             .ok_or_else(|| "Build the required pack first.".to_string())?;
-        let url = content_install::validate_public_url(&serve.url)?;
+        // A loopback link is honest for a local-only pack: the panel told the
+        // owner the link stays on this computer. A LAN or tunnel link still goes
+        // through the full public-URL check.
+        let url = match content_install::validate_public_url(&serve.url) {
+            Ok(url) => url,
+            Err(_) if content_install::is_loopback_url(&serve.url) => serve.url.trim().to_string(),
+            Err(error) => return Err(error),
+        };
         let sha1 = content_install::sha1_file(path)?;
         let mut props = Properties::load(
             &self
@@ -567,6 +600,7 @@ fn render(
                     ui,
                     browse,
                     icons,
+                    available,
                     server_version,
                     root,
                     world,
@@ -647,6 +681,7 @@ fn middle(
     ui: &mut egui::Ui,
     browse: &mut BrowseUi,
     icons: &mut IconCache,
+    available: &[ContentKind],
     server_version: &str,
     root: &Path,
     world: &str,
@@ -655,7 +690,7 @@ fn middle(
     actions: &mut Vec<Action>,
 ) -> bool {
     if browse.show_installed {
-        installed(ui, browse, root, world, status, busy, actions);
+        installed(ui, browse, root, world, status, busy, available, actions);
         return false;
     }
     let field = theme::field(
@@ -1292,6 +1327,7 @@ fn filters(ui: &mut egui::Ui, browse: &mut BrowseUi, actions: &mut Vec<Action>) 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn installed(
     ui: &mut egui::Ui,
     browse: &mut BrowseUi,
@@ -1299,11 +1335,12 @@ fn installed(
     world: &str,
     status: Status,
     busy: bool,
+    available: &[ContentKind],
     actions: &mut Vec<Action>,
 ) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Installed").size(15.0).strong());
-        theme::chip(ui, browse.kind.label(), theme::muted());
+        theme::chip(ui, "All categories", theme::muted());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if theme::ghost_button(ui, "Close").clicked() {
                 actions.push(Action::ShowInstalled(false));
@@ -1311,14 +1348,14 @@ fn installed(
         });
     });
     ui.label(
-        RichText::new(format!(
-            "Files here are read from {}. A restart keeps the real file and the saved source record.",
-            install_kind(browse.kind).folder_label(world)
-        ))
+        RichText::new(
+            "Every installed mod, plugin and pack is listed with the folder it landed in. \
+             A restart keeps the real file and the saved source record.",
+        )
         .size(10.0)
         .color(theme::muted()),
     );
-    if browse.kind == ContentKind::ResourcePacks {
+    if available.contains(&ContentKind::ResourcePacks) {
         ui.horizontal(|ui| {
             let count = browse.selected_packs.len();
             if theme::primary_button_enabled(
@@ -1337,13 +1374,10 @@ fn installed(
             );
         });
     }
-    let Some(rows) = installed_rows(root, browse.kind, world, &browse.records) else {
-        ui.label(RichText::new("This content type has no server folder.").size(11.0));
-        return;
-    };
+    let rows = installed_rows(root, available, world, &browse.records);
     if rows.is_empty() {
         ui.label(
-            RichText::new("Nothing installed for this category yet.")
+            RichText::new("Nothing installed in this server's content folders yet.")
                 .size(11.0)
                 .color(theme::muted()),
         );
@@ -1368,7 +1402,7 @@ fn installed(
                             Stroke::new(1.0_f32, theme::line()),
                         );
                         ui.horizontal(|ui| {
-                            if browse.kind == ContentKind::ResourcePacks {
+                            if row.kind == ContentKind::ResourcePacks {
                                 let mut selected = browse
                                     .selected_packs
                                     .iter()
@@ -1379,7 +1413,20 @@ fn installed(
                                 }
                             }
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(&row.title).size(12.0).strong());
+                                ui.horizontal(|ui| {
+                                    // Singular chip text keeps each row clear without
+                                    // duplicating the category buttons beside the list.
+                                    let chip = match row.kind {
+                                        ContentKind::Mods => "Mod",
+                                        ContentKind::Plugins => "Plugin",
+                                        ContentKind::DataPacks => "Data pack",
+                                        ContentKind::ResourcePacks => "Resource pack",
+                                        ContentKind::Modpacks => "Modpack",
+                                        ContentKind::Shaders => "Shader",
+                                    };
+                                    theme::chip(ui, chip, theme::muted());
+                                    ui.label(RichText::new(&row.title).size(12.0).strong());
+                                });
                                 let state = if row.disabled {
                                     "not loaded"
                                 } else {
@@ -1392,7 +1439,8 @@ fn installed(
                                     .unwrap_or_default();
                                 ui.label(
                                     RichText::new(format!(
-                                        "{} - {} - {state}{build}",
+                                        "{} - {} - {} - {state}{build}",
+                                        row.folder,
                                         row.file_name,
                                         human_bytes(row.size)
                                     ))
@@ -1405,12 +1453,12 @@ fn installed(
                                 );
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if browse.kind == ContentKind::ResourcePacks
+                                if row.kind == ContentKind::ResourcePacks
                                     && theme::ghost_button(ui, "Serve this pack").clicked()
                                 {
                                     actions.push(Action::Serve(row.file_name.clone()));
                                 }
-                                if browse.kind == ContentKind::DataPacks
+                                if row.kind == ContentKind::DataPacks
                                     && theme::ghost_button(ui, "Data pack details").clicked()
                                 {
                                     actions.push(Action::ShowDataPack(row.file_name.clone()));
@@ -1436,6 +1484,7 @@ fn installed(
                                         actions.push(Action::Toggle {
                                             file,
                                             enabled: row.disabled,
+                                            kind: row.kind,
                                         });
                                     }
                                 }
@@ -1519,6 +1568,22 @@ fn serve_panel(
                     open.require = require;
                 }
             }
+            let mut lan = browse.pack_lan;
+            if ui
+                .checkbox(&mut lan, "Let players on this network download this pack")
+                .changed()
+            {
+                actions.push(Action::SetPackLan(lan));
+            }
+            ui.label(
+                RichText::new(
+                    "Off by default: the link stays on this computer and Windows does not ask \
+                     for network access. Turning this on can make Windows show a firewall \
+                     prompt for Crafthost.",
+                )
+                .size(9.5)
+                .color(theme::muted()),
+            );
             if let Some(error) = &serve.error {
                 ui.label(RichText::new(error).size(10.0).color(theme::red()));
             }
@@ -1533,75 +1598,100 @@ fn serve_panel(
         });
 }
 
+/// Read every installable category in one pass. Each row carries the category
+/// and the real folder, so the Installed view needs no category choice and no
+/// file can hide which folder it landed in.
 fn installed_rows(
     root: &Path,
-    kind: ContentKind,
+    available: &[ContentKind],
     world: &str,
     records: &[InstallRecord],
-) -> Option<Vec<InstalledRow>> {
-    let install = install_kind(kind);
-    let folder = install.server_folder(root, world).ok()?;
+) -> Vec<InstalledRow> {
     let mut rows = Vec::new();
-    if kind == ContentKind::Plugins || kind == ContentKind::Mods {
-        let destination = if kind == ContentKind::Plugins {
-            InstallDestination::Plugins
-        } else {
-            InstallDestination::Mods
+    for kind in available
+        .iter()
+        .copied()
+        .filter(|kind| kind.server_installable())
+    {
+        let install = install_kind(kind);
+        let Ok(folder) = install.server_folder(root, world) else {
+            continue;
         };
-        let files = mods::scan(root, destination).unwrap_or_default();
-        for file in files {
-            let record = records.iter().find(|record| {
-                record.kind == install
-                    && (record.file_name.eq_ignore_ascii_case(&file.name)
-                        || record.file_name.eq_ignore_ascii_case(&file.base_name))
-            });
-            rows.push(InstalledRow {
-                title: record
-                    .map(|record| record.title.clone())
-                    .unwrap_or_else(|| file.display_name().to_string()),
-                file_name: file.name.clone(),
-                size: file.size,
-                disabled: file.disabled,
-                jar: true,
-                record: record.cloned(),
-            });
-        }
-    } else {
-        let mut files: Vec<_> = std::fs::read_dir(&folder)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|file| file.is_file()))
-            .filter_map(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let lower = name.to_ascii_lowercase();
-                if lower.ends_with(".zip") {
-                    let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-                    Some((name, size))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        files.sort_by_key(|a| a.0.to_ascii_lowercase());
-        for (name, size) in files {
-            let record = records.iter().find(|record| {
-                record.kind == install && record.file_name.eq_ignore_ascii_case(&name)
-            });
-            rows.push(InstalledRow {
-                title: record
-                    .map(|record| record.title.clone())
-                    .unwrap_or_else(|| name.clone()),
-                file_name: name,
-                size,
-                disabled: false,
-                jar: false,
-                record: record.cloned(),
-            });
+        let folder_label = folder
+            .strip_prefix(root)
+            .unwrap_or(&folder)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if kind == ContentKind::Plugins || kind == ContentKind::Mods {
+            let files = mods::scan(root, destination_for(kind)).unwrap_or_default();
+            for file in files {
+                let record = records.iter().find(|record| {
+                    record.kind == install
+                        && (record.file_name.eq_ignore_ascii_case(&file.name)
+                            || record.file_name.eq_ignore_ascii_case(&file.base_name))
+                });
+                rows.push(InstalledRow {
+                    title: record
+                        .map(|record| record.title.clone())
+                        .unwrap_or_else(|| file.display_name().to_string()),
+                    file_name: file.name.clone(),
+                    folder: folder_label.clone(),
+                    kind,
+                    size: file.size,
+                    disabled: file.disabled,
+                    jar: true,
+                    record: record.cloned(),
+                });
+            }
+        } else {
+            let mut files: Vec<(String, u64)> = std::fs::read_dir(&folder)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|file| file.is_file()))
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let lower = name.to_ascii_lowercase();
+                    if lower.ends_with(".zip") {
+                        let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+                        Some((name, size))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            files.sort_by_key(|(name, _)| name.to_ascii_lowercase());
+            for (name, size) in files {
+                let record = records.iter().find(|record| {
+                    record.kind == install && record.file_name.eq_ignore_ascii_case(&name)
+                });
+                rows.push(InstalledRow {
+                    title: record
+                        .map(|record| record.title.clone())
+                        .unwrap_or_else(|| name.clone()),
+                    file_name: name,
+                    folder: folder_label.clone(),
+                    kind,
+                    size,
+                    disabled: false,
+                    jar: false,
+                    record: record.cloned(),
+                });
+            }
         }
     }
-    Some(rows)
+    rows
+}
+
+/// The server folder for a mod or plugin. Other content kinds use their own
+/// paths and never reach this helper.
+fn destination_for(kind: ContentKind) -> InstallDestination {
+    if kind == ContentKind::Mods {
+        InstallDestination::Mods
+    } else {
+        InstallDestination::Plugins
+    }
 }
 
 fn shorten(text: &str, max_chars: usize) -> String {
@@ -1644,5 +1734,94 @@ fn loader_label_for(loader: &str) -> String {
         "this server".to_string()
     } else {
         loader.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn scratch(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "crafthost-installed-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn installed_rows_name_every_category_and_its_folder() {
+        let root = scratch("all-kinds");
+        fs::create_dir_all(root.join("mods")).unwrap();
+        fs::create_dir_all(root.join("plugins")).unwrap();
+        fs::create_dir_all(root.join("resourcepacks")).unwrap();
+        fs::create_dir_all(root.join("world/datapacks")).unwrap();
+        fs::write(root.join("mods/Alpha.jar"), b"a").unwrap();
+        fs::write(root.join("plugins/Beta.jar"), b"bb").unwrap();
+        fs::write(root.join("resourcepacks/Pack.zip"), b"ccc").unwrap();
+        fs::write(root.join("world/datapacks/Data.zip"), b"dddd").unwrap();
+
+        let kinds = [
+            ContentKind::Mods,
+            ContentKind::Plugins,
+            ContentKind::DataPacks,
+            ContentKind::ResourcePacks,
+        ];
+        let rows = installed_rows(&root, &kinds, "world", &[]);
+        assert_eq!(rows.len(), 4, "every category is listed without a choice");
+
+        let alpha = rows
+            .iter()
+            .find(|row| row.file_name == "Alpha.jar")
+            .unwrap();
+        assert_eq!(alpha.kind, ContentKind::Mods);
+        assert_eq!(alpha.folder, "mods");
+        let beta = rows.iter().find(|row| row.file_name == "Beta.jar").unwrap();
+        assert_eq!(beta.kind, ContentKind::Plugins);
+        assert_eq!(beta.folder, "plugins");
+        let pack = rows.iter().find(|row| row.file_name == "Pack.zip").unwrap();
+        assert_eq!(pack.kind, ContentKind::ResourcePacks);
+        assert_eq!(pack.folder, "resourcepacks");
+        let data = rows.iter().find(|row| row.file_name == "Data.zip").unwrap();
+        assert_eq!(data.kind, ContentKind::DataPacks);
+        assert_eq!(data.folder, "world/datapacks");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_server_category_list_shows_only_what_that_server_can_load() {
+        let root = scratch("paper-kinds");
+        fs::create_dir_all(root.join("plugins")).unwrap();
+        fs::create_dir_all(root.join("resourcepacks")).unwrap();
+        fs::create_dir_all(root.join("mods")).unwrap();
+        fs::write(root.join("mods/NotForPaper.jar"), b"x").unwrap();
+        fs::write(root.join("plugins/PaperPlugin.jar"), b"y").unwrap();
+
+        let available = ContentKind::available_for("Paper");
+        let rows = installed_rows(&root, &available, "world", &[]);
+        assert!(
+            rows.iter().any(|row| row.kind == ContentKind::Plugins),
+            "a Paper server lists its plugins"
+        );
+        assert!(
+            !rows.iter().any(|row| row.file_name == "NotForPaper.jar"),
+            "a Paper server does not offer a mods folder it cannot load"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn browsing_starts_on_the_server_own_category() {
+        assert_eq!(ContentKind::default_for("Paper"), ContentKind::Plugins);
+        assert_eq!(ContentKind::default_for("Fabric"), ContentKind::Mods);
+        assert_eq!(ContentKind::default_for("Vanilla"), ContentKind::DataPacks);
     }
 }

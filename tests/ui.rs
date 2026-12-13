@@ -354,7 +354,11 @@ fn top_bar_app(servers: Vec<ServerConfig>) -> App {
         version: Some("25".to_string()),
     }];
     app.java_runtimes = (21..=23)
-        .map(|major| runtime_entry(&format!("runtime-{major}"), major))
+        .map(|major| {
+            let mut entry = runtime_entry(&format!("runtime-{major}"), major);
+            entry.users = vec!["Server".to_string()];
+            entry
+        })
         .collect();
     app
 }
@@ -6370,8 +6374,28 @@ fn several_required_resource_packs_are_merged_and_served_with_a_real_hash() {
         "the link must be prefilled, not a placeholder"
     );
     assert!(harness
-        .query_by_label("Local network link: it works for players on the same network.")
+        .query_by_label(
+            "This computer only. Tick network sharing to let friends on your network use it."
+        )
         .is_some());
+    assert!(
+        !harness.state().pack_lan,
+        "network sharing must be off until the owner ticks it"
+    );
+    assert!(
+        harness
+            .query_by_label("Let players on this network download this pack")
+            .is_some(),
+        "the LAN choice and its firewall warning must be visible before it can be turned on"
+    );
+    assert!(
+        harness
+            .state()
+            .pack_host
+            .as_ref()
+            .is_some_and(|host| host.address().ip().is_loopback()),
+        "the default pack listener stays on loopback, so Windows does not prompt"
+    );
     snapshot_only(&mut harness, "mods_serve_required_pack");
     harness.get_by_label("Require it").click();
     harness.run_steps(2);
@@ -6380,8 +6404,9 @@ fn several_required_resource_packs_are_merged_and_served_with_a_real_hash() {
     let props = Properties::load(&dir);
     let url = props.get("resource-pack").expect("pack URL");
     assert!(
-        url.starts_with("http://") && url.ends_with("/packs/mods-serve-pack/required.zip"),
-        "the app must prefill its own reachable link: {url}"
+        url.starts_with("http://127.0.0.1:")
+            && url.ends_with("/packs/mods-serve-pack/required.zip"),
+        "a local-only pack link must stay on loopback: {url}"
     );
     assert!(!url.contains("example.com"));
     let merged = crafthost::model::data_dir().join("served-packs/mods-serve-pack/required.zip");
@@ -20936,6 +20961,126 @@ fn online_whitelist_add_without_a_profile_gets_a_plain_error() {
 }
 
 #[test]
+fn the_dashboard_shows_current_values_peaks_and_a_stopped_server() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let alpha = server_dir("dashboard-alpha");
+    let beta = server_dir("dashboard-beta");
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![
+            server_config("alpha", "Alpha", &alpha),
+            server_config("beta", "Beta", &beta),
+        ],
+    );
+    {
+        let runtime = app.runtime("alpha");
+        runtime.shared.lock().status = Status::Running;
+        runtime.cache.status = Status::Running;
+    }
+    let at = Instant::now();
+    app.dashboard = crafthost::dashboard::DashboardMonitor::fixed_for_test(vec![
+        crafthost::dashboard::DashboardReading {
+            id: "alpha".to_string(),
+            cpu_percent: Some(12.3),
+            ram_bytes: Some(1536 * 1024 * 1024),
+            disk_bytes: Some(4 * 1024 * 1024 * 1024),
+            at: Some(at),
+        },
+        crafthost::dashboard::DashboardReading {
+            id: "beta".to_string(),
+            cpu_percent: None,
+            ram_bytes: None,
+            disk_bytes: Some(1024 * 1024 * 1024),
+            at: Some(at),
+        },
+    ]);
+    app.dashboard_peaks.insert(
+        "alpha".to_string(),
+        crafthost::dashboard::ServerPeaks {
+            cpu: Some(crafthost::dashboard::Peak {
+                value: 42.5,
+                at: "12:00:05".to_string(),
+            }),
+            ram: Some(crafthost::dashboard::Peak {
+                value: 2.0 * 1024.0 * 1024.0 * 1024.0,
+                at: "12:00:06".to_string(),
+            }),
+        },
+    );
+    app.tab = Tab::Dashboard;
+
+    let mut harness = harness(app);
+    harness.run_steps(3);
+    assert!(harness
+        .query_by_label(
+            "CPU and RAM update every second. Folder size updates every 30 seconds. \
+             Peaks last until the app closes."
+        )
+        .is_some());
+    assert!(
+        harness.query_by_label("12.3%").is_some(),
+        "the running server's current CPU must be visible"
+    );
+    assert!(
+        harness.query_by_label("peak 42.5% at 12:00:05").is_some(),
+        "the CPU peak and its time must sit next to the current value"
+    );
+    assert!(
+        harness.query_by_label("1536 MB (75%)").is_some(),
+        "RAM is shown in MB and as a percent of the server's own limit"
+    );
+    assert!(harness
+        .query_by_label("peak 2048 MB (100%) at 12:00:06")
+        .is_some());
+    assert!(
+        harness.query_by_label("4096 MB (4.00 GB)").is_some(),
+        "disk is shown in MB and GB"
+    );
+    assert!(
+        harness.query_by_label("1024 MB (1.00 GB)").is_some(),
+        "a stopped server keeps a real folder size"
+    );
+    let image = snapshot_only(&mut harness, "42-dashboard");
+    assert_eq!(image.width(), WIDTH as u32);
+}
+
+#[test]
+fn one_server_never_shows_three_runtimes_for_copies_of_one_build() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("runtime-one-build");
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config("one-build", "One build", &dir)]);
+    app.java_runtimes = [
+        runtime_entry("server-folder", 25),
+        runtime_entry("shared-cache", 25),
+        runtime_entry("older-copy", 25),
+    ]
+    .into_iter()
+    .map(|mut entry| {
+        entry.info.manifest.release = "jdk-25.0.5.1+2".to_string();
+        entry.users = vec!["One build".to_string()];
+        entry
+    })
+    .collect();
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("1 runtime").is_some(),
+        "three folders for one build must show as one runtime"
+    );
+    assert!(
+        harness.query_by_label("3 runtimes").is_none(),
+        "the old count showed every folder, not the server's runtime"
+    );
+}
+
+#[test]
 fn the_runtime_count_opens_a_panel_that_deletes_only_an_unused_runtime() {
     let _guard = serial();
     let _scratch = scratch();
@@ -20976,14 +21121,23 @@ fn the_runtime_count_opens_a_panel_that_deletes_only_an_unused_runtime() {
     });
     app.java_runtimes = java_runtime::runtime_inventory(&app.cfg.servers);
     assert_eq!(app.java_runtimes.len(), 2);
+    assert_eq!(
+        java_runtime::used_runtime_count(&app.java_runtimes),
+        1,
+        "the server's own build is counted once; the unused cache is not a server runtime"
+    );
 
     let mut harness = harness(app);
     harness.run_steps(2);
     assert!(
-        harness.query_by_label("3 runtimes").is_none(),
+        harness.query_by_label("2 runtimes").is_none(),
         "a stale java_list entry must not be counted"
     );
-    harness.get_by_label("2 runtimes").click();
+    assert!(
+        harness.query_by_label("3 runtimes").is_none(),
+        "a shared cache must not make one server look like three runtimes"
+    );
+    harness.get_by_label("1 runtime").click();
     harness.run_steps(2);
 
     assert!(

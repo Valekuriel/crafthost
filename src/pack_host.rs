@@ -1,12 +1,17 @@
 //! A tiny HTTP host for merged required resource packs.
 //!
-//! Crafthost serves the finished ZIP itself. The listener is reachable on the
-//! local network address while the app is open. A playit raw-TCP tunnel can
-//! point at the same port for players outside that network.
+//! Firewall rule: this module is the only place that may bind a non-loopback
+//! address. It does so only when the owner ticks the network-sharing box in the
+//! serve panel, and the checkbox tells them Windows may ask for network access.
+//! Every other caller, every start and every test uses `127.0.0.1`.
+//!
+//! The listener serves the finished ZIP to this computer by default. When LAN
+//! sharing is explicitly turned on it is also reachable on the local network,
+//! and a playit raw-TCP tunnel can point at the same port.
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -17,18 +22,29 @@ use crate::content_install;
 
 pub struct PackHost {
     port: u16,
+    address: SocketAddr,
+    lan: bool,
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl PackHost {
-    pub fn start(root: PathBuf) -> Result<Self, String> {
-        let listener = TcpListener::bind(("0.0.0.0", 0))
+    /// Start the host. `lan` must come from an explicit owner choice; it binds
+    /// all interfaces only when true. The default and every test pass false.
+    pub fn start(root: PathBuf, lan: bool) -> Result<Self, String> {
+        // firewall: LAN opt-in only. A false value binds loopback and cannot
+        // make Windows ask for network access.
+        let bind = if lan {
+            SocketAddr::from(([0, 0, 0, 0], 0))
+        } else {
+            SocketAddr::from(([127, 0, 0, 1], 0))
+        };
+        // firewall: loopback unless the explicit LAN choice set `lan`.
+        let listener = TcpListener::bind(bind)
             .map_err(|error| format!("Could not start the resource-pack host: {error}"))?;
-        let port = listener
+        let address = listener
             .local_addr()
-            .map_err(|error| format!("Could not read the resource-pack host port: {error}"))?
-            .port();
+            .map_err(|error| format!("Could not read the resource-pack host port: {error}"))?;
         listener
             .set_nonblocking(true)
             .map_err(|error| format!("Could not prepare the resource-pack host: {error}"))?;
@@ -48,7 +64,9 @@ impl PackHost {
             }
         });
         Ok(Self {
-            port,
+            port: address.port(),
+            address,
+            lan,
             shutdown,
             thread: Some(thread),
         })
@@ -58,10 +76,23 @@ impl PackHost {
         self.port
     }
 
-    /// The URL for players on the same network. The host listens on all
-    /// interfaces, so the LAN address is the reachable one.
+    /// The real bound socket. Tests use this to prove the default is loopback.
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    pub fn lan(&self) -> bool {
+        self.lan
+    }
+
+    /// The URL for this computer. Only an explicitly LAN-enabled host uses the
+    /// machine's network address; otherwise the URL cannot leave the machine.
     pub fn local_url(&self, server_id: &str) -> String {
-        let ip = local_ipv4().unwrap_or(IpAddr::from([127, 0, 0, 1]));
+        let ip = if self.lan {
+            local_ipv4().unwrap_or(IpAddr::from([127, 0, 0, 1]))
+        } else {
+            IpAddr::from([127, 0, 0, 1])
+        };
         format!(
             "http://{ip}:{}/packs/{}/required.zip",
             self.port,
@@ -78,7 +109,7 @@ impl PackHost {
 impl Drop for PackHost {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        let _ = TcpStream::connect((IpAddr::from([127, 0, 0, 1]), self.port));
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -89,7 +120,11 @@ fn url_id(server_id: &str) -> String {
     content_install::sanitize_install_name(server_id).unwrap_or_else(|_| "server".to_string())
 }
 
+/// The machine's LAN address. Reached only after the explicit LAN opt-in; a
+/// wildcard UDP bind on its own opens no listener but can still make Windows
+/// Firewall ask, so it must never run on a default path.
 fn local_ipv4() -> Option<IpAddr> {
+    // firewall: LAN opt-in only, called from a LAN-enabled PackHost.
     let socket = UdpSocket::bind(("0.0.0.0", 0)).ok()?;
     socket.connect(("8.8.8.8", 80)).ok()?;
     let ip = socket.local_addr().ok()?.ip();
@@ -160,13 +195,17 @@ fn reply(
         .map_err(|error| format!("Could not answer the pack request: {error}"))
 }
 
+/// Why the tests below use loopback only:
+/// a bind to `0.0.0.0` makes Windows Defender Firewall show a prompt for the
+/// test executable. The tests never ask for network access; `tests/loopback.rs`
+/// fails the build when test code tries to bind a non-loopback address.
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Read;
 
     #[test]
-    fn the_http_host_serves_only_a_finished_required_pack() {
+    fn the_default_host_stays_on_loopback() {
         let root = std::env::temp_dir().join(format!(
             "crafthost-pack-host-{}-{}",
             std::process::id(),
@@ -182,15 +221,15 @@ mod tests {
             b"PK\x03\x04pack",
         )
         .unwrap();
-        let host = PackHost::start(root.clone()).unwrap();
+        let host = PackHost::start(root.clone(), false).unwrap();
+        assert!(host.address().ip().is_loopback(), "no network prompt");
+        assert!(!host.lan());
         let url = host.local_url(id);
-        let address = url
-            .trim_start_matches("http://")
-            .split('/')
-            .next()
-            .unwrap()
-            .to_string();
-        let mut stream = TcpStream::connect(address).unwrap();
+        assert!(
+            url.starts_with("http://127.0.0.1:"),
+            "the default link stays on this computer: {url}"
+        );
+        let mut stream = TcpStream::connect(host.address()).unwrap();
         stream
             .write_all(
                 format!("GET /packs/{id}/required.zip HTTP/1.1\r\nHost: test\r\n\r\n").as_bytes(),

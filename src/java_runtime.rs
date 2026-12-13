@@ -911,6 +911,24 @@ pub fn runtime_inventory(servers: &[ServerConfig]) -> Vec<RuntimeEntry> {
     entries
 }
 
+/// How many distinct runtime builds the configured servers really use. Shared
+/// download caches that no server points at are not counted, and copies of the
+/// same build in several folders count once. This is the top-bar number, so one
+/// server never looks like three runtimes.
+pub fn used_runtime_count(entries: &[RuntimeEntry]) -> usize {
+    let mut builds: HashSet<(u32, String)> = HashSet::new();
+    for entry in entries.iter().filter(|entry| !entry.users.is_empty()) {
+        let release = entry.info.manifest.release.trim();
+        let key = if release.is_empty() {
+            entry.info.root.to_string_lossy().into_owned()
+        } else {
+            release.to_string()
+        };
+        builds.insert((entry.major(), key));
+    }
+    builds.len()
+}
+
 /// The one shared download cache per major. It is a source for copies, never a
 /// launch location; Settings shows and can remove it without touching a server
 /// folder.
@@ -1360,6 +1378,53 @@ mod tests {
         assert_eq!(info.manifest.major, 25);
         assert_eq!(info.manifest.source_server.as_deref(), Some("shared cache"));
         assert!(info.java.starts_with(runtime_root(&cfg.dir)));
+    }
+
+    fn fake_entry(root: &str, major: u32, release: &str, users: &[&str]) -> RuntimeEntry {
+        RuntimeEntry {
+            info: RuntimeInfo {
+                root: PathBuf::from(root),
+                java: PathBuf::from(root).join("bin").join(exe_name()),
+                manifest: RuntimeManifest {
+                    schema: 1,
+                    major,
+                    release: release.to_string(),
+                    java_sha256: String::new(),
+                    tree_sha256: String::new(),
+                    disk_bytes: 0,
+                    origin: "test".to_string(),
+                    source_server: None,
+                    archive_sha256: None,
+                    installed_at: 0,
+                },
+            },
+            users: users.iter().map(|user| user.to_string()).collect(),
+            shared: false,
+        }
+    }
+
+    #[test]
+    fn one_server_with_three_runtime_copies_counts_its_build_once() {
+        let entries = vec![
+            fake_entry("server", 25, "jdk-25.0.5.1+2", &["My server"]),
+            fake_entry("cache", 25, "jdk-25.0.5.1+2", &[]),
+            fake_entry("copy", 25, "jdk-25.0.5.1+2", &["My server"]),
+        ];
+        assert_eq!(entries.len(), 3, "the old count was every runtime folder");
+        assert_eq!(
+            used_runtime_count(&entries),
+            1,
+            "one server uses one runtime build, even when three copies exist"
+        );
+    }
+
+    #[test]
+    fn different_builds_are_still_counted_separately() {
+        let entries = vec![
+            fake_entry("java25", 25, "jdk-25.0.1", &["Alpha"]),
+            fake_entry("java21", 21, "21.0.5", &["Beta"]),
+        ];
+        assert_eq!(used_runtime_count(&entries), 2);
     }
 
     #[test]

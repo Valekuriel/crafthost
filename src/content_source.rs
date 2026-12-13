@@ -91,6 +91,17 @@ impl ContentKind {
         }
     }
 
+    /// The one category browsing starts on for this server. Plugin servers
+    /// open Plugins, mod loaders open Mods and Vanilla opens Data Packs. This
+    /// is a default, never a question.
+    pub fn default_for(software: &str) -> Self {
+        match software.trim().to_ascii_lowercase().as_str() {
+            "paper" | "spigot" | "bukkit" | "purpur" | "pufferfish" | "leaf" => Self::Plugins,
+            "fabric" | "forge" | "neoforge" | "quilt" => Self::Mods,
+            _ => Self::DataPacks,
+        }
+    }
+
     /// Mods, plugins, data packs and resource packs can go into a server
     /// folder. Modpacks and shaders are client-side, so the browse tab can
     /// describe them but the install layer refuses them.

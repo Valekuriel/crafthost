@@ -52,6 +52,7 @@ type OfficialOpener = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
+    Dashboard,
     Console,
     Players,
     Mods,
@@ -293,6 +294,8 @@ pub struct BrowseUi {
     pub records_error: Option<String>,
     pub show_installed: bool,
     pub serve: Option<ServePack>,
+    /// Mirrors the app's LAN-sharing choice so the serve panel can show it.
+    pub pack_lan: bool,
     /// Resource-pack ZIP names selected for the merged required pack, in the
     /// order shown in the installed list. The first name wins.
     pub selected_packs: Vec<String>,
@@ -350,6 +353,7 @@ impl Default for BrowseUi {
             records_error: None,
             show_installed: false,
             serve: None,
+            pack_lan: false,
             selected_packs: Vec::new(),
             packs_loaded: false,
         }
@@ -365,6 +369,9 @@ impl BrowseUi {
             return;
         }
         let available = ContentKind::available_for(software);
+        // Start on the server's own content type. The owner never has to pick
+        // a category before seeing the Installed list.
+        self.kind = ContentKind::default_for(software);
         if !available.contains(&self.kind) {
             self.kind = available
                 .first()
@@ -1349,6 +1356,11 @@ pub struct App {
     pub player_faces: crate::player_skin::PlayerFaceCache,
     /// Background CPU, RAM and disk samples for the selected server and PC.
     pub resources: crate::resources::ResourceMonitor,
+    /// Per-server samples for the Dashboard tab. It runs on its own workers and
+    /// never blocks a frame.
+    pub dashboard: crate::dashboard::DashboardMonitor,
+    /// Highest CPU and RAM since the app started, kept in memory only.
+    pub dashboard_peaks: HashMap<String, crate::dashboard::ServerPeaks>,
     pub jobs: Vec<Job>,
     /// Grace period after the console accepts `stop` before deletion kills the
     /// process. Injectable so tests can exercise the graceful path quickly.
@@ -1382,6 +1394,10 @@ pub struct App {
     /// network. Started on demand; the port stays stable for this app run.
     pub pack_host: Option<pack_host::PackHost>,
     pub pack_host_error: Option<String>,
+    /// LAN sharing for the resource-pack host. False keeps every listener on
+    /// loopback, so Windows Firewall never asks about Crafthost. Only the
+    /// explicit network-sharing checkbox in the serve panel turns it on.
+    pub pack_lan: bool,
     /// Tests inject a local fake child; production starts system OpenSSH.
     pub tunnel_launcher: tunnel::Launcher,
     /// Java paths the user chose to start without a rule for this session; do
@@ -1629,6 +1645,8 @@ impl App {
             icons: crate::icons::IconCache::default(),
             player_faces: crate::player_skin::PlayerFaceCache::new(crate::model::player_faces_dir()),
             resources: crate::resources::ResourceMonitor::new(),
+            dashboard: crate::dashboard::DashboardMonitor::new(),
+            dashboard_peaks: HashMap::new(),
             jobs: Vec::new(),
             delete_grace: Duration::from_secs(10),
             restore_failures: Vec::new(),
@@ -1646,6 +1664,7 @@ impl App {
             playit_servers: HashMap::new(),
             pack_host: None,
             pack_host_error: None,
+            pack_lan: false,
             tunnel_launcher: tunnel::production_launcher(),
             firewall_skipped: Vec::new(),
             firewall_override: None,
@@ -3138,11 +3157,21 @@ impl App {
 
     /// Starts the local pack host once and returns its stable port. A failure is
     /// kept for the serve panel instead of blocking a server start.
+    ///
+    /// Process rule: this host binds loopback unless `pack_lan` is true. That
+    /// flag is set only by a deliberate click in the serve panel, next to the
+    /// warning that Windows may ask for network access. This is the only
+    /// listening socket the app opens besides the Minecraft server itself.
     pub fn ensure_pack_host(&mut self) -> Result<u16, String> {
         if let Some(host) = &self.pack_host {
-            return Ok(host.port());
+            if host.lan() == self.pack_lan {
+                return Ok(host.port());
+            }
         }
-        match pack_host::PackHost::start(crate::model::data_dir()) {
+        // A mode change replaces the host. Dropping the old one closes its
+        // listener before the new bind.
+        self.pack_host = None;
+        match pack_host::PackHost::start(crate::model::data_dir(), self.pack_lan) {
             Ok(host) => {
                 let port = host.port();
                 self.pack_host = Some(host);
@@ -3184,7 +3213,12 @@ impl App {
             .ok_or_else(|| "The resource-pack host is not ready.".to_string())?;
         Ok((
             url,
-            "Local network link: it works for players on the same network.".to_string(),
+            if self.pack_lan {
+                "Local network link: it works for players on the same network.".to_string()
+            } else {
+                "This computer only. Tick network sharing to let friends on your network use it."
+                    .to_string()
+            },
         ))
     }
 
@@ -9445,7 +9479,7 @@ impl App {
             self.required_java_for(&id, &jar)
         });
         let install_offer = selected_required.unwrap_or(25);
-        let runtime_count = self.java_runtimes.len();
+        let runtime_count = java_runtime::used_runtime_count(&self.java_runtimes);
         // The title bar owns the brand and window buttons. This content is
         // rendered to their left in the same right-to-left layout.
         if theme::ghost_button(ui, "Crafthost settings").clicked() {
@@ -9494,14 +9528,18 @@ impl App {
             }
             theme::chip(ui, "No Java installed", theme::red());
         }
-        if runtime_count > 0 {
-            let label = if runtime_count == 1 {
-                "1 runtime".to_string()
-            } else {
-                format!("{runtime_count} runtimes")
+        if !self.java_runtimes.is_empty() {
+            let label = match runtime_count {
+                0 => "Runtimes".to_string(),
+                1 => "1 runtime".to_string(),
+                count => format!("{count} runtimes"),
             };
             if theme::chip_button(ui, &label)
-                .on_hover_text("Show the Java runtimes on this PC")
+                .on_hover_text(
+                    "Show the Java runtimes on this PC. The count is the runtime builds \
+                     your servers use, counted once; shared download caches are listed \
+                     in the panel.",
+                )
                 .clicked()
             {
                 self.refresh_java_runtimes();
@@ -9819,6 +9857,7 @@ impl App {
         self.tab_bar(ui);
 
         match self.tab {
+            Tab::Dashboard => self.dashboard_tab(ui, &id),
             Tab::Console => self.console_tab(ui, &id),
             Tab::Settings => self.settings_tab(ui, &id),
             Tab::Players => {
@@ -9840,6 +9879,7 @@ impl App {
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(2.0);
         let tabs = [
+            (Tab::Dashboard, "Dashboard"),
             (Tab::Console, "Console"),
             (Tab::Players, "Players"),
             (Tab::Mods, "Mods & Plugins"),
@@ -10269,6 +10309,36 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Point the Dashboard workers at the current servers and keep the peaks
+    /// current. Only small values move through memory; no sample runs here.
+    fn sync_dashboard(&mut self) {
+        let targets: Vec<crate::dashboard::DashboardTarget> = self
+            .cfg
+            .servers
+            .iter()
+            .map(|server| crate::dashboard::DashboardTarget {
+                id: server.id.clone(),
+                pid: self
+                    .runtimes
+                    .get(&server.id)
+                    .and_then(|runtime| runtime.pid()),
+                dir: server.dir.clone(),
+                memory_limit_mb: server.memory_max_mb,
+            })
+            .collect();
+        self.dashboard.watch(targets);
+        self.dashboard.poll();
+        let at = crate::dashboard::clock_label();
+        for (id, cpu, ram) in self.dashboard.take_updates() {
+            self.dashboard_peaks
+                .entry(id)
+                .or_default()
+                .observe(cpu, ram, &at);
+        }
+        let known: HashSet<String> = self.cfg.servers.iter().map(|s| s.id.clone()).collect();
+        self.dashboard_peaks.retain(|id, _| known.contains(id));
+    }
+
     /// Draws one complete frame: background work first, then the window layout.
     pub fn frame(&mut self, ctx: &egui::Context) {
         if !self.theme_applied {
@@ -10278,6 +10348,7 @@ impl App {
         }
         self.ctx = ctx.clone();
         self.tick(ctx);
+        self.sync_dashboard();
 
         if self.maybe_update_on_exit(ctx) {
             return;
