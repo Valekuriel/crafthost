@@ -796,19 +796,17 @@ impl JavaCleanupUi {
     }
 }
 
-/// The two windows a fresh install or an update owes the user. They are armed
-/// only by `App::new`, so an explicit config (the UI tests) starts without
-/// them unless a test asks for them.
+/// The startup windows. They are armed only by `App::new`, so an explicit
+/// config (the UI tests) starts without them unless a test asks for them.
 #[derive(Default)]
 pub struct StartupUi {
     pub terms_open: bool,
+    /// True when the running version differs from the stored one, so this run
+    /// shows the compiled release notes once.
     pub whats_new_open: bool,
-    pub notes: Async<Vec<String>>,
-    pub note_lines: Option<Vec<String>>,
-    pub notes_error: Option<String>,
-    /// Test seam: the next startup dialog panics before it draws. The frame
-    /// catches that panic, closes both windows, and continues with the server
-    /// UI. Release builds do not contain this field.
+    /// Test seam: the next startup dialog panics before it draws. The caller
+    /// catches that panic and continues with the server UI. Release builds do
+    /// not contain this field.
     #[cfg(debug_assertions)]
     pub fail_build: bool,
 }
@@ -1550,8 +1548,10 @@ impl App {
         update::cleanup_stale();
         let mut app = Self::with_config(ctx, AppConfig::load());
         let updated = update::updated_notice();
-        app.note_run_version();
+        // Read the stored version before the running one replaces it, so the
+        // first start after an update can show the new release notes.
         app.arm_startup_windows();
+        app.note_run_version();
         app.java_cleanup.report = crate::java_cleanup::load_report();
         app.java_cleanup.pending_auto =
             app.cfg.java_cleanup_version.trim() != crate::version::VERSION;
@@ -1926,7 +1926,8 @@ impl App {
     // ------------------------------------------------------------- app updates
 
     /// Records the running version in the app settings once. The startup
-    /// windows use their own accepted/seen markers, not this value.
+    /// windows are armed before this call, because the notes compare the
+    /// running version against this stored value.
     pub fn note_run_version(&mut self) {
         if self.cfg.last_version.trim() != crate::version::VERSION {
             self.cfg.last_version = crate::version::VERSION.to_string();
@@ -1953,41 +1954,25 @@ impl App {
         }
         self.startup.terms_open = self.cfg.accepted_terms_hash.trim() != terms_hash
             || self.cfg.accepted_privacy_hash.trim() != privacy_hash;
-        self.startup.whats_new_open = self.cfg.seen_whats_new_version.trim() != version;
-        self.startup.note_lines = None;
-        self.startup.notes_error = None;
+        // A fresh install stores no version and sees no notes. After an update
+        // the stored version differs, so this run owes the notes once. The
+        // running version is written right after this call, which stops the
+        // panel from returning on the next start.
+        let stored = self.cfg.last_version.trim();
+        self.startup.whats_new_open = !stored.is_empty()
+            && stored != version
+            && crate::changelog::notes_for(version).is_some();
     }
 
-    fn maybe_fetch_startup_notes(&mut self) {
-        if !self.startup.whats_new_open
-            || self.startup.note_lines.is_some()
-            || self.startup.notes_error.is_some()
-            || self.startup.notes.running()
-        {
-            return;
-        }
-        // The update check and this fetch have separate failure states, and
-        // the update check discards same-version notes. Fetch once per start
-        // instead of coupling the What's new window to an available update.
-        let url = self.update_manifest_url.clone();
-        let version = crate::version::VERSION.to_string();
-        self.startup
-            .notes
-            .spawn(move || update::notes_for_version(&url, &version));
-        self.ctx.request_repaint();
-    }
-
-    fn poll_startup_notes(&mut self) {
-        if self.startup.notes.running() {
-            return;
-        }
-        if let Some(result) = self.startup.notes.take() {
-            match result {
-                Ok(lines) => self.startup.note_lines = Some(lines),
-                Err(error) => self.startup.notes_error = Some(error),
-            }
-            self.ctx.request_repaint();
-        }
+    /// False while work the user already started is still running. The notes
+    /// panel waits for an app update download or a server that is starting.
+    pub fn startup_panel_ready(&self) -> bool {
+        self.update.download.is_none()
+            && self.pending_java_start.is_none()
+            && !self
+                .runtimes
+                .values()
+                .any(|runtime| runtime.live_status() == crate::runtime::Status::Starting)
     }
 
     pub fn accept_terms(&mut self) {
@@ -2005,19 +1990,15 @@ impl App {
     }
 
     pub fn close_whats_new(&mut self) {
-        self.cfg.seen_whats_new_version = crate::version::VERSION.to_string();
-        self.cfg.save();
         self.startup.whats_new_open = false;
         self.ctx.request_repaint();
     }
 
-    pub fn retry_startup_notes(&mut self) {
-        if self.startup.notes.running() {
-            return;
-        }
-        self.startup.note_lines = None;
-        self.startup.notes_error = None;
-        self.maybe_fetch_startup_notes();
+    /// Opens the notes again from About. The panel appears once no update
+    /// download or server start is running.
+    pub fn open_whats_new(&mut self) {
+        self.startup.whats_new_open = true;
+        self.ctx.request_repaint();
     }
 
     pub fn record_update_success(&mut self, version: &str) {
@@ -9121,8 +9102,6 @@ impl App {
             self.check_for_updates(false);
         }
         self.poll_update();
-        self.poll_startup_notes();
-        self.maybe_fetch_startup_notes();
         self.poll_feedback();
         self.poll_join_versions();
         self.poll_installed_clients();
@@ -10407,9 +10386,10 @@ impl App {
             self.toast(message, true);
         }
 
-        if self.startup.terms_open || self.startup.whats_new_open {
+        if self.startup.terms_open {
             // Keep the window controls, but hide every server control until the
-            // user has accepted the terms and seen this version's notes.
+            // user has accepted the terms. The notes panel never blocks the app;
+            // it waits for the Terms window and for busy work to finish.
             crate::ui::title_bar::show(ctx, |_| {});
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(theme::bg()))
@@ -10543,6 +10523,7 @@ impl App {
             .show(ctx, |ui| self.main_panel(ui));
 
         self.dialogs(ctx);
+        self.whats_new_panel(ctx);
     }
 }
 

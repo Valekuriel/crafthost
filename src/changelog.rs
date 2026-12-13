@@ -1,8 +1,8 @@
-//! Short release notes shown in Crafthost settings.
+//! Short release notes shown after an update and in Crafthost settings.
 //!
 //! The notes are compiled into the build, so showing them needs no network and
-//! no HTML. They are not a one-time panel: About reads the notes for the running
-//! version every time it is open.
+//! no HTML. The start after an update shows them once; the small What's new
+//! link in About opens the same notes again at any time.
 
 pub struct ReleaseNote {
     pub version: &'static str,

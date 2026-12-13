@@ -286,9 +286,6 @@ pub struct AppConfig {
     pub accepted_terms_hash: String,
     /// SHA-256 of the Privacy text the user accepted. Empty until accepted.
     pub accepted_privacy_hash: String,
-    /// The app version whose What's new window the user closed. Empty until
-    /// then, so a fresh install and an update each show it once.
-    pub seen_whats_new_version: String,
 }
 
 #[derive(Deserialize)]

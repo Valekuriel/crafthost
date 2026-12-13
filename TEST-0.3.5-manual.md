@@ -86,7 +86,37 @@ first check unless the step says otherwise.
    the mouse and keyboard stay free.
 4. Confirm every screenshot taken during this test is of Crafthost's own window.
 
-## 6. Update feed
+## 6. Startup changelog after an update
+
+The notes come from the version stored in Crafthost's own `config.json`. To
+simulate an update, close the app and change that value. The file is
+`%APPDATA%\Crafthost\config.json` on Windows and
+`~/.local/share/crafthost/config.json` on Linux.
+
+1. Close Crafthost. Open `config.json` and set `"last_version": "0.3.4"`. Keep
+   the other values as they are. Save the file.
+2. Start Crafthost. Confirm a panel named `What's new` appears inside the
+   Crafthost window, not as a second window. It shows `Crafthost 0.3.5`, a small
+   `updated` chip, the notes for 0.3.5 in English, and a `Close` button.
+3. With the panel open, click `Crafthost settings` in the top bar. Confirm the
+   settings window opens, so the panel does not block the app.
+4. Click `Close` in the panel. Close Crafthost and start it again without
+   editing the file. Confirm the panel does not appear this time.
+5. Open `Crafthost settings`, scroll to `About Crafthost`, and click the small
+   `What's new` link. Confirm the same notes open again. Close the panel.
+6. Fresh install check: close Crafthost, set `"last_version": ""`, and start
+   the app. Confirm no notes panel appears. If the Terms window opens instead,
+   accept it first and confirm that no notes panel follows.
+7. Waiting check: start a test server. While it shows `Starting`, open
+   `Crafthost settings` > `About Crafthost` and click `What's new`. Confirm no
+   panel appears yet. Wait until the server shows `Online`. Confirm the panel
+   appears then.
+8. Focus check: set `"last_version": "0.3.4"` again and start Crafthost. Switch
+   to another app, for example a text editor, before the panel draws. Confirm
+   Crafthost stays behind the editor, the mouse does not move, no second window
+   opens, and no Windows Firewall prompt appears.
+
+## 7. Update feed
 
 1. Open `https://crafthost-ra09ml.freebuff.site/updates.json`.
 2. Confirm `version` is `0.3.5`, `mandatory` is `false`, and the Windows and

@@ -279,44 +279,6 @@ pub fn check(manifest_url: &str) -> Result<UpdateCheck, String> {
     Ok(UpdateCheck { manifest, newer })
 }
 
-/// The notes for exactly `version`, split into short display lines. A feed
-/// entry for another version is rejected so an old release can never be shown
-/// as this version's What's new.
-pub fn notes_for_version(manifest_url: &str, version: &str) -> Result<Vec<String>, String> {
-    let check = check(manifest_url)?;
-    let feed_version = check.manifest.version.trim();
-    if !same_version(feed_version, version) {
-        return Err(format!(
-            "the update feed describes {feed_version}, not {version}"
-        ));
-    }
-    let lines = note_lines(&check.manifest.notes);
-    if lines.is_empty() {
-        return Err(format!("the update feed has no notes for {version}"));
-    }
-    Ok(lines)
-}
-
-fn same_version(left: &str, right: &str) -> bool {
-    match (parse_version(left), parse_version(right)) {
-        (Ok(left), Ok(right)) => left.cmp_precedence(&right) == std::cmp::Ordering::Equal,
-        _ => left.trim().eq_ignore_ascii_case(right.trim()),
-    }
-}
-
-/// Splits feed notes into the exact lines from the feed. Blank lines are
-/// dropped and whitespace around each line is removed so the panel can lay it
-/// out; the words themselves are not changed.
-pub fn note_lines(notes: &str) -> Vec<String> {
-    notes
-        .replace("\r\n", "\n")
-        .split('\n')
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
 fn os_release_ids(text: &str) -> String {
     text.lines()
         .filter_map(|line| line.split_once('='))

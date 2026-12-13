@@ -1,16 +1,21 @@
-//! The two windows a fresh install or an update owes the user.
+//! The windows an update owes the user.
 //!
-//! Terms/Privacy comes first. What's new follows once the terms window is
-//! closed. Both block the server UI, and both close with Escape.
+//! Terms/Privacy comes first and blocks the server UI. The release notes are a
+//! panel inside the app window, armed once when the stored version differs from
+//! the running one. The panel never takes focus from another program, never
+//! opens a second operating-system window and never moves the pointer.
 
 use egui::{Align2, RichText};
 
 use crate::app::App;
+use crate::changelog;
 use crate::legal;
 use crate::theme;
 use crate::version::VERSION;
 
 impl App {
+    /// Draws the Terms window. The frame catches a build panic around this
+    /// call, so a broken window cannot take the app down.
     pub fn startup_dialogs(&mut self, ctx: &egui::Context) {
         #[cfg(debug_assertions)]
         if self.startup.fail_build {
@@ -19,10 +24,32 @@ impl App {
         }
         if self.startup.terms_open {
             self.terms_dialog(ctx);
+        }
+    }
+
+    /// Draws the release notes when this run owes them and no update download
+    /// or server start is running. The frame calls this after the normal UI, so
+    /// the panel sits inside the same window, above the page.
+    pub fn whats_new_panel(&mut self, ctx: &egui::Context) {
+        if !self.startup.whats_new_open || self.startup.terms_open || !self.startup_panel_ready() {
             return;
         }
-        if self.startup.whats_new_open {
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(debug_assertions)]
+            if self.startup.fail_build {
+                self.startup.fail_build = false;
+                panic!("startup window build failed");
+            }
             self.whats_new_dialog(ctx);
+        }))
+        .is_err();
+        if failed {
+            self.startup.whats_new_open = false;
+            self.action_error = Some(
+                "The What's new panel could not be shown. You can continue with the app."
+                    .to_string(),
+            );
+            self.ctx.request_repaint();
         }
     }
 
@@ -102,55 +129,45 @@ impl App {
     fn whats_new_dialog(&mut self, ctx: &egui::Context) {
         let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
         let mut close = false;
-        let mut retry = false;
 
         egui::Window::new("What's new")
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(580.0)
+            .default_width(600.0)
             .show(ctx, |ui| {
-                ui.set_width(550.0);
-                ui.label(
-                    RichText::new(format!("What's new in {VERSION}"))
-                        .size(18.0)
-                        .strong()
-                        .color(theme::text()),
-                );
-                ui.add_space(8.0);
+                ui.set_width(570.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Crafthost {VERSION}"))
+                            .size(18.0)
+                            .strong()
+                            .color(theme::text()),
+                    );
+                    theme::chip(ui, "updated", theme::accent());
+                });
+                ui.add_space(6.0);
 
                 theme::scroll_area(
                     ui,
                     egui::ScrollArea::vertical()
-                        .max_height(360.0)
+                        .max_height(340.0)
                         .auto_shrink([false, true]),
                     |ui| {
-                        if let Some(lines) = &self.startup.note_lines {
-                            for line in lines {
+                        if let Some(note) = changelog::notes_for(VERSION) {
+                            for item in note.items {
                                 ui.label(
-                                    RichText::new(format!("- {line}"))
+                                    RichText::new(format!("- {item}"))
                                         .size(12.0)
                                         .color(theme::text()),
                                 );
                             }
-                        } else if self.startup.notes_error.is_some() {
+                        } else {
                             ui.label(
-                                RichText::new("The update notes could not be loaded.")
+                                RichText::new("This version has no written notes.")
                                     .size(12.0)
                                     .color(theme::muted()),
                             );
-                            if theme::ghost_button(ui, "Retry").clicked() {
-                                retry = true;
-                            }
-                        } else {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(
-                                    RichText::new("Loading the update notes...")
-                                        .size(12.0)
-                                        .color(theme::muted()),
-                                );
-                            });
                         }
                     },
                 );
@@ -161,9 +178,6 @@ impl App {
                 }
             });
 
-        if retry {
-            self.retry_startup_notes();
-        }
         if close || escape {
             self.close_whats_new();
         }

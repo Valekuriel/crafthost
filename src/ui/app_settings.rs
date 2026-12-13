@@ -23,6 +23,7 @@ impl App {
             return;
         }
         let mut close = false;
+        let mut open_whats_new = false;
         egui::Window::new("Crafthost settings")
             .collapsible(false)
             .resizable(false)
@@ -56,7 +57,9 @@ impl App {
                         ui.add_space(8.0);
                         self.feedback_card(ui);
                         ui.add_space(8.0);
-                        about_card(ui);
+                        if about_card(ui) {
+                            open_whats_new = true;
+                        }
                         ui.add_space(8.0);
                         self.java_cleanup_card(ui);
                     },
@@ -68,6 +71,9 @@ impl App {
             });
         if close {
             self.update.settings_open = false;
+        }
+        if open_whats_new {
+            self.open_whats_new();
         }
     }
 
@@ -819,10 +825,11 @@ fn update_notes(notes: &str) -> Option<String> {
 /// The About area. It uses the package version and the one module that owns
 /// the legal texts, so neither is copied into UI code. The terms open in this
 /// window, not in a browser.
-fn about_card(ui: &mut egui::Ui) {
+fn about_card(ui: &mut egui::Ui) -> bool {
     use crate::legal;
     use crate::version;
 
+    let mut open_whats_new = false;
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         card_header(
@@ -842,6 +849,10 @@ fn about_card(ui: &mut egui::Ui) {
                     .size(11.0)
                     .color(theme::muted()),
             );
+            // The notes stay one click away after the startup panel is closed.
+            if theme::chip_button(ui, "What's new").clicked() {
+                open_whats_new = true;
+            }
         });
         ui.label(
             RichText::new(legal::LICENSE)
@@ -854,9 +865,9 @@ fn about_card(ui: &mut egui::Ui) {
                 .color(theme::muted()),
         );
         ui.add_space(4.0);
-        // The three short cards sit side by side like the approved layout. The
-        // legal texts stay collapsed; the notes for this version start open.
-        ui.columns(3, |columns| {
+        // The two legal texts sit side by side and stay collapsed, like the
+        // approved layout. The notes open from the small link above.
+        ui.columns(2, |columns| {
             for (index, (title, text)) in [
                 ("Terms of Use", legal::TERMS),
                 ("Privacy Policy", legal::PRIVACY),
@@ -870,24 +881,7 @@ fn about_card(ui: &mut egui::Ui) {
                         ui.label(RichText::new(text).size(10.5).color(theme::muted()));
                     });
             }
-            if let Some(note) = crate::changelog::notes_for(crate::version::VERSION) {
-                egui::CollapsingHeader::new(
-                    RichText::new(format!("What's new in {}", note.version))
-                        .size(12.0)
-                        .strong(),
-                )
-                .id_salt("whats-new")
-                .default_open(true)
-                .show(&mut columns[2], |ui| {
-                    for item in note.items {
-                        ui.label(
-                            RichText::new(format!("- {item}"))
-                                .size(10.5)
-                                .color(theme::muted()),
-                        );
-                    }
-                });
-            }
         });
     });
+    open_whats_new
 }
