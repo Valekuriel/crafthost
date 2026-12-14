@@ -1255,6 +1255,8 @@ pub(crate) struct ContentInstallPlan {
 pub struct App {
     pub ctx: egui::Context,
     pub cfg: AppConfig,
+    /// Notices servers created or removed by the CLI while the window is open.
+    config_watch: crate::config_watch::ConfigWatch,
     pub runtimes: HashMap<String, Runtime>,
     pub server_ui: HashMap<String, ServerUi>,
     pending_properties: HashMap<String, PendingPropertiesSave>,
@@ -1620,6 +1622,10 @@ impl App {
             ctx: ctx.clone(),
             selected: cfg.servers.first().map(|s| s.id.clone()),
             cfg,
+            config_watch: crate::config_watch::ConfigWatch::new(
+                crate::model::config_path(),
+                ctx.clone(),
+            ),
             runtimes: HashMap::new(),
             server_ui: HashMap::new(),
             pending_properties: HashMap::new(),
@@ -2549,6 +2555,9 @@ impl App {
     /// dialog keeps a persistent, full explanation even after the toast fades.
     pub(crate) fn new_server_failure(&mut self, message: impl Into<String>) {
         let message = message.into();
+        // A window started from the dock has no console. Keep the reason for a
+        // failed desktop creation in the app log as well as in the dialog.
+        crate::applog::info(&format!("New server: {message}"));
         self.new.error = Some(message.clone());
         self.toast(message, true);
     }
@@ -9124,6 +9133,53 @@ impl App {
         }
     }
 
+    /// Adopts servers that were added or removed outside this window. The
+    /// watcher thread delivered the parsed file and already asked for this
+    /// frame; only the list and its schedules come from the file.
+    fn poll_external_config(&mut self) {
+        let Some(config) = self.config_watch.poll() else {
+            return;
+        };
+        if self.cfg.servers == config.servers && self.cfg.schedules == config.schedules {
+            return;
+        }
+        let previous = std::mem::take(&mut self.cfg.servers);
+        let added: Vec<String> = config
+            .servers
+            .iter()
+            .filter(|new| !previous.iter().any(|old| old.id == new.id))
+            .map(|new| new.id.clone())
+            .collect();
+        let removed: Vec<String> = previous
+            .iter()
+            .filter(|old| !config.servers.iter().any(|new| new.id == old.id))
+            .map(|old| old.id.clone())
+            .collect();
+        self.cfg.servers = config.servers;
+        self.cfg.schedules = config.schedules;
+        for id in added {
+            self.load_server(&id);
+        }
+        for id in removed {
+            let running = self
+                .runtimes
+                .get(&id)
+                .is_some_and(|runtime| runtime.status().is_active());
+            if !running {
+                self.runtimes.remove(&id);
+                self.server_ui.remove(&id);
+            }
+        }
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|id| self.cfg.find(id).is_none())
+        {
+            self.selected = self.cfg.servers.first().map(|server| server.id.clone());
+        }
+        self.ctx.request_repaint();
+    }
+
     /// Pumps backgrounds and runtime snapshots without drawing a frame. The
     /// CLI uses this so an operation follows the exact same job and runtime
     /// paths as the desktop app.
@@ -9145,6 +9201,10 @@ impl App {
 
     pub fn tick(&mut self, ctx: &egui::Context) {
         self.now = ctx.input(|i| i.time);
+        // The CLI can create or remove a server at any time. The watcher wakes
+        // this frame when the shared config changes, so an idle window does not
+        // poll or repaint.
+        self.poll_external_config();
         self.maybe_start_java_cleanup();
         self.poll_java_cleanup();
         if let Some(notice) = self.update.notice.take() {
@@ -9681,11 +9741,16 @@ impl App {
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("."))
             .join("Crafthost servers");
-        let name = if self.new.name.trim().is_empty() {
+        let requested = if self.new.name.trim().is_empty() {
             "My Minecraft server".to_string()
         } else {
-            self.new.name.clone()
+            self.new.name.trim().to_string()
         };
+        // The default name must stay usable after the first server exists. A
+        // fixed "My Minecraft server" made Create refuse every later server
+        // with a duplicate-name or duplicate-folder error.
+        let name = self.unique_new_server_name(&base, &requested);
+        self.new.name = name.clone();
         self.new.dir = base.join(sanitize(&name)).to_string_lossy().to_string();
         if self.new.version.trim().is_empty() {
             if let Some(latest) = self.releases.first() {
@@ -9706,6 +9771,32 @@ impl App {
         self.new.port_checked = None;
         self.new.open = true;
         self.ensure_versions();
+    }
+
+    /// A default name and folder that no configured server uses yet. The
+    /// desktop and the CLI share config.json, so this also covers a server
+    /// created in another terminal.
+    fn unique_new_server_name(&self, base: &std::path::Path, preferred: &str) -> String {
+        let free = |name: &str| {
+            crate::wizard::name_problem(name).is_none()
+                && !self
+                    .cfg
+                    .servers
+                    .iter()
+                    .any(|server| server.name.trim().eq_ignore_ascii_case(name))
+                && crate::wizard::folder_problem(&base.join(sanitize(name)), &self.cfg.servers)
+                    .is_none()
+        };
+        if free(preferred) {
+            return preferred.to_string();
+        }
+        for index in 2..10_000 {
+            let candidate = format!("{preferred} {index}");
+            if free(&candidate) {
+                return candidate;
+            }
+        }
+        preferred.to_string()
     }
 
     /// The chooser behind "Import Minecraft world". The world list is first;

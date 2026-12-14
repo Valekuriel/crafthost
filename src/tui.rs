@@ -562,14 +562,8 @@ fn event_loop(
                 if escape_at.is_some_and(|at| at.elapsed() > Duration::from_millis(40)) {
                     escape.clear();
                     escape_at = None;
-                    match view.screen.clone() {
-                        // A bare Escape on the main screen leaves the menu.
-                        Screen::Main => return Ok(()),
-                        Screen::Motd(_) => cancel_motd(view),
-                        _ => {
-                            view.screen = Screen::Main;
-                            view.action = 0;
-                        }
+                    if escape_timeout(view) {
+                        return Ok(());
                     }
                     view.dirty = true;
                 }
@@ -715,44 +709,69 @@ fn cancel_motd(view: &mut View) {
     }
 }
 
-fn collect_key(byte: u8, escape: &mut Vec<u8>, escape_at: &mut Option<Instant>) -> Option<Key> {
-    if byte == 0x03 {
-        return Some(Key::Quit);
-    }
-    if byte == 0x1b {
-        escape.clear();
-        escape.push(byte);
-        *escape_at = Some(Instant::now());
-        return None;
-    }
-    if !escape.is_empty() {
-        escape.push(byte);
-        if byte == b'A' {
-            escape.clear();
-            *escape_at = None;
-            return Some(Key::Up);
+/// Resolves a pending Escape after the sequence timeout. Returns true when the
+/// whole menu should close. A bare Escape on the main screen leaves the menu;
+/// elsewhere it goes back one screen, as the footer promises.
+fn escape_timeout(view: &mut View) -> bool {
+    match view.screen.clone() {
+        Screen::Main => true,
+        Screen::Motd(_) => {
+            cancel_motd(view);
+            false
         }
-        if byte == b'B' {
-            escape.clear();
-            *escape_at = None;
-            return Some(Key::Down);
+        _ => {
+            view.screen = Screen::Main;
+            view.action = 0;
+            false
         }
-        if escape.len() >= 4 || byte.is_ascii_alphabetic() {
-            escape.clear();
-            *escape_at = None;
-            return Some(Key::Ignore);
-        }
-        return None;
-    }
-    match byte {
-        b'\r' | b'\n' => Some(Key::Enter),
-        0x7f | 0x08 => Some(Key::Back),
-        byte if byte >= 0x20 => Some(Key::Char(byte)),
-        _ => Some(Key::Ignore),
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Turns terminal bytes into one key. Linux terminals send CSI arrows
+/// (`ESC [ A`); xterm in application cursor mode, tmux and SSH send
+/// (`ESC O A`). Both must move the selection.
+fn collect_key(byte: u8, escape: &mut Vec<u8>, escape_at: &mut Option<Instant>) -> Option<Key> {
+    if byte == 0x03 {
+        escape.clear();
+        *escape_at = None;
+        return Some(Key::Quit);
+    }
+    if escape.is_empty() {
+        return match byte {
+            0x1b => {
+                escape.push(byte);
+                *escape_at = Some(Instant::now());
+                None
+            }
+            b'\r' | b'\n' => Some(Key::Enter),
+            0x7f | 0x08 => Some(Key::Back),
+            byte if byte >= 0x20 => Some(Key::Char(byte)),
+            _ => Some(Key::Ignore),
+        };
+    }
+    escape.push(byte);
+    let key = match escape.as_slice() {
+        [0x1b, b'A'] | [0x1b, b'[', b'A'] | [0x1b, b'O', b'A'] => Some(Key::Up),
+        [0x1b, b'B'] | [0x1b, b'[', b'B'] | [0x1b, b'O', b'B'] => Some(Key::Down),
+        [0x1b, b'[', ..] | [0x1b, b'O', ..] => {
+            // A complete CSI/SS3 sequence ends in 0x40..=0x7e. Anything
+            // shorter is still arriving, so the next byte is waited for.
+            let last = escape.last().copied().unwrap_or(0);
+            (escape.len() >= 3 && (0x40..=0x7e).contains(&last)).then_some(Key::Ignore)
+        }
+        // Escape followed by an unrelated byte: a different key, not a
+        // cursor sequence. The byte is not text because Escape started it.
+        [0x1b, _] => Some(Key::Ignore),
+        _ => Some(Key::Ignore),
+    };
+    if key.is_some() {
+        escape.clear();
+        *escape_at = None;
+    }
+    key
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Key {
     Quit,
     Up,
@@ -2038,6 +2057,71 @@ mod tests {
             collect_key(b'q', &mut escape, &mut at),
             Some(Key::Char(b'q'))
         ));
+    }
+
+    fn feed(keys: &[u8]) -> Vec<Key> {
+        let mut escape = Vec::new();
+        let mut at = None;
+        keys.iter()
+            .filter_map(|byte| collect_key(*byte, &mut escape, &mut at))
+            .collect()
+    }
+
+    #[test]
+    fn linux_arrow_sequences_move_the_selection_and_enter_opens() {
+        let (mut app, temp) = test_app();
+        app.cfg.servers.push(crate::model::ServerConfig::new(
+            "Second server",
+            temp.join("second"),
+        ));
+        let mut view = view();
+
+        // GNOME Terminal, xterm and a normal SSH session send CSI arrows.
+        let keys = feed(b"\x1b[B");
+        assert_eq!(keys, vec![Key::Down]);
+        apply_key(&mut app, &mut view, keys[0]);
+        assert_eq!(view.selected, 1, "ESC [ B must move down");
+
+        let keys = feed(b"\x1b[A");
+        assert_eq!(keys, vec![Key::Up]);
+        apply_key(&mut app, &mut view, keys[0]);
+        assert_eq!(view.selected, 0, "ESC [ A must move up");
+
+        // Application cursor mode, used by xterm with smkx, tmux and some SSH
+        // terminals, sends SS3 arrows. They must move the same selection.
+        assert_eq!(feed(b"\x1bOB"), vec![Key::Down]);
+        assert_eq!(feed(b"\x1bOA"), vec![Key::Up]);
+
+        let keys = feed(b"\r");
+        assert_eq!(keys, vec![Key::Enter]);
+        apply_key(&mut app, &mut view, keys[0]);
+        assert_eq!(
+            view.screen,
+            Screen::Server(app.cfg.servers[0].id.clone()),
+            "Enter must open the selected server"
+        );
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn q_quits_and_escape_returns_from_a_server_screen() {
+        let (mut app, temp) = test_app();
+        let mut view = view();
+        let (quit, _) = apply_key(&mut app, &mut view, Key::Char(b'q'));
+        assert!(quit, "q must quit the main menu");
+
+        view.screen = Screen::Server(app.cfg.servers[0].id.clone());
+        assert!(
+            feed(&[0x1b]).is_empty(),
+            "Escape alone waits for the rest of a possible sequence"
+        );
+        assert!(
+            !escape_timeout(&mut view),
+            "Escape on a server screen goes back, it does not quit"
+        );
+        assert_eq!(view.screen, Screen::Main);
+        assert!(escape_timeout(&mut view), "Escape on the main screen quits");
+        let _ = std::fs::remove_dir_all(temp);
     }
 
     #[test]

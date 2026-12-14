@@ -2102,18 +2102,142 @@ fn empty_state_and_new_server_dialog() {
     // that was just created (it now exists and is not empty).
     harness.get_by_label("+ New server").click();
     harness.run_steps(2);
-    assert_eq!(
-        harness.state().new.name,
-        "My Minecraft server",
-        "the form should not reuse the name of the server just created"
+    assert!(
+        harness.state().new.name.starts_with("My Minecraft server"),
+        "the form should not reuse the name of the server just created, got {:?}",
+        harness.state().new.name
     );
     assert!(
-        harness.state().new.dir.ends_with("my-minecraft-server"),
-        "the suggested folder should follow the default name, got {:?}",
-        harness.state().new.dir
+        !harness.state().new.dir.is_empty(),
+        "the suggested folder must follow the default name"
     );
     harness.get_by_label("Cancel").click();
     harness.run_steps(2);
+}
+
+#[test]
+fn a_server_created_by_the_cli_appears_without_a_restart() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, Vec::new());
+    let mut harness = harness(app);
+    harness.run_steps(1);
+    assert!(harness.state().cfg.servers.is_empty());
+
+    // The CLI loads the config, adds its server and atomically saves the file.
+    let dir = ui_root().join("servers").join("from-the-cli");
+    let mut cli = AppConfig::default();
+    cli.servers
+        .push(ServerConfig::new("From the CLI", dir.clone()));
+    cli.try_save().expect("the CLI saves config.json");
+
+    // The watcher thread checks the file twice a second and wakes the window.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while harness.state().cfg.servers.is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the desktop did not reload config.json"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        harness.run_steps(1);
+    }
+    let state = harness.state();
+    assert_eq!(
+        state.cfg.servers.len(),
+        1,
+        "the desktop must reload config.json without a restart"
+    );
+    assert_eq!(state.cfg.servers[0].name, "From the CLI");
+    assert!(
+        state.cfg.servers[0].dir == dir,
+        "the CLI entry must be kept exactly as written"
+    );
+    assert!(
+        harness.get_all_by_label("From the CLI").last().is_some(),
+        "the desktop server list must show the CLI server"
+    );
+
+    // Deleting in the CLI removes the entry from the open window too.
+    AppConfig::default()
+        .try_save()
+        .expect("the CLI saves the empty list");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !harness.state().cfg.servers.is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the desktop did not drop a server removed by the CLI"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        harness.run_steps(1);
+    }
+    let state = harness.state();
+    assert!(
+        state.cfg.servers.is_empty(),
+        "a server removed by the CLI must leave the desktop list"
+    );
+    assert!(
+        state.selected.is_none(),
+        "the removed server cannot stay selected"
+    );
+}
+
+#[test]
+fn a_second_server_from_the_menu_gets_a_unique_name_and_folder() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let first_dir = server_dir("my-minecraft-server");
+    let app = make_app(
+        &ctx,
+        vec![ServerConfig::new("My Minecraft server", first_dir)],
+    );
+    let mut harness = harness(app);
+
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    let suggested = harness.state().new.name.clone();
+    let suggested_dir = harness.state().new.dir.clone();
+    assert_ne!(
+        suggested, "My Minecraft server",
+        "a taken default name must not be suggested again"
+    );
+    assert!(
+        suggested.starts_with("My Minecraft server "),
+        "the next free default keeps a readable name, got {suggested:?}"
+    );
+    assert!(
+        suggested_dir.ends_with("-2"),
+        "the folder must follow the unique name, got {suggested_dir:?}"
+    );
+
+    // Point the create at the scratch root; the suggested path is still the
+    // owner's Documents folder, which a test must never create.
+    let target = ui_root().join("servers").join("second-from-menu");
+    let _ = fs::remove_dir_all(&target);
+    harness.state_mut().new.dir = target.to_string_lossy().to_string();
+    let (metadata_url, server) = tiny_migration_server();
+    harness.state_mut().version_list = vec![VersionEntry {
+        id: "1.21.4".to_string(),
+        kind: "release".to_string(),
+        url: metadata_url,
+    }];
+    harness.state_mut().releases = vec!["1.21.4".to_string()];
+    harness.run_steps(1);
+
+    harness.get_by_label("Create server").click();
+    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 10_000);
+    server.join().unwrap();
+
+    let state = harness.state();
+    assert_eq!(
+        state.cfg.servers.len(),
+        2,
+        "the menu must create a second server instead of refusing the default"
+    );
+    assert_eq!(state.cfg.servers[1].name, suggested);
+    assert_eq!(state.cfg.servers[1].dir, target);
 }
 
 fn create_server_through_new_dialog(

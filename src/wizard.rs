@@ -475,9 +475,21 @@ pub fn folder_problem(folder: &Path, servers: &[ServerConfig]) -> Option<String>
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
-    left.to_string_lossy()
+    let left = left
+        .to_string_lossy()
         .trim_end_matches(['\\', '/'])
-        .eq_ignore_ascii_case(right.to_string_lossy().trim_end_matches(['\\', '/']))
+        .to_string();
+    let right = right
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_string();
+    // Windows folders are case-insensitive; Linux folders are not, so two
+    // spellings can be two real folders there.
+    if cfg!(windows) {
+        left.eq_ignore_ascii_case(&right)
+    } else {
+        left == right
+    }
 }
 
 /// The first free port at or after `start`, then below it. The closure makes

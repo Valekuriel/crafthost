@@ -14,11 +14,9 @@ pub struct ReleaseNote {
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     version: env!("CARGO_PKG_VERSION"),
     items: &[
-        "The window now has its own title bar with the Crafthost mark and the exact version. The Linux packages also carry the Crafthost icon in every desktop size, so the dock, the taskbar and About show the real mark.",
-        "After an update, a short What's new window shows these notes once. The What's new link in About opens them again at any time.",
-        "The desktop app sends one anonymous instance heartbeat at start and then once a minute. It carries only a random install ID, the version and the operating system, and the website counter uses it. The setting is on by default and can be turned off.",
-        "The terminal UI keeps every hint on the last row and stays inside a small window. Its server view has a MOTD editor: two lines, a live preview, the same section-sign codes, and Enter saves while Esc cancels.",
-        "Linux updates work: the check runs at start, a newer version appears in Crafthost settings, an AppImage replaces itself and restarts, and a .deb or .rpm is downloaded, SHA-256 checked and handed to the system installer. Crafthost never asks for root, and it now says plainly when the installer does not open.",
+        "A server created or removed with the CLI now appears in an open desktop window within a second, without a restart. The desktop watches the shared config file and shows both directions.",
+        "The terminal UI now moves with the arrow keys in GNOME Terminal, xterm, tmux and SSH. Both the `ESC [ A` and `ESC O A` cursor sequences are accepted. Enter opens the selected server, q quits and Esc goes back.",
+        "The desktop's New server form now picks a free default name and folder, so Create works after the first server exists instead of refusing a duplicate. A failed creation shows a plain message and writes the reason to `crafthost.log` at INFO level.",
         "This is a normal update, not a mandatory one.",
     ],
 }];
@@ -56,14 +54,13 @@ mod tests {
         let note = notes_for(VERSION).expect("notes for the running version");
         let all = note.items.join("\n");
         for expected in [
-            "title bar",
-            "icon in every desktop size",
-            "heartbeat",
-            "website counter",
-            "last row",
-            "MOTD editor",
-            "AppImage replaces itself",
-            "system installer",
+            "appears in an open desktop window",
+            "without a restart",
+            "GNOME Terminal",
+            "ESC O A",
+            "Enter opens the selected server",
+            "free default name and folder",
+            "crafthost.log",
             "not a mandatory",
         ] {
             assert!(all.contains(expected), "the notes must name {expected:?}");

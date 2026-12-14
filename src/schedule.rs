@@ -224,7 +224,7 @@ pub struct ServerSchedules {
 /// supplies observed server status and executes returned actions; it does not
 /// normalize timers, replace policies, advance schedules, save the map or
 /// construct last-run records itself.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
 pub struct Scheduler {
     schedules: BTreeMap<String, ServerSchedules>,
