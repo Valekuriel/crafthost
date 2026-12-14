@@ -8,9 +8,18 @@ HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 if [ -n "${APPIMAGE:-}" ] && [ -z "${CRAFTHOST_NO_DESKTOP_INTEGRATION:-}" ]; then
     DATA_HOME=${XDG_DATA_HOME:-"$HOME/.local/share"}
     APPS_DIR="$DATA_HOME/applications"
-    ICON_DIR="$DATA_HOME/icons/hicolor/256x256/apps"
-    if mkdir -p "$APPS_DIR" "$ICON_DIR" 2>/dev/null; then
-        cp "$HERE/crafthost.png" "$ICON_DIR/crafthost.png" 2>/dev/null || true
+    # The same icon name and every size the package ships. The desktop entry
+    # below, the AppImage root icon and this theme folder all say "crafthost",
+    # which is also the window's app ID.
+    for size in 16 32 48 64 128 256; do
+        SOURCE="$HERE/usr/share/icons/hicolor/${size}x${size}/apps/crafthost.png"
+        [ -f "$SOURCE" ] || continue
+        ICON_DIR="$DATA_HOME/icons/hicolor/${size}x${size}/apps"
+        if mkdir -p "$ICON_DIR" 2>/dev/null; then
+            cp "$SOURCE" "$ICON_DIR/crafthost.png" 2>/dev/null || true
+        fi
+    done
+    if mkdir -p "$APPS_DIR" 2>/dev/null; then
         ESCAPED_APPIMAGE=$(printf '%s' "$APPIMAGE" | sed 's/[\\`"$]/\\&/g')
         cat > "$APPS_DIR/crafthost.desktop" <<EOF
 [Desktop Entry]
@@ -24,11 +33,15 @@ Icon=crafthost
 Terminal=false
 Categories=Game;Utility;
 Keywords=minecraft;server;manager;
+StartupNotify=true
 StartupWMClass=crafthost
 EOF
         if command -v update-desktop-database >/dev/null 2>&1; then
             update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
         fi
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q -t -f "$DATA_HOME/icons/hicolor" >/dev/null 2>&1 || true
     fi
 fi
 

@@ -18431,6 +18431,68 @@ fn linux_manual_update_check_uses_the_same_feed() {
     server.join().unwrap();
 }
 
+/// The desktop startup path, without a click: `App::new` arms the check and the
+/// first tick runs it. Linux runs this test too, so the check is proven there.
+#[test]
+fn the_startup_check_runs_without_a_click_and_logs_its_reason() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("startup-update");
+    let ctx = egui::Context::default();
+    let mut app = App::new_without_heartbeat(&ctx);
+    assert!(
+        app.update.auto_check_pending,
+        "the desktop constructor must arm the startup check"
+    );
+    let body = br#"{
+        "version": "9.9.9",
+        "download_url": "https://example.com/Crafthost-9.9.9.exe",
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "size": 1234,
+        "linux": {
+            "deb": {"download_url": "https://example.com/crafthost_9.9.9_amd64.deb", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "size": 1234}
+        }
+    }"#;
+    let (url, server) = serve_update(body.to_vec(), "application/json");
+    app.update_manifest_url = url;
+    app.tick(&ctx);
+    assert!(
+        !app.update.auto_check_pending,
+        "the first tick must spend the startup check"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.update.found.is_none() {
+        app.tick(&ctx);
+        assert!(
+            Instant::now() < deadline,
+            "the startup update check did not finish: {:?}",
+            app.update.error
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        app.update.found.as_ref().map(|item| item.version.as_str()),
+        Some("9.9.9")
+    );
+    server.join().unwrap();
+
+    let log = fs::read_to_string(ui_root().join("crafthost.log")).unwrap_or_default();
+    let expected = format!(
+        "update check: running {}, feed 9.9.9, newer=true",
+        crafthost::version::VERSION
+    );
+    assert!(
+        log.contains(&expected),
+        "the startup check must log its reason at info level: {log:?}"
+    );
+    assert!(
+        log.contains(" INFO "),
+        "every line must carry the info level: {log:?}"
+    );
+    // The test server is local; the real app never got a request.
+    let _ = &dir;
+}
+
 #[test]
 fn mandatory_update_blocks_the_app_and_a_failed_download_can_be_deferred() {
     let _guard = serial();

@@ -2061,6 +2061,7 @@ impl App {
         self.update.auto_check_pending = false;
         self.update.error = None;
         self.update.error_title.clear();
+        crate::applog::info(&format!("update check started (manual={manual})"));
         let url = self.update_manifest_url.clone();
         self.update.check.spawn(move || update::check(&url));
         self.ctx.request_repaint();
@@ -2311,16 +2312,26 @@ impl App {
             return false;
         }
         if system_installer {
+            let kind = update::current_kind();
             return match update::open_package_installer(&staged) {
                 Ok(()) => {
-                    self.toast(
-                        "The system installer is opening. If it does not appear, copy the command shown in this card.",
-                        false,
-                    );
+                    crate::applog::info(&format!(
+                        "update install: handed {} to the system installer",
+                        staged.display()
+                    ));
+                    let next = kind
+                        .map(update::install_next_step)
+                        .unwrap_or("Then open Crafthost again to run the new version.");
+                    self.toast(format!("The system installer is opening. {next}"), false);
                     false
                 }
                 Err(error) => {
-                    self.toast(error, true);
+                    crate::applog::info(&format!("update install failed: {error}"));
+                    let hint = kind
+                        .and_then(|kind| update::install_command(kind, &staged))
+                        .map(|command| format!(" Run: {command}"))
+                        .unwrap_or_default();
+                    self.toast(format!("{error}{hint}"), true);
                     false
                 }
             };
@@ -2340,9 +2351,14 @@ impl App {
             manifest.size,
             std::process::id(),
         ) {
+            crate::applog::info(&format!("update install failed: {error}"));
             self.toast(format!("Could not start the update helper: {error}"), true);
             return false;
         }
+        crate::applog::info(&format!(
+            "update install: started the restart helper for {}",
+            manifest.version
+        ));
         self.update.pending_on_exit = false;
         self.toast(
             "Crafthost is restarting to finish the verified update. Running servers keep running.",
@@ -2374,6 +2390,11 @@ impl App {
                 self.update.checked = true;
                 match result {
                     Ok(check) => {
+                        crate::applog::info(&update::describe_check(
+                            &check.manifest,
+                            check.newer,
+                            update::current_kind(),
+                        ));
                         self.update.error = None;
                         self.update.error_title.clear();
                         if check.newer {
@@ -2410,6 +2431,7 @@ impl App {
                         }
                     }
                     Err(error) => {
+                        crate::applog::info(&format!("update check failed: {error}"));
                         self.update.error = Some(error.clone());
                         self.update.error_title = "Update check failed".to_string();
                         if manual {

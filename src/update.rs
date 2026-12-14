@@ -352,6 +352,39 @@ pub fn kind_uses_system_installer(kind: UpdateKind) -> bool {
     matches!(kind, UpdateKind::Deb | UpdateKind::Rpm)
 }
 
+/// One `INFO` line that explains the result of a check: the two versions, and
+/// which package this install would need. A feed without that package names
+/// the reason here, so a log from a Linux machine shows why no update came.
+pub fn describe_check(manifest: &UpdateManifest, newer: bool, kind: Option<UpdateKind>) -> String {
+    let (install, asset) = match kind {
+        Some(kind) => (
+            kind.package_label(),
+            match manifest.asset_for(kind) {
+                Ok(_) => "the feed has its package".to_string(),
+                Err(error) => error,
+            },
+        ),
+        None => (
+            "an unknown Linux package",
+            "the feed cannot pick a package for it".to_string(),
+        ),
+    };
+    format!(
+        "update check: running {CURRENT_VERSION}, feed {}, newer={newer}, this install: {install}; {asset}",
+        manifest.version
+    )
+}
+
+/// What the user must do after the install step. A self-replacing build does
+/// it alone; a system package needs the package manager and one fresh start.
+pub fn install_next_step(kind: UpdateKind) -> &'static str {
+    if kind_uses_system_installer(kind) {
+        "Finish the install in the package manager, then close and reopen Crafthost. This window keeps the old version until then; your servers keep running."
+    } else {
+        "Crafthost replaces its own file and restarts. Running servers keep running and reattach afterwards."
+    }
+}
+
 fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
@@ -380,6 +413,11 @@ pub fn install_command(kind: UpdateKind, path: &Path) -> Option<String> {
 
 /// Hand a verified package to the desktop's file handler. The package manager
 /// asks for elevation itself; Crafthost never starts apt, dnf or zypper.
+///
+/// `xdg-open` exits at once when the desktop has no handler for a package. That
+/// used to look like success, so the user saw nothing. The first moments now
+/// decide: a non-zero exit is a real error with the copyable command, and only
+/// a handler that is still busy after the wait is treated as opened.
 pub fn open_package_installer(path: &Path) -> Result<(), String> {
     let mut child = Command::new("xdg-open")
         .arg(path)
@@ -388,14 +426,40 @@ pub fn open_package_installer(path: &Path) -> Result<(), String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| {
-            format!("Could not open the system installer: {error}. Run the command below instead.")
+            format!("Could not open the system installer: {error}. Run the command shown below instead.")
         })?;
-    // The opener may outlive the click. Reap it off the UI thread so a slow
-    // desktop portal cannot freeze Crafthost or leave a zombie process.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    let opened_by = std::time::Instant::now() + Duration::from_millis(1500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                let code = status
+                    .code()
+                    .map(|code| format!("exit code {code}"))
+                    .unwrap_or_else(|| "a signal".to_string());
+                return Err(format!(
+                    "The system installer did not open ({code}). The verified package is at {}. Run the command shown below instead.",
+                    path.display()
+                ));
+            }
+            Ok(None) if std::time::Instant::now() < opened_by => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(None) => {
+                // A handler is running. Reap it off the UI thread so a slow
+                // desktop portal cannot freeze Crafthost or leave a zombie.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Could not check the system installer: {error}. Run the command shown below instead."
+                ));
+            }
+        }
+    }
 }
 
 fn appimage_path() -> Option<PathBuf> {
@@ -748,6 +812,12 @@ pub fn download_update(
     let kind = current_kind()
         .ok_or_else(|| "Crafthost cannot tell which Linux package to download.".to_string())?;
     let asset = manifest.asset_for(kind)?;
+    crate::applog::info(&format!(
+        "update download: {} {} from {}",
+        manifest.version,
+        kind.package_label(),
+        asset.download_url
+    ));
     let staged = staged_path_for_kind(kind, &manifest.version, &updates_dir())?;
     download_asset_to(&asset, &manifest.version, &staged, kind, cancel, progress)
 }
@@ -1292,6 +1362,58 @@ mod tests {
             install_command_for(UpdateKind::AppImage, path, "ID=ubuntu\n"),
             None
         );
+    }
+
+    #[test]
+    fn the_log_line_names_the_linux_package_and_its_asset() {
+        let hash = "b".repeat(64);
+        let deb = UpdateAsset {
+            download_url: "https://example.com/crafthost_9.9.9_amd64.deb".into(),
+            sha256: hash.clone(),
+            size: 7,
+        };
+        let manifest = UpdateManifest {
+            version: "9.9.9".into(),
+            download_url: "https://example.com/Crafthost-9.9.9.exe".into(),
+            sha256: hash.clone(),
+            size: 1,
+            notes: String::new(),
+            mandatory: false,
+            linux: LinuxAssets {
+                appimage: None,
+                deb: Some(deb),
+                rpm: None,
+            },
+        };
+        let line = describe_check(&manifest, true, Some(UpdateKind::Deb));
+        assert!(line.contains(CURRENT_VERSION), "{line}");
+        assert!(line.contains("feed 9.9.9, newer=true"), "{line}");
+        assert!(
+            line.contains("this install: deb package; the feed has its package"),
+            "{line}"
+        );
+        let rpm = describe_check(&manifest, true, Some(UpdateKind::Rpm));
+        assert!(
+            rpm.contains("The update feed has no rpm package"),
+            "a missing package must be the logged reason: {rpm}"
+        );
+        let unknown = describe_check(&manifest, true, None);
+        assert!(unknown.contains("an unknown Linux package"), "{unknown}");
+    }
+
+    #[test]
+    fn a_package_install_tells_the_user_to_finish_and_reopen() {
+        for kind in [UpdateKind::Deb, UpdateKind::Rpm] {
+            let next = install_next_step(kind);
+            assert!(next.contains("Finish the install"), "{next}");
+            assert!(next.contains("close and reopen Crafthost"), "{next}");
+            assert!(next.contains("servers keep running"), "{next}");
+        }
+        for kind in [UpdateKind::Windows, UpdateKind::AppImage] {
+            let next = install_next_step(kind);
+            assert!(next.contains("replaces its own file"), "{next}");
+            assert!(next.contains("restarts"), "{next}");
+        }
     }
 
     #[test]

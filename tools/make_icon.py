@@ -17,8 +17,9 @@ ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "assets"
 # Windows asks for these sizes in Explorer, the taskbar and Alt-Tab.
 SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
-# The four sizes the app reports and tests.
-REPORTED = [16, 32, 48, 256]
+# Every PNG the Linux packages install under hicolor/apps. 64 and 128 are the
+# sizes a GNOME dock asks for at 1x and 2x scaling.
+REPORTED = [16, 32, 48, 64, 128, 256]
 
 AMBER = (217, 164, 65, 255)
 # The rails use the same near-black as the app's console surfaces.

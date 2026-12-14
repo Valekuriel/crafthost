@@ -55,13 +55,27 @@ impl Heartbeat {
     /// Starts the one worker. This call itself does no file or network work;
     /// the first request is due three seconds later.
     pub fn start(enabled: bool) -> Self {
+        Self::start_with(
+            crate::update::MANIFEST_URL,
+            &model::data_dir(),
+            enabled,
+            FIRST_DELAY,
+        )
+    }
+
+    /// The same worker with the site address, the install-ID folder and the
+    /// first delay injected. `start` uses the production values; the test runs
+    /// it against a loopback server in a scratch folder, on Windows and Linux.
+    fn start_with(manifest_url: &str, data_dir: &Path, enabled: bool, first: Duration) -> Self {
         let enabled = Arc::new(AtomicBool::new(enabled));
         let running = Arc::new(AtomicBool::new(true));
         let worker_enabled = enabled.clone();
         let worker_running = running.clone();
+        let endpoint = endpoint_for(manifest_url);
+        let dir = data_dir.to_path_buf();
         let _ = std::thread::Builder::new()
             .name("crafthost-heartbeat".to_string())
-            .spawn(move || run(&worker_enabled, &worker_running));
+            .spawn(move || run(&endpoint, &dir, first, &worker_enabled, &worker_running));
         Self { enabled, running }
     }
 
@@ -78,22 +92,28 @@ impl Drop for Heartbeat {
     }
 }
 
-fn run(enabled: &AtomicBool, running: &AtomicBool) {
+fn run(
+    endpoint: &str,
+    data_dir: &Path,
+    first: Duration,
+    enabled: &AtomicBool,
+    running: &AtomicBool,
+) {
     // The ID is created on first start even when sharing is off. It stays local
     // until a heartbeat is allowed.
-    let id = install_id().ok();
-    let endpoint = endpoint_for(crate::update::MANIFEST_URL);
+    let id = install_id_in(data_dir).ok();
     let body = id
         .as_deref()
         .map(|id| body_json(id, version::VERSION, os_name()));
     run_loop(
         enabled,
         running,
+        first,
         Instant::now,
         || std::thread::sleep(TICK),
         || {
             if let Some(body) = &body {
-                post(&endpoint, body, HTTP_TIMEOUT);
+                post(endpoint, body, HTTP_TIMEOUT);
             }
         },
     );
@@ -103,11 +123,12 @@ fn run(enabled: &AtomicBool, running: &AtomicBool) {
 fn run_loop(
     enabled: &AtomicBool,
     running: &AtomicBool,
+    first: Duration,
     mut now: impl FnMut() -> Instant,
     mut wait: impl FnMut(),
     mut send: impl FnMut(),
 ) {
-    let mut schedule = Schedule::new(now());
+    let mut schedule = Schedule::new(now(), first);
     while running.load(Ordering::SeqCst) {
         if enabled.load(Ordering::SeqCst) && schedule.due(now()) {
             send();
@@ -121,9 +142,9 @@ struct Schedule {
 }
 
 impl Schedule {
-    fn new(start: Instant) -> Self {
+    fn new(start: Instant, first: Duration) -> Self {
         Self {
-            next: start + FIRST_DELAY,
+            next: start + first,
         }
     }
 
@@ -181,10 +202,6 @@ fn post(endpoint: &str, body: &str, timeout: Duration) {
         .header("User-Agent", version::USER_AGENT)
         .header("Content-Type", "application/json")
         .send(body);
-}
-
-fn install_id() -> Result<String, String> {
-    install_id_in(&model::data_dir())
 }
 
 /// Reads the ID from `dir`, or makes one and writes it atomically. An invalid
@@ -362,6 +379,7 @@ mod tests {
         run_loop(
             &enabled,
             &running,
+            FIRST_DELAY,
             || start + Duration::from_secs(clock.get()),
             || {
                 clock.set(clock.get() + 1);
@@ -384,6 +402,7 @@ mod tests {
         run_loop(
             &enabled,
             &running,
+            FIRST_DELAY,
             || start + Duration::from_secs(clock.get()),
             || {
                 clock.set(clock.get() + 1);
@@ -406,6 +425,7 @@ mod tests {
         run_loop(
             &enabled,
             &running,
+            FIRST_DELAY,
             || start + Duration::from_secs(clock.get()),
             || {
                 clock.set(clock.get() + 1);
@@ -466,6 +486,85 @@ mod tests {
             Duration::from_millis(100),
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn the_started_worker_posts_this_system_and_version() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(pair) => break pair,
+                    Err(error) if Instant::now() < deadline => {
+                        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(error) => panic!("no heartbeat arrived: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            // Headers and body can arrive in separate segments.
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            loop {
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                let Some(head_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let header = String::from_utf8_lossy(&request[..head_end + 4]).to_string();
+                let length = header
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if request.len() >= head_end + 4 + length {
+                    break;
+                }
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            String::from_utf8_lossy(&request).to_string()
+        });
+        let dir = temp_dir("started-worker");
+        let worker = Heartbeat::start_with(
+            &format!("http://127.0.0.1:{port}/updates.json"),
+            &dir,
+            true,
+            Duration::from_millis(20),
+        );
+        let request = server.join().unwrap();
+        drop(worker);
+        assert!(
+            request.starts_with("POST /api/instances/heartbeat HTTP/1.1"),
+            "{request}"
+        );
+        let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+        let value: serde_json::Value =
+            serde_json::from_str(body.trim()).expect("the heartbeat body is JSON");
+        assert_eq!(value["os"], os_name(), "the platform must be named");
+        assert_eq!(value["version"], version::VERSION);
+        let id = value["id"].as_str().expect("an install id");
+        assert!(is_uuid_v4(id), "{id}");
+        assert_eq!(
+            fs::read_to_string(dir.join(INSTALL_ID_FILE))
+                .unwrap()
+                .trim(),
+            id,
+            "the next start must reuse the same install id"
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

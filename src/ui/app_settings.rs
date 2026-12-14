@@ -613,7 +613,7 @@ impl App {
             if system_installer {
                 ui.label(
                     RichText::new(
-                        "The system package manager may ask for your administrator password. Crafthost never starts apt, dnf or zypper with root rights.",
+                        "The system package manager may ask for your administrator password. Crafthost never starts apt, dnf or zypper with root rights. After the install finishes, close and reopen Crafthost to run the new version; your servers keep running.",
                     )
                     .size(10.5)
                     .color(theme::muted()),
@@ -688,7 +688,7 @@ impl App {
             }
             ui.label(
                 RichText::new(if system_installer {
-                    "The package comes from the Crafthost site. Crafthost verifies its SHA-256 and hands it to your system installer. It never runs the package manager as root."
+                    "The package comes from the Crafthost site. Crafthost verifies its SHA-256 and hands it to your system installer. It never runs the package manager as root. If no installer appears, the exact command is shown above."
                 } else {
                     "The update comes from the Crafthost site. Crafthost verifies the download's SHA-256 before offering it and never replaces this executable while it is running."
                 })
@@ -867,7 +867,11 @@ fn about_card(ui: &mut egui::Ui) {
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         card_header(ui, "About Crafthost", "Version and publisher", |_| {});
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
+            // The same mark as the title bar and the packaged icon, so About
+            // shows the app even when the dock falls back to a generic entry.
+            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(20.0), egui::Sense::hover());
+            crate::ui::title_bar::paint_logo(ui, rect);
             ui.label(
                 RichText::new(format!("Version {}", version::VERSION))
                     .size(11.0)

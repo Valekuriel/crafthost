@@ -14,12 +14,12 @@ pub struct ReleaseNote {
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     version: env!("CARGO_PKG_VERSION"),
     items: &[
-        "Server settings has a MOTD editor now. It previews the two lines as players see them in the server list, with every colour and format code, ready-made examples, and a warning when a line passes 59 visible characters.",
-        "Save MOTD writes only the MOTD to that server's server.properties. A running server reads it after a restart; /reload does not reread server.properties, and the card says so.",
-        "Server settings can set the icon too: choose PNG, JPEG or WebP, crop the centre square to 64×64, preview it, save it as server-icon.png, or remove the current one. Other formats are refused with a clear message.",
-        "The icon is always written as a fresh PNG in one atomic step. A running server shows it after its next restart.",
-        "Both cards keep the flat amber design. The app and its tests still listen on loopback only, so no firewall prompt appears.",
-        "This is a normal feature update, not a mandatory one.",
+        "The window now has its own title bar with the Crafthost mark and the exact version. The Linux packages also carry the Crafthost icon in every desktop size, so the dock, the taskbar and About show the real mark.",
+        "After an update, a short What's new window shows these notes once. The What's new link in About opens them again at any time.",
+        "The desktop app sends one anonymous instance heartbeat at start and then once a minute. It carries only a random install ID, the version and the operating system, and the website counter uses it. The setting is on by default and can be turned off.",
+        "The terminal UI keeps every hint on the last row and stays inside a small window. Its server view has a MOTD editor: two lines, a live preview, the same section-sign codes, and Enter saves while Esc cancels.",
+        "Linux updates work: the check runs at start, a newer version appears in Crafthost settings, an AppImage replaces itself and restarts, and a .deb or .rpm is downloaded, SHA-256 checked and handed to the system installer. Crafthost never asks for root, and it now says plainly when the installer does not open.",
+        "This is a normal update, not a mandatory one.",
     ],
 }];
 
@@ -52,21 +52,21 @@ mod tests {
     }
 
     #[test]
-    fn the_release_list_names_the_motd_editor_and_the_server_icon() {
+    fn the_release_list_names_every_change_in_this_release() {
         let note = notes_for(VERSION).expect("notes for the running version");
-        assert!(note.items.iter().any(|item| item.contains("MOTD editor")));
-        assert!(note
-            .items
-            .iter()
-            .any(|item| item.contains("server-icon.png")));
-        assert!(note
-            .items
-            .iter()
-            .any(|item| item.contains("/reload does not reread")));
-        assert!(note
-            .items
-            .iter()
-            .any(|item| item.contains("not a mandatory")));
-        assert!(note.items.iter().any(|item| item.contains("loopback")));
+        let all = note.items.join("\n");
+        for expected in [
+            "title bar",
+            "icon in every desktop size",
+            "heartbeat",
+            "website counter",
+            "last row",
+            "MOTD editor",
+            "AppImage replaces itself",
+            "system installer",
+            "not a mandatory",
+        ] {
+            assert!(all.contains(expected), "the notes must name {expected:?}");
+        }
     }
 }

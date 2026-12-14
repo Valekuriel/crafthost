@@ -4,11 +4,18 @@
 //! undecorated. The window icon and the ICO that `build.rs` embeds into the
 //! executable use the same flat amber rack mark. Each size is drawn at its
 //! own pixel size, so Windows never stretches one bitmap.
+//!
+//! On Linux the window also reports an app ID. A Wayland compositor and an X11
+//! window manager use it to match the window with `crafthost.desktop`, which is
+//! where the dock and the taskbar take the Crafthost icon from.
 
 use egui::{IconData, ViewportBuilder};
 
 pub const APP_NAME: &str = "Crafthost";
 pub const BRAND: &str = "CRAFTHOST";
+/// Must match the packaged `crafthost.desktop` file name, its `Icon=` value and
+/// its `StartupWMClass=`. All three are `crafthost`, lowercase.
+pub const APP_ID: &str = "crafthost";
 pub const INITIAL_SIZE: [f32; 2] = [1300.0, 840.0];
 pub const MINIMUM_SIZE: [f32; 2] = [1020.0, 640.0];
 
@@ -32,6 +39,7 @@ pub fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title(window_title())
+            .with_app_id(APP_ID)
             .with_inner_size(INITIAL_SIZE)
             .with_min_inner_size(MINIMUM_SIZE)
             .with_decorations(false)
@@ -131,6 +139,19 @@ mod tests {
         assert_eq!(viewport.decorations, Some(false));
         assert_eq!(viewport.inner_size, Some(INITIAL_SIZE.into()));
         assert_eq!(viewport.min_inner_size, Some(MINIMUM_SIZE.into()));
+    }
+
+    #[test]
+    fn the_window_reports_the_packaged_app_id() {
+        // The desktop file, its Icon= and the dock lookup all use this name.
+        assert_eq!(APP_ID, "crafthost");
+        assert_eq!(native_options().viewport.app_id.as_deref(), Some(APP_ID));
+        assert!(
+            APP_ID
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-'),
+            "a Linux app ID must be lowercase and match the .desktop file name"
+        );
     }
 
     #[test]

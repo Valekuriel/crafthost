@@ -1,4 +1,5 @@
 pub mod app;
+pub mod applog;
 pub mod backup;
 pub mod catalog;
 pub mod changelog;

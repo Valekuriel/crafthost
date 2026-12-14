@@ -9,6 +9,9 @@ DESKTOP="$ROOT/packaging/linux/crafthost.desktop"
 DIST="$ROOT/dist"
 BUILD="$ROOT/build/linux-packages"
 APPDIR="$BUILD/Crafthost.AppDir"
+# One app icon in every size the desktop asks for. A dock at 2x scaling picks
+# 64 or 128, not the scaled 256 bitmap.
+ICON_SIZES="16 32 48 64 128 256"
 
 if [ -z "$VERSION" ]; then
     echo "Could not read the package version from Cargo.toml." >&2
@@ -19,6 +22,13 @@ if [ ! -x "$BINARY" ]; then
     exit 1
 fi
 
+for size in $ICON_SIZES; do
+    if [ ! -f "$ROOT/assets/crafthost-$size.png" ]; then
+        echo "Missing icon source: assets/crafthost-$size.png" >&2
+        exit 1
+    fi
+done
+
 rm -rf "$DIST" "$BUILD"
 mkdir -p "$DIST" "$BUILD"
 
@@ -26,7 +36,10 @@ mkdir -p "$DIST" "$BUILD"
 DEBROOT="$BUILD/deb"
 install -Dm755 "$BINARY" "$DEBROOT/usr/bin/crafthost"
 install -Dm644 "$DESKTOP" "$DEBROOT/usr/share/applications/crafthost.desktop"
-install -Dm644 "$ICON" "$DEBROOT/usr/share/icons/hicolor/256x256/apps/crafthost.png"
+for size in $ICON_SIZES; do
+    install -Dm644 "$ROOT/assets/crafthost-$size.png" \
+        "$DEBROOT/usr/share/icons/hicolor/${size}x${size}/apps/crafthost.png"
+done
 mkdir -p "$DEBROOT/DEBIAN"
 cat > "$DEBROOT/DEBIAN/control" <<EOF
 Package: crafthost
@@ -36,10 +49,38 @@ Priority: optional
 Architecture: amd64
 Maintainer: Valekuriel
 Depends: libc6, libgcc-s1, libx11-6, libx11-xcb1, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libxcb-randr0, libxcb-xkb1, libxkbcommon0, libxkbcommon-x11-0, libxrandr2, libxi6, libxcursor1, libxinerama1, libwayland-client0, libwayland-cursor0, libwayland-egl1, libegl1, libgl1, libvulkan1
+Recommends: hicolor-icon-theme
 Description: Native desktop Minecraft server manager
  Crafthost creates, runs and manages Minecraft servers on this computer.
  It includes a live console, backups, Java management and a terminal UI.
 EOF
+# dpkg-deb does not run these by itself. Without the cache refresh a dock can
+# keep the old placeholder until the user logs out.
+cat > "$DEBROOT/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ]; then
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+    fi
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || true
+    fi
+fi
+exit 0
+EOF
+cat > "$DEBROOT/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+set -e
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || true
+fi
+exit 0
+EOF
+chmod 755 "$DEBROOT/DEBIAN/postinst" "$DEBROOT/DEBIAN/postrm"
 dpkg-deb --build --root-owner-group "$DEBROOT" "$DIST/crafthost_${VERSION}_amd64.deb"
 
 # Fedora and openSUSE. rpmbuild adds the shared-library requirements itself.
@@ -64,23 +105,42 @@ It includes a live console, backups, Java management and a terminal UI.
 rm -rf %{buildroot}
 install -Dm755 "$BINARY" %{buildroot}/usr/bin/crafthost
 install -Dm644 "$DESKTOP" %{buildroot}/usr/share/applications/crafthost.desktop
-install -Dm644 "$ICON" %{buildroot}/usr/share/icons/hicolor/256x256/apps/crafthost.png
+EOF
+for size in $ICON_SIZES; do
+    cat >> "$RPMTOP/SPECS/crafthost.spec" <<EOF
+install -Dm644 "$ROOT/assets/crafthost-$size.png" %{buildroot}/usr/share/icons/hicolor/${size}x${size}/apps/crafthost.png
+EOF
+done
+cat >> "$RPMTOP/SPECS/crafthost.spec" <<'EOF'
+
+%post
+/usr/bin/gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || :
+/usr/bin/update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || :
+
+%postun
+/usr/bin/gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || :
 
 %files
 /usr/bin/crafthost
 /usr/share/applications/crafthost.desktop
-/usr/share/icons/hicolor/256x256/apps/crafthost.png
 EOF
+for size in $ICON_SIZES; do
+    echo "/usr/share/icons/hicolor/${size}x${size}/apps/crafthost.png" \
+        >> "$RPMTOP/SPECS/crafthost.spec"
+done
 rpmbuild -bb --define "_topdir $RPMTOP" "$RPMTOP/SPECS/crafthost.spec"
 cp "$RPMTOP/RPMS/x86_64/crafthost-${VERSION}-1.x86_64.rpm" \
     "$DIST/crafthost-${VERSION}-1.x86_64.rpm"
 
-# Portable AppImage. AppRun installs the menu entry and icon on first run.
-mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" \
-    "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+# Portable AppImage. AppRun installs the menu entry and every icon size on the
+# first run. The root desktop file and icon must keep the name "crafthost".
+mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications"
 install -m755 "$BINARY" "$APPDIR/usr/bin/crafthost"
+for size in $ICON_SIZES; do
+    install -Dm644 "$ROOT/assets/crafthost-$size.png" \
+        "$APPDIR/usr/share/icons/hicolor/${size}x${size}/apps/crafthost.png"
+done
 install -m644 "$ICON" "$APPDIR/crafthost.png"
-install -m644 "$ICON" "$APPDIR/usr/share/icons/hicolor/256x256/apps/crafthost.png"
 install -m644 "$DESKTOP" "$APPDIR/crafthost.desktop"
 install -m644 "$DESKTOP" "$APPDIR/usr/share/applications/crafthost.desktop"
 install -m755 "$ROOT/packaging/linux/AppRun" "$APPDIR/AppRun"

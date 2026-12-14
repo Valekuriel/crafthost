@@ -9,4 +9,5 @@ Icon=crafthost
 Terminal=false
 Categories=Game;Utility;
 Keywords=minecraft;server;manager;
+StartupNotify=true
 StartupWMClass=crafthost
