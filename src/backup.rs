@@ -1,31 +1,90 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 
-/// Prefix used for archives created by the automatic backup schedule. Manual
-/// backups deliberately use a different prefix so retention cannot delete them.
+/// Prefix used for archives created by the automatic schedule. Retention
+/// identifies its own archives by the manifest reason, with this prefix as the
+/// fallback for archives written by older builds.
 pub const AUTO_BACKUP_PREFIX: &str = "auto-backup-";
-const AUTO_BACKUP_STEM: &str = "auto-backup";
+const MANUAL_BACKUP_PREFIX: &str = "backup-";
+const BEFORE_RESTORE_PREFIX: &str = "before-restore-";
+const MANIFEST_SUFFIX: &str = ".zip.json";
+const SHA_BUFFER: usize = 64 * 1024;
 
-/// Sort key for automatic archive names: timestamp first, then the collision
-/// serial. Plain filename order would put `...-2.zip` before `....zip` even
-/// though the serialized archive is newer.
-fn automatic_key(name: &str) -> (String, u32) {
-    let stem = name
-        .strip_prefix(AUTO_BACKUP_PREFIX)
-        .unwrap_or(name)
-        .strip_suffix(".zip")
-        .unwrap_or(name);
-    let mut parts = stem.split('-');
-    let timestamp = match (parts.next(), parts.next()) {
-        (Some(date), Some(time)) => format!("{date}-{time}"),
-        _ => stem.to_string(),
-    };
-    let serial = parts.next().and_then(|part| part.parse().ok()).unwrap_or(1);
-    (timestamp, serial)
+/// Why an archive exists. The reason is stored in the manifest and in the
+/// file name, so a backup stays explainable even if one of the two is removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Reason {
+    Manual,
+    Scheduled,
+    BeforeRestore,
+}
+
+impl Reason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Reason::Manual => "Manual",
+            Reason::Scheduled => "Scheduled",
+            Reason::BeforeRestore => "Before restore",
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Reason::Manual => MANUAL_BACKUP_PREFIX,
+            Reason::Scheduled => AUTO_BACKUP_PREFIX,
+            Reason::BeforeRestore => BEFORE_RESTORE_PREFIX,
+        }
+    }
+
+    fn from_name(name: &str) -> Self {
+        if name.starts_with(AUTO_BACKUP_PREFIX) {
+            Reason::Scheduled
+        } else if name.starts_with(BEFORE_RESTORE_PREFIX) {
+            Reason::BeforeRestore
+        } else {
+            Reason::Manual
+        }
+    }
+}
+
+/// Server details copied into every manifest. They are captured when the
+/// backup starts, so a later version switch cannot rewrite history.
+#[derive(Clone, Debug)]
+pub struct ArchiveContext {
+    pub server_id: String,
+    pub server_name: String,
+    pub minecraft_version: String,
+    pub loader: String,
+}
+
+/// The small JSON file written beside an archive.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub server_id: String,
+    pub server_name: String,
+    pub minecraft_version: String,
+    pub loader: String,
+    /// Local time with its UTC offset, for example `2026-12-14T18:05:00+01:00`.
+    pub created: String,
+    /// Size of the archive in bytes.
+    pub size: u64,
+    /// SHA-256 of the archive.
+    pub sha256: String,
+    pub reason: Reason,
+}
+
+/// One archive and the manifest written with it.
+#[derive(Clone, Debug)]
+pub struct Created {
+    pub path: PathBuf,
+    pub manifest: Manifest,
 }
 
 pub struct BackupInfo {
@@ -33,8 +92,15 @@ pub struct BackupInfo {
     pub name: String,
     pub size: u64,
     pub created: String,
-    /// Created by the automatic schedule, and therefore eligible for retention.
-    pub automatic: bool,
+    pub reason: Reason,
+    /// Empty for archives written before manifests existed.
+    pub sha256: String,
+}
+
+/// One archive that retention removed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Removal {
+    pub path: PathBuf,
 }
 
 /// Structured result of one automatic backup job. The cleanup failure is a
@@ -66,8 +132,37 @@ pub struct RestoreReport {
     pub worlds: Vec<String>,
 }
 
+/// A finished restore and the before-restore archive made just before it.
+pub struct RestoreOutcome {
+    pub report: RestoreReport,
+    pub before: Option<Created>,
+}
+
+/// How many scheduled archives retention keeps. `days` keeps every archive
+/// younger than that many days even when it is beyond `keep`; zero turns the
+/// day window off. Manual and before-restore archives are never removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retention {
+    pub keep: u32,
+    pub days: u32,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self { keep: 5, days: 0 }
+    }
+}
+
 pub fn backups_dir(server_dir: &Path) -> PathBuf {
     server_dir.join("backups")
+}
+
+fn manifest_path(archive: &Path) -> PathBuf {
+    let name = archive
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    archive.with_file_name(format!("{name}{MANIFEST_SUFFIX}"))
 }
 
 /// Optional backup location outside a server folder, keyed by the stable
@@ -126,33 +221,58 @@ fn add_tree(
     Ok(())
 }
 
-/// Zips the world folders and configuration files into `backups/`.
-pub fn create(server_dir: &Path, level_name: &str, world_only: bool) -> Result<PathBuf> {
-    create_with_prefix(server_dir, level_name, world_only, "backup")
+/// A short sentence for the failures the owner can act on. It is appended to
+/// the error the archive writer produced.
+fn io_advice(err: &anyhow::Error) -> &'static str {
+    for cause in err.chain() {
+        let Some(io) = cause.downcast_ref::<std::io::Error>() else {
+            continue;
+        };
+        match io.raw_os_error() {
+            // ENOSPC on Linux, ERROR_DISK_FULL on Windows.
+            Some(28) | Some(112) => {
+                return "There is no space left on the disk. Free some space and try again."
+            }
+            // ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION on Windows.
+            Some(32) | Some(33) => {
+                return "A file is in use by another program. Stop the server and try again."
+            }
+            _ if io.kind() == std::io::ErrorKind::PermissionDenied => {
+                return "A file could not be read or written because the folder is locked or \
+                        not writable. Stop the server and check the folder permissions."
+            }
+            _ => {}
+        }
+    }
+    ""
 }
 
-/// A scheduled backup. Its distinct prefix keeps it out of reach of manual
-/// cleanup and lets retention identify exactly the archives it owns.
-pub fn create_auto(server_dir: &Path, level_name: &str, world_only: bool) -> Result<PathBuf> {
-    create_with_prefix(server_dir, level_name, world_only, AUTO_BACKUP_STEM)
+fn archive_stamp() -> String {
+    chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
 }
 
-fn create_with_prefix(
-    server_dir: &Path,
-    level_name: &str,
-    world_only: bool,
-    prefix: &str,
-) -> Result<PathBuf> {
-    let dir = backups_dir(server_dir);
-    fs::create_dir_all(&dir).context("could not create backups folder")?;
-
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let mut path = dir.join(format!("{prefix}-{stamp}.zip"));
+fn unique_archive_path(dir: &Path, prefix: &str) -> PathBuf {
+    let stamp = archive_stamp();
+    let mut path = dir.join(format!("{prefix}{stamp}.zip"));
     let mut serial = 2;
     while path.exists() {
-        path = dir.join(format!("{prefix}-{stamp}-{serial}.zip"));
+        path = dir.join(format!("{prefix}{stamp}-{serial}.zip"));
         serial += 1;
     }
+    path
+}
+
+/// Zips the world folders and configuration files into `backups/` and writes
+/// the manifest beside the archive.
+pub fn create(
+    server_dir: &Path,
+    context: &ArchiveContext,
+    level_name: &str,
+    world_only: bool,
+    reason: Reason,
+) -> Result<Created> {
+    let dir = backups_dir(server_dir);
+    fs::create_dir_all(&dir).context("could not create backups folder")?;
 
     let level = if level_name.trim().is_empty() {
         "world"
@@ -164,8 +284,8 @@ fn create_with_prefix(
             "the world folder \"{level}\" does not exist yet - start the server once first"
         ));
     }
-    let mut roots: Vec<String> = Vec::new();
-    roots.push(level.to_string());
+    let path = unique_archive_path(&dir, reason.prefix());
+    let mut roots: Vec<String> = vec![level.to_string()];
     for sibling in [format!("{level}_nether"), format!("{level}_the_end")] {
         if server_dir.join(&sibling).is_dir() {
             roots.push(sibling);
@@ -173,7 +293,7 @@ fn create_with_prefix(
     }
 
     let result = (|| -> Result<()> {
-        let file = File::create(&path).context("could not create backup file")?;
+        let file = File::create(&path).context("could not create the backup file")?;
         let mut zip = zip::ZipWriter::new(file);
         let opts =
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -187,15 +307,120 @@ fn create_with_prefix(
                 }
             }
         }
-        zip.finish().context("could not finish backup")?;
+        zip.finish().context("could not finish the backup")?;
         Ok(())
     })();
     if let Err(err) = result {
         // A half-written zip must never be offered as a restorable backup.
         let _ = fs::remove_file(&path);
-        return Err(err);
+        return Err(with_advice(err, "the archive could not be written"));
     }
-    Ok(path)
+
+    let size = fs::metadata(&path)
+        .with_context(|| format!("could not read the size of {}", path.display()))?
+        .len();
+    let sha256 = sha256_file(&path)
+        .with_context(|| format!("could not read {} to hash it", path.display()))?;
+    let manifest = Manifest {
+        server_id: context.server_id.clone(),
+        server_name: context.server_name.clone(),
+        minecraft_version: context.minecraft_version.clone(),
+        loader: context.loader.clone(),
+        created: chrono::Local::now().to_rfc3339(),
+        size,
+        sha256,
+        reason,
+    };
+    if let Err(err) = write_manifest(&path, &manifest) {
+        let _ = fs::remove_file(&path);
+        return Err(err.context("the manifest could not be written, so the archive was removed"));
+    }
+    Ok(Created { path, manifest })
+}
+
+fn with_advice(err: anyhow::Error, what: &str) -> anyhow::Error {
+    let advice = io_advice(&err);
+    if advice.is_empty() {
+        err.context(what.to_string())
+    } else {
+        err.context(format!("{what}. {advice}"))
+    }
+}
+
+fn write_manifest(archive: &Path, manifest: &Manifest) -> Result<()> {
+    let path = manifest_path(archive);
+    let text = serde_json::to_string_pretty(manifest).context("could not encode the manifest")?;
+    fs::write(&path, text).with_context(|| format!("could not write {}", path.display()))
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut digest = crate::minecraft::Sha256::new();
+    let mut buffer = vec![0u8; SHA_BUFFER];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    Ok(digest.finish_hex())
+}
+
+/// Reads the manifest beside an archive. Older archives return `None`; the
+/// caller then derives the reason and time from the file itself.
+pub fn read_manifest(archive: &Path) -> Option<Manifest> {
+    let text = fs::read_to_string(manifest_path(archive)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn display_time(manifest: Option<&Manifest>, path: &Path) -> String {
+    if let Some(manifest) = manifest {
+        if let Ok(time) = chrono::DateTime::parse_from_rfc3339(&manifest.created) {
+            return time
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string();
+        }
+    }
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .map(|time| {
+            let local: chrono::DateTime<chrono::Local> = time.into();
+            local.format("%Y-%m-%d %H:%M").to_string()
+        })
+        .unwrap_or_else(|_| "-".to_string())
+}
+
+fn modified_unix(path: &Path) -> i64 {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// The timestamp and same-second serial used for ordering and retention.
+/// Plain filename order would put `...-2.zip` before `....zip` even though the
+/// second archive is newer.
+fn archive_key(name: &str) -> (String, u32) {
+    let stem = name.strip_suffix(".zip").unwrap_or(name);
+    let parts: Vec<&str> = stem.split('-').collect();
+    for index in 0..parts.len().saturating_sub(1) {
+        if parts[index].len() == 8
+            && parts[index].chars().all(|ch| ch.is_ascii_digit())
+            && parts[index + 1].len() == 6
+            && parts[index + 1].chars().all(|ch| ch.is_ascii_digit())
+        {
+            let serial = parts
+                .get(index + 2)
+                .and_then(|part| part.parse().ok())
+                .unwrap_or(1);
+            return (format!("{}-{}", parts[index], parts[index + 1]), serial);
+        }
+    }
+    (stem.to_string(), 0)
 }
 
 fn migration_excluded(name: &str) -> bool {
@@ -218,13 +443,7 @@ fn migration_excluded(name: &str) -> bool {
 pub fn create_migration(server_dir: &Path) -> Result<PathBuf> {
     let backups = backups_dir(server_dir);
     fs::create_dir_all(&backups).context("could not create backups folder")?;
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let mut path = backups.join(format!("pre-migration-{stamp}.zip"));
-    let mut serial = 2;
-    while path.exists() {
-        path = backups.join(format!("pre-migration-{stamp}-{serial}.zip"));
-        serial += 1;
-    }
+    let path = unique_archive_path(&backups, "pre-migration-");
 
     let result = (|| -> Result<()> {
         let file = File::create(&path).context("could not create migration backup")?;
@@ -251,11 +470,12 @@ pub fn create_migration(server_dir: &Path) -> Result<PathBuf> {
     })();
     if let Err(err) = result {
         let _ = fs::remove_file(&path);
-        return Err(err);
+        return Err(with_advice(err, "the safety archive could not be written"));
     }
     Ok(path)
 }
 
+/// Lists every archive in `backups/`, newest first, with its manifest details.
 pub fn list(server_dir: &Path) -> Vec<BackupInfo> {
     let dir = backups_dir(server_dir);
     let mut out = Vec::new();
@@ -269,67 +489,81 @@ pub fn list(server_dir: &Path) -> Vec<BackupInfo> {
         }
         let meta = entry.metadata().ok();
         let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        let created = meta
-            .and_then(|m| m.modified().ok())
-            .map(|t| {
-                let dt: chrono::DateTime<chrono::Local> = t.into();
-                dt.format("%Y-%m-%d %H:%M").to_string()
-            })
-            .unwrap_or_else(|| "-".to_string());
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
+        let manifest = read_manifest(&path);
+        let reason = manifest
+            .as_ref()
+            .map(|manifest| manifest.reason)
+            .unwrap_or_else(|| Reason::from_name(&name));
+        let sha256 = manifest
+            .as_ref()
+            .map(|manifest| manifest.sha256.clone())
+            .unwrap_or_default();
         out.push(BackupInfo {
-            automatic: name.starts_with(AUTO_BACKUP_PREFIX),
+            created: display_time(manifest.as_ref(), &path),
+            reason,
             name,
             path,
             size,
-            created,
+            sha256,
         });
     }
-    out.sort_by(|a, b| {
-        if a.automatic && b.automatic {
-            automatic_key(&b.name).cmp(&automatic_key(&a.name))
-        } else {
-            // Automatic names sort before manual/pre-migration names, which is
-            // also how retention groups them.
-            b.name.cmp(&a.name)
-        }
-    });
+    out.sort_by_key(|backup| std::cmp::Reverse(archive_key(&backup.name)));
     out
 }
 
-/// Deletes the oldest automatic archives beyond `keep`. Manual backups and
-/// pre-migration archives cannot match the automatic prefix and are preserved.
-pub fn prune_auto(
+/// Deletes the archives the retention rule allows. Scheduled archives younger
+/// than `days` (when set) and the newest `keep` are preserved. Manual,
+/// pre-migration and before-restore archives are never candidates.
+pub fn apply_retention(
     server_dir: &Path,
-    keep: usize,
-) -> std::result::Result<Vec<PathBuf>, PruneFailure> {
-    let keep = keep.max(1);
-    let mut automatic: Vec<BackupInfo> = list(server_dir)
+    rule: Retention,
+    now: i64,
+) -> std::result::Result<Vec<Removal>, PruneFailure> {
+    let keep = rule.keep.max(1) as usize;
+    let cutoff = (rule.days > 0).then(|| now - i64::from(rule.days) * 86_400);
+    let scheduled: Vec<BackupInfo> = list(server_dir)
         .into_iter()
-        .filter(|backup| backup.automatic)
+        .filter(|backup| backup.reason == Reason::Scheduled)
         .collect();
-    automatic.sort_by_key(|backup| std::cmp::Reverse(automatic_key(&backup.name)));
     let mut removed = Vec::new();
-    for backup in automatic.into_iter().skip(keep) {
-        fs::remove_file(&backup.path).map_err(|error| PruneFailure {
-            detail: format!("could not remove old backup {}: {error}", backup.name),
+    for (index, backup) in scheduled.iter().enumerate() {
+        if index < keep {
+            continue;
+        }
+        if let Some(cutoff) = cutoff {
+            if modified_unix(&backup.path) >= cutoff {
+                continue;
+            }
+        }
+        delete(&backup.path).map_err(|error| PruneFailure {
+            detail: format!("could not remove old backup {}: {error:#}", backup.name),
         })?;
-        removed.push(backup.path);
+        removed.push(Removal {
+            path: backup.path.clone(),
+        });
     }
     Ok(removed)
 }
 
-/// Runs retention for a freshly created automatic archive and keeps the
-/// cleanup failure typed for the job result.
-pub fn finish_auto_backup(dir: &Path, keep: usize) -> BackupRunOutcome {
-    match prune_auto(dir, keep) {
-        Ok(removed) => BackupRunOutcome {
-            removed: removed.len(),
-            cleanup_error: None,
-        },
+/// Runs retention and writes one INFO line per removed archive to the app log.
+pub fn apply_retention_logged(server_dir: &Path, rule: Retention, now: i64) -> BackupRunOutcome {
+    match apply_retention(server_dir, rule, now) {
+        Ok(removed) => {
+            for removal in &removed {
+                crate::applog::info(&format!(
+                    "Backup retention: removed {}",
+                    removal.path.display()
+                ));
+            }
+            BackupRunOutcome {
+                removed: removed.len(),
+                cleanup_error: None,
+            }
+        }
         Err(error) => BackupRunOutcome {
             removed: 0,
             cleanup_error: Some(error.detail),
@@ -358,6 +592,40 @@ fn world_root(rel: &Path) -> Option<PathBuf> {
 /// Restores a backup without progress reporting.
 pub fn restore(server_dir: &Path, archive_path: &Path) -> Result<RestoreReport> {
     restore_with_progress(server_dir, archive_path, &mut |_, _| {})
+}
+
+/// Saves the current world as a before-restore archive, then restores the
+/// chosen one. If the snapshot cannot be written, nothing is replaced.
+pub fn restore_with_snapshot(
+    server_dir: &Path,
+    archive_path: &Path,
+    context: &ArchiveContext,
+    level_name: &str,
+    progress: &mut dyn FnMut(f32, &str),
+) -> Result<RestoreOutcome> {
+    let level = if level_name.trim().is_empty() {
+        "world"
+    } else {
+        level_name.trim()
+    };
+    let before = if server_dir.join(level).is_dir() {
+        progress(0.01, "Saving the current world");
+        Some(
+            create(server_dir, context, level, false, Reason::BeforeRestore).context(
+                "restore stopped before any change: the current world could not be saved first",
+            )?,
+        )
+    } else {
+        None
+    };
+    progress(0.08, "Restoring the chosen backup");
+    let report = {
+        let mut mapped = |fraction: f32, message: &str| {
+            progress(0.08 + 0.92 * fraction, message);
+        };
+        restore_with_progress(server_dir, archive_path, &mut mapped)?
+    };
+    Ok(RestoreOutcome { report, before })
 }
 
 /// Extracts a backup into the server folder, replacing the world files it contains.
@@ -423,10 +691,14 @@ pub fn restore_with_progress(
     // Configuration files are copied only after the world is in place. If that
     // fails, the previous world is still in `old_root` for recovery.
     if let Err(err) = copy_extras(server_dir, &staging, &world_roots) {
-        return Err(err.context(format!(
-            "worlds were restored, but configuration files could not be copied; the previous world is kept in {}",
-            old_root.display()
-        )));
+        return Err(with_advice(
+            err.context(format!(
+                "the world folders were replaced, but configuration files could not be copied; \
+                 the previous world is kept in {}",
+                old_root.display()
+            )),
+            "the restore stopped halfway",
+        ));
     }
     progress(0.98, "Finishing restore");
     let _ = fs::remove_dir_all(&old_root);
@@ -491,12 +763,18 @@ fn install_worlds(
         let _ = fs::remove_dir_all(old_root);
         // Say that the rollback succeeded: the caller otherwise only sees the
         // swap failure and cannot tell whether the previous world is still there.
-        return Err(err.context("the previous world was restored"));
+        return Err(with_advice(
+            err.context("the previous world was restored"),
+            "the restore stopped halfway",
+        ));
     }
-    Err(anyhow::anyhow!(
-        "{err:#}; rollback also failed ({}); the previous world is in {}",
-        rollback_errors.join("; "),
-        old_root.display()
+    Err(with_advice(
+        anyhow::anyhow!(
+            "{err:#}; rollback also failed ({}); the previous world is in {}",
+            rollback_errors.join("; "),
+            old_root.display()
+        ),
+        "the restore stopped halfway",
     ))
 }
 
@@ -539,9 +817,20 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Deletes one archive and the manifest written beside it.
 pub fn delete(path: &Path) -> Result<()> {
     fs::remove_file(path)?;
-    Ok(())
+    let manifest = manifest_path(path);
+    match fs::remove_file(&manifest) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "the archive was deleted, but {} remains",
+                manifest.display()
+            )
+        }),
+    }
 }
 
 pub fn human_size(bytes: u64) -> String {
@@ -557,6 +846,17 @@ pub fn human_size(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
+}
+
+/// Writes a small file into a zip, used by tests.
+#[cfg(test)]
+fn zip_entry_bytes(archive: &Path, name: &str) -> Vec<u8> {
+    let file = File::open(archive).unwrap();
+    let mut zip = zip::ZipArchive::new(file).unwrap();
+    let mut entry = zip.by_name(name).unwrap();
+    let mut out = Vec::new();
+    entry.read_to_end(&mut out).unwrap();
+    out
 }
 
 #[cfg(test)]
@@ -585,123 +885,160 @@ mod tests {
         Scratch(dir)
     }
 
-    #[test]
-    fn backup_and_restore_world() {
-        let dir = scratch("backup");
+    fn context(id: &str) -> ArchiveContext {
+        ArchiveContext {
+            server_id: id.to_string(),
+            server_name: "Backup Server".to_string(),
+            minecraft_version: "1.21.8".to_string(),
+            loader: "Paper".to_string(),
+        }
+    }
+
+    fn sample_world(dir: &Path) {
         fs::create_dir_all(dir.join("world/region")).unwrap();
-        fs::write(dir.join("world/level.dat"), b"old world").unwrap();
+        fs::write(dir.join("world/level.dat"), b"original level").unwrap();
         fs::write(dir.join("world/region/r.0.0.mca"), b"region").unwrap();
         fs::write(dir.join("server.properties"), b"server-port=25565\n").unwrap();
+    }
 
-        let archive = create(&dir, "world", false).unwrap();
-        assert!(archive.is_file());
-        assert_eq!(list(&dir).len(), 1);
+    #[test]
+    fn backup_writes_an_archive_and_a_manifest_with_the_server_details() {
+        let dir = scratch("backup-manifest");
+        sample_world(&dir);
 
-        fs::write(dir.join("world/level.dat"), b"new world").unwrap();
-        fs::remove_file(dir.join("world/region/r.0.0.mca")).unwrap();
-        fs::write(dir.join("world/region/r.9.9.mca"), b"new chunk").unwrap();
-
-        let mut stages: Vec<(f32, String)> = Vec::new();
-        let report = restore_with_progress(&dir, &archive, &mut |fraction, message| {
-            stages.push((fraction, message.to_string()));
-        })
-        .unwrap();
-        assert_eq!(report.worlds, vec!["world"]);
-        assert!(
-            stages
-                .iter()
-                .any(|(_, message)| message == "Swapping world folders"),
-            "restore should report its stages: {stages:?}"
-        );
-        assert!(
-            stages
-                .last()
-                .map(|(fraction, _)| *fraction > 0.9)
-                .unwrap_or(false),
-            "restore should finish near 100%: {stages:?}"
-        );
-        assert_eq!(fs::read(dir.join("world/level.dat")).unwrap(), b"old world");
-        assert!(
-            !dir.join("world/region/r.9.9.mca").exists(),
-            "a restore should replace the world folder, not leave newer chunks behind"
+        let created = create(&dir, &context("server-a"), "world", true, Reason::Manual).unwrap();
+        assert!(created.path.is_file());
+        assert!(created
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("backup-"));
+        assert_eq!(
+            zip_entry_bytes(&created.path, "world/level.dat"),
+            b"original level"
         );
         assert_eq!(
-            fs::read(dir.join("world/region/r.0.0.mca")).unwrap(),
+            zip_entry_bytes(&created.path, "world/region/r.0.0.mca"),
             b"region"
         );
 
-        delete(&archive).unwrap();
-        assert!(list(&dir).is_empty());
+        let manifest = read_manifest(&created.path).expect("a manifest beside the archive");
+        assert_eq!(manifest.server_id, "server-a");
+        assert_eq!(manifest.server_name, "Backup Server");
+        assert_eq!(manifest.minecraft_version, "1.21.8");
+        assert_eq!(manifest.loader, "Paper");
+        assert_eq!(manifest.reason, Reason::Manual);
+        assert_eq!(manifest.size, fs::metadata(&created.path).unwrap().len());
+        assert_eq!(manifest.sha256, sha256_file(&created.path).unwrap());
+        assert_eq!(
+            manifest_path(&created.path),
+            created.path.with_file_name(format!(
+                "{}{}",
+                created.path.file_name().unwrap().to_string_lossy(),
+                MANIFEST_SUFFIX
+            ))
+        );
+        assert!(manifest.created.contains('T'), "{}", manifest.created);
+        let text = fs::read_to_string(manifest_path(&created.path)).unwrap();
+        assert!(
+            text.contains("\"reason\": \"manual\""),
+            "the manifest stores a stable reason: {text}"
+        );
+
+        let listed = list(&dir);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].reason, Reason::Manual);
+        assert_eq!(listed[0].sha256, manifest.sha256);
+        assert!(!listed[0].created.is_empty());
     }
 
     #[test]
-    fn automatic_backups_get_the_auto_prefix_and_prune_only_auto_archives() {
-        let dir = scratch("automatic-backup-prune");
-        fs::create_dir_all(dir.join("world/region")).unwrap();
-        fs::write(dir.join("world/level.dat"), b"world").unwrap();
-
-        let automatic = create_auto(&dir, "world", true).unwrap();
-        assert!(
-            automatic
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with(AUTO_BACKUP_PREFIX),
-            "automatic backups need their own prefix: {}",
-            automatic.display()
-        );
-        let manual = create(&dir, "world", true).unwrap();
-        let migration = dir.join("backups/pre-migration-20200101-000000.zip");
-        fs::write(&migration, b"not parsed by retention").unwrap();
-
-        // Add older automatic archives directly; retention only reads names.
-        for stamp in ["20200101-000000", "20200102-000000", "20200103-000000"] {
-            fs::write(
-                backups_dir(&dir).join(format!("auto-backup-{stamp}.zip")),
-                b"old",
+    fn retention_keeps_the_newest_and_the_day_window() {
+        let dir = scratch("retention");
+        sample_world(&dir);
+        for _ in 0..3 {
+            create(
+                &dir,
+                &context("retention"),
+                "world",
+                true,
+                Reason::Scheduled,
             )
             .unwrap();
         }
+        let manual = create(&dir, &context("retention"), "world", true, Reason::Manual).unwrap();
+        let before = create(
+            &dir,
+            &context("retention"),
+            "world",
+            true,
+            Reason::BeforeRestore,
+        )
+        .unwrap();
+        let migration = backups_dir(&dir).join("pre-migration-20200101-000000.zip");
+        fs::write(&migration, b"not parsed by retention").unwrap();
 
-        let removed = prune_auto(&dir, 2).unwrap();
-        assert_eq!(removed.len(), 2, "the newest two automatic archives stay");
-        assert!(
-            automatic.is_file(),
-            "retention must keep the newest archive"
-        );
-        assert!(
-            manual.is_file(),
-            "retention must never delete a manual backup"
-        );
-        assert!(
-            migration.is_file(),
-            "retention must never delete a pre-migration backup"
-        );
-        let automatic_left: Vec<String> = list(&dir)
-            .into_iter()
-            .filter(|backup| backup.automatic)
-            .map(|backup| backup.name)
-            .collect();
-        assert_eq!(
-            automatic_left.len(),
-            2,
-            "keep exactly the newest two: {automatic_left:?}"
-        );
+        // The day window protects the recent scheduled archives.
+        let kept = apply_retention(
+            &dir,
+            Retention { keep: 1, days: 30 },
+            chrono::Local::now().timestamp(),
+        )
+        .unwrap();
+        assert!(kept.is_empty(), "recent archives are inside the day window");
 
-        // A zero value is clamped instead of deleting every archive.
-        prune_auto(&dir, 0).unwrap();
+        let removed = apply_retention(
+            &dir,
+            Retention { keep: 1, days: 0 },
+            chrono::Local::now().timestamp(),
+        )
+        .unwrap();
+        assert_eq!(removed.len(), 2, "only the newest scheduled archive stays");
+        for removal in &removed {
+            assert!(
+                !removal.path.exists() && !manifest_path(&removal.path).exists(),
+                "retention removes the archive and its manifest together"
+            );
+        }
+        assert!(manual.path.is_file(), "a manual archive is never removed");
+        assert!(
+            before.path.is_file(),
+            "a before-restore archive is never removed"
+        );
+        assert!(migration.is_file(), "a pre-migration archive is preserved");
         assert_eq!(
             list(&dir)
                 .into_iter()
-                .filter(|backup| backup.automatic)
+                .filter(|backup| backup.reason == Reason::Scheduled)
                 .count(),
-            1,
-            "retention always keeps at least the newest automatic backup"
+            1
+        );
+
+        // A zero keep count is clamped, never a mass deletion.
+        apply_retention(&dir, Retention { keep: 0, days: 0 }, 0).unwrap();
+        assert_eq!(
+            list(&dir)
+                .into_iter()
+                .filter(|backup| backup.reason == Reason::Scheduled)
+                .count(),
+            1
         );
     }
 
     #[test]
-    fn list_orders_same_second_archives_like_retention() {
+    fn a_running_second_create_gets_its_own_name_and_manifest() {
+        let dir = scratch("same-second");
+        sample_world(&dir);
+        let first = create(&dir, &context("same"), "world", true, Reason::Manual).unwrap();
+        let second = create(&dir, &context("same"), "world", true, Reason::Manual).unwrap();
+        assert_ne!(first.path, second.path);
+        assert!(read_manifest(&second.path).is_some());
+        assert_eq!(list(&dir).len(), 2);
+    }
+
+    #[test]
+    fn list_orders_same_second_archives_newest_first() {
         let dir = scratch("same-second-order");
         let backups = backups_dir(&dir);
         fs::create_dir_all(&backups).unwrap();
@@ -712,11 +1049,7 @@ mod tests {
         ] {
             fs::write(backups.join(name), b"archive").unwrap();
         }
-        let names: Vec<String> = list(&dir)
-            .into_iter()
-            .filter(|backup| backup.automatic)
-            .map(|backup| backup.name)
-            .collect();
+        let names: Vec<String> = list(&dir).into_iter().map(|backup| backup.name).collect();
         assert_eq!(
             names,
             vec![
@@ -727,21 +1060,21 @@ mod tests {
             "list order must agree with retention's newest-first serial order"
         );
 
-        let removed = prune_auto(&dir, 1).unwrap();
-        assert_eq!(removed.len(), 2, "retention removes the same two oldest");
-        assert!(
-            backups.join("auto-backup-20200101-000000-3.zip").is_file(),
-            "retention must keep the archive list's first row"
-        );
+        let removed = apply_retention(
+            &dir,
+            Retention { keep: 1, days: 0 },
+            chrono::Local::now().timestamp(),
+        )
+        .unwrap();
+        assert_eq!(removed.len(), 2);
+        assert!(backups.join("auto-backup-20200101-000000-3.zip").is_file());
         assert!(!backups.join("auto-backup-20200101-000000-2.zip").exists());
-        assert!(!backups.join("auto-backup-20200101-000000.zip").exists());
     }
 
     #[test]
     fn prune_failure_is_reported_as_a_typed_outcome() {
         let dir = scratch("prune-failure");
-        fs::create_dir_all(dir.join("world")).unwrap();
-        fs::write(dir.join("world/level.dat"), b"world").unwrap();
+        sample_world(&dir);
         let backups = backups_dir(&dir);
         fs::create_dir_all(&backups).unwrap();
 
@@ -749,8 +1082,12 @@ mod tests {
         // file. It is old enough to be pruned after the fresh archive exists.
         let stuck = backups.join("auto-backup-20200101-000000.zip");
         fs::create_dir_all(&stuck).unwrap();
-        create_auto(&dir, "world", true).unwrap();
-        let outcome = finish_auto_backup(&dir, 1);
+        create(&dir, &context("stuck"), "world", true, Reason::Scheduled).unwrap();
+        let outcome = apply_retention_logged(
+            &dir,
+            Retention { keep: 1, days: 0 },
+            chrono::Local::now().timestamp(),
+        );
         assert_eq!(outcome.removed, 0);
         assert!(
             outcome.cleanup_error.is_some(),
@@ -758,7 +1095,7 @@ mod tests {
         );
         assert!(stuck.is_dir(), "the failed deletion should leave the path");
 
-        let direct = prune_auto(&dir, 1).unwrap_err();
+        let direct = apply_retention(&dir, Retention { keep: 1, days: 0 }, 0).unwrap_err();
         assert!(
             direct.detail.contains("could not remove old backup"),
             "retention exposes its own typed failure: {direct}"
@@ -766,13 +1103,69 @@ mod tests {
     }
 
     #[test]
+    fn restore_keeps_a_before_restore_copy_to_undo() {
+        let dir = scratch("restore-snapshot");
+        sample_world(&dir);
+        let archive = create(&dir, &context("undo"), "world", true, Reason::Manual).unwrap();
+        fs::write(dir.join("world/level.dat"), b"new world").unwrap();
+        fs::write(dir.join("world/region/r.9.9.mca"), b"new chunk").unwrap();
+
+        let mut stages: Vec<(f32, String)> = Vec::new();
+        let outcome = restore_with_snapshot(
+            &dir,
+            &archive.path,
+            &context("undo"),
+            "world",
+            &mut |fraction, message| stages.push((fraction, message.to_string())),
+        )
+        .unwrap();
+        assert_eq!(outcome.report.worlds, vec!["world"]);
+        assert_eq!(
+            fs::read(dir.join("world/level.dat")).unwrap(),
+            b"original level"
+        );
+        assert!(
+            !dir.join("world/region/r.9.9.mca").exists(),
+            "a restore should replace the whole world folder"
+        );
+        let before = outcome.before.expect("the previous world is kept");
+        assert_eq!(before.manifest.reason, Reason::BeforeRestore);
+        assert!(before
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("before-restore-"));
+        assert!(
+            stages
+                .iter()
+                .any(|(_, message)| message == "Saving the current world"),
+            "the snapshot stage must be reported: {stages:?}"
+        );
+
+        // Undo once: the before-restore archive still holds the replaced world.
+        let undone = restore_with_snapshot(
+            &dir,
+            &before.path,
+            &context("undo"),
+            "world",
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(dir.join("world/level.dat")).unwrap(),
+            b"new world",
+            "restoring the before-restore archive undoes the restore"
+        );
+        assert!(undone.before.is_some());
+    }
+
+    #[test]
     fn failed_restore_keeps_the_current_world() {
         use std::io::Write;
 
         let dir = scratch("restore-failure");
-        fs::create_dir_all(dir.join("world/region")).unwrap();
-        fs::write(dir.join("world/level.dat"), b"current world").unwrap();
-        fs::write(dir.join("world/region/r.0.0.mca"), b"current chunk").unwrap();
+        sample_world(&dir);
 
         // Structurally valid, but `world/region` is a file while another entry
         // needs it to be a folder: extraction fails after the world was scanned.
@@ -793,12 +1186,12 @@ mod tests {
         assert!(restore(&dir, &archive).is_err());
         assert_eq!(
             fs::read(dir.join("world/level.dat")).unwrap(),
-            b"current world",
+            b"original level",
             "a failed restore must not destroy the current world"
         );
         assert_eq!(
             fs::read(dir.join("world/region/r.0.0.mca")).unwrap(),
-            b"current chunk"
+            b"region"
         );
         assert!(
             fs::read_dir(&*dir).unwrap().all(|entry| !entry
@@ -815,11 +1208,10 @@ mod tests {
         use std::io::Write;
 
         let dir = scratch("restore-config-failure");
-        fs::create_dir_all(dir.join("world/region")).unwrap();
-        fs::write(dir.join("world/level.dat"), b"current world").unwrap();
-        fs::write(dir.join("world/region/r.0.0.mca"), b"current chunk").unwrap();
+        sample_world(&dir);
         // A directory where a config file should go makes the copy after the
         // swap fail, so the kept old world must be reported for recovery.
+        fs::remove_file(dir.join("server.properties")).unwrap();
         fs::create_dir_all(dir.join("server.properties")).unwrap();
 
         let archive = dir.join("backup.zip");
@@ -862,7 +1254,7 @@ mod tests {
             .expect("the previous world must be kept for recovery");
         assert_eq!(
             fs::read(old_root.join("world/level.dat")).unwrap(),
-            b"current world"
+            b"original level"
         );
         assert!(
             text.contains(&old_root.display().to_string()),

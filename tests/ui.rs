@@ -706,6 +706,23 @@ fn compare_with_baseline(image: &image::RgbaImage, name: &str) {
 
 type Bounds = (f32, f32, f32, f32);
 
+fn manual_archive(dir: &std::path::Path, id: &str) -> PathBuf {
+    crafthost::backup::create(
+        dir,
+        &crafthost::backup::ArchiveContext {
+            server_id: id.to_string(),
+            server_name: id.to_string(),
+            minecraft_version: "1.21.8".to_string(),
+            loader: "Paper".to_string(),
+        },
+        "world",
+        true,
+        crafthost::backup::Reason::Manual,
+    )
+    .unwrap()
+    .path
+}
+
 fn bounds(harness: &Harness<'_, App>, label: &str) -> Bounds {
     let node = harness.get_by_label(label);
     let b = node.raw_bounds().expect("node has bounds");
@@ -8798,11 +8815,30 @@ fn backup_and_restore_through_ui() {
         .map(|u| u.backups.len())
         .unwrap_or(0);
     assert_eq!(count, 1, "one backup should be listed after creating it");
+    assert!(
+        harness.state().server_ui.get("backups").is_some_and(|u| u
+            .backups
+            .iter()
+            .any(|backup| backup.reason == crafthost::backup::Reason::Manual)),
+        "a created backup must be listed as a manual archive"
+    );
     assert_inside(
         "backups",
         "backup row",
         bounds(&harness, "Restore"),
         (theme::SIDEBAR_WIDTH, 0.0, WIDTH, HEIGHT),
+    );
+    assert_inside(
+        "backups",
+        "reason chip",
+        bounds(&harness, "Manual"),
+        (theme::SIDEBAR_WIDTH, 0.0, WIDTH, HEIGHT),
+    );
+    assert!(
+        harness
+            .query_by_role_and_label(egui::accesskit::Role::ComboBox, "Keep for at least")
+            .is_some(),
+        "the retention setting must offer a day window"
     );
     snapshot(&mut harness, "12-backups-list");
 
@@ -8818,6 +8854,12 @@ fn backup_and_restore_through_ui() {
             .and_then(|u| u.confirm_restore.clone())
             .is_some(),
         "Restore should open the confirmation dialog"
+    );
+    assert!(
+        harness
+            .query_by_label("This replaces the current world of Backup Server. Continue?")
+            .is_some(),
+        "the dialog must say in plain words what the restore replaces"
     );
     snapshot(&mut harness, "13-restore-dialog");
 
@@ -8855,8 +8897,25 @@ fn backup_and_restore_through_ui() {
             .is_none(),
         "the restore dialog should close"
     );
+    let after_restore = harness.state().server_ui.get("backups").unwrap();
+    assert_eq!(
+        after_restore.backups.len(),
+        2,
+        "the restore must keep the replaced world as a before-restore backup"
+    );
+    assert!(
+        after_restore
+            .backups
+            .iter()
+            .any(|backup| backup.reason == crafthost::backup::Reason::BeforeRestore),
+        "the undo copy must be listed with its reason"
+    );
 
-    harness.get_by_label("Delete").click();
+    harness
+        .get_all_by_label("Delete")
+        .next()
+        .expect("a delete button on the first row")
+        .click();
     harness.run_steps(2);
     snapshot(&mut harness, "14-delete-backup-dialog");
     harness
@@ -8872,10 +8931,10 @@ fn backup_and_restore_through_ui() {
             .get("backups")
             .map(|u| u.backups.len())
             .unwrap_or(0),
-        0,
-        "confirming should delete the backup"
+        1,
+        "confirming should delete one archive and keep the undo copy"
     );
-    snapshot(&mut harness, "15-backups-empty-after-delete");
+    snapshot(&mut harness, "15-backups-after-delete");
 }
 
 #[test]
@@ -8926,7 +8985,7 @@ fn automatic_backup_policy_saves_runs_and_prunes() {
         .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Automatic backups")
         .click();
     harness.run_steps(2);
-    harness.get_by_label("Every 15 minutes").click();
+    harness.get_by_label("Every 1 hour").click();
     harness.run_steps(2);
     assert_eq!(
         harness
@@ -8935,14 +8994,14 @@ fn automatic_backup_policy_saves_runs_and_prunes() {
             .schedules("automatic-backups")
             .backup
             .interval_minutes,
-        15
+        60
     );
     assert_eq!(
         AppConfig::load()
             .schedules("automatic-backups")
             .backup
             .interval_minutes,
-        15,
+        60,
         "the automatic-backup policy must be persisted"
     );
     harness
@@ -8981,7 +9040,7 @@ fn automatic_backup_policy_saves_runs_and_prunes() {
             .schedules("automatic-backups")
             .backup
             .interval_minutes,
-        15,
+        60,
         "Save runtime must not revert the Backups-tab policy"
     );
     assert_eq!(
@@ -8998,7 +9057,7 @@ fn automatic_backup_policy_saves_runs_and_prunes() {
             .schedules("automatic-backups")
             .backup
             .interval_minutes,
-        15,
+        60,
         "the saved config must keep the new policy"
     );
     assert_eq!(
@@ -9013,7 +9072,7 @@ fn automatic_backup_policy_saves_runs_and_prunes() {
     assert!(
         harness
             .query_by_label(
-                "waiting for the server to be Running. Manual and pre-migration archives are never removed.",
+                "waiting for the server to be Running. Manual and before-restore archives are never removed.",
             )
             .is_some(),
         "an interval on a stopped server must wait for Running"
@@ -9056,7 +9115,10 @@ fn automatic_backup_policy_saves_runs_and_prunes() {
     wait_for_jobs(&mut harness, 30_000);
 
     let backups = crafthost::backup::list(&dir);
-    let automatic: Vec<_> = backups.iter().filter(|backup| backup.automatic).collect();
+    let automatic: Vec<_> = backups
+        .iter()
+        .filter(|backup| backup.reason == crafthost::backup::Reason::Scheduled)
+        .collect();
     assert_eq!(
         automatic.len(),
         2,
@@ -9105,7 +9167,7 @@ fn automatic_backup_policy_saves_runs_and_prunes() {
     restored.schedule_now = next - 1;
     restored.tick(&egui::Context::default());
     let restored_policy = restored.cfg.schedules("automatic-backups").backup;
-    assert_eq!(restored_policy.interval_minutes, 15);
+    assert_eq!(restored_policy.interval_minutes, 60);
     assert_eq!(restored_policy.retention, 2);
     assert_eq!(
         restored_policy.next_run,
@@ -11777,7 +11839,7 @@ fn restore_is_refused_while_the_server_is_running() {
     let _scratch = scratch();
 
     let dir = server_dir("restore-running");
-    let archive = crafthost::backup::create(&dir, "world", true).unwrap();
+    let archive = manual_archive(&dir, "test");
     fs::write(dir.join("world/level.dat"), b"changed after backup").unwrap();
 
     let ctx = egui::Context::default();
@@ -12218,6 +12280,7 @@ fn duplicate_downloads_and_java_installs_are_refused() {
         JobKind::Backup {
             server_id: "duplicate".to_string(),
             automatic: false,
+            resume_saves: false,
             outcome: Arc::new(Mutex::new(None)),
         },
     ));
@@ -12322,7 +12385,7 @@ fn delete_is_hidden_while_a_backup_job_owns_the_folder() {
     let _scratch = scratch();
 
     let dir = server_dir("backup-busy-delete");
-    let archive = crafthost::backup::create(&dir, "world", true).unwrap();
+    let archive = manual_archive(&dir, "test");
     assert!(
         archive.is_file(),
         "the test needs a real archive row with its Delete button"
@@ -12343,6 +12406,7 @@ fn delete_is_hidden_while_a_backup_job_owns_the_folder() {
         JobKind::Backup {
             server_id: "backup-busy-delete".to_string(),
             automatic: false,
+            resume_saves: false,
             outcome: Arc::new(Mutex::new(None)),
         },
     );
@@ -12388,6 +12452,7 @@ fn delete_is_hidden_while_a_backup_job_owns_the_folder() {
             JobKind::Backup {
                 server_id: "backup-busy-delete".to_string(),
                 automatic: false,
+                resume_saves: false,
                 outcome: Arc::new(Mutex::new(None)),
             },
         ));
@@ -12630,7 +12695,7 @@ fn restore_job_blocks_other_work_and_shows_progress() {
     let _scratch = scratch();
 
     let dir = server_dir("restore-busy");
-    let archive = crafthost::backup::create(&dir, "world", true).unwrap();
+    let archive = manual_archive(&dir, "test");
     let ctx = settled_ctx();
     let mut app = make_app(
         &ctx,
@@ -12782,7 +12847,7 @@ fn restore_refuses_a_live_starting_runtime_even_with_a_stale_cache() {
     let _scratch = scratch();
 
     let dir = server_dir("restore-live-starting");
-    let archive = crafthost::backup::create(&dir, "world", true).unwrap();
+    let archive = manual_archive(&dir, "test");
     let ctx = egui::Context::default();
     let mut app = make_app(
         &ctx,
@@ -12820,7 +12885,7 @@ fn request_restore_names_the_server_and_archive() {
     let _scratch = scratch();
 
     let dir = server_dir("restore-label");
-    let archive = crafthost::backup::create(&dir, "world", true).unwrap();
+    let archive = manual_archive(&dir, "test");
     let ctx = egui::Context::default();
     let mut app = make_app(
         &ctx,
@@ -12861,7 +12926,7 @@ fn restore_guards_cover_a_duplicate_config_for_the_same_folder() {
     let _scratch = scratch();
 
     let dir = server_dir("restore-duplicate");
-    let archive = crafthost::backup::create(&dir, "world", true).unwrap();
+    let archive = manual_archive(&dir, "test");
     let ctx = settled_ctx();
     let mut app = make_app(
         &ctx,
@@ -12923,7 +12988,7 @@ fn a_job_keeps_its_folder_guard_after_its_config_is_removed() {
     let _scratch = scratch();
 
     let dir = server_dir("guard-orphan");
-    let archive = crafthost::backup::create(&dir, "world", true).unwrap();
+    let archive = manual_archive(&dir, "test");
     let ctx = settled_ctx();
     let mut app = make_app(
         &ctx,
@@ -12938,6 +13003,7 @@ fn a_job_keeps_its_folder_guard_after_its_config_is_removed() {
         JobKind::Backup {
             server_id: "orphan-a".to_string(),
             automatic: false,
+            resume_saves: false,
             outcome: Arc::new(Mutex::new(None)),
         },
     );

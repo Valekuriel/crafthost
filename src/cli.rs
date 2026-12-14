@@ -37,7 +37,7 @@ Commands:
   logs <server> [--follow]          Show the latest log, optionally follow it
   create [options]                  Create a server; without options it asks
                                     the same questions as the Assistant
-  backup <server>                   Back up a server's world
+  backup <server>                   Back up a server's world (stops it first)
   mode install                      Add the program folder to the Windows PATH
   mode portable [--path <dir>]      Remove the program folder from the PATH
   gui, open                         Open the desktop app
@@ -856,6 +856,35 @@ fn restart_and_wait(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), 
 
 fn backup_and_wait(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), Failure> {
     let name = cfg_name(app, id)?;
+    let was_running = app.live_status_of(id).is_active();
+    if was_running {
+        // A live world must not be copied. Stopping uses the normal save
+        // path, and the server starts again after the archive is written.
+        let _ = writeln!(
+            out,
+            "Stopping {name} first so the world is saved before the copy..."
+        );
+        let _ = out.flush();
+        stop_and_wait(app, id, out)?;
+    }
+    let result = backup_job(app, id, &name, out);
+    if was_running {
+        let _ = writeln!(out, "Starting {name} again...");
+        let _ = out.flush();
+        if let Err(start_error) = start_and_wait(app, id, out) {
+            return match result {
+                Ok(()) => Err(start_error),
+                Err(backup_error) => Err(Failure::new(format!(
+                    "{}; {name} also did not start again: {}",
+                    backup_error.message, start_error.message
+                ))),
+            };
+        }
+    }
+    result
+}
+
+fn backup_job(app: &mut App, id: &str, name: &str, out: &mut dyn Write) -> Result<(), Failure> {
     let _ = writeln!(out, "Backing up {name}...");
     let _ = out.flush();
     app.create_backup(id);

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Align, Layout, RichText};
 
-use crate::backup::{self, BackupInfo, BackupRunOutcome};
+use crate::backup::{self, ArchiveContext, BackupInfo, BackupRunOutcome, Reason, Retention};
 use crate::catalog;
 use crate::client_provision;
 use crate::content_install::{self, InstallContentKind, InstallRecord};
@@ -138,6 +138,9 @@ pub struct ServerUi {
     pub port: u16,
     pub backups: Vec<BackupInfo>,
     pub backups_at: Option<Instant>,
+    /// Set while a backup paused world saving on a running server. A watchdog
+    /// resumes saving even if the completion is lost.
+    pub saves_paused: Option<Instant>,
     pub restart_at: Option<f64>,
     pub confirm_restore: Option<PathBuf>,
     pub confirm_backup_delete: Option<PathBuf>,
@@ -183,6 +186,7 @@ impl Default for ServerUi {
             port: 25565,
             backups: Vec::new(),
             backups_at: None,
+            saves_paused: None,
             restart_at: None,
             confirm_restore: None,
             confirm_backup_delete: None,
@@ -1196,6 +1200,8 @@ pub enum JobKind {
     Backup {
         server_id: String,
         automatic: bool,
+        /// The backup paused world saving on a running server.
+        resume_saves: bool,
         outcome: Arc<Mutex<Option<BackupRunOutcome>>>,
     },
     Restore {
@@ -4141,14 +4147,21 @@ impl App {
             return false;
         };
         if self.live_status_of(id).is_active() {
+            crate::applog::info(&format!(
+                "Restore refused for {id}: the server is not stopped"
+            ));
             self.toast("Stop the server before restoring a backup.", true);
             return false;
         }
         if self.restore_in_flight(id) {
+            crate::applog::info(&format!(
+                "Restore refused for {id}: a restore is already running"
+            ));
             self.toast("A restore is already running for this server.", true);
             return false;
         }
         if self.job_in_flight(id) {
+            crate::applog::info(&format!("Restore refused for {id}: another job is running"));
             self.toast(
                 "Wait for the running background job to finish before restoring.",
                 true,
@@ -4160,6 +4173,13 @@ impl App {
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| "backup".to_string());
         let label = format!("Restoring {}", cfg.name);
+        let level = Properties::load(&cfg.dir).level_name();
+        let context = ArchiveContext {
+            server_id: id.to_string(),
+            server_name: cfg.name.clone(),
+            minecraft_version: cfg.version.clone(),
+            loader: cfg.software.clone(),
+        };
         let dir = cfg.dir;
         if let Some(state) = self.server_ui.get_mut(id) {
             // A timed restart must not start a JVM while the world is swapped.
@@ -4174,12 +4194,13 @@ impl App {
                 archive_name,
             },
             Box::new(move |progress| {
-                let report = backup::restore_with_progress(&dir, &path, progress)
-                    .map_err(|err| format!("{err:#}"))?;
-                let detail = if report.worlds.is_empty() {
+                let outcome =
+                    backup::restore_with_snapshot(&dir, &path, &context, &level, progress)
+                        .map_err(|err| format!("{err:#}"))?;
+                let detail = if outcome.report.worlds.is_empty() {
                     "configuration files".to_string()
                 } else {
-                    report.worlds.join(", ")
+                    outcome.report.worlds.join(", ")
                 };
                 progress(1.0, &detail);
                 Ok(())
@@ -4194,6 +4215,32 @@ impl App {
         let ui = self.server_ui.entry(id.to_string()).or_default();
         ui.backups = list;
         ui.backups_at = Some(Instant::now());
+    }
+
+    /// Ends a backup pause through the normal save path. Safe to call more than
+    /// once: only the first call clears the marker.
+    fn resume_world_saves(&mut self, id: &str) {
+        let paused = self
+            .server_ui
+            .get_mut(id)
+            .and_then(|state| state.saves_paused.take())
+            .is_some();
+        if !paused || !self.live_status_of(id).is_active() {
+            return;
+        }
+        let runtime_id = self.runtime_id_for_live_server(id);
+        let sent = self
+            .runtimes
+            .get(&runtime_id)
+            .is_some_and(|runtime| runtime.send("save-on"));
+        if sent {
+            let name = self
+                .cfg
+                .find(id)
+                .map(|cfg| cfg.name.clone())
+                .unwrap_or_else(|| id.to_string());
+            crate::applog::info(&format!("Backup: world saving resumed for {name}"));
+        }
     }
 
     pub fn spawn_job(
@@ -4545,8 +4592,8 @@ impl App {
     }
 
     pub fn create_backup(&mut self, id: &str) {
-        let keep = self.cfg.schedules(id).backup.retention.max(1);
-        let _ = self.start_backup(id, false, keep);
+        let policy = self.cfg.schedules(id).backup;
+        let _ = self.start_backup(id, false, policy.retention.max(1), policy.retention_days);
     }
 
     /// The only write path for scheduling policy. Backups and Settings both
@@ -4819,9 +4866,16 @@ impl App {
     /// Starts a world backup. Manual requests report refusals. The automatic
     /// path returns the skip reason so the schedule owner can persist it; it
     /// still waits for the next interval before trying again.
-    fn start_backup(&mut self, id: &str, automatic: bool, keep: u32) -> Result<(), String> {
+    fn start_backup(
+        &mut self,
+        id: &str,
+        automatic: bool,
+        keep: u32,
+        keep_days: u32,
+    ) -> Result<(), String> {
         if self.restore_in_flight(id) {
             let reason = "a restore is using this server".to_string();
+            crate::applog::info(&format!("Backup refused for {id}: {reason}"));
             if !automatic {
                 self.toast(
                     "A restore is running for this server. Wait for it to finish.",
@@ -4832,6 +4886,7 @@ impl App {
         }
         if self.job_in_flight(id) {
             let reason = "another background job is using this server".to_string();
+            crate::applog::info(&format!("Backup refused for {id}: {reason}"));
             if !automatic {
                 self.toast(
                     "Wait for the running background job to finish before creating a backup.",
@@ -4841,11 +4896,55 @@ impl App {
             return Err(reason);
         }
         let Some(cfg) = self.cfg.find(id).cloned() else {
+            crate::applog::info(&format!("Backup refused: server {id} is not configured"));
             return Err("the server configuration is missing".to_string());
         };
+        // Starting and Stopping both write the world. Neither is a safe moment
+        // for a copy, and the server is not ready for a save-off pause either.
+        let live = self.live_status_of(id);
+        if matches!(live, Status::Starting | Status::Stopping) {
+            let reason = "the server is starting or stopping".to_string();
+            crate::applog::info(&format!("Backup refused for {}: {reason}", cfg.name));
+            if !automatic {
+                self.toast(
+                    "Wait until the server is online or offline before creating a backup.",
+                    true,
+                );
+            }
+            return Err(reason);
+        }
         // Back up the world that is on disk, not an unsaved properties edit.
         let level = Properties::load(&cfg.dir).level_name();
         let dir = cfg.dir.clone();
+        // A running server is paused through its normal save path: stop
+        // autosaving, flush the world, copy, then turn saving back on. The
+        // archive therefore never reads a region file while it is written.
+        let mut resume_saves = false;
+        if live == Status::Running {
+            let runtime_id = self.runtime_id_for_live_server(id);
+            if let Some(runtime) = self.runtimes.get(&runtime_id) {
+                if runtime.send("save-off") {
+                    if runtime.send("save-all flush") {
+                        resume_saves = true;
+                        if let Some(state) = self.server_ui.get_mut(id) {
+                            state.saves_paused = Some(Instant::now());
+                        }
+                        crate::applog::info(&format!(
+                            "Backup: paused world saving for {} so the archive is consistent",
+                            cfg.name
+                        ));
+                    } else {
+                        runtime.send("save-on");
+                    }
+                }
+            }
+        }
+        let context = ArchiveContext {
+            server_id: id.to_string(),
+            server_name: cfg.name.clone(),
+            minecraft_version: cfg.version.clone(),
+            loader: cfg.software.clone(),
+        };
         let label = if automatic {
             format!("Automatic backup of {}", cfg.name)
         } else {
@@ -4855,6 +4954,7 @@ impl App {
         let kind = JobKind::Backup {
             server_id: id.to_string(),
             automatic,
+            resume_saves,
             outcome: outcome.clone(),
         };
         self.spawn_job(
@@ -4863,26 +4963,49 @@ impl App {
             Some(dir.clone()),
             kind,
             Box::new(move |progress| {
+                if resume_saves {
+                    progress(0.08, "Waiting for the server to finish saving");
+                    // The flush runs on the server thread. A short pause keeps
+                    // the copy off a region file that is still being written.
+                    std::thread::sleep(Duration::from_secs(3));
+                }
                 progress(0.2, "Compressing world files");
-                let result = if automatic {
-                    backup::create_auto(&dir, &level, true).map_err(|e| format!("{e:#}"))?;
-                    backup::finish_auto_backup(&dir, keep.max(1) as usize)
+                let reason = if automatic {
+                    Reason::Scheduled
                 } else {
-                    backup::create(&dir, &level, true).map_err(|e| format!("{e:#}"))?;
+                    Reason::Manual
+                };
+                let created = backup::create(&dir, &context, &level, true, reason)
+                    .map_err(|error| format!("{error:#}"))?;
+                let result = if automatic {
+                    backup::apply_retention_logged(
+                        &dir,
+                        Retention {
+                            keep: keep.max(1),
+                            days: keep_days,
+                        },
+                        schedule::unix_now(),
+                    )
+                } else {
                     BackupRunOutcome::default()
                 };
+                let file_name = created
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 let detail = if let Some(error) = &result.cleanup_error {
-                    format!("Automatic backup saved; cleanup failed: {error}")
+                    format!("Backup saved as {file_name}; cleanup failed: {error}")
                 } else if automatic && result.removed > 0 {
                     format!(
-                        "Automatic backup saved; removed {} old backup{}",
+                        "Automatic backup saved as {file_name}; removed {} old backup{}",
                         result.removed,
                         if result.removed == 1 { "" } else { "s" }
                     )
                 } else if automatic {
-                    "Automatic backup saved".to_string()
+                    format!("Automatic backup saved as {file_name}")
                 } else {
-                    "Backup saved".to_string()
+                    format!("Backup saved as {file_name}")
                 };
                 if let Ok(mut slot) = outcome.lock() {
                     *slot = Some(result);
@@ -4914,8 +5037,12 @@ impl App {
         let actions = schedule::advance_config(&mut self.cfg, self.schedule_now, &statuses);
         for action in actions {
             match action {
-                schedule::ScheduleAction::Backup { server_id, keep } => {
-                    if let Err(reason) = self.start_backup(&server_id, true, keep) {
+                schedule::ScheduleAction::Backup {
+                    server_id,
+                    keep,
+                    keep_days,
+                } => {
+                    if let Err(reason) = self.start_backup(&server_id, true, keep, keep_days) {
                         schedule::record_backup_config(
                             &mut self.cfg,
                             &server_id,
@@ -8445,6 +8572,36 @@ impl App {
                     {
                         self.record_backup_failure(server_id, &err);
                     }
+                    if let JobKind::Backup {
+                        server_id,
+                        resume_saves,
+                        ..
+                    } = &kind
+                    {
+                        let name = self
+                            .cfg
+                            .find(server_id)
+                            .map(|cfg| cfg.name.clone())
+                            .unwrap_or_else(|| server_id.clone());
+                        crate::applog::info(&format!("Backup failed for {name}: {err}"));
+                        if *resume_saves {
+                            self.resume_world_saves(server_id);
+                        }
+                    }
+                    if let JobKind::Restore {
+                        server_id,
+                        archive_name,
+                    } = &kind
+                    {
+                        let name = self
+                            .cfg
+                            .find(server_id)
+                            .map(|cfg| cfg.name.clone())
+                            .unwrap_or_else(|| server_id.clone());
+                        crate::applog::info(&format!(
+                            "Restore of {archive_name} failed for {name}: {err}"
+                        ));
+                    }
                     if let JobKind::DirectCreate { cleanup_error, .. } = &kind {
                         if let Some(note) = cleanup_error.lock().ok().and_then(|slot| slot.clone())
                         {
@@ -8636,6 +8793,8 @@ impl App {
                         };
                         self.toast(format!("Restored {detail} from {archive_name}."), false);
                         self.load_server(&server_id);
+                        // The restore keeps the replaced world as a new archive.
+                        self.refresh_backups(&server_id);
                     }
                     JobKind::ServerDownload {
                         server_id,
@@ -8939,6 +9098,7 @@ impl App {
                     JobKind::Backup {
                         server_id,
                         automatic,
+                        resume_saves,
                         outcome,
                     } => {
                         let outcome = outcome.lock().ok().and_then(|slot| slot.clone());
@@ -8957,6 +9117,9 @@ impl App {
                             message
                         };
                         self.toast(format!("{label} - {detail}"), cleanup_failed);
+                        if resume_saves {
+                            self.resume_world_saves(&server_id);
+                        }
                         self.refresh_backups(&server_id);
                     }
                 },
@@ -9230,6 +9393,22 @@ impl App {
 
         for runtime in self.runtimes.values_mut() {
             runtime.refresh();
+        }
+        // A backup pause must never outlive its job. The completion normally
+        // resumes saving; this covers a lost completion or a very slow archive.
+        let stale_saves: Vec<String> = self
+            .server_ui
+            .iter()
+            .filter(|(_, state)| {
+                state
+                    .saves_paused
+                    .is_some_and(|at| at.elapsed() > Duration::from_secs(600))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale_saves {
+            crate::applog::info("Backup: resuming world saving after a long pause");
+            self.resume_world_saves(&id);
         }
         self.repair_pending_properties();
         // A tunnel must never outlive the server it publishes. Crash and

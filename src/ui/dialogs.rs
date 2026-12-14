@@ -4461,6 +4461,11 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
+        let server_name = self
+            .cfg
+            .find(&id)
+            .map(|cfg| cfg.name.clone())
+            .unwrap_or_else(|| "this server".to_string());
         let mut restore = false;
         let mut cancel = false;
         egui::Window::new("Restore backup")
@@ -4470,16 +4475,18 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(430.0);
                 ui.label(
-                    RichText::new(format!("Restore {name}?"))
-                        .size(13.0)
-                        .strong(),
+                    RichText::new(format!(
+                        "This replaces the current world of {server_name}. Continue?"
+                    ))
+                    .size(13.0)
+                    .strong(),
                 );
                 ui.label(
-                    RichText::new(
-                        "The world folders in this backup replace the ones in the server \
-                         folder, so chunks written since the backup are removed. Create a \
-                         backup first if you want to keep the current world.",
-                    )
+                    RichText::new(format!(
+                        "{name} will replace the world folders in the server folder. Crafthost \
+                         first saves the current world as a before-restore backup, so you can \
+                         undo this restore once."
+                    ))
                     .size(11.5)
                     .color(theme::muted()),
                 );

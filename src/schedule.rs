@@ -114,13 +114,33 @@ impl Default for LastRun {
     }
 }
 
+/// A daily wall-clock time for a scheduled backup.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DailyAt {
+    pub hour: u8,
+    pub minute: u8,
+}
+
+impl Default for DailyAt {
+    fn default() -> Self {
+        Self { hour: 4, minute: 0 }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct BackupPolicy {
-    /// Minutes between runs. Zero disables the schedule.
+    /// Minutes between runs. Zero disables the interval; a set `daily` still
+    /// runs, so the two settings never create a second timer.
     pub interval_minutes: u32,
+    /// Daily wall-clock run. When set, it takes priority over the interval.
+    pub daily: Option<DailyAt>,
     /// Number of automatic archives retained after a run.
     pub retention: u32,
+    /// Keep every automatic archive younger than this many days, even beyond
+    /// `retention`. Zero turns the day window off.
+    pub retention_days: u32,
     /// Unix second of the next due run, persisted across app restarts.
     pub next_run: Option<i64>,
     pub last_run: Option<LastRun>,
@@ -130,7 +150,9 @@ impl Default for BackupPolicy {
     fn default() -> Self {
         Self {
             interval_minutes: 0,
+            daily: None,
             retention: 5,
+            retention_days: 0,
             next_run: None,
             last_run: None,
         }
@@ -235,6 +257,7 @@ pub enum ScheduleAction {
     Backup {
         server_id: String,
         keep: u32,
+        keep_days: u32,
     },
     Say {
         server_id: String,
@@ -361,7 +384,8 @@ impl Scheduler {
         next.backup.retention = next.backup.retention.max(1);
         let previous = self.get(id);
         if previous.backup.interval_minutes != next.backup.interval_minutes
-            || next.backup.interval_minutes == 0
+            || previous.backup.daily != next.backup.daily
+            || (next.backup.interval_minutes == 0 && next.backup.daily.is_none())
         {
             next.backup.next_run = None;
         }
@@ -400,6 +424,7 @@ impl Scheduler {
                 tick.actions.push(ScheduleAction::Backup {
                     server_id: id.clone(),
                     keep: schedules.backup.retention.max(1),
+                    keep_days: schedules.backup.retention_days,
                 });
             }
             for action in tick_restart(&mut schedules.restart, now, *running) {
@@ -547,11 +572,14 @@ pub fn record_command_config(
 /// One due automatic backup. The policy has already advanced its next run when
 /// this is returned, so a slow job cannot queue a second one on the next tick.
 pub fn tick_backup(policy: &mut BackupPolicy, now: i64, running: bool) -> bool {
-    if policy.interval_minutes == 0 {
-        policy.next_run = None;
-        return false;
-    }
-    let interval = i64::from(policy.interval_minutes.max(1)) * 60;
+    let interval = match policy.daily {
+        Some(at) => next_daily(now, at.hour, at.minute) - now,
+        None if policy.interval_minutes > 0 => i64::from(policy.interval_minutes.max(1)) * 60,
+        None => {
+            policy.next_run = None;
+            return false;
+        }
+    };
     match timer_state(policy.next_run, now, running) {
         TimerState::Unarmed => {
             if running {
@@ -774,6 +802,33 @@ mod tests {
         assert_eq!(policy.next_run, None);
         assert!(!tick_backup(&mut policy, 3000, true));
         assert_eq!(policy.next_run, Some(3900));
+    }
+
+    #[test]
+    fn a_daily_backup_runs_on_the_existing_scheduler_timer() {
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 14, 3, 0, 0)
+            .unwrap()
+            .timestamp();
+        let mut policy = BackupPolicy {
+            daily: Some(DailyAt {
+                hour: 4,
+                minute: 30,
+            }),
+            retention: 2,
+            ..Default::default()
+        };
+        assert!(!tick_backup(&mut policy, now, true));
+        let first = policy.next_run.expect("a running server arms the timer");
+        let local = Local.timestamp_opt(first, 0).unwrap();
+        assert_eq!((local.hour(), local.minute()), (4, 30));
+        assert!(!tick_backup(&mut policy, first - 60, true));
+        assert!(tick_backup(&mut policy, first, true));
+        let next = policy.next_run.expect("the same timer arms the next day");
+        let local = Local.timestamp_opt(next, 0).unwrap();
+        assert_eq!((local.hour(), local.minute()), (4, 30));
+        assert!(next > first);
+        assert!(!tick_backup(&mut policy, next - 1, true));
     }
 
     #[test]
@@ -1029,6 +1084,7 @@ mod tests {
                     outcome: RunOutcome::Warning,
                     detail: "cleanup failed".to_string(),
                 }),
+                ..Default::default()
             },
             restart: RestartPolicy {
                 mode: RestartMode::Daily {
@@ -1080,6 +1136,7 @@ mod tests {
                         outcome: RunOutcome::Success,
                         detail: "kept".to_string(),
                     }),
+                    ..Default::default()
                 },
                 restart: RestartPolicy {
                     mode: RestartMode::EveryHours { hours: 1 },
@@ -1156,6 +1213,7 @@ mod tests {
                     outcome: RunOutcome::Success,
                     detail: "saved".to_string(),
                 }),
+                ..Default::default()
             },
             restart: RestartPolicy {
                 mode: RestartMode::EveryHours { hours: 1 },
@@ -1245,7 +1303,8 @@ mod tests {
             vec![
                 ScheduleAction::Backup {
                     server_id: "s".to_string(),
-                    keep: 3
+                    keep: 3,
+                    keep_days: 0,
                 },
                 ScheduleAction::Say {
                     server_id: "s".to_string(),
