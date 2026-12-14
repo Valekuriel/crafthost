@@ -81,6 +81,11 @@ jobs:
         run: |
           ./target/release/crafthost --version
           ./target/release/crafthost list
+          # A CI smoke start is not a real install. Store the heartbeat setting
+          # as off so this run never adds itself to the live instance counter.
+          mkdir -p /tmp/crafthost-smoke-data
+          printf '{"share_anonymous_usage": false}\n' \
+            > /tmp/crafthost-smoke-data/config.json
           set +e
           xvfb-run -a timeout 12 ./target/release/crafthost > /tmp/crafthost-start.log 2>&1
           status=$?
