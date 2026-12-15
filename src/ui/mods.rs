@@ -123,6 +123,7 @@ impl App {
         let world = Properties::load(&cfg.dir).level_name();
         let status = self.live_status_of(id);
         let busy = self.job_in_flight(id);
+        let can_control = self.can_control_server(id);
         let mut actions = Vec::new();
         let at_end = render(
             ui,
@@ -138,6 +139,23 @@ impl App {
             &mut actions,
         );
         for action in actions {
+            if !can_control
+                && !matches!(
+                    action,
+                    Action::SelectKind(_)
+                        | Action::ShowInstalled(_)
+                        | Action::OpenDetail(_)
+                        | Action::Back
+                        | Action::Settings
+                        | Action::CancelServe
+                        | Action::RefreshInstalled
+                        | Action::RetryTags
+                        | Action::ShowDataPack(_)
+                )
+            {
+                self.toast("You have view-only access to this server.", true);
+                continue;
+            }
             match action {
                 Action::SelectKind(kind) => {
                     cat.browse.select_kind(kind, &cfg.software, &cfg.version);
@@ -213,7 +231,7 @@ impl App {
                         );
                     } else {
                         let destination = destination_for(kind);
-                        match mods::set_enabled(&cfg.dir, destination, &file, enabled) {
+                        match self.set_content_enabled(id, destination, &file, enabled) {
                             Ok(()) => self.toast(
                                 format!(
                                     "{} {}.",
@@ -352,6 +370,9 @@ impl App {
         id: &str,
         files: &[String],
     ) -> Result<ServePack, String> {
+        if !self.can_control_server(id) {
+            return Err("You have view-only access to this server.".to_string());
+        }
         let built = packs::build_required(dir, &crate::model::data_dir(), id, files)?;
         let (url, reason) = self.pack_url(id)?;
         let file_name = if built.count == 1 {
@@ -373,6 +394,9 @@ impl App {
     }
 
     fn save_serve_pack(&mut self, id: &str, serve: &ServePack) -> Result<(), String> {
+        if !self.can_control_server(id) {
+            return Err("You have view-only access to this server.".to_string());
+        }
         if serve.kind != ContentKind::ResourcePacks {
             return Err("A data pack is used by the world and has no download link.".to_string());
         }

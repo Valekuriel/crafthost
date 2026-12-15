@@ -3634,7 +3634,7 @@ impl App {
                 }
                 let _ = self.ensure_pack_host();
                 if cfg.tunnel_enabled {
-                    self.start_tunnel(id);
+                    self.start_tunnel_internal(id);
                 }
             }
             Err(err) => self.toast(err, true),
@@ -3645,6 +3645,17 @@ impl App {
     /// follows the server lifecycle: Stop, Kill, a crash, removal and app exit
     /// all tear it down rather than leaving a public listener behind.
     pub fn start_tunnel(&mut self, id: &str) {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
+        self.start_tunnel_internal(id);
+    }
+
+    /// Automatic tunnel start for a server that just started or changed its
+    /// already-permitted tunnel settings. Lifecycle work must not be blocked by
+    /// whichever account happens to be signed in on the desktop.
+    fn start_tunnel_internal(&mut self, id: &str) {
         let provider = self
             .cfg
             .find(id)
@@ -3946,7 +3957,11 @@ impl App {
     }
 
     pub fn set_tunnel_enabled(&mut self, id: &str, enabled: bool) {
-        let provider = {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
+        let (provider, name) = {
             let Some(cfg) = self.cfg.find_mut(id) else {
                 return;
             };
@@ -3954,12 +3969,21 @@ impl App {
                 return;
             }
             cfg.tunnel_enabled = enabled;
-            cfg.tunnel_provider
+            (cfg.tunnel_provider, cfg.name.clone())
         };
         self.cfg.save();
+        self.log_audit(
+            audit::action::CONFIG_CHANGE,
+            &name,
+            if enabled {
+                "Invite tunnel enabled"
+            } else {
+                "Invite tunnel disabled"
+            },
+        );
         if enabled {
             if self.status_of(id).is_active() {
-                self.start_tunnel(id);
+                self.start_tunnel_internal(id);
             } else {
                 self.toast("Invite tunnel will start with the server.", false);
             }
@@ -3973,7 +3997,11 @@ impl App {
     }
 
     pub fn set_tunnel_provider(&mut self, id: &str, provider: TunnelProvider) {
-        let enabled = {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
+        let (enabled, name) = {
             let Some(cfg) = self.cfg.find_mut(id) else {
                 return;
             };
@@ -3982,16 +4010,21 @@ impl App {
             }
             let enabled = cfg.tunnel_enabled;
             cfg.tunnel_provider = provider;
-            enabled
+            (enabled, cfg.name.clone())
         };
         self.cfg.save();
+        self.log_audit(
+            audit::action::CONFIG_CHANGE,
+            &name,
+            format!("Invite tunnel provider: {}", provider.label()),
+        );
         self.tunnel_errors.remove(id);
         self.stop_tunnel(id);
         if enabled {
             if provider == TunnelProvider::Playit && !self.playit.linked() {
                 self.playit.begin_setup();
             } else if self.status_of(id).is_active() {
-                self.start_tunnel(id);
+                self.start_tunnel_internal(id);
             }
         }
         self.toast(
@@ -4001,7 +4034,11 @@ impl App {
     }
 
     pub fn set_tunnel_fallback(&mut self, id: &str, fallback: bool) {
-        let restart = {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
+        let (restart, name) = {
             let Some(cfg) = self.cfg.find_mut(id) else {
                 return;
             };
@@ -4009,13 +4046,25 @@ impl App {
                 return;
             }
             cfg.tunnel_fallback = fallback;
-            cfg.tunnel_enabled && cfg.tunnel_provider == TunnelProvider::Playit
+            (
+                cfg.tunnel_enabled && cfg.tunnel_provider == TunnelProvider::Playit,
+                cfg.name.clone(),
+            )
         };
         self.cfg.save();
+        self.log_audit(
+            audit::action::CONFIG_CHANGE,
+            &name,
+            if fallback {
+                "Fallback tunnel enabled"
+            } else {
+                "Fallback tunnel disabled"
+            },
+        );
         if restart {
             self.stop_tunnel(id);
             if self.status_of(id).is_active() {
-                self.start_tunnel(id);
+                self.start_tunnel_internal(id);
             }
         }
     }
@@ -4025,7 +4074,11 @@ impl App {
     /// provider switch: a free-account paywall on raw TCP can recover by
     /// choosing the Java tunnel without leaving playit.gg.
     pub fn set_playit_tunnel(&mut self, id: &str, tunnel: crate::model::PlayitTunnel) {
-        let restart = {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
+        let (restart, name, label) = {
             let Some(cfg) = self.cfg.find_mut(id) else {
                 return;
             };
@@ -4033,14 +4086,27 @@ impl App {
                 return;
             }
             cfg.playit_tunnel = tunnel;
-            cfg.tunnel_enabled && cfg.tunnel_provider == TunnelProvider::Playit
+            (
+                cfg.tunnel_enabled && cfg.tunnel_provider == TunnelProvider::Playit,
+                cfg.name.clone(),
+                match tunnel {
+                    PlayitTunnel::Auto | PlayitTunnel::MinecraftJava => "Minecraft Java (free)",
+                    PlayitTunnel::RawTcp => "Raw TCP",
+                    PlayitTunnel::RawUdp => "Raw UDP",
+                },
+            )
         };
         self.cfg.save();
+        self.log_audit(
+            audit::action::CONFIG_CHANGE,
+            &name,
+            format!("playit tunnel type: {label}"),
+        );
         self.tunnel_errors.remove(id);
         if restart {
             self.stop_tunnel(id);
             if self.status_of(id).is_active() {
-                self.start_tunnel(id);
+                self.start_tunnel_internal(id);
             }
         }
     }
@@ -4049,7 +4115,11 @@ impl App {
     /// separate from the Minecraft server port and only restarts an active
     /// playit tunnel, never the Minecraft process.
     pub fn set_bedrock_port(&mut self, id: &str, port: u16) {
-        let restart = {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
+        let (restart, name) = {
             let Some(cfg) = self.cfg.find_mut(id) else {
                 return;
             };
@@ -4057,15 +4127,23 @@ impl App {
                 return;
             }
             cfg.bedrock_port = port;
-            (cfg.playit_tunnel == crate::model::PlayitTunnel::RawUdp || cfg.playit_bedrock)
-                && cfg.tunnel_enabled
-                && cfg.tunnel_provider == TunnelProvider::Playit
+            (
+                (cfg.playit_tunnel == crate::model::PlayitTunnel::RawUdp || cfg.playit_bedrock)
+                    && cfg.tunnel_enabled
+                    && cfg.tunnel_provider == TunnelProvider::Playit,
+                cfg.name.clone(),
+            )
         };
         self.cfg.save();
+        self.log_audit(
+            audit::action::CONFIG_CHANGE,
+            &name,
+            format!("Bedrock tunnel port: {port}"),
+        );
         if restart {
             self.stop_tunnel(id);
             if self.status_of(id).is_active() {
-                self.start_tunnel(id);
+                self.start_tunnel_internal(id);
             }
         }
     }
@@ -4074,7 +4152,11 @@ impl App {
     /// untouched; only an active playit tunnel is restarted to add/remove the
     /// companion.
     pub fn set_playit_bedrock(&mut self, id: &str, enabled: bool) {
-        let restart = {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
+        let (restart, name) = {
             let Some(cfg) = self.cfg.find_mut(id) else {
                 return;
             };
@@ -4082,14 +4164,26 @@ impl App {
                 return;
             }
             cfg.playit_bedrock = enabled;
-            cfg.tunnel_enabled && cfg.tunnel_provider == TunnelProvider::Playit
+            (
+                cfg.tunnel_enabled && cfg.tunnel_provider == TunnelProvider::Playit,
+                cfg.name.clone(),
+            )
         };
         self.cfg.save();
+        self.log_audit(
+            audit::action::CONFIG_CHANGE,
+            &name,
+            if enabled {
+                "Bedrock companion tunnel enabled"
+            } else {
+                "Bedrock companion tunnel disabled"
+            },
+        );
         self.tunnel_errors.remove(id);
         if restart {
             self.stop_tunnel(id);
             if self.status_of(id).is_active() {
-                self.start_tunnel(id);
+                self.start_tunnel_internal(id);
             }
         }
     }
@@ -4099,6 +4193,13 @@ impl App {
     /// and installed agent and start a fresh claim. The old setup worker is
     /// invalidated by the setup generation and cannot save its secret later.
     pub fn relink_playit(&mut self) {
+        if self
+            .current_user()
+            .is_none_or(|user| user.role != Role::Owner)
+        {
+            self.toast("Only an owner-role account can relink playit.gg.", true);
+            return;
+        }
         self.playit.cancel_setup();
         let mut ids = Vec::new();
         let pending: Vec<(String, PendingPlayit)> = self.playit_pending.drain().collect();
@@ -5629,6 +5730,43 @@ impl App {
         );
     }
 
+    /// Enables or disables one installed content file under plugins/ or mods/.
+    /// View-only access is refused before anything on disk changes.
+    pub fn set_content_enabled(
+        &mut self,
+        id: &str,
+        destination: crate::files::InstallDestination,
+        file: &crate::mods::InstalledFile,
+        enabled: bool,
+    ) -> Result<(), String> {
+        if !self.can_control_server(id) {
+            return Err("You have view-only access to this server.".to_string());
+        }
+        let cfg = self
+            .cfg
+            .find(id)
+            .cloned()
+            .ok_or_else(|| "That server is no longer in the list.".to_string())?;
+        if self.live_status_of(id).is_active() {
+            return Err("Stop the server before changing content files.".to_string());
+        }
+        if self.job_in_flight(id) {
+            return Err("Wait for the background job to finish before changing files.".to_string());
+        }
+        crate::mods::set_enabled(&cfg.dir, destination, file, enabled)?;
+        self.log_audit(
+            audit::action::FILE_EDIT,
+            &cfg.name,
+            format!(
+                "{} {} ({})",
+                if enabled { "Enabled" } else { "Disabled" },
+                file.display_name(),
+                destination.folder()
+            ),
+        );
+        Ok(())
+    }
+
     /// Starts a world backup. Manual requests report refusals. The automatic
     /// path returns the skip reason so the schedule owner can persist it; it
     /// still waits for the next interval before trying again.
@@ -6136,6 +6274,10 @@ impl App {
     /// to another server clears the previous launch, but reopening the same tab
     /// keeps its test client and download progress.
     pub fn open_join(&mut self, id: &str) {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
         let Some(cfg) = self.cfg.find(id).cloned() else {
             return;
         };
@@ -6396,6 +6538,10 @@ impl App {
     /// Pings the Minecraft status endpoint without opening a client or writing
     /// launcher preferences.
     pub fn check_join_status(&mut self, id: &str) {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
         let can_succeed = matches!(self.status_of(id), Status::Starting | Status::Running);
         let Some(address) = self.join_address(id) else {
             self.join.check.sync(Some(id), None, can_succeed);
@@ -6433,6 +6579,10 @@ impl App {
     /// close: Crafthost's own client stays open so the owner can read what was
     /// actually tested and stop the process.
     pub(crate) fn launch_join(&mut self, id: &str) -> bool {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return false;
+        }
         if self.join.client.is_some() {
             self.join.error = Some(
                 "A test client is already running. Stop it before starting another one."
@@ -7065,6 +7215,19 @@ impl App {
     /// Deletes only Crafthost's own copy of a provisioned version. The
     /// official launcher and other launchers are never touched.
     pub fn delete_join_client(&mut self, version: &str) -> Result<(), String> {
+        let allowed = match self.join.server.as_deref() {
+            Some(id) => self.can_control_server(id),
+            None => self
+                .current_user()
+                .is_some_and(|user| user.role == Role::Owner),
+        };
+        if !allowed {
+            return Err(if self.join.server.is_some() {
+                "You have view-only access to this server.".to_string()
+            } else {
+                "Only an owner-role account can delete the shared test client.".to_string()
+            });
+        }
         if self
             .join
             .client
@@ -7108,6 +7271,15 @@ impl App {
     }
 
     pub fn retry_join_provision(&mut self) {
+        if self
+            .join
+            .server
+            .as_deref()
+            .is_some_and(|id| !self.can_control_server(id))
+        {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
         if self.join.server.is_none() {
             return;
         }
@@ -7156,6 +7328,10 @@ impl App {
     /// If start needs an EULA or firewall answer, the dialog stays open with a
     /// concrete error instead of pretending Minecraft will appear.
     pub fn start_server_and_join(&mut self, id: &str) {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
         if self.join.server.as_deref() != Some(id) {
             self.open_join(id);
         }
@@ -7305,6 +7481,15 @@ impl App {
                     state.props = props;
                     state.port = port;
                 }
+                self.log_audit(
+                    audit::action::CONFIG_CHANGE,
+                    &cfg.name,
+                    format!(
+                        "Preset applied: {} ({} settings)",
+                        preset.label(),
+                        keys.len()
+                    ),
+                );
                 self.toast(
                     format!(
                         "{} preset applied ({} settings). Restart the server to use it.",
@@ -7325,6 +7510,10 @@ impl App {
     /// Installs Multiverse-Core if needed and queues one `/mv create` command per
     /// new world. The queue is sent only after the server reports ready.
     pub fn start_multiworld_setup(&mut self, id: &str, worlds: Vec<WorldSpec>) {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
         if self.live_status_of(id).is_active() {
             self.toast("Stop the server before setting up multiworld.", true);
             return;
@@ -7362,6 +7551,11 @@ impl App {
             return;
         }
         if multiworld::find_multiverse(&cfg.dir).is_some() {
+            self.log_audit(
+                audit::action::CONFIG_CHANGE,
+                &cfg.name,
+                format!("Multiworld setup queued: {} worlds", worlds.len()),
+            );
             self.queue_multiworld(id, &worlds);
             return;
         }
@@ -7667,6 +7861,10 @@ impl App {
     /// Starts a safe in-place switch. The old jar is kept beside the new one
     /// and a full pre-switch archive is written before anything is changed.
     pub fn migrate_server(&mut self, id: &str, target_version: String, software: Software) {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
         self.action_error = None;
         if self.live_status_of(id).is_active() {
             self.toast("Stop the server before switching its software.", true);
@@ -7779,6 +7977,16 @@ impl App {
         let server_id = id.to_string();
         let report_path = migration::report_path(&app_data, &server_id);
         let report_slot = Arc::new(Mutex::new(None));
+        self.log_audit(
+            audit::action::CONFIG_CHANGE,
+            &cfg.name,
+            format!(
+                "Version migration started: {} -> {} {}",
+                cfg.software,
+                software.label(),
+                entry.id
+            ),
+        );
         self.spawn_job(
             label,
             Some(id.to_string()),
@@ -10987,7 +11195,11 @@ impl App {
             });
         }
 
-        self.tab_bar(ui);
+        if self.tab == Tab::Join && !self.can_control_server(&id) {
+            self.leave_join_tab();
+            self.tab = Tab::Console;
+        }
+        self.tab_bar(ui, &id);
 
         match self.tab {
             Tab::Dashboard => self.dashboard_tab(ui, &id),
@@ -11009,9 +11221,10 @@ impl App {
         }
     }
 
-    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+    fn tab_bar(&mut self, ui: &mut egui::Ui, id: &str) {
         ui.add_space(2.0);
-        let tabs = [
+        let can_control = self.can_control_server(id);
+        let mut tabs = vec![
             (Tab::Dashboard, "Dashboard"),
             (Tab::Console, "Console"),
             (Tab::Players, "Players"),
@@ -11019,8 +11232,10 @@ impl App {
             (Tab::Files, "Files"),
             (Tab::Backups, "Backups"),
             (Tab::Settings, "Settings"),
-            (Tab::Join, "Test join"),
         ];
+        if can_control {
+            tabs.push((Tab::Join, "Test join"));
+        }
         let mut chosen: Option<Tab> = None;
         let mut strip = ui.available_rect_before_wrap();
         strip.set_height(theme::TAB_HEIGHT);
@@ -11837,6 +12052,10 @@ fn reset_created_folder(dir: &Path, existed: bool) -> Result<(), String> {
         Err(failures.join("; "))
     }
 }
+
+#[cfg(test)]
+#[path = "permission_matrix_tests.rs"]
+mod permission_matrix_tests;
 
 #[cfg(test)]
 mod create_folder_guard_tests {

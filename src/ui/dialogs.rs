@@ -524,6 +524,10 @@ impl App {
     /// same join flow; leaving the tab cancels a pending download like closing
     /// the old window did.
     pub fn join_tab(&mut self, ui: &mut egui::Ui, id: &str) {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
         if !self.join.open || self.join.server.as_deref() != Some(id) {
             self.open_join(id);
         }

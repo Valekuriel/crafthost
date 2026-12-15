@@ -41,6 +41,7 @@ impl App {
     /// being merged back into a later runtime save.
     fn restart_schedule_card(&mut self, ui: &mut egui::Ui, id: &str) {
         let schedules = self.cfg.schedules(id);
+        let can_control = self.can_control_server(id);
         let mut restart = schedules.restart.clone();
         let mut changed = false;
 
@@ -221,7 +222,7 @@ impl App {
             );
         });
 
-        if changed {
+        if changed && can_control {
             self.set_schedules(
                 id,
                 ServerSchedules {
@@ -237,6 +238,7 @@ impl App {
     /// restarts. Edits save immediately and never enter the runtime draft.
     fn command_schedule_card(&mut self, ui: &mut egui::Ui, id: &str) {
         let schedules = self.cfg.schedules(id);
+        let can_control = self.can_control_server(id);
         let mut tasks = schedules.commands.clone();
         let mut changed = false;
         let mut add = false;
@@ -375,8 +377,19 @@ impl App {
                 }
             }
             ui.add_space(6.0);
+            if !can_control {
+                ui.label(
+                    RichText::new("View only - scheduled commands cannot be changed.")
+                        .size(10.5)
+                        .color(theme::blue()),
+                );
+            }
             if count < schedule::MAX_COMMAND_TASKS {
-                if theme::ghost_button(ui, "Add command").clicked() {
+                if ui
+                    .add_enabled_ui(can_control, |ui| theme::ghost_button(ui, "Add command"))
+                    .inner
+                    .clicked()
+                {
                     add = true;
                 }
             } else {
@@ -411,7 +424,7 @@ impl App {
             tasks.remove(index);
             changed = true;
         }
-        if changed {
+        if changed && can_control {
             self.set_schedules(
                 id,
                 ServerSchedules {
