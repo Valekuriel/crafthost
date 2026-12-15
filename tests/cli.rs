@@ -583,3 +583,23 @@ fn empty_configs_list_an_actionable_hint_instead_of_failing() {
     assert!(out.contains("No servers are configured."), "{out}");
     assert!(out.contains("crafthost create"), "{out}");
 }
+
+#[test]
+fn node_command_is_documented_and_rejects_bad_options_without_listening() {
+    let (code, out, err) = run(&["--help"], AppConfig::default());
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("node [--port <port>]"), "{out}");
+    assert!(out.contains("127.0.0.1 only"), "{out}");
+
+    let (code, _, err) = run(&["node", "--port", "70000"], AppConfig::default());
+    assert_eq!(code, 2);
+    assert!(err.contains("invalid node port: 70000"), "{err}");
+
+    let (code, _, err) = run(&["node", "--port"], AppConfig::default());
+    assert_eq!(code, 2);
+    assert!(err.contains("--port needs a port number"), "{err}");
+
+    let (code, _, err) = run(&["node", "--wat"], AppConfig::default());
+    assert_eq!(code, 2);
+    assert!(err.contains("unknown option for node: --wat"), "{err}");
+}

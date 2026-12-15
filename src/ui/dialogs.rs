@@ -5,7 +5,6 @@ use egui::{Align2, RichText};
 use super::common::card_header;
 
 use crate::app::{suggested_dir, App, DirectCreateRequest, JoinSource};
-use crate::backup;
 use crate::client_provision;
 use crate::firewall;
 use crate::join;
@@ -4571,7 +4570,7 @@ impl App {
                     true,
                 );
             } else {
-                match backup::delete(&path) {
+                match self.node.delete_backup(&path) {
                     Ok(()) => {
                         let server_name = self
                             .cfg

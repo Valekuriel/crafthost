@@ -1,0 +1,288 @@
+//! JSON-line protocol types shared by the loopback client and node agent.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::backup::{
+    ArchiveContext, BackupInfo, BackupRunOutcome, Created, Reason, RestoreOutcome, Retention,
+};
+use crate::files::{FileEntry, InstallDestination};
+use crate::java_cleanup::CleanupReport;
+use crate::java_runtime::{RuntimeEntry, RuntimeInfo};
+use crate::minecraft::{JavaInstall, Properties};
+use crate::model::ServerConfig;
+use crate::node::identity::NodeIdentity;
+use crate::runtime::{Status, StopOutcome};
+use crate::schedule::{RestartResult, RunOutcome, ScheduleAction, Scheduler, ServerSchedules};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct StartRequest {
+    pub config: ServerConfig,
+    pub java: String,
+    pub java_major: Option<u32>,
+    pub port: u16,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InstallFileRequest {
+    pub root: PathBuf,
+    pub source: PathBuf,
+    pub relative: PathBuf,
+    pub destination: InstallDestination,
+    pub overwrite: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackupCreateRequest {
+    pub server_dir: PathBuf,
+    pub context: ArchiveContext,
+    pub level: String,
+    pub world_only: bool,
+    pub reason: Reason,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackupRestoreRequest {
+    pub server_dir: PathBuf,
+    pub archive: PathBuf,
+    pub context: ArchiveContext,
+    pub level: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupPruneRequest {
+    pub server_dir: PathBuf,
+    pub retention: Retention,
+    pub now: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InstallJavaRequest {
+    pub server: Option<ServerConfig>,
+    pub servers: Vec<ServerConfig>,
+    pub major: u32,
+    pub api_base: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CleanupJavaRequest {
+    pub servers: Vec<crate::java_cleanup::CleanupServer>,
+    pub cache_dir: PathBuf,
+    pub next_minecraft: Option<String>,
+    pub next_java: Option<u32>,
+    pub automatic: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum NodeRequest {
+    Identity,
+    Start(StartRequest),
+    Stop {
+        server_id: String,
+    },
+    Kill {
+        server_id: String,
+    },
+    Command {
+        server_id: String,
+        command: String,
+    },
+    CommandAndWait {
+        server_id: String,
+        command: String,
+    },
+    Status {
+        server_id: String,
+    },
+    ListFiles {
+        root: PathBuf,
+        relative: PathBuf,
+    },
+    ReadFile {
+        root: PathBuf,
+        relative: PathBuf,
+    },
+    WriteFile {
+        root: PathBuf,
+        relative: PathBuf,
+        original: String,
+        text: String,
+    },
+    WriteProperties {
+        dir: PathBuf,
+        properties: Properties,
+    },
+    CreateFolder {
+        root: PathBuf,
+        relative: PathBuf,
+        name: String,
+    },
+    RenameEntry {
+        root: PathBuf,
+        relative: PathBuf,
+        new_name: String,
+    },
+    DeleteFile {
+        root: PathBuf,
+        relative: PathBuf,
+    },
+    InstallFile(InstallFileRequest),
+    ListBackups {
+        server_dir: PathBuf,
+    },
+    CreateBackup(BackupCreateRequest),
+    RestoreBackup(BackupRestoreRequest),
+    DeleteBackup {
+        path: PathBuf,
+    },
+    PruneBackups(BackupPruneRequest),
+    ScanJava {
+        servers: Vec<ServerConfig>,
+    },
+    JavaInventory {
+        servers: Vec<ServerConfig>,
+    },
+    ServerJavaRuntime {
+        server: ServerConfig,
+    },
+    InstallJava(InstallJavaRequest),
+    RemoveSharedJava {
+        major: u32,
+    },
+    RemoveServerJava {
+        server: ServerConfig,
+    },
+    InspectJava {
+        root: PathBuf,
+        major: Option<u32>,
+    },
+    VerifyJava {
+        root: PathBuf,
+        major: Option<u32>,
+        quick: bool,
+    },
+    AllServerJavaRuntimes {
+        servers: Vec<ServerConfig>,
+    },
+    SharedJavaRuntimes,
+    SharedUnverifiedJava,
+    NormalizeSchedules {
+        schedules: Scheduler,
+        now: i64,
+    },
+    ReplaceSchedule {
+        schedules: Scheduler,
+        id: String,
+        next: ServerSchedules,
+    },
+    AdvanceSchedules {
+        schedules: Scheduler,
+        now: i64,
+        statuses: Vec<(String, bool)>,
+    },
+    RecordBackupSchedule {
+        schedules: Scheduler,
+        id: String,
+        at: i64,
+        outcome: RunOutcome,
+        detail: String,
+    },
+    RecordRestartSchedule {
+        schedules: Scheduler,
+        id: String,
+        at: i64,
+        result: RestartResult,
+    },
+    RecordCommandSchedule {
+        schedules: Scheduler,
+        id: String,
+        task_id: u64,
+        at: i64,
+        outcome: RunOutcome,
+        detail: String,
+    },
+    CleanupJava(CleanupJavaRequest),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum NodeReply {
+    Identity(NodeIdentity),
+    Unit,
+    Stopped(StopOutcome),
+    Delivered(bool),
+    Confirmed(Option<bool>),
+    Status(Status),
+    Files(Vec<FileEntry>),
+    Text(String),
+    Path(PathBuf),
+    Backups(Vec<BackupInfo>),
+    BackupCreated(Created),
+    Restored(RestoreOutcome),
+    PruneOutcome(BackupRunOutcome),
+    JavaInstalls(Vec<JavaInstall>),
+    JavaEntries(Vec<RuntimeEntry>),
+    JavaRuntime(Option<RuntimeInfo>),
+    JavaPath(PathBuf),
+    VerifiedJava(RuntimeInfo),
+    ServerJavaRuntimes(Vec<(String, RuntimeInfo)>),
+    SharedJavaRuntimes(Vec<RuntimeInfo>),
+    SharedUnverifiedJava(Vec<crate::java_runtime::UnverifiedCache>),
+    Bytes(u64),
+    Schedules {
+        schedules: Scheduler,
+        changed: bool,
+        actions: Vec<ScheduleAction>,
+    },
+    Cleanup(CleanupReport),
+}
+
+/// One request line on the loopback connection. `cancel` names a running
+/// request id and is handled on a second authenticated connection.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct NodeEnvelope {
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub cancel: Option<String>,
+    #[serde(default)]
+    pub request: Option<NodeRequest>,
+}
+
+/// One server-to-client line. Java installation streams progress events before
+/// the final result.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub(crate) enum NodeMessage {
+    Progress {
+        fraction: f32,
+        message: String,
+    },
+    Result {
+        ok: bool,
+        #[serde(default)]
+        reply: Option<Box<NodeReply>>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+}
+
+impl NodeMessage {
+    pub(crate) fn ok(reply: NodeReply) -> Self {
+        Self::Result {
+            ok: true,
+            reply: Some(Box::new(reply)),
+            error: None,
+        }
+    }
+
+    pub(crate) fn error(message: impl Into<String>) -> Self {
+        Self::Result {
+            ok: false,
+            reply: None,
+            error: Some(message.into()),
+        }
+    }
+}

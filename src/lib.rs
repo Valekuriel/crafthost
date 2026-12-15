@@ -27,6 +27,7 @@ pub mod model;
 pub mod mods;
 pub mod motd;
 pub mod multiworld;
+pub mod node;
 pub mod pack_host;
 pub mod packs;
 pub mod platform;

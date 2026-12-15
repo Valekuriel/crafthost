@@ -9,7 +9,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::app::App;
@@ -44,6 +44,8 @@ Commands:
   logout                            Forget the command-line sign-in
   mode install                      Add the program folder to the Windows PATH
   mode portable [--path <dir>]      Remove the program folder from the PATH
+  node [--port <port>]              Run the headless local node agent on
+                                    127.0.0.1 only
   gui, open                         Open the desktop app
   completions <shell>               Install tab completion (bash, zsh, fish,
                                     powershell)
@@ -95,6 +97,7 @@ pub enum Command {
     Logout,
     ModeInstall,
     ModePortable { path: Option<PathBuf> },
+    Node { port: u16 },
     Open,
     Completions(String),
     Tui,
@@ -308,6 +311,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, Failure> {
             Ok(Command::Logout)
         }
         "mode" => parse_mode(&args[1..]),
+        "node" => parse_node(&args[1..]),
         "open" | "gui" => {
             expect_no_extra(args, 1, first)?;
             Ok(Command::Open)
@@ -492,6 +496,37 @@ fn parse_create(args: &[String]) -> Result<CreateOptions, Failure> {
     Ok(options)
 }
 
+fn parse_node(args: &[String]) -> Result<Command, Failure> {
+    let mut port = crate::node::DEFAULT_NODE_PORT;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--port" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(usage(
+                        "--port needs a port number.",
+                        "Use: crafthost node [--port <port>]",
+                    ));
+                };
+                port = value.parse::<u16>().map_err(|_| {
+                    usage(
+                        format!("invalid node port: {value}"),
+                        "Use a port from 0 to 65535 (0 picks a free loopback port).",
+                    )
+                })?;
+                index += 2;
+            }
+            other => {
+                return Err(usage(
+                    format!("unknown option for node: {other}"),
+                    "Use: crafthost node [--port <port>]",
+                ))
+            }
+        }
+    }
+    Ok(Command::Node { port })
+}
+
 fn parse_mode(args: &[String]) -> Result<Command, Failure> {
     let Some(mode) = args.first() else {
         return Err(usage(
@@ -650,6 +685,7 @@ fn execute(
         }
         Command::ModeInstall => mode_install(out),
         Command::ModePortable { path } => mode_portable(path.as_deref(), out),
+        Command::Node { port } => run_node(port, identity_dir, out),
         Command::Open => open_desktop(out),
         Command::Completions(shell) => install_completions(&shell, out),
         Command::Tui => crate::tui::run(out, err),
@@ -658,6 +694,29 @@ fn execute(
 
 fn headless_app(config: AppConfig) -> App {
     App::with_config(&egui::Context::default(), config)
+}
+
+/// Runs the headless node agent on loopback only. The token is loaded or
+/// generated on first start and never written to output or logs.
+fn run_node(port: u16, identity_dir: Option<&Path>, out: &mut dyn Write) -> Result<(), Failure> {
+    let dir = identity_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::model::data_dir);
+    let identity = crate::node::ensure_identity(&dir)
+        .map_err(|error| Failure::new(format!("could not load the node identity: {error}")))?;
+    let token = crate::node::NodeToken::load_or_create(&dir)
+        .map_err(|error| Failure::new(format!("could not load the node token: {error}")))?;
+    let local = Arc::new(crate::node::LocalNode::new(
+        &egui::Context::default(),
+        identity.clone(),
+        crate::process_state::state_dir(),
+    ));
+    let server = crate::node::NodeServer::start(local, token, port).map_err(Failure::new)?;
+    let _ = writeln!(out, "Crafthost node {} ({})", identity.name, identity.id);
+    let _ = writeln!(out, "Listening on {}", server.local_addr());
+    let _ = writeln!(out, "Press Ctrl+C to stop.");
+    let _ = out.flush();
+    server.wait_forever();
 }
 
 /// Builds a CLI app and applies the local login policy:
@@ -1493,7 +1552,7 @@ fn create_server(
     if flavor.needs_loader() {
         let _ = writeln!(out, "Detecting Java...");
         let _ = out.flush();
-        app.java_list = crate::java_runtime::scan_available(&app.cfg.servers);
+        app.java_list = app.node.scan_java(&app.cfg.servers);
         if flavor.needs_java_installer() && app.java_list.is_empty() {
             let major = crate::loader::required_java_for_game(&version);
             let _ = writeln!(
@@ -2833,7 +2892,7 @@ const BASH_COMPLETION: &str = r#"_crafthost() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    commands="list status start stop restart logs create backup mode open completions tui help"
+    commands="list status start stop restart logs create backup mode node open completions tui help"
     case "$prev" in
         mode) COMPREPLY=( $(compgen -W "install portable" -- "$cur") ); return 0;;
         completions) COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "$cur") ); return 0;;
@@ -2866,6 +2925,7 @@ _crafthost() {
         'create:Create a server'
         'backup:Back up a server'
         'mode:Install or remove the PATH entry'
+        'node:Run the headless local node agent'
         'open:Open the desktop app'
         'completions:Install tab completion'
         'tui:Open the terminal interface'
@@ -2876,6 +2936,7 @@ _crafthost() {
         args)
             case $words[1] in
                 mode) _values 'mode' install portable;;
+                node) _arguments '--port[node port]:port:';;
                 completions) _values 'shell' bash zsh fish powershell;;
                 create) _arguments '--software[server software]:software:(paper vanilla fabric quilt forge neoforge)' '--version[Minecraft version]:version:' '--port[server port]:port:' '--ram[maximum memory]:size:' '--dir[server folder]:folder:_directories';;
                 logs) _arguments '--follow[follow new log lines]';;
@@ -2895,6 +2956,7 @@ complete -c crafthost -n '__fish_use_subcommand' -a logs -d 'Show server logs'
 complete -c crafthost -n '__fish_use_subcommand' -a create -d 'Create a server'
 complete -c crafthost -n '__fish_use_subcommand' -a backup -d 'Back up a server'
 complete -c crafthost -n '__fish_use_subcommand' -a mode -d 'Change the Windows PATH mode'
+complete -c crafthost -n '__fish_use_subcommand' -a node -d 'Run the headless local node agent'
 complete -c crafthost -n '__fish_use_subcommand' -a open -d 'Open the desktop app'
 complete -c crafthost -n '__fish_use_subcommand' -a completions -d 'Install tab completion'
 complete -c crafthost -n '__fish_use_subcommand' -a tui -d 'Open the terminal interface'
@@ -2909,7 +2971,7 @@ complete -c crafthost -n '__fish_seen_subcommand_from logs' -l follow -d 'Follow
 
 const POWERSHELL_COMPLETION: &str = r#"Register-ArgumentCompleter -Native -CommandName crafthost -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    $commands = @('list', 'status', 'start', 'stop', 'restart', 'logs', 'create', 'backup', 'mode', 'open', 'completions', 'tui')
+    $commands = @('list', 'status', 'start', 'stop', 'restart', 'logs', 'create', 'backup', 'mode', 'node', 'open', 'completions', 'tui')
     $words = $commandAst.ToString().Split(' ')
     $choices = if ($words.Count -le 1) { $commands } else {
         switch ($words[1]) {
@@ -3004,6 +3066,19 @@ mod tests {
         assert!(parse(&["create", "--software", "paper"]).is_err());
         assert!(parse(&["logs", "x", "--wat"]).is_err());
         assert_eq!(parse(&["--version"]).unwrap(), Command::Version);
+        assert_eq!(
+            parse(&["node"]).unwrap(),
+            Command::Node {
+                port: crate::node::DEFAULT_NODE_PORT
+            }
+        );
+        assert_eq!(
+            parse(&["node", "--port", "0"]).unwrap(),
+            Command::Node { port: 0 }
+        );
+        assert!(parse(&["node", "--port"]).is_err());
+        assert!(parse(&["node", "--port", "70000"]).is_err());
+        assert!(parse(&["node", "--wat"]).is_err());
     }
 
     #[cfg(windows)]

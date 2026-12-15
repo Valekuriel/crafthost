@@ -11,7 +11,9 @@ use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 /// A raw text editor has to stay responsive and bounded. Larger files are
 /// still listed and can be managed, but not opened here.
@@ -23,7 +25,7 @@ pub const MAX_INSTALL_BYTES: u64 = 250 * 1024 * 1024;
 
 const INSTALL_TEMP_PREFIX: &str = ".crafthost-install-";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InstallDestination {
     #[default]
     Plugins,
@@ -55,20 +57,47 @@ impl InstallDestination {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EntryKind {
     Directory,
     File,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FileEntry {
     pub name: String,
     /// Path relative to the server folder, using the platform's separator.
     pub relative: PathBuf,
     pub kind: EntryKind,
     pub size: u64,
+    #[serde(with = "system_time_opt")]
     pub modified: Option<SystemTime>,
+}
+
+mod system_time_opt {
+    use super::{Duration, SystemTime, UNIX_EPOCH};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<SystemTime>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let encoded = value.and_then(|time| {
+            time.duration_since(UNIX_EPOCH)
+                .ok()
+                .map(|elapsed| (elapsed.as_secs(), elapsed.subsec_nanos()))
+        });
+        serializer.serialize_some(&encoded)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<SystemTime>, D::Error> {
+        let encoded = Option::<Option<(u64, u32)>>::deserialize(deserializer)?;
+        Ok(encoded.flatten().and_then(|(secs, nanos)| {
+            UNIX_EPOCH.checked_add(Duration::new(secs, nanos.min(999_999_999)))
+        }))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -149,7 +178,14 @@ impl FilesState {
     }
 
     pub fn reload(&mut self) {
-        match list_directory(&self.root, &self.relative) {
+        let listing = list_directory(&self.root, &self.relative);
+        self.apply_listing(listing);
+    }
+
+    /// Applies a listing returned by the node interface. One code path handles
+    /// both local and future remote listings.
+    pub fn apply_listing(&mut self, listing: Result<Vec<FileEntry>, String>) {
+        match listing {
             Ok(entries) => {
                 self.entries = entries;
                 self.error = None;
@@ -178,7 +214,7 @@ impl FilesState {
         self.loaded = true;
     }
 
-    pub fn navigate(&mut self, relative: PathBuf) {
+    pub fn begin_navigate(&mut self, relative: PathBuf) {
         self.relative = safe_relative(&relative).unwrap_or_default();
         self.selected = None;
         self.editor = None;
@@ -187,6 +223,10 @@ impl FilesState {
         self.new_folder_open = false;
         self.folder_name.clear();
         self.close_install();
+    }
+
+    pub fn navigate(&mut self, relative: PathBuf) {
+        self.begin_navigate(relative);
         self.reload();
     }
 

@@ -1,0 +1,369 @@
+//! In-process node implementation. Every operation calls the existing server
+//! modules from this single place.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Mutex, RwLock};
+
+use crate::backup;
+use crate::files::{self, InstallPlan};
+use crate::java_cleanup;
+use crate::java_runtime::{self, Prepared};
+use crate::node::identity::NodeIdentity;
+use crate::node::protocol::{CleanupJavaRequest, InstallJavaRequest, NodeReply, NodeRequest};
+use crate::node::Node;
+use crate::runtime::Runtime;
+
+pub struct LocalNode {
+    identity: RwLock<NodeIdentity>,
+    ctx: egui::Context,
+    state_root: PathBuf,
+    runtimes: Mutex<HashMap<String, Runtime>>,
+}
+
+impl LocalNode {
+    pub fn new(ctx: &egui::Context, identity: NodeIdentity, state_root: PathBuf) -> Self {
+        Self {
+            identity: RwLock::new(identity),
+            ctx: egui::Context::clone(ctx),
+            state_root,
+            runtimes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn with_runtime<T>(&self, id: &str, use_runtime: impl FnOnce(&Runtime) -> T) -> Option<T> {
+        let runtimes = self.runtimes.lock().unwrap_or_else(|e| e.into_inner());
+        runtimes.get(id).map(use_runtime)
+    }
+}
+
+impl Node for LocalNode {
+    fn set_identity(&self, identity: NodeIdentity) {
+        *self.identity.write().unwrap_or_else(|e| e.into_inner()) = identity;
+    }
+
+    fn attach_runtime(&self, server_id: &str, runtime: Runtime) {
+        let mut runtimes = self.runtimes.lock().unwrap_or_else(|e| e.into_inner());
+        runtimes.insert(server_id.to_string(), runtime);
+    }
+
+    fn execute(&self, request: NodeRequest) -> Result<NodeReply, String> {
+        match request {
+            NodeRequest::Identity => Ok(NodeReply::Identity(
+                self.identity
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            )),
+            NodeRequest::Start(request) => {
+                let mut runtimes = self.runtimes.lock().unwrap_or_else(|e| e.into_inner());
+                let runtime = runtimes
+                    .entry(request.config.id.clone())
+                    .or_insert_with(|| Runtime::with_state_dir(&self.ctx, self.state_root.clone()));
+                runtime.start(
+                    &request.config,
+                    &request.java,
+                    request.java_major,
+                    request.port,
+                )?;
+                Ok(NodeReply::Unit)
+            }
+            NodeRequest::Stop { server_id } => {
+                let outcome = self
+                    .with_runtime(&server_id, Runtime::stop)
+                    .unwrap_or(crate::runtime::StopOutcome::NotRunning);
+                Ok(NodeReply::Stopped(outcome))
+            }
+            NodeRequest::Kill { server_id } => {
+                if let Some(runtime) = self
+                    .runtimes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&server_id)
+                {
+                    runtime.kill();
+                }
+                Ok(NodeReply::Unit)
+            }
+            NodeRequest::Command { server_id, command } => {
+                let delivered = self
+                    .with_runtime(&server_id, |runtime| runtime.send(&command))
+                    .unwrap_or(false);
+                Ok(NodeReply::Delivered(delivered))
+            }
+            NodeRequest::CommandAndWait { server_id, command } => {
+                let confirmed = self
+                    .with_runtime(&server_id, |runtime| {
+                        runtime.send_whitelist_and_wait(&command)
+                    })
+                    .flatten();
+                Ok(NodeReply::Confirmed(confirmed))
+            }
+            NodeRequest::Status { server_id } => {
+                let status = self
+                    .with_runtime(&server_id, Runtime::live_status)
+                    .unwrap_or(crate::runtime::Status::Stopped);
+                Ok(NodeReply::Status(status))
+            }
+            NodeRequest::ListFiles { root, relative } => {
+                files::list_directory(&root, &relative).map(NodeReply::Files)
+            }
+            NodeRequest::ReadFile { root, relative } => {
+                files::read_text(&root, &relative).map(NodeReply::Text)
+            }
+            NodeRequest::WriteFile {
+                root,
+                relative,
+                original,
+                text,
+            } => {
+                files::write_text_checked(&root, &relative, &original, &text)?;
+                Ok(NodeReply::Unit)
+            }
+            NodeRequest::WriteProperties { dir, properties } => {
+                properties
+                    .save(&dir)
+                    .map_err(|error| format!("could not write server.properties: {error:#}"))?;
+                Ok(NodeReply::Unit)
+            }
+            NodeRequest::CreateFolder {
+                root,
+                relative,
+                name,
+            } => files::create_directory(&root, &relative, &name).map(NodeReply::Path),
+            NodeRequest::RenameEntry {
+                root,
+                relative,
+                new_name,
+            } => files::rename_entry(&root, &relative, &new_name).map(NodeReply::Path),
+            NodeRequest::DeleteFile { root, relative } => {
+                files::delete_file(&root, &relative)?;
+                Ok(NodeReply::Unit)
+            }
+            NodeRequest::InstallFile(request) => {
+                let plan = InstallPlan {
+                    root: request.root,
+                    source: request.source,
+                    relative: request.relative,
+                    destination_kind: request.destination,
+                    overwrite: request.overwrite,
+                };
+                files::copy_install(&plan, &mut |_, _| {}).map_err(|error| error.to_string())?;
+                Ok(NodeReply::Unit)
+            }
+            NodeRequest::ListBackups { server_dir } => {
+                Ok(NodeReply::Backups(backup::list(&server_dir)))
+            }
+            NodeRequest::CreateBackup(request) => backup::create(
+                &request.server_dir,
+                &request.context,
+                &request.level,
+                request.world_only,
+                request.reason,
+            )
+            .map(NodeReply::BackupCreated)
+            .map_err(|error| format!("{error:#}")),
+            NodeRequest::RestoreBackup(request) => backup::restore_with_snapshot(
+                &request.server_dir,
+                &request.archive,
+                &request.context,
+                &request.level,
+                &mut |_, _| {},
+            )
+            .map(NodeReply::Restored)
+            .map_err(|error| format!("{error:#}")),
+            NodeRequest::DeleteBackup { path } => {
+                backup::delete(&path).map_err(|error| format!("{error:#}"))?;
+                Ok(NodeReply::Unit)
+            }
+            NodeRequest::PruneBackups(request) => Ok(NodeReply::PruneOutcome(
+                backup::apply_retention_logged(&request.server_dir, request.retention, request.now),
+            )),
+            NodeRequest::ScanJava { servers } => Ok(NodeReply::JavaInstalls(
+                java_runtime::scan_available(&servers),
+            )),
+            NodeRequest::JavaInventory { servers } => Ok(NodeReply::JavaEntries(
+                java_runtime::runtime_inventory(&servers),
+            )),
+            NodeRequest::ServerJavaRuntime { server } => Ok(NodeReply::JavaRuntime(
+                java_runtime::server_runtime(&server),
+            )),
+            NodeRequest::InstallJava(request) => {
+                let path = self.install_java(request, &AtomicBool::new(false), &mut |_, _| {})?;
+                Ok(NodeReply::JavaPath(path))
+            }
+            NodeRequest::RemoveSharedJava { major } => {
+                java_runtime::remove_shared_runtime(major).map(NodeReply::Bytes)
+            }
+            NodeRequest::RemoveServerJava { server } => {
+                java_runtime::remove_server_runtime(&server).map(NodeReply::Bytes)
+            }
+            NodeRequest::InspectJava { root, major } => {
+                Ok(NodeReply::JavaRuntime(java_runtime::inspect(&root, major)))
+            }
+            NodeRequest::VerifyJava { root, major, quick } => {
+                let verified = if quick {
+                    java_runtime::verify_quick(&root, major)
+                } else {
+                    java_runtime::verify(&root, major)
+                };
+                verified.map(NodeReply::VerifiedJava)
+            }
+            NodeRequest::AllServerJavaRuntimes { servers } => Ok(NodeReply::ServerJavaRuntimes(
+                java_runtime::all_server_runtimes(&servers),
+            )),
+            NodeRequest::SharedJavaRuntimes => Ok(NodeReply::SharedJavaRuntimes(
+                java_runtime::shared_runtimes(),
+            )),
+            NodeRequest::SharedUnverifiedJava => Ok(NodeReply::SharedUnverifiedJava(
+                java_runtime::shared_unverified(),
+            )),
+            NodeRequest::NormalizeSchedules { mut schedules, now } => {
+                let changed = schedules.normalize(now);
+                Ok(NodeReply::Schedules {
+                    schedules,
+                    changed,
+                    actions: Vec::new(),
+                })
+            }
+            NodeRequest::ReplaceSchedule {
+                mut schedules,
+                id,
+                next,
+            } => {
+                schedules.replace(&id, next);
+                Ok(NodeReply::Schedules {
+                    schedules,
+                    changed: true,
+                    actions: Vec::new(),
+                })
+            }
+            NodeRequest::AdvanceSchedules {
+                mut schedules,
+                now,
+                statuses,
+            } => {
+                let tick = schedules.advance(now, &statuses);
+                Ok(NodeReply::Schedules {
+                    schedules,
+                    changed: tick.changed,
+                    actions: tick.actions,
+                })
+            }
+            NodeRequest::RecordBackupSchedule {
+                mut schedules,
+                id,
+                at,
+                outcome,
+                detail,
+            } => {
+                schedules.record_backup(&id, at, outcome, detail);
+                Ok(NodeReply::Schedules {
+                    schedules,
+                    changed: true,
+                    actions: Vec::new(),
+                })
+            }
+            NodeRequest::RecordRestartSchedule {
+                mut schedules,
+                id,
+                at,
+                result,
+            } => {
+                schedules.record_restart(&id, at, result);
+                Ok(NodeReply::Schedules {
+                    schedules,
+                    changed: true,
+                    actions: Vec::new(),
+                })
+            }
+            NodeRequest::RecordCommandSchedule {
+                mut schedules,
+                id,
+                task_id,
+                at,
+                outcome,
+                detail,
+            } => {
+                schedules.record_command(&id, task_id, at, outcome, detail);
+                Ok(NodeReply::Schedules {
+                    schedules,
+                    changed: true,
+                    actions: Vec::new(),
+                })
+            }
+            NodeRequest::CleanupJava(request) => {
+                Ok(NodeReply::Cleanup(self.cleanup_java(request)?))
+            }
+        }
+    }
+
+    fn install_java(
+        &self,
+        request: InstallJavaRequest,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(f32, &str),
+    ) -> Result<PathBuf, String> {
+        let target = request.server.as_ref();
+        let servers = request.servers;
+        let major = request.major;
+        let prepared = if let Some(cfg) = target {
+            match java_runtime::prepare_for_server(
+                cfg,
+                &servers,
+                major,
+                cancel,
+                &mut |fraction, note| {
+                    progress(fraction * 0.65, note);
+                },
+            )? {
+                Prepared::Ready(info) | Prepared::Prepared(info) => Some(info.java),
+                Prepared::Missing { .. } => None,
+            }
+        } else {
+            None
+        };
+        let shared = match prepared {
+            Some(path) => path,
+            None => java_runtime::ensure_shared_java(
+                major,
+                &request.api_base,
+                cancel,
+                &mut |fraction, note| progress(fraction * 0.65, note),
+            )?,
+        };
+        let installed = if let Some(cfg) = target {
+            if java_runtime::server_runtime(cfg).is_some_and(|info| info.java == shared) {
+                progress(1.0, "Java runtime is ready in the server folder");
+                shared
+            } else {
+                java_runtime::install_after_download(cfg, major, cancel, &mut |fraction, note| {
+                    progress(0.65 + fraction * 0.35, note);
+                })?
+                .java
+            }
+        } else {
+            progress(
+                1.0,
+                &format!("Java {major} is verified in the shared cache"),
+            );
+            shared
+        };
+        Ok(installed)
+    }
+
+    fn cleanup_java(
+        &self,
+        request: CleanupJavaRequest,
+    ) -> Result<crate::java_cleanup::CleanupReport, String> {
+        let mut report = java_cleanup::cleanup_at(
+            &request.servers,
+            &request.cache_dir,
+            request.next_minecraft.as_deref(),
+            request.next_java,
+        );
+        report.automatic = request.automatic;
+        Ok(report)
+    }
+}

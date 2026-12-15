@@ -56,7 +56,7 @@ pub struct RuntimeManifest {
     pub installed_at: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RuntimeInfo {
     pub root: PathBuf,
     pub java: PathBuf,
@@ -73,7 +73,7 @@ impl RuntimeInfo {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Prepared {
     /// A runtime already valid inside this server's folder.
     Ready(RuntimeInfo),
@@ -347,6 +347,7 @@ fn write_manifest_parts(
 
 /// An unverified cache folder left by an older Crafthost version. It is never
 /// reused as a runtime and is shown only so the user can reclaim its bytes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UnverifiedCache {
     pub major: u32,
     pub disk_bytes: u64,
@@ -837,7 +838,7 @@ pub fn all_server_runtimes(servers: &[ServerConfig]) -> Vec<(String, RuntimeInfo
 /// One runtime that really exists on disk, with the servers that use it. A
 /// server-folder runtime is used by its server; a shared cache entry is a copy
 /// source and is unused until a start copies it into a server.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RuntimeEntry {
     pub info: RuntimeInfo,
     pub users: Vec<String>,

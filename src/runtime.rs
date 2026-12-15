@@ -27,7 +27,7 @@ pub const LOG_TAIL_LINES: usize = 1000;
 /// file cannot stall the UI thread or balloon memory.
 const LOG_TAIL_BYTES: u64 = 512 * 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Status {
     Stopped,
     /// The saved process was gone on the next start, or it exited while the
@@ -511,7 +511,7 @@ fn retain_unwhitelisted(inner: &mut Inner) {
     });
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum StopOutcome {
     /// The console accepted the graceful-stop command.
     Sent,
@@ -1139,6 +1139,9 @@ pub struct Runtime {
     /// Where this runtime writes the detached-process description. Tests use a
     /// scratch folder; production uses the app data folder's `server-state`.
     state_root: PathBuf,
+    /// Shared with cheap mirror handles. Only the last handle clears the shared
+    /// process state on drop, so a node mirror never detaches the app's runtime.
+    lifetime: Arc<()>,
 }
 
 struct PlayerProbe {
@@ -1149,6 +1152,9 @@ struct PlayerProbe {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        if Arc::strong_count(&self.lifetime) > 1 {
+            return;
+        }
         // Stop this runtime's watcher and waiter threads. A real JVM is NOT
         // killed: surviving an app close is the point of the state file.
         let mut g = self.shared.lock();
@@ -1201,6 +1207,22 @@ impl Runtime {
             player_probe: None,
             player_probe_at: None,
             state_root,
+            lifetime: Arc::new(()),
+        }
+    }
+
+    /// A second handle on the same process state, used by the local node so it
+    /// can control processes the app still owns. Dropping the mirror leaves the
+    /// app's runtime untouched.
+    pub fn mirror(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            cached_rev: 0,
+            cache: Cache::default(),
+            player_probe: None,
+            player_probe_at: None,
+            state_root: self.state_root.clone(),
+            lifetime: Arc::clone(&self.lifetime),
         }
     }
 

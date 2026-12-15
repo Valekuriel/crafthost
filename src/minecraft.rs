@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::model;
 
@@ -224,13 +224,13 @@ pub fn command(exe: &str) -> Command {
 
 // ---------------------------------------------------------------- properties
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PropLine {
     Comment(String),
     Entry(String, String),
 }
 
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Properties {
     pub lines: Vec<PropLine>,
 }
@@ -399,7 +399,7 @@ pub fn accept_eula(dir: &Path) -> Result<()> {
 
 // ----------------------------------------------------------------------- java
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JavaInstall {
     pub path: String,
     pub version: Option<String>,

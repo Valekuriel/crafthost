@@ -252,7 +252,7 @@ pub struct Scheduler {
     schedules: BTreeMap<String, ServerSchedules>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScheduleAction {
     Backup {
         server_id: String,
@@ -273,7 +273,7 @@ pub enum ScheduleAction {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RestartResult {
     /// The stop command was accepted and the normal relaunch delay was armed.
     /// The scheduler cannot observe whether the later JVM launch succeeds, so

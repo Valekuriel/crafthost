@@ -3,7 +3,6 @@
 use egui::{Align, Layout, RichText};
 
 use crate::app::{format_duration, App};
-use crate::java_runtime;
 use crate::minecraft::{JavaInstall, Properties};
 use crate::model::ServerConfig;
 use crate::theme;
@@ -59,7 +58,9 @@ fn server_row(
     let props = Properties::load(&cfg.dir);
     let port = props.port();
     let max_players = props.get_u32("max-players", 20);
-    let java = java_runtime::server_runtime(cfg)
+    let java = app
+        .node
+        .server_java_runtime(cfg)
         .map(|info| info.manifest.major)
         .or_else(|| app.java_list.first().and_then(JavaInstall::major));
 

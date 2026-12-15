@@ -1,0 +1,232 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::minecraft::Properties;
+use crate::node::protocol::{BackupPruneRequest, NodeRequest};
+use crate::node::{identity, LocalNode, LoopbackClient, Node, NodeIdentity, NodeServer, NodeToken};
+use crate::schedule::Scheduler;
+
+static NEXT_SCRATCH: AtomicUsize = AtomicUsize::new(1);
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "crafthost-node-{name}-{}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0),
+        NEXT_SCRATCH.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create node scratch folder");
+    dir
+}
+
+fn local_node(name: &str) -> (Arc<LocalNode>, PathBuf) {
+    let dir = scratch(name);
+    let state = dir.join("state");
+    let ctx = egui::Context::default();
+    let node = Arc::new(LocalNode::new(&ctx, NodeIdentity::local_default(), state));
+    (node, dir)
+}
+
+#[test]
+fn local_node_identity_is_stable_and_node_interface_handles_files_and_schedules() {
+    let (local, dir) = local_node("interface");
+    let root = dir.join("server");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("server.properties"), "server-port=25565\n").unwrap();
+
+    let node: &dyn Node = local.as_ref();
+    assert_eq!(node.identity(), NodeIdentity::local_default());
+    let entries = node.list_files(&root, std::path::Path::new("")).unwrap();
+    assert!(entries
+        .iter()
+        .any(|entry| entry.name == "server.properties"));
+    assert_eq!(
+        node.read_file(&root, std::path::Path::new("server.properties"))
+            .unwrap(),
+        "server-port=25565\n"
+    );
+    node.create_folder(&root, std::path::Path::new(""), "plugins")
+        .unwrap();
+    fs::write(root.join("notes.txt"), "before").unwrap();
+    node.write_file(&root, std::path::Path::new("notes.txt"), "before", "after")
+        .unwrap();
+    assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "after");
+    let mut properties = Properties::load(&root);
+    properties.set("server-port", "25570");
+    properties.set_bool("white-list", true);
+    node.write_properties(&root, &properties).unwrap();
+    let saved = Properties::load(&root);
+    assert_eq!(saved.get("server-port"), Some("25570"));
+    assert!(saved.get_bool("white-list", false));
+    let renamed = node
+        .rename_entry(&root, std::path::Path::new("notes.txt"), "renamed.txt")
+        .unwrap();
+    assert_eq!(renamed, PathBuf::from("renamed.txt"));
+    node.delete_file(&root, std::path::Path::new("renamed.txt"))
+        .unwrap();
+    assert!(!root.join("renamed.txt").exists());
+
+    let (schedules, changed) = node.normalize_schedules(Scheduler::default(), 100);
+    assert!(!changed);
+    assert_eq!(schedules, Scheduler::default());
+    let pruned = node
+        .prune_backups(BackupPruneRequest {
+            server_dir: root.clone(),
+            retention: Default::default(),
+            now: 0,
+        })
+        .unwrap();
+    assert_eq!(pruned.removed, 0);
+    assert_eq!(
+        node.stop("not-running"),
+        crate::runtime::StopOutcome::NotRunning
+    );
+    assert!(!node.send("not-running", "say hi"));
+    assert_eq!(node.status("not-running"), crate::runtime::Status::Stopped);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn node_identity_file_persists_id_and_name() {
+    let dir = scratch("identity");
+    let first = identity::load_or_create(&dir).expect("create identity");
+    assert_eq!(first.name, identity::DEFAULT_NODE_NAME);
+    assert!(!first.id.is_empty());
+    let second = identity::load_or_create(&dir).expect("reload identity");
+    assert_eq!(first, second);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn token_is_generated_persisted_and_redacted() {
+    let dir = scratch("token");
+    let first = NodeToken::load_or_create(&dir).expect("create token");
+    let second = NodeToken::load_or_create(&dir).expect("reload token");
+    assert!(first.verify(second.as_str()));
+    assert_eq!(first.as_str().len(), 64);
+    assert!(first.as_str().bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(!format!("{first:?}").contains(first.as_str()));
+    assert!(!first.verify(""));
+    assert!(!first.verify("wrong"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dir.join(crate::node::token::NODE_TOKEN_FILE))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "token file must be private");
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn valid_wrong_and_missing_tokens_gate_the_loopback_node() {
+    let (local, dir) = local_node("auth");
+    let token = NodeToken::load_or_create(&dir).unwrap();
+    let server = NodeServer::start(Arc::clone(&local), token.clone(), 0).expect("start node");
+    let addr = server.local_addr();
+    assert_eq!(addr.ip().to_string(), "127.0.0.1");
+
+    let valid = LoopbackClient::connect(addr, token.clone()).unwrap();
+    assert_eq!(valid.identity(), NodeIdentity::local_default());
+
+    let root = dir.join("server");
+    fs::create_dir_all(&root).unwrap();
+    let victim = root.join("keep.txt");
+    fs::write(&victim, "keep").unwrap();
+
+    let wrong = LoopbackClient::connect(addr, NodeToken::from_value(&"0".repeat(64))).unwrap();
+    let error = wrong.identity_err();
+    assert!(error.to_lowercase().contains("unauthorized"), "{error}");
+    assert!(wrong
+        .delete_file(&root, std::path::Path::new("keep.txt"))
+        .is_err());
+    assert!(victim.exists(), "an unauthorized request must not run");
+
+    let missing = LoopbackClient::without_token(addr).unwrap();
+    assert!(missing
+        .identity_err()
+        .to_lowercase()
+        .contains("unauthorized"));
+    assert!(missing
+        .delete_file(&root, std::path::Path::new("keep.txt"))
+        .is_err());
+    assert!(victim.exists());
+
+    assert!(valid
+        .delete_file(&root, std::path::Path::new("keep.txt"))
+        .is_ok());
+    assert!(!victim.exists());
+
+    // The request/response interface also works through the explicit enum.
+    assert!(matches!(
+        valid.execute(NodeRequest::Identity),
+        Ok(crate::node::NodeReply::Identity(_))
+    ));
+    drop(server);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn loopback_client_refuses_a_non_loopback_address() {
+    let addr = "0.0.0.0:38412".parse().unwrap();
+    assert!(LoopbackClient::connect(addr, NodeToken::from_value("token")).is_err());
+    let addr = "192.168.1.10:38412".parse().unwrap();
+    assert!(LoopbackClient::without_token(addr).is_err());
+}
+
+#[test]
+fn node_protocol_carries_schedule_operations_over_loopback() {
+    let (local, dir) = local_node("schedules");
+    let token = NodeToken::load_or_create(&dir).unwrap();
+    let server = NodeServer::start(Arc::clone(&local), token.clone(), 0).expect("start node");
+    let client = LoopbackClient::connect(server.local_addr(), token).unwrap();
+    let (schedules, changed) = client.normalize_schedules(Scheduler::default(), 42);
+    assert!(!changed);
+    assert_eq!(schedules, Scheduler::default());
+    let (schedules, actions) = client.advance_schedules(Scheduler::default(), 42, &[]);
+    assert!(actions.is_empty());
+    assert_eq!(schedules, Scheduler::default());
+    drop(server);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn protocol_requests_type_checks_the_server_config_payload() {
+    // Keep the helper used by the protocol tests honest: ServerConfig itself is
+    // serializable, so a start request can cross the node boundary.
+    let config = crate::model::ServerConfig::default();
+    let request = NodeRequest::Start(crate::node::StartRequest {
+        config: config.clone(),
+        java: "java".to_string(),
+        java_major: Some(21),
+        port: 25565,
+    });
+    let text = serde_json::to_string(&request).unwrap();
+    let round: NodeRequest = serde_json::from_str(&text).unwrap();
+    match round {
+        NodeRequest::Start(start) => assert_eq!(start.config.id, config.id),
+        _ => panic!("wrong request variant"),
+    }
+}
+
+trait IdentityTestExt {
+    fn identity_err(&self) -> String;
+}
+
+impl IdentityTestExt for LoopbackClient {
+    fn identity_err(&self) -> String {
+        self.execute(NodeRequest::Identity)
+            .expect_err("unauthorized identity request must fail")
+            .to_string()
+    }
+}

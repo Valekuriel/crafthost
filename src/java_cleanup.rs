@@ -136,7 +136,7 @@ impl CleanupReport {
 /// The server facts cleanup needs. `running` is a snapshot taken on the UI
 /// thread; starting a server is blocked while cleanup runs so the snapshot
 /// cannot go stale in the dangerous direction.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CleanupServer {
     pub name: String,
     pub dir: PathBuf,

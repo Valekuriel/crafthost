@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Local};
@@ -9,6 +10,7 @@ use crate::backup::human_size;
 use crate::catalog::CatalogMode;
 use crate::files::{self, EntryKind, FileEditor, FilesState, InstallDestination};
 use crate::minecraft::Properties;
+use crate::node::Node;
 use crate::runtime::Status;
 use crate::theme;
 
@@ -107,8 +109,9 @@ impl App {
         let reload = !state.loaded || state.reload_requested || (!busy && state.was_busy);
         state.reload_requested = false;
         state.was_busy = busy;
+        let node = Arc::clone(&self.node);
         if reload {
-            state.reload();
+            reload_with_node(&mut state, node.as_ref());
         }
         if !can_control {
             state.new_folder_open = false;
@@ -150,6 +153,7 @@ impl App {
         let mutation = render(
             ui,
             &mut state,
+            node.as_ref(),
             catalog_mode,
             status,
             busy,
@@ -248,9 +252,21 @@ impl App {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn reload_with_node(state: &mut FilesState, node: &dyn Node) {
+    let listing = node.list_files(&state.root, &state.relative);
+    state.apply_listing(listing);
+}
+
+fn navigate_with_node(state: &mut FilesState, node: &dyn Node, relative: PathBuf) {
+    state.begin_navigate(relative);
+    reload_with_node(state, node);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render(
     ui: &mut egui::Ui,
     state: &mut FilesState,
+    node: &dyn Node,
     catalog_mode: Option<CatalogMode>,
     status: Status,
     busy: bool,
@@ -266,6 +282,7 @@ fn render(
         return editor_panel(
             ui,
             state,
+            node,
             status,
             busy,
             props_dirty,
@@ -274,7 +291,7 @@ fn render(
             notice,
         );
     }
-    breadcrumbs(ui, state);
+    breadcrumbs(ui, state, node);
     if let Some(mode) = catalog_mode {
         // Catalog browsing lives in the Mods & Plugins tab now, where required
         // dependencies are reviewed before a file is written.
@@ -283,10 +300,10 @@ fn render(
         }
     }
     install_panel(ui, state, status, busy, install_request);
-    new_folder_panel(ui, state, notice);
-    let renamed = rename_panel(ui, state, status, notice);
-    let deleted = delete_panel(ui, state, status, props_dirty, notice);
-    listing(ui, state, busy, can_control, notice);
+    new_folder_panel(ui, state, node, notice);
+    let renamed = rename_panel(ui, state, node, status, notice);
+    let deleted = delete_panel(ui, state, node, status, props_dirty, notice);
+    listing(ui, state, node, busy, can_control, notice);
     renamed.or(deleted)
 }
 
@@ -440,7 +457,7 @@ fn install_panel(
     }
 }
 
-fn breadcrumbs(ui: &mut egui::Ui, state: &mut FilesState) {
+fn breadcrumbs(ui: &mut egui::Ui, state: &mut FilesState, node: &dyn Node) {
     let crumbs = files::breadcrumbs(&state.relative);
     ui.horizontal_wrapped(|ui| {
         if !state.relative.as_os_str().is_empty() && theme::ghost_button(ui, "Up").clicked() {
@@ -449,19 +466,19 @@ fn breadcrumbs(ui: &mut egui::Ui, state: &mut FilesState) {
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_default();
-            state.navigate(parent);
+            navigate_with_node(state, node, parent);
         }
         if ui
             .selectable_label(state.relative.as_os_str().is_empty(), "Root")
             .clicked()
         {
-            state.navigate(PathBuf::new());
+            navigate_with_node(state, node, PathBuf::new());
         }
         for (label, path) in crumbs {
             ui.label(RichText::new("/").size(12.0).color(theme::muted()));
             let selected = state.relative == path;
             if ui.selectable_label(selected, label).clicked() {
-                state.navigate(path);
+                navigate_with_node(state, node, path);
             }
         }
     });
@@ -471,6 +488,7 @@ fn breadcrumbs(ui: &mut egui::Ui, state: &mut FilesState) {
 fn new_folder_panel(
     ui: &mut egui::Ui,
     state: &mut FilesState,
+    node: &dyn Node,
     notice: &mut Option<(String, bool)>,
 ) {
     if !state.new_folder_open {
@@ -510,7 +528,7 @@ fn new_folder_panel(
     });
     if create {
         let name = state.folder_name.trim().to_string();
-        match files::create_directory(&state.root, &state.relative, &name) {
+        match node.create_folder(&state.root, &state.relative, &name) {
             Ok(created) => {
                 *notice = Some((
                     format!("Created folder {}.", files::display_relative(&created)),
@@ -518,7 +536,7 @@ fn new_folder_panel(
                 ));
                 state.new_folder_open = false;
                 state.folder_name.clear();
-                state.reload();
+                reload_with_node(state, node);
             }
             Err(error) => *notice = Some((error, true)),
         }
@@ -531,6 +549,7 @@ fn new_folder_panel(
 fn rename_panel(
     ui: &mut egui::Ui,
     state: &mut FilesState,
+    node: &dyn Node,
     status: Status,
     notice: &mut Option<(String, bool)>,
 ) -> Option<FilesMutation> {
@@ -602,7 +621,7 @@ fn rename_panel(
             *notice = Some(("The name did not change.".to_string(), false));
             return None;
         }
-        match files::rename_entry(&state.root, &draft.relative, &draft.name) {
+        match node.rename_entry(&state.root, &draft.relative, &draft.name) {
             Ok(to) => {
                 let from = draft.relative.clone();
                 let label = files::display_relative(&to);
@@ -632,6 +651,7 @@ fn rename_panel(
 fn delete_panel(
     ui: &mut egui::Ui,
     state: &mut FilesState,
+    node: &dyn Node,
     status: Status,
     props_dirty: bool,
     notice: &mut Option<(String, bool)>,
@@ -683,14 +703,14 @@ fn delete_panel(
     });
     let mut mutation = None;
     if confirm {
-        match files::delete_file(&state.root, &relative) {
+        match node.delete_file(&state.root, &relative) {
             Ok(()) => {
                 *notice = Some((
                     format!("Deleted {}.", files::display_relative(&relative)),
                     false,
                 ));
                 state.pending_delete = None;
-                state.reload();
+                reload_with_node(state, node);
                 mutation = Some(FilesMutation::Deleted(relative));
             }
             Err(error) => *notice = Some((error, true)),
@@ -704,6 +724,7 @@ fn delete_panel(
 fn listing(
     ui: &mut egui::Ui,
     state: &mut FilesState,
+    node: &dyn Node,
     busy: bool,
     can_control: bool,
     notice: &mut Option<(String, bool)>,
@@ -736,10 +757,10 @@ fn listing(
                 FilesToolbarAction::Open | FilesToolbarAction::Refresh
             )
         {
-            apply_toolbar_action(state, notice, action);
+            apply_toolbar_action(state, node, notice, action);
         }
     } else if let Some(action) = row {
-        apply_row_action(state, notice, action, can_control);
+        apply_row_action(state, node, notice, action, can_control);
     }
 }
 
@@ -847,13 +868,14 @@ fn selected_file(state: &FilesState) -> Option<&files::FileEntry> {
 
 fn apply_toolbar_action(
     state: &mut FilesState,
+    node: &dyn Node,
     notice: &mut Option<(String, bool)>,
     action: FilesToolbarAction,
 ) {
     match action {
         FilesToolbarAction::Open => {
             if let Some(relative) = selected_file(state).map(|entry| entry.relative.clone()) {
-                open_editor(state, relative, notice);
+                open_editor(state, node, relative, notice);
             }
         }
         FilesToolbarAction::Rename => {
@@ -866,7 +888,7 @@ fn apply_toolbar_action(
                 request_delete(state, relative);
             }
         }
-        FilesToolbarAction::Refresh => state.reload(),
+        FilesToolbarAction::Refresh => reload_with_node(state, node),
         FilesToolbarAction::Install => {
             state.install_open = true;
             state.install_replace = None;
@@ -889,14 +911,15 @@ fn apply_toolbar_action(
 
 fn apply_row_action(
     state: &mut FilesState,
+    node: &dyn Node,
     notice: &mut Option<(String, bool)>,
     action: FileRowAction,
     can_control: bool,
 ) {
     match action {
-        FileRowAction::Navigate(path) => state.navigate(path),
+        FileRowAction::Navigate(path) => navigate_with_node(state, node, path),
         FileRowAction::Select(path) => state.selected = Some(path),
-        FileRowAction::Open(path) => open_editor(state, path, notice),
+        FileRowAction::Open(path) => open_editor(state, node, path, notice),
         FileRowAction::Rename(path) if can_control => state.begin_rename(path),
         FileRowAction::Delete(path) if can_control => request_delete(state, path),
         FileRowAction::Rename(_) | FileRowAction::Delete(_) => {}
@@ -1340,8 +1363,13 @@ fn paint_file_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     }
 }
 
-fn open_editor(state: &mut FilesState, relative: PathBuf, notice: &mut Option<(String, bool)>) {
-    match files::read_text(&state.root, &relative) {
+fn open_editor(
+    state: &mut FilesState,
+    node: &dyn Node,
+    relative: PathBuf,
+    notice: &mut Option<(String, bool)>,
+) {
+    match node.read_file(&state.root, &relative) {
         Ok(text) => {
             state.editor = Some(FileEditor::new(relative, text));
             state.pending_delete = None;
@@ -1358,6 +1386,7 @@ fn open_editor(state: &mut FilesState, relative: PathBuf, notice: &mut Option<(S
 fn editor_panel(
     ui: &mut egui::Ui,
     state: &mut FilesState,
+    node: &dyn Node,
     status: Status,
     busy: bool,
     props_dirty: bool,
@@ -1405,7 +1434,7 @@ fn editor_panel(
                 if is_props && props_dirty {
                     *notice = Some((PROPS_CONFLICT.to_string(), true));
                 } else {
-                    match files::write_text_checked(
+                    match node.write_file(
                         &state.root,
                         &editor.relative,
                         &editor.original,
@@ -1426,7 +1455,7 @@ fn editor_panel(
         });
     });
     if reload {
-        match files::read_text(&state.root, &editor.relative) {
+        match node.read_file(&state.root, &editor.relative) {
             Ok(text) => {
                 editor.text = text.clone();
                 editor.original = text;

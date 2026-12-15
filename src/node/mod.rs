@@ -1,0 +1,521 @@
+//! One node interface for everything that controls a server.
+//!
+//! The desktop app and the headless node agent use the same trait. Local mode
+//! runs [`LocalNode`] in process; the loopback agent and client use a private
+//! token over `127.0.0.1` only. Remote transports can implement the same trait
+//! later without touching the panel.
+
+pub mod client;
+pub mod identity;
+pub mod local;
+pub mod protocol;
+pub mod server;
+pub mod token;
+
+#[cfg(test)]
+mod tests;
+
+pub use client::LoopbackClient;
+pub use identity::{load_or_create as ensure_identity, NodeIdentity};
+pub use local::LocalNode;
+pub use protocol::{
+    BackupCreateRequest, BackupPruneRequest, BackupRestoreRequest, CleanupJavaRequest,
+    InstallFileRequest, InstallJavaRequest, NodeReply, NodeRequest, StartRequest,
+};
+pub use server::{NodeServer, DEFAULT_NODE_PORT};
+pub use token::NodeToken;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+use crate::backup::{BackupInfo, BackupRunOutcome, Created, RestoreOutcome};
+use crate::files::FileEntry;
+use crate::java_cleanup::CleanupReport;
+use crate::java_runtime::{RuntimeEntry, RuntimeInfo};
+use crate::minecraft::JavaInstall;
+use crate::model::ServerConfig;
+use crate::runtime::{Runtime, Status, StopOutcome};
+use crate::schedule::{RestartResult, RunOutcome, ScheduleAction, Scheduler, ServerSchedules};
+
+/// The single control interface used by every server-running code path.
+///
+/// Implementations only need [`Node::execute`] for request/response work.
+/// Implementations that can report Java download progress and accept a cancel
+/// flag override [`Node::install_java`]; the loopback client streams progress
+/// and sends a cancel request, while a local node calls the runtime directly.
+pub trait Node: Send + Sync {
+    fn execute(&self, request: NodeRequest) -> Result<NodeReply, String>;
+
+    /// Registers an in-process runtime handle for a server. The loopback client
+    /// forwards this to its embedded local node; a standalone or future remote
+    /// node has no app runtime to attach.
+    fn attach_runtime(&self, _server_id: &str, _runtime: Runtime) {}
+
+    /// Updates the identity of an embedded local node after the app loads its
+    /// persisted node record. Remote clients ignore this.
+    fn set_identity(&self, _identity: NodeIdentity) {}
+
+    fn install_java(
+        &self,
+        request: InstallJavaRequest,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(f32, &str),
+    ) -> Result<PathBuf, String> {
+        let _ = (cancel, progress);
+        expect(
+            self.execute(NodeRequest::InstallJava(request))?,
+            |reply| match reply {
+                NodeReply::JavaPath(path) => Some(path),
+                _ => None,
+            },
+        )
+    }
+
+    fn identity(&self) -> NodeIdentity {
+        match self.execute(NodeRequest::Identity) {
+            Ok(NodeReply::Identity(identity)) => identity,
+            _ => NodeIdentity::local_default(),
+        }
+    }
+
+    fn start(&self, request: StartRequest) -> Result<(), String> {
+        expect(self.execute(NodeRequest::Start(request))?, |reply| {
+            matches!(reply, NodeReply::Unit).then_some(())
+        })
+    }
+
+    fn stop(&self, server_id: &str) -> StopOutcome {
+        match self.execute(NodeRequest::Stop {
+            server_id: server_id.to_string(),
+        }) {
+            Ok(NodeReply::Stopped(outcome)) => outcome,
+            Ok(_) => StopOutcome::Failed("unexpected node reply".to_string()),
+            Err(error) => StopOutcome::Failed(error),
+        }
+    }
+
+    fn kill(&self, server_id: &str) -> Result<(), String> {
+        expect(
+            self.execute(NodeRequest::Kill {
+                server_id: server_id.to_string(),
+            })?,
+            |reply| matches!(reply, NodeReply::Unit).then_some(()),
+        )
+    }
+
+    fn send(&self, server_id: &str, command: &str) -> bool {
+        matches!(
+            self.execute(NodeRequest::Command {
+                server_id: server_id.to_string(),
+                command: command.to_string(),
+            }),
+            Ok(NodeReply::Delivered(true))
+        )
+    }
+
+    fn send_and_wait(&self, server_id: &str, command: &str) -> Option<bool> {
+        match self.execute(NodeRequest::CommandAndWait {
+            server_id: server_id.to_string(),
+            command: command.to_string(),
+        }) {
+            Ok(NodeReply::Confirmed(result)) => result,
+            _ => None,
+        }
+    }
+
+    fn status(&self, server_id: &str) -> Status {
+        match self.execute(NodeRequest::Status {
+            server_id: server_id.to_string(),
+        }) {
+            Ok(NodeReply::Status(status)) => status,
+            _ => Status::Stopped,
+        }
+    }
+
+    fn list_files(&self, root: &Path, relative: &Path) -> Result<Vec<FileEntry>, String> {
+        expect(
+            self.execute(NodeRequest::ListFiles {
+                root: root.to_path_buf(),
+                relative: relative.to_path_buf(),
+            })?,
+            |reply| match reply {
+                NodeReply::Files(entries) => Some(entries),
+                _ => None,
+            },
+        )
+    }
+
+    fn read_file(&self, root: &Path, relative: &Path) -> Result<String, String> {
+        expect(
+            self.execute(NodeRequest::ReadFile {
+                root: root.to_path_buf(),
+                relative: relative.to_path_buf(),
+            })?,
+            |reply| match reply {
+                NodeReply::Text(text) => Some(text),
+                _ => None,
+            },
+        )
+    }
+
+    fn write_file(
+        &self,
+        root: &Path,
+        relative: &Path,
+        original: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        expect(
+            self.execute(NodeRequest::WriteFile {
+                root: root.to_path_buf(),
+                relative: relative.to_path_buf(),
+                original: original.to_string(),
+                text: text.to_string(),
+            })?,
+            |reply| matches!(reply, NodeReply::Unit).then_some(()),
+        )
+    }
+
+    fn write_properties(
+        &self,
+        dir: &Path,
+        properties: &crate::minecraft::Properties,
+    ) -> Result<(), String> {
+        expect(
+            self.execute(NodeRequest::WriteProperties {
+                dir: dir.to_path_buf(),
+                properties: properties.clone(),
+            })?,
+            |reply| matches!(reply, NodeReply::Unit).then_some(()),
+        )
+    }
+
+    fn create_folder(&self, root: &Path, relative: &Path, name: &str) -> Result<PathBuf, String> {
+        expect(
+            self.execute(NodeRequest::CreateFolder {
+                root: root.to_path_buf(),
+                relative: relative.to_path_buf(),
+                name: name.to_string(),
+            })?,
+            |reply| match reply {
+                NodeReply::Path(path) => Some(path),
+                _ => None,
+            },
+        )
+    }
+
+    fn rename_entry(
+        &self,
+        root: &Path,
+        relative: &Path,
+        new_name: &str,
+    ) -> Result<PathBuf, String> {
+        expect(
+            self.execute(NodeRequest::RenameEntry {
+                root: root.to_path_buf(),
+                relative: relative.to_path_buf(),
+                new_name: new_name.to_string(),
+            })?,
+            |reply| match reply {
+                NodeReply::Path(path) => Some(path),
+                _ => None,
+            },
+        )
+    }
+
+    fn delete_file(&self, root: &Path, relative: &Path) -> Result<(), String> {
+        expect(
+            self.execute(NodeRequest::DeleteFile {
+                root: root.to_path_buf(),
+                relative: relative.to_path_buf(),
+            })?,
+            |reply| matches!(reply, NodeReply::Unit).then_some(()),
+        )
+    }
+
+    fn install_file(&self, request: InstallFileRequest) -> Result<(), String> {
+        expect(self.execute(NodeRequest::InstallFile(request))?, |reply| {
+            matches!(reply, NodeReply::Unit).then_some(())
+        })
+    }
+
+    fn list_backups(&self, server_dir: &Path) -> Result<Vec<BackupInfo>, String> {
+        expect(
+            self.execute(NodeRequest::ListBackups {
+                server_dir: server_dir.to_path_buf(),
+            })?,
+            |reply| match reply {
+                NodeReply::Backups(backups) => Some(backups),
+                _ => None,
+            },
+        )
+    }
+
+    fn create_backup(&self, request: BackupCreateRequest) -> Result<Created, String> {
+        expect(
+            self.execute(NodeRequest::CreateBackup(request))?,
+            |reply| match reply {
+                NodeReply::BackupCreated(created) => Some(created),
+                _ => None,
+            },
+        )
+    }
+
+    fn restore_backup(&self, request: BackupRestoreRequest) -> Result<RestoreOutcome, String> {
+        expect(
+            self.execute(NodeRequest::RestoreBackup(request))?,
+            |reply| match reply {
+                NodeReply::Restored(outcome) => Some(outcome),
+                _ => None,
+            },
+        )
+    }
+
+    fn delete_backup(&self, path: &Path) -> Result<(), String> {
+        expect(
+            self.execute(NodeRequest::DeleteBackup {
+                path: path.to_path_buf(),
+            })?,
+            |reply| matches!(reply, NodeReply::Unit).then_some(()),
+        )
+    }
+
+    fn prune_backups(&self, request: BackupPruneRequest) -> Result<BackupRunOutcome, String> {
+        expect(
+            self.execute(NodeRequest::PruneBackups(request))?,
+            |reply| match reply {
+                NodeReply::PruneOutcome(outcome) => Some(outcome),
+                _ => None,
+            },
+        )
+    }
+
+    fn scan_java(&self, servers: &[ServerConfig]) -> Vec<JavaInstall> {
+        match self.execute(NodeRequest::ScanJava {
+            servers: servers.to_vec(),
+        }) {
+            Ok(NodeReply::JavaInstalls(installs)) => installs,
+            _ => Vec::new(),
+        }
+    }
+
+    fn java_inventory(&self, servers: &[ServerConfig]) -> Vec<RuntimeEntry> {
+        match self.execute(NodeRequest::JavaInventory {
+            servers: servers.to_vec(),
+        }) {
+            Ok(NodeReply::JavaEntries(entries)) => entries,
+            _ => Vec::new(),
+        }
+    }
+
+    fn server_java_runtime(&self, server: &ServerConfig) -> Option<RuntimeInfo> {
+        match self.execute(NodeRequest::ServerJavaRuntime {
+            server: server.clone(),
+        }) {
+            Ok(NodeReply::JavaRuntime(info)) => info,
+            _ => None,
+        }
+    }
+
+    fn inspect_java(&self, root: &Path, major: Option<u32>) -> Option<RuntimeInfo> {
+        match self.execute(NodeRequest::InspectJava {
+            root: root.to_path_buf(),
+            major,
+        }) {
+            Ok(NodeReply::JavaRuntime(info)) => info,
+            _ => None,
+        }
+    }
+
+    fn verify_java(&self, root: &Path, major: Option<u32>) -> Result<RuntimeInfo, String> {
+        self.verify_java_with(root, major, false)
+    }
+
+    fn verify_java_quick(&self, root: &Path, major: Option<u32>) -> Result<RuntimeInfo, String> {
+        self.verify_java_with(root, major, true)
+    }
+
+    fn verify_java_with(
+        &self,
+        root: &Path,
+        major: Option<u32>,
+        quick: bool,
+    ) -> Result<RuntimeInfo, String> {
+        expect(
+            self.execute(NodeRequest::VerifyJava {
+                root: root.to_path_buf(),
+                major,
+                quick,
+            })?,
+            |reply| match reply {
+                NodeReply::VerifiedJava(info) => Some(info),
+                _ => None,
+            },
+        )
+    }
+
+    fn all_server_java_runtimes(&self, servers: &[ServerConfig]) -> Vec<(String, RuntimeInfo)> {
+        match self.execute(NodeRequest::AllServerJavaRuntimes {
+            servers: servers.to_vec(),
+        }) {
+            Ok(NodeReply::ServerJavaRuntimes(entries)) => entries,
+            _ => Vec::new(),
+        }
+    }
+
+    fn shared_java_runtimes(&self) -> Vec<RuntimeInfo> {
+        match self.execute(NodeRequest::SharedJavaRuntimes) {
+            Ok(NodeReply::SharedJavaRuntimes(entries)) => entries,
+            _ => Vec::new(),
+        }
+    }
+
+    fn shared_unverified_java(&self) -> Vec<crate::java_runtime::UnverifiedCache> {
+        match self.execute(NodeRequest::SharedUnverifiedJava) {
+            Ok(NodeReply::SharedUnverifiedJava(entries)) => entries,
+            _ => Vec::new(),
+        }
+    }
+
+    fn remove_shared_java(&self, major: u32) -> Result<u64, String> {
+        expect(
+            self.execute(NodeRequest::RemoveSharedJava { major })?,
+            |reply| match reply {
+                NodeReply::Bytes(bytes) => Some(bytes),
+                _ => None,
+            },
+        )
+    }
+
+    fn remove_server_java(&self, server: &ServerConfig) -> Result<u64, String> {
+        expect(
+            self.execute(NodeRequest::RemoveServerJava {
+                server: server.clone(),
+            })?,
+            |reply| match reply {
+                NodeReply::Bytes(bytes) => Some(bytes),
+                _ => None,
+            },
+        )
+    }
+
+    fn normalize_schedules(&self, schedules: Scheduler, now: i64) -> (Scheduler, bool) {
+        let fallback = schedules.clone();
+        match self.execute(NodeRequest::NormalizeSchedules { schedules, now }) {
+            Ok(NodeReply::Schedules {
+                schedules, changed, ..
+            }) => (schedules, changed),
+            _ => (fallback, false),
+        }
+    }
+
+    fn replace_schedule(&self, schedules: Scheduler, id: &str, next: ServerSchedules) -> Scheduler {
+        match self.execute(NodeRequest::ReplaceSchedule {
+            schedules,
+            id: id.to_string(),
+            next,
+        }) {
+            Ok(NodeReply::Schedules { schedules, .. }) => schedules,
+            _ => Scheduler::default(),
+        }
+    }
+
+    fn advance_schedules(
+        &self,
+        schedules: Scheduler,
+        now: i64,
+        statuses: &[(String, bool)],
+    ) -> (Scheduler, Vec<ScheduleAction>) {
+        let fallback = schedules.clone();
+        match self.execute(NodeRequest::AdvanceSchedules {
+            schedules,
+            now,
+            statuses: statuses.to_vec(),
+        }) {
+            Ok(NodeReply::Schedules {
+                schedules, actions, ..
+            }) => (schedules, actions),
+            _ => (fallback, Vec::new()),
+        }
+    }
+
+    fn record_backup_schedule(
+        &self,
+        schedules: Scheduler,
+        id: &str,
+        at: i64,
+        outcome: RunOutcome,
+        detail: String,
+    ) -> Scheduler {
+        let fallback = schedules.clone();
+        match self.execute(NodeRequest::RecordBackupSchedule {
+            schedules,
+            id: id.to_string(),
+            at,
+            outcome,
+            detail,
+        }) {
+            Ok(NodeReply::Schedules { schedules, .. }) => schedules,
+            _ => fallback,
+        }
+    }
+
+    fn record_restart_schedule(
+        &self,
+        schedules: Scheduler,
+        id: &str,
+        at: i64,
+        result: RestartResult,
+    ) -> Scheduler {
+        let fallback = schedules.clone();
+        match self.execute(NodeRequest::RecordRestartSchedule {
+            schedules,
+            id: id.to_string(),
+            at,
+            result,
+        }) {
+            Ok(NodeReply::Schedules { schedules, .. }) => schedules,
+            _ => fallback,
+        }
+    }
+
+    fn record_command_schedule(
+        &self,
+        schedules: Scheduler,
+        id: &str,
+        task_id: u64,
+        at: i64,
+        outcome: RunOutcome,
+        detail: String,
+    ) -> Scheduler {
+        let fallback = schedules.clone();
+        match self.execute(NodeRequest::RecordCommandSchedule {
+            schedules,
+            id: id.to_string(),
+            task_id,
+            at,
+            outcome,
+            detail,
+        }) {
+            Ok(NodeReply::Schedules { schedules, .. }) => schedules,
+            _ => fallback,
+        }
+    }
+
+    fn cleanup_java(&self, request: CleanupJavaRequest) -> Result<CleanupReport, String> {
+        expect(
+            self.execute(NodeRequest::CleanupJava(request))?,
+            |reply| match reply {
+                NodeReply::Cleanup(report) => Some(report),
+                _ => None,
+            },
+        )
+    }
+}
+
+pub(crate) fn expect<T>(
+    reply: NodeReply,
+    extract: impl FnOnce(NodeReply) -> Option<T>,
+) -> Result<T, String> {
+    extract(reply).ok_or_else(|| "the node returned an unexpected reply".to_string())
+}

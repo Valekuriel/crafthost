@@ -56,7 +56,7 @@ impl Reason {
 
 /// Server details copied into every manifest. They are captured when the
 /// backup starts, so a later version switch cannot rewrite history.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ArchiveContext {
     pub server_id: String,
     pub server_name: String,
@@ -81,12 +81,13 @@ pub struct Manifest {
 }
 
 /// One archive and the manifest written with it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Created {
     pub path: PathBuf,
     pub manifest: Manifest,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BackupInfo {
     pub path: PathBuf,
     pub name: String,
@@ -105,7 +106,7 @@ pub struct Removal {
 
 /// Structured result of one automatic backup job. The cleanup failure is a
 /// field, not a string that the app has to recognize later.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BackupRunOutcome {
     pub removed: usize,
     pub cleanup_error: Option<String>,
@@ -127,12 +128,13 @@ impl std::fmt::Display for PruneFailure {
 impl std::error::Error for PruneFailure {}
 
 /// Worlds restored from an archive, used for the completion message.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreReport {
     pub worlds: Vec<String>,
 }
 
 /// A finished restore and the before-restore archive made just before it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RestoreOutcome {
     pub report: RestoreReport,
     pub before: Option<Created>,
@@ -141,7 +143,7 @@ pub struct RestoreOutcome {
 /// How many scheduled archives retention keeps. `days` keeps every archive
 /// younger than that many days even when it is beyond `keep`; zero turns the
 /// day window off. Manual and before-restore archives are never removed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Retention {
     pub keep: u32,
     pub days: u32,

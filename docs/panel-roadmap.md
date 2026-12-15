@@ -49,13 +49,51 @@ own. No step needs a rewrite.
 ## Step 3: Separate the node agent
 
 - Move server start, stop, console, files, backups, Java and schedules behind
-  one node interface in the library.
-- Add a headless `crafthost node` mode that implements that interface and runs
-  servers on one machine.
-- The desktop app uses the same interface through a local connection. This
-  proves the interface before any network code exists.
-- Bind the local node listener to loopback only. Use a random token stored in a
-  private file. Add no firewall rule.
+  one node interface in the library (`src/node`). Implementations only supply
+  one typed request/response path; `LocalNode` calls the existing server
+  modules and `LoopbackClient` sends the same requests over a local socket.
+- Add a headless `crafthost node [--port <port>]` mode that implements that
+  interface and runs servers on one machine. The desktop constructor starts an
+  embedded local node on a loopback connection and uses it for every server
+  control action, while headless tests and the CLI use the in-process node by
+  default. The local default keeps working exactly as before.
+- Bind the node listener to `127.0.0.1` only. Every other bind address is
+  rejected before the bind call. Use a random token generated on first start in
+  `node_token` (mode 0600 on Linux, never logged or shown in the UI), and keep a
+  stable node id and name in `node.json`. Show the node name small in the top
+  bar with the id on hover. Add no firewall rule and open no public port.
+- Progress and cancellation for Java downloads stream over the loopback
+  connection; a cancel request uses a second authenticated connection and is
+  matched by request id. Token failures (missing, wrong or empty) are rejected
+  before any operation runs.
+- Unit tests cover the node interface, stable node identity, token persistence
+  and permissions, valid/wrong/missing tokens, protocol round trips and the
+  bind guard that proves a non-loopback bind is never attempted.
+
+### Remote node connection (design for Step 4, not implemented)
+
+A future remote node will implement the same `Node` trait through a new
+versioned HTTPS transport instead of the loopback JSON-line socket:
+
+- The panel stores one node record per machine: node id, display name, address,
+  agent version, last seen time, status and the SHA-256 hash of its bearer
+  token. The plain token stays only in the node's private `node_token` file.
+- Enrollment starts with a one-time join token created by the panel. An admin
+  can either enter the node's address in the panel, or the node can make an
+  outbound connection to the panel. Enrollment exchanges the one-time token for
+  the node's long-lived node token and records its certificate fingerprint.
+- Any non-loopback connection requires TLS on both sides. The panel verifies
+  the node certificate fingerprint and sends the node bearer token; the node
+  verifies the panel token. Plain HTTP is refused for remote addresses. The
+  loopback agent keeps its strict `127.0.0.1` bind and never listens publicly.
+- The transport maps the existing `NodeRequest`/`NodeReply` operations to
+  versioned endpoints and keeps request ids for streaming progress events and
+  cancellation. Path checks, size limits and permission checks stay on the node
+  boundary. Server ports stay separate from the node agent port; opening a
+  server to players never opens the node agent to the network.
+- The desktop and future web panel address servers by `node_id`. Local servers
+  continue to use the embedded loopback node. An offline node shows its last
+  known state and rejects start, edit and restore actions until it reconnects.
 
 ## Step 4: Node protocol and enrollment
 

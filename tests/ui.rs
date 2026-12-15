@@ -1444,6 +1444,7 @@ fn top_bar_keeps_fixed_height_and_even_spacing() {
     let settings = bounds(&small, "Crafthost settings");
     let cli = bounds(&small, "Open CLI");
     let runtimes = bounds(&small, "3 runtimes");
+    let node = bounds(&small, "Local node");
     let java = bounds(&small, "Java 25");
     let minimize = bounds(&small, "Minimize window");
     let maximize = bounds(&small, "Maximize window");
@@ -1454,6 +1455,7 @@ fn top_bar_keeps_fixed_height_and_even_spacing() {
         ("settings", settings),
         ("cli", cli),
         ("runtimes", runtimes),
+        ("node", node),
         ("java", java),
         ("minimize", minimize),
         ("maximize", maximize),
@@ -22904,4 +22906,51 @@ fn audit_log_filters_by_user_action_and_time_range() {
         harness.query_by_label("Alice old stop").is_none(),
         "the time filter hides entries older than one hour"
     );
+}
+
+#[test]
+fn desktop_node_identity_and_loopback_connection_are_stable() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+    startup_config(crafthost::version::VERSION).save();
+
+    let app = App::new_without_heartbeat(&ctx);
+    let data = crafthost::model::data_dir();
+    let identity = crafthost::node::ensure_identity(&data).expect("node identity");
+    assert_eq!(identity.name, "Local node");
+    assert_eq!(app.node_identity, identity);
+    assert_eq!(app.node.identity(), identity);
+    assert!(app.firewall_prompt.is_none());
+    let token_path = data.join("node_token");
+    assert!(token_path.is_file(), "desktop start creates the node token");
+    let token = fs::read_to_string(&token_path).expect("read node token");
+    assert!(!token.trim().is_empty());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert_eq!(
+        app.node.stop("not-a-server"),
+        crafthost::runtime::StopOutcome::NotRunning
+    );
+
+    let second = App::new_without_heartbeat(&ctx);
+    assert_eq!(second.node_identity, identity);
+    assert_eq!(second.node.identity(), identity);
+    assert_eq!(
+        fs::read_to_string(&token_path).unwrap(),
+        token,
+        "the node token must stay stable across restarts"
+    );
+
+    let mut app = app;
+    app.update.auto_check_pending = false;
+    app.java_auto_download = false;
+    app.versions_attempted = true;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label("Local node");
 }

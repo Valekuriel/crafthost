@@ -489,7 +489,7 @@ impl App {
             .jobs
             .iter()
             .any(|job| matches!(&job.kind, crate::app::JobKind::Java { .. }) && !job.finished);
-        let runtime_info = java_runtime::server_runtime(&cfg);
+        let runtime_info = self.node.server_java_runtime(&cfg);
         let selected_java_major = if cfg.java_path.is_empty() {
             runtime_info
                 .as_ref()
@@ -502,13 +502,13 @@ impl App {
                 .and_then(JavaInstall::major)
         };
         let custom_java = !cfg.java_path.is_empty() && selected_java_major.is_none();
-        let all_runtimes = java_runtime::all_server_runtimes(&self.cfg.servers);
+        let all_runtimes = self.node.all_server_java_runtimes(&self.cfg.servers);
         let runtime_total: u64 = all_runtimes
             .iter()
             .map(|(_, info)| info.manifest.disk_bytes)
             .sum();
-        let shared_runtimes = java_runtime::shared_runtimes();
-        let unverified_cache = java_runtime::shared_unverified();
+        let shared_runtimes = self.node.shared_java_runtimes();
+        let unverified_cache = self.node.shared_unverified_java();
         let shared_total: u64 = shared_runtimes
             .iter()
             .map(|info| info.manifest.disk_bytes)

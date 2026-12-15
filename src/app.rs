@@ -27,6 +27,10 @@ use crate::migration::{self, Assets, Software};
 use crate::minecraft::{self, JavaInstall, Properties, VersionEntry};
 use crate::model::{AppConfig, PlayitTunnel, ServerConfig, TunnelProvider};
 use crate::multiworld::{self, WorldEnvironment, WorldSpec};
+use crate::node::{
+    self, BackupCreateRequest, BackupPruneRequest, BackupRestoreRequest, CleanupJavaRequest,
+    InstallFileRequest, InstallJavaRequest, Node, NodeIdentity, StartRequest,
+};
 use crate::pack_host;
 use crate::playit;
 use crate::presets::{self, ServerPreset};
@@ -1296,6 +1300,14 @@ pub(crate) struct ContentInstallPlan {
 pub struct App {
     pub ctx: egui::Context,
     pub cfg: AppConfig,
+    /// Every server control action goes through this interface. Local mode uses
+    /// the in-process node; the desktop constructor uses an embedded loopback
+    /// node connection.
+    pub node: Arc<dyn Node>,
+    /// Stable node id and name shown small in the top bar.
+    pub node_identity: NodeIdentity,
+    /// Keeps the embedded loopback node listener alive for this app session.
+    _node_server: Option<node::NodeServer>,
     /// Notices servers created or removed by the CLI while the window is open.
     config_watch: crate::config_watch::ConfigWatch,
     pub runtimes: HashMap<String, Runtime>,
@@ -1664,7 +1676,24 @@ impl App {
 
     fn construct(ctx: &egui::Context) -> Self {
         update::cleanup_stale();
-        let mut app = Self::with_config(ctx, AppConfig::load());
+        let dir = crate::model::data_dir();
+        let identity =
+            node::ensure_identity(&dir).unwrap_or_else(|_| NodeIdentity::local_default());
+        let local = Arc::new(node::LocalNode::new(
+            ctx,
+            identity.clone(),
+            process_state::state_dir(),
+        ));
+        let (node, node_server) = match node::NodeToken::load_or_create(&dir).and_then(|token| {
+            let server = node::NodeServer::start(Arc::clone(&local), token.clone(), 0)?;
+            let client =
+                node::LoopbackClient::embedded(server.local_addr(), token, Arc::clone(&local))?;
+            Ok((server, client))
+        }) {
+            Ok((server, client)) => (Arc::new(client) as Arc<dyn Node>, Some(server)),
+            Err(_) => (local as Arc<dyn Node>, None),
+        };
+        let mut app = Self::with_node(ctx, AppConfig::load(), node, identity, node_server);
         app.load_identity();
         let updated = update::updated_notice();
         // Read the stored version before the running one replaces it, so the
@@ -1695,8 +1724,8 @@ impl App {
             ));
         }
         let servers = app.cfg.servers.clone();
-        app.java
-            .spawn(move || Ok(java_runtime::scan_available(&servers)));
+        let node = Arc::clone(&app.node);
+        app.java.spawn(move || Ok(node.scan_java(&servers)));
         // Find installed clients at startup. The cached list is already on
         // screen; this refresh runs in the background and never blocks a frame.
         app.installed_scan_enabled = true;
@@ -1705,7 +1734,24 @@ impl App {
     }
 
     /// Builds the app for an explicit server list; used by the UI tests.
-    pub fn with_config(ctx: &egui::Context, mut cfg: AppConfig) -> Self {
+    /// Local mode uses the in-process node interface directly.
+    pub fn with_config(ctx: &egui::Context, cfg: AppConfig) -> Self {
+        let identity = NodeIdentity::local_default();
+        let local = Arc::new(node::LocalNode::new(
+            ctx,
+            identity.clone(),
+            process_state::state_dir(),
+        ));
+        Self::with_node(ctx, cfg, local, identity, None)
+    }
+
+    fn with_node(
+        ctx: &egui::Context,
+        mut cfg: AppConfig,
+        node: Arc<dyn Node>,
+        node_identity: NodeIdentity,
+        node_server: Option<node::NodeServer>,
+    ) -> Self {
         theme::set_scheme(cfg.color_scheme);
         theme::install(ctx);
         minecraft::cleanup_stale_java_staging();
@@ -1715,7 +1761,11 @@ impl App {
         // any cleared state, so the load path shares the exact rule used by
         // automatic-backup and restart advancement.
         let installed_cache = installed::load_cache();
-        schedule::normalize_config(&mut cfg, now);
+        let (schedules, schedule_changed) = node.normalize_schedules(cfg.schedules.clone(), now);
+        if schedule_changed {
+            cfg.schedules = schedules;
+            cfg.save();
+        }
 
         // Tests and the CLI start in the same local single-user mode as an
         // existing install: one owner in memory and every existing server
@@ -1735,6 +1785,9 @@ impl App {
             ctx: ctx.clone(),
             selected: cfg.servers.first().map(|s| s.id.clone()),
             cfg,
+            node,
+            node_identity,
+            _node_server: node_server,
             config_watch: crate::config_watch::ConfigWatch::new(
                 crate::model::config_path(),
                 ctx.clone(),
@@ -1887,6 +1940,10 @@ impl App {
     pub fn load_identity(&mut self) {
         let dir = crate::model::data_dir();
         self.identity_persisted = true;
+        if let Ok(identity) = node::ensure_identity(&dir) {
+            self.node.set_identity(identity.clone());
+            self.node_identity = identity;
+        }
         let mut bootstrapped = false;
         let mut read_error: Option<String> = None;
         match UserStore::load_from(&dir) {
@@ -2509,7 +2566,7 @@ impl App {
             .find(id)
             .cloned()
             .ok_or_else(|| "That server is no longer in the list.".to_string())?;
-        crate::files::write_text_checked(&cfg.dir, relative, original, text)?;
+        self.node.write_file(&cfg.dir, relative, original, text)?;
         self.log_audit(
             audit::action::FILE_EDIT,
             &cfg.name,
@@ -2546,7 +2603,9 @@ impl App {
             match process_state::check(&state) {
                 process_state::ProcessCheck::Alive => {
                     runtime.reattach(&cfg, &state);
+                    let mirror = runtime.mirror();
                     self.runtimes.insert(cfg.id.clone(), runtime);
+                    self.node.attach_runtime(&cfg.id, mirror);
                     if let Some(ui) = self.server_ui.get_mut(&cfg.id) {
                         ui.started_port = Some(state.port);
                     }
@@ -2567,7 +2626,9 @@ impl App {
                         process_state::ProcessCheck::Alive => unreachable!(),
                     };
                     runtime.recover_stopped(&cfg, &state, reason);
+                    let mirror = runtime.mirror();
                     self.runtimes.insert(cfg.id.clone(), runtime);
+                    self.node.attach_runtime(&cfg.id, mirror);
                     process_state::discard(&cfg.id);
                     self.toast(
                         format!(
@@ -2583,9 +2644,21 @@ impl App {
 
     pub fn runtime(&mut self, id: &str) -> &mut Runtime {
         let ctx = self.ctx.clone();
-        self.runtimes
+        let node = Arc::clone(&self.node);
+        let runtime = self
+            .runtimes
             .entry(id.to_string())
-            .or_insert_with(|| Runtime::new(&ctx))
+            .or_insert_with(|| Runtime::new(&ctx));
+        node.attach_runtime(id, runtime.mirror());
+        runtime
+    }
+
+    /// Makes sure the node holds a handle on an app-owned runtime, including
+    /// runtimes inserted directly by tests.
+    fn sync_node_runtime(&self, id: &str) {
+        if let Some(runtime) = self.runtimes.get(id) {
+            self.node.attach_runtime(id, runtime.mirror());
+        }
     }
 
     pub fn status_of(&self, id: &str) -> Status {
@@ -2691,7 +2764,8 @@ impl App {
         };
         let relative = PathBuf::from(relative);
         let path = cfg.dir.join(&relative);
-        let text = match crate::files::read_text(&cfg.dir, &relative) {
+        let node = Arc::clone(&self.node);
+        let text = match node.read_file(&cfg.dir, &relative) {
             Ok(text) => text,
             Err(_) if !path.exists() => String::new(),
             Err(error) => {
@@ -2702,8 +2776,10 @@ impl App {
         let parent = relative.parent().unwrap_or(Path::new("")).to_path_buf();
         let state = self.server_ui.entry(id.to_string()).or_default();
         state.files.ensure_root(&cfg.dir);
-        state.files.relative = parent;
-        state.files.reload();
+        state.files.begin_navigate(parent.clone());
+        state
+            .files
+            .apply_listing(node.list_files(&cfg.dir, &parent));
         state.files.editor = Some(crate::files::FileEditor::new(relative, text));
         self.tab = Tab::Files;
     }
@@ -3348,7 +3424,7 @@ impl App {
     /// A configured path that is not in either list is left unknown rather than
     /// guessed; the launch itself still checks the runtime it starts.
     pub(crate) fn java_major_for(&self, cfg: &ServerConfig, path: &str) -> Option<u32> {
-        if let Some(info) = java_runtime::server_runtime(cfg) {
+        if let Some(info) = self.node.server_java_runtime(cfg) {
             if info.java.to_string_lossy().eq_ignore_ascii_case(path) {
                 return Some(info.manifest.major);
             }
@@ -3374,7 +3450,9 @@ impl App {
                 // launch/display path when it is the manifest's executable and
                 // still matches its hash. Otherwise fall through to the next
                 // verified runtime (or to the managed resolver).
-                let configured_info = java_runtime::server_runtime(cfg)
+                let configured_info = self
+                    .node
+                    .server_java_runtime(cfg)
                     .filter(|info| info.java.to_string_lossy().eq_ignore_ascii_case(configured))
                     .filter(|info| {
                         required
@@ -3382,33 +3460,42 @@ impl App {
                             .unwrap_or(true)
                     })
                     .filter(|info| {
-                        java_runtime::verify_quick(&info.root, Some(info.manifest.major)).is_ok()
+                        self.node
+                            .verify_java_quick(&info.root, Some(info.manifest.major))
+                            .is_ok()
                     })
                     .map(|info| info.java.to_string_lossy().into_owned());
                 if configured_info.is_some() {
                     return configured_info;
                 }
             }
-            return java_runtime::server_runtime(cfg)
+            return self
+                .node
+                .server_java_runtime(cfg)
                 .filter(|info| {
                     required
                         .map(|required| info.manifest.major >= required)
                         .unwrap_or(true)
                 })
                 .filter(|info| {
-                    java_runtime::verify_quick(&info.root, Some(info.manifest.major)).is_ok()
+                    self.node
+                        .verify_java_quick(&info.root, Some(info.manifest.major))
+                        .is_ok()
                 })
                 .map(|info| info.java.to_string_lossy().into_owned());
         }
         if !configured.is_empty() && std::path::Path::new(configured).is_file() {
             return Some(configured.to_string());
         }
-        if let Some(info) = java_runtime::server_runtime(cfg) {
+        if let Some(info) = self.node.server_java_runtime(cfg) {
             let compatible = required
                 .map(|required| info.manifest.major >= required)
                 .unwrap_or(true);
             if compatible
-                && java_runtime::verify_quick(&info.root, Some(info.manifest.major)).is_ok()
+                && self
+                    .node
+                    .verify_java_quick(&info.root, Some(info.manifest.major))
+                    .is_ok()
             {
                 return Some(info.java.to_string_lossy().into_owned());
             }
@@ -3606,28 +3693,31 @@ impl App {
                 // In production an explicit path inside the server folder must
                 // still match the manifest and its executable hash; a tampered
                 // java.exe is replaced through the managed resolver.
-                java_runtime::server_runtime(&cfg)
+                self.node
+                    .server_java_runtime(&cfg)
                     .filter(|info| {
                         info.java
                             .to_string_lossy()
                             .eq_ignore_ascii_case(&configured)
                     })
                     .and_then(|info| {
-                        java_runtime::verify(&info.root, Some(info.manifest.major))
+                        self.node
+                            .verify_java(&info.root, Some(info.manifest.major))
                             .ok()
                             .map(|info| info.java.to_string_lossy().into_owned())
                     })
             } else {
                 Some(configured.clone())
             }
-        } else if let Some(info) = java_runtime::server_runtime(&cfg).filter(|info| {
+        } else if let Some(info) = self.node.server_java_runtime(&cfg).filter(|info| {
             required
                 .map(|required| info.manifest.major >= required)
                 .unwrap_or(true)
         }) {
             // Verify the executable and the full tree digest before launch. A
             // modified library or launcher is replaced through the resolver.
-            java_runtime::verify(&info.root, Some(info.manifest.major))
+            self.node
+                .verify_java(&info.root, Some(info.manifest.major))
                 .ok()
                 .map(|info| info.java.to_string_lossy().into_owned())
         } else if !self.java_auto_download {
@@ -3775,8 +3865,19 @@ impl App {
         // The port the process will actually bind is the one on disk.
         let launch_port = Properties::load(&cfg.dir).port();
         let java_major = self.java_major(selected_java);
-        let runtime = self.runtime(id);
-        match runtime.start(&cfg, selected_java, java_major, launch_port) {
+        let _ = self.runtime(id);
+        let started = self.node.start(StartRequest {
+            config: cfg.clone(),
+            java: selected_java.to_string(),
+            java_major,
+            port: launch_port,
+        });
+        if started.is_ok() {
+            if let Some(runtime) = self.runtimes.get_mut(id) {
+                runtime.refresh();
+            }
+        }
+        match started {
             Ok(()) => {
                 if let Some(ui) = self.server_ui.get_mut(id) {
                     ui.restart_at = None;
@@ -4409,8 +4510,10 @@ impl App {
         if let Some(ui) = self.server_ui.get_mut(id) {
             ui.restart_at = None;
         }
-        if let Some(runtime) = self.runtimes.get(id) {
-            runtime.stop();
+        self.sync_node_runtime(id);
+        let _outcome = self.node.stop(id);
+        if let Some(runtime) = self.runtimes.get_mut(id) {
+            runtime.refresh();
         }
     }
 
@@ -4426,8 +4529,10 @@ impl App {
             .unwrap_or_else(|| id.to_string());
         self.log_audit(audit::action::SERVER_KILL, target, "Kill requested");
         self.stop_tunnel(id);
-        if let Some(runtime) = self.runtimes.get(id) {
-            runtime.kill();
+        self.sync_node_runtime(id);
+        let _ = self.node.kill(id);
+        if let Some(runtime) = self.runtimes.get_mut(id) {
+            runtime.refresh();
             // A crash seen before the Kill must not schedule a relaunch later.
             runtime.forget_crash();
         }
@@ -4462,10 +4567,15 @@ impl App {
         }
         // Restart must launch the same settings Start would, pending edits included.
         self.commit_settings_draft(id);
-        let result = match self.runtimes.get(id) {
-            Some(runtime) => runtime.stop(),
-            None => StopOutcome::Failed("the server runtime is unavailable".to_string()),
+        let result = if self.runtimes.contains_key(id) {
+            self.sync_node_runtime(id);
+            self.node.stop(id)
+        } else {
+            StopOutcome::Failed("the server runtime is unavailable".to_string())
         };
+        if let Some(runtime) = self.runtimes.get_mut(id) {
+            runtime.refresh();
+        }
         match result {
             StopOutcome::Sent => {
                 if let Some(ui) = self.server_ui.get_mut(id) {
@@ -4552,10 +4662,11 @@ impl App {
         // A duplicate config for a running folder has no process of its own.
         // The visible console must write to the runtime that owns the JVM.
         let runtime_id = self.runtime_id_for_live_server(id);
-        let Some(runtime) = self.runtimes.get(&runtime_id) else {
+        if !self.runtimes.contains_key(&runtime_id) {
             return;
-        };
-        runtime.send(command);
+        }
+        self.sync_node_runtime(&runtime_id);
+        let _ = self.node.send(&runtime_id, command);
     }
 
     /// Sends a Players-tab command to the runtime that owns the folder. Configs
@@ -4567,8 +4678,9 @@ impl App {
             return;
         }
         let runtime_id = self.runtime_id_for_live_server(id);
-        if let Some(runtime) = self.runtimes.get(&runtime_id) {
-            runtime.send(command);
+        if self.runtimes.contains_key(&runtime_id) {
+            self.sync_node_runtime(&runtime_id);
+            let _ = self.node.send(&runtime_id, command);
         }
     }
 
@@ -4664,12 +4776,11 @@ impl App {
         let mut applied = false;
         if let Some(command) = command {
             let runtime_id = self.runtime_id_for_live_server(id);
-            if let Some(Some(true)) = self
-                .runtimes
-                .get(&runtime_id)
-                .map(|runtime| runtime.send_whitelist_and_wait(command))
-            {
-                applied = true
+            if self.runtimes.contains_key(&runtime_id) {
+                self.sync_node_runtime(&runtime_id);
+                if let Some(true) = self.node.send_and_wait(&runtime_id, command) {
+                    applied = true;
+                }
             }
         }
 
@@ -4743,7 +4854,7 @@ impl App {
                 if pending.stop_attempted && now < pending.next_check {
                     continue;
                 }
-                if props.save(&cfg.dir).is_ok() {
+                if self.node.write_properties(&cfg.dir, &props).is_ok() {
                     self.pending_properties.remove(&id);
                 } else if let Some(pending) = self.pending_properties.get_mut(&id) {
                     pending.stop_attempted = true;
@@ -4755,7 +4866,7 @@ impl App {
                 continue;
             }
             if Properties::load(&cfg.dir) != props {
-                let _ = props.save(&cfg.dir);
+                let _ = self.node.write_properties(&cfg.dir, &props);
             }
             if let Some(pending) = self.pending_properties.get_mut(&id) {
                 pending.next_check = now + 0.25;
@@ -4770,9 +4881,7 @@ impl App {
         cfg: &ServerConfig,
         props: &Properties,
     ) -> Result<(), String> {
-        props
-            .save(&cfg.dir)
-            .map_err(|error| format!("could not write server.properties: {error:#}"))?;
+        self.node.write_properties(&cfg.dir, props)?;
         if let Some(state) = self.server_ui.get_mut(id) {
             state.props = props.clone();
             state.port = props.port();
@@ -5123,18 +5232,23 @@ impl App {
         let audit_target = cfg.name.clone();
         let audit_detail = format!("Restored from {archive_name}");
         self.log_audit(audit::action::BACKUP_RESTORE, audit_target, audit_detail);
+        let node = Arc::clone(&self.node);
+        let request = BackupRestoreRequest {
+            server_dir: dir.clone(),
+            archive: path,
+            context,
+            level,
+        };
         self.spawn_job(
             label,
             Some(id.to_string()),
-            Some(dir.clone()),
+            Some(dir),
             JobKind::Restore {
                 server_id: id.to_string(),
                 archive_name,
             },
             Box::new(move |progress| {
-                let outcome =
-                    backup::restore_with_snapshot(&dir, &path, &context, &level, progress)
-                        .map_err(|err| format!("{err:#}"))?;
+                let outcome = node.restore_backup(request)?;
                 let detail = if outcome.report.worlds.is_empty() {
                     "configuration files".to_string()
                 } else {
@@ -5149,7 +5263,8 @@ impl App {
 
     pub fn refresh_backups(&mut self, id: &str) {
         let Some(cfg) = self.cfg.find(id) else { return };
-        let list = backup::list(&cfg.dir);
+        let dir = cfg.dir.clone();
+        let list = self.node.list_backups(&dir).unwrap_or_default();
         let ui = self.server_ui.entry(id.to_string()).or_default();
         ui.backups = list;
         ui.backups_at = Some(Instant::now());
@@ -5167,10 +5282,10 @@ impl App {
             return;
         }
         let runtime_id = self.runtime_id_for_live_server(id);
-        let sent = self
-            .runtimes
-            .get(&runtime_id)
-            .is_some_and(|runtime| runtime.send("save-on"));
+        let sent = self.runtimes.contains_key(&runtime_id) && {
+            self.sync_node_runtime(&runtime_id);
+            self.node.send(&runtime_id, "save-on")
+        };
         if sent {
             let name = self
                 .cfg
@@ -5250,13 +5365,24 @@ impl App {
             relative: plan.relative.clone(),
             source: plan.source.clone(),
         };
+        let node = Arc::clone(&self.node);
         self.spawn_job(
             label,
             Some(server_id.to_string()),
             Some(cfg.dir),
             kind,
             Box::new(move |progress| {
-                files::copy_install(&plan, progress).map_err(|error| error.to_string())
+                progress(0.05, "Copying file");
+                let request = InstallFileRequest {
+                    root: plan.root.clone(),
+                    source: plan.source.clone(),
+                    relative: plan.relative.clone(),
+                    destination: plan.destination_kind,
+                    overwrite: plan.overwrite,
+                };
+                node.install_file(request)?;
+                progress(1.0, "Installed");
+                Ok(())
             }),
         );
     }
@@ -5760,23 +5886,37 @@ impl App {
     /// Graceful stop followed by force and a wait. A failed console write takes
     /// the force path immediately; a successful one gets `delete_grace` to save.
     fn stop_runtime_for_delete(&mut self, id: &str) -> Result<(), String> {
-        let Some(runtime) = self.runtimes.get(id) else {
+        let Some(live) = self.runtimes.get(id).map(Runtime::live_status) else {
             return Ok(());
         };
-        if !runtime.live_status().is_active() {
+        if !live.is_active() {
             return Ok(());
         }
-        let outcome = runtime.stop();
+        self.sync_node_runtime(id);
+        let outcome = self.node.stop(id);
         if matches!(outcome, StopOutcome::Sent) {
             let deadline = Instant::now() + self.delete_grace;
-            while runtime.live_status().is_active() && Instant::now() < deadline {
+            while self
+                .runtimes
+                .get(id)
+                .is_some_and(|runtime| runtime.live_status().is_active())
+                && Instant::now() < deadline
+            {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
-        if runtime.live_status().is_active() {
-            runtime.kill();
+        if self
+            .runtimes
+            .get(id)
+            .is_some_and(|runtime| runtime.live_status().is_active())
+        {
+            let _ = self.node.kill(id);
         }
-        if runtime.live_status().is_active() {
+        if self
+            .runtimes
+            .get(id)
+            .is_some_and(|runtime| runtime.live_status().is_active())
+        {
             return Err(
                 "the server process could not be stopped; the server was not deleted".to_string(),
             );
@@ -5872,7 +6012,10 @@ impl App {
             .find(id)
             .map(|cfg| cfg.name.clone())
             .unwrap_or_else(|| id.to_string());
-        schedule::replace_config(&mut self.cfg, id, schedules);
+        self.cfg.schedules = self
+            .node
+            .replace_schedule(self.cfg.schedules.clone(), id, schedules);
+        self.cfg.save();
         self.log_audit(
             audit::action::CONFIG_CHANGE,
             target,
@@ -5976,9 +6119,10 @@ impl App {
         let mut resume_saves = false;
         if live == Status::Running {
             let runtime_id = self.runtime_id_for_live_server(id);
-            if let Some(runtime) = self.runtimes.get(&runtime_id) {
-                if runtime.send("save-off") {
-                    if runtime.send("save-all flush") {
+            if self.runtimes.contains_key(&runtime_id) {
+                self.sync_node_runtime(&runtime_id);
+                if self.node.send(&runtime_id, "save-off") {
+                    if self.node.send(&runtime_id, "save-all flush") {
                         resume_saves = true;
                         if let Some(state) = self.server_ui.get_mut(id) {
                             state.saves_paused = Some(Instant::now());
@@ -5988,7 +6132,7 @@ impl App {
                             cfg.name
                         ));
                     } else {
-                        runtime.send("save-on");
+                        let _ = self.node.send(&runtime_id, "save-on");
                     }
                 }
             }
@@ -6011,6 +6155,7 @@ impl App {
             resume_saves,
             outcome: outcome.clone(),
         };
+        let node = Arc::clone(&self.node);
         self.spawn_job(
             label,
             Some(id.to_string()),
@@ -6029,17 +6174,23 @@ impl App {
                 } else {
                     Reason::Manual
                 };
-                let created = backup::create(&dir, &context, &level, true, reason)
-                    .map_err(|error| format!("{error:#}"))?;
+                let created = node.create_backup(BackupCreateRequest {
+                    server_dir: dir.clone(),
+                    context,
+                    level,
+                    world_only: true,
+                    reason,
+                })?;
                 let result = if automatic {
-                    backup::apply_retention_logged(
-                        &dir,
-                        Retention {
+                    node.prune_backups(BackupPruneRequest {
+                        server_dir: dir,
+                        retention: Retention {
                             keep: keep.max(1),
                             days: keep_days,
                         },
-                        schedule::unix_now(),
-                    )
+                        now: schedule::unix_now(),
+                    })
+                    .unwrap_or_default()
                 } else {
                     BackupRunOutcome::default()
                 };
@@ -6108,7 +6259,13 @@ impl App {
                 )
             })
             .collect();
-        let actions = schedule::advance_config(&mut self.cfg, self.schedule_now, &statuses);
+        let (schedules, actions) =
+            self.node
+                .advance_schedules(self.cfg.schedules.clone(), self.schedule_now, &statuses);
+        if schedules != self.cfg.schedules {
+            self.cfg.schedules = schedules;
+            self.cfg.save();
+        }
         for action in actions {
             match action {
                 schedule::ScheduleAction::Backup {
@@ -6117,10 +6274,8 @@ impl App {
                     keep_days,
                 } => {
                     if let Err(reason) = self.start_backup(&server_id, true, keep, keep_days) {
-                        schedule::record_backup_config(
-                            &mut self.cfg,
+                        self.record_backup_schedule(
                             &server_id,
-                            self.schedule_now,
                             schedule::RunOutcome::Aborted,
                             format!("Automatic backup skipped: {reason}"),
                         );
@@ -6134,12 +6289,7 @@ impl App {
                     // Record only what the action actually reached. The stop
                     // path returns Completed after the console accepted it;
                     // a later JVM relaunch is still unobservable.
-                    schedule::record_restart_config(
-                        &mut self.cfg,
-                        &server_id,
-                        self.schedule_now,
-                        result,
-                    );
+                    self.record_restart_schedule(&server_id, result);
                 }
                 schedule::ScheduleAction::Command {
                     server_id,
@@ -6149,10 +6299,12 @@ impl App {
                     // Use the runtime that owns this folder: a duplicate config
                     // can be selected while another entry runs the JVM.
                     let runtime_id = self.runtime_id_for_live_server(&server_id);
-                    let sent = self
-                        .runtimes
-                        .get(&runtime_id)
-                        .is_some_and(|runtime| runtime.send(&command));
+                    let sent = if self.runtimes.contains_key(&runtime_id) {
+                        self.sync_node_runtime(&runtime_id);
+                        self.node.send(&runtime_id, &command)
+                    } else {
+                        false
+                    };
                     let (outcome, detail) = if sent {
                         (
                             schedule::RunOutcome::Success,
@@ -6166,33 +6318,61 @@ impl App {
                             ),
                         )
                     };
-                    schedule::record_command_config(
-                        &mut self.cfg,
-                        &server_id,
-                        task_id,
-                        self.schedule_now,
-                        outcome,
-                        detail,
-                    );
+                    self.record_command_schedule(&server_id, task_id, outcome, detail);
                 }
             }
         }
     }
 
+    fn record_backup_schedule(&mut self, id: &str, outcome: schedule::RunOutcome, detail: String) {
+        self.cfg.schedules = self.node.record_backup_schedule(
+            self.cfg.schedules.clone(),
+            id,
+            self.schedule_now,
+            outcome,
+            detail,
+        );
+        self.cfg.save();
+    }
+
+    fn record_restart_schedule(&mut self, id: &str, result: schedule::RestartResult) {
+        self.cfg.schedules = self.node.record_restart_schedule(
+            self.cfg.schedules.clone(),
+            id,
+            self.schedule_now,
+            result,
+        );
+        self.cfg.save();
+    }
+
+    fn record_command_schedule(
+        &mut self,
+        id: &str,
+        task_id: u64,
+        outcome: schedule::RunOutcome,
+        detail: String,
+    ) {
+        self.cfg.schedules = self.node.record_command_schedule(
+            self.cfg.schedules.clone(),
+            id,
+            task_id,
+            self.schedule_now,
+            outcome,
+            detail,
+        );
+        self.cfg.save();
+    }
+
     fn record_backup_outcome(&mut self, id: &str, outcome: &BackupRunOutcome) {
         if let Some(error) = &outcome.cleanup_error {
-            schedule::record_backup_config(
-                &mut self.cfg,
+            self.record_backup_schedule(
                 id,
-                self.schedule_now,
                 schedule::RunOutcome::Warning,
                 format!("Automatic backup saved; cleanup failed: {error}"),
             );
         } else {
-            schedule::record_backup_config(
-                &mut self.cfg,
+            self.record_backup_schedule(
                 id,
-                self.schedule_now,
                 schedule::RunOutcome::Success,
                 "Automatic backup saved".to_string(),
             );
@@ -6200,13 +6380,7 @@ impl App {
     }
 
     fn record_backup_failure(&mut self, id: &str, detail: &str) {
-        schedule::record_backup_config(
-            &mut self.cfg,
-            id,
-            self.schedule_now,
-            schedule::RunOutcome::Failed,
-            detail.to_string(),
-        );
+        self.record_backup_schedule(id, schedule::RunOutcome::Failed, detail.to_string());
     }
 
     /// A plugin download must finish before the server starts, otherwise the
@@ -7845,9 +8019,12 @@ impl App {
                 continue;
             };
             let (capture_id, after_seq) = runtime.begin_capture();
-            let delivered = runtime.send(&command);
+            self.sync_node_runtime(&id);
+            let delivered = self.node.send(&id, &command);
             if !delivered {
-                runtime.end_capture(capture_id);
+                if let Some(runtime) = self.runtimes.get(&id) {
+                    runtime.end_capture(capture_id);
+                }
             }
             if let Some(state) = self.server_ui.get_mut(&id) {
                 let world = &mut state.world_commands[index];
@@ -8265,6 +8442,14 @@ impl App {
         let api_base = self.java_api_base.clone();
         let job_result = result.clone();
         let job_dir = target.as_ref().map(|cfg| cfg.dir.clone());
+        let worker_cancel = cancel.clone();
+        let node = Arc::clone(&self.node);
+        let request = InstallJavaRequest {
+            server: target,
+            servers,
+            major,
+            api_base,
+        };
         self.spawn_job(
             label.clone(),
             server_id,
@@ -8277,51 +8462,10 @@ impl App {
                 // Try the server's own folder, then another server's verified
                 // copy, then the one shared cache. Only a Missing result causes
                 // an Adoptium request, so reuse never spends bandwidth.
-                let prepared = if let Some(cfg) = &target {
-                    match java_runtime::prepare_for_server(
-                        cfg,
-                        &servers,
-                        major,
-                        &cancel,
-                        &mut |fraction, note| progress(fraction * 0.65, note),
-                    )? {
-                        java_runtime::Prepared::Ready(info)
-                        | java_runtime::Prepared::Prepared(info) => Some(info.java),
-                        java_runtime::Prepared::Missing { .. } => None,
-                    }
-                } else {
-                    None
-                };
-                let shared = match prepared {
-                    Some(path) => path,
-                    None => java_runtime::ensure_shared_java(
-                        major,
-                        &api_base,
-                        &cancel,
-                        &mut |fraction, note| progress(fraction * 0.65, note),
-                    )?,
-                };
-                let installed = if let Some(cfg) = &target {
-                    if java_runtime::server_runtime(cfg).is_some_and(|info| info.java == shared) {
-                        // The prepare step already placed the server copy.
-                        progress(1.0, "Java runtime is ready in the server folder");
-                        shared
-                    } else {
-                        java_runtime::install_after_download(
-                            cfg,
-                            major,
-                            &cancel,
-                            &mut |fraction, note| progress(0.65 + fraction * 0.35, note),
-                        )?
-                        .java
-                    }
-                } else {
-                    progress(
-                        1.0,
-                        &format!("Java {major} is verified in the shared cache"),
-                    );
-                    shared
-                };
+                let installed =
+                    node.install_java(request, worker_cancel.as_ref(), &mut |fraction, note| {
+                        progress(fraction, note)
+                    })?;
                 if let Ok(mut slot) = job_result.lock() {
                     *slot = Some(installed);
                 }
@@ -8335,7 +8479,7 @@ impl App {
     /// the runtime panel both use this, so a deleted server's stale runtime
     /// cannot stay in the count.
     pub(crate) fn refresh_java_runtimes(&mut self) {
-        self.java_runtimes = java_runtime::runtime_inventory(&self.cfg.servers);
+        self.java_runtimes = self.node.java_inventory(&self.cfg.servers);
     }
 
     pub(crate) fn format_disk(bytes: u64) -> String {
@@ -8385,7 +8529,7 @@ impl App {
             );
             return;
         }
-        match java_runtime::remove_shared_runtime(major) {
+        match self.node.remove_shared_java(major) {
             Ok(bytes) => {
                 self.java_remove_cache_confirm = None;
                 self.java_list
@@ -8400,8 +8544,8 @@ impl App {
                 );
                 self.refresh_java_runtimes();
                 let servers = self.cfg.servers.clone();
-                self.java
-                    .spawn(move || Ok(java_runtime::scan_available(&servers)));
+                let node = Arc::clone(&self.node);
+                self.java.spawn(move || Ok(node.scan_java(&servers)));
             }
             Err(error) => self.toast(error, true),
         }
@@ -8460,7 +8604,7 @@ impl App {
             );
             return;
         }
-        match java_runtime::remove_server_runtime(&cfg) {
+        match self.node.remove_server_java(&cfg) {
             Ok(bytes) => {
                 if Path::new(cfg.java_path.trim()).starts_with(&root) {
                     if let Some(stored) = self.cfg.find_mut(id) {
@@ -8486,8 +8630,8 @@ impl App {
                 );
                 self.refresh_java_runtimes();
                 let servers = self.cfg.servers.clone();
-                self.java
-                    .spawn(move || Ok(java_runtime::scan_available(&servers)));
+                let node = Arc::clone(&self.node);
+                self.java.spawn(move || Ok(node.scan_java(&servers)));
             }
             Err(error) => self.toast(error, true),
         }
@@ -10114,14 +10258,16 @@ impl App {
                         let installed = result.lock().ok().and_then(|slot| slot.clone());
                         if let Some(path) = installed.clone() {
                             let path_text = path.to_string_lossy().to_string();
-                            let version = java_runtime::inspect(
-                                path.parent()
-                                    .and_then(Path::parent)
-                                    .unwrap_or(Path::new("")),
-                                None,
-                            )
-                            .map(|info| info.manifest.major.to_string())
-                            .or_else(|| minecraft::java_version(&path_text));
+                            let version = self
+                                .node
+                                .inspect_java(
+                                    path.parent()
+                                        .and_then(Path::parent)
+                                        .unwrap_or(Path::new("")),
+                                    None,
+                                )
+                                .map(|info| info.manifest.major.to_string())
+                                .or_else(|| minecraft::java_version(&path_text));
                             if !self
                                 .java_list
                                 .iter()
@@ -10150,8 +10296,8 @@ impl App {
                         // Refresh both server-folder runtimes and the one shared
                         // cache entry that was downloaded for this major.
                         let servers = self.cfg.servers.clone();
-                        self.java
-                            .spawn(move || Ok(java_runtime::scan_available(&servers)));
+                        let node = Arc::clone(&self.node);
+                        self.java.spawn(move || Ok(node.scan_java(&servers)));
                         // Start requested this runtime and is waiting for it.
                         let target = self.java_setup.server_id.clone();
                         if self.pending_java_start.as_deref() == target.as_deref()
@@ -10385,16 +10531,17 @@ impl App {
             })
             .collect();
         let cache_dir = java_runtime::shared_cache_dir();
-        self.java_cleanup.running.spawn(move || {
-            let mut report = java_cleanup::cleanup_at(
-                &servers,
-                &cache_dir,
-                next_minecraft.as_deref(),
-                next_java,
-            );
-            report.automatic = automatic;
-            Ok(report)
-        });
+        let node = Arc::clone(&self.node);
+        let request = CleanupJavaRequest {
+            servers,
+            cache_dir,
+            next_minecraft,
+            next_java,
+            automatic,
+        };
+        self.java_cleanup
+            .running
+            .spawn(move || node.cleanup_java(request));
         self.ctx.request_repaint();
     }
 
@@ -10443,8 +10590,8 @@ impl App {
                 self.cfg.save();
                 self.refresh_java_runtimes();
                 let servers = self.cfg.servers.clone();
-                self.java
-                    .spawn(move || Ok(java_runtime::scan_available(&servers)));
+                let node = Arc::clone(&self.node);
+                self.java.spawn(move || Ok(node.scan_java(&servers)));
                 self.toast(summary, false);
                 if let Some(error) = save_error {
                     self.toast(
@@ -11027,6 +11174,12 @@ impl App {
                 self.java_runtimes_open = true;
             }
         }
+        // The node chip sits left of the runtime chip so the controls keep
+        // their even spacing and stay visible at the minimum window width.
+        theme::chip(ui, &self.node_identity.name, theme::muted()).on_hover_text(format!(
+            "Node {} ({})",
+            self.node_identity.name, self.node_identity.id
+        ));
 
         // Transient messages live in the header so they never cover the
         // console input or the action buttons. Errors are shown in full by the
@@ -11507,7 +11660,8 @@ impl App {
             .map(|tunnel| tunnel.address.clone());
         let selected_path = self.java_for(&cfg, required_java);
         let selected_java = selected_path.as_ref().and_then(|path| {
-            java_runtime::server_runtime(&cfg)
+            self.node
+                .server_java_runtime(&cfg)
                 .filter(|info| info.java.to_string_lossy().eq_ignore_ascii_case(path))
                 .map(|info| info.manifest.major)
                 .or_else(|| {
@@ -11520,7 +11674,10 @@ impl App {
         // The header names the server-local executable when one exists. This
         // keeps the displayed runtime and its provenance tied to the selected
         // server, not to a globally newest cache entry.
-        let java_origin = java_runtime::server_runtime(&cfg).map(|info| info.origin_label());
+        let java_origin = self
+            .node
+            .server_java_runtime(&cfg)
+            .map(|info| info.origin_label());
         let resolved_java = match (required_java, selected_java) {
             (Some(required), Some(selected)) if selected < required => self
                 .java_list
