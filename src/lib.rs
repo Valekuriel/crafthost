@@ -30,6 +30,7 @@ pub mod multiworld;
 pub mod node;
 pub mod pack_host;
 pub mod packs;
+pub mod panel;
 pub mod platform;
 pub mod player_skin;
 pub mod playit;

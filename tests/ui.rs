@@ -22237,6 +22237,156 @@ fn first_start_creates_local_owner_assigns_servers_and_persists_the_session() {
 }
 
 #[test]
+fn legacy_install_loads_once_into_the_central_panel_store() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let data = crafthost::model::data_dir();
+    let mut store = UserStore::bootstrap_local();
+    let owner = store.users[0].clone();
+    let alice = store
+        .add_user("alice", Role::User, "alice-pass-123")
+        .unwrap();
+    let local_dir = server_dir("legacy-local");
+    let remote_dir = server_dir("legacy-remote");
+    let mut local = server_config("legacy-local", "Legacy local", &local_dir);
+    local.owner = owner.id.clone();
+    let mut remote = server_config("legacy-remote", "Legacy remote", &remote_dir);
+    remote.owner = owner.id.clone();
+    remote.node_id = "node-1".to_string();
+    let config = AppConfig {
+        servers: vec![local, remote],
+        shares: vec![
+            users::ServerShare {
+                server_id: "legacy-local".to_string(),
+                user_id: alice.id.clone(),
+                access: ShareLevel::View,
+            },
+            users::ServerShare {
+                server_id: "legacy-remote".to_string(),
+                user_id: alice.id.clone(),
+                access: ShareLevel::Control,
+            },
+        ],
+        idle_lock_minutes: 37,
+        ..Default::default()
+    };
+    fs::write(
+        data.join("config.json"),
+        serde_json::to_string_pretty(&config).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        data.join("users.json"),
+        serde_json::to_string_pretty(&store).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        data.join("session.json"),
+        serde_json::json!({ "user_id": owner.id }).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        data.join("cli_session.json"),
+        serde_json::json!({ "user_id": alice.id }).to_string(),
+    )
+    .unwrap();
+    let registry = crafthost::node::NodeRegistry {
+        nodes: vec![crafthost::node::NodeRecord {
+            id: "node-1".to_string(),
+            name: "Remote node".to_string(),
+            address: "https://node.example.test:38412".to_string(),
+            certificate_fingerprint: "ab".repeat(32),
+            agent_version: crafthost::version::VERSION.to_string(),
+            protocol_version: 1,
+            last_seen: 1,
+            status: crafthost::node::NodeStatus::Online,
+            token_hash: "cd".repeat(32),
+        }],
+    };
+    fs::write(
+        data.join("nodes.json"),
+        serde_json::to_string_pretty(&registry).unwrap(),
+    )
+    .unwrap();
+    let entry = audit::AuditEntry::new(
+        "Local",
+        "system",
+        audit::action::SERVER_CREATE,
+        "Legacy",
+        "imported",
+    );
+    fs::write(
+        data.join("audit.jsonl"),
+        format!("{}\n", serde_json::to_string(&entry).unwrap()),
+    )
+    .unwrap();
+
+    // First start imports everything into the versioned central document and
+    // removes the legacy side files only after the atomic swap.
+    let loaded = AppConfig::load();
+    assert_eq!(loaded.idle_lock_minutes, 37);
+    assert_eq!(loaded.servers, config.servers);
+    assert_eq!(loaded.shares, config.shares);
+    let central: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(config_path()).unwrap()).unwrap();
+    assert_eq!(
+        central["schema_version"].as_u64(),
+        Some(crafthost::panel::SCHEMA_VERSION as u64)
+    );
+    assert_eq!(central["users"].as_array().unwrap().len(), 2);
+    assert_eq!(central["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(central["shares"].as_array().unwrap().len(), 2);
+    assert_eq!(central["audit"].as_array().unwrap().len(), 1);
+    for name in [
+        "users.json",
+        "session.json",
+        "cli_session.json",
+        "nodes.json",
+        "audit.jsonl",
+    ] {
+        assert!(!data.join(name).exists(), "{name} must be migrated");
+    }
+
+    // A legacy file that appears later is not imported a second time.
+    fs::write(
+        data.join("users.json"),
+        serde_json::to_string_pretty(&UserStore {
+            users: vec![owner.clone()],
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let stored = UserStore::load_from(&data).unwrap().unwrap();
+    assert_eq!(stored.users.len(), 2);
+
+    let ctx = egui::Context::default();
+    let mut app = App::with_config(&ctx, loaded);
+    app.load_identity();
+    assert_eq!(
+        app.current_user().map(|user| user.id.as_str()),
+        Some(owner.id.as_str())
+    );
+    assert_eq!(
+        users::load_session(&data).as_deref(),
+        Some(owner.id.as_str())
+    );
+    assert_eq!(
+        users::load_cli_session(&data).as_deref(),
+        Some(alice.id.as_str())
+    );
+    assert_eq!(app.cfg.shares, config.shares);
+    assert_eq!(
+        app.nodes.find("node-1").map(|node| node.name.as_str()),
+        Some("Remote node")
+    );
+    assert!(app
+        .cfg
+        .servers
+        .iter()
+        .all(|server| server.owner == owner.id));
+}
+
+#[test]
 fn owner_and_admin_role_rules_are_enforced_and_audited() {
     let _guard = serial();
     let _scratch = scratch();

@@ -60,17 +60,11 @@ pub struct JoinTokens {
 
 impl JoinTokens {
     pub fn load(dir: &Path) -> Result<Self, String> {
-        let path = dir.join(JOIN_TOKENS_FILE);
-        match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text)
-                .map_err(|error| format!("could not read {}: {error}", path.display())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(format!("could not read {}: {error}", path.display())),
-        }
+        crate::panel::load_join_tokens_from(dir)
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
-        crate::node::nodes::write_json(&dir.join(JOIN_TOKENS_FILE), self)
+        crate::panel::save_join_tokens_to(dir, self)
     }
 
     /// Creates a random one-time token and stores only its hash. The caller
@@ -782,7 +776,7 @@ mod tests {
         assert!(valid_token(&issued.token));
         assert!(!format!("{issued:?}").contains(&issued.token));
         tokens.save(&dir).unwrap();
-        let text = fs::read_to_string(dir.join(JOIN_TOKENS_FILE)).unwrap();
+        let text = fs::read_to_string(crate::panel::PanelData::path_in(&dir)).unwrap();
         assert!(
             !text.contains(&issued.token),
             "raw join token must not be stored"
@@ -846,7 +840,7 @@ mod tests {
         );
         registry.save(&dir).unwrap();
         tokens.save(&dir).unwrap();
-        assert!(!fs::read_to_string(dir.join("nodes.json"))
+        assert!(!fs::read_to_string(crate::panel::PanelData::path_in(&dir))
             .unwrap()
             .contains(&issued.token));
         let again = enroll_panel_to_node(

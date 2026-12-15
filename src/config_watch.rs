@@ -23,6 +23,7 @@ struct Stamp {
 /// Owns the watcher thread. The thread ends when the app (and this value)
 /// drops, because its stop channel disconnects.
 pub struct ConfigWatch {
+    path: PathBuf,
     updates: Receiver<AppConfig>,
     _stop: Sender<()>,
 }
@@ -30,6 +31,7 @@ pub struct ConfigWatch {
 impl ConfigWatch {
     pub fn new(path: PathBuf, ctx: egui::Context) -> Self {
         let (updates, received) = mpsc::channel();
+        let watch_path = path.clone();
         let (stop, stopped) = mpsc::channel();
         // Take the baseline before the thread starts. Otherwise a write that
         // lands between spawn and the first loop could become the baseline and
@@ -63,14 +65,22 @@ impl ConfigWatch {
             })
             .ok();
         Self {
+            path: watch_path,
             updates: received,
             _stop: stop,
         }
     }
 
-    /// Takes the newest config the watcher read, if any.
+    /// Takes the newest config the watcher saw, if any. Queued notifications
+    /// are drained and the file is read again so several rapid writes (for
+    /// example schedule changes followed by a persisted restart outcome) can
+    /// never roll the in-memory state back to an older queued copy.
     pub fn poll(&mut self) -> Option<AppConfig> {
-        self.updates.try_recv().ok()
+        let mut latest = self.updates.try_recv().ok()?;
+        while let Ok(config) = self.updates.try_recv() {
+            latest = config;
+        }
+        Some(read(&self.path).unwrap_or(latest))
     }
 }
 

@@ -200,6 +200,36 @@ Implementation notes:
 - Keep `App` as the desktop view. It reads panel state through the same service
   functions that a future web server will use.
 
+### Step 6 implementation notes
+
+- `src/panel.rs` is the panel core and the one read/write path for panel data.
+  `PanelData` holds settings, servers (local and remote in the same list),
+  shares, users, nodes, join tokens, desktop and CLI sessions, backup metadata
+  and the audit log. It is stored in the versioned `config.json` document
+  (`schema_version: 1`); settings fields stay at the top level so existing
+  `AppConfig` readers and the config watcher continue to work.
+- `AppConfig`, `UserStore`, `NodeRegistry`, `JoinTokens`, sessions, audit and
+  backup refreshes call the `panel` helpers instead of writing side files.
+  Every write loads the current document, changes one section and swaps a
+  flushed `config.json.tmp` over `config.json` in one rename. A failed or
+  partial write leaves the last good document and the in-memory rollback
+  unchanged; backup entries are pruned with their server.
+- Legacy installs are imported once on first load: the unversioned
+  `config.json` plus `users.json`, `session.json`, `cli_session.json`,
+  `nodes.json`, `join_tokens.json`, `audit.jsonl` and local backup folders are
+  merged and normalised, written atomically with the version marker, and the
+  old side files are removed only after that swap succeeds. A failed migration
+  leaves every old file untouched so the next start retries.
+- Ownership rules are shared by local and remote servers through
+  `PanelData::server_access` (`users::server_access`) and
+  `PanelData::normalize_ownership`, which assigns missing owners, prunes
+  shares for gone servers/accounts and clears stale sessions. Shares remain
+  stored in the same `shares` list for both node kinds.
+- Unit tests in `panel`, `users`, `nodes`, `enroll` and `audit` cover legacy
+  migration without loss, one-time migration, failed migration/save leaving
+  the old document intact, local/remote ownership and share parity, and
+  section updates preserving the other sections.
+
 ## Step 7: Web panel
 
 - Add a separate `crafthost-panel` binary that serves the panel over HTTPS.

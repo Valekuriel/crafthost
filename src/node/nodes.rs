@@ -1,7 +1,7 @@
-//! Panel-side node records stored in `nodes.json`.
+//! Panel-side node records stored in the central panel document.
 //!
 //! One record exists per enrolled machine. The plain node token never appears
-//! in this file: only its SHA-256 hex hash is stored.
+//! in panel storage: only its SHA-256 hex hash is stored.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -82,18 +82,11 @@ pub struct NodeRegistry {
 
 impl NodeRegistry {
     pub fn load(dir: &Path) -> Result<Self, String> {
-        let path = dir.join(NODES_FILE);
-        match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text)
-                .map_err(|error| format!("could not read {}: {error}", path.display())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(format!("could not read {}: {error}", path.display())),
-        }
+        crate::panel::load_nodes_from(dir)
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
-        let path = dir.join(NODES_FILE);
-        write_json(&path, self)
+        crate::panel::save_nodes_to(dir, self)
     }
 
     pub fn find(&self, id: &str) -> Option<&NodeRecord> {
@@ -192,7 +185,7 @@ mod tests {
         let mut registry = NodeRegistry::default();
         registry.add(record(token.as_str())).unwrap();
         registry.save(&dir).unwrap();
-        let text = fs::read_to_string(dir.join(NODES_FILE)).unwrap();
+        let text = fs::read_to_string(crate::panel::PanelData::path_in(&dir)).unwrap();
         assert!(!text.contains(token.as_str()));
         assert!(text.contains(&hash_token(token.as_str())));
         let loaded = NodeRegistry::load(&dir).unwrap();

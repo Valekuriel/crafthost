@@ -1,10 +1,10 @@
 //! Local users, roles, password hashes, local sessions and server sharing.
 //!
-//! Accounts live in `users.json` under the app data folder. Passwords are
-//! stored only as Argon2id PHC strings. The session is one local user id in
-//! `session.json`; no listener, token service or network session exists.
+//! Accounts live in the `users` section of the central panel store
+//! (`config.json`). Passwords are stored only as Argon2id PHC strings. The
+//! desktop and CLI sessions are separate fields in the same document; no
+//! listener, token service or network session exists.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,6 +13,7 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use argon2::Argon2;
 use serde::{Deserialize, Serialize};
 
+/// Legacy file names kept for the one-time panel import.
 pub const USERS_FILE: &str = "users.json";
 pub const SESSION_FILE: &str = "session.json";
 /// The command-line session is separate from the desktop session so a CLI
@@ -181,6 +182,7 @@ pub fn local_username() -> String {
     }
 }
 
+/// Legacy paths kept for the one-time panel import.
 pub fn users_path(dir: &Path) -> PathBuf {
     dir.join(USERS_FILE)
 }
@@ -311,39 +313,14 @@ impl UserStore {
         self.users.iter().find(|user| !user.has_password())
     }
 
-    /// Loads `users.json`. A missing file is `None`; a broken file is an error.
+    /// Loads the accounts section. No accounts yet is `None`; unreadable
+    /// panel data is an error and is never overwritten.
     pub fn load_from(dir: &Path) -> Result<Option<Self>, String> {
-        let path = users_path(dir);
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("could not read {}: {error}", path.display())),
-        };
-        let store: Self = serde_json::from_str(&text)
-            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-        if store.users.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(store))
+        crate::panel::load_users_from(dir)
     }
 
     pub fn save_to(&self, dir: &Path) -> Result<(), String> {
-        fs::create_dir_all(dir)
-            .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
-        let text = serde_json::to_string_pretty(self)
-            .map_err(|error| format!("could not serialize users: {error}"))?;
-        let path = users_path(dir);
-        let tmp = path.with_extension("json.tmp");
-        if let Err(error) = fs::write(&tmp, text) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("could not write {}: {error}", tmp.display()));
-        }
-        set_private_file(&tmp);
-        if let Err(error) = fs::rename(&tmp, &path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("could not replace {}: {error}", path.display()));
-        }
-        Ok(())
+        crate::panel::save_users_to(dir, self)
     }
 
     /// Adds an account. The caller still decides whether the actor may create
@@ -550,67 +527,38 @@ pub fn prune_shares(shares: &mut Vec<ServerShare>, users: &UserStore, server_ids
     });
 }
 
-/// Loads the local session user id. A missing or broken file means no session.
+/// Loads the local session user id. A missing session means no session.
 pub fn load_session(dir: &Path) -> Option<String> {
-    load_session_file(&session_path(dir))
+    crate::panel::load_session_from(dir)
 }
 
 /// Writes the local session user id.
 pub fn save_session(dir: &Path, user_id: &str) -> Result<(), String> {
-    save_session_file(dir, &session_path(dir), user_id)
+    crate::panel::save_session_to(dir, user_id)
 }
 
 pub fn clear_session(dir: &Path) {
-    let _ = fs::remove_file(session_path(dir));
+    crate::panel::clear_session_in(dir);
 }
 
 /// Loads the command-line session user id.
 pub fn load_cli_session(dir: &Path) -> Option<String> {
-    load_session_file(&cli_session_path(dir))
+    crate::panel::load_cli_session_from(dir)
 }
 
 /// Writes the command-line session user id.
 pub fn save_cli_session(dir: &Path, user_id: &str) -> Result<(), String> {
-    save_session_file(dir, &cli_session_path(dir), user_id)
+    crate::panel::save_cli_session_to(dir, user_id)
 }
 
 pub fn clear_cli_session(dir: &Path) {
-    let _ = fs::remove_file(cli_session_path(dir));
+    crate::panel::clear_cli_session_in(dir);
 }
-
-fn load_session_file(path: &Path) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value
-        .get("user_id")
-        .and_then(|id| id.as_str())
-        .map(|id| id.to_string())
-}
-
-fn save_session_file(dir: &Path, path: &Path, user_id: &str) -> Result<(), String> {
-    fs::create_dir_all(dir)
-        .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
-    let tmp = path.with_extension("json.tmp");
-    let body = serde_json::json!({ "user_id": user_id });
-    let text = serde_json::to_string_pretty(&body)
-        .map_err(|error| format!("could not serialize session: {error}"))?;
-    fs::write(&tmp, text).map_err(|error| format!("could not write {}: {error}", tmp.display()))?;
-    set_private_file(&tmp);
-    fs::rename(&tmp, path).map_err(|error| format!("could not replace {}: {error}", path.display()))
-}
-
-#[cfg(unix)]
-fn set_private_file(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-fn set_private_file(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -858,14 +806,14 @@ mod tests {
         store.save_to(&dir).unwrap();
         let loaded = UserStore::load_from(&dir).unwrap().unwrap();
         assert_eq!(loaded, store);
-        let text = fs::read_to_string(users_path(&dir)).unwrap();
+        let text = fs::read_to_string(crate::panel::PanelData::path_in(&dir)).unwrap();
         assert!(!text.contains("owner-pass-1"));
         assert!(!text.contains("viewer-pass-1"));
 
         save_session(&dir, "o").unwrap();
         assert_eq!(load_session(&dir).as_deref(), Some("o"));
-        let session = fs::read_to_string(session_path(&dir)).unwrap();
-        assert!(session.contains("\"user_id\": \"o\""));
+        let session = fs::read_to_string(crate::panel::PanelData::path_in(&dir)).unwrap();
+        assert!(session.contains("\"session\": \"o\""));
         clear_session(&dir);
         assert_eq!(load_session(&dir), None);
         assert!(UserStore::load_from(&dir).unwrap().is_some());

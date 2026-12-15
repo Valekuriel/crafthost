@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -351,7 +350,7 @@ struct LegacyServer {
     backup_retention: u32,
 }
 
-fn migrate_legacy_backup_fields(text: &str, config: &mut AppConfig) {
+pub(crate) fn migrate_legacy_backup_fields(text: &str, config: &mut AppConfig) {
     let Ok(legacy) = serde_json::from_str::<LegacyRoot>(text) else {
         return;
     };
@@ -377,20 +376,15 @@ fn migrate_legacy_backup_fields(text: &str, config: &mut AppConfig) {
 }
 
 impl AppConfig {
+    /// Loads the settings section of the central panel store. A legacy
+    /// `config.json` and its side files are migrated on this first read.
     pub fn load() -> Self {
-        let path = config_path();
-        match fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<Self>(&text) {
-                Ok(mut config) => {
-                    migrate_legacy_backup_fields(&text, &mut config);
-                    config
-                }
-                Err(_) => {
-                    let _ = fs::rename(&path, path.with_extension("json.broken"));
-                    Self::default()
-                }
-            },
-            Err(_) => Self::default(),
+        match crate::panel::load_config_from(&data_dir()) {
+            Ok(config) => config,
+            Err(error) => {
+                crate::applog::info(&format!("Could not load panel settings: {error}"));
+                Self::default()
+            }
         }
     }
 
@@ -398,26 +392,11 @@ impl AppConfig {
         let _ = self.try_save();
     }
 
-    /// Saves through a temporary file and reports failures. Deletion uses this
-    /// before removing any files so a failed write cannot resurrect the server
-    /// from the old config after its folder is gone.
+    /// Saves settings through the central panel store's atomic temp-swap and
+    /// reports failures. Deletion uses this before removing any files so a
+    /// failed write cannot resurrect the server after its folder is gone.
     pub fn try_save(&self) -> Result<(), String> {
-        let dir = data_dir();
-        fs::create_dir_all(&dir)
-            .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
-        let text = serde_json::to_string_pretty(self)
-            .map_err(|error| format!("could not serialize settings: {error}"))?;
-        let path = config_path();
-        let tmp = path.with_extension("json.tmp");
-        if let Err(error) = fs::write(&tmp, text) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("could not write {}: {error}", tmp.display()));
-        }
-        if let Err(error) = fs::rename(&tmp, &path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("could not replace {}: {error}", path.display()));
-        }
-        Ok(())
+        crate::panel::save_config_to(&data_dir(), self)
     }
 
     pub fn find(&self, id: &str) -> Option<&ServerConfig> {

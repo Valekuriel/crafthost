@@ -479,9 +479,13 @@ pub fn create_migration(server_dir: &Path) -> Result<PathBuf> {
 
 /// Lists every archive in `backups/`, newest first, with its manifest details.
 pub fn list(server_dir: &Path) -> Vec<BackupInfo> {
-    let dir = backups_dir(server_dir);
+    list_archives(&backups_dir(server_dir))
+}
+
+/// Lists archives in one directory that already holds `.zip` backup files.
+pub(crate) fn list_archives(dir: &Path) -> Vec<BackupInfo> {
     let mut out = Vec::new();
-    let Ok(read) = fs::read_dir(&dir) else {
+    let Ok(read) = fs::read_dir(dir) else {
         return out;
     };
     for entry in read.flatten() {

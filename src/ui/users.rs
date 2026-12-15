@@ -277,8 +277,8 @@ impl App {
         }
     }
 
-    /// The audit table. It shows the newest 500 entries from the local
-    /// `audit.jsonl` (or the in-memory log in tests).
+    /// The audit table. It shows the newest 500 entries from the central
+    /// panel store (or the in-memory log in tests).
     pub fn audit_dialog(&mut self, ctx: &egui::Context) {
         if !self.users_ui.audit_open {
             return;

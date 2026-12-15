@@ -53,8 +53,9 @@ Commands:
 
 Local accounts:
   The CLI follows the same roles, ownership and server shares as the desktop
-  app, and keeps its own session in cli_session.json. When the only account
-  is the passwordless local owner, commands run as that owner without login.
+  app, and keeps its own session in the central panel store. When the only
+  account is the passwordless local owner, commands run as that owner without
+  login.
   After you add a password or more accounts, run `crafthost login <user>` once
   (the password is read from standard input). Use `crafthost logout` on a
   shared machine. A view-only share can read list, status and logs, but cannot
@@ -721,13 +722,13 @@ fn run_node(port: u16, identity_dir: Option<&Path>, out: &mut dyn Write) -> Resu
 
 /// Builds a CLI app and applies the local login policy:
 ///
-/// * No `users.json` yet: the single local owner install stays frictionless
+/// * No local accounts yet: the single local owner install stays frictionless
 ///   and runs in memory as before.
 /// * Exactly one account and it is a passwordless Owner: sign in as that
 ///   owner automatically on every command.
-/// * Otherwise use the saved CLI session (`cli_session.json`, separate from
-///   the desktop `session.json`) and require `crafthost login` when it is
-///   missing or points at a removed account.
+/// * Otherwise use the saved CLI session (separate from the desktop session in
+///   the central panel store) and require `crafthost login` when it is missing
+///   or points at a removed account.
 fn cli_app(config: AppConfig, identity_dir: Option<&Path>) -> Result<App, Failure> {
     let mut app = headless_app(config);
     if let Some(dir) = identity_dir {
@@ -742,7 +743,7 @@ pub(crate) fn load_cli_identity(app: &mut App, dir: &Path) -> Result<(), Failure
     let Some(store) = UserStore::load_from(dir).map_err(|error| {
         Failure::hint(
             format!("could not read local accounts: {error}"),
-            "Check the users.json file in the Crafthost data folder, then try again.",
+            "Check the panel data file in the Crafthost data folder, then try again.",
         )
     })?
     else {
@@ -798,7 +799,7 @@ fn cli_login(
     let Some(store) = UserStore::load_from(dir).map_err(|error| {
         Failure::hint(
             format!("could not read local accounts: {error}"),
-            "Check the users.json file in the Crafthost data folder, then try again.",
+            "Check the panel data file in the Crafthost data folder, then try again.",
         )
     })?
     else {

@@ -1322,7 +1322,7 @@ pub struct App {
     /// shown when a server is opened from the list or the sidebar.
     pub show_server_list: bool,
     /// Local accounts and the signed-in account. The session is only a local
-    /// user id in `session.json`; no network session exists.
+    /// user id in the central panel store; no network session exists.
     pub users: UserStore,
     pub session: Option<String>,
     /// True after the idle timer locked the local session. The signed-in
@@ -1798,8 +1798,10 @@ impl App {
         }
 
         let data_dir = crate::model::data_dir();
-        let nodes = node::NodeRegistry::load(&data_dir).unwrap_or_default();
-        let join_tokens = node::JoinTokens::load(&data_dir).unwrap_or_default();
+        let panel_data = crate::panel::load_from(&data_dir).unwrap_or_default();
+        let nodes = panel_data.node_registry();
+        let join_tokens = panel_data.join_tokens();
+        let saved_backups = panel_data.backups;
 
         let mut app = Self {
             ctx: ctx.clone(),
@@ -1949,6 +1951,13 @@ impl App {
             theme_applied: false,
         };
 
+        for (id, backups) in saved_backups {
+            if app.cfg.find(&id).is_some() && !backups.is_empty() {
+                let ui = app.server_ui.entry(id).or_default();
+                ui.backups = backups;
+                ui.backups_at = Some(Instant::now());
+            }
+        }
         let ids: Vec<String> = app.cfg.servers.iter().map(|s| s.id.clone()).collect();
         for id in ids {
             app.load_server(&id);
@@ -2008,6 +2017,20 @@ impl App {
         users::prune_shares(&mut self.cfg.shares, &self.users, &server_ids);
         let shares_pruned = before_shares != self.cfg.shares.len();
 
+        // Save ownership changes first so the panel document never contains a
+        // temporary account or session state without the matching servers.
+        if self.identity_persisted
+            && (assigned > 0 || shares_pruned || (bootstrapped && !self.cfg.servers.is_empty()))
+        {
+            if let Err(error) = self.cfg.try_save() {
+                crate::applog::info(&format!("Could not save server ownership: {error}"));
+                self.toast(
+                    format!("Server ownership could not be saved: {error}"),
+                    true,
+                );
+            }
+        }
+
         if self.identity_persisted && bootstrapped {
             if let Err(error) = self.users.save_to(&dir) {
                 crate::applog::info(&format!("Could not save local accounts: {error}"));
@@ -2031,7 +2054,7 @@ impl App {
             self.session = users::load_session(&dir).filter(|id| self.users.find(id).is_some());
             if self.session.is_none() {
                 // The auto-created local owner without a password keeps the
-                // single-user start working even if session.json is missing.
+                // single-user start working even if the saved session is missing.
                 if let Some(passwordless) = self.users.passwordless_account() {
                     self.session = Some(passwordless.id.clone());
                     let _ = users::save_session(&dir, &passwordless.id);
@@ -2042,15 +2065,6 @@ impl App {
             if let Some(error) = read_error {
                 crate::applog::info(&format!("Local accounts could not be read: {error}"));
                 self.toast(format!("Local accounts could not be read: {error}"), true);
-            }
-        }
-        if self.identity_persisted && (assigned > 0 || shares_pruned) {
-            if let Err(error) = self.cfg.try_save() {
-                crate::applog::info(&format!("Could not save server ownership: {error}"));
-                self.toast(
-                    format!("Server ownership could not be saved: {error}"),
-                    true,
-                );
             }
         }
     }
@@ -6000,6 +6014,10 @@ impl App {
             Err(_) => return,
         };
         let list = node.list_backups(&cfg.dir).unwrap_or_default();
+        // Keep the central store's backup section in step with the node list.
+        if let Err(error) = crate::panel::save_backups_in(&crate::model::data_dir(), id, &list) {
+            crate::applog::info(&format!("Could not save backup list: {error}"));
+        }
         let ui = self.server_ui.entry(id.to_string()).or_default();
         ui.backups = list;
         ui.backups_at = Some(Instant::now());

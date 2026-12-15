@@ -1,14 +1,11 @@
 //! Append-only audit log for actions that change a server, a user or access.
 //!
-//! The UI loads the newest 500 entries, and the file keeps the full history for
-//! filters by user, action type and time range.
+//! The UI loads the newest 500 entries, and the central panel store keeps the
+//! full history for filters by user, action type and time range.
 //!
-//! Each line is one JSON object. The log is local to this computer and is read
-//! by the Audit log window. A broken line is skipped when reading, so one
-//! interrupted write cannot hide the rest of the history.
+//! Entries are stored as a list in the central panel document. Legacy
+//! `audit.jsonl` files are imported once; a broken legacy line is skipped.
 
-use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -203,34 +200,20 @@ pub fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+/// Legacy audit file path kept for the one-time import and old tests.
 pub fn path_in(dir: &Path) -> PathBuf {
     dir.join(FILE_NAME)
 }
 
-/// Appends one entry. The file is created on first use.
+/// Appends one entry to the central panel store's audit section.
 pub fn append_in(dir: &Path, entry: &AuditEntry) -> Result<(), String> {
-    fs::create_dir_all(dir)
-        .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
-    let path = path_in(dir);
-    let line = serde_json::to_string(entry)
-        .map_err(|error| format!("could not serialize audit entry: {error}"))?;
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|error| format!("could not open {}: {error}", path.display()))?;
-    writeln!(file, "{line}").map_err(|error| format!("could not write {}: {error}", path.display()))
+    crate::panel::append_audit_in(dir, entry)
 }
 
-/// Reads every valid entry, oldest first. A missing file is an empty log.
+/// Reads every valid entry, oldest first. Legacy `audit.jsonl` files are
+/// imported once by the panel store; a missing log is empty.
 pub fn read_all_in(dir: &Path) -> Vec<AuditEntry> {
-    let text = match fs::read_to_string(path_in(dir)) {
-        Ok(text) => text,
-        Err(_) => return Vec::new(),
-    };
-    text.lines()
-        .filter_map(|line| serde_json::from_str::<AuditEntry>(line).ok())
-        .collect()
+    crate::panel::read_audit_in(dir)
 }
 
 /// Newest entries first, capped at `limit`. The UI uses this view.
@@ -244,6 +227,7 @@ pub fn recent_in(dir: &Path, limit: usize) -> Vec<AuditEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -271,11 +255,12 @@ mod tests {
         append_in(&dir, &first).unwrap();
         append_in(&dir, &second).unwrap();
 
-        let text = fs::read_to_string(path_in(&dir)).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].contains("\"actor\":\"Owner\""));
-        assert!(lines[0].contains("\"action\":\"server_start\""));
+        let text = fs::read_to_string(crate::panel::PanelData::path_in(&dir)).unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let entries = stored["audit"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["actor"], "Owner");
+        assert_eq!(entries[0]["action"], "server_start");
 
         let recent = recent_in(&dir, 10);
         assert_eq!(recent.len(), 2);
