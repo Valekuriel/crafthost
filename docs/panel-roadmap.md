@@ -28,9 +28,23 @@ own. No step needs a rewrite.
 - Add a small permission matrix in code and UI tests for every action.
 - Let owners transfer server ownership and let users change their own password.
 - Add session lock after idle time and a sign-out button on every screen.
-- Add audit filters by user, server and action, plus a clear retention limit.
-- Add a command-line login for shared machines, or keep the CLI local-owner
-  only and say so in its help text.
+- Add audit filters by user, action type and time range, plus a clear retention
+  limit (the UI loads the newest 500 entries; `audit.jsonl` keeps the full log).
+- Command-line login policy: the CLI keeps its own session in
+  `cli_session.json` and enforces the same roles, ownership and shares as the
+  desktop app. A single passwordless local owner (the default first-run setup)
+  is signed in automatically with no extra step. After a password is set or a
+  second account exists, `crafthost login [user]` reads the password from
+  standard input and saves the CLI session; `crafthost logout` clears it.
+  `list`, `status` and `logs` need view access; start, stop, restart and
+  backup need control access; `create` assigns the signed-in account as the
+  new server's owner. The terminal interface uses the same policy and filters
+  its server list to servers the account can view.
+  Reason: a local-owner-only CLI cannot work on a shared machine without
+  bypassing the role rules, and a mandatory login on every install would add
+  friction to the single-owner default. A separate saved session keeps the
+  default setup frictionless, never changes the desktop session, and uses the
+  same permission checks as the desktop UI.
 
 ## Step 3: Separate the node agent
 

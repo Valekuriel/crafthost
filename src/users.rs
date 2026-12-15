@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 
 pub const USERS_FILE: &str = "users.json";
 pub const SESSION_FILE: &str = "session.json";
+/// The command-line session is separate from the desktop session so a CLI
+/// login or logout never signs the desktop app in or out.
+pub const CLI_SESSION_FILE: &str = "cli_session.json";
 pub const MIN_USERNAME_CHARS: usize = 3;
 pub const MAX_USERNAME_CHARS: usize = 32;
 pub const MIN_PASSWORD_CHARS: usize = 8;
@@ -184,6 +187,10 @@ pub fn users_path(dir: &Path) -> PathBuf {
 
 pub fn session_path(dir: &Path) -> PathBuf {
     dir.join(SESSION_FILE)
+}
+
+pub fn cli_session_path(dir: &Path) -> PathBuf {
+    dir.join(CLI_SESSION_FILE)
 }
 
 pub fn validate_username(username: &str) -> Result<String, String> {
@@ -540,7 +547,34 @@ pub fn prune_shares(shares: &mut Vec<ServerShare>, users: &UserStore, server_ids
 
 /// Loads the local session user id. A missing or broken file means no session.
 pub fn load_session(dir: &Path) -> Option<String> {
-    let text = fs::read_to_string(session_path(dir)).ok()?;
+    load_session_file(&session_path(dir))
+}
+
+/// Writes the local session user id.
+pub fn save_session(dir: &Path, user_id: &str) -> Result<(), String> {
+    save_session_file(dir, &session_path(dir), user_id)
+}
+
+pub fn clear_session(dir: &Path) {
+    let _ = fs::remove_file(session_path(dir));
+}
+
+/// Loads the command-line session user id.
+pub fn load_cli_session(dir: &Path) -> Option<String> {
+    load_session_file(&cli_session_path(dir))
+}
+
+/// Writes the command-line session user id.
+pub fn save_cli_session(dir: &Path, user_id: &str) -> Result<(), String> {
+    save_session_file(dir, &cli_session_path(dir), user_id)
+}
+
+pub fn clear_cli_session(dir: &Path) {
+    let _ = fs::remove_file(cli_session_path(dir));
+}
+
+fn load_session_file(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     value
         .get("user_id")
@@ -548,23 +582,16 @@ pub fn load_session(dir: &Path) -> Option<String> {
         .map(|id| id.to_string())
 }
 
-/// Writes the local session user id.
-pub fn save_session(dir: &Path, user_id: &str) -> Result<(), String> {
+fn save_session_file(dir: &Path, path: &Path, user_id: &str) -> Result<(), String> {
     fs::create_dir_all(dir)
         .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
-    let path = session_path(dir);
     let tmp = path.with_extension("json.tmp");
     let body = serde_json::json!({ "user_id": user_id });
     let text = serde_json::to_string_pretty(&body)
         .map_err(|error| format!("could not serialize session: {error}"))?;
     fs::write(&tmp, text).map_err(|error| format!("could not write {}: {error}", tmp.display()))?;
     set_private_file(&tmp);
-    fs::rename(&tmp, &path)
-        .map_err(|error| format!("could not replace {}: {error}", path.display()))
-}
-
-pub fn clear_session(dir: &Path) {
-    let _ = fs::remove_file(session_path(dir));
+    fs::rename(&tmp, path).map_err(|error| format!("could not replace {}: {error}", path.display()))
 }
 
 #[cfg(unix)]

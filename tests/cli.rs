@@ -2,11 +2,14 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crafthost::cli::{parse_args, run_with, Command};
+use crafthost::audit;
+use crafthost::cli::{parse_args, run_with, run_with_identity_input, Command};
 use crafthost::model::{AppConfig, ServerConfig};
+use crafthost::users::{self, Role, ServerShare, ShareLevel, UserStore};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -56,6 +59,182 @@ fn run(args: &[&str], config: AppConfig) -> (i32, String, String) {
         String::from_utf8(out).unwrap(),
         String::from_utf8(err).unwrap(),
     )
+}
+
+fn run_identity(
+    args: &[&str],
+    config: AppConfig,
+    data_dir: &Path,
+    input: &str,
+) -> (i32, String, String) {
+    let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let mut reader = Cursor::new(input.as_bytes().to_vec());
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_with_identity_input(&args, config, data_dir, &mut reader, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+#[test]
+fn cli_single_passwordless_owner_runs_without_login() {
+    let data = Scratch::new();
+    let servers = Scratch::new();
+    let store = UserStore::bootstrap_local();
+    let owner_id = store.users[0].id.clone();
+    store.save_to(&data.0).unwrap();
+    let mut config = AppConfig::default();
+    let mut only = server("Solo", &servers.0.join("solo"), 25570);
+    only.owner = owner_id;
+    config.servers.push(only);
+
+    let (code, out, err) = run_identity(&["list"], config.clone(), &data.0, "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Solo"), "{out}");
+    assert!(
+        users::load_cli_session(&data.0).is_none(),
+        "automatic owner access must not need a saved CLI session"
+    );
+    let (code, out, err) = run_identity(&["status", "solo"], config, &data.0, "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Name: Solo"), "{out}");
+}
+
+#[test]
+fn cli_login_policy_keeps_sessions_separate_and_enforces_shares() {
+    let data = Scratch::new();
+    let servers = Scratch::new();
+    let mut store = UserStore::bootstrap_local();
+    let owner_id = store.users[0].id.clone();
+    let owner_name = store.users[0].username.clone();
+    let alice = store
+        .add_user("alice", Role::User, "alice-pass-123")
+        .unwrap();
+    let alice_id = alice.id.clone();
+    store.save_to(&data.0).unwrap();
+    users::save_session(&data.0, &alice_id).unwrap();
+
+    let mut config = AppConfig::default();
+    let mut shared = server("Shared", &servers.0.join("shared"), 25570);
+    shared.owner = owner_id.clone();
+    let shared_id = shared.id.clone();
+    let mut private = server("Private", &servers.0.join("private"), 25571);
+    private.owner = owner_id;
+    config.servers.push(shared);
+    config.servers.push(private);
+    config.shares.push(ServerShare {
+        server_id: shared_id,
+        user_id: alice_id.clone(),
+        access: ShareLevel::View,
+    });
+    fs::create_dir_all(servers.0.join("shared").join("logs")).unwrap();
+    fs::write(
+        servers.0.join("shared").join("logs").join("latest.log"),
+        "hello from shared\n",
+    )
+    .unwrap();
+
+    let (code, _, err) = run_identity(&["list"], config.clone(), &data.0, "");
+    assert_eq!(code, 1);
+    assert!(err.contains("not signed in"), "{err}");
+    assert!(err.contains("crafthost login"), "{err}");
+
+    let (code, _, err) = run_identity(
+        &["login", "alice"],
+        config.clone(),
+        &data.0,
+        "wrong-password\n",
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("wrong user name or password"), "{err}");
+    assert!(users::load_cli_session(&data.0).is_none());
+
+    let (code, out, err) = run_identity(
+        &["login", "alice"],
+        config.clone(),
+        &data.0,
+        "alice-pass-123\n",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Signed in as alice (User)."), "{out}");
+    assert_eq!(
+        users::load_cli_session(&data.0).as_deref(),
+        Some(alice_id.as_str())
+    );
+    assert_eq!(
+        users::load_session(&data.0).as_deref(),
+        Some(alice_id.as_str()),
+        "CLI login must not change the desktop session file"
+    );
+
+    let (code, out, err) = run_identity(&["list"], config.clone(), &data.0, "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Shared"), "{out}");
+    assert!(
+        !out.contains("Private"),
+        "view-only list must hide unshared servers: {out}"
+    );
+
+    let (code, out, err) = run_identity(&["status", "Shared"], config.clone(), &data.0, "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Name: Shared"), "{out}");
+    let (code, _, err) = run_identity(&["status", "Private"], config.clone(), &data.0, "");
+    assert_eq!(code, 1);
+    assert!(err.contains("not shared with this account"), "{err}");
+
+    let (code, out, err) = run_identity(&["logs", "Shared"], config.clone(), &data.0, "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("hello from shared"), "{out}");
+    let (code, _, err) = run_identity(&["logs", "Private"], config.clone(), &data.0, "");
+    assert_eq!(code, 1);
+    assert!(err.contains("not shared with this account"), "{err}");
+
+    for command in ["start", "stop", "restart", "backup"] {
+        let (code, _, err) = run_identity(&[command, "Shared"], config.clone(), &data.0, "");
+        assert_eq!(code, 1, "{command} must fail for a view-only share");
+        assert!(err.contains("only have view access"), "{command}: {err}");
+    }
+
+    let (code, out, err) = run_identity(&["logout"], config.clone(), &data.0, "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Signed out of the CLI."), "{out}");
+    assert!(users::load_cli_session(&data.0).is_none());
+    assert_eq!(
+        users::load_session(&data.0).as_deref(),
+        Some(alice_id.as_str()),
+        "CLI logout must not sign the desktop app out"
+    );
+    let (code, _, err) = run_identity(&["list"], config.clone(), &data.0, "");
+    assert_eq!(code, 1);
+    assert!(err.contains("not signed in"), "{err}");
+
+    let (code, out, err) = run_identity(&["login", &owner_name], config.clone(), &data.0, "\n");
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains(&format!("Signed in as {owner_name} (Owner).")),
+        "{out}"
+    );
+    let (code, out, err) = run_identity(&["list"], config, &data.0, "");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Shared"), "{out}");
+    assert!(out.contains("Private"), "{out}");
+
+    let audit = audit::recent_in(&data.0, 20);
+    assert!(
+        audit
+            .iter()
+            .any(|entry| entry.action == audit::action::SIGN_IN && entry.actor == "alice"),
+        "CLI login must be written to the audit log"
+    );
+    assert!(
+        audit
+            .iter()
+            .any(|entry| entry.action == audit::action::SIGN_OUT && entry.actor == "alice"),
+        "CLI logout must be written to the audit log"
+    );
 }
 
 #[test]
@@ -111,6 +290,14 @@ fn arguments_parse_to_the_documented_commands() {
     assert_eq!(parse(&["tui"]).unwrap(), Command::Tui);
     assert_eq!(parse(&["gui"]).unwrap(), Command::Open);
     assert_eq!(parse(&["open"]).unwrap(), Command::Open);
+    assert_eq!(parse(&["login"]).unwrap(), Command::Login(None));
+    assert_eq!(
+        parse(&["login", "alice"]).unwrap(),
+        Command::Login(Some("alice".to_string()))
+    );
+    assert_eq!(parse(&["logout"]).unwrap(), Command::Logout);
+    assert!(parse(&["login", "alice", "extra"]).is_err());
+    assert!(parse(&["logout", "extra"]).is_err());
 }
 
 #[test]

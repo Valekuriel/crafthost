@@ -13,10 +13,12 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::app::App;
+use crate::audit::{self, AuditEntry};
 use crate::loader::ServerFlavor;
 use crate::minecraft::Properties;
 use crate::model::{AppConfig, ServerConfig};
 use crate::runtime::{read_log_tail, Status};
+use crate::users::{self, Role, UserStore};
 use crate::wizard;
 use crate::world_import;
 
@@ -38,12 +40,23 @@ Commands:
   create [options]                  Create a server; without options it asks
                                     the same questions as the Assistant
   backup <server>                   Back up a server's world (stops it first)
+  login [user]                      Sign in for command-line commands
+  logout                            Forget the command-line sign-in
   mode install                      Add the program folder to the Windows PATH
   mode portable [--path <dir>]      Remove the program folder from the PATH
   gui, open                         Open the desktop app
   completions <shell>               Install tab completion (bash, zsh, fish,
                                     powershell)
   tui, cli                          Open the terminal interface
+
+Local accounts:
+  The CLI follows the same roles, ownership and server shares as the desktop
+  app, and keeps its own session in cli_session.json. When the only account
+  is the passwordless local owner, commands run as that owner without login.
+  After you add a password or more accounts, run `crafthost login <user>` once
+  (the password is read from standard input). Use `crafthost logout` on a
+  shared machine. A view-only share can read list, status and logs, but cannot
+  start, stop, restart or back up.
 
 Create options:
   --name <name>                     Server name (or first plain argument)
@@ -78,6 +91,8 @@ pub enum Command {
     Logs { server: String, follow: bool },
     Create(CreateOptions),
     Backup(String),
+    Login(Option<String>),
+    Logout,
     ModeInstall,
     ModePortable { path: Option<PathBuf> },
     Open,
@@ -137,11 +152,21 @@ pub fn run(args: &[OsString]) -> i32 {
     let mut out = stdout.lock();
     let mut err = stderr.lock();
     let mut input = io::stdin().lock();
-    run_with_input(args, AppConfig::load(), &mut input, &mut out, &mut err)
+    let data_dir = crate::model::data_dir();
+    run_inner(
+        args,
+        AppConfig::load(),
+        Some(&data_dir),
+        &mut input,
+        &mut out,
+        &mut err,
+    )
 }
 
 /// Runs one command against an explicit configuration. Tests use this to
-/// address a scratch folder without changing the process environment.
+/// address a scratch folder without changing the process environment. This
+/// legacy entry point stays in-memory; use [`run_with_identity_input`] to
+/// check local accounts, CLI sessions and permissions.
 pub fn run_with(
     args: &[OsString],
     config: AppConfig,
@@ -161,6 +186,30 @@ pub fn run_with_input(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
+    run_inner(args, config, None, input, out, err)
+}
+
+/// Runs one command with explicit local accounts in `data_dir`: the same
+/// identity policy as the installed CLI, without touching real app data.
+pub fn run_with_identity_input(
+    args: &[OsString],
+    config: AppConfig,
+    data_dir: &Path,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    run_inner(args, config, Some(data_dir), input, out, err)
+}
+
+fn run_inner(
+    args: &[OsString],
+    config: AppConfig,
+    identity_dir: Option<&Path>,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     let args: Vec<String> = args
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
@@ -175,7 +224,7 @@ pub fn run_with_input(
             return 2;
         }
     };
-    match execute(command, config, input, out, err) {
+    match execute(command, config, identity_dir, input, out, err) {
         Ok(()) => 0,
         Err(error) => {
             let _ = writeln!(err, "error: {}", one_line(&error.message));
@@ -238,6 +287,26 @@ pub fn parse_args(args: &[String]) -> Result<Command, Failure> {
             })
         }
         "create" => parse_create(&args[1..]).map(Command::Create),
+        "login" => {
+            if args.len() > 2 {
+                return Err(usage(
+                    "login takes at most one user name.",
+                    "Use: crafthost login [user]",
+                ));
+            }
+            match args.get(1) {
+                Some(name) if name.trim().is_empty() => Err(usage(
+                    "login needs a user name.",
+                    "Use: crafthost login [user]",
+                )),
+                Some(name) => Ok(Command::Login(Some(name.trim().to_string()))),
+                None => Ok(Command::Login(None)),
+            }
+        }
+        "logout" => {
+            expect_no_extra(args, 1, "logout")?;
+            Ok(Command::Logout)
+        }
         "mode" => parse_mode(&args[1..]),
         "open" | "gui" => {
             expect_no_extra(args, 1, first)?;
@@ -504,6 +573,7 @@ fn parse_ram(value: &str) -> Result<u32, Failure> {
 fn execute(
     command: Command,
     config: AppConfig,
+    identity_dir: Option<&Path>,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -518,49 +588,65 @@ fn execute(
             Ok(())
         }
         Command::List => {
-            let mut app = headless_app(config);
+            let mut app = cli_app(config, identity_dir)?;
             app.cli_poll();
             print_list(&app, out)
         }
         Command::Status(name) => {
-            let mut app = headless_app(config);
+            let mut app = cli_app(config, identity_dir)?;
             app.cli_poll();
-            let id = resolve_server(&app.cfg, &name)?;
+            let id = resolve_visible_server(&app, &name)?;
             print_status(&mut app, &id, out)
         }
         Command::Start(name) => {
-            let mut app = headless_app(config);
+            let mut app = cli_app(config, identity_dir)?;
             app.cli_poll();
-            let id = resolve_server(&app.cfg, &name)?;
+            let id = resolve_visible_server(&app, &name)?;
+            require_control(&app, &id)?;
             start_and_wait(&mut app, &id, out)
         }
         Command::Stop(name) => {
-            let mut app = headless_app(config);
+            let mut app = cli_app(config, identity_dir)?;
             app.cli_poll();
-            let id = resolve_server(&app.cfg, &name)?;
+            let id = resolve_visible_server(&app, &name)?;
+            require_control(&app, &id)?;
             stop_and_wait(&mut app, &id, out)
         }
         Command::Restart(name) => {
-            let mut app = headless_app(config);
+            let mut app = cli_app(config, identity_dir)?;
             app.cli_poll();
-            let id = resolve_server(&app.cfg, &name)?;
+            let id = resolve_visible_server(&app, &name)?;
+            require_control(&app, &id)?;
             restart_and_wait(&mut app, &id, out)
         }
         Command::Logs { server, follow } => {
-            let mut app = headless_app(config);
+            let mut app = cli_app(config, identity_dir)?;
             app.cli_poll();
-            let id = resolve_server(&app.cfg, &server)?;
+            let id = resolve_visible_server(&app, &server)?;
             print_logs(&mut app, &id, follow, out)
         }
         Command::Create(options) => {
-            let mut app = headless_app(config);
+            let mut app = cli_app(config, identity_dir)?;
             create_server(&mut app, options, input, out)
         }
         Command::Backup(name) => {
-            let mut app = headless_app(config);
+            let mut app = cli_app(config, identity_dir)?;
             app.cli_poll();
-            let id = resolve_server(&app.cfg, &name)?;
+            let id = resolve_visible_server(&app, &name)?;
+            require_control(&app, &id)?;
             backup_and_wait(&mut app, &id, out)
+        }
+        Command::Login(username) => {
+            let dir = identity_dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(crate::model::data_dir);
+            cli_login(&dir, username, input, out)
+        }
+        Command::Logout => {
+            let dir = identity_dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(crate::model::data_dir);
+            cli_logout(&dir, out)
         }
         Command::ModeInstall => mode_install(out),
         Command::ModePortable { path } => mode_portable(path.as_deref(), out),
@@ -572,6 +658,195 @@ fn execute(
 
 fn headless_app(config: AppConfig) -> App {
     App::with_config(&egui::Context::default(), config)
+}
+
+/// Builds a CLI app and applies the local login policy:
+///
+/// * No `users.json` yet: the single local owner install stays frictionless
+///   and runs in memory as before.
+/// * Exactly one account and it is a passwordless Owner: sign in as that
+///   owner automatically on every command.
+/// * Otherwise use the saved CLI session (`cli_session.json`, separate from
+///   the desktop `session.json`) and require `crafthost login` when it is
+///   missing or points at a removed account.
+fn cli_app(config: AppConfig, identity_dir: Option<&Path>) -> Result<App, Failure> {
+    let mut app = headless_app(config);
+    if let Some(dir) = identity_dir {
+        load_cli_identity(&mut app, dir)?;
+    }
+    Ok(app)
+}
+
+/// Applies the same local identity policy to an existing app, used by the
+/// terminal interface and by `cli_app` for plain commands.
+pub(crate) fn load_cli_identity(app: &mut App, dir: &Path) -> Result<(), Failure> {
+    let Some(store) = UserStore::load_from(dir).map_err(|error| {
+        Failure::hint(
+            format!("could not read local accounts: {error}"),
+            "Check the users.json file in the Crafthost data folder, then try again.",
+        )
+    })?
+    else {
+        return Ok(());
+    };
+    let single_passwordless_owner = store.users.len() == 1
+        && store.users[0].role == Role::Owner
+        && !store.users[0].has_password();
+    let auto = single_passwordless_owner.then(|| store.users[0].id.clone());
+    let saved = users::load_cli_session(dir).filter(|id| store.find(id).is_some());
+    let session = auto.or(saved);
+    app.users = store;
+    app.identity_persisted = true;
+    if session.is_none() {
+        return Err(Failure::hint(
+            "you are not signed in for command-line commands.",
+            "Run crafthost login <user> once. The CLI keeps its own session, separate from the desktop app.",
+        ));
+    }
+    app.session = session;
+    Ok(())
+}
+
+fn read_prompt(
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    label: &str,
+) -> Result<String, Failure> {
+    let _ = write!(out, "{label}: ");
+    let _ = out.flush();
+    let mut line = String::new();
+    let read = input.read_line(&mut line).map_err(|error| {
+        Failure::hint(
+            format!("could not read {label}: {error}"),
+            "Provide the user name and password on standard input.",
+        )
+    })?;
+    if read == 0 {
+        return Err(Failure::hint(
+            format!("{label} was not provided."),
+            "Run crafthost login <user> and enter the password on standard input.",
+        ));
+    }
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn cli_login(
+    dir: &Path,
+    username: Option<String>,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
+    let Some(store) = UserStore::load_from(dir).map_err(|error| {
+        Failure::hint(
+            format!("could not read local accounts: {error}"),
+            "Check the users.json file in the Crafthost data folder, then try again.",
+        )
+    })?
+    else {
+        return Err(Failure::hint(
+            "no local accounts exist yet.",
+            "Open the desktop app once so the local owner account is created, then try again.",
+        ));
+    };
+    let username = match username {
+        Some(name) => name,
+        None => read_prompt(input, out, "User name")?,
+    };
+    let password = read_prompt(input, out, "Password")?;
+    let user = store.authenticate(&username, &password).ok_or_else(|| {
+        Failure::hint(
+            "wrong user name or password.",
+            "Check the account name and password, then try crafthost login again.",
+        )
+    })?;
+    users::save_cli_session(dir, &user.id).map_err(|error| {
+        Failure::hint(
+            format!("could not save the CLI session: {error}"),
+            "Check that the Crafthost data folder is writable, then try again.",
+        )
+    })?;
+    let entry = AuditEntry::new(
+        &user.username,
+        &user.id,
+        audit::action::SIGN_IN,
+        "CLI session",
+        "Command line login",
+    );
+    if let Err(error) = audit::append_in(dir, &entry) {
+        crate::applog::info(&format!("Audit log write failed: {error}"));
+    }
+    let _ = writeln!(
+        out,
+        "Signed in as {} ({}).",
+        user.username,
+        user.role.label()
+    );
+    Ok(())
+}
+
+fn cli_logout(dir: &Path, out: &mut dyn Write) -> Result<(), Failure> {
+    let user = users::load_cli_session(dir).and_then(|id| {
+        UserStore::load_from(dir)
+            .ok()
+            .flatten()
+            .and_then(|store| store.find(&id).cloned())
+    });
+    users::clear_cli_session(dir);
+    if let Some(user) = user {
+        let entry = AuditEntry::new(
+            &user.username,
+            &user.id,
+            audit::action::SIGN_OUT,
+            "CLI session",
+            "Command line logout",
+        );
+        if let Err(error) = audit::append_in(dir, &entry) {
+            crate::applog::info(&format!("Audit log write failed: {error}"));
+        }
+    }
+    let _ = writeln!(out, "Signed out of the CLI.");
+    Ok(())
+}
+
+fn resolve_visible_server(app: &App, name: &str) -> Result<String, Failure> {
+    let id = resolve_server(&app.cfg, name)?;
+    if !app.can_view_server(&id) {
+        let server = app
+            .cfg
+            .find(&id)
+            .map(|server| server.name.clone())
+            .unwrap_or_else(|| name.to_string());
+        let hint = match app.current_user() {
+            Some(user) => format!(
+                "Signed in as {}. Ask the server owner for a share, or sign in as another user with crafthost login <user>.",
+                user.username
+            ),
+            None => "Ask the server owner for a share.".to_string(),
+        };
+        return Err(Failure::hint(
+            format!("{server} is not shared with this account."),
+            hint,
+        ));
+    }
+    Ok(id)
+}
+
+pub(crate) fn require_control(app: &App, id: &str) -> Result<(), Failure> {
+    if app.can_control_server(id) {
+        return Ok(());
+    }
+    let name = cfg_name(app, id)?;
+    if app.can_view_server(id) {
+        Err(Failure::hint(
+            format!("you only have view access to {name}."),
+            "Starting, stopping, restarting and backups need control access. Ask the server owner for control.",
+        ))
+    } else {
+        Err(Failure::hint(
+            format!("{name} is not shared with this account."),
+            "Ask the server owner for access.",
+        ))
+    }
 }
 
 fn same_server_name(left: &str, right: &str) -> bool {
@@ -606,12 +881,22 @@ fn print_list(app: &App, out: &mut dyn Write) -> Result<(), Failure> {
         );
         return Ok(());
     }
+    let visible: Vec<&ServerConfig> = app
+        .cfg
+        .servers
+        .iter()
+        .filter(|server| app.can_view_server(&server.id))
+        .collect();
+    if visible.is_empty() {
+        let _ = writeln!(out, "No servers are shared with this account.");
+        return Ok(());
+    }
     let _ = writeln!(
         out,
         "{:<24} {:<20} {:<10} {:<10} {:>5}",
         "NAME", "STATE", "VERSION", "SOFTWARE", "PORT"
     );
-    for server in &app.cfg.servers {
+    for server in visible {
         let state = app.status_of(&server.id);
         let port = Properties::load(&server.dir).port();
         let _ = writeln!(

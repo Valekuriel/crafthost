@@ -45,7 +45,9 @@ pub fn run(out: &mut dyn Write, _err: &mut dyn Write) -> Result<(), Failure> {
     }
     let mut terminal = Terminal::enter(out)?;
     restore_on_unwind(&mut terminal, out, |out| {
-        let app = App::with_config(&egui::Context::default(), AppConfig::load());
+        let mut app = App::with_config(&egui::Context::default(), AppConfig::load());
+        let data_dir = crate::model::data_dir();
+        cli::load_cli_identity(&mut app, &data_dir)?;
         let mut view = View {
             screen: Screen::Main,
             selected: 0,
@@ -426,6 +428,7 @@ impl DataLoader {
                 .cfg
                 .servers
                 .iter()
+                .filter(|server| app.can_view_server(&server.id))
                 .map(|server| (server.id.clone(), server.dir.clone()))
                 .collect();
             let _ = self.requests.send(LoadRequest {
@@ -676,6 +679,10 @@ fn apply_motd_key(app: &mut App, view: &mut View, id: &str, key: Key) -> (bool, 
                     return (false, true);
                 }
             };
+            if let Err(error) = cli::require_control(app, id) {
+                view.message = Some((error.message, true));
+                return (false, true);
+            }
             let Some(dir) = app.cfg.find(id).map(|server| server.dir.clone()) else {
                 view.message = Some(("This server is no longer configured.".to_string(), true));
                 return (false, true);
@@ -782,8 +789,16 @@ enum Key {
     Ignore,
 }
 
+fn visible_servers(app: &App) -> Vec<&crate::model::ServerConfig> {
+    app.cfg
+        .servers
+        .iter()
+        .filter(|server| app.can_view_server(&server.id))
+        .collect()
+}
+
 fn main_len(app: &App) -> usize {
-    app.cfg.servers.len()
+    visible_servers(app).len()
 }
 
 fn action_len(screen: &Screen) -> usize {
@@ -801,8 +816,10 @@ fn handle_enter(app: &mut App, view: &mut View) -> bool {
     let screen = view.screen.clone();
     match screen {
         Screen::Main => {
-            if let Some(server) = app.cfg.servers.get(view.selected) {
-                let id = server.id.clone();
+            if let Some(id) = visible_servers(app)
+                .get(view.selected)
+                .map(|server| server.id.clone())
+            {
                 view.screen = Screen::Server(id);
             } else {
                 match spawn_desktop() {
@@ -820,20 +837,30 @@ fn handle_enter(app: &mut App, view: &mut View) -> bool {
                 .unwrap_or_else(|| id.clone());
             match view.action {
                 0 => {
+                    app.action_error = None;
                     if app.live_status_of(&id).is_active() {
                         app.stop_server(&id);
-                        view.message = Some((format!("Stopping {name}..."), false));
+                        view.message = Some(match app.action_error.take() {
+                            Some(error) => (error, true),
+                            None => (format!("Stopping {name}..."), false),
+                        });
                     } else {
-                        app.action_error = None;
                         app.start_server_with_firewall(&id, false);
-                        view.message = Some((format!("Starting {name}..."), false));
+                        view.message = Some(match app.action_error.take() {
+                            Some(error) => (error, true),
+                            None => (format!("Starting {name}..."), false),
+                        });
                     }
                 }
                 1 => view.screen = Screen::Logs(id),
                 MOTD_ACTION => open_motd(app, view, &id),
                 3 => {
+                    app.action_error = None;
                     app.create_backup(&id);
-                    view.message = Some((format!("Backing up {name}..."), false));
+                    view.message = Some(match app.action_error.take() {
+                        Some(error) => (error, true),
+                        None => (format!("Backing up {name}..."), false),
+                    });
                 }
                 4 => view.screen = Screen::Backups(id),
                 5 => {
@@ -857,8 +884,12 @@ fn handle_enter(app: &mut App, view: &mut View) -> bool {
                     .find(&id)
                     .map(|server| server.name.clone())
                     .unwrap_or_else(|| id.clone());
+                app.action_error = None;
                 app.create_backup(&id);
-                view.message = Some((format!("Backing up {name}..."), false));
+                view.message = Some(match app.action_error.take() {
+                    Some(error) => (error, true),
+                    None => (format!("Backing up {name}..."), false),
+                });
             } else {
                 view.screen = Screen::Main;
             }
@@ -871,6 +902,10 @@ fn handle_enter(app: &mut App, view: &mut View) -> bool {
 /// Loads the current MOTD and turns it into the editor's one-line form. The
 /// draft is only written to server.properties when the user presses Enter.
 fn open_motd(app: &App, view: &mut View, id: &str) {
+    if let Err(error) = cli::require_control(app, id) {
+        view.message = Some((error.message, true));
+        return;
+    }
     let Some(server) = app.cfg.find(id) else {
         view.message = Some(("This server is no longer configured.".to_string(), true));
         return;
@@ -1143,12 +1178,17 @@ fn draw_main(app: &App, selected: usize, width: usize) -> Body {
     let c_text = colors.text;
     let mut body = Body::new(width);
     body.text(format!("{c_strong}Servers{RESET}"));
+    let servers = visible_servers(app);
     if app.cfg.servers.is_empty() {
         body.text(format!(
             "{c_muted}No servers yet. Create one with crafthost create.{RESET}"
         ));
+    } else if servers.is_empty() {
+        body.text(format!(
+            "{c_muted}No servers are shared with this account.{RESET}"
+        ));
     }
-    for (index, server) in app.cfg.servers.iter().enumerate() {
+    for (index, server) in servers.iter().enumerate() {
         let status = app.status_of(&server.id);
         let color = match status {
             Status::Running => c_accent,
@@ -1161,7 +1201,7 @@ fn draw_main(app: &App, selected: usize, width: usize) -> Body {
     }
     body.text("");
     body.row(
-        selected == app.cfg.servers.len(),
+        selected == visible_servers(app).len(),
         &format!("{c_text}{DESKTOP_ENTRY}{RESET}"),
     );
     body
