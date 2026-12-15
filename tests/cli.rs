@@ -119,9 +119,11 @@ fn cli_login_policy_keeps_sessions_separate_and_enforces_shares() {
 
     let mut config = AppConfig::default();
     let mut shared = server("Shared", &servers.0.join("shared"), 25570);
+    shared.id = "cli-test-shared".to_string();
     shared.owner = owner_id.clone();
     let shared_id = shared.id.clone();
     let mut private = server("Private", &servers.0.join("private"), 25571);
+    private.id = "cli-test-private".to_string();
     private.owner = owner_id;
     config.servers.push(shared);
     config.servers.push(private);
