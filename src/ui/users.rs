@@ -291,6 +291,33 @@ impl App {
             self.refresh_audit();
         }
         let entries = self.users_ui.audit_entries.clone();
+        let now = audit::unix_now();
+        let mut filter_user = self.users_ui.audit_user.clone();
+        let mut filter_action = self.users_ui.audit_action.clone();
+        let mut filter_range = self.users_ui.audit_range;
+        let mut filter_changed = false;
+        let users: Vec<String> = entries
+            .iter()
+            .map(|entry| entry.actor.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut actions: Vec<String> = entries
+            .iter()
+            .map(|entry| entry.action.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        actions.sort_by(|left, right| {
+            audit::action_label(left)
+                .cmp(audit::action_label(right))
+                .then_with(|| left.cmp(right))
+        });
+        let filtered =
+            audit::filter_entries(&entries, &filter_user, &filter_action, filter_range, now);
+        let filtering = !filter_user.is_empty()
+            || !filter_action.is_empty()
+            || filter_range != audit::TimeRange::All;
         let mut open = self.users_ui.audit_open;
         let mut refresh = false;
         let mut close = false;
@@ -304,11 +331,12 @@ impl App {
                 ui.set_width(850.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Who did what").size(14.0).strong());
-                    theme::chip(
-                        ui,
-                        &format!("{} entries", entries.len()),
-                        theme::muted(),
-                    );
+                    let count = if filtering {
+                        format!("{} of {} entries", filtered.len(), entries.len())
+                    } else {
+                        format!("{} entries", entries.len())
+                    };
+                    theme::chip(ui, &count, theme::muted());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if theme::ghost_button(ui, "Close").clicked() {
                             close = true;
@@ -320,11 +348,107 @@ impl App {
                 });
                 ui.label(
                     RichText::new(
-                        "Local log of server start and stop, config changes, file edits, user and role changes and sharing. Newest first. Up to 500 entries are shown.",
+                        "Local log of server start and stop, config changes, file edits, user and role changes and sharing. Newest first. Filters apply to the newest 500 entries; audit.jsonl keeps the full log.",
                     )
                     .size(10.5)
                     .color(theme::muted()),
                 );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let user_label =
+                        ui.label(RichText::new("User").size(10.5).color(theme::muted()));
+                    let mut chosen_user = filter_user.clone();
+                    let combo = theme::combo_box(
+                        ui,
+                        egui::ComboBox::from_id_salt("audit-filter-user")
+                            .selected_text(if filter_user.is_empty() {
+                                "All users".to_string()
+                            } else {
+                                filter_user.clone()
+                            })
+                            .width(130.0),
+                        |ui| {
+                            ui.selectable_value(&mut chosen_user, String::new(), "All users");
+                            for user in &users {
+                                ui.selectable_value(&mut chosen_user, user.clone(), user);
+                            }
+                        },
+                    )
+                    .response
+                    .labelled_by(user_label.id);
+                    combo.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "User")
+                    });
+                    if chosen_user != filter_user {
+                        filter_user = chosen_user;
+                        filter_changed = true;
+                    }
+                    let action_label =
+                        ui.label(RichText::new("Action").size(10.5).color(theme::muted()));
+                    let mut chosen_action = filter_action.clone();
+                    let combo = theme::combo_box(
+                        ui,
+                        egui::ComboBox::from_id_salt("audit-filter-action")
+                            .selected_text(if filter_action.is_empty() {
+                                "All actions".to_string()
+                            } else {
+                                audit::action_label(&filter_action).to_string()
+                            })
+                            .width(150.0),
+                        |ui| {
+                            ui.selectable_value(
+                                &mut chosen_action,
+                                String::new(),
+                                "All actions",
+                            );
+                            for action in &actions {
+                                ui.selectable_value(
+                                    &mut chosen_action,
+                                    action.clone(),
+                                    audit::action_label(action),
+                                );
+                            }
+                        },
+                    )
+                    .response
+                    .labelled_by(action_label.id);
+                    combo.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Action")
+                    });
+                    if chosen_action != filter_action {
+                        filter_action = chosen_action;
+                        filter_changed = true;
+                    }
+                    let range_label =
+                        ui.label(RichText::new("Time").size(10.5).color(theme::muted()));
+                    let mut chosen_range = filter_range;
+                    let combo = theme::combo_box(
+                        ui,
+                        egui::ComboBox::from_id_salt("audit-filter-range")
+                            .selected_text(filter_range.label())
+                            .width(120.0),
+                        |ui| {
+                            for range in audit::TimeRange::ALL {
+                                ui.selectable_value(&mut chosen_range, range, range.label());
+                            }
+                        },
+                    )
+                    .response
+                    .labelled_by(range_label.id);
+                    combo.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Time")
+                    });
+                    if chosen_range != filter_range {
+                        filter_range = chosen_range;
+                        filter_changed = true;
+                    }
+                    if filtering && theme::ghost_button(ui, "Clear filters").clicked() {
+                        filter_user.clear();
+                        filter_action.clear();
+                        filter_range = audit::TimeRange::All;
+                        filter_changed = true;
+                    }
+                });
                 ui.add_space(6.0);
                 let widths = [128.0_f32, 84.0, 100.0, 132.0, 280.0];
                 ui.horizontal(|ui| {
@@ -350,8 +474,14 @@ impl App {
                                         .size(12.0)
                                         .color(theme::muted()),
                                 );
+                            } else if filtered.is_empty() {
+                                ui.label(
+                                    RichText::new("No entries match these filters.")
+                                        .size(12.0)
+                                        .color(theme::muted()),
+                                );
                             }
-                            for entry in &entries {
+                            for entry in &filtered {
                                 let color = if entry.action == audit::action::SERVER_STOP
                                     || entry.action == audit::action::SERVER_KILL
                                     || entry.action == audit::action::USER_DELETE
@@ -409,6 +539,11 @@ impl App {
                     );
                 });
             });
+        if filter_changed {
+            self.users_ui.audit_user = filter_user;
+            self.users_ui.audit_action = filter_action;
+            self.users_ui.audit_range = filter_range;
+        }
         if !open || close {
             self.users_ui.audit_open = false;
         }

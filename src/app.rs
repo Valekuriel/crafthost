@@ -845,6 +845,9 @@ pub struct UsersUi {
     pub lock_error: Option<String>,
     pub audit_entries: Vec<AuditEntry>,
     pub audit_loaded: bool,
+    pub audit_user: String,
+    pub audit_action: String,
+    pub audit_range: audit::TimeRange,
 }
 
 /// Session state for the updater. Persisted user intent (skip/last success)

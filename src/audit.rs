@@ -1,5 +1,8 @@
 //! Append-only audit log for actions that change a server, a user or access.
 //!
+//! The UI loads the newest 500 entries, and the file keeps the full history for
+//! filters by user, action type and time range.
+//!
 //! Each line is one JSON object. The log is local to this computer and is read
 //! by the Audit log window. A broken line is skipped when reading, so one
 //! interrupted write cannot hide the rest of the history.
@@ -14,6 +17,69 @@ use serde::{Deserialize, Serialize};
 pub const FILE_NAME: &str = "audit.jsonl";
 /// The UI shows at most this many newest entries. The file keeps the full log.
 pub const VIEW_LIMIT: usize = 500;
+
+/// Time window selected in the audit filter bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TimeRange {
+    #[default]
+    All,
+    LastHour,
+    Last24Hours,
+    Last7Days,
+    Last30Days,
+}
+
+impl TimeRange {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::LastHour,
+        Self::Last24Hours,
+        Self::Last7Days,
+        Self::Last30Days,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All time",
+            Self::LastHour => "Last hour",
+            Self::Last24Hours => "Last 24 hours",
+            Self::Last7Days => "Last 7 days",
+            Self::Last30Days => "Last 30 days",
+        }
+    }
+
+    /// Window length in seconds, or `None` for all time.
+    pub fn seconds(self) -> Option<i64> {
+        match self {
+            Self::All => None,
+            Self::LastHour => Some(60 * 60),
+            Self::Last24Hours => Some(24 * 60 * 60),
+            Self::Last7Days => Some(7 * 24 * 60 * 60),
+            Self::Last30Days => Some(30 * 24 * 60 * 60),
+        }
+    }
+}
+
+/// Applies the audit window filters. Empty `user` and `action` mean all; the
+/// input order (newest first) is kept.
+pub fn filter_entries(
+    entries: &[AuditEntry],
+    user: &str,
+    action: &str,
+    range: TimeRange,
+    now: i64,
+) -> Vec<AuditEntry> {
+    let user = user.trim();
+    let action = action.trim();
+    let cutoff = range.seconds().map(|seconds| now.saturating_sub(seconds));
+    entries
+        .iter()
+        .filter(|entry| user.is_empty() || entry.actor.eq_ignore_ascii_case(user))
+        .filter(|entry| action.is_empty() || entry.action == action)
+        .filter(|entry| cutoff.is_none_or(|cutoff| entry.at >= cutoff))
+        .cloned()
+        .collect()
+}
 
 pub mod action {
     pub const SERVER_START: &str = "server_start";
@@ -248,5 +314,56 @@ mod tests {
             assert_ne!(action_label(value), value, "{value} needs a label");
         }
         assert_eq!(action_label("custom_event"), "custom_event");
+    }
+
+    #[test]
+    fn filters_by_user_action_and_time_range_keep_newest_first() {
+        let now = 1_700_000_000;
+        let mut newest = AuditEntry::new("alice", "u1", action::SERVER_START, "Alpha", "Start");
+        newest.at = now - 30;
+        let mut other_action =
+            AuditEntry::new("alice", "u1", action::CONFIG_CHANGE, "Alpha", "Port");
+        other_action.at = now - 120;
+        let mut bob = AuditEntry::new("bob", "u2", action::SERVER_START, "Beta", "Start");
+        bob.at = now - 3600;
+        let mut old = AuditEntry::new("alice", "u1", action::SERVER_START, "Alpha", "Old");
+        old.at = now - 8 * 24 * 3600;
+        let entries = vec![
+            newest.clone(),
+            other_action.clone(),
+            bob.clone(),
+            old.clone(),
+        ];
+
+        assert_eq!(
+            filter_entries(&entries, "", "", TimeRange::All, now),
+            entries
+        );
+        assert_eq!(
+            filter_entries(&entries, "alice", "", TimeRange::All, now),
+            vec![newest.clone(), other_action.clone(), old.clone()]
+        );
+        assert_eq!(
+            filter_entries(&entries, "", action::SERVER_START, TimeRange::All, now),
+            vec![newest.clone(), bob.clone(), old.clone()]
+        );
+        assert_eq!(
+            filter_entries(
+                &entries,
+                "alice",
+                action::SERVER_START,
+                TimeRange::LastHour,
+                now
+            ),
+            vec![newest.clone()]
+        );
+        assert_eq!(
+            filter_entries(&entries, "", "", TimeRange::Last24Hours, now),
+            vec![newest.clone(), other_action.clone(), bob.clone()]
+        );
+        assert_eq!(
+            filter_entries(&entries, "", "", TimeRange::Last7Days, now),
+            vec![newest, other_action, bob]
+        );
     }
 }

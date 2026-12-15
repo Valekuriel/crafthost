@@ -22794,3 +22794,80 @@ fn locked_session_hides_server_ui_and_unlocks_with_password() {
     assert!(harness.query_by_label("Crafthost is locked").is_none());
     harness.get_by_label("Dashboard");
 }
+
+#[test]
+fn audit_log_filters_by_user_action_and_time_range() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = app_with_identity(&ctx, Vec::new());
+    app.log_audit_as(
+        "alice",
+        "alice-id",
+        audit::action::FILE_EDIT,
+        "Alpha",
+        "Alice file edit",
+    );
+    app.log_audit_as(
+        "bob",
+        "bob-id",
+        audit::action::SERVER_START,
+        "Alpha",
+        "Bob server start",
+    );
+    app.log_audit_as(
+        "alice",
+        "alice-id",
+        audit::action::SERVER_STOP,
+        "Alpha",
+        "Alice old stop",
+    );
+    app.open_audit();
+    let old_at = audit::unix_now() - 2 * 60 * 60;
+    if let Some(entry) = app
+        .users_ui
+        .audit_entries
+        .iter_mut()
+        .find(|entry| entry.detail == "Alice old stop")
+    {
+        entry.at = old_at;
+    }
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_role_and_label(egui::accesskit::Role::ComboBox, "User");
+    harness.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Action");
+    harness.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Time");
+    assert!(harness.query_by_label("Alice file edit").is_some());
+    assert!(harness.query_by_label("Bob server start").is_some());
+
+    harness.state_mut().users_ui.audit_user = "alice".to_string();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Alice file edit").is_some());
+    assert!(harness.query_by_label("Alice old stop").is_some());
+    assert!(harness.query_by_label("Bob server start").is_none());
+
+    harness.state_mut().users_ui.audit_action = audit::action::SERVER_STOP.to_string();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Alice old stop").is_some());
+    assert!(harness.query_by_label("Alice file edit").is_none());
+
+    harness.state_mut().users_ui.audit_action.clear();
+    harness.state_mut().users_ui.audit_range = audit::TimeRange::LastHour;
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Alice file edit").is_some());
+    assert!(
+        harness.query_by_label("Alice old stop").is_none(),
+        "the time filter hides entries older than one hour"
+    );
+
+    harness.state_mut().users_ui.audit_user = "bob".to_string();
+    harness.state_mut().users_ui.audit_action = audit::action::FILE_EDIT.to_string();
+    harness.run_steps(2);
+    harness.get_by_label("No entries match these filters.");
+    harness.get_by_label("Clear filters").click();
+    harness.run_steps(2);
+    assert!(harness.state().users_ui.audit_user.is_empty());
+    assert!(harness.state().users_ui.audit_action.is_empty());
+    assert_eq!(harness.state().users_ui.audit_range, audit::TimeRange::All);
+    assert!(harness.query_by_label("Bob server start").is_some());
+}
