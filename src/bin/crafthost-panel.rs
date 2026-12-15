@@ -1,0 +1,87 @@
+//! Headless Crafthost web panel.
+//!
+//! This binary only listens after the owner starts it explicitly. It binds
+//! `127.0.0.1` on the chosen port and serves the web panel over HTTPS with the
+//! panel's self-signed certificate. The desktop app never starts it.
+
+use std::path::PathBuf;
+
+use crafthost::panel_web::{start_panel, validate_port, DEFAULT_PORT};
+
+const HELP: &str = "\
+Crafthost panel - local HTTPS web panel
+
+Usage:
+  crafthost-panel [options]
+
+Options:
+  --port <port>       Listen on 127.0.0.1:<port> (default: 8443)
+  --data-dir <dir>    Use a Crafthost data folder instead of the default
+  --help, -h          Show this help
+  --version, -V       Show the Crafthost version
+
+The panel listens on loopback only and serves HTTPS with a self-signed
+certificate kept in the data folder. Start it on purpose; it never runs at
+app launch or sign-in.
+";
+
+fn main() {
+    let mut port = DEFAULT_PORT;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut args = std::env::args().skip(1);
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                print!("{HELP}");
+                return;
+            }
+            "--version" | "-V" => {
+                println!("Crafthost panel {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--port" => {
+                let Some(value) = args.next() else {
+                    eprintln!("Missing value for --port.\n\n{HELP}");
+                    std::process::exit(2);
+                };
+                let parsed = match value.parse::<u16>() {
+                    Ok(port) if validate_port(port).is_ok() => port,
+                    _ => {
+                        eprintln!("Invalid port: {value}. Use a number from 1 to 65535.");
+                        std::process::exit(2);
+                    }
+                };
+                port = parsed;
+            }
+            "--data-dir" => {
+                let Some(value) = args.next() else {
+                    eprintln!("Missing value for --data-dir.\n\n{HELP}");
+                    std::process::exit(2);
+                };
+                data_dir = Some(PathBuf::from(value));
+            }
+            other => {
+                eprintln!("Unknown option: {other}\n\n{HELP}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let dir = data_dir.unwrap_or_else(crafthost::model::data_dir);
+    match start_panel(dir, port) {
+        Ok(server) => {
+            println!(
+                "Crafthost panel {} is listening on {} (loopback only).",
+                env!("CARGO_PKG_VERSION"),
+                server.url()
+            );
+            println!("Press Ctrl+C to stop.");
+            server.wait_forever();
+        }
+        Err(error) => {
+            eprintln!("Crafthost panel could not start: {error}");
+            std::process::exit(1);
+        }
+    }
+}

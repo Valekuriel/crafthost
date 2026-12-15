@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Crafthost Panel</title>
+  <link rel="stylesheet" href="/assets/panel.css">
+  <script src="/assets/panel.js" defer></script>
+</head>
+<body>
+  <main id="login-view" class="login-wrap">
+    <form id="login-form" class="login-card" autocomplete="on">
+      <div class="brand-row">
+        <span class="brand-mark" aria-hidden="true">C</span>
+        <div>
+          <h1>Crafthost Panel</h1>
+          <p class="muted">Sign in to manage your Minecraft servers.</p>
+        </div>
+      </div>
+      <label for="login-user">User name</label>
+      <input id="login-user" name="username" type="text" autocomplete="username" maxlength="128" required>
+      <label for="login-password">Password</label>
+      <input id="login-password" name="password" type="password" autocomplete="current-password" maxlength="1024" required>
+      <button id="login-submit" class="btn primary wide" type="submit">Sign in</button>
+      <p id="login-error" class="error" role="alert" hidden></p>
+      <p class="muted small login-note">The panel listens on 127.0.0.1 only. It uses the accounts from the Crafthost panel store.</p>
+    </form>
+  </main>
+
+  <div id="app-view" class="app" hidden>
+    <header class="topbar">
+      <div class="brand-row">
+        <span class="brand-mark" aria-hidden="true">C</span>
+        <div>
+          <h1>Crafthost Panel</h1>
+          <p class="muted small">Local HTTPS panel</p>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <span id="who" class="muted small"></span>
+        <button id="logout-button" class="btn" type="button">Sign out</button>
+      </div>
+    </header>
+
+    <div class="layout">
+      <aside class="sidebar">
+        <div class="sidebar-head">
+          <h2 class="section-title">Servers</h2>
+          <button id="refresh-servers" class="btn small" type="button">Refresh</button>
+        </div>
+        <table class="dense server-table">
+          <thead>
+            <tr><th>Name</th><th>Status</th><th>Software</th><th>Access</th></tr>
+          </thead>
+          <tbody id="server-rows"></tbody>
+        </table>
+        <p id="server-empty" class="muted small" hidden>No servers are available to this account.</p>
+      </aside>
+
+      <main class="content">
+        <section id="no-server" class="empty muted">Select a server to open its console, files and backups.</section>
+        <section id="server-view" hidden>
+          <div class="server-head">
+            <div>
+              <h2 id="server-title"></h2>
+              <p id="server-meta" class="muted small"></p>
+            </div>
+            <div id="server-actions" class="actions"></div>
+          </div>
+
+          <nav class="tabs" aria-label="Server sections">
+            <button class="tab" data-tab="console" type="button">Console</button>
+            <button class="tab" data-tab="files" type="button">Files</button>
+            <button class="tab" data-tab="backups" type="button">Backups</button>
+          </nav>
+
+          <p id="notice" class="notice" role="status" hidden></p>
+
+          <section id="console-panel" class="panel">
+            <div id="console" class="console" aria-live="polite"></div>
+          </section>
+
+          <section id="files-panel" class="panel" hidden>
+            <div class="toolbar">
+              <button id="files-up" class="btn small" type="button">Up</button>
+              <span id="files-path" class="path"></span>
+              <button id="files-refresh" class="btn small" type="button">Refresh</button>
+            </div>
+            <table class="dense">
+              <thead><tr><th>Name</th><th>Size</th><th>Modified</th></tr></thead>
+              <tbody id="file-rows"></tbody>
+            </table>
+            <p id="files-empty" class="muted small" hidden>This folder is empty.</p>
+            <div id="editor-wrap" class="editor-wrap" hidden>
+              <div class="toolbar">
+                <strong id="editor-path" class="path"></strong>
+                <button id="editor-close" class="btn small" type="button">Close file</button>
+                <button id="editor-save" class="btn small primary" type="button">Save file</button>
+              </div>
+              <textarea id="editor-text" spellcheck="false" aria-label="File text"></textarea>
+              <p id="editor-hint" class="muted small"></p>
+            </div>
+          </section>
+
+          <section id="backups-panel" class="panel" hidden>
+            <div class="toolbar">
+              <button id="backup-create" class="btn small primary" type="button">Create backup</button>
+              <button id="backup-refresh" class="btn small" type="button">Refresh</button>
+            </div>
+            <table class="dense">
+              <thead><tr><th>Backup</th><th>Created</th><th>Size</th><th>Reason</th><th></th></tr></thead>
+              <tbody id="backup-rows"></tbody>
+            </table>
+            <p id="backups-empty" class="muted small" hidden>No backups yet.</p>
+          </section>
+        </section>
+      </main>
+    </div>
+  </div>
+</body>
+</html>

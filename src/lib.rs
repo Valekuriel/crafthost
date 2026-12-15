@@ -31,6 +31,8 @@ pub mod node;
 pub mod pack_host;
 pub mod packs;
 pub mod panel;
+pub mod panel_service;
+pub mod panel_web;
 pub mod platform;
 pub mod player_skin;
 pub mod playit;

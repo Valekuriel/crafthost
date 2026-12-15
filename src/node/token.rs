@@ -31,6 +31,13 @@ impl NodeToken {
         Self::load_or_create_named(dir, NODE_TOKEN_FILE)
     }
 
+    /// Loads or creates the private bearer token the panel sends to enrolled
+    /// nodes (`panel_token`). The headless panel binary uses the same token as
+    /// the desktop app so node enrollment works on both sides.
+    pub fn load_or_create_panel(dir: &Path) -> Result<Self, String> {
+        Self::load_or_create_named(dir, PANEL_TOKEN_FILE)
+    }
+
     /// Loads or creates one named private token in the app data folder.
     pub(crate) fn load_or_create_named(dir: &Path, file_name: &str) -> Result<Self, String> {
         let path = dir.join(file_name);
@@ -70,7 +77,7 @@ impl NodeToken {
         Self(value.to_string())
     }
 
-    pub(crate) fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         &self.0
     }
 

@@ -1,0 +1,1276 @@
+//! HTTPS web panel handler, sessions and loopback-only listener.
+//!
+//! The handler works on plain [`HttpRequest`] and [`HttpResponse`] values, so
+//! every route, session, CSRF and size-limit test runs in memory without a
+//! socket or a real TLS connection. Only [`start_panel`] binds `127.0.0.1`,
+//! and it is called by the separate `crafthost-panel` binary after an explicit
+//! owner start.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::audit::{self, AuditEntry};
+use crate::node::enroll::TlsNodeTransport;
+use crate::node::token::{generate, hash_matches, hash_token};
+use crate::node::{LocalNode, Node, NodeHealth, NodeToken, RemoteNode, TlsIdentity};
+use crate::panel::{self, PanelData, WebSession};
+use crate::panel_service::{FsPanelStore, PanelError, PanelService, PanelStore, ServerNodes};
+
+pub const DEFAULT_PORT: u16 = 8443;
+pub const SESSION_COOKIE: &str = "crafthost_panel_session";
+pub const SESSION_TTL_SECS: i64 = 12 * 60 * 60;
+pub const MAX_SESSIONS_PER_USER: usize = 16;
+pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_LOGIN_BODY_BYTES: usize = 16 * 1024;
+pub const MAX_HEADER_BYTES: usize = 16 * 1024;
+pub const MAX_TARGET_BYTES: usize = 4096;
+pub const LOGIN_MAX_FAILURES: u32 = 5;
+pub const LOGIN_WINDOW_SECS: i64 = 300;
+const MAX_HEADERS: usize = 100;
+const MAX_CONNECTIONS: usize = 64;
+const ACCEPT_PAUSE: Duration = Duration::from_millis(25);
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+
+const INDEX_HTML: &str = include_str!("panel_assets/index.html");
+const PANEL_CSS: &str = include_str!("panel_assets/panel.css");
+const PANEL_JS: &str = include_str!("panel_assets/panel.js");
+
+// ------------------------------------------------------------------ requests
+
+/// One HTTP request independent of any socket. Tests build these directly and
+/// pass them to [`PanelWeb::handle_at`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub remote_ip: Option<IpAddr>,
+}
+
+impl HttpRequest {
+    /// Builds a request from a method and an origin-form target such as
+    /// `/api/servers?x=1`. The target is split into `path` and `query` only;
+    /// percent-decoding happens in the route handlers.
+    pub fn new(method: &str, target: &str) -> Self {
+        let (path, query) = match target.split_once('?') {
+            Some((path, query)) => (path.to_string(), query.to_string()),
+            None => (target.to_string(), String::new()),
+        };
+        Self {
+            method: method.to_ascii_uppercase(),
+            path,
+            query,
+            headers: Vec::new(),
+            body: Vec::new(),
+            remote_ip: None,
+        }
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    pub fn with_body(mut self, body: impl Into<Vec<u8>>) -> Self {
+        self.body = body.into();
+        self
+    }
+
+    pub fn with_json(mut self, value: &Value) -> Self {
+        self.body = serde_json::to_vec(value).unwrap_or_default();
+        self.headers
+            .push(("content-type".to_string(), "application/json".to_string()));
+        self
+    }
+
+    pub fn with_remote_ip(mut self, ip: IpAddr) -> Self {
+        self.remote_ip = Some(ip);
+        self
+    }
+}
+
+/// One HTTP response. Security headers are added by [`PanelWeb::handle_at`]
+/// and by the HTTP parser's error replies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub content_type: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn json<T: serde::Serialize>(status: u16, value: &T) -> Self {
+        let body = serde_json::to_vec(value)
+            .unwrap_or_else(|_| br#"{"error":"Internal server error."}"#.to_vec());
+        Self {
+            status,
+            content_type: "application/json; charset=utf-8".to_string(),
+            headers: Vec::new(),
+            body,
+        }
+    }
+
+    pub fn error(status: u16, message: impl Into<String>) -> Self {
+        let message: String = message.into();
+        Self::json(status, &json!({ "error": message }))
+    }
+
+    pub fn text(status: u16, content_type: &str, text: &str) -> Self {
+        Self {
+            status,
+            content_type: content_type.to_string(),
+            headers: Vec::new(),
+            body: text.as_bytes().to_vec(),
+        }
+    }
+
+    pub fn with_header(mut self, name: &str, value: impl Into<String>) -> Self {
+        self.headers.push((name.to_string(), value.into()));
+        self
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    pub fn body_text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    pub fn json_value(&self) -> Option<Value> {
+        serde_json::from_slice(&self.body).ok()
+    }
+}
+
+fn with_security_headers(mut response: HttpResponse) -> HttpResponse {
+    let defaults = [
+        ("Cache-Control", "no-store"),
+        ("X-Content-Type-Options", "nosniff"),
+        ("X-Frame-Options", "DENY"),
+        ("Referrer-Policy", "no-referrer"),
+        ("Content-Security-Policy", CSP),
+    ];
+    for (name, value) in defaults {
+        if response.header(name).is_none() {
+            response.headers.push((name.to_string(), value.to_string()));
+        }
+    }
+    response
+}
+
+fn method_not_allowed(allow: &str) -> HttpResponse {
+    HttpResponse::error(405, "Method not allowed.").with_header("Allow", allow)
+}
+
+// ------------------------------------------------------------- auth limiter
+
+#[derive(Clone, Copy, Debug, Default)]
+struct LoginWindow {
+    failures: u32,
+    started_at: i64,
+    blocked_until: i64,
+}
+
+#[derive(Default)]
+struct AuthLimiter {
+    windows: HashMap<String, LoginWindow>,
+}
+
+impl AuthLimiter {
+    fn retry_after(&mut self, key: &str, now: i64) -> Option<u64> {
+        self.cleanup(now);
+        let window = self.windows.get(key)?;
+        if window.blocked_until > now {
+            return Some((window.blocked_until - now).max(1) as u64);
+        }
+        if window.blocked_until > 0 && window.blocked_until <= now {
+            self.windows.remove(key);
+            return None;
+        }
+        if now.saturating_sub(window.started_at) >= LOGIN_WINDOW_SECS {
+            self.windows.remove(key);
+            return None;
+        }
+        None
+    }
+
+    fn record_failure(&mut self, key: &str, now: i64) {
+        self.cleanup(now);
+        let window = self.windows.entry(key.to_string()).or_insert(LoginWindow {
+            failures: 0,
+            started_at: now,
+            blocked_until: 0,
+        });
+        if now.saturating_sub(window.started_at) >= LOGIN_WINDOW_SECS {
+            *window = LoginWindow {
+                failures: 0,
+                started_at: now,
+                blocked_until: 0,
+            };
+        }
+        window.failures = window.failures.saturating_add(1);
+        if window.failures >= LOGIN_MAX_FAILURES {
+            window.blocked_until = now.saturating_add(LOGIN_WINDOW_SECS);
+        }
+    }
+
+    fn clear(&mut self, key: &str) {
+        self.windows.remove(key);
+    }
+
+    fn cleanup(&mut self, now: i64) {
+        if self.windows.len() < 512 {
+            return;
+        }
+        self.windows.retain(|_, window| {
+            window.blocked_until > now || now.saturating_sub(window.started_at) < LOGIN_WINDOW_SECS
+        });
+    }
+}
+
+// --------------------------------------------------------------- web state
+
+/// Web panel state: the shared panel store, the permission-checked service and
+/// the in-memory sign-in limiter. It holds no desktop UI objects.
+pub struct PanelWeb {
+    store: Arc<dyn PanelStore>,
+    service: PanelService,
+    limiter: Mutex<AuthLimiter>,
+    session_ttl_secs: i64,
+}
+
+impl PanelWeb {
+    pub fn new(store: Arc<dyn PanelStore>, nodes: Arc<dyn ServerNodes>) -> Self {
+        let service = PanelService::new(Arc::clone(&store), nodes);
+        Self {
+            store,
+            service,
+            limiter: Mutex::new(AuthLimiter::default()),
+            session_ttl_secs: SESSION_TTL_SECS,
+        }
+    }
+
+    pub fn store(&self) -> Arc<dyn PanelStore> {
+        Arc::clone(&self.store)
+    }
+
+    pub fn service(&self) -> &PanelService {
+        &self.service
+    }
+
+    fn check_login_limit(&self, key: &str, now: i64) -> Option<u64> {
+        self.limiter
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retry_after(key, now)
+    }
+
+    fn record_login_failure(&self, key: &str, now: i64) {
+        self.limiter
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .record_failure(key, now);
+    }
+
+    fn clear_login_failures(&self, key: &str) {
+        self.limiter
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear(key);
+    }
+
+    /// Handles one request using the current wall clock.
+    pub fn handle(&self, request: &HttpRequest) -> HttpResponse {
+        self.handle_at(request, crate::schedule::unix_now())
+    }
+
+    /// Handles one request with an explicit Unix time. Session expiry and the
+    /// sign-in rate-limit window are testable without sleeping.
+    pub fn handle_at(&self, request: &HttpRequest, now: i64) -> HttpResponse {
+        let response = self.route(request, now);
+        with_security_headers(response)
+    }
+
+    fn route(&self, request: &HttpRequest, now: i64) -> HttpResponse {
+        if request.body.len() > MAX_BODY_BYTES {
+            return HttpResponse::error(413, "The request body is too large.");
+        }
+        let path = request.path.as_str();
+        let method = request.method.as_str();
+        if path == "/" || path == "/index.html" {
+            if method != "GET" {
+                return method_not_allowed("GET");
+            }
+            return HttpResponse::text(200, "text/html; charset=utf-8", INDEX_HTML);
+        }
+        if path == "/assets/panel.css" {
+            if method != "GET" {
+                return method_not_allowed("GET");
+            }
+            return HttpResponse::text(200, "text/css; charset=utf-8", PANEL_CSS);
+        }
+        if path == "/assets/panel.js" {
+            if method != "GET" {
+                return method_not_allowed("GET");
+            }
+            return HttpResponse::text(200, "text/javascript; charset=utf-8", PANEL_JS);
+        }
+        if path == "/favicon.ico" {
+            if method != "GET" {
+                return method_not_allowed("GET");
+            }
+            return HttpResponse {
+                status: 204,
+                content_type: "image/x-icon".to_string(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+        }
+        if path == "/api" || path.starts_with("/api/") {
+            return self
+                .route_api(request, now)
+                .unwrap_or_else(|error| HttpResponse::error(error.status(), error.message()));
+        }
+        HttpResponse::error(404, "Not found.")
+    }
+
+    fn route_api(&self, request: &HttpRequest, now: i64) -> Result<HttpResponse, PanelError> {
+        let method = request.method.as_str();
+        match request.path.as_str() {
+            "/api/login" => {
+                if method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                return Ok(self.login(request, now));
+            }
+            "/api/session" => {
+                if method != "GET" {
+                    return Ok(method_not_allowed("GET"));
+                }
+                return Ok(self.session_info(request, now));
+            }
+            "/api/logout" => {
+                if method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                return Ok(self.logout(request, now));
+            }
+            _ => {}
+        }
+        if method != "GET" && method != "POST" {
+            return Ok(method_not_allowed("GET, POST"));
+        }
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let Some((session, user)) = self.authenticated(request, &data, now) else {
+            let mut response = HttpResponse::error(401, "Sign in to continue.");
+            if cookie_value(request, SESSION_COOKIE).is_some() {
+                response = response.with_header("Set-Cookie", clear_cookie());
+            }
+            return Ok(response);
+        };
+        if method == "POST" && !csrf_matches(&session, request) {
+            return Ok(HttpResponse::error(403, "Invalid CSRF token."));
+        }
+        if request.path == "/api/servers" {
+            if method != "GET" {
+                return Ok(method_not_allowed("GET"));
+            }
+            let servers = self
+                .service
+                .list_servers(&user.id)
+                .map_err(|error| PanelError::Internal(error.message().to_string()))?;
+            return Ok(HttpResponse::json(200, &json!({ "servers": servers })));
+        }
+        let Some(rest) = request.path.strip_prefix("/api/servers/") else {
+            return Ok(HttpResponse::error(404, "Not found."));
+        };
+        let mut segments = Vec::new();
+        for raw in rest.split('/') {
+            if raw.is_empty() {
+                return Ok(HttpResponse::error(404, "Not found."));
+            }
+            segments.push(percent_decode(raw, false)?);
+        }
+        let Some(id) = segments.first().map(String::as_str) else {
+            return Ok(HttpResponse::error(404, "Not found."));
+        };
+        let action = segments.get(1).map(String::as_str);
+        let sub = segments.get(2).map(String::as_str);
+        let extra = segments.len() > 3;
+        if extra {
+            return Ok(HttpResponse::error(404, "Not found."));
+        }
+        let server_id = id.to_string();
+        let response = match (method, action, sub) {
+            ("GET", Some("console"), None) => {
+                let after = match query_param(&request.query, "after")? {
+                    Some(value) if !value.is_empty() => value.parse::<u64>().map_err(|_| {
+                        PanelError::BadRequest("The console cursor is not valid.".to_string())
+                    })?,
+                    _ => 0,
+                };
+                let view = self.service.console(&user.id, &server_id, after)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("start"), None) => {
+                let view = self.service.start_server(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("stop"), None) => {
+                let view = self.service.stop_server(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
+            ("GET", Some("files"), None) => {
+                let path = query_param(&request.query, "path")?.unwrap_or_default();
+                let entries = self.service.list_files(&user.id, &server_id, &path)?;
+                HttpResponse::json(200, &json!({ "path": path, "entries": entries }))
+            }
+            ("GET", Some("file"), None) => {
+                let path = query_param(&request.query, "path")?.unwrap_or_default();
+                let file = self.service.read_file(&user.id, &server_id, &path)?;
+                HttpResponse::json(200, &file)
+            }
+            ("POST", Some("file"), None) => {
+                let body: WriteFileBody = parse_json_body(request)?;
+                let expected = match body.expected {
+                    Some(expected) => expected,
+                    None => {
+                        self.service
+                            .read_file(&user.id, &server_id, &body.path)?
+                            .text
+                    }
+                };
+                let file = self
+                    .service
+                    .write_file(&user.id, &server_id, &body.path, &expected, &body.text)?;
+                HttpResponse::json(200, &file)
+            }
+            ("GET", Some("backups"), None) => {
+                let backups = self.service.list_backups(&user.id, &server_id)?;
+                HttpResponse::json(200, &json!({ "backups": backups }))
+            }
+            ("POST", Some("backups"), None) | ("POST", Some("backups"), Some("create")) => {
+                if !request.body.is_empty() {
+                    let _: Value = parse_json_body(request)?;
+                }
+                let backup = self.service.create_backup(&user.id, &server_id)?;
+                HttpResponse::json(200, &backup)
+            }
+            ("POST", Some("backups"), Some("delete")) => {
+                let body: DeleteBackupBody = parse_json_body(request)?;
+                self.service
+                    .delete_backup(&user.id, &server_id, &body.name)?;
+                HttpResponse::json(200, &json!({ "ok": true }))
+            }
+            ("GET", Some("start"), None) => method_not_allowed("POST"),
+            ("GET", Some("stop"), None) => method_not_allowed("POST"),
+            ("GET", Some("backups"), Some("delete")) => method_not_allowed("POST"),
+            ("GET", Some("backups"), Some("create")) => method_not_allowed("POST"),
+            ("POST", Some("console"), None)
+            | ("POST", Some("files"), None)
+            | ("GET", Some("file"), Some(_)) => method_not_allowed("GET"),
+            _ => HttpResponse::error(404, "Not found."),
+        };
+        Ok(response)
+    }
+
+    fn authenticated(
+        &self,
+        request: &HttpRequest,
+        data: &PanelData,
+        now: i64,
+    ) -> Option<(WebSession, crate::users::UserAccount)> {
+        let raw = cookie_value(request, SESSION_COOKIE)?;
+        let session = data
+            .web_sessions
+            .iter()
+            .find(|session| session.expires_at > now && hash_matches(&session.token_hash, &raw))?
+            .clone();
+        let user = data
+            .users
+            .iter()
+            .find(|user| user.id == session.user_id)?
+            .clone();
+        Some((session, user))
+    }
+
+    fn login(&self, request: &HttpRequest, now: i64) -> HttpResponse {
+        if request.body.len() > MAX_LOGIN_BODY_BYTES {
+            return HttpResponse::error(413, "The request body is too large.");
+        }
+        let body: LoginBody = match parse_json_body(request) {
+            Ok(body) => body,
+            Err(error) => return HttpResponse::error(error.status(), error.message()),
+        };
+        let username = body.username.trim();
+        let key = format!(
+            "{}|{}",
+            request
+                .remote_ip
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "loopback".to_string()),
+            username.to_ascii_lowercase()
+        );
+        if let Some(retry) = self.check_login_limit(&key, now) {
+            return HttpResponse::error(429, "Too many sign-in attempts. Try again later.")
+                .with_header("Retry-After", retry.to_string());
+        }
+        if username.is_empty() || username.len() > 128 || body.password.len() > 1024 {
+            self.record_login_failure(&key, now);
+            return HttpResponse::error(401, "Invalid user name or password.");
+        }
+        let data = match self.store.load() {
+            Ok(data) => data,
+            Err(error) => return HttpResponse::error(500, error),
+        };
+        let Some(user) = data
+            .users
+            .iter()
+            .find(|user| user.username.eq_ignore_ascii_case(username))
+        else {
+            self.record_login_failure(&key, now);
+            return HttpResponse::error(401, "Invalid user name or password.");
+        };
+        if !user.has_password() {
+            self.record_login_failure(&key, now);
+            return HttpResponse::error(
+                401,
+                "This account has no password yet. Set one in Crafthost first.",
+            );
+        }
+        if !crate::users::verify_password(&user.password_hash, &body.password) {
+            self.record_login_failure(&key, now);
+            return HttpResponse::error(401, "Invalid user name or password.");
+        }
+
+        let raw_token = generate();
+        let csrf_token = generate();
+        let token_hash = hash_token(&raw_token);
+        let expires_at = now.saturating_add(self.session_ttl_secs);
+        let user_id = user.id.clone();
+        let csrf_for_session = csrf_token.clone();
+        let update = self.store.update(&mut |data| {
+            let Some(current) = data.users.iter().find(|user| user.id == user_id) else {
+                return Err("That account no longer exists.".to_string());
+            };
+            data.web_sessions.retain(|session| session.expires_at > now);
+            let mut for_user: Vec<(String, i64)> = data
+                .web_sessions
+                .iter()
+                .filter(|session| session.user_id == user_id)
+                .map(|session| (session.token_hash.clone(), session.created_at))
+                .collect();
+            while for_user.len() >= MAX_SESSIONS_PER_USER {
+                let Some((oldest, _)) = for_user
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (_, created))| *created)
+                    .map(|(_, item)| item.clone())
+                else {
+                    break;
+                };
+                data.web_sessions
+                    .retain(|session| session.token_hash != oldest);
+                for_user.retain(|(hash, _)| hash != &oldest);
+            }
+            data.web_sessions.push(WebSession {
+                token_hash: token_hash.clone(),
+                csrf_token: csrf_for_session.clone(),
+                user_id: user_id.clone(),
+                created_at: now,
+                expires_at,
+            });
+            data.audit.push(AuditEntry::new(
+                current.username.clone(),
+                current.id.clone(),
+                audit::action::SIGN_IN,
+                current.username.clone(),
+                "Web panel sign-in",
+            ));
+            Ok(())
+        });
+        if let Err(error) = update {
+            return HttpResponse::error(500, error);
+        }
+        self.clear_login_failures(&key);
+        HttpResponse::json(
+            200,
+            &json!({
+                "ok": true,
+                "user": user_json(user),
+                "csrf_token": csrf_token,
+                "expires_at": expires_at,
+            }),
+        )
+        .with_header(
+            "Set-Cookie",
+            session_cookie(&raw_token, self.session_ttl_secs),
+        )
+    }
+
+    fn session_info(&self, request: &HttpRequest, now: i64) -> HttpResponse {
+        let data = match self.store.load() {
+            Ok(data) => data,
+            Err(error) => return HttpResponse::error(500, error),
+        };
+        let token = cookie_value(request, SESSION_COOKIE);
+        if let Some((session, user)) = self.authenticated(request, &data, now) {
+            return HttpResponse::json(
+                200,
+                &json!({
+                    "authenticated": true,
+                    "user": user_json(&user),
+                    "csrf_token": session.csrf_token,
+                    "expires_at": session.expires_at,
+                }),
+            );
+        }
+        let mut response = HttpResponse::error(401, "Sign in to continue.");
+        if token.is_some() {
+            response = response.with_header("Set-Cookie", clear_cookie());
+        }
+        response
+    }
+
+    fn logout(&self, request: &HttpRequest, now: i64) -> HttpResponse {
+        let data = match self.store.load() {
+            Ok(data) => data,
+            Err(error) => return HttpResponse::error(500, error),
+        };
+        let Some((session, user)) = self.authenticated(request, &data, now) else {
+            let mut response = HttpResponse::error(401, "Sign in to continue.");
+            if cookie_value(request, SESSION_COOKIE).is_some() {
+                response = response.with_header("Set-Cookie", clear_cookie());
+            }
+            return response;
+        };
+        if !csrf_matches(&session, request) {
+            return HttpResponse::error(403, "Invalid CSRF token.");
+        }
+        let token_hash = session.token_hash.clone();
+        let entry = AuditEntry::new(
+            user.username.clone(),
+            user.id.clone(),
+            audit::action::SIGN_OUT,
+            user.username.clone(),
+            "Web panel sign-out",
+        );
+        if let Err(error) = self.store.update(&mut |data| {
+            data.web_sessions
+                .retain(|candidate| candidate.token_hash != token_hash);
+            data.audit.push(entry.clone());
+            Ok(())
+        }) {
+            return HttpResponse::error(500, error);
+        }
+        HttpResponse::json(200, &json!({ "ok": true })).with_header("Set-Cookie", clear_cookie())
+    }
+}
+
+#[derive(Deserialize)]
+struct LoginBody {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct WriteFileBody {
+    path: String,
+    #[serde(default)]
+    expected: Option<String>,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct DeleteBackupBody {
+    name: String,
+}
+
+fn parse_json_body<T: DeserializeOwned>(request: &HttpRequest) -> Result<T, PanelError> {
+    serde_json::from_slice(&request.body)
+        .map_err(|_| PanelError::BadRequest("The request body is not valid JSON.".to_string()))
+}
+
+fn user_json(user: &crate::users::UserAccount) -> Value {
+    json!({
+        "id": user.id,
+        "username": user.username,
+        "role": user.role.label(),
+    })
+}
+
+fn session_cookie(token: &str, ttl_secs: i64) -> String {
+    format!(
+        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={ttl_secs}"
+    )
+}
+
+fn clear_cookie() -> String {
+    format!("{SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0")
+}
+
+fn cookie_value(request: &HttpRequest, name: &str) -> Option<String> {
+    let header = request.header("cookie")?;
+    for part in header.split(';') {
+        let Some((key, value)) = part.trim().split_once('=') else {
+            continue;
+        };
+        if key.trim() == name {
+            let value = value.trim();
+            if !value.is_empty() && value.len() <= 256 {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn csrf_matches(session: &WebSession, request: &HttpRequest) -> bool {
+    let Some(value) = request.header("x-csrf-token") else {
+        return false;
+    };
+    let value = value.trim();
+    !value.is_empty() && constant_time_eq(session.csrf_token.as_bytes(), value.as_bytes())
+}
+
+fn percent_decode(input: &str, plus_as_space: bool) -> Result<String, PanelError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' => {
+                if index + 2 >= bytes.len() {
+                    return Err(PanelError::BadRequest(
+                        "The request address contains invalid encoding.".to_string(),
+                    ));
+                }
+                let high = hex_value(bytes[index + 1]);
+                let low = hex_value(bytes[index + 2]);
+                let (Some(high), Some(low)) = (high, low) else {
+                    return Err(PanelError::BadRequest(
+                        "The request address contains invalid encoding.".to_string(),
+                    ));
+                };
+                out.push((high << 4) | low);
+                index += 3;
+            }
+            b'+' if plus_as_space => {
+                out.push(b' ');
+                index += 1;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| PanelError::BadRequest("The request address is not valid UTF-8.".to_string()))
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn query_param(query: &str, key: &str) -> Result<Option<String>, PanelError> {
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode(name, true)? == key {
+            return Ok(Some(percent_decode(value, true)?));
+        }
+    }
+    Ok(None)
+}
+
+// --------------------------------------------------------------- HTTP parser
+
+fn parse_error(status: u16, message: &str) -> HttpResponse {
+    with_security_headers(HttpResponse::error(status, message))
+}
+
+/// Reads one bounded HTTP/1.x request from `reader`. Tests call this with a
+/// `Cursor`; production calls it with a rustls stream. It never opens a socket.
+fn read_http_request<R: Read>(
+    reader: &mut R,
+    remote_ip: Option<IpAddr>,
+) -> Result<HttpRequest, HttpResponse> {
+    let mut buffer = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            let end = position + 4;
+            if end > MAX_HEADER_BYTES {
+                return Err(parse_error(431, "Request headers are too large."));
+            }
+            break end;
+        }
+        if buffer.len() >= MAX_HEADER_BYTES {
+            return Err(parse_error(431, "Request headers are too large."));
+        }
+        let read = reader
+            .read(&mut chunk)
+            .map_err(|_| parse_error(400, "The HTTP request could not be read."))?;
+        if read == 0 {
+            return Err(parse_error(400, "Incomplete HTTP request."));
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if buffer.len() > MAX_HEADER_BYTES + 4096 {
+            return Err(parse_error(431, "Request headers are too large."));
+        }
+    };
+    let head = std::str::from_utf8(&buffer[..header_end - 4])
+        .map_err(|_| parse_error(400, "The HTTP headers are not valid UTF-8."))?;
+    let mut lines = head.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or_else(|| parse_error(400, "The HTTP request line is missing."))?;
+    let mut parts = request_line.split_whitespace();
+    let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return Err(parse_error(400, "The HTTP request line is invalid."));
+    };
+    if parts.next().is_some() {
+        return Err(parse_error(400, "The HTTP request line is invalid."));
+    }
+    if !version.starts_with("HTTP/1.") {
+        return Err(parse_error(400, "Unsupported HTTP version."));
+    }
+    if method.is_empty()
+        || !method
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte == b'-')
+    {
+        return Err(parse_error(400, "The HTTP method is invalid."));
+    }
+    if target.len() > MAX_TARGET_BYTES {
+        return Err(parse_error(414, "The request address is too long."));
+    }
+    if !target.starts_with('/') || target.contains('#') {
+        return Err(parse_error(400, "The request address is invalid."));
+    }
+    let mut headers = Vec::new();
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(parse_error(400, "An HTTP header is malformed."));
+        };
+        let name = name.trim();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(parse_error(400, "An HTTP header name is invalid."));
+        }
+        if headers.len() >= MAX_HEADERS {
+            return Err(parse_error(431, "Too many HTTP headers."));
+        }
+        let lower = name.to_ascii_lowercase();
+        let value = value.trim().to_string();
+        if lower == "transfer-encoding" {
+            return Err(parse_error(
+                400,
+                "Chunked request bodies are not supported.",
+            ));
+        }
+        if lower == "content-length" {
+            let parsed = value
+                .parse::<usize>()
+                .map_err(|_| parse_error(400, "The Content-Length header is invalid."))?;
+            if let Some(previous) = content_length {
+                if previous != parsed {
+                    return Err(parse_error(400, "The Content-Length header is ambiguous."));
+                }
+            }
+            if parsed > MAX_BODY_BYTES {
+                return Err(parse_error(413, "The request body is too large."));
+            }
+            content_length = Some(parsed);
+        }
+        headers.push((lower, value));
+    }
+    let content_length = content_length.unwrap_or(0);
+    let mut body = buffer[header_end..].to_vec();
+    if body.len() > content_length {
+        body.truncate(content_length);
+    }
+    while body.len() < content_length {
+        let remaining = content_length - body.len();
+        let want = remaining.min(8192);
+        let mut part = vec![0u8; want];
+        let read = reader
+            .read(&mut part)
+            .map_err(|_| parse_error(400, "The HTTP request body could not be read."))?;
+        if read == 0 {
+            return Err(parse_error(400, "The HTTP request body is incomplete."));
+        }
+        body.extend_from_slice(&part[..read]);
+    }
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path.to_string(), query.to_string()),
+        None => (target.to_string(), String::new()),
+    };
+    Ok(HttpRequest {
+        method: method.to_string(),
+        path,
+        query,
+        headers,
+        body,
+        remote_ip,
+    })
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        414 => "URI Too Long",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+fn write_http_response<W: Write>(writer: &mut W, response: &HttpResponse) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\n",
+        response.status,
+        reason_phrase(response.status)
+    );
+    if !response.content_type.is_empty() {
+        head.push_str(&format!("Content-Type: {}\r\n", response.content_type));
+    }
+    for (name, value) in &response.headers {
+        if name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("connection") {
+            continue;
+        }
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        response.body.len()
+    ));
+    writer.write_all(head.as_bytes())?;
+    writer.write_all(&response.body)?;
+    writer.flush()
+}
+
+// ------------------------------------------------------------ loopback server
+
+/// Fixed loopback address for the web panel. The port is the only variable.
+pub fn loopback_addr(port: u16) -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+}
+
+/// Refuses to bind anything that is not a loopback address. Kept separate from
+/// the listener so tests can check the guard without opening a socket.
+pub fn ensure_loopback(ip: IpAddr) -> Result<(), String> {
+    if ip.is_loopback() {
+        Ok(())
+    } else {
+        Err("The web panel only listens on a loopback address (127.0.0.1).".to_string())
+    }
+}
+
+pub fn validate_port(port: u16) -> Result<(), String> {
+    if port == 0 {
+        Err("The panel port must be between 1 and 65535.".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+// --------------------------------------------------------------- node router
+
+/// Routes local servers to the in-process node and enrolled remote servers to
+/// their pinned HTTPS transport. The panel token and node records come from
+/// the same central panel store as the desktop app.
+pub struct PanelNodeRouter {
+    local_id: String,
+    local: Arc<dyn Node>,
+    data_dir: PathBuf,
+    panel_token: NodeToken,
+    health: Arc<NodeHealth>,
+    transport: Arc<dyn crate::node::NodeTransport>,
+}
+
+impl PanelNodeRouter {
+    pub fn new(
+        local_id: impl Into<String>,
+        local: Arc<dyn Node>,
+        data_dir: impl Into<PathBuf>,
+        panel_token: NodeToken,
+    ) -> Self {
+        Self {
+            local_id: local_id.into(),
+            local,
+            data_dir: data_dir.into(),
+            panel_token,
+            health: Arc::new(NodeHealth::default()),
+            transport: Arc::new(TlsNodeTransport),
+        }
+    }
+}
+
+impl ServerNodes for PanelNodeRouter {
+    fn node_for(&self, server: &crate::model::ServerConfig) -> Result<Arc<dyn Node>, String> {
+        if server.is_local_node(&self.local_id) {
+            return Ok(Arc::clone(&self.local));
+        }
+        let data = panel::load_from(&self.data_dir)?;
+        let registry = data.node_registry();
+        let node_id = server.node_id.trim();
+        let record = registry
+            .find(node_id)
+            .ok_or_else(|| format!("The node for {} is not enrolled.", server.name))?;
+        if record.is_disabled() {
+            return Err(format!(
+                "The node for {} is disabled in the panel data.",
+                server.name
+            ));
+        }
+        if record.status == crate::node::NodeStatus::Offline {
+            return Err(format!(
+                "The node for {} is offline ({}).",
+                server.name, record.name
+            ));
+        }
+        if let Some(contact) = self.health.contact(node_id) {
+            if contact.online == Some(false) {
+                return Err(format!(
+                    "The node for {} is offline: {}",
+                    server.name,
+                    contact
+                        .last_error
+                        .unwrap_or_else(|| format!("{} did not answer", record.name))
+                ));
+            }
+        }
+        let target = crate::node::enroll::NodeTarget {
+            address: record.address.clone(),
+            certificate_fingerprint: record.certificate_fingerprint.clone(),
+        };
+        Ok(Arc::new(RemoteNode::new(
+            node_id.to_string(),
+            Arc::clone(&self.health),
+            Arc::clone(&self.transport),
+            target,
+            record.token_hash.clone(),
+            self.panel_token.as_str().to_string(),
+        )))
+    }
+}
+
+/// Running HTTPS panel listener bound to `127.0.0.1` only.
+pub struct PanelServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl PanelServer {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn url(&self) -> String {
+        format!("https://{}", self.addr)
+    }
+
+    /// Keeps the foreground `crafthost-panel` process alive until stopped.
+    pub fn wait_forever(self) -> ! {
+        loop {
+            thread::park();
+        }
+    }
+
+    fn start_on(
+        listener: TcpListener,
+        tls_config: Arc<rustls::ServerConfig>,
+        web: Arc<PanelWeb>,
+        addr: SocketAddr,
+    ) -> Result<Self, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let loop_stop = Arc::clone(&stop);
+        let thread = thread::Builder::new()
+            .name("crafthost-panel".to_string())
+            .spawn(move || accept_loop(listener, tls_config, web, loop_stop))
+            .map_err(|error| format!("could not start the panel listener thread: {error}"))?;
+        Ok(Self {
+            addr,
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for PanelServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Starts the HTTPS web panel on `127.0.0.1:<port>`. Only the separate
+/// `crafthost-panel` binary calls this, after the owner starts it explicitly;
+/// the desktop app never calls it on launch or login.
+pub fn start_panel(data_dir: PathBuf, port: u16) -> Result<PanelServer, String> {
+    validate_port(port)?;
+    let addr = loopback_addr(port);
+    ensure_loopback(addr.ip())?;
+    let data = panel::load_from(&data_dir)?;
+    let _ = data;
+    let identity = crate::node::ensure_identity(&data_dir)?;
+    let panel_token = NodeToken::load_or_create_panel(&data_dir)?;
+    let local = Arc::new(LocalNode::new(
+        &egui::Context::default(),
+        identity.clone(),
+        data_dir.clone(),
+    ));
+    let nodes = Arc::new(PanelNodeRouter::new(
+        identity.id.clone(),
+        local,
+        data_dir.clone(),
+        panel_token,
+    ));
+    let store = Arc::new(FsPanelStore::new(data_dir.clone()));
+    let web = Arc::new(PanelWeb::new(store, nodes));
+    let tls_identity = TlsIdentity::load_or_create(&data_dir, "panel", "crafthost-panel")?;
+    let tls_config = crate::node::server_config(&tls_identity)?;
+    let listener =
+        TcpListener::bind(addr).map_err(|error| format!("could not listen on {addr}: {error}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| format!("could not configure the panel listener: {error}"))?;
+    let bound = listener
+        .local_addr()
+        .map_err(|error| format!("could not read the panel listener address: {error}"))?;
+    ensure_loopback(bound.ip())?;
+    PanelServer::start_on(listener, tls_config, web, bound)
+}
+
+fn accept_loop(
+    listener: TcpListener,
+    tls_config: Arc<rustls::ServerConfig>,
+    web: Arc<PanelWeb>,
+    stop: Arc<AtomicBool>,
+) {
+    let active = Arc::new(AtomicUsize::new(0));
+    while !stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    drop(stream);
+                    continue;
+                }
+                let config = Arc::clone(&tls_config);
+                let web = Arc::clone(&web);
+                let active_for_thread = Arc::clone(&active);
+                let spawn = thread::Builder::new()
+                    .name("crafthost-panel-conn".to_string())
+                    .spawn(move || {
+                        handle_tls_connection(stream, peer.ip(), config, web);
+                        active_for_thread.fetch_sub(1, Ordering::SeqCst);
+                    });
+                if spawn.is_err() {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(ACCEPT_PAUSE);
+            }
+            Err(_) => thread::sleep(ACCEPT_PAUSE),
+        }
+    }
+}
+
+fn handle_tls_connection(
+    stream: TcpStream,
+    remote_ip: IpAddr,
+    tls_config: Arc<rustls::ServerConfig>,
+    web: Arc<PanelWeb>,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let Ok(connection) = rustls::ServerConnection::new(tls_config) else {
+        return;
+    };
+    let mut tls = rustls::StreamOwned::new(connection, stream);
+    match read_http_request(&mut tls, Some(remote_ip)) {
+        Ok(request) => {
+            let response = web.handle(&request);
+            let _ = write_http_response(&mut tls, &response);
+        }
+        Err(response) => {
+            let _ = write_http_response(&mut tls, &response);
+        }
+    }
+    tls.conn.send_close_notify();
+    let _ = tls.flush();
+}
+
+#[cfg(test)]
+mod tests;

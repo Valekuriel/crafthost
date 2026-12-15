@@ -43,6 +43,18 @@ pub const LEGACY_FILES: [&str; 6] = [
     "audit.jsonl",
 ];
 
+/// One server-side session for the web panel. The cookie carries the raw token;
+/// only its SHA-256 hash is stored here. Desktop and CLI sessions live in their
+/// own fields and never share a web session.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebSession {
+    pub token_hash: String,
+    pub csrf_token: String,
+    pub user_id: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
 /// The one central panel document.
 ///
 /// `config` is flattened into the top level so existing settings fields and
@@ -65,6 +77,8 @@ pub struct PanelData {
     pub session: Option<String>,
     /// Command-line session user id, kept separate from the desktop session.
     pub cli_session: Option<String>,
+    /// Web panel sessions, separate from both desktop and CLI sessions.
+    pub web_sessions: Vec<WebSession>,
     pub audit: Vec<AuditEntry>,
 }
 
@@ -79,6 +93,7 @@ impl Default for PanelData {
             backups: BTreeMap::new(),
             session: None,
             cli_session: None,
+            web_sessions: Vec::new(),
             audit: Vec::new(),
         }
     }
@@ -205,6 +220,12 @@ impl PanelData {
             .is_some_and(|id| !user_ids.iter().any(|known| known == id))
         {
             self.cli_session = None;
+            changes.cleared_sessions += 1;
+        }
+        let before_web = self.web_sessions.len();
+        self.web_sessions
+            .retain(|session| user_ids.iter().any(|id| id == &session.user_id));
+        if self.web_sessions.len() != before_web {
             changes.cleared_sessions += 1;
         }
         self.backups
@@ -546,6 +567,19 @@ pub fn clear_cli_session_in(dir: &Path) {
         data.cli_session = None;
         Ok(())
     });
+}
+
+pub fn load_web_sessions_from(dir: &Path) -> Result<Vec<WebSession>, String> {
+    Ok(load_from(dir)?.web_sessions)
+}
+
+pub fn save_web_sessions_to(dir: &Path, sessions: &[WebSession]) -> Result<(), String> {
+    let sessions = sessions.to_vec();
+    update(dir, |data| {
+        data.web_sessions = sessions;
+        Ok(())
+    })
+    .map(|_| ())
 }
 
 pub fn append_audit_in(dir: &Path, entry: &AuditEntry) -> Result<(), String> {

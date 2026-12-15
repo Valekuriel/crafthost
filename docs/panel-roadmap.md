@@ -242,6 +242,77 @@ Implementation notes:
   look and dense tables as the desktop app.
 - Keep desktop and web sessions separate. Both write the same audit log.
 
+### Step 7 implementation notes
+
+- `src/bin/crafthost-panel.rs` is the separate `crafthost-panel` binary. It
+  takes `--port` (default `8443`), `--data-dir`, `--help` and `--version`.
+  It only starts listening when the owner runs it; the desktop app and login
+  flow never call the panel starter. The listener always binds
+  `127.0.0.1` through a loopback guard, and it serves HTTPS with the panel's
+  self-signed certificate and key (`panel_tls_cert.der`, `panel_tls_key.der`)
+  from the data folder. The startup line prints the local HTTPS address.
+  Version stays `0.3.7`; there is no tag, release or website change.
+- `src/panel_service.rs` is the permission-checked service layer shared by the
+  web handlers. `PanelService` takes a `PanelStore` and `ServerNodes`:
+  `FsPanelStore` reads and updates the same versioned `config.json`
+  `PanelData` document through `panel::update`, while `MemoryPanelStore`
+  backs the headless tests. Every operation loads a fresh document and checks
+  `PanelData::server_access` (`View` for list, console, files and backups;
+  `Control` for start, stop, file edits and backup create/delete). Local
+  servers use the in-process node; enrolled remote servers use the existing
+  pinned `RemoteNode` transport, and an unreachable node leaves its server in
+  the list as Offline with a reason. Supported operations are server list,
+  console cursor/read, start (resolving Java and the launch port through the
+  node), stop, file list, text file read/write, and backup list/create/delete.
+  File paths pass `safe_relative_path` before the node's own canonical path
+  checks, and backup deletion only accepts a listed archive name, never a
+  caller-supplied path. Successful sign-in, sign-out, start, stop, file edit,
+  backup create and backup delete append entries to the shared `audit`
+  section with the same `audit::action` constants as the desktop app.
+- `src/panel_web.rs` holds the in-memory-testable HTTP handler, session logic,
+  minimal bounded HTTP/1.1 parser and loopback HTTPS listener. Routes: static
+  `/`, `/assets/panel.css`, `/assets/panel.js`; API `/api/login`,
+  `/api/session`, `/api/logout`, `/api/servers`, console, start, stop, files
+  (`files` list, `file` read/write), backups (`backups` list/create,
+  `backups/delete`). The desktop `App` is never imported by HTTP handlers.
+- Web sessions live in `PanelData.web_sessions`, separate from the desktop
+  `session` and `cli_session` fields. A session cookie carries a random
+  64-hex token (`OsRng`); only its SHA-256 hash is stored. Cookies are
+  `HttpOnly; Secure; SameSite=Strict; Path=/` with a 12-hour expiry, at most
+  16 sessions per account, and expired sessions are rejected. Every
+  state-changing POST except sign-in requires the session's random CSRF token
+  in `X-CSRF-Token`; `GET /api/session` returns the token for the signed-in
+  page. Sign-in is limited to 5 failed attempts per 5 minutes per remote IP
+  and user name, answers with `429` and `Retry-After`, and resets after a
+  successful sign-in or the window. Accounts without a password hash cannot
+  sign in from the web panel until the owner sets a password in the desktop
+  app or CLI. Responses carry `Cache-Control: no-store`, `nosniff`,
+  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and a strict CSP.
+- Request limits are enforced twice: in `PanelWeb::handle_at` for in-memory
+  callers and in `read_http_request` before body allocation (16 KiB headers,
+  100 headers, 2 MiB body, 16 KiB login body, 4096-byte target, 1 MiB editor
+  text). The parser rejects chunked bodies, conflicting `Content-Length`
+  headers and bad framing. Static browser assets are embedded in the binary
+  from `src/panel_assets/` as one plain HTML/CSS/JS bundle with no build step,
+  using the desktop warm-dark grey and amber colours and dense tables.
+- Headless tests in `panel_web` and `panel_service` cover: hashed session
+  tokens and strict cookie flags, separate desktop/CLI sessions, token
+  randomness, session expiry, logout revocation, passwordless sign-in refusal,
+  CSRF rejection on start/stop/file writes/logout, sign-in rate limiting and
+  window expiry, share/permission checks for owners, view-only users and
+  unrelated users, path traversal and encoded traversal on file list/read/write,
+  request body/header/editor size limits, parser framing limits, backup and
+  file round trips, shared audit entries, embedded static bundle and the
+  loopback guard. No test opens a listening socket or a real TLS connection.
+- Deferred: SQLite stays out of Step 7. The versioned JSON `PanelData`
+  document remains the store behind `PanelStore`; moving panel records to
+  SQLite behind a storage trait, schema migrations and database backup/restore
+  remain a later core step. Also deferred: backup restore (Step 8), chunked
+  uploads/downloads, server creation, account management, audit filters and
+  password reset. The owner still has to set a password for the account,
+  start the binary deliberately, and accept the self-signed certificate in the
+  browser on first use.
+
 ## Step 8: Remote files, backups and provisioning
 
 - Add chunked file upload and download with size limits and path checks on the
