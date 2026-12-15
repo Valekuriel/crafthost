@@ -417,6 +417,69 @@ impl App {
         }
     }
 
+    /// The blocking window shown after the idle timer locked the session. It
+    /// asks for the signed-in account's password again. Background jobs keep
+    /// running while this is open.
+    pub fn lock_dialog(&mut self, ctx: &egui::Context) {
+        if !self.session_locked {
+            return;
+        }
+        let Some(user) = self.current_user().cloned() else {
+            return;
+        };
+        let mut attempt = false;
+        let mut sign_out = false;
+        let state = &mut self.users_ui;
+        egui::Window::new("Crafthost is locked")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(400.0)
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(
+                    RichText::new("Session locked after inactivity")
+                        .size(14.0)
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Enter the password for {} to continue.",
+                        user.username
+                    ))
+                    .size(11.0)
+                    .color(theme::muted()),
+                );
+                ui.add_space(6.0);
+                let password =
+                    labelled_input(ui, "Password", &mut state.lock_password, 360.0, true);
+                password.request_focus();
+                let entered =
+                    password.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                if let Some(error) = &state.lock_error {
+                    ui.label(RichText::new(error).size(11.0).color(theme::red()));
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if theme::primary_button(ui, "Unlock").clicked() || entered {
+                        attempt = true;
+                    }
+                    if theme::ghost_button(ui, "Sign out").clicked() {
+                        sign_out = true;
+                    }
+                });
+            });
+        if attempt {
+            let password = self.users_ui.lock_password.clone();
+            if self.unlock_session(&password).is_err() {
+                self.users_ui.lock_password.clear();
+            }
+        }
+        if sign_out {
+            let _ = self.sign_out();
+        }
+    }
+
     /// The blocking local sign-in window shown after Sign out or when no valid
     /// local session exists. It draws only the title bar and this window.
     pub fn login_dialog(&mut self, ctx: &egui::Context) {

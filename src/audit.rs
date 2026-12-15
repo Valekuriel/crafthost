@@ -37,6 +37,8 @@ pub mod action {
     pub const OWNER_TRANSFER: &str = "owner_transfer";
     pub const SIGN_IN: &str = "sign_in";
     pub const SIGN_OUT: &str = "sign_out";
+    pub const SESSION_LOCK: &str = "session_lock";
+    pub const SESSION_UNLOCK: &str = "session_unlock";
     pub const OWNER_BOOTSTRAP: &str = "owner_bootstrap";
 }
 
@@ -64,6 +66,8 @@ pub fn action_label(action: &str) -> &str {
         action::OWNER_TRANSFER => "Ownership transfer",
         action::SIGN_IN => "Sign in",
         action::SIGN_OUT => "Sign out",
+        action::SESSION_LOCK => "Session locked",
+        action::SESSION_UNLOCK => "Session unlocked",
         action::OWNER_BOOTSTRAP => "First owner",
         _ => action,
     }

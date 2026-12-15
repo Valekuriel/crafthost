@@ -270,6 +270,9 @@ pub struct AppConfig {
     /// Desktop and terminal colour scheme. Missing in older configs, which
     /// defaults to Amber; the choice is app-wide, not per server.
     pub color_scheme: crate::theme::ColorScheme,
+    /// Minutes of inactivity before the local session locks and asks for the
+    /// account password again. Zero disables the lock (the default).
+    pub idle_lock_minutes: u32,
     /// Scheduling policy lives outside `ServerConfig`, so Settings drafts can
     /// never overwrite a schedule edited in another tab.
     pub schedules: Scheduler,

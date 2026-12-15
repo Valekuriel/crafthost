@@ -14,6 +14,16 @@ fn shorten_update_notes(notes: &str) -> String {
     }
 }
 
+fn idle_lock_label(minutes: u32) -> String {
+    match minutes {
+        0 => "Off".to_string(),
+        1 => "After 1 minute".to_string(),
+        60 => "After 1 hour".to_string(),
+        120 => "After 2 hours".to_string(),
+        other => format!("After {other} minutes"),
+    }
+}
+
 impl App {
     /// App-level settings for Crafthost itself. The global top bar opens this
     /// window on every screen, so a manual update check never depends on
@@ -137,6 +147,8 @@ impl App {
         let mut open_users = false;
         let mut open_audit = false;
         let mut sign_out = false;
+        let mut lock_minutes = self.cfg.idle_lock_minutes;
+        let lock_before = lock_minutes;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             card_header(
@@ -190,6 +202,32 @@ impl App {
                     .color(theme::muted()),
                 );
                 ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let label = ui.label(
+                        RichText::new("Lock after idle")
+                            .size(10.5)
+                            .color(theme::muted()),
+                    );
+                    theme::combo_box(
+                        ui,
+                        egui::ComboBox::from_id_salt("idle-lock-minutes")
+                            .selected_text(idle_lock_label(lock_minutes))
+                            .width(170.0),
+                        |ui| {
+                            for option in [0_u32, 1, 5, 15, 30, 60, 120] {
+                                ui.selectable_value(&mut lock_minutes, option, idle_lock_label(option));
+                            }
+                        },
+                    )
+                    .response
+                    .labelled_by(label.id);
+                    ui.label(
+                        RichText::new("Off by default. Locks the app and asks for your password again; accounts without a password are not locked.")
+                            .size(10.0)
+                            .color(theme::muted()),
+                    );
+                });
+                ui.add_space(4.0);
                 if theme::ghost_button(ui, "Sign out").clicked() {
                     sign_out = true;
                 }
@@ -201,6 +239,11 @@ impl App {
                 );
             }
         });
+        if lock_minutes != lock_before {
+            self.cfg.idle_lock_minutes = lock_minutes;
+            self.cfg.save();
+            self.last_activity_at = self.now;
+        }
         if open_users {
             self.open_users();
         }

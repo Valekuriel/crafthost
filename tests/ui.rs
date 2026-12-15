@@ -22696,3 +22696,101 @@ fn server_ownership_transfer_is_owner_role_only_and_audited() {
     harness.get_by_label("Transfer ownership");
     harness.get_by_label("Transfer ownership...");
 }
+
+#[test]
+fn idle_session_lock_waits_for_timeout_activity_and_password() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = app_with_identity(&ctx, Vec::new());
+    app.change_own_password("owner-pass-123").unwrap();
+    assert_eq!(app.cfg.idle_lock_minutes, 0, "off by default");
+    app.now = 100.0;
+    app.note_activity();
+    app.now = 10_000.0;
+    app.check_idle_lock();
+    assert!(!app.session_locked, "off means no lock");
+
+    app.cfg.idle_lock_minutes = 1;
+    app.now = 100.0;
+    app.note_activity();
+    app.now = 159.0;
+    app.check_idle_lock();
+    assert!(!app.session_locked, "one second short of one minute");
+    app.note_activity();
+    app.now = 218.0;
+    app.check_idle_lock();
+    assert!(!app.session_locked, "activity resets the idle timer");
+    app.now = 219.0;
+    app.check_idle_lock();
+    assert!(app.session_locked, "the timeout locks the session");
+    assert!(app
+        .users_ui
+        .audit_entries
+        .iter()
+        .any(|entry| entry.action == audit::action::SESSION_LOCK));
+
+    assert!(app.unlock_session("wrong-password").is_err());
+    assert!(app.session_locked, "a wrong password keeps it locked");
+    assert!(app.users_ui.lock_error.is_some());
+    app.unlock_session("owner-pass-123").unwrap();
+    assert!(!app.session_locked);
+    assert!(app.users_ui.lock_error.is_none());
+    assert!(app
+        .users_ui
+        .audit_entries
+        .iter()
+        .any(|entry| entry.action == audit::action::SESSION_UNLOCK));
+
+    let owner_id = app.current_user_id();
+    app.users
+        .users
+        .iter_mut()
+        .find(|user| user.id == owner_id)
+        .unwrap()
+        .password_hash
+        .clear();
+    app.cfg.idle_lock_minutes = 1;
+    app.now = 100.0;
+    app.note_activity();
+    app.now = 10_000.0;
+    app.check_idle_lock();
+    assert!(
+        !app.session_locked,
+        "an account without a password cannot be asked for one"
+    );
+}
+
+#[test]
+fn locked_session_hides_server_ui_and_unlocks_with_password() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("locked-session");
+    let ctx = egui::Context::default();
+    let mut app = app_with_identity(
+        &ctx,
+        vec![server_config("locked-session", "Locked Server", &dir)],
+    );
+    app.change_own_password("owner-pass-123").unwrap();
+    app.lock_session();
+    assert!(app.session_locked);
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label("Crafthost is locked");
+    harness.get_by_label("Unlock");
+    harness.get_by_label("Sign out");
+    assert!(
+        harness.query_by_label("Dashboard").is_none(),
+        "server tabs are hidden behind the lock window"
+    );
+    assert!(harness.query_by_label("Locked Server").is_none());
+
+    harness.get_by_label("Password").click();
+    harness.get_by_label("Password").type_text("owner-pass-123");
+    harness.get_by_label("Unlock").click();
+    harness.run_steps(2);
+    assert!(!harness.state().session_locked);
+    assert!(harness.query_by_label("Crafthost is locked").is_none());
+    harness.get_by_label("Dashboard");
+}

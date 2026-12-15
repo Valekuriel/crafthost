@@ -841,6 +841,8 @@ pub struct UsersUi {
     pub login_username: String,
     pub login_password: String,
     pub login_error: Option<String>,
+    pub lock_password: String,
+    pub lock_error: Option<String>,
     pub audit_entries: Vec<AuditEntry>,
     pub audit_loaded: bool,
 }
@@ -1305,6 +1307,13 @@ pub struct App {
     /// user id in `session.json`; no network session exists.
     pub users: UserStore,
     pub session: Option<String>,
+    /// True after the idle timer locked the local session. The signed-in
+    /// account is kept for background work, but the UI shows only the lock
+    /// dialog until the password is entered again.
+    pub session_locked: bool,
+    /// App clock value of the last activity or unlock. Zero is the startup
+    /// sentinel and is replaced by the current clock on the first tick.
+    pub last_activity_at: f64,
     /// False in headless tests and the CLI, so they never touch a real user
     /// folder. The desktop constructor turns this on through load_identity.
     pub identity_persisted: bool,
@@ -1734,6 +1743,8 @@ impl App {
             show_server_list: true,
             users,
             session: owner_id,
+            session_locked: false,
+            last_activity_at: 0.0,
             identity_persisted: false,
             users_ui: UsersUi::default(),
             new: NewServerForm::default(),
@@ -2219,6 +2230,9 @@ impl App {
             users::clear_session(&crate::model::data_dir());
         }
         self.session = None;
+        self.session_locked = false;
+        self.users_ui.lock_password.clear();
+        self.users_ui.lock_error = None;
         self.users_ui.open = false;
         self.users_ui.audit_open = false;
         self.update.settings_open = false;
@@ -2238,6 +2252,10 @@ impl App {
             .authenticate(username, password)
             .ok_or_else(|| "Wrong user name or password.".to_string())?;
         self.session = Some(user.id.clone());
+        self.session_locked = false;
+        self.last_activity_at = self.now;
+        self.users_ui.lock_password.clear();
+        self.users_ui.lock_error = None;
         if self.identity_persisted {
             if let Err(error) = users::save_session(&crate::model::data_dir(), &user.id) {
                 crate::applog::info(&format!("Could not save the local session: {error}"));
@@ -2339,6 +2357,80 @@ impl App {
             audit::action::SHARE_CHANGE,
             &server.name,
             format!("Removed share for {username}"),
+        );
+        Ok(())
+    }
+
+    /// Records activity on the app clock. The idle timer counts from here.
+    pub fn note_activity(&mut self) {
+        self.last_activity_at = self.now;
+    }
+
+    /// Locks the signed-in session now. Accounts without a password are not
+    /// locked because there is no password to ask for.
+    pub fn lock_session(&mut self) {
+        if self.session_locked {
+            return;
+        }
+        let Some(user) = self.current_user().cloned() else {
+            return;
+        };
+        if !user.has_password() {
+            return;
+        }
+        self.session_locked = true;
+        self.users_ui.lock_password.clear();
+        self.users_ui.lock_error = None;
+        self.log_audit(audit::action::SESSION_LOCK, &user.username, "Idle timeout");
+        self.ctx.request_repaint();
+    }
+
+    /// Locks the session when the configured idle time has passed. Called on
+    /// every tick, so background jobs keep running while the screen is locked.
+    pub fn check_idle_lock(&mut self) {
+        if self.session_locked {
+            return;
+        }
+        let minutes = self.cfg.idle_lock_minutes;
+        if minutes == 0 {
+            return;
+        }
+        let Some(user) = self.current_user() else {
+            return;
+        };
+        if !user.has_password() {
+            return;
+        }
+        if self.last_activity_at <= 0.0 || self.last_activity_at > self.now {
+            self.last_activity_at = self.now;
+            return;
+        }
+        if self.now - self.last_activity_at >= f64::from(minutes) * 60.0 {
+            self.lock_session();
+        }
+    }
+
+    /// Checks the current account's password to unlock an idle session.
+    pub fn unlock_session(&mut self, password: &str) -> Result<(), String> {
+        if !self.session_locked {
+            return Ok(());
+        }
+        let user = self
+            .current_user()
+            .cloned()
+            .ok_or_else(|| "No account is signed in.".to_string())?;
+        if !user.has_password() || !users::verify_password(&user.password_hash, password) {
+            self.users_ui.lock_error = Some("Wrong password.".to_string());
+            return Err("Wrong password.".to_string());
+        }
+        self.session_locked = false;
+        self.last_activity_at = self.now;
+        self.users_ui.lock_password.clear();
+        self.users_ui.lock_error = None;
+        self.log_audit(
+            audit::action::SESSION_UNLOCK,
+            &user.username,
+            "Idle lock unlocked",
         );
         Ok(())
     }
@@ -10431,8 +10523,40 @@ impl App {
         }
     }
 
+    /// Updates the idle timer from real input events and schedules a wake-up
+    /// when a lock deadline is pending. Background polling continues in `tick`
+    /// whether or not the session is locked.
+    fn track_idle_activity(&mut self, ctx: &egui::Context) {
+        if self.current_user().is_none() {
+            self.session_locked = false;
+            self.last_activity_at = self.now;
+            return;
+        }
+        if self.session_locked {
+            return;
+        }
+        let active = ctx.input(|i| {
+            !i.events.is_empty()
+                || i.pointer.any_down()
+                || i.pointer.any_click()
+                || i.pointer.delta() != egui::Vec2::ZERO
+        });
+        if active || self.last_activity_at <= 0.0 || self.last_activity_at > self.now {
+            self.last_activity_at = self.now;
+        }
+        self.check_idle_lock();
+        if !self.session_locked && self.cfg.idle_lock_minutes > 0 {
+            let timeout = f64::from(self.cfg.idle_lock_minutes) * 60.0;
+            let remaining = timeout - (self.now - self.last_activity_at);
+            if remaining > 0.0 {
+                ctx.request_repaint_after(Duration::from_secs_f64(remaining.min(60.0)));
+            }
+        }
+    }
+
     pub fn tick(&mut self, ctx: &egui::Context) {
         self.now = ctx.input(|i| i.time);
+        self.track_idle_activity(ctx);
         // The CLI can create or remove a server at any time. The watcher wakes
         // this frame when the shared config changes, so an idle window does not
         // poll or repaint.
@@ -11837,6 +11961,20 @@ impl App {
 
         if self.mandatory_update_screen(ctx) {
             return;
+        }
+
+        // An idle-locked session shows only the lock window. Server data,
+        // dialogs and the console stay hidden until the password is entered.
+        if self.session_locked {
+            if self.current_user().is_some() {
+                crate::ui::title_bar::show(ctx, |_| {});
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(theme::bg()))
+                    .show(ctx, |_| {});
+                self.lock_dialog(ctx);
+                return;
+            }
+            self.session_locked = false;
         }
 
         // Without a local session, only the title bar and the sign-in window
