@@ -46,6 +46,8 @@ fn server_row(
     action: &mut Option<(String, ListAction)>,
 ) {
     let status = app.status_of(&cfg.id);
+    let offline = app.server_node_offline(&cfg.id);
+    let remote = app.server_is_remote(&cfg.id);
     let players = app.runtimes.get(&cfg.id).and_then(|runtime| {
         runtime.cache.online_count.or_else(|| {
             (!runtime.cache.players.is_empty()).then_some(runtime.cache.players.len() as u32)
@@ -55,7 +57,15 @@ fn server_row(
         .runtimes
         .get(&cfg.id)
         .and_then(|runtime| runtime.uptime_secs());
-    let props = Properties::load(&cfg.dir);
+    let props = if remote {
+        app.server_ui
+            .get(&cfg.id)
+            .filter(|ui| ui.props_loaded)
+            .map(|ui| ui.props.clone())
+            .unwrap_or_else(|| Properties::from_text(""))
+    } else {
+        Properties::load(&cfg.dir)
+    };
     let port = props.port();
     let max_players = props.get_u32("max-players", 20);
     let java = app
@@ -80,7 +90,13 @@ fn server_row(
                 col(ui, name_w, |ui| {
                     ui.vertical(|ui| {
                         ui.label(RichText::new(&cfg.name).size(13.0).strong());
-                        let meta = if cfg.software.is_empty() || cfg.version.is_empty() {
+                        let meta = if offline {
+                            format!(
+                                "Node offline - last contact {} - last state {}",
+                                app.server_last_contact_label(&cfg.id),
+                                status.label()
+                            )
+                        } else if cfg.software.is_empty() || cfg.version.is_empty() {
                             cfg.dir.to_string_lossy().to_string()
                         } else {
                             format!("{} - Minecraft {} - port {port}", cfg.software, cfg.version)
@@ -95,12 +111,27 @@ fn server_row(
                     ui.horizontal(|ui| {
                         let (dot, _) =
                             ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                        ui.painter()
-                            .circle_filled(dot.center(), 3.0, status.color());
+                        ui.painter().circle_filled(
+                            dot.center(),
+                            3.0,
+                            if offline {
+                                theme::red()
+                            } else {
+                                status.color()
+                            },
+                        );
                         ui.label(
-                            RichText::new(status.label())
-                                .size(10.5)
-                                .color(status.color()),
+                            RichText::new(if offline {
+                                "Node offline"
+                            } else {
+                                status.label()
+                            })
+                            .size(10.5)
+                            .color(if offline {
+                                theme::red()
+                            } else {
+                                status.color()
+                            }),
                         );
                     });
                 });
@@ -139,7 +170,12 @@ fn server_row(
                     egui::vec2(ACTIONS_W, ROW_H),
                     Layout::right_to_left(Align::Center),
                     |ui| {
-                        if status.is_active() {
+                        if offline {
+                            if theme::ghost_button(ui, "Open console").clicked() {
+                                *action = Some((cfg.id.clone(), ListAction::Open));
+                            }
+                            ui.label(RichText::new("Offline").size(10.0).color(theme::red()));
+                        } else if status.is_active() {
                             if theme::ghost_button(ui, "Stop").clicked() {
                                 *action = Some((cfg.id.clone(), ListAction::Stop));
                             }

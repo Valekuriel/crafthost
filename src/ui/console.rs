@@ -42,12 +42,24 @@ impl App {
         // user restarts it from Crafthost. Saying that plainly is better than
         // accepting a command that can never reach the server. Shared
         // view-only accounts can read output but never type a command.
-        let can_control = self.can_control_server(id);
+        let offline = self.server_node_offline(&runtime_id);
+        let last_contact = self.server_last_contact_label(&runtime_id);
+        let can_control = self.can_control_server(id) && !offline;
         let can_type = self.runtime(&runtime_id).can_accept_commands() && can_control;
         // The header carries the real state, so the console does not need a
         // second line that would clip the footer at the minimum window height.
         let can_send = status == Status::Running && can_type;
-        let (status_line, empty_text, input_hint) = if !can_control {
+        let offline_line = format!(
+            "Node offline - last contact {last_contact} (last known state: {})",
+            status.label()
+        );
+        let (status_line, empty_text, input_hint) = if offline {
+            (
+                offline_line.as_str(),
+                "The node is offline. Last known console lines stay visible until it reconnects.",
+                "Node offline",
+            )
+        } else if !can_control {
             (
                 "View only - commands are disabled",
                 "Server output is visible. Ask the owner for control to send commands.",
@@ -102,10 +114,14 @@ impl App {
                         .color(theme::muted()),
                 );
                 ui.add_space(6.0);
-                ui.label(RichText::new(status_line).size(11.0).color(match status {
-                    Status::Starting | Status::Stopping => theme::accent(),
-                    Status::StoppedUnexpectedly => theme::red(),
-                    _ => theme::muted(),
+                ui.label(RichText::new(status_line).size(11.0).color(if offline {
+                    theme::red()
+                } else {
+                    match status {
+                        Status::Starting | Status::Stopping => theme::accent(),
+                        Status::StoppedUnexpectedly => theme::red(),
+                        _ => theme::muted(),
+                    }
                 }));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::ghost_button(ui, "Clear").clicked() {

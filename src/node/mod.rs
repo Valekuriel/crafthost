@@ -11,6 +11,7 @@ pub mod identity;
 pub mod local;
 pub mod nodes;
 pub mod protocol;
+pub mod remote;
 pub mod server;
 pub mod tls;
 pub mod token;
@@ -32,9 +33,11 @@ pub use identity::{load_or_create as ensure_identity, NodeIdentity};
 pub use local::LocalNode;
 pub use nodes::{NodeRecord, NodeRegistry, NodeStatus, LOCAL_NODE_ID, NODES_FILE};
 pub use protocol::{
-    BackupCreateRequest, BackupPruneRequest, BackupRestoreRequest, CleanupJavaRequest,
+    BackupCreateRequest, BackupPruneRequest, BackupRestoreRequest, CleanupJavaRequest, ConsoleLine,
     InstallFileRequest, InstallJavaRequest, NodeReply, NodeRequest, StartRequest,
+    CONSOLE_REPLAY_LINES,
 };
+pub use remote::{NodeContact, NodeHealth, RemoteNode};
 pub use server::{NodeServer, DEFAULT_NODE_PORT};
 pub use tls::{
     certificate_fingerprint, client_config, fingerprint_matches, normalize_fingerprint,

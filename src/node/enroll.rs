@@ -499,15 +499,10 @@ impl NodeTransport for TlsNodeTransport {
                 .error
                 .unwrap_or_else(|| "the node rejected the panel token".to_string()));
         }
-        if response.status != 200 && !parsed.ok {
+        if response.status != 200 {
             return Err(parsed
                 .error
                 .unwrap_or_else(|| format!("the node returned HTTP status {}", response.status)));
-        }
-        if !parsed.ok {
-            return Err(parsed
-                .error
-                .unwrap_or_else(|| "the node request failed".to_string()));
         }
         Ok(parsed)
     }

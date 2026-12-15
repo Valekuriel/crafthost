@@ -402,6 +402,7 @@ fn server_config(id: &str, name: &str, dir: &Path) -> ServerConfig {
     ServerConfig {
         id: id.to_string(),
         owner: String::new(),
+        node_id: String::new(),
         name: name.to_string(),
         dir: dir.to_path_buf(),
         jar: "server.jar".to_string(),
@@ -23163,4 +23164,472 @@ fn nodes_screen_shows_local_node_and_remote_actions() {
     assert_eq!(harness.query_all_by_label("Remove").count(), 1);
     assert_eq!(harness.query_all_by_label("Test").count(), 1);
     assert_eq!(harness.query_all_by_label("Disable").count(), 1);
+}
+
+/// Stateful in-memory node transport for the Step 5 remote-server tests.
+/// No socket is opened; every call is answered from memory.
+struct Step5Transport {
+    calls: Mutex<Vec<crafthost::node::WireOperation>>,
+    fail: AtomicBool,
+    status: Mutex<Status>,
+    console: Mutex<Vec<crafthost::node::ConsoleLine>>,
+    players: Mutex<Vec<Player>>,
+    online_count: Mutex<Option<u32>>,
+    props: Mutex<String>,
+}
+
+impl Default for Step5Transport {
+    fn default() -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            fail: AtomicBool::new(false),
+            status: Mutex::new(Status::Stopped),
+            console: Mutex::new(Vec::new()),
+            players: Mutex::new(Vec::new()),
+            online_count: Mutex::new(None),
+            props: Mutex::new("server-port=25570\nlevel-name=world\n".to_string()),
+        }
+    }
+}
+
+impl Step5Transport {
+    fn calls(&self) -> Vec<crafthost::node::WireOperation> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    fn count_start(&self) -> usize {
+        self.calls()
+            .iter()
+            .filter(|op| matches!(op, crafthost::node::WireOperation::Start(_)))
+            .count()
+    }
+    fn count_command(&self) -> usize {
+        self.calls()
+            .iter()
+            .filter(|op| matches!(op, crafthost::node::WireOperation::Command { .. }))
+            .count()
+    }
+    fn count_stop(&self) -> usize {
+        self.calls()
+            .iter()
+            .filter(|op| matches!(op, crafthost::node::WireOperation::Stop { .. }))
+            .count()
+    }
+    fn count(&self, needle: &str) -> usize {
+        self.calls()
+            .iter()
+            .filter(|op| format!("{op:?}").contains(needle))
+            .count()
+    }
+}
+
+impl crafthost::node::NodeTransport for Step5Transport {
+    fn enroll(
+        &self,
+        _target: &crafthost::node::NodeTarget,
+        _request: &crafthost::node::EnrollmentRequest,
+    ) -> Result<crafthost::node::EnrollmentResponse, String> {
+        Err("not used".to_string())
+    }
+
+    fn call(
+        &self,
+        _target: &crafthost::node::NodeTarget,
+        _node_token_hash: &str,
+        _panel_token: &str,
+        request: &crafthost::node::WireRequest,
+    ) -> Result<crafthost::node::WireResponse, String> {
+        use crafthost::node::{ConsoleLine, NodeReply, WireOperation, WireResponse};
+        let op = &request.operation;
+        self.calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(op.clone());
+        if self.fail.load(Ordering::SeqCst) {
+            return Err("remote node did not answer".to_string());
+        }
+        let reply = match op {
+            WireOperation::Status { .. } => {
+                NodeReply::Status(*self.status.lock().unwrap_or_else(|e| e.into_inner()))
+            }
+            WireOperation::Start(_) => {
+                *self.status.lock().unwrap_or_else(|e| e.into_inner()) = Status::Running;
+                NodeReply::Unit
+            }
+            WireOperation::Stop { .. } => {
+                *self.status.lock().unwrap_or_else(|e| e.into_inner()) = Status::Stopped;
+                NodeReply::Stopped(crafthost::runtime::StopOutcome::Sent)
+            }
+            WireOperation::Kill { .. } => {
+                *self.status.lock().unwrap_or_else(|e| e.into_inner()) = Status::Stopped;
+                NodeReply::Unit
+            }
+            WireOperation::Command { .. } => NodeReply::Delivered(true),
+            WireOperation::CommandAndWait { .. } => NodeReply::Confirmed(Some(true)),
+            WireOperation::Console { after_seq, .. } => {
+                let lines = self.console.lock().unwrap_or_else(|e| e.into_inner());
+                let last_seq = lines.last().map(|line| line.seq).unwrap_or(0);
+                let reset = *after_seq > 0 && *after_seq > last_seq;
+                let selected: Vec<ConsoleLine> = if *after_seq == 0 || reset {
+                    let skip = lines
+                        .len()
+                        .saturating_sub(crafthost::node::CONSOLE_REPLAY_LINES);
+                    lines[skip..].to_vec()
+                } else {
+                    lines
+                        .iter()
+                        .filter(|line| line.seq > *after_seq)
+                        .cloned()
+                        .collect()
+                };
+                let cursor = selected.last().map(|line| line.seq).unwrap_or(if reset {
+                    0
+                } else {
+                    (*after_seq).min(last_seq)
+                });
+                NodeReply::Console {
+                    lines: selected,
+                    cursor,
+                    reset,
+                }
+            }
+            WireOperation::Players { .. } => NodeReply::Players {
+                players: self
+                    .players
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+                online_count: *self.online_count.lock().unwrap_or_else(|e| e.into_inner()),
+            },
+            WireOperation::FileList { .. } => NodeReply::Files(Vec::new()),
+            WireOperation::FileRead { relative, .. } => {
+                if relative == Path::new("server.properties") {
+                    NodeReply::Text(self.props.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                } else {
+                    return Ok(WireResponse::error("no such file"));
+                }
+            }
+            WireOperation::FileWrite { .. }
+            | WireOperation::WriteProperties { .. }
+            | WireOperation::CreateFolder { .. }
+            | WireOperation::RenameEntry { .. }
+            | WireOperation::DeleteFile { .. }
+            | WireOperation::DeleteBackup { .. } => NodeReply::Unit,
+            WireOperation::BackupList { .. } => NodeReply::Backups(Vec::new()),
+            _ => return Ok(WireResponse::error("unsupported in test transport")),
+        };
+        Ok(WireResponse::ok(reply))
+    }
+}
+
+#[test]
+fn remote_server_routes_all_controls_and_enforces_offline_and_shares() {
+    use crafthost::node::{NodeRecord, NodeStatus, WireOperation};
+    use crafthost::runtime::Player;
+    use crafthost::users::{ServerShare, UserAccount};
+
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let remote_dir = std::env::temp_dir().join(format!(
+        "crafthost-step5-remote-only-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&remote_dir);
+    let mut cfg = server_config("remote-1", "Remote One", &remote_dir);
+    cfg.node_id = "remote-node-1".to_string();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.show_server_list = true;
+    app.identity_persisted = false;
+    let transport = Arc::new(Step5Transport::default());
+    app.node_transport = transport.clone();
+    app.nodes.nodes.push(NodeRecord {
+        id: "remote-node-1".to_string(),
+        name: "Build box".to_string(),
+        address: "https://node.example.test:38412".to_string(),
+        certificate_fingerprint: "ab".repeat(32),
+        agent_version: "0.3.7".to_string(),
+        protocol_version: crafthost::node::PROTOCOL_VERSION,
+        last_seen: 1_700_000_000,
+        status: NodeStatus::Online,
+        token_hash: crafthost::node::token::hash_token(&"11".repeat(32)),
+    });
+    assert!(app.server_is_remote("remote-1"));
+    assert_eq!(app.server_node_id("remote-1"), "remote-node-1");
+    assert!(!app.server_node_offline("remote-1"));
+    assert!(app.node_for_server("remote-1").is_ok());
+
+    // Start reads properties and issues Start through the node client.
+    app.start_server("remote-1");
+    assert_eq!(transport.count_start(), 1);
+    assert!(transport.count("FileRead") >= 1);
+    assert_eq!(app.status_of("remote-1"), Status::Running);
+    assert!(!remote_dir.exists(), "no local folder may be touched");
+
+    // Console replay: tail 200, then only newer lines, with cursor tracking.
+    {
+        let mut console = transport.console.lock().unwrap();
+        for index in 0..250u64 {
+            console.push(crafthost::node::ConsoleLine {
+                seq: index + 1,
+                kind: LogKind::Info,
+                text: format!("line {index}"),
+            });
+        }
+    }
+    app.refresh_remote_server("remote-1");
+    let logs = app.runtime("remote-1").cache.logs.clone();
+    assert_eq!(logs.len(), crafthost::node::CONSOLE_REPLAY_LINES);
+    assert_eq!(logs.first().unwrap().text, "line 50");
+    assert_eq!(logs.last().unwrap().text, "line 249");
+    assert_eq!(
+        app.server_ui.get("remote-1").unwrap().remote_console_cursor,
+        250
+    );
+    {
+        let mut console = transport.console.lock().unwrap();
+        for seq in 251..=252u64 {
+            console.push(crafthost::node::ConsoleLine {
+                seq,
+                kind: LogKind::Info,
+                text: format!("line {}", seq - 1),
+            });
+        }
+    }
+    app.refresh_remote_server("remote-1");
+    let logs = app.runtime("remote-1").cache.logs.clone();
+    assert_eq!(logs.len(), 202);
+    assert_eq!(logs.last().unwrap().text, "line 251");
+    assert!(transport
+        .calls()
+        .iter()
+        .any(|op| matches!(op, WireOperation::Console { after_seq: 250, .. })));
+
+    // A restarted node runtime answers a stale cursor with a reset frame.
+    {
+        *transport.console.lock().unwrap() = (0..3u64)
+            .map(|index| crafthost::node::ConsoleLine {
+                seq: index + 1,
+                kind: LogKind::Info,
+                text: format!("fresh {index}"),
+            })
+            .collect();
+    }
+    app.refresh_remote_server("remote-1");
+    let logs = app.runtime("remote-1").cache.logs.clone();
+    assert_eq!(logs.len(), 3);
+    assert_eq!(logs[0].text, "fresh 0");
+    assert_eq!(
+        app.server_ui.get("remote-1").unwrap().remote_console_cursor,
+        3
+    );
+
+    // Players come from the node mirror, not a local socket probe.
+    {
+        *transport.players.lock().unwrap() = vec![Player {
+            name: "Steve".to_string(),
+            joined: "12:00:00".to_string(),
+        }];
+        *transport.online_count.lock().unwrap() = Some(2);
+    }
+    app.refresh_remote_server("remote-1");
+    let runtime = app.runtime("remote-1");
+    assert_eq!(runtime.cache.players.len(), 1);
+    assert_eq!(runtime.cache.players[0].name, "Steve");
+    assert_eq!(runtime.cache.online_count, Some(2));
+
+    // Commands, files, settings load and backups all use the node client.
+    app.send_command("remote-1", "say hello");
+    assert!(transport.calls().iter().any(|op| matches!(
+        op,
+        WireOperation::Command { command, .. } if command == "say hello"
+    )));
+    app.write_server_file(
+        "remote-1",
+        Path::new("server.properties"),
+        "server-port=25570\n",
+        "server-port=25570\nmotd=hello\n",
+    )
+    .unwrap();
+    assert!(transport.calls().iter().any(|op| matches!(
+        op,
+        WireOperation::FileWrite { relative, text, .. }
+            if relative == Path::new("server.properties") && text.contains("motd=hello")
+    )));
+    app.load_server("remote-1");
+    assert_eq!(app.server_ui.get("remote-1").unwrap().port, 25570);
+    app.refresh_backups("remote-1");
+    assert!(transport.count("BackupList") >= 1);
+    assert!(app.server_ui.get("remote-1").unwrap().backups_at.is_some());
+    assert!(!remote_dir.exists());
+
+    // Offline: last known state and contact stay visible, start/edit refuse.
+    let last_contact = app.server_last_contact("remote-1").unwrap();
+    assert!(last_contact > 0);
+    transport.fail.store(true, Ordering::SeqCst);
+    app.refresh_remote_server("remote-1");
+    assert!(app.server_node_offline("remote-1"));
+    assert_eq!(app.status_of("remote-1"), Status::Running);
+    assert_eq!(app.server_last_contact("remote-1"), Some(last_contact));
+    assert!(app
+        .server_offline_reason("remote-1")
+        .unwrap()
+        .contains("last contact"));
+    let starts = transport.count_start();
+    app.start_server("remote-1");
+    assert_eq!(transport.count_start(), starts);
+    assert!(app
+        .write_server_file("remote-1", Path::new("server.properties"), "a", "b")
+        .unwrap_err()
+        .contains("offline"));
+    assert!(app.node_for_server("remote-1").is_err());
+    assert!(!remote_dir.exists());
+
+    // Reconnect through the Nodes action brings the server back without restart.
+    transport.fail.store(false, Ordering::SeqCst);
+    app.test_node("remote-node-1").unwrap();
+    assert!(!app.server_node_offline("remote-1"));
+    app.refresh_remote_server("remote-1");
+    assert_eq!(app.status_of("remote-1"), Status::Running);
+
+    // Share rules: view-only cannot start/stop/command/edit; control can.
+    let view = UserAccount {
+        id: "u-view".to_string(),
+        username: "Viewer".to_string(),
+        role: Role::User,
+        password_hash: String::new(),
+        created_at: 2,
+    };
+    let control = UserAccount {
+        id: "u-control".to_string(),
+        username: "Controller".to_string(),
+        role: Role::User,
+        password_hash: String::new(),
+        created_at: 3,
+    };
+    app.users.users.push(view.clone());
+    app.users.users.push(control.clone());
+    app.cfg.shares.push(ServerShare {
+        server_id: "remote-1".to_string(),
+        user_id: view.id.clone(),
+        access: ShareLevel::View,
+    });
+    app.cfg.shares.push(ServerShare {
+        server_id: "remote-1".to_string(),
+        user_id: control.id.clone(),
+        access: ShareLevel::Control,
+    });
+
+    app.session = Some(view.id.clone());
+    let starts = transport.count_start();
+    let stops = transport.count_stop();
+    let commands = transport.count_command();
+    let writes = transport.count("FileWrite");
+    app.start_server("remote-1");
+    app.stop_server("remote-1");
+    app.send_command("remote-1", "say view");
+    assert!(app
+        .write_server_file("remote-1", Path::new("server.properties"), "a", "b")
+        .unwrap_err()
+        .contains("view-only"));
+    app.create_backup("remote-1");
+    assert_eq!(transport.count_start(), starts);
+    assert_eq!(transport.count_stop(), stops);
+    assert_eq!(transport.count_command(), commands);
+    assert_eq!(transport.count("FileWrite"), writes);
+
+    app.session = Some(control.id.clone());
+    app.write_server_file("remote-1", Path::new("server.properties"), "a", "b")
+        .unwrap();
+    assert!(transport.count("FileWrite") > writes);
+    app.send_command("remote-1", "say control");
+    assert!(transport.count_command() > commands);
+    app.stop_server("remote-1");
+    assert!(transport.count_stop() > stops);
+    assert_eq!(app.status_of("remote-1"), Status::Stopped);
+    assert!(!remote_dir.exists());
+}
+
+#[test]
+fn remote_server_offline_ui_shows_last_contact_and_hides_start() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let remote_dir =
+        std::env::temp_dir().join(format!("crafthost-step5-ui-offline-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&remote_dir);
+    let mut cfg = server_config("ui-remote", "UI Remote", &remote_dir);
+    cfg.node_id = "offline-node".to_string();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.identity_persisted = false;
+    app.show_server_list = true;
+    app.nodes.nodes.push(crafthost::node::NodeRecord {
+        id: "offline-node".to_string(),
+        name: "Offline box".to_string(),
+        address: "https://node.example.test:38412".to_string(),
+        certificate_fingerprint: "ab".repeat(32),
+        agent_version: "0.3.7".to_string(),
+        protocol_version: crafthost::node::PROTOCOL_VERSION,
+        last_seen: 1_700_000_000,
+        status: crafthost::node::NodeStatus::Offline,
+        token_hash: crafthost::node::token::hash_token(&"11".repeat(32)),
+    });
+    let known = app.runtime("ui-remote");
+    known.apply_remote_status(Status::Running);
+    assert!(app.server_node_offline("ui-remote"));
+    assert!(app.server_last_contact_label("ui-remote").contains("2023"));
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Node offline").is_some());
+    assert_eq!(harness.query_all_by_label("Start").count(), 0);
+    assert!(!remote_dir.exists());
+}
+
+#[test]
+fn remote_tabs_use_node_client_without_touching_a_local_folder() {
+    use crafthost::node::{NodeRecord, NodeStatus, WireOperation};
+
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let remote_dir =
+        std::env::temp_dir().join(format!("crafthost-step5-tabs-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&remote_dir);
+    let mut cfg = server_config("remote-tabs", "Remote Tabs", &remote_dir);
+    cfg.node_id = "remote-node-1".to_string();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.show_server_list = false;
+    app.identity_persisted = false;
+    let transport = Arc::new(Step5Transport::default());
+    app.node_transport = transport.clone();
+    app.nodes.nodes.push(NodeRecord {
+        id: "remote-node-1".to_string(),
+        name: "Build box".to_string(),
+        address: "https://node.example.test:38412".to_string(),
+        certificate_fingerprint: "ab".repeat(32),
+        agent_version: "0.3.7".to_string(),
+        protocol_version: crafthost::node::PROTOCOL_VERSION,
+        last_seen: 1_700_000_000,
+        status: NodeStatus::Online,
+        token_hash: crafthost::node::token::hash_token(&"11".repeat(32)),
+    });
+    app.load_server("remote-tabs");
+    app.tab = Tab::Settings;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label("Save properties").click();
+    harness.run_steps(2);
+    assert!(transport
+        .calls()
+        .iter()
+        .any(|op| matches!(op, WireOperation::WriteProperties { .. })));
+
+    harness.state_mut().tab = Tab::Files;
+    harness.run_steps(2);
+    assert!(transport.count("FileList") >= 1);
+    harness.state_mut().tab = Tab::Backups;
+    harness.run_steps(2);
+    assert!(transport.count("BackupList") >= 1);
+    harness.state_mut().tab = Tab::Console;
+    harness.run_steps(2);
+    assert!(!remote_dir.exists());
 }

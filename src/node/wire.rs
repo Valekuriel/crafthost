@@ -48,6 +48,20 @@ pub enum WireOperation {
         server_id: String,
         command: String,
     },
+    CommandAndWait {
+        server_id: String,
+        command: String,
+    },
+    Console {
+        server_id: String,
+        after_seq: u64,
+    },
+    Players {
+        server_id: String,
+    },
+    Kill {
+        server_id: String,
+    },
     FileList {
         root: PathBuf,
         relative: PathBuf,
@@ -62,11 +76,34 @@ pub enum WireOperation {
         original: String,
         text: String,
     },
+    CreateFolder {
+        root: PathBuf,
+        relative: PathBuf,
+        name: String,
+    },
+    RenameEntry {
+        root: PathBuf,
+        relative: PathBuf,
+        new_name: String,
+    },
+    DeleteFile {
+        root: PathBuf,
+        relative: PathBuf,
+    },
+    InstallFile(crate::node::protocol::InstallFileRequest),
+    WriteProperties {
+        dir: PathBuf,
+        properties: crate::minecraft::Properties,
+    },
     BackupList {
         server_dir: PathBuf,
     },
     BackupCreate(BackupCreateRequest),
     BackupRestore(BackupRestoreRequest),
+    DeleteBackup {
+        path: PathBuf,
+    },
+    PruneBackups(crate::node::protocol::BackupPruneRequest),
 }
 
 impl WireOperation {
@@ -82,6 +119,23 @@ impl WireOperation {
             Self::Command { server_id, command } => NodeRequest::Command {
                 server_id: server_id.clone(),
                 command: command.clone(),
+            },
+            Self::CommandAndWait { server_id, command } => NodeRequest::CommandAndWait {
+                server_id: server_id.clone(),
+                command: command.clone(),
+            },
+            Self::Console {
+                server_id,
+                after_seq,
+            } => NodeRequest::Console {
+                server_id: server_id.clone(),
+                after_seq: *after_seq,
+            },
+            Self::Players { server_id } => NodeRequest::Players {
+                server_id: server_id.clone(),
+            },
+            Self::Kill { server_id } => NodeRequest::Kill {
+                server_id: server_id.clone(),
             },
             Self::FileList { root, relative } => NodeRequest::ListFiles {
                 root: root.clone(),
@@ -102,11 +156,40 @@ impl WireOperation {
                 original: original.clone(),
                 text: text.clone(),
             },
+            Self::CreateFolder {
+                root,
+                relative,
+                name,
+            } => NodeRequest::CreateFolder {
+                root: root.clone(),
+                relative: relative.clone(),
+                name: name.clone(),
+            },
+            Self::RenameEntry {
+                root,
+                relative,
+                new_name,
+            } => NodeRequest::RenameEntry {
+                root: root.clone(),
+                relative: relative.clone(),
+                new_name: new_name.clone(),
+            },
+            Self::DeleteFile { root, relative } => NodeRequest::DeleteFile {
+                root: root.clone(),
+                relative: relative.clone(),
+            },
+            Self::InstallFile(request) => NodeRequest::InstallFile(request.clone()),
+            Self::WriteProperties { dir, properties } => NodeRequest::WriteProperties {
+                dir: dir.clone(),
+                properties: properties.clone(),
+            },
             Self::BackupList { server_dir } => NodeRequest::ListBackups {
                 server_dir: server_dir.clone(),
             },
             Self::BackupCreate(request) => NodeRequest::CreateBackup(request.clone()),
             Self::BackupRestore(request) => NodeRequest::RestoreBackup(request.clone()),
+            Self::DeleteBackup { path } => NodeRequest::DeleteBackup { path: path.clone() },
+            Self::PruneBackups(request) => NodeRequest::PruneBackups(request.clone()),
         }
     }
 }
@@ -190,12 +273,30 @@ pub fn reply_matches(operation: &WireOperation, reply: &NodeReply) -> bool {
             matches!(reply, NodeReply::Unit) || matches!(reply, NodeReply::Stopped(_))
         }
         WireOperation::Command { .. } => matches!(reply, NodeReply::Delivered(_)),
+        WireOperation::CommandAndWait { .. } => matches!(reply, NodeReply::Confirmed(_)),
+        WireOperation::Console { .. } => matches!(reply, NodeReply::Console { .. }),
+        WireOperation::Players { .. } => matches!(reply, NodeReply::Players { .. }),
+        WireOperation::Kill { .. } => matches!(reply, NodeReply::Unit),
         WireOperation::FileList { .. } => matches!(reply, NodeReply::Files(_)),
         WireOperation::FileRead { .. } => matches!(reply, NodeReply::Text(_)),
-        WireOperation::FileWrite { .. } => matches!(reply, NodeReply::Unit),
+        WireOperation::FileWrite { .. }
+        | WireOperation::CreateFolder { .. }
+        | WireOperation::RenameEntry { .. }
+        | WireOperation::DeleteFile { .. }
+        | WireOperation::InstallFile(_)
+        | WireOperation::WriteProperties { .. } => match reply {
+            NodeReply::Unit => true,
+            NodeReply::Path(_) => matches!(
+                operation,
+                WireOperation::CreateFolder { .. } | WireOperation::RenameEntry { .. }
+            ),
+            _ => false,
+        },
         WireOperation::BackupList { .. } => matches!(reply, NodeReply::Backups(_)),
         WireOperation::BackupCreate(_) => matches!(reply, NodeReply::BackupCreated(_)),
         WireOperation::BackupRestore(_) => matches!(reply, NodeReply::Restored(_)),
+        WireOperation::DeleteBackup { .. } => matches!(reply, NodeReply::Unit),
+        WireOperation::PruneBackups(_) => matches!(reply, NodeReply::PruneOutcome(_)),
     }
 }
 

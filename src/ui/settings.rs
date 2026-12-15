@@ -238,7 +238,7 @@ impl App {
     /// restarts. Edits save immediately and never enter the runtime draft.
     fn command_schedule_card(&mut self, ui: &mut egui::Ui, id: &str) {
         let schedules = self.cfg.schedules(id);
-        let can_control = self.can_control_server(id);
+        let can_control = self.can_control_server(id) && !self.server_node_offline(id);
         let mut tasks = schedules.commands.clone();
         let mut changed = false;
         let mut add = false;
@@ -480,7 +480,8 @@ impl App {
             self.java_list.clone()
         };
         let releases: Vec<String> = self.releases.clone();
-        let eula_ok = minecraft::eula_accepted(&cfg.dir);
+        let remote_server = self.server_is_remote(id);
+        let eula_ok = !remote_server && minecraft::eula_accepted(&cfg.dir);
         let required_java = self.required_java_for(id, &cfg.jar_path());
         // A job that started before a Pro toggle may already be replacing files.
         // Do not let the visible Pro state change underneath it.
@@ -526,7 +527,7 @@ impl App {
             }
         };
 
-        let can_control = self.can_control_server(id);
+        let can_control = self.can_control_server(id) && !self.server_node_offline(id);
         let mut save_runtime = false;
         let mut save_props = false;
         let mut accept_eula = false;
@@ -1514,6 +1515,11 @@ impl App {
         if accept_eula {
             if !can_control {
                 self.toast("You have view-only access to this server.", true);
+            } else if self.server_is_remote(id) {
+                self.toast(
+                    "Edit eula.txt in this server's remote Files tab to accept the EULA.",
+                    true,
+                );
             } else {
                 match minecraft::accept_eula(&cfg.dir) {
                     Ok(()) => self.toast("EULA accepted - the server can start now.", false),
@@ -1557,7 +1563,14 @@ impl App {
             self.toast("Properties reloaded from disk.", false);
         }
         if open_folder {
-            minecraft::reveal_dir(&cfg.dir);
+            if self.server_is_remote(id) {
+                self.toast(
+                    "This server's folder is on its remote node. Open it from the Files tab.",
+                    true,
+                );
+            } else {
+                minecraft::reveal_dir(&cfg.dir);
+            }
         }
         if remove {
             if can_control {

@@ -4565,13 +4565,22 @@ impl App {
             // opened before that job started must not slip past the guard.
             if !self.can_control_server(&id) {
                 self.toast("You have view-only access to this server.", true);
+            } else if let Some(reason) = self.server_offline_reason(&id) {
+                self.toast(reason, true);
             } else if self.job_in_flight(&id) {
                 self.toast(
                     "Wait for the running background job to finish before deleting a backup.",
                     true,
                 );
             } else {
-                match self.node.delete_backup(&path) {
+                let node = match self.node_for_server(&id) {
+                    Ok(node) => node,
+                    Err(error) => {
+                        self.toast(error, true);
+                        return;
+                    }
+                };
+                match node.delete_backup(&path) {
                     Ok(()) => {
                         let server_name = self
                             .cfg

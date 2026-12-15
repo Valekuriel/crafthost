@@ -11,7 +11,10 @@ use crate::files::{self, InstallPlan};
 use crate::java_cleanup;
 use crate::java_runtime::{self, Prepared};
 use crate::node::identity::NodeIdentity;
-use crate::node::protocol::{CleanupJavaRequest, InstallJavaRequest, NodeReply, NodeRequest};
+use crate::node::protocol::{
+    CleanupJavaRequest, ConsoleLine, InstallJavaRequest, NodeReply, NodeRequest,
+    CONSOLE_REPLAY_LINES,
+};
 use crate::node::Node;
 use crate::runtime::Runtime;
 
@@ -105,6 +108,62 @@ impl Node for LocalNode {
                     .with_runtime(&server_id, Runtime::live_status)
                     .unwrap_or(crate::runtime::Status::Stopped);
                 Ok(NodeReply::Status(status))
+            }
+            NodeRequest::Console {
+                server_id,
+                after_seq,
+            } => {
+                let answer = self.with_runtime(&server_id, |runtime| {
+                    let g = runtime.shared.lock();
+                    let lines: Vec<ConsoleLine> = g
+                        .logs
+                        .iter()
+                        .map(|line| ConsoleLine {
+                            seq: line.seq,
+                            kind: line.kind,
+                            text: line.text.clone(),
+                        })
+                        .collect();
+                    // Serve only the short replay tail. A cursor outside that
+                    // window is stale (a reconnected panel or a restarted
+                    // runtime), so answer with a reset frame and the tail.
+                    let skip = lines.len().saturating_sub(CONSOLE_REPLAY_LINES);
+                    let replay: Vec<ConsoleLine> = lines[skip..].to_vec();
+                    let first_seq = replay.first().map(|line| line.seq).unwrap_or(0);
+                    let last_seq = replay.last().map(|line| line.seq).unwrap_or(0);
+                    let reset = after_seq > 0 && (after_seq > last_seq || after_seq < first_seq);
+                    let selected: Vec<ConsoleLine> = if after_seq == 0 || reset {
+                        replay
+                    } else {
+                        replay
+                            .into_iter()
+                            .filter(|line| line.seq > after_seq)
+                            .collect()
+                    };
+                    let cursor = selected.last().map(|line| line.seq).unwrap_or(if reset {
+                        0
+                    } else {
+                        after_seq.min(last_seq)
+                    });
+                    (selected, cursor, reset)
+                });
+                let (lines, cursor, reset) = answer.unwrap_or((Vec::new(), 0, false));
+                Ok(NodeReply::Console {
+                    lines,
+                    cursor,
+                    reset,
+                })
+            }
+            NodeRequest::Players { server_id } => {
+                let answer = self.with_runtime(&server_id, |runtime| {
+                    let g = runtime.shared.lock();
+                    (g.players.clone(), g.online_count)
+                });
+                let (players, online_count) = answer.unwrap_or((Vec::new(), None));
+                Ok(NodeReply::Players {
+                    players,
+                    online_count,
+                })
             }
             NodeRequest::ListFiles { root, relative } => {
                 files::list_directory(&root, &relative).map(NodeReply::Files)
@@ -365,5 +424,98 @@ impl Node for LocalNode {
         );
         report.automatic = request.automatic;
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::identity::NodeIdentity;
+    use crate::runtime::Runtime;
+
+    #[test]
+    fn console_replay_keeps_the_short_tail_and_incremental_cursor() {
+        let ctx = egui::Context::default();
+        let runtime = Runtime::new(&ctx);
+        for index in 0..250 {
+            runtime.shared.ingest(&format!("line {index}"));
+        }
+        let node = LocalNode::new(&ctx, NodeIdentity::local_default(), std::env::temp_dir());
+        node.attach_runtime("srv", runtime);
+
+        let (lines, cursor, reset) = match node
+            .execute(NodeRequest::Console {
+                server_id: "srv".to_string(),
+                after_seq: 0,
+            })
+            .unwrap()
+        {
+            NodeReply::Console {
+                lines,
+                cursor,
+                reset,
+            } => (lines, cursor, reset),
+            _ => panic!("expected console reply"),
+        };
+        assert_eq!(lines.len(), CONSOLE_REPLAY_LINES);
+        assert_eq!(lines.first().unwrap().text, "line 50");
+        assert_eq!(lines.last().unwrap().text, "line 249");
+        assert_eq!(cursor, 250);
+        assert!(!reset);
+
+        let (lines, cursor, reset) = match node
+            .execute(NodeRequest::Console {
+                server_id: "srv".to_string(),
+                after_seq: cursor,
+            })
+            .unwrap()
+        {
+            NodeReply::Console {
+                lines,
+                cursor,
+                reset,
+            } => (lines, cursor, reset),
+            _ => panic!("expected console reply"),
+        };
+        assert!(lines.is_empty());
+        assert_eq!(cursor, 250);
+        assert!(!reset);
+
+        let (lines, cursor, reset) = match node
+            .execute(NodeRequest::Console {
+                server_id: "srv".to_string(),
+                after_seq: 400,
+            })
+            .unwrap()
+        {
+            NodeReply::Console {
+                lines,
+                cursor,
+                reset,
+            } => (lines, cursor, reset),
+            _ => panic!("expected console reply"),
+        };
+        assert_eq!(lines.len(), CONSOLE_REPLAY_LINES);
+        assert_eq!(cursor, 250);
+        assert!(reset);
+
+        let (lines, cursor, reset) = match node
+            .execute(NodeRequest::Console {
+                server_id: "srv".to_string(),
+                after_seq: 10,
+            })
+            .unwrap()
+        {
+            NodeReply::Console {
+                lines,
+                cursor,
+                reset,
+            } => (lines, cursor, reset),
+            _ => panic!("expected console reply"),
+        };
+        assert_eq!(lines.len(), CONSOLE_REPLAY_LINES);
+        assert_eq!(lines.first().unwrap().text, "line 50");
+        assert_eq!(cursor, 250);
+        assert!(reset);
     }
 }

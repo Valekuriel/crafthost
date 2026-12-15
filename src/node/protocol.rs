@@ -13,7 +13,7 @@ use crate::java_runtime::{RuntimeEntry, RuntimeInfo};
 use crate::minecraft::{JavaInstall, Properties};
 use crate::model::ServerConfig;
 use crate::node::identity::NodeIdentity;
-use crate::runtime::{Status, StopOutcome};
+use crate::runtime::{LogKind, Player, Status, StopOutcome};
 use crate::schedule::{RestartResult, RunOutcome, ScheduleAction, Scheduler, ServerSchedules};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -74,6 +74,18 @@ pub struct CleanupJavaRequest {
     pub automatic: bool,
 }
 
+/// Lines kept on the node for a reconnecting panel. This is a short replay
+/// buffer, not the full server log.
+pub const CONSOLE_REPLAY_LINES: usize = 200;
+
+/// One console line returned by the node's console replay buffer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsoleLine {
+    pub seq: u64,
+    pub kind: LogKind,
+    pub text: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum NodeRequest {
     Identity,
@@ -93,6 +105,14 @@ pub enum NodeRequest {
         command: String,
     },
     Status {
+        server_id: String,
+    },
+    /// Returns console lines after `after_seq`. Zero asks for the replay tail.
+    Console {
+        server_id: String,
+        after_seq: u64,
+    },
+    Players {
         server_id: String,
     },
     ListFiles {
@@ -213,6 +233,15 @@ pub enum NodeReply {
     Delivered(bool),
     Confirmed(Option<bool>),
     Status(Status),
+    Console {
+        lines: Vec<ConsoleLine>,
+        cursor: u64,
+        reset: bool,
+    },
+    Players {
+        players: Vec<Player>,
+        online_count: Option<u32>,
+    },
     Files(Vec<FileEntry>),
     Text(String),
     Path(PathBuf),

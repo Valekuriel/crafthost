@@ -55,7 +55,12 @@ pub fn whitelist_names(dir: &Path) -> Option<Vec<String>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
         Err(_) => return None,
     };
-    let entries = serde_json::from_str::<Vec<serde_json::Value>>(&text).ok()?;
+    parse_whitelist_names(&text)
+}
+
+/// Parses whitelist.json text, including text read from a remote node.
+pub fn parse_whitelist_names(text: &str) -> Option<Vec<String>> {
+    let entries = serde_json::from_str::<Vec<serde_json::Value>>(text).ok()?;
     let mut names: Vec<String> = Vec::new();
     for name in entries
         .iter()
@@ -239,6 +244,21 @@ impl Properties {
     pub fn load(dir: &Path) -> Self {
         let properties = dir.join("server.properties");
         let text = fs::read_to_string(&properties).unwrap_or_default();
+        let mut parsed = Self::from_text(&text);
+        if !properties.exists() {
+            // Proxies do not have server.properties. Read their bind address so
+            // the app's port reservation and duplicate-port checks still work.
+            if let Some(port) = proxy_port(dir) {
+                parsed
+                    .lines
+                    .push(PropLine::Entry("server-port".to_string(), port.to_string()));
+            }
+        }
+        parsed
+    }
+
+    /// Parses server.properties text read from a file or a remote node.
+    pub fn from_text(text: &str) -> Self {
         let mut lines = Vec::new();
         for raw in text.lines() {
             let trimmed = raw.trim();
@@ -251,13 +271,6 @@ impl Properties {
                 ));
             } else {
                 lines.push(PropLine::Comment(raw.to_string()));
-            }
-        }
-        if !properties.exists() {
-            // Proxies do not have server.properties. Read their bind address so
-            // the app's port reservation and duplicate-port checks still work.
-            if let Some(port) = proxy_port(dir) {
-                lines.push(PropLine::Entry("server-port".to_string(), port.to_string()));
             }
         }
         Self { lines }

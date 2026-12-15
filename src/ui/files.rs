@@ -10,7 +10,7 @@ use crate::backup::human_size;
 use crate::catalog::CatalogMode;
 use crate::files::{self, EntryKind, FileEditor, FilesState, InstallDestination};
 use crate::minecraft::Properties;
-use crate::node::Node;
+use crate::node::{Node, NodeReply, NodeRequest};
 use crate::runtime::Status;
 use crate::theme;
 
@@ -102,16 +102,30 @@ impl App {
         // status.
         let status = self.live_status_of(id);
         let busy = self.job_in_flight(id);
-        let can_control = self.can_control_server(id);
+        let node_offline = self.server_node_offline(id);
+        let remote = self.server_is_remote(id);
+        let can_control = self.can_control_server(id) && !node_offline;
+        let node_result = self.node_for_server(id);
+        let node: Arc<dyn Node> = match &node_result {
+            Ok(node) => Arc::clone(node),
+            Err(error) => Arc::new(UnavailableNode(error.clone())),
+        };
         let mut state =
             std::mem::take(&mut self.server_ui.entry(id.to_string()).or_default().files);
         state.ensure_root(&root);
         let reload = !state.loaded || state.reload_requested || (!busy && state.was_busy);
         state.reload_requested = false;
         state.was_busy = busy;
-        let node = Arc::clone(&self.node);
         if reload {
-            reload_with_node(&mut state, node.as_ref());
+            match node_result {
+                Ok(_) => reload_with_node(&mut state, node.as_ref()),
+                Err(error) => state.apply_listing(Err(error)),
+            }
+        }
+        if node_offline && state.entries.is_empty() {
+            if let Some(reason) = self.server_offline_reason(id) {
+                state.error = Some(reason);
+            }
         }
         if !can_control {
             state.new_folder_open = false;
@@ -140,7 +154,9 @@ impl App {
                 .pending_delete
                 .as_deref()
                 .is_some_and(files::is_server_properties);
-        let props_dirty = tracking_props
+        let props_dirty = !remote
+            && !node_offline
+            && tracking_props
             && self
                 .server_ui
                 .get(id)
@@ -218,6 +234,17 @@ impl App {
     fn handle_install_request(&mut self, id: &str, request: InstallIntent) {
         // These are the same guards used by the rest of the file and server
         // actions: no parallel install-specific busy state.
+        if let Some(reason) = self.server_offline_reason(id) {
+            self.toast(reason, true);
+            return;
+        }
+        if self.server_is_remote(id) {
+            self.toast(
+                "Copying a local file into a remote server folder is not available yet. Upload it with the remote files client.",
+                true,
+            );
+            return;
+        }
         if self.live_status_of(id).is_active() {
             self.toast(INSTALL_RUNNING, true);
             return;
@@ -1562,4 +1589,14 @@ fn modified_label(modified: Option<SystemTime>, compact: bool) -> String {
     };
     let utc = DateTime::<chrono::Utc>::from(modified);
     utc.with_timezone(&Local).format(format).to_string()
+}
+
+/// Node stand-in used when a remote server's node is offline. Every file action
+/// fails with the offline reason instead of falling back to a local folder.
+struct UnavailableNode(String);
+
+impl Node for UnavailableNode {
+    fn execute(&self, _request: NodeRequest) -> Result<NodeReply, String> {
+        Err(self.0.clone())
+    }
 }

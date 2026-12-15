@@ -64,7 +64,7 @@ impl Status {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LogKind {
     Info,
     Warn,
@@ -85,7 +85,7 @@ pub struct LogLine {
     pub history: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Player {
     pub name: String,
     pub joined: String,
@@ -566,6 +566,9 @@ pub struct Inner {
     /// watching a child that replaced the one it was created for.
     pub generation: u64,
     pub next_log_seq: u64,
+    /// A remote node owns this server. There is no local child process, and
+    /// commands and state come from the node client instead of stdin.
+    pub remote: bool,
 }
 
 impl Default for Inner {
@@ -598,6 +601,7 @@ impl Default for Inner {
             // Start at 1 so `last_log_seq() == 0` means "nothing logged yet"
             // and a zero cursor includes the very first line.
             next_log_seq: 1,
+            remote: false,
         }
     }
 }
@@ -1421,7 +1425,83 @@ impl Runtime {
     }
 
     pub fn can_accept_commands(&self) -> bool {
-        self.shared.lock().stdin.is_some()
+        let g = self.shared.lock();
+        g.stdin.is_some() || (g.remote && g.status.is_active())
+    }
+
+    /// Marks a runtime as a display mirror for a server on a remote node.
+    pub fn set_remote(&mut self, remote: bool) {
+        let mut g = self.shared.lock();
+        if g.remote != remote {
+            g.remote = remote;
+            drop(g);
+            self.shared.bump();
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.shared.lock().remote
+    }
+
+    /// Applies the status reported by a remote node without changing the local
+    /// display log or player list.
+    pub fn apply_remote_status(&mut self, status: Status) {
+        let mut g = self.shared.lock();
+        g.remote = true;
+        g.status = status;
+        g.crashed = status == Status::StoppedUnexpectedly;
+        if status == Status::StoppedUnexpectedly {
+            g.exit_note =
+                Some("the remote node reported that the server stopped unexpectedly".to_string());
+        } else if !status.is_active() {
+            g.exit_note = None;
+            g.child = None;
+            g.stdin = None;
+            g.server_process = None;
+            g.external = false;
+        }
+        drop(g);
+        self.shared.bump();
+        self.refresh();
+    }
+
+    /// Applies console lines from a remote node. A reset frame replaces the
+    /// local mirror first, so a node restart or a skipped tail starts clean.
+    pub fn apply_remote_console(&mut self, lines: &[crate::node::ConsoleLine], reset: bool) {
+        if reset {
+            let mut g = self.shared.lock();
+            g.remote = true;
+            g.logs.clear();
+            g.players.clear();
+            g.online_count = None;
+            g.online_count_at = None;
+            drop(g);
+        }
+        {
+            let mut g = self.shared.lock();
+            g.remote = true;
+        }
+        for line in lines {
+            self.shared.ingest(&line.text);
+        }
+        self.shared.bump();
+        self.refresh();
+    }
+
+    /// Replaces the mirrored player list with the list from the node.
+    pub fn apply_remote_players(&mut self, players: Vec<Player>, online_count: Option<u32>) {
+        let mut g = self.shared.lock();
+        g.remote = true;
+        g.players = players;
+        if let Some(count) = online_count {
+            g.online_count = Some(count);
+        } else {
+            g.online_count = Some(g.players.len() as u32);
+        }
+        g.online_count_at = Some(Instant::now());
+        drop(g);
+        self.shared.bump();
+        self.refresh();
     }
 
     /// Config the current/last process was launched with (not the current draft).
@@ -3056,6 +3136,7 @@ mod live_tests {
             id: "live".to_string(),
             name: "live test".to_string(),
             owner: String::new(),
+            node_id: String::new(),
             dir: dir.clone(),
             jar: "server.jar".to_string(),
             launch_args: String::new(),
@@ -3177,6 +3258,7 @@ mod live_tests {
             id: "live-paper".to_string(),
             name: "live Paper test".to_string(),
             owner: String::new(),
+            node_id: String::new(),
             dir: dir.clone(),
             jar: "server.jar".to_string(),
             launch_args: String::new(),
@@ -3293,6 +3375,7 @@ mod live_tests {
             id: "live-java25".to_string(),
             name: "live Java 25 test".to_string(),
             owner: String::new(),
+            node_id: String::new(),
             dir: dir.clone(),
             jar: "server.jar".to_string(),
             launch_args: String::new(),

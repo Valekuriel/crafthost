@@ -78,7 +78,7 @@ impl App {
             })
             .unwrap_or_default();
         let busy = self.job_in_flight(id);
-        let can_control = self.can_control_server(id);
+        let can_control = self.can_control_server(id) && !self.server_node_offline(id);
         let schedules = self.cfg.schedules(id);
         let mut backup_policy = schedules.backup.clone();
         let mut when = if backup_policy.daily.is_some() {
@@ -106,7 +106,7 @@ impl App {
                 if theme::ghost_button(ui, "Refresh").clicked() {
                     refresh = true;
                 }
-                if theme::ghost_button(ui, "Open folder").clicked() {
+                if !self.server_is_remote(id) && theme::ghost_button(ui, "Open folder").clicked() {
                     open_folder = true;
                 }
                 if busy {
@@ -433,7 +433,7 @@ impl App {
         if refresh {
             self.refresh_backups(id);
         }
-        if open_folder {
+        if open_folder && !self.server_is_remote(id) {
             if let Some(cfg) = self.cfg.find(id) {
                 minecraft::reveal_dir(&backup::backups_dir(&cfg.dir));
             }

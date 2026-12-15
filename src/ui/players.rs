@@ -80,20 +80,28 @@ impl App {
         if let Some(error) = self.runtime(&runtime_id).take_whitelist_error() {
             self.toast(error, true);
         }
+        let offline = self.server_node_offline(&runtime_id);
+        let remote = self.server_is_remote(&runtime_id);
         let port = self
             .server_ui
             .get(&runtime_id)
             .and_then(|ui| ui.started_port)
             .or_else(|| {
-                self.cfg
-                    .find(&runtime_id)
-                    .map(|cfg| crate::minecraft::Properties::load(&cfg.dir).port())
+                if remote {
+                    None
+                } else {
+                    self.cfg
+                        .find(&runtime_id)
+                        .map(|cfg| crate::minecraft::Properties::load(&cfg.dir).port())
+                }
             })
             .unwrap_or(25565);
         let (players, status, refused, whitelisted, adding, online_count, online_count_at) = {
             let runtime = self.runtime(&runtime_id);
             runtime.refresh();
-            runtime.probe_players(port);
+            if !remote && !offline {
+                runtime.probe_players(port);
+            }
             runtime.refresh();
             (
                 runtime.cache.players.clone(),
@@ -144,6 +152,20 @@ impl App {
             .map(|state| state.moderation_name.clone())
             .unwrap_or_default();
 
+        if offline {
+            theme::inset().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(format!(
+                        "Node offline - last contact {}. Showing the last known players and state.",
+                        self.server_last_contact_label(&runtime_id)
+                    ))
+                    .size(11.0)
+                    .color(theme::red()),
+                );
+            });
+            ui.add_space(4.0);
+        }
         ui.horizontal(|ui| {
             ui.label(RichText::new("Online players").size(14.0).strong());
             match known_count {
@@ -167,9 +189,15 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.runtime(&runtime_id).request_player_probe();
-                    if self.runtime(&runtime_id).can_accept_commands() {
-                        action = Some(PlayersAction::Command("list".to_string()));
+                    if !offline {
+                        if remote {
+                            self.refresh_remote_server(&runtime_id);
+                        } else {
+                            self.runtime(&runtime_id).request_player_probe();
+                        }
+                        if self.runtime(&runtime_id).can_accept_commands() {
+                            action = Some(PlayersAction::Command("list".to_string()));
+                        }
                     }
                     refresh_faces = true;
                 }
@@ -226,7 +254,7 @@ impl App {
                         }
                         ui.end_row();
                         for player in &players {
-                            let actionable = targetable_player_name(&player.name);
+                            let actionable = targetable_player_name(&player.name) && !offline;
                             let hint = "This name cannot be sent as one player command.";
                             let texture = self.player_faces.texture(ui.ctx(), &player.name);
                             player_head(ui, texture, &player.name);
@@ -305,8 +333,8 @@ impl App {
                         }
                         ui.end_row();
                         for entry in &refused {
-                            let actionable = targetable_player_name(&entry.name);
-                            let running = status == Status::Running;
+                            let actionable = targetable_player_name(&entry.name) && !offline;
+                            let running = status == Status::Running && !offline;
                             let can_whitelist = actionable && running && adding.is_none();
                             ui.vertical(|ui| {
                                 ui.label(
@@ -414,7 +442,7 @@ impl App {
             // Minecraft names are one token. Do not build a command from a
             // multi-word value that the server would parse as extra arguments.
             let one_name = targetable_player_name(name);
-            let online = status == Status::Running;
+            let online = status == Status::Running && !offline;
             let enabled = online && one_name;
             let hint = if !one_name {
                 "That name cannot be sent as one player command."

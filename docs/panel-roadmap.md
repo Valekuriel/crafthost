@@ -157,6 +157,38 @@ Implementation notes:
   edited; show the last known state and the last contact time.
 - Keep one owner and the same share rules for every server, local or remote.
 
+### Remote servers on nodes (implemented in Step 5)
+
+- Every `ServerConfig` has a `node_id`. An empty value, the literal `local`
+  id or this panel's local node id keeps the server local and uses the same
+  folder path and local node behaviour as before.
+- `App::node_for_server` returns the existing local `Node` for local servers
+  and an authenticated `RemoteNode` pinned to the enrolled node record for
+  remote servers. Start, stop, kill, restart, commands, console lines,
+  players, files, settings and backups all go through that node client
+  instead of direct folder access. Local firewall and Java preflight work is
+  skipped for remote starts.
+- The node protocol adds `Console { after_seq }` and `Players` replies. The
+  node answers console polling from its runtime log with the last 200 lines
+  on a fresh cursor (or a reset frame when the panel cursor is stale), so a
+  reconnected panel rebuilds its console without losing the tail. The app
+  polls remote nodes once per second while any remote server exists.
+- `NodeHealth` tracks whether each enrolled node answered and its last
+  successful contact time. A remote server on a missing, disabled, offline or
+  failing node is in the offline state: start, stop, commands, edits, restore
+  and backups are refused, while the UI shows the last known status and last
+  contact time. The Nodes screen offers Reconnect, and the frame tick probes
+  offline nodes so a returning node comes back without an app restart.
+- Ownership and shares are unchanged and enforced on every remote path with
+  the same owner, view and control rules as local servers. Remote node
+  requests ride the existing pinned TLS transport; the loopback listener
+  stays on `127.0.0.1` and tests use in-memory transports without opening a
+  socket.
+- Headless tests cover local `node_id` defaults, remote routing for every
+  control surface, the 200-line replay cursor/reset, offline refusal with
+  last contact display, reconnect, remote tabs without local folder access
+  and view/control share checks.
+
 ## Step 6: Panel core and data store
 
 - Split panel state out of the desktop `App` into a `panel` crate or module:

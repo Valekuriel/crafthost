@@ -79,6 +79,10 @@ pub struct ServerConfig {
     /// Account id of the server's owner. Empty in configs from before local
     /// accounts existed; the app assigns those servers to the first owner.
     pub owner: String,
+    /// Node that runs this server. Empty means the local node; a server with
+    /// the local node id also stays local and keeps the existing folder path.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub node_id: String,
     pub name: String,
     pub dir: PathBuf,
     pub jar: String,
@@ -143,6 +147,7 @@ impl Default for ServerConfig {
         Self {
             id: new_id(),
             owner: String::new(),
+            node_id: String::new(),
             name: "Minecraft server".to_string(),
             dir: PathBuf::new(),
             jar: "server.jar".to_string(),
@@ -182,6 +187,22 @@ impl ServerConfig {
             // gets the durable provider.
             tunnel_provider: TunnelProvider::Playit,
             ..Default::default()
+        }
+    }
+
+    /// True when this server runs on this panel's local node. An empty node
+    /// id and the literal local id both keep the old local behaviour.
+    pub fn is_local_node(&self, local_node_id: &str) -> bool {
+        let node = self.node_id.trim();
+        node.is_empty() || node == crate::node::LOCAL_NODE_ID || node == local_node_id
+    }
+
+    /// Node id used for routing; local servers report the literal local id.
+    pub fn routing_node_id(&self, local_node_id: &str) -> String {
+        if self.is_local_node(local_node_id) {
+            crate::node::LOCAL_NODE_ID.to_string()
+        } else {
+            self.node_id.trim().to_string()
         }
     }
 
@@ -415,6 +436,31 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_id_defaults_to_local_and_old_records_keep_working() {
+        let old: ServerConfig = serde_json::from_str(
+            r#"{"id":"s","name":"Server","dir":"C:\\srv","jar":"server.jar"}"#,
+        )
+        .unwrap();
+        assert!(old.node_id.is_empty());
+        assert!(old.is_local_node("local"));
+        assert_eq!(old.routing_node_id("local"), "local");
+
+        let remote: ServerConfig = serde_json::from_str(
+            r#"{"id":"r","name":"Remote","dir":"/srv/r","jar":"server.jar","node_id":"node-1"}"#,
+        )
+        .unwrap();
+        assert_eq!(remote.node_id, "node-1");
+        assert!(!remote.is_local_node("local"));
+        assert_eq!(remote.routing_node_id("local"), "node-1");
+        assert_eq!(remote.routing_node_id("node-1"), "local");
+        assert!(remote.is_local_node("node-1"));
+
+        let json = serde_json::to_string(&remote).unwrap();
+        let round: ServerConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(round.node_id, "node-1");
+    }
 
     #[test]
     fn old_configs_without_software_still_load() {

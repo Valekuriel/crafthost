@@ -177,6 +177,8 @@ pub struct ServerUi {
     /// this point may belong to the file that was rotated away, so they cannot
     /// anchor the new one. Also cleared by the console's Clear action.
     pub loaded_log_seq: Option<u64>,
+    /// Last console replay sequence received from a remote node.
+    pub remote_console_cursor: u64,
     /// Files-tab view state: current folder, cached listing and editor.
     pub files: FilesState,
     /// Modrinth discovery state for this server. Kept per server so switching
@@ -204,6 +206,7 @@ impl Default for ServerUi {
             moderation_name: String::new(),
             loaded_log_tail: Vec::new(),
             loaded_log_seq: None,
+            remote_console_cursor: 0,
             files: FilesState::default(),
             catalog: CatalogUi::default(),
         }
@@ -1339,6 +1342,10 @@ pub struct App {
     pub join_tokens: node::JoinTokens,
     pub nodes_ui: crate::ui::nodes::NodesUi,
     pub node_transport: Arc<dyn node::NodeTransport>,
+    /// Last contact health for remote nodes, shared with every remote client.
+    pub node_health: Arc<node::NodeHealth>,
+    pub node_probe_at: HashMap<String, Instant>,
+    pub remote_poll_at: Option<Instant>,
 
     pub new: NewServerForm,
     /// True while the small "server folder or Minecraft world?" chooser is open.
@@ -1648,6 +1655,9 @@ fn normalized_runtime_edit(stored: &ServerConfig, mut edited: ServerConfig) -> S
     // Ownership and shares have their own guarded setters. A Settings draft can
     // never change who owns the server.
     edited.owner = stored.owner.clone();
+    // The node assignment has its own routing data and is not part of the
+    // Settings draft; a stale draft must never move a server between nodes.
+    edited.node_id = stored.node_id.clone();
     if !edited.pro_mode && (edited.jar != stored.jar || edited.software != stored.software) {
         edited.launch_args.clear();
     }
@@ -1817,6 +1827,9 @@ impl App {
             join_tokens,
             nodes_ui: crate::ui::nodes::NodesUi::default(),
             node_transport: Arc::new(node::TlsNodeTransport),
+            node_health: Arc::new(node::NodeHealth::default()),
+            node_probe_at: HashMap::new(),
+            remote_poll_at: None,
             new: NewServerForm::default(),
             import_menu: false,
             import_pick: None,
@@ -2580,7 +2593,8 @@ impl App {
             .find(id)
             .cloned()
             .ok_or_else(|| "That server is no longer in the list.".to_string())?;
-        self.node.write_file(&cfg.dir, relative, original, text)?;
+        let node = self.node_for_server(id)?;
+        node.write_file(&cfg.dir, relative, original, text)?;
         self.log_audit(
             audit::action::FILE_EDIT,
             &cfg.name,
@@ -2659,19 +2673,411 @@ impl App {
     pub fn runtime(&mut self, id: &str) -> &mut Runtime {
         let ctx = self.ctx.clone();
         let node = Arc::clone(&self.node);
+        let remote = self.server_is_remote(id);
         let runtime = self
             .runtimes
             .entry(id.to_string())
             .or_insert_with(|| Runtime::new(&ctx));
-        node.attach_runtime(id, runtime.mirror());
+        if remote {
+            runtime.set_remote(true);
+        } else {
+            node.attach_runtime(id, runtime.mirror());
+        }
         runtime
     }
 
     /// Makes sure the node holds a handle on an app-owned runtime, including
-    /// runtimes inserted directly by tests.
+    /// runtimes inserted directly by tests. Remote servers have no local node
+    /// runtime to attach; the panel keeps their mirror only.
     fn sync_node_runtime(&self, id: &str) {
+        if self.server_is_remote(id) {
+            return;
+        }
         if let Some(runtime) = self.runtimes.get(id) {
             self.node.attach_runtime(id, runtime.mirror());
+        }
+    }
+
+    /// True when this server record points at an enrolled remote node.
+    pub fn server_is_remote(&self, id: &str) -> bool {
+        self.cfg
+            .find(id)
+            .is_some_and(|cfg| !cfg.is_local_node(&self.node_identity.id))
+    }
+
+    pub fn server_node_id(&self, id: &str) -> String {
+        self.cfg
+            .find(id)
+            .map(|cfg| cfg.routing_node_id(&self.node_identity.id))
+            .unwrap_or_else(|| node::LOCAL_NODE_ID.to_string())
+    }
+
+    fn remote_record_for(&self, id: &str) -> Option<&node::NodeRecord> {
+        let cfg = self.cfg.find(id)?;
+        if cfg.is_local_node(&self.node_identity.id) {
+            return None;
+        }
+        self.nodes.find(cfg.node_id.trim())
+    }
+
+    pub fn server_last_contact(&self, id: &str) -> Option<i64> {
+        let record = self.remote_record_for(id)?;
+        let health = self
+            .node_health
+            .contact(record.id.trim())
+            .map(|contact| contact.last_contact)
+            .unwrap_or(0);
+        Some(record.last_seen.max(health))
+    }
+
+    pub fn server_last_contact_label(&self, id: &str) -> String {
+        match self.server_last_contact(id) {
+            Some(seconds) if seconds > 0 => chrono::DateTime::from_timestamp(seconds, 0)
+                .map(|utc| {
+                    utc.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_else(|| format!("{seconds}")),
+            _ => "never".to_string(),
+        }
+    }
+
+    /// True when a remote server's node is missing, disabled or offline. Local
+    /// servers are always available.
+    pub fn server_node_offline(&self, id: &str) -> bool {
+        let Some(cfg) = self.cfg.find(id) else {
+            return false;
+        };
+        if cfg.is_local_node(&self.node_identity.id) {
+            return false;
+        }
+        let node_id = cfg.node_id.trim();
+        let Some(record) = self.nodes.find(node_id) else {
+            return true;
+        };
+        if record.is_disabled() {
+            return true;
+        }
+        if let Some(contact) = self.node_health.contact(node_id) {
+            if contact.online == Some(false) {
+                return true;
+            }
+            if contact.online == Some(true) {
+                return false;
+            }
+        }
+        matches!(
+            record.status,
+            node::NodeStatus::Offline | node::NodeStatus::Unknown
+        )
+    }
+
+    /// A user-facing reason when a remote server cannot be used right now.
+    pub fn server_offline_reason(&self, id: &str) -> Option<String> {
+        if !self.server_node_offline(id) {
+            return None;
+        }
+        let name = self
+            .cfg
+            .find(id)
+            .map(|cfg| cfg.name.clone())
+            .unwrap_or_else(|| id.to_string());
+        let cfg = self.cfg.find(id)?;
+        let node_id = cfg.node_id.trim();
+        let last = self.server_last_contact_label(id);
+        if let Some(record) = self.nodes.find(node_id) {
+            if record.is_disabled() {
+                return Some(format!(
+                    "The node for {name} is disabled. Last contact: {last}."
+                ));
+            }
+            Some(format!(
+                "The node for {name} is offline ({}, last contact: {last}).",
+                record.name
+            ))
+        } else {
+            Some(format!(
+                "The node for {name} is not enrolled. Last contact: {last}."
+            ))
+        }
+    }
+
+    /// Returns the node client for this server. Local servers get the existing
+    /// local node. Remote servers get an authenticated remote client pinned to
+    /// the enrolled record, and are refused while their node is offline.
+    pub fn node_for_server(&self, id: &str) -> Result<Arc<dyn Node>, String> {
+        let Some(cfg) = self.cfg.find(id) else {
+            return Err("That server is no longer in the list.".to_string());
+        };
+        if cfg.is_local_node(&self.node_identity.id) {
+            return Ok(Arc::clone(&self.node));
+        }
+        if let Some(reason) = self.server_offline_reason(id) {
+            return Err(reason);
+        }
+        let node_id = cfg.node_id.trim().to_string();
+        let record = self
+            .nodes
+            .find(&node_id)
+            .ok_or_else(|| format!("The node for {} is not enrolled.", cfg.name))?
+            .clone();
+        let panel_token = self.panel_token()?;
+        let target = node::NodeTarget {
+            address: record.address,
+            certificate_fingerprint: record.certificate_fingerprint,
+        };
+        Ok(Arc::new(node::RemoteNode::new(
+            node_id,
+            Arc::clone(&self.node_health),
+            Arc::clone(&self.node_transport),
+            target,
+            record.token_hash,
+            panel_token.as_str().to_string(),
+        )))
+    }
+
+    fn read_server_properties(
+        &self,
+        id: &str,
+        cfg: &crate::model::ServerConfig,
+    ) -> Result<Properties, String> {
+        if !self.server_is_remote(id) {
+            return Ok(Properties::load(&cfg.dir));
+        }
+        let node = self.node_for_server(id)?;
+        match node.read_file(&cfg.dir, Path::new("server.properties")) {
+            Ok(text) => Ok(Properties::from_text(&text)),
+            Err(error)
+                if error.to_lowercase().contains("no such file")
+                    || error.to_lowercase().contains("not found")
+                    || error.to_lowercase().contains("could not read") =>
+            {
+                Ok(Properties::default())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn sync_node_health(&mut self) {
+        let snapshot = self.node_health.snapshot();
+        let mut changed = false;
+        for record in &mut self.nodes.nodes {
+            if record.is_disabled() {
+                continue;
+            }
+            let Some(contact) = snapshot.get(&record.id) else {
+                continue;
+            };
+            match contact.online {
+                Some(true) => {
+                    let status_changed = record.status != node::NodeStatus::Online;
+                    let seen_changed = record.last_seen != contact.last_contact;
+                    if status_changed {
+                        record.status = node::NodeStatus::Online;
+                    }
+                    if seen_changed && contact.last_contact > record.last_seen {
+                        record.last_seen = contact.last_contact;
+                    }
+                    changed |= status_changed || seen_changed;
+                }
+                Some(false) if record.status != node::NodeStatus::Offline => {
+                    record.status = node::NodeStatus::Offline;
+                    changed = true;
+                }
+                Some(false) | None => {}
+            }
+        }
+        if changed && self.identity_persisted {
+            let _ = self.nodes.save(&crate::model::data_dir());
+        }
+    }
+
+    fn probe_node_internal(&mut self, node_id: &str) -> Result<(), String> {
+        let Some(record) = self.nodes.find(node_id).cloned() else {
+            return Err("That node is not enrolled.".to_string());
+        };
+        if record.is_disabled() {
+            return Err("This node is disabled.".to_string());
+        }
+        let panel_token = self.panel_token()?;
+        let target = node::NodeTarget {
+            address: record.address.clone(),
+            certificate_fingerprint: record.certificate_fingerprint.clone(),
+        };
+        let result = self.node_transport.call(
+            &target,
+            &record.token_hash,
+            panel_token.as_str(),
+            &node::test_request(),
+        );
+        match result {
+            Ok(response) => match node::reply_from_wire(response) {
+                Ok(node::NodeReply::Status(_)) => {
+                    let now = schedule::unix_now();
+                    self.node_health.record_success(node_id, now);
+                    if let Some(saved) = self.nodes.find_mut(node_id) {
+                        saved.status = node::NodeStatus::Online;
+                        saved.last_seen = now;
+                    }
+                    if self.identity_persisted {
+                        let _ = self.nodes.save(&crate::model::data_dir());
+                    }
+                    Ok(())
+                }
+                Ok(_) => {
+                    let error = "the node returned an unexpected test reply".to_string();
+                    self.node_health.record_failure(node_id, &error);
+                    Err(error)
+                }
+                Err(error) => {
+                    self.node_health.record_failure(node_id, &error);
+                    if let Some(saved) = self.nodes.find_mut(node_id) {
+                        saved.status = node::NodeStatus::Offline;
+                    }
+                    Err(error)
+                }
+            },
+            Err(error) => {
+                self.node_health.record_failure(node_id, &error);
+                if let Some(saved) = self.nodes.find_mut(node_id) {
+                    saved.status = node::NodeStatus::Offline;
+                }
+                if self.identity_persisted {
+                    let _ = self.nodes.save(&crate::model::data_dir());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Probes one remote node and brings it back online without a restart.
+    pub fn reconnect_node(&mut self, node_id: &str) -> Result<(), String> {
+        self.require_node_manager()?;
+        let result = self.probe_node_internal(node_id);
+        match &result {
+            Ok(()) => {
+                let name = self
+                    .nodes
+                    .find(node_id)
+                    .map(|record| record.name.clone())
+                    .unwrap_or_else(|| node_id.to_string());
+                self.nodes_ui.notice = Some(format!("Node {name} is online again."));
+                self.log_audit(audit::action::NODE_TEST, name, "Reconnected to the node");
+                self.poll_remote_nodes();
+            }
+            Err(error) => {
+                self.nodes_ui.error = Some(error.clone());
+            }
+        }
+        result
+    }
+
+    fn refresh_remote_server_internal(&mut self, id: &str) {
+        if !self.server_is_remote(id) || self.server_node_offline(id) {
+            return;
+        }
+        let node = match self.node_for_server(id) {
+            Ok(node) => node,
+            Err(_) => return,
+        };
+        let status_reply = node.execute(node::NodeRequest::Status {
+            server_id: id.to_string(),
+        });
+        match status_reply {
+            Ok(node::NodeReply::Status(status)) => {
+                let runtime = self.runtime(id);
+                runtime.set_remote(true);
+                runtime.apply_remote_status(status);
+            }
+            Ok(_) => {}
+            Err(_) => {
+                self.sync_node_health();
+                return;
+            }
+        }
+        let cursor = self
+            .server_ui
+            .get(id)
+            .map(|state| state.remote_console_cursor)
+            .unwrap_or(0);
+        if let Ok(node::NodeReply::Console {
+            lines,
+            cursor: next,
+            reset,
+        }) = node.execute(node::NodeRequest::Console {
+            server_id: id.to_string(),
+            after_seq: cursor,
+        }) {
+            let runtime = self.runtime(id);
+            runtime.set_remote(true);
+            runtime.apply_remote_console(&lines, reset);
+            let state = self.server_ui.entry(id.to_string()).or_default();
+            state.remote_console_cursor = next;
+        }
+        if let Ok(node::NodeReply::Players {
+            players,
+            online_count,
+        }) = node.execute(node::NodeRequest::Players {
+            server_id: id.to_string(),
+        }) {
+            let runtime = self.runtime(id);
+            runtime.set_remote(true);
+            runtime.apply_remote_players(players, online_count);
+        }
+        self.sync_node_health();
+    }
+
+    /// Polls remote node status, console replay and players for one server.
+    pub fn refresh_remote_server(&mut self, id: &str) {
+        self.refresh_remote_server_internal(id);
+    }
+
+    /// Polls enrolled nodes and every remote server. Called from the frame tick
+    /// and exposed for headless tests. Offline nodes are probed so a returning
+    /// node comes back without an app restart.
+    pub fn poll_remote_nodes(&mut self) {
+        let node_ids: Vec<String> = self
+            .nodes
+            .nodes
+            .iter()
+            .filter(|record| !record.is_disabled())
+            .map(|record| record.id.clone())
+            .collect();
+        let now = Instant::now();
+        for node_id in node_ids {
+            let offline = self
+                .node_health
+                .contact(&node_id)
+                .is_some_and(|c| c.online == Some(false))
+                || self.nodes.find(&node_id).is_some_and(|record| {
+                    matches!(
+                        record.status,
+                        node::NodeStatus::Offline | node::NodeStatus::Unknown
+                    )
+                });
+            let due = offline
+                || self
+                    .node_probe_at
+                    .get(&node_id)
+                    .is_none_or(|at| now.duration_since(*at) >= Duration::from_secs(5));
+            if due {
+                self.node_probe_at.insert(node_id.clone(), now);
+                let _ = self.probe_node_internal(&node_id);
+            }
+        }
+        self.sync_node_health();
+        let server_ids: Vec<String> = self
+            .cfg
+            .servers
+            .iter()
+            .filter(|cfg| !cfg.is_local_node(&self.node_identity.id))
+            .map(|cfg| cfg.id.clone())
+            .collect();
+        for id in server_ids {
+            if !self.server_node_offline(&id) {
+                self.refresh_remote_server_internal(&id);
+            }
         }
     }
 
@@ -2755,7 +3161,22 @@ impl App {
         let Some(cfg) = self.cfg.find(id).cloned() else {
             return;
         };
-        let props = Properties::load(&cfg.dir);
+        let remote = self.server_is_remote(id);
+        let cached_props = || {
+            self.server_ui
+                .get(id)
+                .filter(|ui| ui.props_loaded)
+                .map(|ui| ui.props.clone())
+        };
+        let offline = remote && self.server_node_offline(id);
+        let props = if offline {
+            cached_props().unwrap_or_default()
+        } else if remote {
+            self.read_server_properties(id, &cfg)
+                .unwrap_or_else(|_| cached_props().unwrap_or_default())
+        } else {
+            Properties::load(&cfg.dir)
+        };
         let port = props.port();
         let ui = self.server_ui.entry(id.to_string()).or_default();
         ui.props = props;
@@ -2763,8 +3184,21 @@ impl App {
         ui.port = port;
         // Session state starts from the server's own whitelist file, not from
         // a second copy in config.json.
+        let whitelisted = if remote {
+            if offline {
+                None
+            } else {
+                self.node_for_server(id).ok().and_then(|node| {
+                    node.read_file(&cfg.dir, Path::new("whitelist.json"))
+                        .ok()
+                        .and_then(|text| minecraft::parse_whitelist_names(&text))
+                })
+            }
+        } else {
+            minecraft::whitelist_names(&cfg.dir)
+        };
         let runtime = self.runtime(id);
-        if let Some(whitelisted) = minecraft::whitelist_names(&cfg.dir) {
+        if let Some(whitelisted) = whitelisted {
             runtime.observe_whitelist(whitelisted);
         }
     }
@@ -2778,7 +3212,13 @@ impl App {
         };
         let relative = PathBuf::from(relative);
         let path = cfg.dir.join(&relative);
-        let node = Arc::clone(&self.node);
+        let node = match self.node_for_server(id) {
+            Ok(node) => node,
+            Err(error) => {
+                self.toast(error, true);
+                return;
+            }
+        };
         let text = match node.read_file(&cfg.dir, &relative) {
             Ok(text) => text,
             Err(_) if !path.exists() => String::new(),
@@ -3557,6 +3997,10 @@ impl App {
             self.toast("You have view-only access to this server.", true);
             return;
         }
+        if let Some(reason) = self.server_offline_reason(id) {
+            self.toast(reason, true);
+            return;
+        }
         let target = self
             .cfg
             .find(id)
@@ -3575,6 +4019,15 @@ impl App {
     }
 
     pub(crate) fn start_server_with_firewall(&mut self, id: &str, ask_firewall: bool) {
+        if let Some(reason) = self.server_offline_reason(id) {
+            self.toast(reason, true);
+            return;
+        }
+        if self.server_is_remote(id) {
+            let _ = ask_firewall;
+            self.start_remote_server(id);
+            return;
+        }
         // Cleanup takes a snapshot of which runtimes a running server uses.
         // Blocking a start for the few seconds the scan runs keeps that
         // snapshot true and makes deleting a live runtime impossible.
@@ -3903,6 +4356,83 @@ impl App {
                 }
             }
             Err(err) => self.toast(err, true),
+        }
+    }
+
+    /// Starts a server that runs on an enrolled remote node. The request and
+    /// the remote server.properties read go through the node client; no local
+    /// firewall rule or local Java preflight runs for a remote machine.
+    fn start_remote_server(&mut self, id: &str) {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
+        if let Some(reason) = self.server_offline_reason(id) {
+            self.toast(reason, true);
+            return;
+        }
+        if self.restore_in_flight(id) {
+            self.toast(
+                "A restore is running for this server. Wait for it to finish.",
+                true,
+            );
+            return;
+        }
+        if self.job_in_flight(id) {
+            self.toast(
+                "Wait for the running background job to finish before starting the server.",
+                true,
+            );
+            return;
+        }
+        self.action_error = None;
+        self.commit_settings_draft(id);
+        let Some(cfg) = self.cfg.find(id).cloned() else {
+            self.toast(
+                "That server is no longer in the list. Create or import it again.",
+                true,
+            );
+            return;
+        };
+        let node = match self.node_for_server(id) {
+            Ok(node) => node,
+            Err(error) => {
+                self.toast(error, true);
+                return;
+            }
+        };
+        let port = self
+            .read_server_properties(id, &cfg)
+            .map(|props| props.port())
+            .unwrap_or(25565);
+        let runtime = self.runtime(id);
+        runtime.set_remote(true);
+        let java = if cfg.java_path.trim().is_empty() {
+            "java".to_string()
+        } else {
+            cfg.java_path.trim().to_string()
+        };
+        let started = node.start(StartRequest {
+            config: cfg.clone(),
+            java,
+            java_major: None,
+            port,
+        });
+        match started {
+            Ok(()) => {
+                if let Some(runtime) = self.runtimes.get_mut(id) {
+                    runtime.apply_remote_status(Status::Starting);
+                }
+                if let Some(ui) = self.server_ui.get_mut(id) {
+                    ui.restart_at = None;
+                    ui.started_port = Some(port);
+                }
+                self.refresh_remote_server(id);
+            }
+            Err(error) => {
+                self.toast(error, true);
+                self.refresh_remote_server(id);
+            }
         }
     }
 
@@ -4510,6 +5040,47 @@ impl App {
             self.toast("You have view-only access to this server.", true);
             return;
         }
+        if self.server_is_remote(id) {
+            let target = self
+                .cfg
+                .find(id)
+                .map(|cfg| cfg.name.clone())
+                .unwrap_or_else(|| id.to_string());
+            self.log_audit(audit::action::SERVER_STOP, target, "Stop requested");
+            self.stop_tunnel(id);
+            if self.pending_java_start.as_deref() == Some(id) {
+                self.pending_java_start = None;
+            }
+            if let Some(ui) = self.server_ui.get_mut(id) {
+                ui.restart_at = None;
+            }
+            let node = match self.node_for_server(id) {
+                Ok(node) => node,
+                Err(error) => {
+                    self.toast(error, true);
+                    return;
+                }
+            };
+            let outcome = node.stop(id);
+            match outcome {
+                StopOutcome::Sent => {
+                    if let Some(runtime) = self.runtimes.get_mut(id) {
+                        runtime.apply_remote_status(Status::Stopping);
+                    }
+                    self.refresh_remote_server(id);
+                }
+                StopOutcome::NotRunning => {
+                    if let Some(runtime) = self.runtimes.get_mut(id) {
+                        runtime.apply_remote_status(Status::Stopped);
+                    }
+                }
+                StopOutcome::Failed(error) => {
+                    self.toast(error, true);
+                    self.refresh_remote_server(id);
+                }
+            }
+            return;
+        }
         let target = self
             .cfg
             .find(id)
@@ -4534,6 +5105,40 @@ impl App {
     pub fn kill_server(&mut self, id: &str) {
         if !self.can_control_server(id) {
             self.toast("You have view-only access to this server.", true);
+            return;
+        }
+        if let Some(reason) = self.server_offline_reason(id) {
+            self.toast(reason, true);
+            return;
+        }
+        if self.server_is_remote(id) {
+            let target = self
+                .cfg
+                .find(id)
+                .map(|cfg| cfg.name.clone())
+                .unwrap_or_else(|| id.to_string());
+            self.log_audit(audit::action::SERVER_KILL, target, "Kill requested");
+            self.stop_tunnel(id);
+            let node = match self.node_for_server(id) {
+                Ok(node) => node,
+                Err(error) => {
+                    self.toast(error, true);
+                    return;
+                }
+            };
+            match node.kill(id) {
+                Ok(()) => {
+                    if let Some(runtime) = self.runtimes.get_mut(id) {
+                        runtime.apply_remote_status(Status::Stopped);
+                        runtime.forget_crash();
+                    }
+                    self.refresh_remote_server(id);
+                }
+                Err(error) => self.toast(error, true),
+            }
+            if let Some(ui) = self.server_ui.get_mut(id) {
+                ui.restart_at = None;
+            }
             return;
         }
         let target = self
@@ -4564,6 +5169,12 @@ impl App {
     }
 
     fn restart_server_checked(&mut self, id: &str, scheduled: bool) -> schedule::RestartResult {
+        if let Some(reason) = self.server_offline_reason(id) {
+            if !scheduled {
+                self.toast(reason.clone(), true);
+            }
+            return schedule::RestartResult::Failed(reason);
+        }
         let shown = self.status_of(id);
         let allowed = if scheduled {
             // A scheduled restart must observe Running twice: once when the
@@ -4581,7 +5192,12 @@ impl App {
         }
         // Restart must launch the same settings Start would, pending edits included.
         self.commit_settings_draft(id);
-        let result = if self.runtimes.contains_key(id) {
+        let result = if self.server_is_remote(id) {
+            match self.node_for_server(id) {
+                Ok(node) => node.stop(id),
+                Err(error) => StopOutcome::Failed(error),
+            }
+        } else if self.runtimes.contains_key(id) {
             self.sync_node_runtime(id);
             self.node.stop(id)
         } else {
@@ -4667,12 +5283,25 @@ impl App {
             self.toast("You have view-only access to this server.", true);
             return;
         }
+        if let Some(reason) = self.server_offline_reason(id) {
+            self.toast(reason, true);
+            return;
+        }
         self.send_command_as_system(id, command);
     }
 
     /// Console writes from schedules and other automatic work do not carry a
     /// user permission check.
     fn send_command_as_system(&mut self, id: &str, command: &str) {
+        if self.server_is_remote(id) {
+            if let Ok(node) = self.node_for_server(id) {
+                let runtime = self.runtime(id);
+                runtime.set_remote(true);
+                let _ = node.send(id, command);
+                self.refresh_remote_server(id);
+            }
+            return;
+        }
         // A duplicate config for a running folder has no process of its own.
         // The visible console must write to the runtime that owns the JVM.
         let runtime_id = self.runtime_id_for_live_server(id);
@@ -4689,6 +5318,19 @@ impl App {
     pub(crate) fn send_players_command(&mut self, id: &str, command: &str) {
         if !self.can_control_server(id) {
             self.toast("You have view-only access to this server.", true);
+            return;
+        }
+        if self.server_is_remote(id) {
+            if let Some(reason) = self.server_offline_reason(id) {
+                self.toast(reason, true);
+                return;
+            }
+            if let Ok(node) = self.node_for_server(id) {
+                let runtime = self.runtime(id);
+                runtime.set_remote(true);
+                let _ = node.send(id, command);
+                self.refresh_remote_server(id);
+            }
             return;
         }
         let runtime_id = self.runtime_id_for_live_server(id);
@@ -4715,10 +5357,22 @@ impl App {
             self.toast("You have view-only access to this server.", true);
             return;
         }
+        if let Some(reason) = self.server_offline_reason(id) {
+            self.toast(reason, true);
+            return;
+        }
         let Some(cfg) = self.cfg.find(id).cloned() else {
             self.toast("That server is no longer in the list.", true);
             return;
         };
+        if self.server_is_remote(id) {
+            self.send_players_command(id, &format!("whitelist add {name}"));
+            self.toast(
+                format!("Sent whitelist add for {name} to the remote server."),
+                false,
+            );
+            return;
+        }
         if minecraft::Properties::load(&cfg.dir).get_bool("online-mode", true) {
             self.whitelist_refused_player(id, name);
             return;
@@ -4772,11 +5426,15 @@ impl App {
         if !self.can_control_server(id) {
             return Err("You have view-only access to this server.".to_string());
         }
+        if let Some(reason) = self.server_offline_reason(id) {
+            return Err(reason);
+        }
         let Some(cfg) = self.cfg.find(id).cloned() else {
             return Err("that server is no longer in the list".to_string());
         };
+        let before_props = self.read_server_properties(id, &cfg)?;
         let default = minecraft::whitelist_default(&cfg.version);
-        let before = Properties::load(&cfg.dir).get_bool("white-list", default);
+        let before = before_props.get_bool("white-list", default);
         let after = props.get_bool("white-list", default);
         let status = self.live_status_of(id);
         let transitional = !matches!(status, Status::Stopped | Status::Running);
@@ -4789,11 +5447,19 @@ impl App {
         let command = whitelist_reconcile_command(status, after);
         let mut applied = false;
         if let Some(command) = command {
-            let runtime_id = self.runtime_id_for_live_server(id);
-            if self.runtimes.contains_key(&runtime_id) {
-                self.sync_node_runtime(&runtime_id);
-                if let Some(true) = self.node.send_and_wait(&runtime_id, command) {
-                    applied = true;
+            if self.server_is_remote(id) {
+                if let Ok(node) = self.node_for_server(id) {
+                    if let Some(true) = node.send_and_wait(id, command) {
+                        applied = true;
+                    }
+                }
+            } else {
+                let runtime_id = self.runtime_id_for_live_server(id);
+                if self.runtimes.contains_key(&runtime_id) {
+                    self.sync_node_runtime(&runtime_id);
+                    if let Some(true) = self.node.send_and_wait(&runtime_id, command) {
+                        applied = true;
+                    }
                 }
             }
         }
@@ -4863,12 +5529,20 @@ impl App {
                 self.pending_properties.remove(&id);
                 continue;
             };
+            let node = if self.server_is_remote(&id) {
+                match self.node_for_server(&id) {
+                    Ok(node) => node,
+                    Err(_) => continue,
+                }
+            } else {
+                Arc::clone(&self.node)
+            };
             let status = self.live_status_of(&id);
             if status == Status::Stopped {
                 if pending.stop_attempted && now < pending.next_check {
                     continue;
                 }
-                if self.node.write_properties(&cfg.dir, &props).is_ok() {
+                if node.write_properties(&cfg.dir, &props).is_ok() {
                     self.pending_properties.remove(&id);
                 } else if let Some(pending) = self.pending_properties.get_mut(&id) {
                     pending.stop_attempted = true;
@@ -4879,8 +5553,9 @@ impl App {
             if now < pending.next_check {
                 continue;
             }
-            if Properties::load(&cfg.dir) != props {
-                let _ = self.node.write_properties(&cfg.dir, &props);
+            let current = self.read_server_properties(&id, &cfg).unwrap_or_default();
+            if current != props {
+                let _ = node.write_properties(&cfg.dir, &props);
             }
             if let Some(pending) = self.pending_properties.get_mut(&id) {
                 pending.next_check = now + 0.25;
@@ -4895,7 +5570,8 @@ impl App {
         cfg: &ServerConfig,
         props: &Properties,
     ) -> Result<(), String> {
-        self.node.write_properties(&cfg.dir, props)?;
+        let node = self.node_for_server(id)?;
+        node.write_properties(&cfg.dir, props)?;
         if let Some(state) = self.server_ui.get_mut(id) {
             state.props = props.clone();
             state.port = props.port();
@@ -4908,6 +5584,30 @@ impl App {
     /// this recovers output from before the current app session (and from a
     /// crash that happened before the panel saw it).
     pub fn load_console_history(&mut self, id: &str) {
+        if !self.can_view_server(id) {
+            self.toast("You do not have access to this server.", true);
+            return;
+        }
+        if self.server_is_remote(id) {
+            if let Some(reason) = self.server_offline_reason(id) {
+                self.toast(reason, true);
+                return;
+            }
+            self.refresh_remote_server(id);
+            let count = self
+                .runtimes
+                .get(id)
+                .map(|runtime| runtime.cache.logs.len())
+                .unwrap_or(0);
+            self.toast(
+                format!(
+                    "Loaded {count} console line{} from the remote node replay buffer.",
+                    if count == 1 { "" } else { "s" }
+                ),
+                false,
+            );
+            return;
+        }
         let Some(dir) = self.cfg.find(id).map(|cfg| cfg.dir.clone()) else {
             return;
         };
@@ -5201,6 +5901,10 @@ impl App {
             self.toast("You have view-only access to this server.", true);
             return false;
         }
+        if let Some(reason) = self.server_offline_reason(id) {
+            self.toast(reason, true);
+            return false;
+        }
         let Some(cfg) = self.cfg.find(id).cloned() else {
             return false;
         };
@@ -5231,7 +5935,10 @@ impl App {
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| "backup".to_string());
         let label = format!("Restoring {}", cfg.name);
-        let level = Properties::load(&cfg.dir).level_name();
+        let level = self
+            .read_server_properties(id, &cfg)
+            .map(|props| props.level_name())
+            .unwrap_or_else(|_| "world".to_string());
         let context = ArchiveContext {
             server_id: id.to_string(),
             server_name: cfg.name.clone(),
@@ -5246,7 +5953,13 @@ impl App {
         let audit_target = cfg.name.clone();
         let audit_detail = format!("Restored from {archive_name}");
         self.log_audit(audit::action::BACKUP_RESTORE, audit_target, audit_detail);
-        let node = Arc::clone(&self.node);
+        let node = match self.node_for_server(id) {
+            Ok(node) => node,
+            Err(error) => {
+                self.toast(error, true);
+                return false;
+            }
+        };
         let request = BackupRestoreRequest {
             server_dir: dir.clone(),
             archive: path,
@@ -5276,9 +5989,17 @@ impl App {
     }
 
     pub fn refresh_backups(&mut self, id: &str) {
-        let Some(cfg) = self.cfg.find(id) else { return };
-        let dir = cfg.dir.clone();
-        let list = self.node.list_backups(&dir).unwrap_or_default();
+        if !self.can_view_server(id) {
+            return;
+        }
+        let Some(cfg) = self.cfg.find(id).cloned() else {
+            return;
+        };
+        let node = match self.node_for_server(id) {
+            Ok(node) => node,
+            Err(_) => return,
+        };
+        let list = node.list_backups(&cfg.dir).unwrap_or_default();
         let ui = self.server_ui.entry(id.to_string()).or_default();
         ui.backups = list;
         ui.backups_at = Some(Instant::now());
@@ -5295,10 +6016,16 @@ impl App {
         if !paused || !self.live_status_of(id).is_active() {
             return;
         }
-        let runtime_id = self.runtime_id_for_live_server(id);
-        let sent = self.runtimes.contains_key(&runtime_id) && {
-            self.sync_node_runtime(&runtime_id);
-            self.node.send(&runtime_id, "save-on")
+        let sent = if self.server_is_remote(id) {
+            self.node_for_server(id)
+                .map(|node| node.send(id, "save-on"))
+                .unwrap_or(false)
+        } else {
+            let runtime_id = self.runtime_id_for_live_server(id);
+            self.runtimes.contains_key(&runtime_id) && {
+                self.sync_node_runtime(&runtime_id);
+                self.node.send(&runtime_id, "save-on")
+            }
         };
         if sent {
             let name = self
@@ -5379,7 +6106,13 @@ impl App {
             relative: plan.relative.clone(),
             source: plan.source.clone(),
         };
-        let node = Arc::clone(&self.node);
+        let node = match self.node_for_server(server_id) {
+            Ok(node) => node,
+            Err(error) => {
+                self.toast(error, true);
+                return;
+            }
+        };
         self.spawn_job(
             label,
             Some(server_id.to_string()),
@@ -5701,6 +6434,10 @@ impl App {
     pub fn save_runtime_config(&mut self, id: &str, cfg: &ServerConfig) {
         if !self.can_control_server(id) {
             self.toast("You have view-only access to this server.", true);
+            return;
+        }
+        if let Some(reason) = self.server_offline_reason(id) {
+            self.toast(reason, true);
             return;
         }
         let Some(stored) = self.cfg.find(id).cloned() else {
@@ -6084,6 +6821,9 @@ impl App {
         keep: u32,
         keep_days: u32,
     ) -> Result<(), String> {
+        if self.server_is_remote(id) && !self.can_control_server(id) {
+            return Err("You have view-only access to this server.".to_string());
+        }
         if self.restore_in_flight(id) {
             let reason = "a restore is using this server".to_string();
             crate::applog::info(&format!("Backup refused for {id}: {reason}"));
@@ -6110,6 +6850,12 @@ impl App {
             crate::applog::info(&format!("Backup refused: server {id} is not configured"));
             return Err("the server configuration is missing".to_string());
         };
+        if let Some(reason) = self.server_offline_reason(id) {
+            if !automatic {
+                self.toast(reason.clone(), true);
+            }
+            return Err(reason);
+        }
         // Starting and Stopping both write the world. Neither is a safe moment
         // for a copy, and the server is not ready for a save-off pause either.
         let live = self.live_status_of(id);
@@ -6125,18 +6871,37 @@ impl App {
             return Err(reason);
         }
         // Back up the world that is on disk, not an unsaved properties edit.
-        let level = Properties::load(&cfg.dir).level_name();
+        let level = self
+            .read_server_properties(id, &cfg)
+            .map(|props| props.level_name())
+            .unwrap_or_else(|_| "world".to_string());
         let dir = cfg.dir.clone();
+        let node = match self.node_for_server(id) {
+            Ok(node) => node,
+            Err(error) => {
+                if !automatic {
+                    self.toast(error.clone(), true);
+                }
+                return Err(error);
+            }
+        };
         // A running server is paused through its normal save path: stop
         // autosaving, flush the world, copy, then turn saving back on. The
         // archive therefore never reads a region file while it is written.
         let mut resume_saves = false;
         if live == Status::Running {
             let runtime_id = self.runtime_id_for_live_server(id);
-            if self.runtimes.contains_key(&runtime_id) {
-                self.sync_node_runtime(&runtime_id);
-                if self.node.send(&runtime_id, "save-off") {
-                    if self.node.send(&runtime_id, "save-all flush") {
+            if self.server_is_remote(id) || self.runtimes.contains_key(&runtime_id) {
+                if !self.server_is_remote(id) {
+                    self.sync_node_runtime(&runtime_id);
+                }
+                let send_id = if self.server_is_remote(id) {
+                    id
+                } else {
+                    runtime_id.as_str()
+                };
+                if node.send(send_id, "save-off") {
+                    if node.send(send_id, "save-all flush") {
                         resume_saves = true;
                         if let Some(state) = self.server_ui.get_mut(id) {
                             state.saves_paused = Some(Instant::now());
@@ -6146,7 +6911,7 @@ impl App {
                             cfg.name
                         ));
                     } else {
-                        let _ = self.node.send(&runtime_id, "save-on");
+                        let _ = node.send(send_id, "save-on");
                     }
                 }
             }
@@ -6169,7 +6934,6 @@ impl App {
             resume_saves,
             outcome: outcome.clone(),
         };
-        let node = Arc::clone(&self.node);
         self.spawn_job(
             label,
             Some(id.to_string()),
@@ -6311,13 +7075,20 @@ impl App {
                     command,
                 } => {
                     // Use the runtime that owns this folder: a duplicate config
-                    // can be selected while another entry runs the JVM.
-                    let runtime_id = self.runtime_id_for_live_server(&server_id);
-                    let sent = if self.runtimes.contains_key(&runtime_id) {
-                        self.sync_node_runtime(&runtime_id);
-                        self.node.send(&runtime_id, &command)
+                    // can be selected while another entry runs the JVM. A
+                    // remote server sends the command through its node client.
+                    let sent = if self.server_is_remote(&server_id) {
+                        self.node_for_server(&server_id)
+                            .map(|node| node.send(&server_id, &command))
+                            .unwrap_or(false)
                     } else {
-                        false
+                        let runtime_id = self.runtime_id_for_live_server(&server_id);
+                        if self.runtimes.contains_key(&runtime_id) {
+                            self.sync_node_runtime(&runtime_id);
+                            self.node.send(&runtime_id, &command)
+                        } else {
+                            false
+                        }
                     };
                     let (outcome, detail) = if sent {
                         (
@@ -10748,6 +11519,21 @@ impl App {
             self.schedule_now = schedule::unix_now();
         }
 
+        let has_remote_servers = self
+            .cfg
+            .servers
+            .iter()
+            .any(|cfg| !cfg.is_local_node(&self.node_identity.id));
+        if has_remote_servers {
+            let due = self
+                .remote_poll_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
+            if due {
+                self.remote_poll_at = Some(Instant::now());
+                self.poll_remote_nodes();
+            }
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
         for runtime in self.runtimes.values_mut() {
             runtime.refresh();
         }
@@ -11549,6 +12335,21 @@ impl App {
             self.tab = Tab::Console;
         }
         self.tab_bar(ui, &id);
+        if let Some(reason) = self.server_offline_reason(&id) {
+            theme::inset().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(format!(
+                        "Node offline - {reason} Last known state: {}. Last contact: {}. Showing last known state and last contact time. The server cannot be started or edited until the node reconnects.",
+                        self.status_of(&id).label(),
+                        self.server_last_contact_label(&id)
+                    ))
+                    .size(11.5)
+                    .color(theme::red()),
+                );
+            });
+            ui.add_space(6.0);
+        }
 
         match self.tab {
             Tab::Dashboard => self.dashboard_tab(ui, &id),

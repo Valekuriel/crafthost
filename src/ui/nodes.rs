@@ -29,6 +29,7 @@ enum NodesAction {
     CreateToken,
     Add,
     Test(String),
+    Reconnect(String),
     Disable(String),
     Remove(String),
 }
@@ -81,7 +82,7 @@ impl App {
         self.current_user().is_some_and(users::can_manage_nodes)
     }
 
-    fn require_node_manager(&self) -> Result<(), String> {
+    pub(crate) fn require_node_manager(&self) -> Result<(), String> {
         let actor = self
             .current_user()
             .ok_or_else(|| "Sign in first.".to_string())?;
@@ -101,7 +102,7 @@ impl App {
         self.nodes_ui.notice = None;
     }
 
-    fn panel_token(&self) -> Result<NodeToken, String> {
+    pub(crate) fn panel_token(&self) -> Result<NodeToken, String> {
         if self.identity_persisted {
             NodeToken::load_or_create_named(
                 &crate::model::data_dir(),
@@ -266,21 +267,33 @@ impl App {
             &node::test_request(),
         );
         match result {
-            Ok(response) => {
-                node::reply_from_wire(response)?;
-                if let Some(saved) = self.nodes.find_mut(id) {
-                    saved.mark_seen(schedule::unix_now());
+            Ok(response) => match node::reply_from_wire(response) {
+                Ok(_) => {
+                    let now = schedule::unix_now();
+                    self.node_health.record_success(id, now);
+                    if let Some(saved) = self.nodes.find_mut(id) {
+                        saved.mark_seen(now);
+                    }
+                    let _ = self.save_node_state();
+                    self.nodes_ui.notice = Some(format!("Node {} is online.", record.name));
+                    self.log_audit(
+                        audit::action::NODE_TEST,
+                        record.name.clone(),
+                        "Connection test passed",
+                    );
+                    Ok(())
                 }
-                let _ = self.save_node_state();
-                self.nodes_ui.notice = Some(format!("Node {} is online.", record.name));
-                self.log_audit(
-                    audit::action::NODE_TEST,
-                    record.name.clone(),
-                    "Connection test passed",
-                );
-                Ok(())
-            }
+                Err(error) => {
+                    self.node_health.record_failure(id, &error);
+                    if let Some(saved) = self.nodes.find_mut(id) {
+                        saved.status = NodeStatus::Offline;
+                    }
+                    let _ = self.save_node_state();
+                    Err(error)
+                }
+            },
             Err(error) => {
+                self.node_health.record_failure(id, &error);
                 if let Some(saved) = self.nodes.find_mut(id) {
                     saved.status = NodeStatus::Offline;
                 }
@@ -352,6 +365,11 @@ impl App {
             }
             NodesAction::Test(id) => {
                 if let Err(error) = self.test_node(&id) {
+                    self.nodes_ui.error = Some(error);
+                }
+            }
+            NodesAction::Reconnect(id) => {
+                if let Err(error) = self.reconnect_node(&id) {
                     self.nodes_ui.error = Some(error);
                 }
             }
@@ -621,6 +639,19 @@ impl App {
                                                                 action = Some(NodesAction::Test(
                                                                     record.id.clone(),
                                                                 ));
+                                                            }
+                                                            if matches!(
+                                                                record.status,
+                                                                NodeStatus::Offline
+                                                                    | NodeStatus::Unknown
+                                                            ) && theme::ghost_button(ui, "Reconnect")
+                                                                .clicked()
+                                                            {
+                                                                action = Some(
+                                                                    NodesAction::Reconnect(
+                                                                        record.id.clone(),
+                                                                    ),
+                                                                );
                                                             }
                                                         },
                                                     );
