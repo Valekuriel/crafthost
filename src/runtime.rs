@@ -3033,6 +3033,7 @@ mod live_tests {
         let cfg = ServerConfig {
             id: "live".to_string(),
             name: "live test".to_string(),
+            owner: String::new(),
             dir: dir.clone(),
             jar: "server.jar".to_string(),
             launch_args: String::new(),
@@ -3153,6 +3154,7 @@ mod live_tests {
         let cfg = ServerConfig {
             id: "live-paper".to_string(),
             name: "live Paper test".to_string(),
+            owner: String::new(),
             dir: dir.clone(),
             jar: "server.jar".to_string(),
             launch_args: String::new(),
@@ -3268,6 +3270,7 @@ mod live_tests {
         let cfg = ServerConfig {
             id: "live-java25".to_string(),
             name: "live Java 25 test".to_string(),
+            owner: String::new(),
             dir: dir.clone(),
             jar: "server.jar".to_string(),
             launch_args: String::new(),

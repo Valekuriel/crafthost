@@ -6,6 +6,11 @@ description = "Native desktop manager for Minecraft servers"
 
 [dependencies]
 anyhow = "1"
+# Argon2id password hashes for local accounts. The default parameters use a
+# memory-hard hash, never plain text or a fast digest.
+argon2 = "0.5"
+# OS randomness for Argon2 salts. Matches password-hash's rand_core version.
+rand_core = { version = "0.6", features = ["getrandom"] }
 base64 = "0.23"
 chrono = "0.4"
 dirs = "5"

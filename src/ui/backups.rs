@@ -78,6 +78,7 @@ impl App {
             })
             .unwrap_or_default();
         let busy = self.job_in_flight(id);
+        let can_control = self.can_control_server(id);
         let schedules = self.cfg.schedules(id);
         let mut backup_policy = schedules.backup.clone();
         let mut when = if backup_policy.daily.is_some() {
@@ -110,8 +111,12 @@ impl App {
                 }
                 if busy {
                     ui.spinner();
-                } else if theme::primary_button(ui, "Create backup").clicked() {
-                    create = true;
+                } else if can_control {
+                    if theme::primary_button(ui, "Create backup").clicked() {
+                        create = true;
+                    }
+                } else {
+                    theme::chip(ui, "View only", theme::blue());
                 }
             });
         });
@@ -119,111 +124,112 @@ impl App {
         // The schedule and retention live beside the archive list so a
         // server's whole backup story is in one place. Changes apply at once;
         // there is no draft that could hide what the scheduler will use.
-        theme::inset().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let selected = match when {
-                    When::Off => "Off".to_string(),
-                    When::Hours(hours) => interval_label(hours),
-                    When::Daily => format!("Daily at {:02}:{:02}", daily.hour, daily.minute),
-                };
-                theme::combo_box(
-                    ui,
-                    egui::ComboBox::from_label("Automatic backups")
-                        .selected_text(selected)
-                        .width(150.0),
-                    |ui| {
-                        if ui.selectable_label(when == When::Off, "Off").clicked() {
-                            when = When::Off;
-                            policy_changed = true;
-                        }
-                        for (minutes, label) in BACKUP_INTERVALS {
-                            if ui
-                                .selectable_label(when == When::Hours(minutes), label)
-                                .clicked()
-                            {
-                                when = When::Hours(minutes);
-                                policy_changed = true;
-                            }
-                        }
-                        if ui
-                            .selectable_label(when == When::Daily, "Daily at a time")
-                            .clicked()
-                        {
-                            when = When::Daily;
-                            policy_changed = true;
-                        }
-                    },
-                );
-                let selected = if retention == 1 {
-                    "1 backup".to_string()
-                } else {
-                    format!("{retention} backups")
-                };
-                theme::combo_box(
-                    ui,
-                    egui::ComboBox::from_label("Keep automatic backups")
-                        .selected_text(selected)
-                        .width(130.0),
-                    |ui| {
-                        for keep in BACKUP_KEEP_CHOICES {
-                            let label = if keep == 1 {
-                                "1 backup".to_string()
-                            } else {
-                                format!("{keep} backups")
-                            };
-                            if ui.selectable_label(retention == keep, label).clicked() {
-                                retention = keep;
-                                policy_changed = true;
-                            }
-                        }
-                    },
-                );
-                theme::combo_box(
-                    ui,
-                    egui::ComboBox::from_label("Keep for at least")
-                        .selected_text(days_label(retention_days))
-                        .width(110.0),
-                    |ui| {
-                        for days in BACKUP_DAYS_CHOICES {
-                            if ui
-                                .selectable_label(retention_days == days, days_label(days))
-                                .clicked()
-                            {
-                                retention_days = days;
-                                policy_changed = true;
-                            }
-                        }
-                    },
-                );
-            });
-            if when == When::Daily {
+        ui.add_enabled_ui(can_control, |ui| {
+            theme::inset().show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Backup at").size(11.5));
-                    let hour = ui
-                        .add(
-                            egui::DragValue::new(&mut daily.hour)
-                                .range(0..=23)
-                                .speed(0.2)
-                                .custom_formatter(|value, _| format!("{value:02}")),
-                        )
-                        .on_hover_text("Hour of the local day (0-23)");
-                    ui.label(RichText::new(":").size(11.5));
-                    let minute = ui
-                        .add(
-                            egui::DragValue::new(&mut daily.minute)
-                                .range(0..=59)
-                                .speed(0.2)
-                                .custom_formatter(|value, _| format!("{value:02}")),
-                        )
-                        .on_hover_text("Minute of the hour (0-59)");
-                    if hour.changed() || minute.changed() {
-                        policy_changed = true;
-                    }
+                    let selected = match when {
+                        When::Off => "Off".to_string(),
+                        When::Hours(hours) => interval_label(hours),
+                        When::Daily => format!("Daily at {:02}:{:02}", daily.hour, daily.minute),
+                    };
+                    theme::combo_box(
+                        ui,
+                        egui::ComboBox::from_label("Automatic backups")
+                            .selected_text(selected)
+                            .width(150.0),
+                        |ui| {
+                            if ui.selectable_label(when == When::Off, "Off").clicked() {
+                                when = When::Off;
+                                policy_changed = true;
+                            }
+                            for (minutes, label) in BACKUP_INTERVALS {
+                                if ui
+                                    .selectable_label(when == When::Hours(minutes), label)
+                                    .clicked()
+                                {
+                                    when = When::Hours(minutes);
+                                    policy_changed = true;
+                                }
+                            }
+                            if ui
+                                .selectable_label(when == When::Daily, "Daily at a time")
+                                .clicked()
+                            {
+                                when = When::Daily;
+                                policy_changed = true;
+                            }
+                        },
+                    );
+                    let selected = if retention == 1 {
+                        "1 backup".to_string()
+                    } else {
+                        format!("{retention} backups")
+                    };
+                    theme::combo_box(
+                        ui,
+                        egui::ComboBox::from_label("Keep automatic backups")
+                            .selected_text(selected)
+                            .width(130.0),
+                        |ui| {
+                            for keep in BACKUP_KEEP_CHOICES {
+                                let label = if keep == 1 {
+                                    "1 backup".to_string()
+                                } else {
+                                    format!("{keep} backups")
+                                };
+                                if ui.selectable_label(retention == keep, label).clicked() {
+                                    retention = keep;
+                                    policy_changed = true;
+                                }
+                            }
+                        },
+                    );
+                    theme::combo_box(
+                        ui,
+                        egui::ComboBox::from_label("Keep for at least")
+                            .selected_text(days_label(retention_days))
+                            .width(110.0),
+                        |ui| {
+                            for days in BACKUP_DAYS_CHOICES {
+                                if ui
+                                    .selectable_label(retention_days == days, days_label(days))
+                                    .clicked()
+                                {
+                                    retention_days = days;
+                                    policy_changed = true;
+                                }
+                            }
+                        },
+                    );
                 });
-            }
-            if when == When::Off {
-                ui.label(
+                if when == When::Daily {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Backup at").size(11.5));
+                        let hour = ui
+                            .add(
+                                egui::DragValue::new(&mut daily.hour)
+                                    .range(0..=23)
+                                    .speed(0.2)
+                                    .custom_formatter(|value, _| format!("{value:02}")),
+                            )
+                            .on_hover_text("Hour of the local day (0-23)");
+                        ui.label(RichText::new(":").size(11.5));
+                        let minute = ui
+                            .add(
+                                egui::DragValue::new(&mut daily.minute)
+                                    .range(0..=59)
+                                    .speed(0.2)
+                                    .custom_formatter(|value, _| format!("{value:02}")),
+                            )
+                            .on_hover_text("Minute of the hour (0-59)");
+                        if hour.changed() || minute.changed() {
+                            policy_changed = true;
+                        }
+                    });
+                }
+                if when == When::Off {
+                    ui.label(
                     RichText::new(
                         "Off. Manual backups still work; turn this on to save the world on a timer \
                          while the server is Running.",
@@ -231,36 +237,37 @@ impl App {
                     .size(11.0)
                     .color(theme::muted()),
                 );
-            } else {
-                let next = backup_policy.next_run.filter(|_| status == Status::Running);
-                let when_text = match next {
-                    Some(at) => format!(
-                        "next backup {} (in {})",
-                        schedule::format_time(at),
-                        schedule::format_countdown(self.schedule_now, at)
-                    ),
-                    None => "waiting for the server to be Running".to_string(),
-                };
-                ui.label(
-                    RichText::new(format!(
-                        "{when_text}. Manual and before-restore archives are never removed."
-                    ))
-                    .size(11.0)
-                    .color(theme::muted()),
-                );
-            }
-            if let Some(last) = &backup_policy.last_run {
-                ui.label(
-                    RichText::new(format!(
-                        "Last automatic run: {} - {} - {}",
-                        schedule::format_time(last.at),
-                        last.outcome.label(),
-                        last.detail
-                    ))
-                    .size(10.5)
-                    .color(theme::muted()),
-                );
-            }
+                } else {
+                    let next = backup_policy.next_run.filter(|_| status == Status::Running);
+                    let when_text = match next {
+                        Some(at) => format!(
+                            "next backup {} (in {})",
+                            schedule::format_time(at),
+                            schedule::format_countdown(self.schedule_now, at)
+                        ),
+                        None => "waiting for the server to be Running".to_string(),
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "{when_text}. Manual and before-restore archives are never removed."
+                        ))
+                        .size(11.0)
+                        .color(theme::muted()),
+                    );
+                }
+                if let Some(last) = &backup_policy.last_run {
+                    ui.label(
+                        RichText::new(format!(
+                            "Last automatic run: {} - {} - {}",
+                            schedule::format_time(last.at),
+                            last.outcome.label(),
+                            last.detail
+                        ))
+                        .size(10.5)
+                        .color(theme::muted()),
+                    );
+                }
+            });
         });
 
         if status.is_active() {
@@ -354,10 +361,14 @@ impl App {
                                         // A delete while a job owns the folder has no safe
                                         // meaning, so the button is absent rather than a
                                         // control that would refuse the click.
-                                        if !busy && theme::danger_button(ui, "Delete").clicked() {
+                                        if can_control
+                                            && !busy
+                                            && theme::danger_button(ui, "Delete").clicked()
+                                        {
                                             delete = Some(path.clone());
                                         }
-                                        let can_restore = status == Status::Stopped && !busy;
+                                        let can_restore =
+                                            can_control && status == Status::Stopped && !busy;
                                         if ui
                                             .add_enabled(
                                                 can_restore,
@@ -374,7 +385,10 @@ impl App {
                                                 .stroke(egui::Stroke::new(1.0_f32, theme::line()))
                                                 .corner_radius(egui::CornerRadius::ZERO),
                                             )
-                                            .on_disabled_hover_text(if busy {
+                                            .on_disabled_hover_text(if !can_control {
+                                                "View only: ask the server owner for control \
+                                                 to restore a backup."
+                                            } else if busy {
                                                 "Wait for the background job to finish before \
                                                  restoring."
                                             } else {
@@ -393,7 +407,7 @@ impl App {
             },
         );
 
-        if policy_changed {
+        if policy_changed && can_control {
             backup_policy.interval_minutes = match when {
                 When::Hours(hours) => hours,
                 _ => 0,

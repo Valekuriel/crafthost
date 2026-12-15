@@ -172,7 +172,12 @@ impl App {
                         .color(theme::accent()),
                 );
                 theme::heading(ui, "Servers");
-                let count = self.cfg.servers.len();
+                let count = self
+                    .cfg
+                    .servers
+                    .iter()
+                    .filter(|server| self.can_view_server(&server.id))
+                    .count();
                 ui.label(
                     RichText::new(format!(
                         "{} server{} on this computer. Select one to open its console, players, files and backups.",
@@ -194,7 +199,13 @@ impl App {
         });
         ui.add_space(theme::GROUP_GAP);
 
-        let servers = self.cfg.servers.clone();
+        let servers: Vec<ServerConfig> = self
+            .cfg
+            .servers
+            .iter()
+            .filter(|server| self.can_view_server(&server.id))
+            .cloned()
+            .collect();
         let mut action: Option<(String, ListAction)> = None;
         theme::scroll_area(
             ui,

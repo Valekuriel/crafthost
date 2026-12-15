@@ -67,6 +67,8 @@ impl App {
         self.setup_dialogs(ctx);
         self.playit_setup_dialog(ctx);
         self.app_settings_dialog(ctx);
+        self.users_dialog(ctx);
+        self.audit_dialog(ctx);
         self.feedback_dialog(ctx);
         self.import_menu_dialog(ctx);
         self.world_pick_dialog(ctx);
@@ -4557,7 +4559,9 @@ impl App {
         if delete {
             // The list hides Delete while a job owns the folder, but a dialog
             // opened before that job started must not slip past the guard.
-            if self.job_in_flight(&id) {
+            if !self.can_control_server(&id) {
+                self.toast("You have view-only access to this server.", true);
+            } else if self.job_in_flight(&id) {
                 self.toast(
                     "Wait for the running background job to finish before deleting a backup.",
                     true,
@@ -4565,6 +4569,16 @@ impl App {
             } else {
                 match backup::delete(&path) {
                     Ok(()) => {
+                        let server_name = self
+                            .cfg
+                            .find(&id)
+                            .map(|cfg| cfg.name.clone())
+                            .unwrap_or_else(|| id.clone());
+                        self.log_audit(
+                            crate::audit::action::BACKUP_DELETE,
+                            server_name,
+                            format!("Deleted backup {name}"),
+                        );
                         self.toast("Backup deleted.", false);
                         self.refresh_backups(&id);
                     }

@@ -1,0 +1,950 @@
+//! Local account management, server sharing, the local sign-in window and the
+//! audit table. Flat, dense rows in the app's dark grey and amber style.
+
+use egui::{Align, Align2, Layout, RichText};
+
+use super::common::card_header;
+use crate::app::App;
+use crate::audit;
+use crate::theme;
+use crate::users::{self, Role, ServerShare, ShareLevel, UserAccount};
+
+enum UserAction {
+    Create {
+        username: String,
+        role: Role,
+        password: String,
+    },
+    DeleteAccount(String),
+    ChangeRole(String, Role),
+    SaveResetPassword(String, String),
+    SaveOwnPassword(String, String),
+    Share {
+        server_id: String,
+        user_id: String,
+        access: ShareLevel,
+    },
+    RemoveShare {
+        server_id: String,
+        user_id: String,
+    },
+    SignOut,
+}
+
+fn role_color(role: Role) -> egui::Color32 {
+    match role {
+        Role::Owner => theme::accent(),
+        Role::Admin => theme::blue(),
+        Role::User => theme::muted(),
+    }
+}
+
+fn labelled_input(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut String,
+    width: f32,
+    password: bool,
+) -> egui::Response {
+    let label = ui.label(RichText::new(label).size(10.5).color(theme::muted()));
+    let edit = egui::TextEdit::singleline(value)
+        .password(password)
+        .desired_width(width)
+        .margin(egui::Margin::symmetric(7, 5));
+    ui.add(edit).labelled_by(label.id)
+}
+
+impl App {
+    pub fn users_dialog(&mut self, ctx: &egui::Context) {
+        if !self.users_ui.open {
+            return;
+        }
+        let Some(actor) = self.current_user().cloned() else {
+            self.users_ui.open = false;
+            return;
+        };
+        let users = self.users.users.clone();
+        let servers = self.cfg.servers.clone();
+        let shares = self.cfg.shares.clone();
+        let manageable: Vec<_> = servers
+            .iter()
+            .filter(|server| {
+                users::server_access(&actor, &server.id, &server.owner, &shares).can_manage()
+            })
+            .cloned()
+            .collect();
+        if self
+            .users_ui
+            .share_server
+            .as_ref()
+            .is_none_or(|id| !manageable.iter().any(|server| &server.id == id))
+        {
+            self.users_ui.share_server = manageable.first().map(|server| server.id.clone());
+        }
+
+        let mut open = self.users_ui.open;
+        let mut action: Option<UserAction> = None;
+        let can_change_roles = users::can_change_roles(&actor);
+        let can_create_any = Role::ALL
+            .iter()
+            .any(|role| users::can_create_role(&actor, *role));
+        let actor_has_password = actor.has_password();
+        let state = &mut self.users_ui;
+
+        egui::Window::new("Users & access")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(780.0)
+            .show(ctx, |ui| {
+                ui.set_width(750.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Signed in as {} ({})",
+                            actor.username,
+                            actor.role.label()
+                        ))
+                        .size(12.5)
+                        .strong(),
+                    );
+                    theme::chip(ui, actor.role.label(), role_color(actor.role));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let sign_out = theme::ghost_button(ui, "Sign out");
+                        if sign_out.clicked() {
+                            action = Some(UserAction::SignOut);
+                        }
+                        if !actor_has_password {
+                            sign_out.on_disabled_hover_text(
+                                "Set a password for this account before signing out.",
+                            );
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new(actor.role.description())
+                        .size(10.5)
+                        .color(theme::muted()),
+                );
+                if let Some(error) = &state.error {
+                    ui.label(RichText::new(error).size(11.0).color(theme::red()));
+                }
+                if let Some(notice) = &state.notice {
+                    ui.label(RichText::new(notice).size(11.0).color(theme::accent()));
+                }
+                ui.add_space(6.0);
+
+                theme::scroll_area(
+                    ui,
+                    egui::ScrollArea::vertical()
+                        .max_height(560.0)
+                        .auto_shrink([false, true]),
+                    |ui| {
+                        accounts_section(
+                            ui,
+                            state,
+                            &actor,
+                            &users,
+                            can_change_roles,
+                            can_create_any,
+                            &mut action,
+                        );
+                        ui.add_space(10.0);
+                        own_password_section(ui, state, &actor, &mut action);
+                        ui.add_space(10.0);
+                        sharing_section(
+                            ui,
+                            state,
+                            &actor,
+                            &users,
+                            &shares,
+                            &manageable,
+                            &mut action,
+                        );
+                    },
+                );
+            });
+
+        if !open {
+            self.users_ui.open = false;
+        }
+        if let Some(action) = action {
+            self.apply_users_action(action);
+        }
+    }
+
+    fn apply_users_action(&mut self, action: UserAction) {
+        self.users_ui.error = None;
+        self.users_ui.notice = None;
+        match action {
+            UserAction::Create {
+                username,
+                role,
+                password,
+            } => match self.create_user_account(&username, role, &password) {
+                Ok(()) => {
+                    let name = username.trim().to_string();
+                    self.users_ui.new_username.clear();
+                    self.users_ui.new_password.clear();
+                    self.users_ui.notice = Some(format!("Created {name} as {}.", role.label()));
+                }
+                Err(error) => self.users_ui.error = Some(error),
+            },
+            UserAction::DeleteAccount(id) => {
+                if let Err(error) = self.delete_user_account(&id) {
+                    self.users_ui.error = Some(error);
+                } else {
+                    self.users_ui.confirm_delete = None;
+                    self.users_ui.password_for = None;
+                    self.users_ui.notice = Some("Account deleted.".to_string());
+                }
+            }
+            UserAction::ChangeRole(id, role) => match self.change_user_role(&id, role) {
+                Ok(()) => {
+                    self.users_ui.notice = Some(format!("Role changed to {}.", role.label()));
+                }
+                Err(error) => self.users_ui.error = Some(error),
+            },
+            UserAction::SaveResetPassword(id, password) => {
+                match self.reset_user_password(&id, &password) {
+                    Ok(()) => {
+                        self.users_ui.password_for = None;
+                        self.users_ui.password_value.clear();
+                        self.users_ui.notice = Some("Password saved.".to_string());
+                    }
+                    Err(error) => self.users_ui.error = Some(error),
+                }
+            }
+            UserAction::SaveOwnPassword(password, confirm) => {
+                if password != confirm {
+                    self.users_ui.error = Some("The two passwords do not match.".to_string());
+                } else {
+                    match self.change_own_password(&password) {
+                        Ok(()) => {
+                            self.users_ui.own_password.clear();
+                            self.users_ui.own_password_confirm.clear();
+                            self.users_ui.notice = Some("Your password is saved.".to_string());
+                        }
+                        Err(error) => self.users_ui.error = Some(error),
+                    }
+                }
+            }
+            UserAction::Share {
+                server_id,
+                user_id,
+                access,
+            } => match self.set_server_share(&server_id, &user_id, access) {
+                Ok(()) => {
+                    self.users_ui.share_user = None;
+                    self.users_ui.notice = Some(format!("Sharing saved: {}.", access.label()));
+                }
+                Err(error) => self.users_ui.error = Some(error),
+            },
+            UserAction::RemoveShare { server_id, user_id } => {
+                match self.remove_server_share(&server_id, &user_id) {
+                    Ok(()) => self.users_ui.notice = Some("Share removed.".to_string()),
+                    Err(error) => self.users_ui.error = Some(error),
+                }
+            }
+            UserAction::SignOut => match self.sign_out() {
+                Ok(()) => {
+                    self.users_ui.notice = None;
+                }
+                Err(error) => self.users_ui.error = Some(error),
+            },
+        }
+    }
+
+    /// The audit table. It shows the newest 500 entries from the local
+    /// `audit.jsonl` (or the in-memory log in tests).
+    pub fn audit_dialog(&mut self, ctx: &egui::Context) {
+        if !self.users_ui.audit_open {
+            return;
+        }
+        if self.current_user().is_none() {
+            self.users_ui.audit_open = false;
+            return;
+        }
+        if !self.users_ui.audit_loaded {
+            self.refresh_audit();
+        }
+        let entries = self.users_ui.audit_entries.clone();
+        let mut open = self.users_ui.audit_open;
+        let mut refresh = false;
+        let mut close = false;
+        egui::Window::new("Audit log")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(880.0)
+            .show(ctx, |ui| {
+                ui.set_width(850.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Who did what").size(14.0).strong());
+                    theme::chip(
+                        ui,
+                        &format!("{} entries", entries.len()),
+                        theme::muted(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::ghost_button(ui, "Close").clicked() {
+                            close = true;
+                        }
+                        if theme::ghost_button(ui, "Refresh").clicked() {
+                            refresh = true;
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new(
+                        "Local log of server start and stop, config changes, file edits, user and role changes and sharing. Newest first. Up to 500 entries are shown.",
+                    )
+                    .size(10.5)
+                    .color(theme::muted()),
+                );
+                ui.add_space(6.0);
+                let widths = [128.0_f32, 84.0, 100.0, 132.0, 280.0];
+                ui.horizontal(|ui| {
+                    for (width, title) in widths
+                        .iter()
+                        .zip(["TIME", "USER", "ACTION", "TARGET", "DETAIL"])
+                    {
+                        audit_cell(ui, *width, title, true, theme::muted(), title);
+                    }
+                });
+                ui.add_space(2.0);
+                theme::inset().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    theme::scroll_area(
+                        ui,
+                        egui::ScrollArea::vertical()
+                            .max_height(460.0)
+                            .auto_shrink([false, true]),
+                        |ui| {
+                            if entries.is_empty() {
+                                ui.label(
+                                    RichText::new("No actions logged yet.")
+                                        .size(12.0)
+                                        .color(theme::muted()),
+                                );
+                            }
+                            for entry in &entries {
+                                let color = if entry.action == audit::action::SERVER_STOP
+                                    || entry.action == audit::action::SERVER_KILL
+                                    || entry.action == audit::action::USER_DELETE
+                                    || entry.action == audit::action::SERVER_DELETE
+                                {
+                                    theme::red()
+                                } else {
+                                    theme::accent()
+                                };
+                                ui.horizontal(|ui| {
+                                    audit_cell(
+                                        ui,
+                                        widths[0],
+                                        &entry.time_label(),
+                                        false,
+                                        theme::muted(),
+                                        &entry.time_label(),
+                                    );
+                                    audit_cell(
+                                        ui,
+                                        widths[1],
+                                        &entry.actor,
+                                        true,
+                                        theme::text(),
+                                        &entry.actor,
+                                    );
+                                    audit_cell(
+                                        ui,
+                                        widths[2],
+                                        audit::action_label(&entry.action),
+                                        false,
+                                        color,
+                                        &entry.action,
+                                    );
+                                    audit_cell(
+                                        ui,
+                                        widths[3],
+                                        &entry.target,
+                                        false,
+                                        theme::text(),
+                                        &entry.target,
+                                    );
+                                    audit_cell(
+                                        ui,
+                                        widths[4],
+                                        &entry.detail,
+                                        false,
+                                        theme::text(),
+                                        &entry.detail,
+                                    );
+                                });
+                                ui.separator();
+                            }
+                        },
+                    );
+                });
+            });
+        if !open || close {
+            self.users_ui.audit_open = false;
+        }
+        if refresh {
+            self.refresh_audit();
+        }
+    }
+
+    /// The blocking local sign-in window shown after Sign out or when no valid
+    /// local session exists. It draws only the title bar and this window.
+    pub fn login_dialog(&mut self, ctx: &egui::Context) {
+        let mut attempt = false;
+        let state = &mut self.users_ui;
+        egui::Window::new("Sign in to Crafthost")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(400.0)
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(
+                    RichText::new("Local accounts on this computer. Sessions stay on this device.")
+                        .size(10.5)
+                        .color(theme::muted()),
+                );
+                ui.add_space(6.0);
+                let user = labelled_input(ui, "User name", &mut state.login_username, 360.0, false);
+                user.request_focus();
+                let password =
+                    labelled_input(ui, "Password", &mut state.login_password, 360.0, true);
+                let entered =
+                    password.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                if let Some(error) = &state.login_error {
+                    ui.label(RichText::new(error).size(11.0).color(theme::red()));
+                }
+                ui.add_space(4.0);
+                if theme::primary_button(ui, "Sign in").clicked() || entered {
+                    attempt = true;
+                }
+            });
+        if attempt {
+            let username = self.users_ui.login_username.clone();
+            let password = self.users_ui.login_password.clone();
+            if let Err(error) = self.sign_in(&username, &password) {
+                self.users_ui.login_error = Some(error);
+                self.users_ui.login_password.clear();
+            }
+        }
+    }
+}
+
+fn accounts_section(
+    ui: &mut egui::Ui,
+    state: &mut crate::app::UsersUi,
+    actor: &UserAccount,
+    users: &[UserAccount],
+    can_change_roles: bool,
+    can_create_any: bool,
+    action: &mut Option<UserAction>,
+) {
+    theme::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        card_header(
+            ui,
+            "Accounts",
+            "Local users on this computer. Passwords are stored as Argon2id hashes.",
+            |_| {},
+        );
+        if users.is_empty() {
+            ui.label(
+                RichText::new("No accounts yet.")
+                    .size(12.0)
+                    .color(theme::muted()),
+            );
+        }
+        for user in users {
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(0, 5))
+                .show(ui, |ui| {
+                    let rect = ui.max_rect();
+                    ui.painter().hline(
+                        rect.x_range(),
+                        rect.bottom() - 0.5,
+                        egui::Stroke::new(1.0_f32, theme::line()),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(190.0, 24.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(&user.username)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(theme::text_strong()),
+                                );
+                                if user.id == actor.id {
+                                    theme::chip(ui, "you", theme::accent());
+                                }
+                            },
+                        );
+                        let can_manage = users::can_manage_user(actor, user);
+                        if can_change_roles && user.id != actor.id {
+                            let mut picked = user.role;
+                            theme::combo_box(
+                                ui,
+                                egui::ComboBox::from_id_salt(("account-role", &user.id))
+                                    .selected_text(picked.label())
+                                    .width(82.0),
+                                |ui| {
+                                    for role in Role::ALL {
+                                        ui.selectable_value(&mut picked, role, role.label())
+                                            .on_hover_text(role.description());
+                                    }
+                                },
+                            )
+                            .response
+                            .on_hover_text(format!("Role for {}", user.username));
+                            if picked != user.role {
+                                *action = Some(UserAction::ChangeRole(user.id.clone(), picked));
+                            }
+                        } else {
+                            theme::chip(ui, user.role.label(), role_color(user.role));
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if can_manage {
+                                if state.confirm_delete.as_deref() == Some(user.id.as_str()) {
+                                    if theme::danger_button(ui, "Delete account").clicked() {
+                                        *action = Some(UserAction::DeleteAccount(user.id.clone()));
+                                    }
+                                    if theme::ghost_button(ui, "Cancel delete").clicked() {
+                                        state.confirm_delete = None;
+                                    }
+                                } else if theme::ghost_button(ui, "Delete").clicked() {
+                                    state.confirm_delete = Some(user.id.clone());
+                                    state.password_for = None;
+                                }
+                                if state.password_for.as_deref() == Some(user.id.as_str()) {
+                                    if theme::primary_button(ui, "Save password").clicked() {
+                                        *action = Some(UserAction::SaveResetPassword(
+                                            user.id.clone(),
+                                            state.password_value.clone(),
+                                        ));
+                                    }
+                                    if theme::ghost_button(ui, "Cancel password").clicked() {
+                                        state.password_for = None;
+                                        state.password_value.clear();
+                                    }
+                                } else if theme::ghost_button(ui, "Set password").clicked() {
+                                    state.password_for = Some(user.id.clone());
+                                    state.password_value.clear();
+                                    state.confirm_delete = None;
+                                }
+                            }
+                        });
+                    });
+                    if state.confirm_delete.as_deref() == Some(user.id.as_str()) {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Delete {}? Its shares are removed. Its servers stay owned by the account id until an owner reassigns them.",
+                                    user.username
+                                ))
+                                .size(10.5)
+                                .color(theme::red()),
+                            );
+                        });
+                    }
+                    if state.password_for.as_deref() == Some(user.id.as_str()) {
+                        ui.horizontal(|ui| {
+                            labelled_input(
+                                ui,
+                                &format!("New password for {}", user.username),
+                                &mut state.password_value,
+                                220.0,
+                                true,
+                            );
+                            label_password_rule(ui);
+                        });
+                    }
+                });
+        }
+
+        ui.add_space(4.0);
+        theme::separator(ui);
+        if !can_create_any {
+            ui.label(
+                RichText::new("Your role cannot add accounts.")
+                    .size(11.0)
+                    .color(theme::muted()),
+            );
+            return;
+        }
+        theme::section_title(ui, "ADD ACCOUNT", "A new user can sign in here with its own password");
+        if !actor.has_password() {
+            ui.label(
+                RichText::new(
+                    "Set your own password below first. Then you can add other people.",
+                )
+                .size(11.0)
+                .color(theme::accent()),
+            );
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            labelled_input(
+                ui,
+                "New user name",
+                &mut state.new_username,
+                170.0,
+                false,
+            );
+            labelled_input(
+                ui,
+                "New account password",
+                &mut state.new_password,
+                190.0,
+                true,
+            );
+            if actor.role == Role::Owner {
+                ui.label(
+                    RichText::new("New account role")
+                        .size(10.5)
+                        .color(theme::muted()),
+                );
+                theme::combo_box(
+                    ui,
+                    egui::ComboBox::from_id_salt("new-account-role")
+                        .selected_text(state.new_role.label())
+                        .width(82.0),
+                    |ui| {
+                        for role in Role::ALL {
+                            ui.selectable_value(&mut state.new_role, role, role.label())
+                                .on_hover_text(role.description());
+                        }
+                    },
+                );
+            } else {
+                theme::chip(ui, Role::User.label(), role_color(Role::User));
+            }
+            if theme::primary_button(ui, "Create user").clicked() {
+                *action = Some(UserAction::Create {
+                    username: state.new_username.clone(),
+                    role: state.new_role,
+                    password: state.new_password.clone(),
+                });
+            }
+        });
+        label_password_rule(ui);
+    });
+}
+
+fn label_password_rule(ui: &mut egui::Ui) {
+    ui.label(
+        RichText::new(format!(
+            "At least {} characters. The password is never stored as text.",
+            users::MIN_PASSWORD_CHARS
+        ))
+        .size(10.0)
+        .color(theme::muted()),
+    );
+}
+
+fn own_password_section(
+    ui: &mut egui::Ui,
+    state: &mut crate::app::UsersUi,
+    actor: &UserAccount,
+    action: &mut Option<UserAction>,
+) {
+    theme::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let title = if actor.has_password() {
+            "Your password"
+        } else {
+            "Set the owner password"
+        };
+        let note = if actor.has_password() {
+            "Change the password for the signed-in account"
+        } else {
+            "The first local owner starts without a password"
+        };
+        card_header(ui, title, note, |_| {});
+        if !actor.has_password() {
+            ui.label(
+                RichText::new(
+                    "This account signs in automatically until a password is set. Set one before you add other users or share servers.",
+                )
+                .size(11.0)
+                .color(theme::accent()),
+            );
+            ui.add_space(2.0);
+        }
+        ui.horizontal_wrapped(|ui| {
+            labelled_input(
+                ui,
+                "Your new password",
+                &mut state.own_password,
+                190.0,
+                true,
+            );
+            labelled_input(
+                ui,
+                "Confirm your password",
+                &mut state.own_password_confirm,
+                190.0,
+                true,
+            );
+            if theme::primary_button(ui, "Save your password").clicked() {
+                *action = Some(UserAction::SaveOwnPassword(
+                    state.own_password.clone(),
+                    state.own_password_confirm.clone(),
+                ));
+            }
+        });
+        label_password_rule(ui);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sharing_section(
+    ui: &mut egui::Ui,
+    state: &mut crate::app::UsersUi,
+    actor: &UserAccount,
+    users: &[UserAccount],
+    shares: &[ServerShare],
+    manageable: &[crate::model::ServerConfig],
+    action: &mut Option<UserAction>,
+) {
+    theme::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        card_header(
+            ui,
+            "Server sharing",
+            "View or control for one server at a time",
+            |_| {},
+        );
+        if manageable.is_empty() {
+            ui.label(
+                RichText::new(
+                    "No server is yours to share yet. The server owner or an owner-role account can share a server.",
+                )
+                .size(11.5)
+                .color(theme::muted()),
+            );
+            return;
+        }
+        let selected_id = state
+            .share_server
+            .clone()
+            .filter(|id| manageable.iter().any(|server| &server.id == id))
+            .unwrap_or_else(|| manageable[0].id.clone());
+        let selected = manageable
+            .iter()
+            .find(|server| server.id == selected_id)
+            .expect("selected server is in the manageable list");
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label(RichText::new("Server to share").size(10.5).color(theme::muted()));
+            let mut picked = selected_id.clone();
+            theme::combo_box(
+                ui,
+                egui::ComboBox::from_id_salt("share-server")
+                    .selected_text(selected.name.clone())
+                    .width(220.0),
+                |ui| {
+                    for server in manageable {
+                        ui.selectable_value(&mut picked, server.id.clone(), &server.name);
+                    }
+                },
+            )
+            .response
+            .labelled_by(label.id);
+            if picked != selected_id {
+                state.share_server = Some(picked);
+                state.share_user = None;
+            }
+            let owner = users
+                .iter()
+                .find(|user| user.id == selected.owner)
+                .map(|user| user.username.as_str())
+                .unwrap_or("Unassigned");
+            ui.label(
+                RichText::new(format!("Owner: {owner}"))
+                    .size(10.5)
+                    .color(theme::muted()),
+            );
+        });
+        ui.add_space(4.0);
+
+        let server_shares: Vec<&ServerShare> = shares
+            .iter()
+            .filter(|share| share.server_id == selected.id)
+            .filter(|share| {
+                users.iter().any(|user| {
+                    user.id == share.user_id
+                        && user.role != Role::Owner
+                        && user.id != selected.owner
+                })
+            })
+            .collect();
+        if server_shares.is_empty() {
+            ui.label(
+                RichText::new("This server is not shared with anyone.")
+                    .size(11.0)
+                    .color(theme::muted()),
+            );
+        }
+        for share in &server_shares {
+            let Some(target) = users.iter().find(|user| user.id == share.user_id) else {
+                continue;
+            };
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(190.0, 24.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new(&target.username)
+                                .size(12.0)
+                                .strong()
+                                .color(theme::text_strong()),
+                        );
+                        theme::chip(ui, share.access.label(), theme::blue());
+                    },
+                );
+                let next = match share.access {
+                    ShareLevel::View => ShareLevel::Control,
+                    ShareLevel::Control => ShareLevel::View,
+                };
+                let change_label = match next {
+                    ShareLevel::View => "Change to View",
+                    ShareLevel::Control => "Change to Control",
+                };
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::danger_button(ui, &format!("Remove {}", target.username)).clicked() {
+                        *action = Some(UserAction::RemoveShare {
+                            server_id: selected.id.clone(),
+                            user_id: target.id.clone(),
+                        });
+                    }
+                    if theme::ghost_button(ui, change_label).clicked() {
+                        *action = Some(UserAction::Share {
+                            server_id: selected.id.clone(),
+                            user_id: target.id.clone(),
+                            access: next,
+                        });
+                    }
+                });
+            });
+            ui.separator();
+        }
+
+        let eligible: Vec<&UserAccount> = users
+            .iter()
+            .filter(|user| {
+                user.id != actor.id
+                    && user.id != selected.owner
+                    && user.role != Role::Owner
+                    && !server_shares.iter().any(|share| share.user_id == user.id)
+            })
+            .collect();
+        if eligible.is_empty() {
+            ui.label(
+                RichText::new("Every other account already has access to this server.")
+                    .size(11.0)
+                    .color(theme::muted()),
+            );
+        } else {
+            if state
+                .share_user
+                .as_ref()
+                .is_none_or(|id| !eligible.iter().any(|user| &user.id == id))
+            {
+                state.share_user = eligible.first().map(|user| user.id.clone());
+            }
+            let picked_user = state
+                .share_user
+                .clone()
+                .unwrap_or_else(|| eligible[0].id.clone());
+            let picked_name = users
+                .iter()
+                .find(|user| user.id == picked_user)
+                .map(|user| user.username.clone())
+                .unwrap_or_default();
+            ui.horizontal_wrapped(|ui| {
+                let mut chosen_user = picked_user.clone();
+                let label = ui.label(RichText::new("Share with").size(10.5).color(theme::muted()));
+                theme::combo_box(
+                    ui,
+                    egui::ComboBox::from_id_salt("share-user")
+                        .selected_text(picked_name)
+                        .width(150.0),
+                    |ui| {
+                        for user in &eligible {
+                            ui.selectable_value(&mut chosen_user, user.id.clone(), &user.username);
+                        }
+                    },
+                )
+                .response
+                .labelled_by(label.id);
+                if chosen_user != picked_user {
+                    state.share_user = Some(chosen_user);
+                }
+                ui.label(
+                    RichText::new("Share access")
+                        .size(10.5)
+                        .color(theme::muted()),
+                );
+                theme::combo_box(
+                    ui,
+                    egui::ComboBox::from_id_salt("share-access")
+                        .selected_text(state.share_level.label())
+                        .width(96.0),
+                    |ui| {
+                        for level in [ShareLevel::View, ShareLevel::Control] {
+                            ui.selectable_value(&mut state.share_level, level, level.label())
+                                .on_hover_text(level.description());
+                        }
+                    },
+                );
+                if theme::primary_button(ui, "Share server").clicked() {
+                    *action = Some(UserAction::Share {
+                        server_id: selected.id.clone(),
+                        user_id: picked_user,
+                        access: state.share_level,
+                    });
+                }
+            });
+        }
+        ui.label(
+            RichText::new(
+                "View can see status, console and files but cannot change anything. Control can start and stop the server, send commands, and edit files, settings and backups. Only the server owner or an owner-role account can share or delete a server.",
+            )
+            .size(10.0)
+            .color(theme::muted()),
+        );
+    });
+}
+
+fn audit_cell(
+    ui: &mut egui::Ui,
+    width: f32,
+    text: &str,
+    strong: bool,
+    color: egui::Color32,
+    hover: &str,
+) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 18.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_width(width);
+            let mut rich = RichText::new(text).size(10.5).color(color);
+            if strong {
+                rich = rich.strong();
+            }
+            ui.add(egui::Label::new(rich).truncate())
+                .on_hover_text(hover);
+        },
+    );
+}

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Align, Layout, RichText};
 
+use crate::audit::{self, AuditEntry};
 use crate::backup::{self, ArchiveContext, BackupInfo, BackupRunOutcome, Reason, Retention};
 use crate::catalog;
 use crate::client_provision;
@@ -38,6 +39,7 @@ use crate::test_join::JoinCheck;
 use crate::theme;
 use crate::tunnel;
 use crate::update;
+use crate::users::{self, Role, ServerAccess, ShareLevel, UserAccount, UserStore};
 use crate::world_import::{self, WorldSource};
 
 type JobWork = Box<dyn FnOnce(&mut dyn FnMut(f32, &str)) -> Result<(), String> + Send>;
@@ -815,6 +817,32 @@ pub struct StartupUi {
     pub fail_build: bool,
 }
 
+/// Window state for local accounts, server sharing, sign-in and the audit
+/// table. Forms stay in memory until their action succeeds.
+#[derive(Default)]
+pub struct UsersUi {
+    pub open: bool,
+    pub audit_open: bool,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub new_username: String,
+    pub new_password: String,
+    pub new_role: Role,
+    pub confirm_delete: Option<String>,
+    pub password_for: Option<String>,
+    pub password_value: String,
+    pub own_password: String,
+    pub own_password_confirm: String,
+    pub share_server: Option<String>,
+    pub share_user: Option<String>,
+    pub share_level: ShareLevel,
+    pub login_username: String,
+    pub login_password: String,
+    pub login_error: Option<String>,
+    pub audit_entries: Vec<AuditEntry>,
+    pub audit_loaded: bool,
+}
+
 /// Session state for the updater. Persisted user intent (skip/last success)
 /// lives in update-state.json, not in the server config.
 pub struct UpdateUi {
@@ -1271,6 +1299,14 @@ pub struct App {
     /// True while the separate server-list screen is shown. The server view is
     /// shown when a server is opened from the list or the sidebar.
     pub show_server_list: bool,
+    /// Local accounts and the signed-in account. The session is only a local
+    /// user id in `session.json`; no network session exists.
+    pub users: UserStore,
+    pub session: Option<String>,
+    /// False in headless tests and the CLI, so they never touch a real user
+    /// folder. The desktop constructor turns this on through load_identity.
+    pub identity_persisted: bool,
+    pub users_ui: UsersUi,
 
     pub new: NewServerForm,
     /// True while the small "server folder or Minecraft world?" chooser is open.
@@ -1537,7 +1573,49 @@ fn whitelist_reconcile_command(status: Status, after: bool) -> Option<&'static s
 /// Pro owns its launch shape explicitly: choosing a loader folder sets both the
 /// empty `-jar` marker and the args file, and an unrelated save must not erase
 /// that pair. A Pro jar picker clears the args file in `apply_custom_jar`.
+/// Field names that changed between two runtime settings snapshots. Used only
+/// for the audit detail, so no sensitive value is copied into the log.
+fn changed_server_fields(stored: &ServerConfig, edited: &ServerConfig) -> String {
+    let mut changed: Vec<&'static str> = Vec::new();
+    macro_rules! check {
+        ($($field:ident),* $(,)?) => {
+            $(
+                if stored.$field != edited.$field {
+                    changed.push(stringify!($field));
+                }
+            )*
+        };
+    }
+    check!(
+        name,
+        jar,
+        launch_args,
+        version,
+        software,
+        memory_min_mb,
+        memory_max_mb,
+        java_path,
+        jvm_args,
+        server_args,
+        pro_mode,
+        pro_launch_override,
+        auto_restart,
+        geyser,
+        bedrock_port,
+        join_launcher,
+        join_instance
+    );
+    if changed.is_empty() {
+        "settings".to_string()
+    } else {
+        changed.join(", ")
+    }
+}
+
 fn normalized_runtime_edit(stored: &ServerConfig, mut edited: ServerConfig) -> ServerConfig {
+    // Ownership and shares have their own guarded setters. A Settings draft can
+    // never change who owns the server.
+    edited.owner = stored.owner.clone();
     if !edited.pro_mode && (edited.jar != stored.jar || edited.software != stored.software) {
         edited.launch_args.clear();
     }
@@ -1573,6 +1651,7 @@ impl App {
     fn construct(ctx: &egui::Context) -> Self {
         update::cleanup_stale();
         let mut app = Self::with_config(ctx, AppConfig::load());
+        app.load_identity();
         let updated = update::updated_notice();
         // Read the stored version before the running one replaces it, so the
         // first start after an update can show the new release notes.
@@ -1624,6 +1703,20 @@ impl App {
         let installed_cache = installed::load_cache();
         schedule::normalize_config(&mut cfg, now);
 
+        // Tests and the CLI start in the same local single-user mode as an
+        // existing install: one owner in memory and every existing server
+        // assigned to that owner. The desktop constructor later loads or
+        // creates the on-disk accounts and session through load_identity.
+        let users = UserStore::bootstrap_local();
+        let owner_id = users.first_owner().map(|owner| owner.id.clone());
+        for server in &mut cfg.servers {
+            if server.owner.trim().is_empty() {
+                if let Some(owner) = &owner_id {
+                    server.owner = owner.clone();
+                }
+            }
+        }
+
         let mut app = Self {
             ctx: ctx.clone(),
             selected: cfg.servers.first().map(|s| s.id.clone()),
@@ -1637,6 +1730,10 @@ impl App {
             pending_properties: HashMap::new(),
             tab: Tab::Console,
             show_server_list: true,
+            users,
+            session: owner_id,
+            identity_persisted: false,
+            users_ui: UsersUi::default(),
             new: NewServerForm::default(),
             import_menu: false,
             import_pick: None,
@@ -1762,6 +1859,513 @@ impl App {
         }
         app.reattach_saved_servers();
         app
+    }
+
+    // ------------------------------------------------------- local accounts
+
+    /// Loads local accounts and the local session from the app data folder.
+    /// First run creates the owner account from the local OS user and assigns
+    /// existing servers with no owner to that account. The CLI and most
+    /// headless tests never call this, so they stay in memory and cannot touch
+    /// a real account folder.
+    pub fn load_identity(&mut self) {
+        let dir = crate::model::data_dir();
+        self.identity_persisted = true;
+        let mut bootstrapped = false;
+        let mut read_error: Option<String> = None;
+        match UserStore::load_from(&dir) {
+            Ok(Some(store)) => self.users = store,
+            Ok(None) => {
+                self.users = UserStore::bootstrap_local();
+                bootstrapped = true;
+            }
+            Err(error) => {
+                // Never overwrite an accounts file that could not be parsed.
+                // Use a local owner for this run and show the reason.
+                read_error = Some(error);
+                self.users = UserStore::bootstrap_local();
+                self.identity_persisted = false;
+            }
+        }
+        let owner_id = self.users.first_owner().map(|user| user.id.clone());
+        let owner_name = self
+            .users
+            .first_owner()
+            .map(|user| user.username.clone())
+            .unwrap_or_else(|| "owner".to_string());
+        let mut assigned = 0usize;
+        for server in &mut self.cfg.servers {
+            let known = !server.owner.trim().is_empty() && self.users.find(&server.owner).is_some();
+            if !known {
+                if let Some(owner) = &owner_id {
+                    server.owner = owner.clone();
+                    assigned += 1;
+                }
+            }
+        }
+        let server_ids: Vec<String> = self.cfg.servers.iter().map(|s| s.id.clone()).collect();
+        let before_shares = self.cfg.shares.len();
+        users::prune_shares(&mut self.cfg.shares, &self.users, &server_ids);
+        let shares_pruned = before_shares != self.cfg.shares.len();
+
+        if self.identity_persisted && bootstrapped {
+            if let Err(error) = self.users.save_to(&dir) {
+                crate::applog::info(&format!("Could not save local accounts: {error}"));
+                self.toast(format!("Local accounts could not be saved: {error}"), true);
+            }
+            self.session = owner_id.clone();
+            if let Some(session) = &self.session {
+                if let Err(error) = users::save_session(&dir, session) {
+                    crate::applog::info(&format!("Could not save the local session: {error}"));
+                }
+            }
+            let noun = if assigned == 1 { "server" } else { "servers" };
+            self.log_audit_as(
+                "Local setup",
+                "system",
+                audit::action::OWNER_BOOTSTRAP,
+                &owner_name,
+                format!("First owner account created; {assigned} {noun} assigned."),
+            );
+        } else if self.identity_persisted {
+            self.session = users::load_session(&dir).filter(|id| self.users.find(id).is_some());
+            if self.session.is_none() {
+                // The auto-created local owner without a password keeps the
+                // single-user start working even if session.json is missing.
+                if let Some(passwordless) = self.users.passwordless_account() {
+                    self.session = Some(passwordless.id.clone());
+                    let _ = users::save_session(&dir, &passwordless.id);
+                }
+            }
+        } else {
+            self.session = owner_id.clone();
+            if let Some(error) = read_error {
+                crate::applog::info(&format!("Local accounts could not be read: {error}"));
+                self.toast(format!("Local accounts could not be read: {error}"), true);
+            }
+        }
+        if self.identity_persisted && (assigned > 0 || shares_pruned) {
+            if let Err(error) = self.cfg.try_save() {
+                crate::applog::info(&format!("Could not save server ownership: {error}"));
+                self.toast(
+                    format!("Server ownership could not be saved: {error}"),
+                    true,
+                );
+            }
+        }
+    }
+
+    pub fn current_user(&self) -> Option<&UserAccount> {
+        self.session.as_deref().and_then(|id| self.users.find(id))
+    }
+
+    pub fn current_user_id(&self) -> String {
+        self.current_user()
+            .map(|user| user.id.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn current_username(&self) -> String {
+        self.current_user()
+            .map(|user| user.username.clone())
+            .unwrap_or_else(|| "Not signed in".to_string())
+    }
+
+    /// Name of the account that owns a server, for headers and share tables.
+    pub fn server_owner_name(&self, id: &str) -> String {
+        self.cfg
+            .find(id)
+            .and_then(|server| self.users.find(&server.owner))
+            .map(|user| user.username.clone())
+            .unwrap_or_else(|| "Unassigned".to_string())
+    }
+
+    pub fn server_access(&self, id: &str) -> ServerAccess {
+        let (Some(user), Some(server)) = (self.current_user(), self.cfg.find(id)) else {
+            return ServerAccess::None;
+        };
+        users::server_access(user, &server.id, &server.owner, &self.cfg.shares)
+    }
+
+    pub fn can_view_server(&self, id: &str) -> bool {
+        self.server_access(id).can_view()
+    }
+
+    pub fn can_control_server(&self, id: &str) -> bool {
+        self.server_access(id).can_control()
+    }
+
+    pub fn can_manage_server(&self, id: &str) -> bool {
+        self.server_access(id).can_manage()
+    }
+
+    /// Appends one audit entry for the signed-in account. Disk writes are off
+    /// in the CLI and headless paths that never loaded local accounts.
+    pub fn log_audit(
+        &mut self,
+        action: &str,
+        target: impl Into<String>,
+        detail: impl Into<String>,
+    ) {
+        let (name, id) = self
+            .current_user()
+            .map(|user| (user.username.clone(), user.id.clone()))
+            .unwrap_or_else(|| ("Local user".to_string(), "local".to_string()));
+        self.log_audit_as(&name, &id, action, target, detail);
+    }
+
+    pub fn log_audit_as(
+        &mut self,
+        actor: &str,
+        actor_id: &str,
+        action: &str,
+        target: impl Into<String>,
+        detail: impl Into<String>,
+    ) {
+        let entry = AuditEntry::new(actor, actor_id, action, target, detail);
+        if self.identity_persisted {
+            if let Err(error) = audit::append_in(&crate::model::data_dir(), &entry) {
+                crate::applog::info(&format!("Audit log write failed: {error}"));
+            }
+        }
+        self.users_ui.audit_entries.insert(0, entry);
+        self.users_ui.audit_entries.truncate(audit::VIEW_LIMIT);
+        self.users_ui.audit_loaded = true;
+    }
+
+    pub fn refresh_audit(&mut self) {
+        if self.identity_persisted {
+            self.users_ui.audit_entries =
+                audit::recent_in(&crate::model::data_dir(), audit::VIEW_LIMIT);
+        }
+        self.users_ui.audit_loaded = true;
+    }
+
+    pub fn open_users(&mut self) {
+        if self.current_user().is_none() {
+            return;
+        }
+        self.users_ui.open = true;
+        self.users_ui.error = None;
+        self.users_ui.notice = None;
+        self.users_ui.confirm_delete = None;
+        self.users_ui.password_for = None;
+        self.users_ui.password_value.clear();
+    }
+
+    pub fn open_audit(&mut self) {
+        if self.current_user().is_none() {
+            return;
+        }
+        self.users_ui.audit_open = true;
+        self.refresh_audit();
+    }
+
+    fn save_users(&mut self) -> Result<(), String> {
+        if self.identity_persisted {
+            self.users.save_to(&crate::model::data_dir())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn create_user_account(
+        &mut self,
+        username: &str,
+        role: Role,
+        password: &str,
+    ) -> Result<(), String> {
+        let actor = self
+            .current_user()
+            .cloned()
+            .ok_or_else(|| "Sign in first.".to_string())?;
+        if !users::can_create_role(&actor, role) {
+            return Err("Your role cannot create that account type.".to_string());
+        }
+        if !actor.has_password() {
+            return Err("Set your own password before adding another user.".to_string());
+        }
+        let previous = self.users.clone();
+        let user = self.users.add_user(username, role, password)?;
+        if let Err(error) = self.save_users() {
+            self.users = previous;
+            return Err(error);
+        }
+        self.log_audit(
+            audit::action::USER_CREATE,
+            &user.username,
+            format!("Role: {}", role.label()),
+        );
+        Ok(())
+    }
+
+    pub fn change_user_role(&mut self, user_id: &str, role: Role) -> Result<(), String> {
+        let actor = self
+            .current_user()
+            .cloned()
+            .ok_or_else(|| "Sign in first.".to_string())?;
+        let target = self
+            .users
+            .find(user_id)
+            .cloned()
+            .ok_or_else(|| "That account no longer exists.".to_string())?;
+        let previous = self.users.clone();
+        let old = self.users.set_role(&actor.id, user_id, role)?;
+        if old == role {
+            return Ok(());
+        }
+        if let Err(error) = self.save_users() {
+            self.users = previous;
+            return Err(error);
+        }
+        self.log_audit(
+            audit::action::ROLE_CHANGE,
+            &target.username,
+            format!("{} -> {}", old.label(), role.label()),
+        );
+        Ok(())
+    }
+
+    pub fn delete_user_account(&mut self, user_id: &str) -> Result<(), String> {
+        let actor = self
+            .current_user()
+            .cloned()
+            .ok_or_else(|| "Sign in first.".to_string())?;
+        let previous_users = self.users.clone();
+        let previous_shares = self.cfg.shares.clone();
+        let removed = self.users.remove_user(&actor.id, user_id)?;
+        let server_ids: Vec<String> = self.cfg.servers.iter().map(|s| s.id.clone()).collect();
+        users::prune_shares(&mut self.cfg.shares, &self.users, &server_ids);
+        let shares_changed = self.cfg.shares != previous_shares;
+        if let Err(error) = self.save_users() {
+            self.users = previous_users;
+            self.cfg.shares = previous_shares;
+            return Err(error);
+        }
+        if shares_changed {
+            if let Err(error) = self.cfg.try_save() {
+                self.users = previous_users;
+                self.cfg.shares = previous_shares;
+                let _ = self.save_users();
+                return Err(format!("could not save sharing: {error}"));
+            }
+        }
+        self.log_audit(
+            audit::action::USER_DELETE,
+            &removed.username,
+            format!("Role: {}", removed.role.label()),
+        );
+        Ok(())
+    }
+
+    pub fn reset_user_password(&mut self, user_id: &str, password: &str) -> Result<(), String> {
+        let actor = self
+            .current_user()
+            .cloned()
+            .ok_or_else(|| "Sign in first.".to_string())?;
+        let target = self
+            .users
+            .find(user_id)
+            .cloned()
+            .ok_or_else(|| "That account no longer exists.".to_string())?;
+        if !users::can_manage_user(&actor, &target) {
+            return Err("You cannot change that account's password.".to_string());
+        }
+        let previous = self.users.clone();
+        self.users.set_password(user_id, password)?;
+        if let Err(error) = self.save_users() {
+            self.users = previous;
+            return Err(error);
+        }
+        self.log_audit(
+            audit::action::PASSWORD_SET,
+            &target.username,
+            "Password reset by another user",
+        );
+        Ok(())
+    }
+
+    pub fn change_own_password(&mut self, password: &str) -> Result<(), String> {
+        let actor = self
+            .current_user()
+            .cloned()
+            .ok_or_else(|| "Sign in first.".to_string())?;
+        let previous = self.users.clone();
+        self.users.set_password(&actor.id, password)?;
+        if let Err(error) = self.save_users() {
+            self.users = previous;
+            return Err(error);
+        }
+        self.log_audit(
+            audit::action::PASSWORD_SET,
+            &actor.username,
+            "Own password set",
+        );
+        Ok(())
+    }
+
+    pub fn sign_out(&mut self) -> Result<(), String> {
+        let actor = self
+            .current_user()
+            .cloned()
+            .ok_or_else(|| "No account is signed in.".to_string())?;
+        if !actor.has_password() {
+            return Err("Set a password for this account before signing out.".to_string());
+        }
+        self.log_audit(audit::action::SIGN_OUT, &actor.username, "Local session");
+        if self.identity_persisted {
+            users::clear_session(&crate::model::data_dir());
+        }
+        self.session = None;
+        self.users_ui.open = false;
+        self.users_ui.audit_open = false;
+        self.update.settings_open = false;
+        self.show_server_list = true;
+        self.selected = None;
+        self.tab = Tab::Console;
+        self.console_input.clear();
+        self.users_ui.login_username = actor.username.clone();
+        self.users_ui.login_password.clear();
+        self.users_ui.login_error = None;
+        Ok(())
+    }
+
+    pub fn sign_in(&mut self, username: &str, password: &str) -> Result<(), String> {
+        let user = self
+            .users
+            .authenticate(username, password)
+            .ok_or_else(|| "Wrong user name or password.".to_string())?;
+        self.session = Some(user.id.clone());
+        if self.identity_persisted {
+            if let Err(error) = users::save_session(&crate::model::data_dir(), &user.id) {
+                crate::applog::info(&format!("Could not save the local session: {error}"));
+            }
+        }
+        self.log_audit(audit::action::SIGN_IN, &user.username, "Local session");
+        self.users_ui.login_username.clear();
+        self.users_ui.login_password.clear();
+        self.users_ui.login_error = None;
+        self.show_server_list = true;
+        self.selected = None;
+        self.tab = Tab::Console;
+        Ok(())
+    }
+
+    /// Adds or changes a share. Only the server's owner or an Owner-role
+    /// account can do this.
+    pub fn set_server_share(
+        &mut self,
+        server_id: &str,
+        user_id: &str,
+        access: ShareLevel,
+    ) -> Result<(), String> {
+        let actor = self
+            .current_user()
+            .cloned()
+            .ok_or_else(|| "Sign in first.".to_string())?;
+        let server = self
+            .cfg
+            .find(server_id)
+            .cloned()
+            .ok_or_else(|| "That server no longer exists.".to_string())?;
+        if !self.can_manage_server(server_id) {
+            return Err(
+                "Only the server owner or an owner-role account can share this server.".to_string(),
+            );
+        }
+        let target = self
+            .users
+            .find(user_id)
+            .cloned()
+            .ok_or_else(|| "That account no longer exists.".to_string())?;
+        if target.id == actor.id {
+            return Err("You already have access to this server.".to_string());
+        }
+        if target.id == server.owner {
+            return Err("That account already owns this server.".to_string());
+        }
+        if target.role == Role::Owner {
+            return Err(
+                "Accounts with the Owner role already have access to every server.".to_string(),
+            );
+        }
+        if users::share_for(&self.cfg.shares, server_id, user_id)
+            .is_some_and(|share| share.access == access)
+        {
+            return Ok(());
+        }
+        let previous_shares = self.cfg.shares.clone();
+        let previous = users::set_share(&mut self.cfg.shares, server_id, user_id, access);
+        if let Err(error) = self.cfg.try_save() {
+            self.cfg.shares = previous_shares;
+            return Err(format!("could not save sharing: {error}"));
+        }
+        let detail = match previous {
+            Some(old) => format!("{}: {} -> {}", target.username, old.label(), access.label()),
+            None => format!("Shared with {}: {}", target.username, access.label()),
+        };
+        self.log_audit(audit::action::SHARE_CHANGE, &server.name, detail);
+        Ok(())
+    }
+
+    pub fn remove_server_share(&mut self, server_id: &str, user_id: &str) -> Result<(), String> {
+        let server = self
+            .cfg
+            .find(server_id)
+            .cloned()
+            .ok_or_else(|| "That server no longer exists.".to_string())?;
+        if !self.can_manage_server(server_id) {
+            return Err(
+                "Only the server owner or an owner-role account can change sharing on this server."
+                    .to_string(),
+            );
+        }
+        let username = self
+            .users
+            .find(user_id)
+            .map(|user| user.username.clone())
+            .unwrap_or_else(|| "user".to_string());
+        let previous_shares = self.cfg.shares.clone();
+        if !users::remove_share(&mut self.cfg.shares, server_id, user_id) {
+            return Err("That account has no share on this server.".to_string());
+        }
+        if let Err(error) = self.cfg.try_save() {
+            self.cfg.shares = previous_shares;
+            return Err(format!("could not save sharing: {error}"));
+        }
+        self.log_audit(
+            audit::action::SHARE_CHANGE,
+            &server.name,
+            format!("Removed share for {username}"),
+        );
+        Ok(())
+    }
+
+    /// Checks and saves one file edit from the Files editor. View-only users
+    /// get the same refusal as the UI, and a successful save enters the audit
+    /// log with the file path.
+    pub fn write_server_file(
+        &mut self,
+        id: &str,
+        relative: &Path,
+        original: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        if !self.can_control_server(id) {
+            return Err("You have view-only access to this server.".to_string());
+        }
+        let cfg = self
+            .cfg
+            .find(id)
+            .cloned()
+            .ok_or_else(|| "That server is no longer in the list.".to_string())?;
+        crate::files::write_text_checked(&cfg.dir, relative, original, text)?;
+        self.log_audit(
+            audit::action::FILE_EDIT,
+            &cfg.name,
+            format!("Saved {}", crate::files::display_relative(relative)),
+        );
+        Ok(())
     }
 
     /// Adopts every server that kept running after the last Crafthost session.
@@ -2571,12 +3175,17 @@ impl App {
     /// Adds a server and persists the list. The caller must already own the
     /// folder; on failure the entry is rolled back so the in-memory list never
     /// disagrees with config.json.
-    pub(crate) fn try_add_server_config(&mut self, cfg: ServerConfig) -> Result<(), String> {
+    pub(crate) fn try_add_server_config(&mut self, mut cfg: ServerConfig) -> Result<(), String> {
+        if cfg.owner.trim().is_empty() {
+            cfg.owner = self.current_user_id();
+        }
+        let name = cfg.name.clone();
         self.cfg.servers.push(cfg);
         if let Err(error) = self.cfg.try_save() {
             self.cfg.servers.pop();
             return Err(error);
         }
+        self.log_audit(audit::action::SERVER_CREATE, &name, "Server added");
         Ok(())
     }
 
@@ -2693,6 +3302,16 @@ impl App {
     }
 
     pub fn start_server(&mut self, id: &str) {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
+        let target = self
+            .cfg
+            .find(id)
+            .map(|cfg| cfg.name.clone())
+            .unwrap_or_else(|| id.to_string());
+        self.log_audit(audit::action::SERVER_START, target, "Start requested");
         if self.firewall.running() {
             self.toast("Waiting for the Windows Firewall approval to finish.", true);
             return;
@@ -3521,6 +4140,16 @@ impl App {
     }
 
     pub fn stop_server(&mut self, id: &str) {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
+        let target = self
+            .cfg
+            .find(id)
+            .map(|cfg| cfg.name.clone())
+            .unwrap_or_else(|| id.to_string());
+        self.log_audit(audit::action::SERVER_STOP, target, "Stop requested");
         self.stop_tunnel(id);
         if self.pending_java_start.as_deref() == Some(id) {
             self.pending_java_start = None;
@@ -3535,6 +4164,16 @@ impl App {
     }
 
     pub fn kill_server(&mut self, id: &str) {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
+        let target = self
+            .cfg
+            .find(id)
+            .map(|cfg| cfg.name.clone())
+            .unwrap_or_else(|| id.to_string());
+        self.log_audit(audit::action::SERVER_KILL, target, "Kill requested");
         self.stop_tunnel(id);
         if let Some(runtime) = self.runtimes.get(id) {
             runtime.kill();
@@ -3547,6 +4186,10 @@ impl App {
     }
 
     pub fn restart_server(&mut self, id: &str) -> schedule::RestartResult {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return schedule::RestartResult::Failed("view-only access to this server".to_string());
+        }
         self.restart_server_checked(id, false)
     }
 
@@ -3576,6 +4219,22 @@ impl App {
             StopOutcome::Sent => {
                 if let Some(ui) = self.server_ui.get_mut(id) {
                     ui.restart_at = Some(self.now + 6.0);
+                }
+                let target = self
+                    .cfg
+                    .find(id)
+                    .map(|cfg| cfg.name.clone())
+                    .unwrap_or_else(|| id.to_string());
+                if scheduled {
+                    self.log_audit_as(
+                        "Scheduler",
+                        "system",
+                        audit::action::SERVER_RESTART,
+                        target,
+                        "Scheduled restart",
+                    );
+                } else {
+                    self.log_audit(audit::action::SERVER_RESTART, target, "Restart requested");
                 }
                 self.toast(
                     "Server is stopping - it will start again automatically.",
@@ -3629,6 +4288,16 @@ impl App {
     }
 
     pub fn send_command(&mut self, id: &str, command: &str) {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
+        self.send_command_as_system(id, command);
+    }
+
+    /// Console writes from schedules and other automatic work do not carry a
+    /// user permission check.
+    fn send_command_as_system(&mut self, id: &str, command: &str) {
         // A duplicate config for a running folder has no process of its own.
         // The visible console must write to the runtime that owns the JVM.
         let runtime_id = self.runtime_id_for_live_server(id);
@@ -3642,6 +4311,10 @@ impl App {
     /// can share a directory, and the one selected in the sidebar may not be
     /// the one running the JVM.
     pub(crate) fn send_players_command(&mut self, id: &str, command: &str) {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
         let runtime_id = self.runtime_id_for_live_server(id);
         if let Some(runtime) = self.runtimes.get(&runtime_id) {
             runtime.send(command);
@@ -3661,6 +4334,10 @@ impl App {
     /// so a name with no account gets the server's real error. Neither path
     /// enables the whitelist.
     pub(crate) fn whitelist_player(&mut self, id: &str, name: &str) {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
         let Some(cfg) = self.cfg.find(id).cloned() else {
             self.toast("That server is no longer in the list.", true);
             return;
@@ -3715,6 +4392,9 @@ impl App {
         id: &str,
         props: &Properties,
     ) -> Result<(), String> {
+        if !self.can_control_server(id) {
+            return Err("You have view-only access to this server.".to_string());
+        }
         let Some(cfg) = self.cfg.find(id).cloned() else {
             return Err("that server is no longer in the list".to_string());
         };
@@ -4143,6 +4823,10 @@ impl App {
     /// Re-checks the stopped state and starts a background restore. Returns
     /// false when the request was refused.
     pub fn request_restore(&mut self, id: &str, path: PathBuf) -> bool {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return false;
+        }
         let Some(cfg) = self.cfg.find(id).cloned() else {
             return false;
         };
@@ -4185,6 +4869,9 @@ impl App {
             // A timed restart must not start a JVM while the world is swapped.
             state.restart_at = None;
         }
+        let audit_target = cfg.name.clone();
+        let audit_detail = format!("Restored from {archive_name}");
+        self.log_audit(audit::action::BACKUP_RESTORE, audit_target, audit_detail);
         self.spawn_job(
             label,
             Some(id.to_string()),
@@ -4293,11 +4980,20 @@ impl App {
     /// thread. The callers have already applied the running-server and
     /// folder-job guards; this method only owns the copy and its completion.
     pub(crate) fn start_file_install(&mut self, server_id: &str, plan: files::InstallPlan) {
+        if !self.can_control_server(server_id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
         let Some(cfg) = self.cfg.find(server_id).cloned() else {
             return;
         };
         let name = plan.file_name();
         let label = format!("Installing {name} into {}", plan.destination_kind.folder());
+        self.log_audit(
+            audit::action::FILE_EDIT,
+            cfg.name.clone(),
+            format!("Installed {name} into {}", plan.destination_kind.folder()),
+        );
         let kind = JobKind::InstallFile {
             server_id: server_id.to_string(),
             relative: plan.relative.clone(),
@@ -4317,6 +5013,10 @@ impl App {
     /// Downloads one browsed archive, then hands it to the safe content copy.
     /// The record is saved only after the final file exists.
     pub(crate) fn start_content_install(&mut self, server_id: &str, plan: ContentInstallPlan) {
+        if !self.can_control_server(server_id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
         if self.live_status_of(server_id).is_active() {
             self.toast("Stop the server before changing content files.", true);
             return;
@@ -4463,6 +5163,10 @@ impl App {
     /// Downloads a version by id, fetching Mojang's list inside the job when the
     /// panel has not loaded it yet (an imported server needs this).
     pub fn download_version(&mut self, server_id: &str, version: String) {
+        if !self.can_control_server(server_id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
         let software = self
             .cfg
             .find(server_id)
@@ -4592,6 +5296,10 @@ impl App {
     }
 
     pub fn create_backup(&mut self, id: &str) {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
         let policy = self.cfg.schedules(id).backup;
         let _ = self.start_backup(id, false, policy.retention.max(1), policy.retention_days);
     }
@@ -4600,17 +5308,34 @@ impl App {
     /// pass a complete schedule through this setter; no UI module writes config
     /// directly and no Settings draft owns a copy that could roll it back.
     pub fn save_runtime_config(&mut self, id: &str, cfg: &ServerConfig) {
-        if let Some(target) = self.cfg.find_mut(id) {
-            let stored = target.clone();
-            *target = normalized_runtime_edit(&stored, cfg.clone());
-            self.cfg.save();
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
         }
+        let Some(stored) = self.cfg.find(id).cloned() else {
+            return;
+        };
+        let edited = normalized_runtime_edit(&stored, cfg.clone());
+        if edited == stored {
+            return;
+        }
+        let changed = changed_server_fields(&stored, &edited);
+        if let Some(target) = self.cfg.find_mut(id) {
+            *target = edited;
+        }
+        self.cfg.save();
+        self.log_audit(
+            audit::action::CONFIG_CHANGE,
+            stored.name,
+            format!("Runtime settings: {changed}"),
+        );
     }
 
     fn remove_server_config(&mut self, id: &str) -> Result<(), String> {
         let previous = self.cfg.clone();
         self.cfg.servers.retain(|server| server.id != id);
         self.cfg.schedules.remove(id);
+        self.cfg.shares.retain(|share| share.server_id != id);
         if let Err(error) = self.cfg.try_save() {
             self.cfg = previous;
             return Err(format!(
@@ -4627,6 +5352,11 @@ impl App {
     /// joins every folder job, removes its Java firewall rules, and only then
     /// deletes the folder and backups.
     pub fn delete_server(&mut self, id: &str, keep_files: bool) -> Result<DeleteOutcome, String> {
+        if !self.can_manage_server(id) {
+            return Err(
+                "only the server owner or an owner-role account can delete a server".to_string(),
+            );
+        }
         let cfg = self
             .cfg
             .find(id)
@@ -4705,11 +5435,29 @@ impl App {
                 remove_path_if_present(&external, "external backup folder")?;
             }
             remove_path_if_present(&dir, "server folder")?;
+            self.log_audit(
+                audit::action::SERVER_DELETE,
+                &cfg.name,
+                if keep_files {
+                    "Removed from app, files kept"
+                } else {
+                    "Server, files and backups deleted"
+                },
+            );
             return Ok(DeleteOutcome { warnings });
         }
 
         self.remove_server_config(id)?;
         self.forget_deleted_ui(id, &cfg, &dir);
+        self.log_audit(
+            audit::action::SERVER_DELETE,
+            &cfg.name,
+            if keep_files {
+                "Removed from app, files kept"
+            } else {
+                "Server, files and backups deleted"
+            },
+        );
         Ok(DeleteOutcome::default())
     }
 
@@ -4860,7 +5608,25 @@ impl App {
     }
 
     pub fn set_schedules(&mut self, id: &str, schedules: ServerSchedules) {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
+        let before = self.cfg.schedules(id);
+        if before == schedules {
+            return;
+        }
+        let target = self
+            .cfg
+            .find(id)
+            .map(|cfg| cfg.name.clone())
+            .unwrap_or_else(|| id.to_string());
         schedule::replace_config(&mut self.cfg, id, schedules);
+        self.log_audit(
+            audit::action::CONFIG_CHANGE,
+            target,
+            "Backups, restarts or scheduled commands changed",
+        );
     }
 
     /// Starts a world backup. Manual requests report refusals. The automatic
@@ -5014,6 +5780,26 @@ impl App {
                 Ok(())
             }),
         );
+        let target = self
+            .cfg
+            .find(id)
+            .map(|server| server.name.clone())
+            .unwrap_or_else(|| id.to_string());
+        if automatic {
+            self.log_audit_as(
+                "Scheduler",
+                "system",
+                audit::action::BACKUP_CREATE,
+                target,
+                "Automatic backup started",
+            );
+        } else {
+            self.log_audit(
+                audit::action::BACKUP_CREATE,
+                target,
+                "Manual backup started",
+            );
+        }
         Ok(())
     }
 
@@ -5053,7 +5839,7 @@ impl App {
                     }
                 }
                 schedule::ScheduleAction::Say { server_id, command } => {
-                    self.send_command(&server_id, &command);
+                    self.send_command_as_system(&server_id, &command);
                 }
                 schedule::ScheduleAction::Restart { server_id } => {
                     let result = self.restart_server_checked(&server_id, true);
@@ -5178,6 +5964,10 @@ impl App {
     }
 
     pub fn open_migration(&mut self, id: &str) {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
         let Some(cfg) = self.cfg.find(id).cloned() else {
             return;
         };
@@ -5205,6 +5995,10 @@ impl App {
     }
 
     pub fn open_presets(&mut self, id: &str) {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
         if self.cfg.find(id).is_none() {
             return;
         }
@@ -5213,6 +6007,10 @@ impl App {
     }
 
     pub fn open_multiworld(&mut self, id: &str) {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
         self.show_multiworld = true;
         if self.multiworld_server.as_deref() != Some(id) {
             self.multiworld_server = Some(id.to_string());
@@ -5227,6 +6025,10 @@ impl App {
 
     /// Opens one server's view from the server list or the sidebar.
     pub fn open_server(&mut self, id: &str) {
+        if !self.can_view_server(id) {
+            self.toast("You do not have access to that server.", true);
+            return;
+        }
         if self.selected.as_deref() != Some(id) {
             // A draft typed for one server must never be sent to another.
             self.console_input.clear();
@@ -6464,6 +7266,10 @@ impl App {
     /// world name/seed and whitelist settings are preserved by the preset.
     /// Returns whether the preset was written; refusals keep the dialog open.
     pub fn apply_preset(&mut self, id: &str, preset: ServerPreset) -> bool {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return false;
+        }
         if self.live_status_of(id).is_active() {
             self.toast("Stop the server before changing its preset.", true);
             return false;
@@ -10093,12 +10899,18 @@ impl App {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "Imported server".to_string());
         let mut cfg = ServerConfig::new(&name, folder.clone());
+        cfg.owner = self.current_user_id();
         cfg.software = minecraft::detect_server_software(&folder.join(&jar))
             .unwrap_or(minecraft::SOFTWARE_UNKNOWN)
             .to_string();
         cfg.jar = jar;
         self.cfg.servers.push(cfg);
         self.cfg.save();
+        self.log_audit(
+            audit::action::SERVER_CREATE,
+            &name,
+            "Server folder imported",
+        );
         self.selected = self.cfg.servers.last().map(|s| s.id.clone());
         self.show_server_list = false;
         let id = self.selected.clone().unwrap_or_default();
@@ -10121,8 +10933,13 @@ impl App {
             self.server_list(ui);
             return;
         };
-        if self.cfg.find(&id).is_none() {
-            self.selected = self.cfg.servers.first().map(|s| s.id.clone());
+        if self.cfg.find(&id).is_none() || !self.can_view_server(&id) {
+            self.selected = self
+                .cfg
+                .servers
+                .iter()
+                .find(|server| self.can_view_server(&server.id))
+                .map(|server| server.id.clone());
             self.show_server_list = true;
             self.server_list(ui);
             return;
@@ -10254,6 +11071,8 @@ impl App {
 
     fn server_header(&mut self, ui: &mut egui::Ui, id: &str) {
         let status = self.status_of(id);
+        let access = self.server_access(id);
+        let view_only = !access.can_control();
         let mut cfg = self.cfg.find(id).cloned().unwrap_or_default();
         // Reflect unsaved settings edits; Start/Restart commit them before launching.
         if let Some(draft) = self.server_ui.get(id).and_then(|u| u.draft.clone()) {
@@ -10376,6 +11195,9 @@ impl App {
                                 theme::chip(ui, &cfg.software, theme::muted());
                             }
                             theme::chip(ui, &format!("port {port}"), theme::muted());
+                            if view_only {
+                                theme::chip(ui, "View only", theme::blue());
+                            }
                             if let Some((java, color)) = &java_chip {
                                 let response = theme::chip(ui, java, *color);
                                 if let Some(origin) = &java_origin {
@@ -10428,7 +11250,16 @@ impl App {
                     });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if status.is_active() {
+                        if view_only {
+                            ui.label(
+                                RichText::new(format!(
+                                    "View only - owned by {}",
+                                    self.server_owner_name(id)
+                                ))
+                                .size(10.5)
+                                .color(theme::muted()),
+                            );
+                        } else if status.is_active() {
                             if theme::danger_button(ui, "Kill").clicked() {
                                 action = Some("kill");
                             }
@@ -10735,6 +11566,17 @@ impl App {
         }
 
         if self.mandatory_update_screen(ctx) {
+            return;
+        }
+
+        // Without a local session, only the title bar and the sign-in window
+        // render. No server list, console or file data is shown behind it.
+        if self.current_user().is_none() {
+            crate::ui::title_bar::show(ctx, |_| {});
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(theme::bg()))
+                .show(ctx, |_| {});
+            self.login_dialog(ctx);
             return;
         }
 

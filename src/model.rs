@@ -76,6 +76,9 @@ pub fn new_id() -> String {
 #[serde(default)]
 pub struct ServerConfig {
     pub id: String,
+    /// Account id of the server's owner. Empty in configs from before local
+    /// accounts existed; the app assigns those servers to the first owner.
+    pub owner: String,
     pub name: String,
     pub dir: PathBuf,
     pub jar: String,
@@ -139,6 +142,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             id: new_id(),
+            owner: String::new(),
             name: "Minecraft server".to_string(),
             dir: PathBuf::new(),
             jar: "server.jar".to_string(),
@@ -269,6 +273,10 @@ pub struct AppConfig {
     /// Scheduling policy lives outside `ServerConfig`, so Settings drafts can
     /// never overwrite a schedule edited in another tab.
     pub schedules: Scheduler,
+    /// Server shares granted to other local accounts. Each server's owner is
+    /// stored on the server itself; access is derived from the role, ownership
+    /// and this list.
+    pub shares: Vec<crate::users::ServerShare>,
     /// Optional executable used by Test join, for owners who want their own
     /// signed-in client. Empty uses Crafthost's provisioned test client. This
     /// is never guessed from another launcher's install folder.
@@ -424,6 +432,8 @@ mod tests {
         }"#;
         let config: AppConfig = serde_json::from_str(json).expect("old config must deserialize");
         assert_eq!(config.servers[0].software, "Vanilla");
+        assert!(config.servers[0].owner.is_empty());
+        assert!(config.shares.is_empty());
         assert!(!config.servers[0].pro_mode);
         assert!(config.servers[0].pro_launch_override.is_empty());
         assert_eq!(config.schedules("old"), ServerSchedules::default());

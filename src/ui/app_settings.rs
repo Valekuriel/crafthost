@@ -57,6 +57,8 @@ impl App {
                         ui.add_space(8.0);
                         self.update_card(ui);
                         ui.add_space(8.0);
+                        self.accounts_card(ui);
+                        ui.add_space(8.0);
                         self.command_line_card(ui);
                         ui.add_space(8.0);
                         self.curseforge_card(ui);
@@ -125,6 +127,91 @@ impl App {
             theme::set_scheme(chosen);
             theme::install(ui.ctx());
             ui.ctx().request_repaint();
+        }
+    }
+
+    /// Signed-in local account, entry to the user and sharing window, and the
+    /// audit table. The session is local to this computer.
+    fn accounts_card(&mut self, ui: &mut egui::Ui) {
+        let user = self.current_user().cloned();
+        let mut open_users = false;
+        let mut open_audit = false;
+        let mut sign_out = false;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            card_header(
+                ui,
+                "Users & access",
+                "Local accounts, server sharing and the audit log",
+                |ui| {
+                    if theme::ghost_button(ui, "Open audit log").clicked() {
+                        open_audit = true;
+                    }
+                    if theme::primary_button(ui, "Open Users & access").clicked() {
+                        open_users = true;
+                    }
+                },
+            );
+            if let Some(user) = &user {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Signed in as")
+                            .size(11.0)
+                            .color(theme::muted()),
+                    );
+                    ui.label(
+                        RichText::new(&user.username)
+                            .size(11.5)
+                            .strong()
+                            .color(theme::text_strong()),
+                    );
+                    theme::chip(
+                        ui,
+                        user.role.label(),
+                        if user.role == crate::users::Role::Owner {
+                            theme::accent()
+                        } else {
+                            theme::muted()
+                        },
+                    );
+                    if !user.has_password() {
+                        ui.label(
+                            RichText::new("No password set yet. This local owner signs in automatically.")
+                                .size(10.5)
+                                .color(theme::accent()),
+                        );
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Accounts, server sharing and the audit log stay on this computer. Passwords use Argon2id. The Owner role manages every user and server; other accounts see servers they own or that are shared with them.",
+                    )
+                    .size(10.5)
+                    .color(theme::muted()),
+                );
+                ui.add_space(4.0);
+                if theme::ghost_button(ui, "Sign out").clicked() {
+                    sign_out = true;
+                }
+            } else {
+                ui.label(
+                    RichText::new("No local account is signed in.")
+                        .size(11.0)
+                        .color(theme::muted()),
+                );
+            }
+        });
+        if open_users {
+            self.open_users();
+        }
+        if open_audit {
+            self.open_audit();
+        }
+        if sign_out {
+            match self.sign_out() {
+                Ok(()) => self.update.settings_open = false,
+                Err(error) => self.toast(error, true),
+            }
         }
     }
 

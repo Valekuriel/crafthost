@@ -1,5 +1,6 @@
 pub mod app;
 pub mod applog;
+pub mod audit;
 pub mod backup;
 pub mod catalog;
 pub mod changelog;
@@ -46,6 +47,7 @@ pub mod tui;
 pub mod tunnel;
 pub mod ui;
 pub mod update;
+pub mod users;
 pub mod version;
 pub mod window;
 pub mod wizard;

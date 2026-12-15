@@ -14,6 +14,7 @@ use crafthost::app::{
     ProvisionJob, ServerIconDraft, Tab, TestClient, Toast, UpdateDownload, WorldCommand,
     WorldCommandState,
 };
+use crafthost::audit;
 use crafthost::backup;
 use crafthost::changelog;
 use crafthost::client_provision::{self, Provisioned};
@@ -37,6 +38,7 @@ use crafthost::theme;
 use crafthost::tunnel;
 #[cfg(windows)]
 use crafthost::update;
+use crafthost::users::{self, Role, ShareLevel, UserStore};
 use crafthost::wizard::{Step, WorldChoice};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
@@ -399,6 +401,7 @@ fn runtime_entry(root: &str, major: u32) -> java_runtime::RuntimeEntry {
 fn server_config(id: &str, name: &str, dir: &Path) -> ServerConfig {
     ServerConfig {
         id: id.to_string(),
+        owner: String::new(),
         name: name.to_string(),
         dir: dir.to_path_buf(),
         jar: "server.jar".to_string(),
@@ -22164,4 +22167,451 @@ fn startup_reports_a_gone_pid_as_stopped_unexpectedly() {
         .as_deref()
         .is_some_and(|note| note.contains("gone")));
     assert!(process_state::load(id).unwrap().is_none());
+}
+
+// ------------------------------------------------------- local accounts
+
+fn app_with_identity(ctx: &egui::Context, servers: Vec<ServerConfig>) -> App {
+    let mut app = make_app(ctx, servers);
+    app.load_identity();
+    app
+}
+
+#[test]
+fn first_start_creates_local_owner_assigns_servers_and_persists_the_session() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("first-owner");
+    let ctx = egui::Context::default();
+    let mut app = app_with_identity(
+        &ctx,
+        vec![server_config("first-owner", "First Owner Server", &dir)],
+    );
+    let owner = app
+        .current_user()
+        .cloned()
+        .expect("the first local owner is signed in");
+    assert_eq!(owner.role, Role::Owner);
+    assert!(!owner.has_password());
+    assert_eq!(app.cfg.find("first-owner").unwrap().owner, owner.id);
+
+    let data = crafthost::model::data_dir();
+    let store = UserStore::load_from(&data)
+        .unwrap()
+        .expect("users.json was written");
+    assert_eq!(store.users.len(), 1);
+    assert_eq!(store.users[0].role, Role::Owner);
+    assert!(store.users[0].password_hash.is_empty());
+    assert_eq!(
+        users::load_session(&data).as_deref(),
+        Some(owner.id.as_str())
+    );
+    let entries = audit::read_all_in(&data);
+    assert!(entries.iter().any(|entry| {
+        entry.action == audit::action::OWNER_BOOTSTRAP && entry.target == owner.username
+    }));
+
+    assert!(
+        app.sign_out().is_err(),
+        "a passwordless owner must set a password before signing out"
+    );
+    app.change_own_password("first-owner-pass").unwrap();
+    app.cfg.save();
+    drop(app);
+
+    let mut reloaded = App::with_config(&ctx, AppConfig::load());
+    reloaded.load_identity();
+    assert_eq!(
+        reloaded.current_user().map(|user| user.id.as_str()),
+        Some(owner.id.as_str()),
+        "the local session survives a restart"
+    );
+    assert_eq!(reloaded.cfg.find("first-owner").unwrap().owner, owner.id);
+    let store = UserStore::load_from(&data).unwrap().unwrap();
+    let saved = store.find(&owner.id).unwrap();
+    assert!(saved.password_hash.starts_with("$argon2id$"));
+    assert!(!saved.password_hash.contains("first-owner-pass"));
+}
+
+#[test]
+fn owner_and_admin_role_rules_are_enforced_and_audited() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = app_with_identity(&ctx, Vec::new());
+    let owner_name = app.current_user().unwrap().username.clone();
+    let owner_id = app.current_user_id();
+    app.change_own_password("owner-pass-123").unwrap();
+    app.create_user_account("admin", Role::Admin, "admin-pass-123")
+        .unwrap();
+    app.create_user_account("alice", Role::User, "alice-pass-123")
+        .unwrap();
+    app.create_user_account("other-admin", Role::Admin, "other-pass-123")
+        .unwrap();
+    assert!(app
+        .create_user_account("shortpass", Role::User, "short")
+        .is_err());
+    let admin_id = app.users.find_by_name("admin").unwrap().id.clone();
+    let alice_id = app.users.find_by_name("alice").unwrap().id.clone();
+    let other_admin_id = app.users.find_by_name("other-admin").unwrap().id.clone();
+
+    app.sign_out().unwrap();
+    assert!(app.sign_in("admin", "wrong-pass-123").is_err());
+    assert!(app.current_user().is_none());
+    app.sign_in("admin", "admin-pass-123").unwrap();
+    assert_eq!(app.current_user().unwrap().role, Role::Admin);
+
+    // Admin can add normal users only, reset normal users and delete them.
+    app.create_user_account("dave", Role::User, "dave-pass-123")
+        .unwrap();
+    let dave_id = app.users.find_by_name("dave").unwrap().id.clone();
+    assert!(app
+        .create_user_account("eve", Role::Admin, "eve-pass-123")
+        .is_err());
+    assert!(app
+        .create_user_account("eve2", Role::Owner, "eve-pass-123")
+        .is_err());
+    assert!(app.reset_user_password(&alice_id, "alice-new-pass").is_ok());
+    assert!(app
+        .reset_user_password(&other_admin_id, "hacked-pass-1")
+        .is_err());
+    assert!(app.reset_user_password(&owner_id, "hacked-pass-1").is_err());
+    assert!(app.change_user_role(&alice_id, Role::Admin).is_err());
+    assert!(app.change_user_role(&admin_id, Role::User).is_err());
+    assert!(app.delete_user_account(&other_admin_id).is_err());
+    assert!(app.delete_user_account(&owner_id).is_err());
+    app.delete_user_account(&dave_id).unwrap();
+
+    // Only an owner changes roles or removes admins, and never their own role.
+    app.sign_out().unwrap();
+    app.sign_in(&owner_name, "owner-pass-123").unwrap();
+    app.change_user_role(&alice_id, Role::Admin).unwrap();
+    assert!(app.change_user_role(&owner_id, Role::User).is_err());
+    app.delete_user_account(&other_admin_id).unwrap();
+
+    let entries = audit::read_all_in(&crafthost::model::data_dir());
+    assert!(entries.iter().any(|entry| {
+        entry.action == audit::action::USER_CREATE
+            && entry.actor == owner_name
+            && entry.target == "admin"
+    }));
+    assert!(entries.iter().any(|entry| {
+        entry.action == audit::action::USER_CREATE
+            && entry.actor == "admin"
+            && entry.target == "dave"
+    }));
+    assert!(entries.iter().any(|entry| {
+        entry.action == audit::action::USER_DELETE
+            && entry.actor == "admin"
+            && entry.target == "dave"
+    }));
+    assert!(entries.iter().any(|entry| {
+        entry.action == audit::action::USER_DELETE
+            && entry.actor == owner_name
+            && entry.target == "other-admin"
+    }));
+    assert!(entries.iter().any(|entry| {
+        entry.action == audit::action::ROLE_CHANGE
+            && entry.actor == owner_name
+            && entry.target == "alice"
+            && entry.detail.contains("Admin")
+    }));
+    assert!(entries.iter().any(|entry| {
+        entry.action == audit::action::PASSWORD_SET
+            && entry.actor == "admin"
+            && entry.target == "alice"
+    }));
+
+    app.sign_out().unwrap();
+    app.sign_in("alice", "alice-new-pass").unwrap();
+    assert_eq!(app.current_user().unwrap().role, Role::Admin);
+}
+
+#[test]
+fn sharing_grants_view_or_control_and_managers_alone_share_or_delete() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let main_dir = server_dir("share-main");
+    let bob_dir = server_dir("share-bob");
+    let alice_dir = server_dir("share-alice");
+    let ctx = egui::Context::default();
+    let mut app = app_with_identity(
+        &ctx,
+        vec![
+            server_config("share-main", "Share Main", &main_dir),
+            server_config("share-bob", "Share Bob", &bob_dir),
+            server_config("share-alice", "Share Alice", &alice_dir),
+        ],
+    );
+    app.change_own_password("owner-pass-123").unwrap();
+    app.create_user_account("bob", Role::User, "bob-pass-123")
+        .unwrap();
+    app.create_user_account("alice", Role::User, "alice-pass-123")
+        .unwrap();
+    let bob_id = app.users.find_by_name("bob").unwrap().id.clone();
+    let alice_id = app.users.find_by_name("alice").unwrap().id.clone();
+    app.cfg.find_mut("share-bob").unwrap().owner = bob_id.clone();
+    app.cfg.find_mut("share-alice").unwrap().owner = alice_id.clone();
+
+    // The owner role controls every server, even servers owned by others.
+    assert!(app.can_manage_server("share-bob"));
+    assert!(app.can_manage_server("share-alice"));
+    app.set_server_share("share-main", &bob_id, ShareLevel::View)
+        .unwrap();
+    app.set_server_share("share-main", &alice_id, ShareLevel::Control)
+        .unwrap();
+    let saved = AppConfig::load();
+    assert_eq!(
+        users::share_for(&saved.shares, "share-main", &bob_id)
+            .unwrap()
+            .access,
+        ShareLevel::View
+    );
+
+    // View-only: can see the server, cannot change it, and blocked actions do
+    // not create audit noise.
+    app.sign_out().unwrap();
+    app.sign_in("bob", "bob-pass-123").unwrap();
+    assert!(app.can_view_server("share-main"));
+    assert!(!app.can_control_server("share-main"));
+    assert!(!app.can_manage_server("share-main"));
+    assert!(!app.can_view_server("share-alice"));
+    assert!(app.can_control_server("share-bob"));
+    assert!(app.can_manage_server("share-bob"));
+    app.open_server("share-alice");
+    assert_ne!(app.selected.as_deref(), Some("share-alice"));
+    assert!(app
+        .set_server_share("share-main", &alice_id, ShareLevel::View)
+        .is_err());
+    assert!(app.delete_server("share-main", true).is_err());
+    fs::write(main_dir.join("notes.txt"), "old").unwrap();
+    let before_audit = audit::read_all_in(&crafthost::model::data_dir()).len();
+    assert!(app
+        .write_server_file("share-main", Path::new("notes.txt"), "old", "new")
+        .is_err());
+    assert_eq!(
+        fs::read_to_string(main_dir.join("notes.txt")).unwrap(),
+        "old"
+    );
+    let original_memory = app.cfg.find("share-main").unwrap().memory_max_mb;
+    let mut unsaved = app.cfg.find("share-main").unwrap().clone();
+    unsaved.memory_max_mb += 512;
+    app.save_runtime_config("share-main", &unsaved);
+    assert_eq!(
+        app.cfg.find("share-main").unwrap().memory_max_mb,
+        original_memory
+    );
+    app.stop_server("share-main");
+    assert_eq!(
+        audit::read_all_in(&crafthost::model::data_dir()).len(),
+        before_audit,
+        "a view-only attempt must not enter the audit log as a change"
+    );
+
+    // The server owner (Bob) shares his own server; Control still cannot share.
+    app.set_server_share("share-bob", &alice_id, ShareLevel::View)
+        .unwrap();
+    app.sign_out().unwrap();
+    app.sign_in("alice", "alice-pass-123").unwrap();
+    assert!(app.can_view_server("share-main"));
+    assert!(app.can_control_server("share-main"));
+    assert!(!app.can_manage_server("share-main"));
+    assert!(app.can_view_server("share-bob"));
+    assert!(!app.can_control_server("share-bob"));
+    assert!(app
+        .set_server_share("share-main", &bob_id, ShareLevel::View)
+        .is_err());
+    assert!(app.delete_server("share-main", true).is_err());
+
+    // Owner raises Bob to Control. Control can change files, config and
+    // lifecycle, and every change is audited under Bob's name.
+    let owner_name = app.users.first_owner().unwrap().username.clone();
+    app.sign_out().unwrap();
+    app.sign_in(&owner_name, "owner-pass-123").unwrap();
+    app.set_server_share("share-main", &bob_id, ShareLevel::Control)
+        .unwrap();
+    app.sign_out().unwrap();
+    app.sign_in("bob", "bob-pass-123").unwrap();
+    assert!(app.can_control_server("share-main"));
+    assert!(!app.can_manage_server("share-main"));
+    app.write_server_file("share-main", Path::new("notes.txt"), "old", "new")
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(main_dir.join("notes.txt")).unwrap(),
+        "new"
+    );
+    let mut edited = app.cfg.find("share-main").unwrap().clone();
+    edited.memory_max_mb = original_memory + 512;
+    app.save_runtime_config("share-main", &edited);
+    assert_eq!(
+        app.cfg.find("share-main").unwrap().memory_max_mb,
+        original_memory + 512
+    );
+    fs::write(main_dir.join("eula.txt"), "eula=false\n").unwrap();
+    app.start_server("share-main");
+    app.stop_server("share-main");
+    app.kill_server("share-main");
+    let entries = audit::read_all_in(&crafthost::model::data_dir());
+    let by_bob = |action: &str| {
+        entries.iter().any(|entry| {
+            entry.action == action && entry.actor == "bob" && entry.target == "Share Main"
+        })
+    };
+    assert!(by_bob(audit::action::FILE_EDIT));
+    assert!(by_bob(audit::action::CONFIG_CHANGE));
+    assert!(by_bob(audit::action::SERVER_START));
+    assert!(by_bob(audit::action::SERVER_STOP));
+    assert!(by_bob(audit::action::SERVER_KILL));
+    assert!(entries.iter().any(|entry| {
+        entry.action == audit::action::SHARE_CHANGE
+            && entry.actor == owner_name
+            && entry.target == "Share Main"
+            && entry.detail.contains("Control")
+    }));
+
+    // The owner role can delete a server owned by someone else.
+    app.sign_out().unwrap();
+    app.sign_in(&owner_name, "owner-pass-123").unwrap();
+    app.delete_server("share-bob", true).unwrap();
+    assert!(app.cfg.find("share-bob").is_none());
+    assert!(users::share_for(&app.cfg.shares, "share-bob", &alice_id).is_none());
+    let entries = audit::read_all_in(&crafthost::model::data_dir());
+    assert!(entries.iter().any(|entry| {
+        entry.action == audit::action::SERVER_DELETE
+            && entry.actor == owner_name
+            && entry.target == "Share Bob"
+    }));
+}
+
+#[test]
+fn users_and_audit_windows_show_accounts_sharing_and_changes() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("users-window");
+    let ctx = egui::Context::default();
+    let mut app = app_with_identity(
+        &ctx,
+        vec![server_config("users-window", "Users Window Server", &dir)],
+    );
+    app.change_own_password("owner-pass-123").unwrap();
+    app.create_user_account("bob", Role::User, "bob-pass-123")
+        .unwrap();
+    app.create_user_account("alice", Role::User, "alice-pass-123")
+        .unwrap();
+    let bob_id = app.users.find_by_name("bob").unwrap().id.clone();
+    app.set_server_share("users-window", &bob_id, ShareLevel::View)
+        .unwrap();
+    app.open_users();
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    harness.get_by_label("Users & access");
+    harness.get_by_label("Accounts");
+    harness.get_by_label("Server sharing");
+    harness.get_by_label("New user name");
+    harness.get_by_label("New account password");
+    harness.get_by_label("Your new password");
+    assert!(harness.get_all_by_label("bob").count() >= 2);
+    harness.get_by_label("Remove bob");
+    snapshot(&mut harness, "47-users-access");
+    harness.get_by_label("Change to Control").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().cfg.shares[0].access, ShareLevel::Control);
+    harness.get_by_label("Sharing saved: Control.");
+
+    harness.state_mut().users_ui.open = false;
+    harness.state_mut().open_audit();
+    harness.run_steps(2);
+    harness.get_by_label("Audit log");
+    harness.get_by_label("Who did what");
+    snapshot(&mut harness, "48-audit-log");
+    assert!(!harness.state().users_ui.audit_entries.is_empty());
+    assert_eq!(
+        harness.get_all_by_label("Share change").count(),
+        2,
+        "the first share and the change to Control both show"
+    );
+    assert!(harness.get_all_by_label("First owner").count() >= 1);
+    assert!(harness.get_all_by_label("User create").count() >= 2);
+    assert!(harness.get_all_by_label("Password set").count() >= 1);
+}
+
+#[test]
+fn shared_view_account_gets_read_only_controls_and_control_account_can_start() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let shared_dir = server_dir("view-control");
+    let hidden_dir = server_dir("view-hidden");
+    let ctx = egui::Context::default();
+    let mut app = app_with_identity(
+        &ctx,
+        vec![
+            server_config("view-control", "Shared Server", &shared_dir),
+            server_config("view-hidden", "Hidden Server", &hidden_dir),
+        ],
+    );
+    app.change_own_password("owner-pass-123").unwrap();
+    app.create_user_account("bob", Role::User, "bob-pass-123")
+        .unwrap();
+    app.create_user_account("alice", Role::User, "alice-pass-123")
+        .unwrap();
+    let bob_id = app.users.find_by_name("bob").unwrap().id.clone();
+    let alice_id = app.users.find_by_name("alice").unwrap().id.clone();
+    app.set_server_share("view-control", &bob_id, ShareLevel::View)
+        .unwrap();
+    app.set_server_share("view-control", &alice_id, ShareLevel::Control)
+        .unwrap();
+    app.sign_out().unwrap();
+    app.sign_in("bob", "bob-pass-123").unwrap();
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(harness.get_all_by_label("Shared Server").count() >= 1);
+    assert!(
+        harness.query_by_label("Hidden Server").is_none(),
+        "a server with no share must not appear in the list"
+    );
+    assert_eq!(harness.get_all_by_label("Open console").count(), 1);
+    harness.get_by_label("Open console").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().selected.as_deref(), Some("view-control"));
+    assert!(harness.query_by_label("Start server").is_none());
+    assert!(harness.get_all_by_label("View only").count() >= 1);
+    harness.get_by_label("View only - commands are disabled");
+    assert!(harness.get_by_label("Live console").is_disabled());
+    assert!(harness.get_by_label("Send").is_disabled());
+
+    harness.get_by_label("Files").click();
+    harness.run_steps(2);
+    assert!(harness.get_by_label("New folder").is_disabled());
+    assert!(harness.get_by_label("Install file...").is_disabled());
+    assert!(harness.get_by_label("Rename...").is_disabled());
+    assert!(harness.get_by_label("Delete...").is_disabled());
+
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    assert!(harness.get_by_label("Save runtime").is_disabled());
+    assert!(harness.get_by_label("Save properties").is_disabled());
+    assert!(harness
+        .get_by_label("Delete or remove server...")
+        .is_disabled());
+
+    harness.get_by_label("Backups").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Create backup").is_none());
+    assert!(harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Automatic backups")
+        .is_disabled());
+
+    // The same server changed to Control shows the normal live controls.
+    harness.state_mut().sign_out().unwrap();
+    harness
+        .state_mut()
+        .sign_in("alice", "alice-pass-123")
+        .unwrap();
+    harness.run_steps(2);
+    harness.get_by_label("Open console").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Start server").is_some());
+    assert!(harness.query_by_label("View only").is_none());
 }

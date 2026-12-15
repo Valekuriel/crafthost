@@ -1,0 +1,246 @@
+//! Append-only audit log for actions that change a server, a user or access.
+//!
+//! Each line is one JSON object. The log is local to this computer and is read
+//! by the Audit log window. A broken line is skipped when reading, so one
+//! interrupted write cannot hide the rest of the history.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+pub const FILE_NAME: &str = "audit.jsonl";
+/// The UI shows at most this many newest entries. The file keeps the full log.
+pub const VIEW_LIMIT: usize = 500;
+
+pub mod action {
+    pub const SERVER_START: &str = "server_start";
+    pub const SERVER_STOP: &str = "server_stop";
+    pub const SERVER_KILL: &str = "server_kill";
+    pub const SERVER_RESTART: &str = "server_restart";
+    pub const SERVER_CREATE: &str = "server_create";
+    pub const SERVER_DELETE: &str = "server_delete";
+    pub const CONFIG_CHANGE: &str = "config_change";
+    pub const FILE_EDIT: &str = "file_edit";
+    pub const FILE_DELETE: &str = "file_delete";
+    pub const FILE_RENAME: &str = "file_rename";
+    pub const BACKUP_CREATE: &str = "backup_create";
+    pub const BACKUP_RESTORE: &str = "backup_restore";
+    pub const BACKUP_DELETE: &str = "backup_delete";
+    pub const USER_CREATE: &str = "user_create";
+    pub const USER_DELETE: &str = "user_delete";
+    pub const ROLE_CHANGE: &str = "role_change";
+    pub const PASSWORD_SET: &str = "password_set";
+    pub const SHARE_CHANGE: &str = "share_change";
+    pub const SIGN_IN: &str = "sign_in";
+    pub const SIGN_OUT: &str = "sign_out";
+    pub const OWNER_BOOTSTRAP: &str = "owner_bootstrap";
+}
+
+/// A short English label for the audit table.
+pub fn action_label(action: &str) -> &str {
+    match action {
+        action::SERVER_START => "Server start",
+        action::SERVER_STOP => "Server stop",
+        action::SERVER_KILL => "Server kill",
+        action::SERVER_RESTART => "Server restart",
+        action::SERVER_CREATE => "Server create",
+        action::SERVER_DELETE => "Server delete",
+        action::CONFIG_CHANGE => "Config change",
+        action::FILE_EDIT => "File edit",
+        action::FILE_DELETE => "File delete",
+        action::FILE_RENAME => "File rename",
+        action::BACKUP_CREATE => "Backup create",
+        action::BACKUP_RESTORE => "Backup restore",
+        action::BACKUP_DELETE => "Backup delete",
+        action::USER_CREATE => "User create",
+        action::USER_DELETE => "User delete",
+        action::ROLE_CHANGE => "Role change",
+        action::PASSWORD_SET => "Password set",
+        action::SHARE_CHANGE => "Share change",
+        action::SIGN_IN => "Sign in",
+        action::SIGN_OUT => "Sign out",
+        action::OWNER_BOOTSTRAP => "First owner",
+        _ => action,
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AuditEntry {
+    /// Unix seconds when the action happened.
+    pub at: i64,
+    /// User name at the time of the action, kept even after the account is gone.
+    pub actor: String,
+    /// Stable account id, or `system` for automatic work.
+    pub actor_id: String,
+    /// One of the `action` constants.
+    pub action: String,
+    /// Server name or account name.
+    pub target: String,
+    /// Short detail: changed field, file path, role before and after.
+    pub detail: String,
+}
+
+impl AuditEntry {
+    pub fn new(
+        actor: impl Into<String>,
+        actor_id: impl Into<String>,
+        action: impl Into<String>,
+        target: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            at: unix_now(),
+            actor: actor.into(),
+            actor_id: actor_id.into(),
+            action: action.into(),
+            target: target.into(),
+            detail: detail.into(),
+        }
+    }
+
+    /// Local date and time for the table, or the raw value if it is invalid.
+    pub fn time_label(&self) -> String {
+        chrono::DateTime::from_timestamp(self.at, 0)
+            .map(|utc| {
+                utc.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            })
+            .unwrap_or_else(|| self.at.to_string())
+    }
+}
+
+pub fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn path_in(dir: &Path) -> PathBuf {
+    dir.join(FILE_NAME)
+}
+
+/// Appends one entry. The file is created on first use.
+pub fn append_in(dir: &Path, entry: &AuditEntry) -> Result<(), String> {
+    fs::create_dir_all(dir)
+        .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
+    let path = path_in(dir);
+    let line = serde_json::to_string(entry)
+        .map_err(|error| format!("could not serialize audit entry: {error}"))?;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|error| format!("could not open {}: {error}", path.display()))?;
+    writeln!(file, "{line}").map_err(|error| format!("could not write {}: {error}", path.display()))
+}
+
+/// Reads every valid entry, oldest first. A missing file is an empty log.
+pub fn read_all_in(dir: &Path) -> Vec<AuditEntry> {
+    let text = match fs::read_to_string(path_in(dir)) {
+        Ok(text) => text,
+        Err(_) => return Vec::new(),
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<AuditEntry>(line).ok())
+        .collect()
+}
+
+/// Newest entries first, capped at `limit`. The UI uses this view.
+pub fn recent_in(dir: &Path, limit: usize) -> Vec<AuditEntry> {
+    let mut entries = read_all_in(dir);
+    entries.reverse();
+    entries.truncate(limit);
+    entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crafthost-audit-{name}-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn entries_are_appended_as_json_lines_and_read_newest_first() {
+        let dir = scratch("order");
+        let mut first = AuditEntry::new("Owner", "u1", action::SERVER_START, "Survival", "started");
+        first.at = 1_000;
+        let mut second = AuditEntry::new(
+            "Alex",
+            "u2",
+            action::CONFIG_CHANGE,
+            "Survival",
+            "memory_max_mb 2048 -> 4096",
+        );
+        second.at = 2_000;
+        append_in(&dir, &first).unwrap();
+        append_in(&dir, &second).unwrap();
+
+        let text = fs::read_to_string(path_in(&dir)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("\"actor\":\"Owner\""));
+        assert!(lines[0].contains("\"action\":\"server_start\""));
+
+        let recent = recent_in(&dir, 10);
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0], second);
+        assert_eq!(recent[1], first);
+        assert_eq!(recent_in(&dir, 1).len(), 1);
+        assert_eq!(recent_in(&dir, 1)[0].actor, "Alex");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_missing_or_partly_broken_log_keeps_every_valid_line() {
+        let dir = scratch("broken");
+        assert!(read_all_in(&dir).is_empty());
+        let good = AuditEntry::new(
+            "Owner",
+            "u1",
+            action::FILE_EDIT,
+            "server.properties",
+            "save",
+        );
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            path_in(&dir),
+            format!(
+                "not json\n{}\n{{\"at\":",
+                serde_json::to_string(&good).unwrap()
+            ),
+        )
+        .unwrap();
+        assert_eq!(read_all_in(&dir), vec![good]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn every_action_has_a_human_label_and_an_unknown_action_stays_visible() {
+        for value in [
+            action::SERVER_START,
+            action::SERVER_STOP,
+            action::CONFIG_CHANGE,
+            action::FILE_EDIT,
+            action::USER_CREATE,
+            action::ROLE_CHANGE,
+            action::SHARE_CHANGE,
+        ] {
+            assert_ne!(action_label(value), value, "{value} needs a label");
+        }
+        assert_eq!(action_label("custom_event"), "custom_event");
+    }
+}

@@ -100,6 +100,7 @@ impl App {
         // status.
         let status = self.live_status_of(id);
         let busy = self.job_in_flight(id);
+        let can_control = self.can_control_server(id);
         let mut state =
             std::mem::take(&mut self.server_ui.entry(id.to_string()).or_default().files);
         state.ensure_root(&root);
@@ -108,6 +109,13 @@ impl App {
         state.was_busy = busy;
         if reload {
             state.reload();
+        }
+        if !can_control {
+            state.new_folder_open = false;
+            state.folder_name.clear();
+            state.rename = None;
+            state.pending_delete = None;
+            state.install_replace = None;
         }
         if busy {
             // A job may be mid-swap. Do not leave a delete confirmation, an
@@ -147,6 +155,7 @@ impl App {
             busy,
             props_dirty,
             pro_mode,
+            can_control,
             &mut install_request,
             &mut browse_catalog,
             &mut notice,
@@ -160,10 +169,34 @@ impl App {
             self.tab = Tab::Mods;
         }
         if let Some(mutation) = mutation {
-            let (before, after) = match mutation {
-                FilesMutation::Saved(path) | FilesMutation::Deleted(path) => (path.clone(), path),
-                FilesMutation::Renamed { from, to } => (from, to),
+            let (before, after) = match &mutation {
+                FilesMutation::Saved(path) | FilesMutation::Deleted(path) => {
+                    (path.clone(), path.clone())
+                }
+                FilesMutation::Renamed { from, to } => (from.clone(), to.clone()),
             };
+            let target = cfg.name.clone();
+            match &mutation {
+                FilesMutation::Saved(path) => self.log_audit(
+                    crate::audit::action::FILE_EDIT,
+                    target,
+                    format!("Saved {}", files::display_relative(path)),
+                ),
+                FilesMutation::Deleted(path) => self.log_audit(
+                    crate::audit::action::FILE_DELETE,
+                    target,
+                    format!("Deleted {}", files::display_relative(path)),
+                ),
+                FilesMutation::Renamed { from, to } => self.log_audit(
+                    crate::audit::action::FILE_RENAME,
+                    target,
+                    format!(
+                        "Renamed {} to {}",
+                        files::display_relative(from),
+                        files::display_relative(to)
+                    ),
+                ),
+            }
             if files::is_server_properties(&before) || files::is_server_properties(&after) {
                 // Settings, the stopped header and Test join cache the parsed
                 // properties and port. A raw save or delete must refresh them.
@@ -223,13 +256,23 @@ fn render(
     busy: bool,
     props_dirty: bool,
     pro_mode: bool,
+    can_control: bool,
     install_request: &mut Option<InstallIntent>,
     browse_catalog: &mut bool,
     notice: &mut Option<(String, bool)>,
 ) -> Option<FilesMutation> {
-    header(ui, state, status, busy);
+    header(ui, state, status, busy, can_control);
     if state.editor.is_some() {
-        return editor_panel(ui, state, status, busy, props_dirty, pro_mode, notice);
+        return editor_panel(
+            ui,
+            state,
+            status,
+            busy,
+            props_dirty,
+            pro_mode,
+            can_control,
+            notice,
+        );
     }
     breadcrumbs(ui, state);
     if let Some(mode) = catalog_mode {
@@ -243,11 +286,11 @@ fn render(
     new_folder_panel(ui, state, notice);
     let renamed = rename_panel(ui, state, status, notice);
     let deleted = delete_panel(ui, state, status, props_dirty, notice);
-    listing(ui, state, busy, notice);
+    listing(ui, state, busy, can_control, notice);
     renamed.or(deleted)
 }
 
-fn header(ui: &mut egui::Ui, state: &FilesState, status: Status, busy: bool) {
+fn header(ui: &mut egui::Ui, state: &FilesState, status: Status, busy: bool, can_control: bool) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Server files").size(14.0).strong());
         theme::chip(
@@ -260,6 +303,9 @@ fn header(ui: &mut egui::Ui, state: &FilesState, status: Status, busy: bool) {
         }
         if busy {
             theme::chip(ui, "folder busy", theme::accent());
+        }
+        if !can_control {
+            theme::chip(ui, "View only", theme::blue());
         }
     });
     ui.add_space(4.0);
@@ -659,6 +705,7 @@ fn listing(
     ui: &mut egui::Ui,
     state: &mut FilesState,
     busy: bool,
+    can_control: bool,
     notice: &mut Option<(String, bool)>,
 ) {
     if let Some(error) = &state.error {
@@ -674,24 +721,36 @@ fn listing(
         ui.add_space(4.0);
     }
 
-    let toolbar = files_toolbar(ui, state, busy);
+    let toolbar = files_toolbar(ui, state, busy, can_control);
     ui.add_space(4.0);
     let row = if state.error.is_none() {
-        file_table(ui, state, busy)
+        file_table(ui, state, busy, can_control)
     } else {
         None
     };
 
     if let Some(action) = toolbar {
-        apply_toolbar_action(state, notice, action);
+        if can_control
+            || matches!(
+                action,
+                FilesToolbarAction::Open | FilesToolbarAction::Refresh
+            )
+        {
+            apply_toolbar_action(state, notice, action);
+        }
     } else if let Some(action) = row {
-        apply_row_action(state, notice, action);
+        apply_row_action(state, notice, action, can_control);
     }
 }
 
 /// The one place actions live. A toolbar button that needs a file is disabled
 /// until a row is selected, with a hover explaining why.
-fn files_toolbar(ui: &mut egui::Ui, state: &FilesState, busy: bool) -> Option<FilesToolbarAction> {
+fn files_toolbar(
+    ui: &mut egui::Ui,
+    state: &FilesState,
+    busy: bool,
+    can_control: bool,
+) -> Option<FilesToolbarAction> {
     let has_selection = selected_file(state).is_some();
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
@@ -704,14 +763,17 @@ fn files_toolbar(ui: &mut egui::Ui, state: &FilesState, busy: bool) -> Option<Fi
         open.on_disabled_hover_text("Select a file first.");
 
         let rename = ui
-            .add_enabled_ui(has_selection && !busy && state.rename.is_none(), |ui| {
-                theme::ghost_button(ui, "Rename...")
-            })
+            .add_enabled_ui(
+                can_control && has_selection && !busy && state.rename.is_none(),
+                |ui| theme::ghost_button(ui, "Rename..."),
+            )
             .inner;
         if rename.clicked() {
             action = Some(FilesToolbarAction::Rename);
         }
-        rename.on_disabled_hover_text(if busy {
+        rename.on_disabled_hover_text(if !can_control {
+            "View only: ask the server owner for control to rename files."
+        } else if busy {
             "Wait for the background job to finish."
         } else if state.rename.is_some() {
             "Finish the current rename first."
@@ -720,14 +782,16 @@ fn files_toolbar(ui: &mut egui::Ui, state: &FilesState, busy: bool) -> Option<Fi
         });
 
         let delete = ui
-            .add_enabled_ui(has_selection && !busy, |ui| {
+            .add_enabled_ui(can_control && has_selection && !busy, |ui| {
                 theme::danger_button(ui, "Delete...")
             })
             .inner;
         if delete.clicked() {
             action = Some(FilesToolbarAction::Delete);
         }
-        delete.on_disabled_hover_text(if busy {
+        delete.on_disabled_hover_text(if !can_control {
+            "View only: ask the server owner for control to delete files."
+        } else if busy {
             "Wait for the background job to finish."
         } else {
             "Select a file first."
@@ -741,24 +805,30 @@ fn files_toolbar(ui: &mut egui::Ui, state: &FilesState, busy: bool) -> Option<Fi
         // before: the panel shows the warning and the submit is refused with a
         // specific reason.
         let install = ui
-            .add_enabled_ui(!state.install_open, |ui| {
+            .add_enabled_ui(can_control && !state.install_open, |ui| {
                 theme::ghost_button(ui, "Install file...")
             })
             .inner;
         if install.clicked() {
             action = Some(FilesToolbarAction::Install);
         }
-        install.on_disabled_hover_text("Close the install form first.");
+        install.on_disabled_hover_text(if !can_control {
+            "View only: ask the server owner for control to install files."
+        } else {
+            "Close the install form first."
+        });
 
         let new_folder = ui
-            .add_enabled_ui(!busy && !state.install_open, |ui| {
+            .add_enabled_ui(can_control && !busy && !state.install_open, |ui| {
                 theme::ghost_button(ui, "New folder")
             })
             .inner;
         if new_folder.clicked() {
             action = Some(FilesToolbarAction::NewFolder);
         }
-        new_folder.on_disabled_hover_text(if busy {
+        new_folder.on_disabled_hover_text(if !can_control {
+            "View only: ask the server owner for control to add folders."
+        } else if busy {
             "Wait for the background job to finish."
         } else {
             "Close the install form first."
@@ -821,13 +891,15 @@ fn apply_row_action(
     state: &mut FilesState,
     notice: &mut Option<(String, bool)>,
     action: FileRowAction,
+    can_control: bool,
 ) {
     match action {
         FileRowAction::Navigate(path) => state.navigate(path),
         FileRowAction::Select(path) => state.selected = Some(path),
         FileRowAction::Open(path) => open_editor(state, path, notice),
-        FileRowAction::Rename(path) => state.begin_rename(path),
-        FileRowAction::Delete(path) => request_delete(state, path),
+        FileRowAction::Rename(path) if can_control => state.begin_rename(path),
+        FileRowAction::Delete(path) if can_control => request_delete(state, path),
+        FileRowAction::Rename(_) | FileRowAction::Delete(_) => {}
     }
 }
 
@@ -839,7 +911,12 @@ fn request_delete(state: &mut FilesState, relative: PathBuf) {
     state.close_install();
 }
 
-fn file_table(ui: &mut egui::Ui, state: &FilesState, busy: bool) -> Option<FileRowAction> {
+fn file_table(
+    ui: &mut egui::Ui,
+    state: &FilesState,
+    busy: bool,
+    can_control: bool,
+) -> Option<FileRowAction> {
     let guard_id = folder_click_guard_id(&state.root);
     let mut action = None;
     theme::inset().show(ui, |ui| {
@@ -882,6 +959,7 @@ fn file_table(ui: &mut egui::Ui, state: &FilesState, busy: bool) -> Option<FileR
                             columns,
                             selected,
                             busy,
+                            can_control,
                             guard_id,
                             &state.relative,
                         ) {
@@ -1061,12 +1139,14 @@ fn clear_folder_click_guard(ui: &egui::Ui, id: egui::Id) {
 /// as a unit, and exposed to assistive technology as a button named after the
 /// entry. The cells are painted so the name can be elided before it reaches the
 /// size column.
+#[allow(clippy::too_many_arguments)]
 fn file_row(
     ui: &mut egui::Ui,
     entry: &files::FileEntry,
     columns: FileColumns,
     selected: bool,
     busy: bool,
+    can_control: bool,
     guard_id: egui::Id,
     current_folder: &Path,
 ) -> Option<FileRowAction> {
@@ -1175,7 +1255,7 @@ fn file_row(
                     ui.close_menu();
                 }
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Rename..."))
+                    .add_enabled(can_control && !busy, egui::Button::new("Rename..."))
                     .clicked()
                 {
                     action = Some(FileRowAction::Rename(entry.relative.clone()));
@@ -1188,14 +1268,14 @@ fn file_row(
                     ui.close_menu();
                 }
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Rename..."))
+                    .add_enabled(can_control && !busy, egui::Button::new("Rename..."))
                     .clicked()
                 {
                     action = Some(FileRowAction::Rename(entry.relative.clone()));
                     ui.close_menu();
                 }
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Delete..."))
+                    .add_enabled(can_control && !busy, egui::Button::new("Delete..."))
                     .clicked()
                 {
                     action = Some(FileRowAction::Delete(entry.relative.clone()));
@@ -1274,6 +1354,7 @@ fn open_editor(state: &mut FilesState, relative: PathBuf, notice: &mut Option<(S
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn editor_panel(
     ui: &mut egui::Ui,
     state: &mut FilesState,
@@ -1281,6 +1362,7 @@ fn editor_panel(
     busy: bool,
     props_dirty: bool,
     pro_mode: bool,
+    can_control: bool,
     notice: &mut Option<(String, bool)>,
 ) -> Option<FilesMutation> {
     let mut editor = state.editor.take()?;
@@ -1302,6 +1384,9 @@ fn editor_panel(
         } else {
             theme::chip(ui, "saved", theme::accent());
         }
+        if !can_control {
+            theme::chip(ui, "View only", theme::blue());
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if theme::ghost_button(ui, "Close editor").clicked() {
                 close = true;
@@ -1313,10 +1398,10 @@ fn editor_panel(
                 editor.text = editor.original.clone();
             }
             let mut save = false;
-            ui.add_enabled_ui(!busy, |ui| {
+            ui.add_enabled_ui(can_control && !busy, |ui| {
                 save = theme::primary_button(ui, "Save file").clicked();
             });
-            if save {
+            if save && can_control {
                 if is_props && props_dirty {
                     *notice = Some((PROPS_CONFLICT.to_string(), true));
                 } else {
@@ -1423,6 +1508,7 @@ fn editor_panel(
     ui.add(
         egui::TextEdit::multiline(&mut editor.text)
             .code_editor()
+            .interactive(can_control)
             .desired_width(f32::INFINITY)
             .desired_rows(rows),
     )

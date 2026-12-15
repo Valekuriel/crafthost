@@ -1007,6 +1007,7 @@ mod tests {
         ServerConfig {
             id: id.to_string(),
             name: name.to_string(),
+            owner: String::new(),
             dir: dir.to_path_buf(),
             jar: "server.jar".to_string(),
             launch_args: String::new(),

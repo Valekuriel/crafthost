@@ -513,6 +513,7 @@ impl App {
             }
         };
 
+        let can_control = self.can_control_server(id);
         let mut save_runtime = false;
         let mut save_props = false;
         let mut accept_eula = false;
@@ -539,6 +540,17 @@ impl App {
             ui,
             egui::ScrollArea::vertical().auto_shrink([false, false]),
             |ui| {
+                if !can_control {
+                    theme::inset().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("View only - settings are read-only. Ask the server owner for control to make changes.")
+                                .size(11.5)
+                                .color(theme::muted()),
+                        );
+                    });
+                    ui.add_space(8.0);
+                }
                 self.setup_card(ui, id);
                 ui.add_space(10.0);
                 ui.columns(2, |cols| {
@@ -546,9 +558,15 @@ impl App {
                     theme::card().show(&mut cols[0], |ui| {
                         ui.set_width(ui.available_width());
                         card_header(ui, "Runtime", "how Java is launched", |ui| {
-                            if theme::primary_button(ui, "Save runtime").clicked() {
+                            let save = ui.add_enabled_ui(can_control, |ui| {
+                                theme::primary_button(ui, "Save runtime").clicked()
+                            });
+                            if save.inner {
                                 save_runtime = true;
                             }
+                            save.response.on_disabled_hover_text(
+                                "View only: ask the server owner for control to save settings.",
+                            );
                         });
 
                         ui.horizontal(|ui| {
@@ -562,7 +580,10 @@ impl App {
                                 [width.max(120.0), 26.0],
                                 egui::TextEdit::singleline(&mut cfg.jar).hint_text(jar_hint),
                             );
-                            if theme::ghost_button(ui, "Download").clicked() {
+                            let download_button = ui.add_enabled_ui(can_control, |ui| {
+                                theme::ghost_button(ui, "Download")
+                            });
+                            if download_button.inner.clicked() {
                                 // Never pick a release behind the user's back: the
                                 // version combo right below is the choice.
                                 if cfg.version.is_empty() {
@@ -571,6 +592,9 @@ impl App {
                                     download = Some(cfg.version.clone());
                                 }
                             }
+                            download_button.response.on_disabled_hover_text(
+                                "View only: ask the server owner for control to download a jar.",
+                            );
                         });
                         let jar_help = if cfg.pro_mode {
                             "Server jar file, or empty when the loader's generated args file is the launch target"
@@ -943,9 +967,15 @@ impl App {
                                 theme::chip(ui, "EULA accepted", theme::accent());
                             } else {
                                 theme::chip(ui, "EULA not accepted", theme::accent());
-                                if theme::ghost_button(ui, "Accept EULA").clicked() {
+                                let accept = ui.add_enabled_ui(can_control, |ui| {
+                                    theme::ghost_button(ui, "Accept EULA")
+                                });
+                                if accept.inner.clicked() {
                                     accept_eula = true;
                                 }
+                                accept.response.on_disabled_hover_text(
+                                    "View only: ask the server owner for control to accept the EULA.",
+                                );
                             }
                         });
 
@@ -955,14 +985,20 @@ impl App {
                             if theme::ghost_button(ui, "Open folder").clicked() {
                                 open_folder = true;
                             }
-                            if theme::danger_button(ui, "Delete or remove server...")
-                                .on_hover_text(
-                                    "Delete the server and its files, or only forget it here and keep the folder.",
-                                )
-                                .clicked()
-                            {
+                            let delete_button = ui.add_enabled_ui(can_control, |ui| {
+                                theme::danger_button(ui, "Delete or remove server...")
+                            });
+                            if delete_button.inner.clicked() {
                                 remove = true;
                             }
+                            delete_button
+                                .inner
+                                .on_hover_text(
+                                    "Delete the server and its files, or only forget it here and keep the folder.",
+                                );
+                            delete_button.response.on_disabled_hover_text(
+                                "View only: ask the server owner to delete or remove this server.",
+                            );
                         });
                     });
 
@@ -970,9 +1006,15 @@ impl App {
                     theme::card().show(&mut cols[1], |ui| {
                         ui.set_width(ui.available_width());
                         card_header(ui, "Server properties", "server.properties", |ui| {
-                            if theme::primary_button(ui, "Save properties").clicked() {
+                            let save = ui.add_enabled_ui(can_control, |ui| {
+                                theme::primary_button(ui, "Save properties").clicked()
+                            });
+                            if save.inner {
                                 save_props = true;
                             }
+                            save.response.on_disabled_hover_text(
+                                "View only: ask the server owner for control to save properties.",
+                            );
                             if theme::ghost_button(ui, "Reload").clicked() {
                                 reload_props = true;
                             }
@@ -1191,11 +1233,17 @@ impl App {
                     ui.painter().rect_filled(rule, 0.0, theme::accent());
                     ui.add_space(8.0);
                     card_header(ui, "Pro mode", "manual setup; Java stays managed", |ui| {
-                        if theme::primary_button(ui, "Save Pro & runtime").clicked() {
+                        let save = ui.add_enabled_ui(can_control, |ui| {
+                            theme::primary_button(ui, "Save Pro & runtime").clicked()
+                        });
+                        if save.inner {
                             save_runtime = true;
                         }
+                        save.response.on_disabled_hover_text(
+                            "View only: ask the server owner for control to save settings.",
+                        );
                     });
-                    ui.add_enabled_ui(!job_busy, |ui| {
+                    ui.add_enabled_ui(can_control && !job_busy, |ui| {
                         ui.checkbox(&mut cfg.pro_mode, "Enable Pro manual server setup");
                     });
                     if job_busy {
@@ -1451,16 +1499,22 @@ impl App {
             self.retry_versions();
         }
         if accept_eula {
-            match minecraft::accept_eula(&cfg.dir) {
-                Ok(()) => self.toast("EULA accepted - the server can start now.", false),
-                Err(err) => self.toast(format!("Could not write eula.txt: {err}"), true),
+            if !can_control {
+                self.toast("You have view-only access to this server.", true);
+            } else {
+                match minecraft::accept_eula(&cfg.dir) {
+                    Ok(()) => self.toast("EULA accepted - the server can start now.", false),
+                    Err(err) => self.toast(format!("Could not write eula.txt: {err}"), true),
+                }
             }
         }
         if save_runtime {
             // A migration/Multiverse/restore job captured this server's jar or
             // version. Saving a new path underneath it would make the completed
             // job and the next Start disagree.
-            if self.job_in_flight(id) {
+            if !can_control {
+                self.toast("You have view-only access to this server.", true);
+            } else if self.job_in_flight(id) {
                 self.toast(
                     "Wait for the background job to finish before saving runtime settings.",
                     true,
@@ -1474,7 +1528,9 @@ impl App {
             }
         }
         if save_props {
-            if self.job_in_flight(id) {
+            if !can_control {
+                self.toast("You have view-only access to this server.", true);
+            } else if self.job_in_flight(id) {
                 self.toast(
                     "Wait for the background job to finish before saving server.properties.",
                     true,
@@ -1491,30 +1547,54 @@ impl App {
             minecraft::reveal_dir(&cfg.dir);
         }
         if remove {
-            self.show_remove = Some(id.to_string());
+            if can_control {
+                self.show_remove = Some(id.to_string());
+            } else {
+                self.toast("You have view-only access to this server.", true);
+            }
         }
         if let Some(major) = install_java {
-            self.install_java(major);
+            if can_control {
+                self.install_java(major);
+            } else {
+                self.toast("You have view-only access to this server.", true);
+            }
         }
         if let Some(major) = ask_remove_cache {
-            self.java_remove_cache_confirm = Some(major);
+            if can_control {
+                self.java_remove_cache_confirm = Some(major);
+            } else {
+                self.toast("You have view-only access to this server.", true);
+            }
         }
         if cancel_remove_cache {
             self.java_remove_cache_confirm = None;
         }
         if confirm_remove_cache {
             if let Some(major) = self.java_remove_cache_confirm {
-                self.remove_java_cache(major);
+                if can_control {
+                    self.remove_java_cache(major);
+                } else {
+                    self.toast("You have view-only access to this server.", true);
+                }
             }
         }
         if cancel_remove_java {
             self.java_remove_confirm = None;
         }
         if ask_remove_java {
-            self.java_remove_confirm = Some(id.to_string());
+            if can_control {
+                self.java_remove_confirm = Some(id.to_string());
+            } else {
+                self.toast("You have view-only access to this server.", true);
+            }
         }
         if confirm_remove_java {
-            self.remove_java_runtime(id);
+            if can_control {
+                self.remove_java_runtime(id);
+            } else {
+                self.toast("You have view-only access to this server.", true);
+            }
         }
         if let Some(path) = pro_open_config {
             self.open_pro_config(id, &path);

@@ -40,42 +40,52 @@ impl App {
 
         // A reattached JVM has no stdin, so its console is read-only until the
         // user restarts it from Crafthost. Saying that plainly is better than
-        // accepting a command that can never reach the server.
-        let can_type = self.runtime(&runtime_id).can_accept_commands();
+        // accepting a command that can never reach the server. Shared
+        // view-only accounts can read output but never type a command.
+        let can_control = self.can_control_server(id);
+        let can_type = self.runtime(&runtime_id).can_accept_commands() && can_control;
         // The header carries the real state, so the console does not need a
         // second line that would clip the footer at the minimum window height.
         let can_send = status == Status::Running && can_type;
-        let (status_line, empty_text, input_hint) = match status {
-            Status::Stopped => (
-                "Stopped - input disabled; start the server",
-                "Server is stopped. Start it to see output here.",
-                "Start the server to send a command",
-            ),
-            Status::StoppedUnexpectedly => (
-                "Stopped unexpectedly - check the last lines",
-                "The server stopped while Crafthost was not attached.",
-                "Start the server to send a command",
-            ),
-            Status::Starting => (
-                "Starting - input disabled until ready",
-                "Server is starting. Output appears here as it attaches.",
-                "Waiting for the server to become ready",
-            ),
-            Status::Running if !can_type => (
-                "Online (reattached) - input disabled until a restart from Crafthost",
-                "Following the server's latest.log...",
-                "Restart the server from Crafthost to type commands",
-            ),
-            Status::Running => (
-                "Online - commands go to the console",
-                "Waiting for output...",
-                "Command, e.g. say hello - list - op Notch",
-            ),
-            Status::Stopping => (
-                "Stopping - input disabled",
-                "Server is stopping...",
-                "The server is stopping",
-            ),
+        let (status_line, empty_text, input_hint) = if !can_control {
+            (
+                "View only - commands are disabled",
+                "Server output is visible. Ask the owner for control to send commands.",
+                "View only",
+            )
+        } else {
+            match status {
+                Status::Stopped => (
+                    "Stopped - input disabled; start the server",
+                    "Server is stopped. Start it to see output here.",
+                    "Start the server to send a command",
+                ),
+                Status::StoppedUnexpectedly => (
+                    "Stopped unexpectedly - check the last lines",
+                    "The server stopped while Crafthost was not attached.",
+                    "Start the server to send a command",
+                ),
+                Status::Starting => (
+                    "Starting - input disabled until ready",
+                    "Server is starting. Output appears here as it attaches.",
+                    "Waiting for the server to become ready",
+                ),
+                Status::Running if !can_type => (
+                    "Online (reattached) - input disabled until a restart from Crafthost",
+                    "Following the server's latest.log...",
+                    "Restart the server from Crafthost to type commands",
+                ),
+                Status::Running => (
+                    "Online - commands go to the console",
+                    "Waiting for output...",
+                    "Command, e.g. say hello - list - op Notch",
+                ),
+                Status::Stopping => (
+                    "Stopping - input disabled",
+                    "Server is stopping...",
+                    "The server is stopping",
+                ),
+            }
         };
 
         let console_label = ui

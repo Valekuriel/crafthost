@@ -11,7 +11,12 @@ impl App {
     pub fn dashboard_tab(&mut self, ui: &mut egui::Ui, _id: &str) {
         self.dashboard.poll();
         let mut rows: Vec<(String, DashboardRow, String)> = Vec::new();
-        for server in &self.cfg.servers {
+        for server in self
+            .cfg
+            .servers
+            .iter()
+            .filter(|server| self.can_view_server(&server.id))
+        {
             let status = self.status_of(&server.id);
             let running = status.is_active();
             let view = self.dashboard.view(&server.id, running);

@@ -25,6 +25,7 @@ impl App {
         dir: &Path,
         props: &mut Properties,
     ) {
+        let can_control = self.can_control_server(id);
         let mut value = motd::decode(&props.get_or("motd", "A Minecraft server"));
         let mut save_motd = false;
         let mut pick_icon = false;
@@ -72,9 +73,15 @@ impl App {
                 "Server list",
                 "MOTD and icon players see before they join",
                 |ui| {
-                    if theme::primary_button(ui, "Save MOTD").clicked() {
+                    let save = ui.add_enabled_ui(can_control, |ui| {
+                        theme::primary_button(ui, "Save MOTD")
+                    });
+                    if save.inner.clicked() {
                         save_motd = true;
                     }
+                    save.inner.on_disabled_hover_text(
+                        "View only: ask the server owner for control to save the MOTD.",
+                    );
                 },
             );
             ui.label(
@@ -93,6 +100,7 @@ impl App {
                 let label = cols[0].label(RichText::new("MOTD").size(12.0).color(theme::muted()));
                 let output = egui::TextEdit::multiline(&mut value)
                     .id_salt("motd_editor")
+                    .interactive(can_control)
                     .desired_rows(3)
                     .desired_width(f32::INFINITY)
                     .hint_text("Two lines, e.g. §6Welcome to §fMy Server")
@@ -133,7 +141,8 @@ impl App {
                         .size(10.5)
                         .color(theme::muted()),
                 );
-                cols[0].horizontal_wrapped(|ui| {
+                cols[0].add_enabled_ui(can_control, |ui| {
+                ui.horizontal_wrapped(|ui| {
                     for code in [
                         '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e',
                         'f', 'k', 'l', 'm', 'n', 'o', 'r',
@@ -176,16 +185,19 @@ impl App {
                         }
                     }
                 });
+                });
 
                 cols[0].add_space(4.0);
                 cols[0].label(RichText::new("Examples").size(10.5).color(theme::muted()));
-                cols[0].horizontal_wrapped(|ui| {
-                    for (name, example) in motd::EXAMPLES {
-                        if theme::ghost_button(ui, name).clicked() {
-                            value = (*example).to_string();
-                            props.set("motd", motd::encode(&value));
+                cols[0].add_enabled_ui(can_control, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (name, example) in motd::EXAMPLES {
+                            if theme::ghost_button(ui, name).clicked() {
+                                value = (*example).to_string();
+                                props.set("motd", motd::encode(&value));
+                            }
                         }
-                    }
+                    });
                 });
 
                 cols[0].add_space(4.0);
@@ -229,9 +241,15 @@ impl App {
                                     .color(theme::accent()),
                             );
                             ui.horizontal(|ui| {
-                                if theme::primary_button(ui, "Save icon").clicked() {
+                                let save = ui.add_enabled_ui(can_control, |ui| {
+                                    theme::primary_button(ui, "Save icon")
+                                });
+                                if save.inner.clicked() {
                                     save_icon = true;
                                 }
+                                save.inner.on_disabled_hover_text(
+                                    "View only: ask the server owner for control to save the icon.",
+                                );
                                 if theme::ghost_button(ui, "Cancel").clicked() {
                                     cancel_icon = true;
                                 }
@@ -250,11 +268,25 @@ impl App {
                             );
                         }
                         ui.horizontal(|ui| {
-                            if theme::ghost_button(ui, "Choose image...").clicked() {
+                            let pick = ui.add_enabled_ui(can_control, |ui| {
+                                theme::ghost_button(ui, "Choose image...")
+                            });
+                            if pick.inner.clicked() {
                                 pick_icon = true;
                             }
-                            if current_exists && theme::danger_button(ui, "Remove icon").clicked() {
-                                remove_icon = true;
+                            pick.inner.on_disabled_hover_text(
+                                "View only: ask the server owner for control to change the icon.",
+                            );
+                            if current_exists {
+                                let remove = ui.add_enabled_ui(can_control, |ui| {
+                                    theme::danger_button(ui, "Remove icon")
+                                });
+                                if remove.inner.clicked() {
+                                    remove_icon = true;
+                                }
+                                remove.inner.on_disabled_hover_text(
+                                    "View only: ask the server owner for control to remove the icon.",
+                                );
                             }
                         });
                     });
@@ -280,7 +312,9 @@ impl App {
         });
 
         if save_motd {
-            if self.job_in_flight(id) {
+            if !can_control {
+                self.toast("You have view-only access to this server.", true);
+            } else if self.job_in_flight(id) {
                 self.toast(
                     "Wait for the background job to finish before saving the MOTD.",
                     true,
@@ -304,7 +338,10 @@ impl App {
             }
         }
 
-        if pick_icon {
+        if pick_icon && !can_control {
+            self.toast("You have view-only access to this server.", true);
+        }
+        if pick_icon && can_control {
             let picked = rfd::FileDialog::new()
                 .set_title("Choose a server icon")
                 .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
@@ -349,7 +386,9 @@ impl App {
         }
 
         if save_icon {
-            if self.job_in_flight(id) {
+            if !can_control {
+                self.toast("You have view-only access to this server.", true);
+            } else if self.job_in_flight(id) {
                 self.toast(
                     "Wait for the background job to finish before saving the server icon.",
                     true,
@@ -378,7 +417,9 @@ impl App {
         }
 
         if remove_icon {
-            if self.job_in_flight(id) {
+            if !can_control {
+                self.toast("You have view-only access to this server.", true);
+            } else if self.job_in_flight(id) {
                 self.toast(
                     "Wait for the background job to finish before removing the server icon.",
                     true,
