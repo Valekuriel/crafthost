@@ -836,6 +836,8 @@ pub struct UsersUi {
     pub share_server: Option<String>,
     pub share_user: Option<String>,
     pub share_level: ShareLevel,
+    pub transfer_user: Option<String>,
+    pub confirm_transfer: Option<String>,
     pub login_username: String,
     pub login_password: String,
     pub login_error: Option<String>,
@@ -2337,6 +2339,59 @@ impl App {
             audit::action::SHARE_CHANGE,
             &server.name,
             format!("Removed share for {username}"),
+        );
+        Ok(())
+    }
+
+    /// Moves one server to another local account. Only an Owner-role account
+    /// may do this; the new owner's old share is dropped because ownership
+    /// already grants full access. The change is audited with both names.
+    pub fn transfer_server_ownership(
+        &mut self,
+        server_id: &str,
+        user_id: &str,
+    ) -> Result<(), String> {
+        let actor = self
+            .current_user()
+            .cloned()
+            .ok_or_else(|| "Sign in first.".to_string())?;
+        if actor.role != Role::Owner {
+            return Err("Only an owner-role account can transfer server ownership.".to_string());
+        }
+        let server = self
+            .cfg
+            .find(server_id)
+            .cloned()
+            .ok_or_else(|| "That server no longer exists.".to_string())?;
+        let target = self
+            .users
+            .find(user_id)
+            .cloned()
+            .ok_or_else(|| "That account no longer exists.".to_string())?;
+        if target.id == server.owner {
+            return Err("That account already owns this server.".to_string());
+        }
+        let previous_owner = self
+            .users
+            .find(&server.owner)
+            .map(|user| user.username.clone())
+            .unwrap_or_else(|| "Unassigned".to_string());
+        let previous_shares = self.cfg.shares.clone();
+        if let Some(cfg) = self.cfg.find_mut(server_id) {
+            cfg.owner = target.id.clone();
+        }
+        users::remove_share(&mut self.cfg.shares, server_id, &target.id);
+        if let Err(error) = self.cfg.try_save() {
+            if let Some(cfg) = self.cfg.find_mut(server_id) {
+                cfg.owner = server.owner.clone();
+            }
+            self.cfg.shares = previous_shares;
+            return Err(format!("could not save ownership: {error}"));
+        }
+        self.log_audit(
+            audit::action::OWNER_TRANSFER,
+            &server.name,
+            format!("{} -> {}", previous_owner, target.username),
         );
         Ok(())
     }

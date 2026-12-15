@@ -28,6 +28,10 @@ enum UserAction {
         server_id: String,
         user_id: String,
     },
+    TransferOwnership {
+        server_id: String,
+        user_id: String,
+    },
     SignOut,
 }
 
@@ -244,6 +248,23 @@ impl App {
             UserAction::RemoveShare { server_id, user_id } => {
                 match self.remove_server_share(&server_id, &user_id) {
                     Ok(()) => self.users_ui.notice = Some("Share removed.".to_string()),
+                    Err(error) => self.users_ui.error = Some(error),
+                }
+            }
+            UserAction::TransferOwnership { server_id, user_id } => {
+                let name = self
+                    .users
+                    .find(&user_id)
+                    .map(|user| user.username.clone())
+                    .unwrap_or_default();
+                match self.transfer_server_ownership(&server_id, &user_id) {
+                    Ok(()) => {
+                        self.users_ui.confirm_transfer = None;
+                        self.users_ui.transfer_user = None;
+                        self.users_ui.share_user = None;
+                        self.users_ui.notice =
+                            Some(format!("Server ownership transferred to {name}."));
+                    }
                     Err(error) => self.users_ui.error = Some(error),
                 }
             }
@@ -762,6 +783,8 @@ fn sharing_section(
             if picked != selected_id {
                 state.share_server = Some(picked);
                 state.share_user = None;
+                state.transfer_user = None;
+                state.confirm_transfer = None;
             }
             let owner = users
                 .iter()
@@ -915,6 +938,102 @@ fn sharing_section(
                     });
                 }
             });
+        }
+        if actor.role == Role::Owner {
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Transfer ownership")
+                    .size(12.0)
+                    .strong()
+                    .color(theme::text_strong()),
+            );
+            ui.label(
+                RichText::new(
+                    "Owner-role only. The new owner gets full control of this server. The current owner loses access unless the new owner shares it again.",
+                )
+                .size(10.0)
+                .color(theme::muted()),
+            );
+            let candidates: Vec<&UserAccount> = users
+                .iter()
+                .filter(|user| user.id != selected.owner)
+                .collect();
+            if candidates.is_empty() {
+                ui.label(
+                    RichText::new("Add another local account before transferring this server.")
+                        .size(10.5)
+                        .color(theme::muted()),
+                );
+            } else {
+                if state
+                    .transfer_user
+                    .as_ref()
+                    .is_none_or(|id| !candidates.iter().any(|user| &user.id == id))
+                {
+                    state.transfer_user = candidates.first().map(|user| user.id.clone());
+                    state.confirm_transfer = None;
+                }
+                let picked = state
+                    .transfer_user
+                    .clone()
+                    .unwrap_or_else(|| candidates[0].id.clone());
+                let picked_name = users
+                    .iter()
+                    .find(|user| user.id == picked)
+                    .map(|user| user.username.clone())
+                    .unwrap_or_default();
+                ui.horizontal_wrapped(|ui| {
+                    let label = ui.label(
+                        RichText::new("New owner")
+                            .size(10.5)
+                            .color(theme::muted()),
+                    );
+                    let mut chosen = picked.clone();
+                    theme::combo_box(
+                        ui,
+                        egui::ComboBox::from_id_salt("transfer-owner")
+                            .selected_text(picked_name.clone())
+                            .width(180.0),
+                        |ui| {
+                            for user in &candidates {
+                                ui.selectable_value(&mut chosen, user.id.clone(), &user.username);
+                            }
+                        },
+                    )
+                    .response
+                    .labelled_by(label.id);
+                    if chosen != picked {
+                        state.transfer_user = Some(chosen);
+                        state.confirm_transfer = None;
+                    }
+                    let confirming = state.confirm_transfer.as_deref() == Some(&selected.id);
+                    if confirming {
+                        if theme::danger_button(ui, "Confirm transfer").clicked() {
+                            *action = Some(UserAction::TransferOwnership {
+                                server_id: selected.id.clone(),
+                                user_id: picked.clone(),
+                            });
+                        }
+                        if theme::ghost_button(ui, "Cancel").clicked() {
+                            state.confirm_transfer = None;
+                        }
+                    } else if theme::ghost_button(ui, "Transfer ownership...").clicked() {
+                        state.confirm_transfer = Some(selected.id.clone());
+                    }
+                });
+                if state.confirm_transfer.as_deref() == Some(&selected.id) {
+                    ui.label(
+                        RichText::new(format!(
+                            "Transfer {} to {picked_name}? This cannot be undone without another owner-role transfer.",
+                            selected.name
+                        ))
+                        .size(10.5)
+                        .color(theme::accent()),
+                    );
+                }
+            }
         }
         ui.label(
             RichText::new(

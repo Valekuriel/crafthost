@@ -22615,3 +22615,84 @@ fn shared_view_account_gets_read_only_controls_and_control_account_can_start() {
     assert!(harness.query_by_label("Start server").is_some());
     assert!(harness.query_by_label("View only").is_none());
 }
+
+#[test]
+fn server_ownership_transfer_is_owner_role_only_and_audited() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("transfer-owner");
+    let ctx = egui::Context::default();
+    let mut app = app_with_identity(
+        &ctx,
+        vec![server_config("transfer-owner", "Transfer Server", &dir)],
+    );
+    let owner_name = app.current_user().unwrap().username.clone();
+    app.change_own_password("owner-pass-123").unwrap();
+    app.create_user_account("alice", Role::User, "alice-pass-123")
+        .unwrap();
+    app.create_user_account("bob", Role::User, "bob-pass-123")
+        .unwrap();
+    let alice_id = app.users.find_by_name("alice").unwrap().id.clone();
+    let bob_id = app.users.find_by_name("bob").unwrap().id.clone();
+    app.set_server_share("transfer-owner", &alice_id, ShareLevel::View)
+        .unwrap();
+    app.set_server_share("transfer-owner", &bob_id, ShareLevel::Control)
+        .unwrap();
+
+    app.sign_out().unwrap();
+    app.sign_in("bob", "bob-pass-123").unwrap();
+    let error = app
+        .transfer_server_ownership("transfer-owner", &alice_id)
+        .unwrap_err();
+    assert!(error.contains("owner-role"), "{error}");
+    assert_ne!(app.cfg.find("transfer-owner").unwrap().owner, alice_id);
+    assert!(
+        !app.users_ui
+            .audit_entries
+            .iter()
+            .any(|entry| entry.action == audit::action::OWNER_TRANSFER),
+        "a refused transfer is not logged as a change"
+    );
+
+    app.sign_out().unwrap();
+    app.sign_in(&owner_name, "owner-pass-123").unwrap();
+    app.transfer_server_ownership("transfer-owner", &alice_id)
+        .unwrap();
+    assert_eq!(
+        app.cfg.find("transfer-owner").unwrap().owner,
+        alice_id,
+        "the new owner is saved on the server"
+    );
+    assert!(
+        users::share_for(&app.cfg.shares, "transfer-owner", &alice_id).is_none(),
+        "the new owner's old share is dropped"
+    );
+    assert!(
+        users::share_for(&app.cfg.shares, "transfer-owner", &bob_id).is_some(),
+        "other shares stay in place"
+    );
+    let entry = app
+        .users_ui
+        .audit_entries
+        .iter()
+        .find(|entry| entry.action == audit::action::OWNER_TRANSFER)
+        .expect("ownership transfer is audited");
+    assert_eq!(entry.target, "Transfer Server");
+    assert!(entry.detail.contains(&owner_name), "{}", entry.detail);
+    assert!(entry.detail.contains("alice"), "{}", entry.detail);
+    let persisted = audit::read_all_in(&crafthost::model::data_dir());
+    assert!(persisted
+        .iter()
+        .any(|entry| entry.action == audit::action::OWNER_TRANSFER));
+
+    let error = app
+        .transfer_server_ownership("transfer-owner", &alice_id)
+        .unwrap_err();
+    assert!(error.contains("already owns"), "{error}");
+
+    app.users_ui.open = true;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label("Transfer ownership");
+    harness.get_by_label("Transfer ownership...");
+}
