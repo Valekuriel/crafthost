@@ -6,24 +6,45 @@
 //! later without touching the panel.
 
 pub mod client;
+pub mod enroll;
 pub mod identity;
 pub mod local;
+pub mod nodes;
 pub mod protocol;
 pub mod server;
+pub mod tls;
 pub mod token;
+pub mod wire;
 
 #[cfg(test)]
 mod tests;
 
 pub use client::LoopbackClient;
+pub use enroll::{
+    accept_node_offer, accept_panel_enrollment, enroll_node_to_panel, enroll_panel_to_node,
+    finish_node_outbound_enrollment, panel_enrollment_request, reply_from_wire,
+    save_node_enrollment, test_request, verify_node_response_token, EnrolledNode,
+    EnrollmentRequest, EnrollmentResponse, IssuedJoinToken, JoinTokens, NodeAccess,
+    NodeEnrollmentResult, NodeTarget, NodeTransport, TlsNodeTransport, DEFAULT_JOIN_TTL_SECS,
+    JOIN_TOKENS_FILE, NODE_ACCESS_FILE,
+};
 pub use identity::{load_or_create as ensure_identity, NodeIdentity};
 pub use local::LocalNode;
+pub use nodes::{NodeRecord, NodeRegistry, NodeStatus, LOCAL_NODE_ID, NODES_FILE};
 pub use protocol::{
     BackupCreateRequest, BackupPruneRequest, BackupRestoreRequest, CleanupJavaRequest,
     InstallFileRequest, InstallJavaRequest, NodeReply, NodeRequest, StartRequest,
 };
 pub use server::{NodeServer, DEFAULT_NODE_PORT};
+pub use tls::{
+    certificate_fingerprint, client_config, fingerprint_matches, normalize_fingerprint,
+    server_config, validate_endpoint, validate_remote_endpoint, Endpoint, TlsIdentity,
+};
 pub use token::NodeToken;
+pub use wire::{
+    WireOperation, WireRequest, WireResponse, ENROLL_PATH, NODE_TOKEN_HEADER, PANEL_TOKEN_HEADER,
+    PROTOCOL_VERSION, RPC_PATH,
+};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;

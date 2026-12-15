@@ -22,9 +22,14 @@ egui = "=0.31.1"
 # uses are enabled, so this stays a small decoder.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 png = "0.18"
+# Self-signed TLS identities for remote node and panel connections.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# TLS client and server connections for non-loopback node traffic. The ring
+# provider is already in the tree through ureq and keeps the build portable.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 semver = "1"
 ureq = { version = "3", features = ["json"] }
 zip = "2"

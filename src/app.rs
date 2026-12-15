@@ -1333,6 +1333,12 @@ pub struct App {
     /// folder. The desktop constructor turns this on through load_identity.
     pub identity_persisted: bool,
     pub users_ui: UsersUi,
+    /// Enrolled node records and one-time join tokens. Node management is
+    /// limited to owners and admins; the local node stays separate.
+    pub nodes: node::NodeRegistry,
+    pub join_tokens: node::JoinTokens,
+    pub nodes_ui: crate::ui::nodes::NodesUi,
+    pub node_transport: Arc<dyn node::NodeTransport>,
 
     pub new: NewServerForm,
     /// True while the small "server folder or Minecraft world?" chooser is open.
@@ -1781,6 +1787,10 @@ impl App {
             }
         }
 
+        let data_dir = crate::model::data_dir();
+        let nodes = node::NodeRegistry::load(&data_dir).unwrap_or_default();
+        let join_tokens = node::JoinTokens::load(&data_dir).unwrap_or_default();
+
         let mut app = Self {
             ctx: ctx.clone(),
             selected: cfg.servers.first().map(|s| s.id.clone()),
@@ -1803,6 +1813,10 @@ impl App {
             last_activity_at: 0.0,
             identity_persisted: false,
             users_ui: UsersUi::default(),
+            nodes,
+            join_tokens,
+            nodes_ui: crate::ui::nodes::NodesUi::default(),
+            node_transport: Arc::new(node::TlsNodeTransport),
             new: NewServerForm::default(),
             import_menu: false,
             import_pick: None,

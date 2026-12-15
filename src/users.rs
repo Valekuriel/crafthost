@@ -453,6 +453,11 @@ impl UserStore {
     }
 }
 
+/// Owners and admins manage nodes and enroll machines. Normal users cannot.
+pub fn can_manage_nodes(actor: &UserAccount) -> bool {
+    matches!(actor.role, Role::Owner | Role::Admin)
+}
+
 /// Lists the roles the actor may create.
 pub fn can_create_role(actor: &UserAccount, role: Role) -> bool {
     match actor.role {

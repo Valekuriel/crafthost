@@ -1,0 +1,840 @@
+//! Versioned JSON protocol over HTTP for remote node requests.
+//!
+//! Requests are small JSON envelopes carried by `POST /v1/rpc`. The ten
+//! operations reuse the existing [`NodeRequest`] fields and the responses carry
+//! [`NodeReply`] values. This module only frames and routes messages; TLS and
+//! token checks live in the transport layer.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::backup::RestoreOutcome;
+use crate::files::FileEntry;
+use crate::node::protocol::{
+    BackupCreateRequest, BackupRestoreRequest, NodeReply, NodeRequest, StartRequest,
+};
+use crate::node::token::{hash_matches, NodeToken};
+use crate::node::Node;
+use crate::runtime::Status;
+
+/// Protocol version understood by this build. Every request and response
+/// carries it so mismatched agents fail with a clear error.
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const RPC_PATH: &str = "/v1/rpc";
+pub const ENROLL_PATH: &str = "/v1/enroll";
+/// Header the panel sends so the node can check the panel token.
+pub const PANEL_TOKEN_HEADER: &str = "x-crafthost-panel-token";
+/// Header the node returns so the panel can check its stored token hash.
+pub const NODE_TOKEN_HEADER: &str = "x-crafthost-node-token";
+/// Largest accepted HTTP body. File writes are bounded by the editor limit;
+/// this cap protects the parser before JSON decoding.
+pub const MAX_HTTP_BODY: usize = 4 * 1024 * 1024;
+
+/// The ten remote node operations. Existing request structs are reused as the
+/// operation payloads instead of defining a second server-control model.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum WireOperation {
+    Status {
+        server_id: String,
+    },
+    Start(StartRequest),
+    Stop {
+        server_id: String,
+    },
+    Command {
+        server_id: String,
+        command: String,
+    },
+    FileList {
+        root: PathBuf,
+        relative: PathBuf,
+    },
+    FileRead {
+        root: PathBuf,
+        relative: PathBuf,
+    },
+    FileWrite {
+        root: PathBuf,
+        relative: PathBuf,
+        original: String,
+        text: String,
+    },
+    BackupList {
+        server_dir: PathBuf,
+    },
+    BackupCreate(BackupCreateRequest),
+    BackupRestore(BackupRestoreRequest),
+}
+
+impl WireOperation {
+    pub fn to_node_request(&self) -> NodeRequest {
+        match self {
+            Self::Status { server_id } => NodeRequest::Status {
+                server_id: server_id.clone(),
+            },
+            Self::Start(request) => NodeRequest::Start(request.clone()),
+            Self::Stop { server_id } => NodeRequest::Stop {
+                server_id: server_id.clone(),
+            },
+            Self::Command { server_id, command } => NodeRequest::Command {
+                server_id: server_id.clone(),
+                command: command.clone(),
+            },
+            Self::FileList { root, relative } => NodeRequest::ListFiles {
+                root: root.clone(),
+                relative: relative.clone(),
+            },
+            Self::FileRead { root, relative } => NodeRequest::ReadFile {
+                root: root.clone(),
+                relative: relative.clone(),
+            },
+            Self::FileWrite {
+                root,
+                relative,
+                original,
+                text,
+            } => NodeRequest::WriteFile {
+                root: root.clone(),
+                relative: relative.clone(),
+                original: original.clone(),
+                text: text.clone(),
+            },
+            Self::BackupList { server_dir } => NodeRequest::ListBackups {
+                server_dir: server_dir.clone(),
+            },
+            Self::BackupCreate(request) => NodeRequest::CreateBackup(request.clone()),
+            Self::BackupRestore(request) => NodeRequest::RestoreBackup(request.clone()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WireRequest {
+    pub version: u32,
+    pub operation: WireOperation,
+}
+
+impl WireRequest {
+    pub fn new(operation: WireOperation) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            operation,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WireResponse {
+    pub version: u32,
+    pub ok: bool,
+    #[serde(default)]
+    pub reply: Option<Box<NodeReply>>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl WireResponse {
+    pub fn ok(reply: NodeReply) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            ok: true,
+            reply: Some(Box::new(reply)),
+            error: None,
+        }
+    }
+
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            ok: false,
+            reply: None,
+            error: Some(message.into()),
+        }
+    }
+}
+
+/// Runs one versioned request against a node. A wrong version is refused
+/// before the operation reaches the node. Returns the HTTP status code too.
+pub fn handle_wire_request(node: &dyn Node, request: &WireRequest) -> (u16, WireResponse) {
+    if request.version != PROTOCOL_VERSION {
+        return (
+            400,
+            WireResponse::error(format!(
+                "unsupported node protocol version {}; this node speaks version {PROTOCOL_VERSION}",
+                request.version
+            )),
+        );
+    }
+    match node.execute(request.operation.to_node_request()) {
+        Ok(reply) => (200, WireResponse::ok(reply)),
+        Err(error) => (200, WireResponse::error(error)),
+    }
+}
+
+/// Checks the operation reply matches the operation that was sent. This keeps
+/// a malformed or confused peer from passing an unrelated reply to the panel.
+pub fn reply_matches(operation: &WireOperation, reply: &NodeReply) -> bool {
+    match operation {
+        WireOperation::Status { .. } => matches!(
+            reply,
+            NodeReply::Status(Status::Stopped)
+                | NodeReply::Status(Status::Starting)
+                | NodeReply::Status(Status::Running)
+                | NodeReply::Status(Status::Stopping)
+                | NodeReply::Status(Status::StoppedUnexpectedly)
+        ),
+        WireOperation::Start(_) | WireOperation::Stop { .. } => {
+            matches!(reply, NodeReply::Unit) || matches!(reply, NodeReply::Stopped(_))
+        }
+        WireOperation::Command { .. } => matches!(reply, NodeReply::Delivered(_)),
+        WireOperation::FileList { .. } => matches!(reply, NodeReply::Files(_)),
+        WireOperation::FileRead { .. } => matches!(reply, NodeReply::Text(_)),
+        WireOperation::FileWrite { .. } => matches!(reply, NodeReply::Unit),
+        WireOperation::BackupList { .. } => matches!(reply, NodeReply::Backups(_)),
+        WireOperation::BackupCreate(_) => matches!(reply, NodeReply::BackupCreated(_)),
+        WireOperation::BackupRestore(_) => matches!(reply, NodeReply::Restored(_)),
+    }
+}
+
+/// Parsed HTTP request with case-insensitive header lookup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpRequest {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+pub fn encode_http_request(
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Vec<u8> {
+    let mut out = format!("{method} {path} HTTP/1.1\r\nHost: crafthost\r\n");
+    for (name, value) in headers {
+        let name = name.replace(['\r', '\n'], "");
+        let value = value.replace(['\r', '\n'], "");
+        out.push_str(&format!("{name}: {value}\r\n"));
+    }
+    out.push_str(&format!(
+        "Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
+    let mut bytes = out.into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+pub fn parse_http_request(raw: &[u8]) -> Result<HttpRequest, String> {
+    let (head, body) = split_http_message(raw)?;
+    let mut lines = head.lines();
+    let request_line = lines
+        .next()
+        .ok_or_else(|| "empty HTTP request".to_string())?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| "missing HTTP method".to_string())?
+        .to_string();
+    let path = parts
+        .next()
+        .ok_or_else(|| "missing HTTP path".to_string())?
+        .to_string();
+    if !path.starts_with('/') || path.contains("..") || path.contains('\r') || path.contains('\n') {
+        return Err("invalid HTTP path".to_string());
+    }
+    let version = parts
+        .next()
+        .ok_or_else(|| "missing HTTP version".to_string())?;
+    if !version.starts_with("HTTP/1.") {
+        return Err("unsupported HTTP version".to_string());
+    }
+    let headers = parse_headers(lines)?;
+    let length = content_length(&headers)?;
+    if body.len() != length {
+        return Err(format!(
+            "HTTP body length {} does not match Content-Length {length}",
+            body.len()
+        ));
+    }
+    if length > MAX_HTTP_BODY {
+        return Err(format!(
+            "HTTP body is larger than the {} byte limit",
+            MAX_HTTP_BODY
+        ));
+    }
+    Ok(HttpRequest {
+        method,
+        path,
+        headers,
+        body: body.to_vec(),
+    })
+}
+
+pub fn encode_http_response(response: &HttpResponse) -> Vec<u8> {
+    let reason = match response.status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        _ => "Error",
+    };
+    let mut out = format!("HTTP/1.1 {} {reason}\r\n", response.status);
+    for (name, value) in &response.headers {
+        let name = name.replace(['\r', '\n'], "");
+        let value = value.replace(['\r', '\n'], "");
+        out.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if !response
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    {
+        out.push_str("Content-Type: application/json\r\n");
+    }
+    out.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        response.body.len()
+    ));
+    let mut bytes = out.into_bytes();
+    bytes.extend_from_slice(&response.body);
+    bytes
+}
+
+pub fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, String> {
+    let (head, body) = split_http_message(raw)?;
+    let mut lines = head.lines();
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "empty HTTP response".to_string())?;
+    let mut parts = status_line.split_whitespace();
+    let version = parts
+        .next()
+        .ok_or_else(|| "missing HTTP version".to_string())?;
+    if !version.starts_with("HTTP/1.") {
+        return Err("unsupported HTTP version".to_string());
+    }
+    let status = parts
+        .next()
+        .ok_or_else(|| "missing HTTP status".to_string())?
+        .parse::<u16>()
+        .map_err(|_| "invalid HTTP status".to_string())?;
+    let headers = parse_headers(lines)?;
+    let length = content_length(&headers)?;
+    if body.len() != length {
+        return Err(format!(
+            "HTTP body length {} does not match Content-Length {length}",
+            body.len()
+        ));
+    }
+    if length > MAX_HTTP_BODY {
+        return Err(format!(
+            "HTTP body is larger than the {} byte limit",
+            MAX_HTTP_BODY
+        ));
+    }
+    Ok(HttpResponse {
+        status,
+        headers,
+        body: body.to_vec(),
+    })
+}
+
+fn split_http_message(raw: &[u8]) -> Result<(String, &[u8]), String> {
+    if raw.len() > MAX_HTTP_BODY + 64 * 1024 {
+        return Err("HTTP message is too large".to_string());
+    }
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| "HTTP headers are incomplete".to_string())?;
+    let head =
+        std::str::from_utf8(&raw[..split]).map_err(|_| "HTTP headers are not text".to_string())?;
+    Ok((head.to_string(), &raw[split + 4..]))
+}
+
+fn parse_headers<'a>(
+    lines: impl Iterator<Item = &'a str>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| "invalid HTTP header".to_string())?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("empty HTTP header name".to_string());
+        }
+        headers.push((name.to_string(), value.trim().to_string()));
+        if headers.len() > 64 {
+            return Err("too many HTTP headers".to_string());
+        }
+    }
+    Ok(headers)
+}
+
+fn content_length(headers: &[(String, String)]) -> Result<usize, String> {
+    let values: Vec<&str> = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    if values.is_empty() {
+        return Ok(0);
+    }
+    if values.len() > 1 {
+        return Err("duplicate Content-Length header".to_string());
+    }
+    values[0]
+        .parse::<usize>()
+        .map_err(|_| "invalid Content-Length header".to_string())
+}
+
+fn json_response(status: u16, response: &WireResponse) -> HttpResponse {
+    let body = serde_json::to_vec(response)
+        .unwrap_or_else(|_| bridge_error_body("could not encode the node response"));
+    HttpResponse {
+        status,
+        headers: Vec::new(),
+        body,
+    }
+}
+
+fn bridge_error_body(message: &str) -> Vec<u8> {
+    format!(
+        r#"{{"version":{PROTOCOL_VERSION},"ok":false,"error":{}}}"#,
+        json_string(message)
+    )
+    .into_bytes()
+}
+
+fn json_string(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"error\"".to_string())
+}
+
+/// Decodes one HTTP request and routes it to the node. Malformed requests and
+/// wrong versions get a JSON error response; no operation runs on either.
+pub fn http_request_to_wire(raw: &[u8]) -> Result<(HttpRequest, WireRequest), HttpResponse> {
+    let request = parse_http_request(raw).map_err(|error| {
+        json_response(
+            400,
+            &WireResponse::error(format!("invalid HTTP request: {error}")),
+        )
+    })?;
+    if request.method != "POST" || request.path != RPC_PATH {
+        return Err(json_response(
+            404,
+            &WireResponse::error(format!(
+                "unknown node endpoint {} {}; use POST {RPC_PATH}",
+                request.method, request.path
+            )),
+        ));
+    }
+    let wire: WireRequest = serde_json::from_slice(&request.body).map_err(|error| {
+        json_response(
+            400,
+            &WireResponse::error(format!("invalid node protocol message: {error}")),
+        )
+    })?;
+    Ok((request, wire))
+}
+
+/// Handles one raw HTTP request for the node protocol without opening a
+/// socket. The loopback agent uses its own JSON-line socket; the remote
+/// endpoint and tests call this function.
+pub fn handle_http_request(node: &dyn Node, raw: &[u8]) -> Vec<u8> {
+    let response = match http_request_to_wire(raw) {
+        Ok((_, wire)) => {
+            let (status, response) = handle_wire_request(node, &wire);
+            json_response(status, &response)
+        }
+        Err(response) => response,
+    };
+    encode_http_response(&response)
+}
+
+/// Node-side authenticated HTTP handler. It checks the panel token before any
+/// operation runs and attaches the node token to the response so the panel can
+/// check it against its stored hash.
+pub fn handle_authorized_http_request(
+    node: &dyn Node,
+    panel_token_hash: &str,
+    node_token: &NodeToken,
+    raw: &[u8],
+) -> Vec<u8> {
+    let request = match parse_http_request(raw) {
+        Ok(request) => request,
+        Err(error) => {
+            return encode_http_response(&json_response(
+                400,
+                &WireResponse::error(format!("invalid HTTP request: {error}")),
+            ));
+        }
+    };
+    let presented = request.header(PANEL_TOKEN_HEADER).unwrap_or_default();
+    if !hash_matches(panel_token_hash, presented) {
+        return encode_http_response(&json_response(
+            401,
+            &WireResponse::error("unauthorized: panel token is missing or wrong"),
+        ));
+    }
+    let response = match http_request_to_wire(raw) {
+        Ok((_, wire)) => {
+            let (status, response) = handle_wire_request(node, &wire);
+            json_response(status, &response)
+        }
+        Err(response) => response,
+    };
+    let mut response = response;
+    response.headers.push((
+        NODE_TOKEN_HEADER.to_string(),
+        node_token.as_str().to_string(),
+    ));
+    encode_http_response(&response)
+}
+
+/// Extracts and verifies a protocol reply from a node response. Both the HTTP
+/// status and the protocol version are checked.
+pub fn parse_wire_response(response: &HttpResponse) -> Result<WireResponse, String> {
+    let wire: WireResponse = serde_json::from_slice(&response.body)
+        .map_err(|error| format!("invalid node protocol reply: {error}"))?;
+    if wire.version != PROTOCOL_VERSION {
+        return Err(format!(
+            "unsupported node protocol version {}; expected {PROTOCOL_VERSION}",
+            wire.version
+        ));
+    }
+    Ok(wire)
+}
+
+/// Convenience used by remote clients: verifies that a restore reply contains
+/// a restore outcome rather than an unrelated node reply.
+pub fn restore_outcome(reply: &NodeReply) -> Option<&RestoreOutcome> {
+    match reply {
+        NodeReply::Restored(outcome) => Some(outcome),
+        _ => None,
+    }
+}
+
+/// Convenience used by remote clients: verifies a file listing reply.
+pub fn file_entries(reply: &NodeReply) -> Option<&[FileEntry]> {
+    match reply {
+        NodeReply::Files(entries) => Some(entries),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backup::ArchiveContext;
+    use crate::node::{LocalNode, NodeIdentity};
+    use std::fs;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crafthost-wire-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn all_operations(root: &Path) -> Vec<WireOperation> {
+        let context = ArchiveContext {
+            server_id: "srv".to_string(),
+            server_name: "Server".to_string(),
+            minecraft_version: "1.21.4".to_string(),
+            loader: "Paper".to_string(),
+        };
+        vec![
+            WireOperation::Status {
+                server_id: "srv".to_string(),
+            },
+            WireOperation::Start(StartRequest {
+                config: crate::model::ServerConfig::new("Server", root.to_path_buf()),
+                java: "java".to_string(),
+                java_major: Some(21),
+                port: 25565,
+            }),
+            WireOperation::Stop {
+                server_id: "srv".to_string(),
+            },
+            WireOperation::Command {
+                server_id: "srv".to_string(),
+                command: "say hi".to_string(),
+            },
+            WireOperation::FileList {
+                root: root.to_path_buf(),
+                relative: PathBuf::new(),
+            },
+            WireOperation::FileRead {
+                root: root.to_path_buf(),
+                relative: PathBuf::from("server.properties"),
+            },
+            WireOperation::FileWrite {
+                root: root.to_path_buf(),
+                relative: PathBuf::from("server.properties"),
+                original: "server-port=25565\n".to_string(),
+                text: "server-port=25570\n".to_string(),
+            },
+            WireOperation::BackupList {
+                server_dir: root.to_path_buf(),
+            },
+            WireOperation::BackupCreate(BackupCreateRequest {
+                server_dir: root.to_path_buf(),
+                context: context.clone(),
+                level: "world".to_string(),
+                world_only: true,
+                reason: crate::backup::Reason::Manual,
+            }),
+            WireOperation::BackupRestore(BackupRestoreRequest {
+                server_dir: root.to_path_buf(),
+                archive: root.join("backups/world.zip"),
+                context,
+                level: "world".to_string(),
+            }),
+        ]
+    }
+
+    #[test]
+    fn protocol_round_trips_all_ten_operations_over_http() {
+        let root = scratch("roundtrip");
+        let operations = all_operations(&root);
+        assert_eq!(operations.len(), 10);
+        for operation in operations {
+            let wire = WireRequest::new(operation);
+            let body = serde_json::to_vec(&wire).unwrap();
+            let raw = encode_http_request(
+                "POST",
+                RPC_PATH,
+                &[("Content-Type", "application/json")],
+                &body,
+            );
+            let (http, decoded) = http_request_to_wire(&raw).expect("valid HTTP request");
+            assert_eq!(http.method, "POST");
+            assert_eq!(http.path, RPC_PATH);
+            assert_eq!(decoded.version, PROTOCOL_VERSION);
+            let before = serde_json::to_value(&wire.operation).unwrap();
+            let after = serde_json::to_value(&decoded.operation).unwrap();
+            assert_eq!(before, after);
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn protocol_version_mismatch_is_refused_before_the_node_runs() {
+        let local = LocalNode::new(
+            &egui::Context::default(),
+            NodeIdentity::local_default(),
+            scratch("state"),
+        );
+        let request = WireRequest {
+            version: PROTOCOL_VERSION + 1,
+            operation: WireOperation::FileWrite {
+                root: PathBuf::from("unused"),
+                relative: PathBuf::from("unused"),
+                original: String::new(),
+                text: String::new(),
+            },
+        };
+        let (status, response) = handle_wire_request(&local, &request);
+        assert_eq!(status, 400);
+        assert!(!response.ok);
+        let error = response.error.unwrap();
+        assert!(error.contains("protocol version"), "{error}");
+        let raw = encode_http_request(
+            "POST",
+            RPC_PATH,
+            &[],
+            &serde_json::to_vec(&request).unwrap(),
+        );
+        let reply = parse_http_response(&handle_http_request(&local, &raw)).unwrap();
+        assert_eq!(reply.status, 400);
+        let wire = parse_wire_response(&reply).unwrap();
+        assert!(!wire.ok);
+        assert!(wire
+            .error
+            .unwrap()
+            .contains("unsupported node protocol version"));
+    }
+
+    #[test]
+    fn http_file_operations_route_through_the_wire_handler() {
+        let root = scratch("files");
+        fs::write(root.join("server.properties"), "server-port=25565\n").unwrap();
+        let local = LocalNode::new(
+            &egui::Context::default(),
+            NodeIdentity::local_default(),
+            scratch("state2"),
+        );
+        let call = |operation: WireOperation| {
+            let request = WireRequest::new(operation);
+            let raw = encode_http_request(
+                "POST",
+                RPC_PATH,
+                &[],
+                &serde_json::to_vec(&request).unwrap(),
+            );
+            let reply = parse_http_response(&handle_http_request(&local, &raw)).unwrap();
+            assert_eq!(reply.status, 200);
+            parse_wire_response(&reply).unwrap()
+        };
+
+        let listed = call(WireOperation::FileList {
+            root: root.clone(),
+            relative: PathBuf::new(),
+        });
+        assert!(listed.ok);
+        let entries = file_entries(listed.reply.as_deref().unwrap()).unwrap();
+        assert!(entries
+            .iter()
+            .any(|entry| entry.name == "server.properties"));
+
+        let read = call(WireOperation::FileRead {
+            root: root.clone(),
+            relative: PathBuf::from("server.properties"),
+        });
+        assert_eq!(
+            match read.reply.as_deref().unwrap() {
+                NodeReply::Text(text) => text.as_str(),
+                _ => panic!("expected text"),
+            },
+            "server-port=25565\n"
+        );
+
+        let written = call(WireOperation::FileWrite {
+            root: root.clone(),
+            relative: PathBuf::from("server.properties"),
+            original: "server-port=25565\n".to_string(),
+            text: "server-port=25570\n".to_string(),
+        });
+        assert!(written.ok);
+        assert_eq!(
+            fs::read_to_string(root.join("server.properties")).unwrap(),
+            "server-port=25570\n"
+        );
+
+        let backups = call(WireOperation::BackupList {
+            server_dir: root.clone(),
+        });
+        assert!(backups.ok);
+        assert!(matches!(
+            backups.reply.as_deref(),
+            Some(NodeReply::Backups(_))
+        ));
+
+        let malformed = parse_http_response(&handle_http_request(&local, b"nope")).unwrap();
+        assert_eq!(malformed.status, 400);
+        assert!(!parse_wire_response(&malformed).unwrap().ok);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn token_headers_are_checked_before_operation_and_node_token_returns() {
+        let root = scratch("auth");
+        fs::write(root.join("keep.txt"), "keep").unwrap();
+        let local = LocalNode::new(
+            &egui::Context::default(),
+            NodeIdentity::local_default(),
+            scratch("state3"),
+        );
+        let panel = NodeToken::from_value("a".repeat(64).as_str());
+        let panel_hash = crate::node::token::hash_token(panel.as_str());
+        let node_token = NodeToken::from_value("b".repeat(64).as_str());
+        let request = WireRequest::new(WireOperation::FileWrite {
+            root: root.clone(),
+            relative: PathBuf::from("keep.txt"),
+            original: "keep".to_string(),
+            text: "changed".to_string(),
+        });
+        let body = serde_json::to_vec(&request).unwrap();
+
+        let missing = encode_http_request("POST", RPC_PATH, &[], &body);
+        let reply = parse_http_response(&handle_authorized_http_request(
+            &local,
+            &panel_hash,
+            &node_token,
+            &missing,
+        ))
+        .unwrap();
+        assert_eq!(reply.status, 401);
+        assert!(!parse_wire_response(&reply).unwrap().ok);
+        assert_eq!(fs::read_to_string(root.join("keep.txt")).unwrap(), "keep");
+
+        let wrong = encode_http_request("POST", RPC_PATH, &[(PANEL_TOKEN_HEADER, "wrong")], &body);
+        let reply = parse_http_response(&handle_authorized_http_request(
+            &local,
+            &panel_hash,
+            &node_token,
+            &wrong,
+        ))
+        .unwrap();
+        assert_eq!(reply.status, 401);
+        assert_eq!(fs::read_to_string(root.join("keep.txt")).unwrap(), "keep");
+
+        let valid = encode_http_request(
+            "POST",
+            RPC_PATH,
+            &[(PANEL_TOKEN_HEADER, panel.as_str())],
+            &body,
+        );
+        let reply = parse_http_response(&handle_authorized_http_request(
+            &local,
+            &panel_hash,
+            &node_token,
+            &valid,
+        ))
+        .unwrap();
+        assert_eq!(reply.status, 200);
+        let wire = parse_wire_response(&reply).unwrap();
+        assert!(wire.ok);
+        assert!(
+            matches!(reply.header(NODE_TOKEN_HEADER), Some(value) if value == node_token.as_str())
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("keep.txt")).unwrap(),
+            "changed"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+}

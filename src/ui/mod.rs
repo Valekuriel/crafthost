@@ -9,6 +9,7 @@ pub mod feedback;
 pub mod files;
 pub mod java_cleanup;
 pub mod mods;
+pub mod nodes;
 pub mod players;
 pub mod resources;
 pub mod server_identity;

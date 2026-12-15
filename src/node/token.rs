@@ -11,6 +11,8 @@ use std::path::Path;
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 
 pub const NODE_TOKEN_FILE: &str = "node_token";
+/// Private bearer token the panel sends to enrolled nodes.
+pub const PANEL_TOKEN_FILE: &str = "panel_token";
 const TOKEN_BYTES: usize = 32;
 
 /// A private bearer token for the loopback node connection.
@@ -26,7 +28,12 @@ impl fmt::Debug for NodeToken {
 impl NodeToken {
     /// Loads the token or generates a fresh one on the first node start.
     pub fn load_or_create(dir: &Path) -> Result<Self, String> {
-        let path = dir.join(NODE_TOKEN_FILE);
+        Self::load_or_create_named(dir, NODE_TOKEN_FILE)
+    }
+
+    /// Loads or creates one named private token in the app data folder.
+    pub(crate) fn load_or_create_named(dir: &Path, file_name: &str) -> Result<Self, String> {
+        let path = dir.join(file_name);
         match fs::read_to_string(&path) {
             Ok(text) => {
                 let value = text.trim().to_string();
@@ -46,6 +53,15 @@ impl NodeToken {
             }
             Err(error) => Err(format!("could not read {}: {error}", path.display())),
         }
+    }
+
+    /// Promotes a one-time join token into the node's long-lived `node_token`.
+    pub fn store(dir: &Path, value: &str) -> Result<Self, String> {
+        if !valid_token(value) {
+            return Err("the node token must be 64 hex characters".to_string());
+        }
+        save(&dir.join(NODE_TOKEN_FILE), value)?;
+        Ok(Self(value.to_string()))
     }
 
     /// Builds a token from an explicit value. Used by tests and by future
@@ -74,7 +90,8 @@ impl NodeToken {
     }
 }
 
-fn generate() -> String {
+/// Random 64-character hex token material. Callers keep the raw value private.
+pub(crate) fn generate() -> String {
     let mut bytes = [0u8; TOKEN_BYTES];
     OsRng.fill_bytes(&mut bytes);
     let mut token = String::with_capacity(TOKEN_BYTES * 2);
@@ -85,8 +102,30 @@ fn generate() -> String {
     token
 }
 
-fn valid_token(value: &str) -> bool {
+pub(crate) fn valid_token(value: &str) -> bool {
     value.len() == TOKEN_BYTES * 2 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// SHA-256 of a token, stored as lowercase hex. Only this hash leaves the
+/// owner of the raw token.
+pub fn hash_token(value: &str) -> String {
+    crate::minecraft::sha256_hex(value.as_bytes())
+}
+
+/// Constant-time check of a raw token against its stored SHA-256 hex hash.
+pub fn hash_matches(stored_hash: &str, candidate: &str) -> bool {
+    let actual = hash_token(candidate);
+    let expected = stored_hash.trim().to_ascii_lowercase();
+    let left = expected.as_bytes();
+    let right = actual.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 fn save(path: &Path, value: &str) -> Result<(), String> {

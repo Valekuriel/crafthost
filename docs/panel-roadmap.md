@@ -70,7 +70,7 @@ own. No step needs a rewrite.
   and permissions, valid/wrong/missing tokens, protocol round trips and the
   bind guard that proves a non-loopback bind is never attempted.
 
-### Remote node connection (design for Step 4, not implemented)
+### Remote node connection (implemented in Step 4)
 
 A future remote node will implement the same `Node` trait through a new
 versioned HTTPS transport instead of the loopback JSON-line socket:
@@ -107,6 +107,44 @@ versioned HTTPS transport instead of the loopback JSON-line socket:
 - Add node records to the panel data: name, address, token hash, last seen,
   agent version and status.
 - Show nodes in the desktop UI with add, test, disable and remove actions.
+
+Implementation notes:
+
+- `src/node/wire.rs` defines version 1 of the node protocol. `POST /v1/rpc`
+  carries `WireRequest` / `WireResponse` JSON with ten operations (`status`,
+  `start`, `stop`, `command`, `file_list`, `file_read`, `file_write`,
+  `backup_list`, `backup_create`, `backup_restore`), reusing the Step 3
+  `StartRequest`, `BackupCreateRequest`, `BackupRestoreRequest` and `NodeReply`
+  shapes. A version mismatch is refused before any operation runs. Headers
+  `x-crafthost-panel-token` and `x-crafthost-node-token` authenticate both
+  directions. `/v1/enroll` carries enrollment messages.
+- `src/node/tls.rs` generates a self-signed certificate per machine with
+  `rcgen` and uses `rustls` with a pinned SHA-256 certificate fingerprint.
+  Loopback addresses may use plain HTTP; any remote address requires HTTPS and
+  a 64-hex fingerprint, and plain HTTP is refused. The panel and node each
+  check the other's certificate pin and token (the panel keeps only token
+  hashes).
+- `src/node/enroll.rs` stores one-time join tokens in `join_tokens.json` as
+  SHA-256 hashes with a 15 minute expiry; redeeming a token marks it used, and
+  the one-time token becomes the node's long-lived token. Both directions are
+  supported: `accept_node_offer` / `accept_outbound_enrollment` handles a node's
+  outbound request to the panel, and `enroll_panel_to_node` connects to an
+  address and fingerprint typed into the panel. Node-side access data in
+  `node_access.json` keeps only the panel token hash and panel certificate
+  fingerprint.
+- `src/node/nodes.rs` keeps one record per machine in `nodes.json`: node id,
+  name, address, certificate fingerprint, agent version, protocol version,
+  last seen, status and token hash. The local record is implicit, always on
+  `127.0.0.1`, and cannot be added, disabled or removed.
+- The desktop **Nodes** screen (opened from App settings) lists the local node
+  and remote records, creates join tokens, and adds, tests, disables and
+  removes remote nodes. Owners and admins only can manage nodes; normal users
+  see a disabled screen. Actions and enrollment are written to the audit log.
+- Tests cover all ten protocol operations and HTTP round trips, version
+  mismatch, token headers, join token single use and expiry, hash-only storage
+  on panel and node sides, remote HTTPS and plain HTTP refusal, fingerprint
+  pinning, both enrollment directions, node records, and role checks for add,
+  test, disable and remove plus local-node protection.
 
 ## Step 5: Servers on remote nodes
 

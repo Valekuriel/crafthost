@@ -67,6 +67,8 @@ impl App {
                         ui.add_space(8.0);
                         self.update_card(ui);
                         ui.add_space(8.0);
+                        self.nodes_card(ui);
+                        ui.add_space(8.0);
                         self.accounts_card(ui);
                         ui.add_space(8.0);
                         self.command_line_card(ui);

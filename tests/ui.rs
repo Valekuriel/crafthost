@@ -22954,3 +22954,213 @@ fn desktop_node_identity_and_loopback_connection_are_stable() {
     harness.run_steps(2);
     harness.get_by_label("Local node");
 }
+
+/// In-memory node transport for role and Nodes-screen tests. It never opens a
+/// socket or touches TLS; it answers enrollment and status like a node would.
+#[derive(Default)]
+struct FakeNodeTransport {
+    enroll_calls: Mutex<Vec<String>>,
+    rpc_calls: Mutex<Vec<String>>,
+    fail_rpc: AtomicBool,
+}
+
+impl crafthost::node::NodeTransport for FakeNodeTransport {
+    fn enroll(
+        &self,
+        target: &crafthost::node::NodeTarget,
+        request: &crafthost::node::EnrollmentRequest,
+    ) -> Result<crafthost::node::EnrollmentResponse, String> {
+        self.enroll_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(target.address.clone());
+        Ok(crafthost::node::EnrollmentResponse {
+            protocol_version: crafthost::node::PROTOCOL_VERSION,
+            ok: true,
+            node: Some(crafthost::node::EnrolledNode {
+                id: "remote-node-1".to_string(),
+                name: request.node_name.clone(),
+                agent_version: crafthost::version::VERSION.to_string(),
+                certificate_fingerprint: target.certificate_fingerprint.clone(),
+            }),
+            error: None,
+        })
+    }
+
+    fn call(
+        &self,
+        _target: &crafthost::node::NodeTarget,
+        _node_token_hash: &str,
+        _panel_token: &str,
+        request: &crafthost::node::WireRequest,
+    ) -> Result<crafthost::node::WireResponse, String> {
+        self.rpc_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(format!("{:?}", request.operation));
+        if self.fail_rpc.load(Ordering::SeqCst) {
+            return Err("remote node did not answer".to_string());
+        }
+        Ok(crafthost::node::WireResponse::ok(
+            crafthost::node::NodeReply::Status(Status::Stopped),
+        ))
+    }
+}
+
+#[test]
+fn nodes_roles_protect_management_and_local_node_and_gate_remote_actions() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![]);
+    app.identity_persisted = false;
+    let transport = Arc::new(FakeNodeTransport::default());
+    app.node_transport = transport.clone();
+
+    let owner = app
+        .users
+        .first_owner()
+        .cloned()
+        .expect("a local owner exists");
+    let admin = crafthost::users::UserAccount {
+        id: "u-admin".to_string(),
+        username: "Admin".to_string(),
+        role: Role::Admin,
+        password_hash: String::new(),
+        created_at: 1,
+    };
+    let user = crafthost::users::UserAccount {
+        id: "u-user".to_string(),
+        username: "Player".to_string(),
+        role: Role::User,
+        password_hash: String::new(),
+        created_at: 2,
+    };
+    app.users.users = vec![owner.clone(), admin.clone(), user.clone()];
+    app.session = Some(user.id.clone());
+    let remote_id = "seeded-node";
+    app.nodes.nodes.push(crafthost::node::NodeRecord {
+        id: remote_id.to_string(),
+        name: "Build box".to_string(),
+        address: "https://node.example.test:38412".to_string(),
+        certificate_fingerprint: "ab".repeat(32),
+        agent_version: "0.3.7".to_string(),
+        protocol_version: crafthost::node::PROTOCOL_VERSION,
+        last_seen: 0,
+        status: crafthost::node::NodeStatus::Offline,
+        token_hash: crafthost::node::token::hash_token(&"11".repeat(32)),
+    });
+
+    let fingerprint = "ab".repeat(32);
+    let join = "cd".repeat(32);
+    let denied = "Only an owner or admin can manage nodes.";
+    for error in [
+        app.create_join_token().unwrap_err(),
+        app.add_node(
+            "Build box",
+            "https://node.example.test:38412",
+            &fingerprint,
+            &join,
+        )
+        .unwrap_err(),
+        app.test_node(remote_id).unwrap_err(),
+        app.disable_node(remote_id).unwrap_err(),
+        app.remove_node(remote_id).unwrap_err(),
+    ] {
+        assert!(error.contains(denied), "{error}");
+    }
+    assert_eq!(app.nodes.nodes.len(), 1);
+    assert!(transport.rpc_calls.lock().unwrap().is_empty());
+    assert!(transport.enroll_calls.lock().unwrap().is_empty());
+
+    // Admins can create tokens, add, test and disable remote nodes.
+    app.session = Some(admin.id.clone());
+    let issued = app.create_join_token().expect("admin creates a join token");
+    assert_eq!(issued.token.len(), 64);
+    assert!(
+        app.join_tokens
+            .tokens
+            .iter()
+            .all(|record| record.token_hash != issued.token),
+        "panel storage must keep only the join token hash"
+    );
+    let added = app
+        .add_node(
+            "New node",
+            "https://node.example.test:38412",
+            &fingerprint,
+            &issued.token,
+        )
+        .expect("admin adds a node");
+    assert_eq!(
+        added.token_hash,
+        crafthost::node::token::hash_token(&issued.token)
+    );
+    assert_eq!(
+        app.join_tokens
+            .check(&issued.token, crafthost::schedule::unix_now())
+            .unwrap_err(),
+        "the join token was already used"
+    );
+    assert_eq!(transport.enroll_calls.lock().unwrap().len(), 1);
+    app.test_node(&added.id).expect("admin tests a node");
+    assert_eq!(
+        app.nodes.find(&added.id).unwrap().status,
+        crafthost::node::NodeStatus::Online
+    );
+    assert_eq!(transport.rpc_calls.lock().unwrap().len(), 1);
+    app.disable_node(&added.id).expect("admin disables a node");
+    assert!(app.nodes.find(&added.id).unwrap().is_disabled());
+    assert!(app.test_node(&added.id).is_err());
+    assert_eq!(transport.rpc_calls.lock().unwrap().len(), 1);
+
+    // Local node cannot be disabled or removed, even by owner or admin.
+    let identity_id = app.node_identity.id.clone();
+    for id in ["local".to_string(), identity_id] {
+        assert!(app.disable_node(&id).unwrap_err().contains("local node"));
+        assert!(app.remove_node(&id).unwrap_err().contains("local node"));
+    }
+
+    // Owners can remove remote nodes. The local record stays.
+    app.session = Some(owner.id.clone());
+    app.remove_node(&added.id).expect("owner removes a node");
+    assert!(app.nodes.find(&added.id).is_none());
+    assert!(app.remove_node("local").is_err());
+    assert_eq!(app.node_identity.id, "local");
+}
+
+#[test]
+fn nodes_screen_shows_local_node_and_remote_actions() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![]);
+    app.identity_persisted = false;
+    app.nodes.nodes.push(crafthost::node::NodeRecord {
+        id: "remote-node-1".to_string(),
+        name: "Build box".to_string(),
+        address: "https://node.example.test:38412".to_string(),
+        certificate_fingerprint: "ab".repeat(32),
+        agent_version: "0.3.7".to_string(),
+        protocol_version: crafthost::node::PROTOCOL_VERSION,
+        last_seen: 0,
+        status: crafthost::node::NodeStatus::Online,
+        token_hash: crafthost::node::token::hash_token(&"11".repeat(32)),
+    });
+    app.open_nodes();
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Nodes").is_some());
+    assert!(harness.query_by_label("Build box").is_some());
+    assert!(harness.query_by_label("Cannot be removed").is_some());
+    assert!(harness.query_by_label("Test").is_some());
+    assert!(harness.query_by_label("Disable").is_some());
+    assert!(harness.query_by_label("Remove").is_some());
+    assert!(harness.query_by_label("Create join token").is_some());
+    assert!(harness.query_by_label("Add node").is_some());
+    assert!(harness.query_by_label("Add remote node").is_some());
+    // Only the remote node has action buttons: one each, never the local row.
+    assert_eq!(harness.query_all_by_label("Remove").count(), 1);
+    assert_eq!(harness.query_all_by_label("Test").count(), 1);
+    assert_eq!(harness.query_all_by_label("Disable").count(), 1);
+}

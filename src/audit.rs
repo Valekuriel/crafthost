@@ -106,6 +106,11 @@ pub mod action {
     pub const SESSION_LOCK: &str = "session_lock";
     pub const SESSION_UNLOCK: &str = "session_unlock";
     pub const OWNER_BOOTSTRAP: &str = "owner_bootstrap";
+    pub const NODE_ADD: &str = "node_add";
+    pub const NODE_TEST: &str = "node_test";
+    pub const NODE_DISABLE: &str = "node_disable";
+    pub const NODE_REMOVE: &str = "node_remove";
+    pub const NODE_JOIN_TOKEN: &str = "node_join_token";
 }
 
 /// A short English label for the audit table.
@@ -135,6 +140,11 @@ pub fn action_label(action: &str) -> &str {
         action::SESSION_LOCK => "Session locked",
         action::SESSION_UNLOCK => "Session unlocked",
         action::OWNER_BOOTSTRAP => "First owner",
+        action::NODE_ADD => "Node add",
+        action::NODE_TEST => "Node test",
+        action::NODE_DISABLE => "Node disable",
+        action::NODE_REMOVE => "Node remove",
+        action::NODE_JOIN_TOKEN => "Node join token",
         _ => action,
     }
 }

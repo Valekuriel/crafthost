@@ -1,0 +1,734 @@
+//! The Nodes screen: the local node, enrolled remote records, join tokens and
+//! role-gated add, test, disable and remove actions.
+
+use egui::{Align2, RichText};
+
+use super::common::card_header;
+use crate::app::App;
+use crate::audit;
+use crate::node::{
+    self, IssuedJoinToken, JoinTokens, NodeRecord, NodeRegistry, NodeStatus, NodeTarget, NodeToken,
+};
+use crate::schedule;
+use crate::theme;
+use crate::users;
+
+#[derive(Default)]
+pub struct NodesUi {
+    pub open: bool,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub new_name: String,
+    pub new_address: String,
+    pub new_fingerprint: String,
+    pub join_token: String,
+    pub issued_join_token: Option<IssuedJoinToken>,
+}
+
+enum NodesAction {
+    CreateToken,
+    Add,
+    Test(String),
+    Disable(String),
+    Remove(String),
+}
+
+fn role_color(status: NodeStatus) -> egui::Color32 {
+    match status {
+        NodeStatus::Online => theme::accent(),
+        NodeStatus::Offline => theme::red(),
+        NodeStatus::Disabled => theme::muted(),
+        NodeStatus::Unknown => theme::muted(),
+    }
+}
+
+fn last_seen_label(unix: i64) -> String {
+    if unix <= 0 {
+        return "Never tested".to_string();
+    }
+    chrono::DateTime::from_timestamp(unix, 0)
+        .map(|utc| {
+            utc.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| format!("Seen at {unix}"))
+}
+
+fn short_hash(hash: &str) -> String {
+    let trimmed = hash.trim();
+    if trimmed.len() <= 12 {
+        return trimmed.to_string();
+    }
+    format!("{}...", &trimmed[..12])
+}
+
+fn labelled_field(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut String,
+    width: f32,
+) -> egui::Response {
+    let label = ui.label(RichText::new(label).size(10.5).color(theme::muted()));
+    let edit = egui::TextEdit::singleline(value)
+        .desired_width(width)
+        .margin(egui::Margin::symmetric(7, 5));
+    ui.add(edit).labelled_by(label.id)
+}
+
+impl App {
+    pub fn can_manage_nodes(&self) -> bool {
+        self.current_user().is_some_and(users::can_manage_nodes)
+    }
+
+    fn require_node_manager(&self) -> Result<(), String> {
+        let actor = self
+            .current_user()
+            .ok_or_else(|| "Sign in first.".to_string())?;
+        if users::can_manage_nodes(actor) {
+            Ok(())
+        } else {
+            Err("Only an owner or admin can manage nodes.".to_string())
+        }
+    }
+
+    pub fn open_nodes(&mut self) {
+        if self.current_user().is_none() {
+            return;
+        }
+        self.nodes_ui.open = true;
+        self.nodes_ui.error = None;
+        self.nodes_ui.notice = None;
+    }
+
+    fn panel_token(&self) -> Result<NodeToken, String> {
+        if self.identity_persisted {
+            NodeToken::load_or_create_named(
+                &crate::model::data_dir(),
+                node::token::PANEL_TOKEN_FILE,
+            )
+        } else {
+            Ok(NodeToken::from_value(&node::token::generate()))
+        }
+    }
+
+    fn panel_certificate_fingerprint(&self) -> Result<String, String> {
+        let identity = if self.identity_persisted {
+            node::TlsIdentity::load_or_create(
+                &crate::model::data_dir(),
+                "panel",
+                "crafthost-panel",
+            )?
+        } else {
+            node::TlsIdentity::generate("crafthost-panel")?
+        };
+        Ok(identity.fingerprint)
+    }
+
+    fn save_node_state(&self) -> Result<(), String> {
+        if !self.identity_persisted {
+            return Ok(());
+        }
+        let dir = crate::model::data_dir();
+        self.nodes.save(&dir)?;
+        self.join_tokens.save(&dir)
+    }
+
+    fn is_local_node(&self, id: &str) -> bool {
+        id == node::LOCAL_NODE_ID || id == self.node_identity.id
+    }
+
+    /// Creates a one-time join token. The raw value is returned once and kept
+    /// only in the Nodes form; panel storage keeps each token hash.
+    pub fn create_join_token(&mut self) -> Result<IssuedJoinToken, String> {
+        self.require_node_manager()?;
+        let previous = self.join_tokens.clone();
+        let issued = self
+            .join_tokens
+            .issue(schedule::unix_now(), node::DEFAULT_JOIN_TTL_SECS)?;
+        if let Err(error) = self.save_node_state() {
+            self.join_tokens = previous;
+            return Err(error);
+        }
+        self.nodes_ui.issued_join_token = Some(issued.clone());
+        self.nodes_ui.join_token = issued.token.clone();
+        self.nodes_ui.notice = Some(
+            "Join token created. It works once, expires in 15 minutes, and is shown only here."
+                .to_string(),
+        );
+        self.log_audit(
+            audit::action::NODE_JOIN_TOKEN,
+            "Join token",
+            format!("Expires at {}", issued.expires_at),
+        );
+        Ok(issued)
+    }
+
+    /// Enrolls a remote node by connecting to the address the admin typed in.
+    pub fn add_node(
+        &mut self,
+        name: &str,
+        address: &str,
+        fingerprint: &str,
+        join_token: &str,
+    ) -> Result<NodeRecord, String> {
+        self.require_node_manager()?;
+        let previous_nodes = self.nodes.clone();
+        let previous_tokens = self.join_tokens.clone();
+        let panel_token = self.panel_token()?;
+        let panel_fingerprint = self.panel_certificate_fingerprint()?;
+        let transport = std::sync::Arc::clone(&self.node_transport);
+        let record = node::enroll_panel_to_node(
+            transport.as_ref(),
+            &mut self.nodes,
+            &mut self.join_tokens,
+            &panel_token,
+            &panel_fingerprint,
+            name,
+            address,
+            fingerprint,
+            join_token,
+            schedule::unix_now(),
+        )?;
+        if let Err(error) = self.save_node_state() {
+            self.nodes = previous_nodes;
+            self.join_tokens = previous_tokens;
+            return Err(error);
+        }
+        self.nodes_ui.new_name.clear();
+        self.nodes_ui.new_address.clear();
+        self.nodes_ui.new_fingerprint.clear();
+        self.nodes_ui.join_token.clear();
+        self.nodes_ui.issued_join_token = None;
+        self.nodes_ui.notice = Some(format!("Node {} added.", record.name));
+        self.log_audit(
+            audit::action::NODE_ADD,
+            record.name.clone(),
+            format!("{} at {}", record.id, record.address),
+        );
+        Ok(record)
+    }
+
+    /// Accepts an enrollment request sent outbound by a node. The panel token
+    /// and single-use join token are checked before the record is stored.
+    pub fn accept_outbound_enrollment(
+        &mut self,
+        request: &node::EnrollmentRequest,
+    ) -> Result<NodeRecord, String> {
+        self.require_node_manager()?;
+        let previous_nodes = self.nodes.clone();
+        let previous_tokens = self.join_tokens.clone();
+        let panel_token = self.panel_token()?;
+        let record = node::accept_node_offer(
+            &mut self.nodes,
+            &mut self.join_tokens,
+            &panel_token,
+            request,
+            schedule::unix_now(),
+        )?;
+        if let Err(error) = self.save_node_state() {
+            self.nodes = previous_nodes;
+            self.join_tokens = previous_tokens;
+            return Err(error);
+        }
+        self.nodes_ui.notice = Some(format!("Node {} enrolled from its request.", record.name));
+        self.log_audit(
+            audit::action::NODE_ADD,
+            record.name.clone(),
+            format!("{} at {}", record.id, record.address),
+        );
+        Ok(record)
+    }
+
+    /// Tests one remote node through its HTTPS transport and updates its status.
+    pub fn test_node(&mut self, id: &str) -> Result<(), String> {
+        self.require_node_manager()?;
+        if self.is_local_node(id) {
+            return Ok(());
+        }
+        let record = self
+            .nodes
+            .find(id)
+            .cloned()
+            .ok_or_else(|| "That node is no longer in the list.".to_string())?;
+        if record.is_disabled() {
+            return Err("This node is disabled.".to_string());
+        }
+        let panel_token = self.panel_token()?;
+        let target = NodeTarget {
+            address: record.address.clone(),
+            certificate_fingerprint: record.certificate_fingerprint.clone(),
+        };
+        let result = self.node_transport.call(
+            &target,
+            &record.token_hash,
+            panel_token.as_str(),
+            &node::test_request(),
+        );
+        match result {
+            Ok(response) => {
+                node::reply_from_wire(response)?;
+                if let Some(saved) = self.nodes.find_mut(id) {
+                    saved.mark_seen(schedule::unix_now());
+                }
+                let _ = self.save_node_state();
+                self.nodes_ui.notice = Some(format!("Node {} is online.", record.name));
+                self.log_audit(
+                    audit::action::NODE_TEST,
+                    record.name.clone(),
+                    "Connection test passed",
+                );
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(saved) = self.nodes.find_mut(id) {
+                    saved.status = NodeStatus::Offline;
+                }
+                let _ = self.save_node_state();
+                Err(error)
+            }
+        }
+    }
+
+    pub fn disable_node(&mut self, id: &str) -> Result<(), String> {
+        self.require_node_manager()?;
+        if self.is_local_node(id) {
+            return Err("The local node cannot be disabled.".to_string());
+        }
+        let previous = self.nodes.clone();
+        let name = {
+            let record = self
+                .nodes
+                .find_mut(id)
+                .ok_or_else(|| "That node is no longer in the list.".to_string())?;
+            record.mark_disabled();
+            record.name.clone()
+        };
+        if let Err(error) = self.save_node_state() {
+            self.nodes = previous;
+            return Err(error);
+        }
+        self.nodes_ui.notice = Some(format!("Node {name} disabled."));
+        self.log_audit(audit::action::NODE_DISABLE, name, "Remote actions disabled");
+        Ok(())
+    }
+
+    pub fn remove_node(&mut self, id: &str) -> Result<(), String> {
+        self.require_node_manager()?;
+        if self.is_local_node(id) {
+            return Err("The local node cannot be removed.".to_string());
+        }
+        let previous = self.nodes.clone();
+        let removed = self.nodes.remove(id)?;
+        if let Err(error) = self.save_node_state() {
+            self.nodes = previous;
+            return Err(error);
+        }
+        self.nodes_ui.notice = Some(format!("Node {} removed.", removed.name));
+        self.log_audit(
+            audit::action::NODE_REMOVE,
+            removed.name,
+            "Node record removed",
+        );
+        Ok(())
+    }
+
+    fn apply_nodes_action(&mut self, action: NodesAction) {
+        self.nodes_ui.error = None;
+        match action {
+            NodesAction::CreateToken => {
+                if let Err(error) = self.create_join_token() {
+                    self.nodes_ui.error = Some(error);
+                }
+            }
+            NodesAction::Add => {
+                let name = self.nodes_ui.new_name.trim().to_string();
+                let address = self.nodes_ui.new_address.trim().to_string();
+                let fingerprint = self.nodes_ui.new_fingerprint.trim().to_string();
+                let join = self.nodes_ui.join_token.trim().to_string();
+                if let Err(error) = self.add_node(&name, &address, &fingerprint, &join) {
+                    self.nodes_ui.error = Some(error);
+                }
+            }
+            NodesAction::Test(id) => {
+                if let Err(error) = self.test_node(&id) {
+                    self.nodes_ui.error = Some(error);
+                }
+            }
+            NodesAction::Disable(id) => {
+                if let Err(error) = self.disable_node(&id) {
+                    self.nodes_ui.error = Some(error);
+                }
+            }
+            NodesAction::Remove(id) => {
+                if let Err(error) = self.remove_node(&id) {
+                    self.nodes_ui.error = Some(error);
+                }
+            }
+        }
+    }
+
+    /// App-wide settings card that opens the Nodes screen.
+    pub(crate) fn nodes_card(&mut self, ui: &mut egui::Ui) {
+        let local_name = self.node_identity.name.clone();
+        let remote_count = self.nodes.nodes.len();
+        let mut open = false;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            card_header(
+                ui,
+                "Nodes",
+                "The local node and enrolled remote machines",
+                |ui| {
+                    if theme::primary_button(ui, "Open Nodes").clicked() {
+                        open = true;
+                    }
+                },
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Local node:")
+                        .size(11.0)
+                        .color(theme::muted()),
+                );
+                ui.label(
+                    RichText::new(&local_name)
+                        .size(11.5)
+                        .strong()
+                        .color(theme::text_strong()),
+                );
+                theme::chip(ui, "Loopback only", theme::accent());
+                let remote = match remote_count {
+                    0 => "No remote nodes".to_string(),
+                    1 => "1 remote node".to_string(),
+                    count => format!("{count} remote nodes"),
+                };
+                theme::chip(ui, &remote, theme::muted());
+            });
+            ui.label(
+                RichText::new(
+                    "Owners and admins can enroll remote machines over HTTPS. The local node stays on 127.0.0.1 and cannot be removed.",
+                )
+                .size(10.5)
+                .color(theme::muted()),
+            );
+        });
+        if open {
+            self.open_nodes();
+        }
+    }
+
+    pub fn nodes_dialog(&mut self, ctx: &egui::Context) {
+        if !self.nodes_ui.open {
+            return;
+        }
+        if self.current_user().is_none() {
+            self.nodes_ui.open = false;
+            return;
+        }
+        let can_manage = self.can_manage_nodes();
+        let local_name = self.node_identity.name.clone();
+        let local_id = self.node_identity.id.clone();
+        let records = self.nodes.nodes.clone();
+        let issued = self.nodes_ui.issued_join_token.clone();
+
+        let mut open = self.nodes_ui.open;
+        let mut close_clicked = false;
+        let mut error = self.nodes_ui.error.take();
+        let mut notice = self.nodes_ui.notice.take();
+        let mut new_name = self.nodes_ui.new_name.clone();
+        let mut new_address = self.nodes_ui.new_address.clone();
+        let mut new_fingerprint = self.nodes_ui.new_fingerprint.clone();
+        let mut join_token = self.nodes_ui.join_token.clone();
+        let mut action: Option<NodesAction> = None;
+
+        egui::Window::new("Nodes")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(760.0)
+            .show(ctx, |ui| {
+                ui.set_width(730.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Machines").size(14.0).strong());
+                    let count = match records.len() {
+                        0 => "No remote nodes".to_string(),
+                        1 => "1 remote node".to_string(),
+                        count => format!("{count} remote nodes"),
+                    };
+                    theme::chip(ui, &count, theme::muted());
+                });
+                ui.label(
+                    RichText::new(
+                        "The local node stays on this computer over 127.0.0.1. Remote nodes use HTTPS with a pinned certificate fingerprint. Every enrollment or remote action needs an owner or admin account.",
+                    )
+                    .size(10.5)
+                    .color(theme::muted()),
+                );
+                if !can_manage {
+                    ui.label(
+                        RichText::new("Only an owner or admin can manage nodes.")
+                            .size(11.0)
+                            .color(theme::red()),
+                    );
+                }
+                if let Some(error) = &error {
+                    ui.label(RichText::new(error).size(11.0).color(theme::red()));
+                }
+                if let Some(notice) = &notice {
+                    ui.label(RichText::new(notice).size(11.0).color(theme::accent()));
+                }
+                ui.add_space(6.0);
+
+                theme::scroll_area(
+                    ui,
+                    egui::ScrollArea::vertical()
+                        .max_height(400.0)
+                        .auto_shrink([false, true]),
+                    |ui| {
+                        egui::Frame::new()
+                            .fill(theme::card_color())
+                            .corner_radius(egui::CornerRadius::ZERO)
+                            .inner_margin(10)
+                            .show(ui, |ui| {
+                                ui.set_width(700.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&local_name)
+                                            .size(13.0)
+                                            .strong()
+                                            .color(theme::text_strong()),
+                                    );
+                                    theme::chip(ui, "Local", theme::accent());
+                                    theme::chip(ui, "Online", theme::accent());
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new("Cannot be removed")
+                                                    .size(10.5)
+                                                    .color(theme::muted()),
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.label(
+                                    RichText::new(format!(
+                                        "This computer - loopback 127.0.0.1 only (id {})",
+                                        short_hash(&local_id)
+                                    ))
+                                    .size(10.5)
+                                    .color(theme::muted()),
+                                );
+                            });
+
+                        if records.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("No remote nodes are enrolled yet.")
+                                    .size(12.0)
+                                    .color(theme::muted()),
+                            );
+                        }
+                        for record in &records {
+                            ui.add_space(6.0);
+                            egui::Frame::new()
+                                .fill(theme::card_color())
+                                .corner_radius(egui::CornerRadius::ZERO)
+                                .inner_margin(10)
+                                .show(ui, |ui| {
+                                    ui.set_width(700.0);
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(&record.name)
+                                                        .size(13.0)
+                                                        .strong()
+                                                        .color(theme::text_strong()),
+                                                );
+                                                theme::chip(
+                                                    ui,
+                                                    record.status.label(),
+                                                    role_color(record.status),
+                                                );
+                                                if record.protocol_version != 0
+                                                    && record.protocol_version
+                                                        != node::PROTOCOL_VERSION
+                                                {
+                                                    theme::chip(
+                                                        ui,
+                                                        &format!(
+                                                            "Protocol v{}",
+                                                            record.protocol_version
+                                                        ),
+                                                        theme::red(),
+                                                    );
+                                                }
+                                            });
+                                            ui.label(
+                                                RichText::new(&record.address)
+                                                    .size(10.5)
+                                                    .color(theme::muted()),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Agent {} | {} | id {}",
+                                                    if record.agent_version.trim().is_empty() {
+                                                        "unknown"
+                                                    } else {
+                                                        &record.agent_version
+                                                    },
+                                                    last_seen_label(record.last_seen),
+                                                    short_hash(&record.id)
+                                                ))
+                                                .size(10.5)
+                                                .color(theme::muted()),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Fingerprint {} | token hash {}",
+                                                    short_hash(&record.certificate_fingerprint),
+                                                    short_hash(&record.token_hash)
+                                                ))
+                                                .size(10.0)
+                                                .color(theme::muted()),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.add_enabled_ui(can_manage, |ui| {
+                                                    if theme::ghost_button(ui, "Remove").clicked() {
+                                                        action = Some(NodesAction::Remove(
+                                                            record.id.clone(),
+                                                        ));
+                                                    }
+                                                    ui.add_enabled_ui(
+                                                        !record.is_disabled(),
+                                                        |ui| {
+                                                            if theme::ghost_button(ui, "Disable")
+                                                                .clicked()
+                                                            {
+                                                                action = Some(NodesAction::Disable(
+                                                                    record.id.clone(),
+                                                                ));
+                                                            }
+                                                            if theme::ghost_button(ui, "Test")
+                                                                .clicked()
+                                                            {
+                                                                action = Some(NodesAction::Test(
+                                                                    record.id.clone(),
+                                                                ));
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            },
+                                        );
+                                    });
+                                });
+                        }
+
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Add remote node").size(13.0).strong());
+                        ui.label(
+                            RichText::new(
+                                "Create a one-time join token here. Configure the same token on the node, then enter the node's HTTPS address and certificate fingerprint. Plain HTTP is refused for a remote address.",
+                            )
+                            .size(10.5)
+                            .color(theme::muted()),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.add_enabled_ui(can_manage, |ui| {
+                                if theme::primary_button(ui, "Create join token").clicked() {
+                                    action = Some(NodesAction::CreateToken);
+                                }
+                            });
+                            if let Some(issued) = &issued {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Expires {}",
+                                        last_seen_label(issued.expires_at)
+                                    ))
+                                    .size(10.5)
+                                    .color(theme::muted()),
+                                );
+                            }
+                        });
+                        if let Some(issued) = &issued {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("Join token (shown once):")
+                                        .size(10.5)
+                                        .color(theme::muted()),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&issued.token).monospace().size(10.5),
+                                    )
+                                    .selectable(true),
+                                );
+                            });
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            labelled_field(ui, "Node name", &mut new_name, 180.0);
+                            labelled_field(ui, "HTTPS address", &mut new_address, 220.0);
+                        });
+                        ui.horizontal(|ui| {
+                            labelled_field(
+                                ui,
+                                "Certificate fingerprint",
+                                &mut new_fingerprint,
+                                280.0,
+                            );
+                            labelled_field(ui, "Join token", &mut join_token, 220.0);
+                        });
+                        ui.label(
+                            RichText::new(
+                                "The certificate fingerprint is the SHA-256 hash of the node's TLS certificate. The node address defaults to port 443 without one.",
+                            )
+                            .size(10.0)
+                            .color(theme::muted()),
+                        );
+                        ui.add_space(4.0);
+                        let can_add = can_manage
+                            && !new_name.trim().is_empty()
+                            && !new_address.trim().is_empty()
+                            && !new_fingerprint.trim().is_empty()
+                            && !join_token.trim().is_empty();
+                        ui.add_enabled_ui(can_add, |ui| {
+                            if theme::primary_button(ui, "Add node").clicked() {
+                                action = Some(NodesAction::Add);
+                            }
+                        });
+                    },
+                );
+                ui.add_space(6.0);
+                if theme::ghost_button(ui, "Close").clicked() {
+                    close_clicked = true;
+                }
+            });
+
+        if close_clicked {
+            open = false;
+        }
+        self.nodes_ui.open = open;
+        self.nodes_ui.error = error.take();
+        self.nodes_ui.notice = notice.take();
+        self.nodes_ui.new_name = new_name;
+        self.nodes_ui.new_address = new_address;
+        self.nodes_ui.new_fingerprint = new_fingerprint;
+        self.nodes_ui.join_token = join_token;
+        if let Some(action) = action {
+            self.apply_nodes_action(action);
+        }
+    }
+}
+
+/// Keeps the node storage types close to the UI for tests and callers that
+/// only import `crate::ui::nodes`.
+#[allow(dead_code)]
+fn _node_types(_: &NodeRegistry, _: &JoinTokens) {}
