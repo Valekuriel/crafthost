@@ -14,7 +14,7 @@ use serde::Deserialize;
 use crate::app::Async;
 
 /// The production feedback route, on the same site the updater uses.
-pub const FEEDBACK_URL: &str = "https://crafthost-ra09ml.freebuff.site/api/feedback";
+pub const FEEDBACK_URL: &str = "https://crafthost.freebuff.site/api/feedback";
 /// The site's real message limits. They are enforced in the form so the user
 /// sees the problem before a round trip.
 pub const MIN_MESSAGE_CHARS: usize = 10;
@@ -332,7 +332,7 @@ mod tests {
     fn the_origin_is_taken_from_the_real_endpoint() {
         assert_eq!(
             origin_of(FEEDBACK_URL).unwrap(),
-            "https://crafthost-ra09ml.freebuff.site"
+            "https://crafthost.freebuff.site"
         );
         assert_eq!(
             origin_of("http://127.0.0.1:1234/api/feedback").unwrap(),

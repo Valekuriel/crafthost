@@ -14,10 +14,9 @@ pub struct ReleaseNote {
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     version: env!("CARGO_PKG_VERSION"),
     items: &[
-        "A server created or removed with the CLI now appears in an open desktop window within a second, without a restart. The desktop watches the shared config file and shows both directions.",
-        "The terminal UI now moves with the arrow keys in GNOME Terminal, xterm, tmux and SSH. Both the `ESC [ A` and `ESC O A` cursor sequences are accepted. Enter opens the selected server, q quits and Esc goes back.",
-        "The desktop's New server form now picks a free default name and folder, so Create works after the first server exists instead of refusing a duplicate. A failed creation shows a plain message and writes the reason to `crafthost.log` at INFO level.",
-        "This is a normal update, not a mandatory one.",
+        "This is a mandatory update. It moves Crafthost to the new site address https://crafthost.freebuff.site.",
+        "The update feed, the anonymous heartbeat and the feedback form now use the new site address.",
+        "The old site address redirects to the new site, so this update is downloaded from the new release feed.",
     ],
 }];
 
@@ -54,14 +53,12 @@ mod tests {
         let note = notes_for(VERSION).expect("notes for the running version");
         let all = note.items.join("\n");
         for expected in [
-            "appears in an open desktop window",
-            "without a restart",
-            "GNOME Terminal",
-            "ESC O A",
-            "Enter opens the selected server",
-            "free default name and folder",
-            "crafthost.log",
-            "not a mandatory",
+            "mandatory update",
+            "https://crafthost.freebuff.site",
+            "update feed",
+            "heartbeat",
+            "feedback form",
+            "redirects to the new site",
         ] {
             assert!(all.contains(expected), "the notes must name {expected:?}");
         }

@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::{minecraft, model};
 
 /// Production endpoint. The site chat owns this file and the build it names.
-pub const MANIFEST_URL: &str = "https://crafthost-ra09ml.freebuff.site/updates.json";
+pub const MANIFEST_URL: &str = "https://crafthost.freebuff.site/updates.json";
 pub use crate::version::VERSION as CURRENT_VERSION;
 /// An update is a desktop executable, not a Java runtime or a server archive.
 /// This cap keeps a malicious or broken manifest from filling the disk.
@@ -40,7 +40,7 @@ const UPDATED_FLAG: &str = "--crafthost-updated";
 /// ```json
 /// {
 ///   "version": "9.9.9",
-///   "download_url": "https://crafthost-ra09ml.freebuff.site/downloads/Crafthost-9.9.9-windows-x64.exe",
+///   "download_url": "https://crafthost.freebuff.site/downloads/Crafthost-9.9.9-windows-x64.exe",
 ///   "sha256": "64 lowercase or uppercase hex characters",
 ///   "size": 12345678,
 ///   "notes": "optional release notes",
@@ -1482,7 +1482,7 @@ mod tests {
         let bytes = b"update";
         let mut good = manifest(
             "9.9.9",
-            "https://crafthost-ra09ml.freebuff.site/downloads/Crafthost-9.9.9.exe".into(),
+            "https://crafthost.freebuff.site/downloads/Crafthost-9.9.9.exe".into(),
             bytes,
         );
         assert!(validate_manifest(&good).is_ok());

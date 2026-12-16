@@ -18544,7 +18544,7 @@ fn manual_update_check_finds_the_site_manifest_and_remembers_a_skip() {
     let mut app = make_app(&ctx, vec![server_config("update-check", "Updater", &dir)]);
     let manifest_bytes = br#"{
         "version": "9.9.9",
-        "download_url": "https://crafthost-ra09ml.freebuff.site/downloads/Crafthost-9.9.9.exe",
+        "download_url": "https://crafthost.freebuff.site/downloads/Crafthost-9.9.9.exe",
         "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "size": 1234,
         "notes": "A newer test release."
@@ -18814,7 +18814,7 @@ fn update_install_is_refused_while_a_runtime_job_is_mid_flight() {
     fs::write(&ready, bytes).unwrap();
     let manifest = update_test_manifest(
         "9.9.9",
-        "https://crafthost-ra09ml.freebuff.site/downloads/Crafthost-9.9.9.exe",
+        "https://crafthost.freebuff.site/downloads/Crafthost-9.9.9.exe",
         bytes,
     );
     app.update.found = Some(manifest.clone());
@@ -19120,7 +19120,7 @@ fn crafthost_settings_snapshot_shows_current_and_available_versions() {
     app.update.checked = true;
     app.update.found = Some(update_test_manifest(
         "9.9.9",
-        "https://crafthost-ra09ml.freebuff.site/downloads/Crafthost-9.9.9.exe",
+        "https://crafthost.freebuff.site/downloads/Crafthost-9.9.9.exe",
         b"staged update",
     ));
     app.tab = Tab::Settings;
@@ -19526,7 +19526,7 @@ fn crafthost_settings_is_available_without_creating_a_server() {
     app.update.checked = true;
     app.update.found = Some(update_test_manifest(
         "9.9.9",
-        "https://crafthost-ra09ml.freebuff.site/downloads/Crafthost-9.9.9.exe",
+        "https://crafthost.freebuff.site/downloads/Crafthost-9.9.9.exe",
         b"staged update",
     ));
     let mut harness = harness(app);
@@ -20953,7 +20953,7 @@ fn server_settings_do_not_show_app_update_controls() {
     app.update.checked = true;
     app.update.found = Some(update_test_manifest(
         "9.9.9",
-        "https://crafthost-ra09ml.freebuff.site/downloads/Crafthost-9.9.9.exe",
+        "https://crafthost.freebuff.site/downloads/Crafthost-9.9.9.exe",
         b"staged update",
     ));
     app.tab = Tab::Settings;

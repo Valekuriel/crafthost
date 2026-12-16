@@ -205,7 +205,7 @@ server selected. The same card is used on Windows, AppImage, .deb and .rpm
 installs. It shows the new version, download progress and a plain error message.
 
 The check uses the Crafthost site's release manifest at
-`https://crafthost-ra09ml.freebuff.site/updates.json` with a short timeout and a
+`https://crafthost.freebuff.site/updates.json` with a short timeout and a
 16 KiB response cap. The live endpoint serves the published release, and the
 checks below prove the client path against a loopback server. A missing endpoint, offline network or malformed response
 only shows an informational message; it never blocks the app or prevents a
@@ -216,23 +216,23 @@ The manifest is exactly:
 ```json
 {
   "version": "9.9.9",
-  "download_url": "https://crafthost-ra09ml.freebuff.site/downloads/crafthost-9.9.9-windows-x64.exe",
+  "download_url": "https://crafthost.freebuff.site/downloads/crafthost-9.9.9-windows-x64.exe",
   "sha256": "64 hexadecimal characters",
   "size": 12345678,
   "notes": "optional release notes",
   "linux": {
     "appimage": {
-      "download_url": "https://crafthost-ra09ml.freebuff.site/downloads/Crafthost-9.9.9-x86_64.AppImage",
+      "download_url": "https://crafthost.freebuff.site/downloads/Crafthost-9.9.9-x86_64.AppImage",
       "sha256": "64 hexadecimal characters",
       "size": 12345678
     },
     "deb": {
-      "download_url": "https://crafthost-ra09ml.freebuff.site/downloads/crafthost_9.9.9_amd64.deb",
+      "download_url": "https://crafthost.freebuff.site/downloads/crafthost_9.9.9_amd64.deb",
       "sha256": "64 hexadecimal characters",
       "size": 12345678
     },
     "rpm": {
-      "download_url": "https://crafthost-ra09ml.freebuff.site/downloads/crafthost-9.9.9-1.x86_64.rpm",
+      "download_url": "https://crafthost.freebuff.site/downloads/crafthost-9.9.9-1.x86_64.rpm",
       "sha256": "64 hexadecimal characters",
       "size": 12345678
     }

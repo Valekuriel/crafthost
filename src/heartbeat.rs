@@ -365,7 +365,7 @@ mod tests {
         );
         assert_eq!(
             endpoint_for(crate::update::MANIFEST_URL),
-            "https://crafthost-ra09ml.freebuff.site/api/instances/heartbeat"
+            "https://crafthost.freebuff.site/api/instances/heartbeat"
         );
     }
 
