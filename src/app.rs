@@ -5481,29 +5481,31 @@ impl App {
     /// Sends a Players-tab command to the runtime that owns the folder. Configs
     /// can share a directory, and the one selected in the sidebar may not be
     /// the one running the JVM.
-    pub(crate) fn send_players_command(&mut self, id: &str, command: &str) {
+    pub(crate) fn send_players_command(&mut self, id: &str, command: &str) -> bool {
         if !self.can_control_server(id) {
             self.toast("You have view-only access to this server.", true);
-            return;
+            return false;
         }
         if self.server_is_remote(id) {
             if let Some(reason) = self.server_offline_reason(id) {
                 self.toast(reason, true);
-                return;
+                return false;
             }
             if let Ok(node) = self.node_for_server(id) {
                 let runtime = self.runtime(id);
                 runtime.set_remote(true);
-                let _ = node.send(id, command);
+                let delivered = node.send(id, command);
                 self.refresh_remote_server(id);
+                return delivered;
             }
-            return;
+            return false;
         }
         let runtime_id = self.runtime_id_for_live_server(id);
         if self.runtimes.contains_key(&runtime_id) {
             self.sync_node_runtime(&runtime_id);
-            let _ = self.node.send(&runtime_id, command);
+            return self.node.send(&runtime_id, command);
         }
+        false
     }
 
     /// The runtime whose session data the Players tab must show. A duplicate
@@ -5546,19 +5548,36 @@ impl App {
         match minecraft::whitelist_add_offline(&cfg.dir, name) {
             Ok(added) => {
                 let runtime_id = self.runtime_id_for_live_server(id);
-                if let Some(runtime) = self.runtimes.get_mut(&runtime_id) {
-                    if let Some(names) = minecraft::whitelist_names(&cfg.dir) {
-                        runtime.observe_whitelist(names);
+                // Always reload a running server, even when the file already
+                // had the name: the server's in-memory whitelist can be stale.
+                let reloaded = self.send_players_command(id, "whitelist reload");
+                if reloaded {
+                    if let Some(runtime) = self.runtimes.get_mut(&runtime_id) {
+                        if let Some(names) = minecraft::whitelist_names(&cfg.dir) {
+                            runtime.observe_whitelist(names);
+                        }
+                        runtime.confirm_whitelisted(name);
                     }
                 }
-                if added {
-                    self.send_players_command(id, "whitelist reload");
+                if added && reloaded {
                     self.toast(
                         format!("Added {name} to the whitelist with its offline UUID."),
                         false,
                     );
+                } else if added {
+                    self.toast(
+                        format!("Added {name} to whitelist.json. Restart the server to apply it."),
+                        false,
+                    );
+                } else if reloaded {
+                    self.toast(format!("Reloaded the whitelist for {name}."), false);
                 } else {
-                    self.toast(format!("{name} is already on the whitelist."), false);
+                    self.toast(
+                        format!(
+                            "{name} is already in whitelist.json. Restart the server to apply it."
+                        ),
+                        false,
+                    );
                 }
             }
             Err(error) => self.toast(error, true),
@@ -11964,6 +11983,17 @@ impl App {
         }
         for runtime in self.runtimes.values_mut() {
             runtime.refresh();
+        }
+        let refused_notices: Vec<String> = self
+            .runtimes
+            .values()
+            .filter_map(|runtime| runtime.take_refused_notice())
+            .collect();
+        for name in refused_notices {
+            self.toast(
+                format!("{name} tried to join but is not whitelisted. Open Players to add them."),
+                false,
+            );
         }
         // The heartbeat reports only how many configured servers are in the
         // Running state. Starting, stopping and stopped servers are not counted.

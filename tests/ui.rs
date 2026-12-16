@@ -21171,7 +21171,7 @@ fn refused_whitelist_joins_can_be_opped_and_whitelisted_from_the_players_tab() {
         "op Alex\n"
     );
 
-    harness.get_by_label("Whitelist").click();
+    harness.get_by_label("Add to whitelist").click();
     harness.run_steps(2);
     assert_eq!(
         String::from_utf8(
@@ -21198,6 +21198,50 @@ fn refused_whitelist_joins_can_be_opped_and_whitelisted_from_the_players_tab() {
         fs::read(dir.join("server.properties")).unwrap(),
         properties_before,
         "one-click whitelisting must not edit server.properties"
+    );
+}
+
+#[test]
+fn short_info_refusal_offers_add_to_whitelist_and_sends_the_command() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "short-refusal";
+    let dir = server_dir(id);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Whitelist Server", &dir)]);
+    let shared = app.runtime(id).shared.clone();
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+    }
+    shared.ingest(
+        "[22:19:22 INFO]: Disconnecting CrafthostTest (/127.0.0.1:59071): You are not whitelisted on this server!",
+    );
+    app.tab = Tab::Players;
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    assert!(
+        harness.state().toasts.iter().any(|toast| toast
+            .text
+            .contains("CrafthostTest tried to join but is not whitelisted")),
+        "the refusal must also show a toast outside the Players tab"
+    );
+    harness.get_by_label("Add to whitelist").click();
+    harness.run_steps(2);
+    assert_eq!(
+        String::from_utf8(
+            sent.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+        )
+        .unwrap(),
+        "whitelist add CrafthostTest\n"
     );
 }
 
@@ -21693,7 +21737,7 @@ fn a_rejected_whitelist_add_keeps_the_row_with_the_server_error() {
 
     let mut harness = harness(app);
     harness.run_steps(2);
-    harness.get_by_label("Whitelist").click();
+    harness.get_by_label("Add to whitelist").click();
     harness.run_steps(2);
 
     let shared = harness.state_mut().runtime(id).shared.clone();

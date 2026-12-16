@@ -269,16 +269,14 @@ fn log_time(text: &str) -> Option<String> {
 }
 
 /// Keeps one row per player, with the latest attempt and an honest count.
-/// A player who is on the whitelist cannot be refused for being absent from
-/// it, so a stale refusal line must not create or update a row.
+/// The running server's refusal is live evidence that the name is not on its
+/// whitelist. Even when `whitelist.json` already lists the name (for example
+/// after a reload that did not reach the server), the refusal wins: drop the
+/// stale list entry and show the row so the owner can add the player again.
 fn record_refused_join(inner: &mut Inner, join: RefusedJoin) {
-    if inner
+    inner
         .whitelisted
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(&join.name))
-    {
-        return;
-    }
+        .retain(|name| !name.eq_ignore_ascii_case(&join.name));
     if let Some(existing) = inner
         .refused
         .iter_mut()
@@ -294,6 +292,7 @@ fn record_refused_join(inner: &mut Inner, join: RefusedJoin) {
         existing.error = None;
         return;
     }
+    inner.refused_notice = Some(join.name.clone());
     inner.refused.push(join);
 }
 
@@ -443,6 +442,13 @@ fn settle_whitelist_add(inner: &mut Inner, name: &str) {
     {
         inner.whitelist_add = None;
     }
+    if inner
+        .refused_notice
+        .as_ref()
+        .is_some_and(|notice| notice.eq_ignore_ascii_case(name))
+    {
+        inner.refused_notice = None;
+    }
 }
 
 /// Keeps the refused row and stores the server's own error text.
@@ -486,8 +492,9 @@ fn cancel_pending_whitelist_add(inner: &mut Inner, reason: &str) {
     }
 }
 
-/// The whitelist file is authoritative. Re-read it before recording a refusal
-/// so a player added by hand while the server runs is not shown as refused.
+/// Re-reads the whitelist file before recording a refusal so the visible list
+/// stays current. Refused rows are live server evidence and are not dropped
+/// here; `record_refused_join` removes the refused name from the list instead.
 fn sync_whitelist_file(inner: &mut Inner) {
     let Some(cfg) = inner.started_with.as_ref() else {
         return;
@@ -498,7 +505,6 @@ fn sync_whitelist_file(inner: &mut Inner) {
     };
     if names != inner.whitelisted {
         inner.whitelisted = names;
-        retain_unwhitelisted(inner);
     }
 }
 
@@ -542,6 +548,9 @@ pub struct Inner {
     /// The latest rejected whitelist add, for a one-time toast. The refused
     /// row also keeps its own error when that row exists.
     pub whitelist_error: Option<String>,
+    /// Name of a newly refused join, for a one-time toast. Cleared when the
+    /// UI takes it or the player is added to the whitelist.
+    pub refused_notice: Option<String>,
     /// Whitelist add commands sent through this runtime whose reply has not
     /// been seen. An unnamed reply is only trusted when exactly one is left.
     pub outstanding_whitelist_adds: Vec<(String, Instant)>,
@@ -585,6 +594,7 @@ impl Default for Inner {
             whitelisted: Vec::new(),
             whitelist_add: None,
             whitelist_error: None,
+            refused_notice: None,
             outstanding_whitelist_adds: Vec::new(),
             crashed: false,
             user_stopped: false,
@@ -1848,20 +1858,32 @@ impl Runtime {
     }
 
     /// Seeds the session view of the whitelist from the server's own
-    /// `whitelist.json` (read by the caller) and drops refused rows for names
-    /// that are already on it.
+    /// `whitelist.json` (read by the caller). Refused rows stay because they
+    /// are live server evidence; use `confirm_whitelisted` after a successful
+    /// reload or add reply to move a player out of the refused list.
     pub fn observe_whitelist(&self, names: Vec<String>) {
         let mut g = self.shared.lock();
         let changed = g.whitelisted != names;
         g.whitelisted = names;
-        let refused = g.refused.len();
-        retain_unwhitelisted(&mut g);
-        let changed = changed || g.refused.len() != refused;
         drop(g);
         // Seeding at app startup must not wake an otherwise idle window.
         if changed {
             self.shared.bump();
         }
+    }
+
+    /// Marks one player as confirmed on the running server's whitelist and
+    /// removes its refused row. Used after an offline add reload is delivered.
+    pub fn confirm_whitelisted(&self, name: &str) {
+        let mut g = self.shared.lock();
+        settle_whitelist_add(&mut g, name);
+        drop(g);
+        self.shared.bump();
+    }
+
+    /// Takes the newest refused-join name once, for a one-time toast.
+    pub fn take_refused_notice(&self) -> Option<String> {
+        self.shared.lock().refused_notice.take()
     }
 
     /// Asks the live server to whitelist one player. The command goes through
@@ -1881,14 +1903,18 @@ impl Runtime {
         if g.whitelist_add.is_some() {
             return Err("Wait for the previous whitelist add to finish.".to_string());
         }
-        // Already on the list: no command is needed, only the stale refused
-        // row has to move.
-        if g.whitelisted
+        // Already on the list with no live refusal: no command is needed.
+        // If the server refused this name, the list is stale and the command
+        // must still go out so the running server can accept the player.
+        let has_refused_row = g
+            .refused
             .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(name))
+            .any(|entry| entry.name.eq_ignore_ascii_case(name));
+        if !has_refused_row
+            && g.whitelisted
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
         {
-            g.refused
-                .retain(|entry| !entry.name.eq_ignore_ascii_case(name));
             drop(g);
             self.shared.bump();
             return Ok(());
@@ -2713,7 +2739,7 @@ mod log_tests {
     }
 
     #[test]
-    fn a_refusal_for_an_already_whitelisted_player_is_ignored() {
+    fn a_refusal_wins_over_a_stale_whitelist_entry() {
         let ctx = egui::Context::default();
         let runtime = Runtime::new(&ctx);
         runtime
@@ -2722,10 +2748,26 @@ mod log_tests {
             .whitelisted
             .push("DOTMONKEY".to_string());
         runtime.shared.ingest(VANILLA_REFUSAL);
-        assert!(
-            runtime.shared.lock().refused.is_empty(),
-            "names already on the whitelist must not create refused rows"
+        let g = runtime.shared.lock();
+        assert_eq!(
+            g.refused.len(),
+            1,
+            "the running server's refusal must show even when the list says whitelisted"
         );
+        assert_eq!(g.refused[0].name, "dotMonkey");
+        assert!(
+            g.whitelisted.is_empty(),
+            "the stale whitelist entry must be removed so the two lists agree"
+        );
+    }
+
+    #[test]
+    fn refused_join_reads_the_short_info_prefix_line() {
+        let line = "[22:19:22 INFO]: Disconnecting CrafthostTest (/127.0.0.1:59071): You are not whitelisted on this server!";
+        let join = parse_refused_join(line).expect("short prefix refusal");
+        assert_eq!(join.name, "CrafthostTest");
+        assert_eq!(join.reason, "You are not whitelisted on this server!");
+        assert!(join.uuid.is_none());
     }
 
     #[test]
@@ -2914,7 +2956,7 @@ mod log_tests {
     }
 
     #[test]
-    fn a_refusal_rechecks_the_whitelist_file_before_recording() {
+    fn a_refusal_rechecks_the_whitelist_file_and_still_shows_the_row() {
         let dir =
             std::env::temp_dir().join(format!("crafthost-refusal-file-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2928,11 +2970,30 @@ mod log_tests {
         let runtime = Runtime::new(&ctx);
         runtime.shared.lock().started_with = Some(ServerConfig::new("sync", dir.clone()));
         runtime.shared.ingest(VANILLA_REFUSAL);
-        assert!(
-            runtime.shared.lock().refused.is_empty(),
-            "a player added by hand while the server runs must not appear refused"
+        let g = runtime.shared.lock();
+        assert_eq!(
+            g.refused.len(),
+            1,
+            "a file entry that the running server does not enforce must not hide the refusal"
         );
+        assert!(
+            g.whitelisted.is_empty(),
+            "the stale file entry must not stay beside the refused row"
+        );
+        drop(g);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_player_is_whitelisted_even_if_the_file_already_lists_the_name() {
+        let (runtime, sent) = running_runtime_with_refusal("Alex");
+        runtime.shared.lock().whitelisted.push("Alex".to_string());
+        runtime.request_whitelist_add("Alex").expect("command sent");
+        assert_eq!(
+            String::from_utf8(sent.lock().unwrap().clone()).unwrap(),
+            "whitelist add Alex\n",
+            "a live refusal must still send the add command"
+        );
     }
 
     #[test]

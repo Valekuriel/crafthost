@@ -312,8 +312,8 @@ impl App {
                 });
                 ui.label(
                     RichText::new(
-                        "The server's own whitelist refused these joins. Nothing is whitelisted \
-                         automatically.",
+                        "These players tried to join but are not whitelisted. Nothing is \
+                         whitelisted automatically.",
                     )
                     .size(10.5)
                     .color(theme::muted()),
@@ -365,7 +365,7 @@ impl App {
                                 };
                                 let mut response = ui.add_enabled(
                                     can_whitelist,
-                                    action_button("Whitelist", theme::accent()),
+                                    action_button("Add to whitelist", theme::accent()),
                                 );
                                 if !can_whitelist {
                                     response = response.on_disabled_hover_text(whitelist_hint);
@@ -495,7 +495,9 @@ impl App {
         }
         if let Some(action) = action {
             match action {
-                PlayersAction::Command(command) => self.send_players_command(id, &command),
+                PlayersAction::Command(command) => {
+                    self.send_players_command(id, &command);
+                }
                 PlayersAction::WhitelistAdd(name) => self.whitelist_player(id, &name),
             }
         }
