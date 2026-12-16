@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::audit::{self, AuditEntry};
+use crate::feedback::{self, Category};
 use crate::node::enroll::TlsNodeTransport;
 use crate::node::token::{generate, hash_matches, hash_token};
 use crate::node::{LocalNode, Node, NodeHealth, NodeToken, RemoteNode, TlsIdentity};
@@ -38,6 +39,8 @@ pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_TARGET_BYTES: usize = 4096;
 pub const LOGIN_MAX_FAILURES: u32 = 5;
 pub const LOGIN_WINDOW_SECS: i64 = 300;
+pub const FEEDBACK_MAX_PER_WINDOW: u32 = 5;
+pub const FEEDBACK_WINDOW_SECS: i64 = 3600;
 const MAX_HEADERS: usize = 100;
 const MAX_CONNECTIONS: usize = 64;
 const ACCEPT_PAUSE: Duration = Duration::from_millis(25);
@@ -255,14 +258,67 @@ impl AuthLimiter {
     }
 }
 
+// ---------------------------------------------------------- feedback limiter
+
+#[derive(Clone, Copy, Debug)]
+struct FeedbackWindow {
+    count: u32,
+    started_at: i64,
+}
+
+#[derive(Default)]
+struct FeedbackLimiter {
+    windows: HashMap<String, FeedbackWindow>,
+}
+
+impl FeedbackLimiter {
+    fn take(&mut self, key: &str, now: i64) -> Result<(), u64> {
+        self.cleanup(now);
+        if self
+            .windows
+            .get(key)
+            .is_some_and(|window| now.saturating_sub(window.started_at) >= FEEDBACK_WINDOW_SECS)
+        {
+            self.windows.remove(key);
+        }
+        let window = self
+            .windows
+            .entry(key.to_string())
+            .or_insert(FeedbackWindow {
+                count: 0,
+                started_at: now,
+            });
+        if window.count >= FEEDBACK_MAX_PER_WINDOW {
+            let retry = window
+                .started_at
+                .saturating_add(FEEDBACK_WINDOW_SECS)
+                .saturating_sub(now)
+                .max(1);
+            return Err(retry as u64);
+        }
+        window.count = window.count.saturating_add(1);
+        Ok(())
+    }
+
+    fn cleanup(&mut self, now: i64) {
+        if self.windows.len() < 512 {
+            return;
+        }
+        self.windows
+            .retain(|_, window| now.saturating_sub(window.started_at) < FEEDBACK_WINDOW_SECS);
+    }
+}
+
 // --------------------------------------------------------------- web state
 
 /// Web panel state: the shared panel store, the permission-checked service and
-/// the in-memory sign-in limiter. It holds no desktop UI objects.
+/// the in-memory sign-in and feedback limiters. It holds no desktop UI objects.
 pub struct PanelWeb {
     store: Arc<dyn PanelStore>,
     service: PanelService,
     limiter: Mutex<AuthLimiter>,
+    feedback_limiter: Mutex<FeedbackLimiter>,
+    feedback_endpoint: String,
     session_ttl_secs: i64,
 }
 
@@ -273,8 +329,17 @@ impl PanelWeb {
             store,
             service,
             limiter: Mutex::new(AuthLimiter::default()),
+            feedback_limiter: Mutex::new(FeedbackLimiter::default()),
+            feedback_endpoint: feedback::FEEDBACK_URL.to_string(),
             session_ttl_secs: SESSION_TTL_SECS,
         }
+    }
+
+    /// Points the feedback relay at another site endpoint. Production keeps the
+    /// public Crafthost feedback route; tests use a loopback stub.
+    pub fn with_feedback_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.feedback_endpoint = endpoint.into();
+        self
     }
 
     pub fn store(&self) -> Arc<dyn PanelStore> {
@@ -304,6 +369,13 @@ impl PanelWeb {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clear(key);
+    }
+
+    fn take_feedback_slot(&self, key: &str, now: i64) -> Result<(), u64> {
+        self.feedback_limiter
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take(key, now)
     }
 
     /// Handles one request using the current wall clock.
@@ -408,6 +480,12 @@ impl PanelWeb {
         };
         if method == "POST" && !csrf_matches(&session, request) {
             return Ok(HttpResponse::error(403, "Invalid CSRF token."));
+        }
+        if request.path == "/api/feedback" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            return Ok(self.submit_feedback(&user.id, request, now));
         }
         if request.path == "/api/nodes" {
             if method != "GET" {
@@ -588,6 +666,24 @@ impl PanelWeb {
             _ => HttpResponse::error(404, "Not found."),
         };
         Ok(response)
+    }
+
+    fn submit_feedback(&self, user_id: &str, request: &HttpRequest, now: i64) -> HttpResponse {
+        let draft = match feedback_draft(request) {
+            Ok(draft) => draft,
+            Err(error) => return HttpResponse::error(error.status(), error.message()),
+        };
+        if let Err(retry) = self.take_feedback_slot(user_id, now) {
+            return HttpResponse::error(
+                429,
+                "Too many messages from this account. Try again in an hour.",
+            )
+            .with_header("Retry-After", retry.to_string());
+        }
+        match feedback::submit(&self.feedback_endpoint, &draft) {
+            Ok(_) => HttpResponse::json(201, &json!({ "ok": true })),
+            Err(error) => HttpResponse::error(502, error),
+        }
     }
 
     fn authenticated(
@@ -846,6 +942,68 @@ struct ProvisionBody {
 fn parse_json_body<T: DeserializeOwned>(request: &HttpRequest) -> Result<T, PanelError> {
     serde_json::from_slice(&request.body)
         .map_err(|_| PanelError::BadRequest("The request body is not valid JSON.".to_string()))
+}
+
+/// Validate one panel feedback form before it goes to the site. The rules are
+/// the same as the desktop form and the site's worker: category bug/idea/praise,
+/// integer rating 1-5, and a message of 10-2000 UTF-16 units after trimming.
+/// The panel keeps the message only in memory for this request.
+fn feedback_draft(request: &HttpRequest) -> Result<feedback::Draft, PanelError> {
+    let value: Value = parse_json_body(request)?;
+    let Some(object) = value.as_object() else {
+        return Err(PanelError::BadRequest(
+            "The request body is not valid JSON.".to_string(),
+        ));
+    };
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "category" | "rating" | "message"))
+    {
+        return Err(PanelError::BadRequest(
+            "Unexpected feedback field.".to_string(),
+        ));
+    }
+    let category = match object.get("category").and_then(Value::as_str) {
+        Some("bug") => Category::Bug,
+        Some("idea") => Category::Idea,
+        Some("praise") => Category::Other,
+        _ => {
+            return Err(PanelError::BadRequest(
+                "Choose bug, idea or praise.".to_string(),
+            ))
+        }
+    };
+    let rating = match object.get("rating").and_then(Value::as_u64) {
+        Some(rating) if (1..=5).contains(&rating) => rating as u8,
+        _ => {
+            return Err(PanelError::BadRequest(
+                "Choose a rating from 1 to 5 stars.".to_string(),
+            ))
+        }
+    };
+    let Some(message) = object.get("message").and_then(Value::as_str) else {
+        return Err(PanelError::BadRequest(
+            "Write at least 10 characters.".to_string(),
+        ));
+    };
+    let message = message.trim();
+    let units = message.encode_utf16().count();
+    if units < feedback::MIN_MESSAGE_CHARS {
+        return Err(PanelError::BadRequest(
+            "Write at least 10 characters.".to_string(),
+        ));
+    }
+    if units > feedback::MAX_MESSAGE_CHARS {
+        return Err(PanelError::BadRequest(
+            "Write at most 2000 characters.".to_string(),
+        ));
+    }
+    Ok(feedback::Draft {
+        category,
+        rating,
+        message: message.to_string(),
+        email: String::new(),
+    })
 }
 
 fn user_json(user: &crate::users::UserAccount) -> Value {

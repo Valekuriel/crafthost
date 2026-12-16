@@ -17,6 +17,7 @@
     noticeTimer: null,
     mobileView: 'dashboard',
     nodesLoaded: false,
+    feedbackSending: false,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -126,6 +127,7 @@
 
   function showLogin() {
     stopConsole();
+    closeFeedback(true, false);
     state.csrf = '';
     state.user = null;
     $('app-view').hidden = true;
@@ -465,7 +467,7 @@
     $('mobile-server-bar').hidden = state.mobileView !== 'servers' || state.servers.length === 0;
   }
 
-  for (const button of document.querySelectorAll('.mobile-nav-button')) {
+  for (const button of document.querySelectorAll('.mobile-nav-button[data-view]')) {
     button.addEventListener('click', () => setMobileView(button.dataset.view));
   }
   $('mobile-dashboard-refresh').addEventListener('click', async () => {
@@ -960,6 +962,155 @@
   });
 
   $('refresh-servers').addEventListener('click', loadServers);
+
+  // Feedback
+  function feedbackMessageUnits(text) {
+    // JavaScript string length counts UTF-16 code units, the same count the
+    // site's worker uses after trimming.
+    return text.trim().length;
+  }
+
+  function updateFeedbackCount() {
+    const units = feedbackMessageUnits($('feedback-message').value);
+    $('feedback-count').textContent = `${units} / 2000 characters`;
+  }
+
+  function showFeedbackError(message) {
+    const box = $('feedback-error');
+    box.textContent = message || '';
+    box.hidden = !message;
+  }
+
+  function setFeedbackBusy(busy) {
+    const form = $('feedback-form');
+    form.setAttribute('aria-busy', busy ? 'true' : 'false');
+    for (const control of form.querySelectorAll('input, textarea, button')) {
+      control.disabled = busy;
+    }
+    $('feedback-close').disabled = busy;
+    $('feedback-submit').textContent = busy ? 'Sending…' : 'Send feedback';
+  }
+
+  function resetFeedbackForm() {
+    $('feedback-form').reset();
+    $('feedback-form').hidden = false;
+    $('feedback-success').hidden = true;
+    showFeedbackError('');
+    setFeedbackBusy(false);
+    updateFeedbackCount();
+  }
+
+  function openFeedback() {
+    if (!state.user) return;
+    resetFeedbackForm();
+    $('feedback-modal').hidden = false;
+    document.body.classList.add('modal-open');
+    $('app-view').inert = true;
+    const first = document.querySelector('input[name="feedback-category"]:checked');
+    if (first) first.focus();
+  }
+
+  function closeFeedback(force = false, restoreFocus = true) {
+    if (state.feedbackSending && !force) return;
+    $('feedback-modal').hidden = true;
+    document.body.classList.remove('modal-open');
+    $('app-view').inert = false;
+    resetFeedbackForm();
+    if (restoreFocus && state.user) $('feedback-button').focus();
+  }
+
+  function feedbackFocusable() {
+    return Array.from(document.querySelectorAll('#feedback-modal button, #feedback-modal input, #feedback-modal textarea'))
+      .filter((node) => !node.disabled && node.offsetParent !== null);
+  }
+
+  $('feedback-button').addEventListener('click', openFeedback);
+  $('mobile-feedback').addEventListener('click', openFeedback);
+  $('feedback-close').addEventListener('click', () => closeFeedback());
+  $('feedback-cancel').addEventListener('click', () => closeFeedback());
+  $('feedback-done').addEventListener('click', () => closeFeedback());
+  $('feedback-modal').addEventListener('click', (event) => {
+    if (event.target === $('feedback-modal')) closeFeedback();
+  });
+  $('feedback-form').addEventListener('input', () => {
+    updateFeedbackCount();
+    if (!state.feedbackSending) showFeedbackError('');
+  });
+  $('feedback-form').addEventListener('change', () => {
+    if (!state.feedbackSending) showFeedbackError('');
+  });
+  document.addEventListener('keydown', (event) => {
+    if ($('feedback-modal').hidden) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeFeedback();
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const items = feedbackFocusable();
+    if (!items.length) return;
+    const index = items.indexOf(document.activeElement);
+    if (event.shiftKey && index <= 0) {
+      event.preventDefault();
+      items[items.length - 1].focus();
+    } else if (!event.shiftKey && (index === -1 || index === items.length - 1)) {
+      event.preventDefault();
+      items[0].focus();
+    }
+  });
+
+  $('feedback-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (state.feedbackSending) return;
+    const category = document.querySelector('input[name="feedback-category"]:checked');
+    const rating = document.querySelector('input[name="feedback-rating"]:checked');
+    const message = $('feedback-message').value;
+    const units = feedbackMessageUnits(message);
+    if (!category || !['bug', 'idea', 'praise'].includes(category.value)) {
+      showFeedbackError('Choose bug, idea or praise.');
+      return;
+    }
+    if (!rating) {
+      showFeedbackError('Choose a rating from 1 to 5 stars.');
+      return;
+    }
+    if (units < 10) {
+      showFeedbackError('Write at least 10 characters.');
+      return;
+    }
+    if (units > 2000) {
+      showFeedbackError('Write at most 2000 characters.');
+      return;
+    }
+    showFeedbackError('');
+    state.feedbackSending = true;
+    setFeedbackBusy(true);
+    try {
+      const result = await api('/api/feedback', {
+        method: 'POST',
+        body: {
+          category: category.value,
+          rating: Number(rating.value),
+          message,
+        },
+      });
+      if (!result || result.ok !== true) {
+        throw new Error('The feedback could not be confirmed. Try again.');
+      }
+      $('feedback-message').value = '';
+      updateFeedbackCount();
+      $('feedback-form').hidden = true;
+      $('feedback-success').hidden = false;
+      $('feedback-done').focus();
+    } catch (error) {
+      if (error.status !== 401) {
+        showFeedbackError(error.message || 'Could not send feedback. Try again.');
+      }
+    } finally {
+      state.feedbackSending = false;
+      setFeedbackBusy(false);
+    }
+  });
 
   checkSession();
 })();

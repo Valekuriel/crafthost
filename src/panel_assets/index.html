@@ -38,7 +38,10 @@
       </div>
       <div class="topbar-right">
         <span id="who" class="muted small"></span>
-        <button id="logout-button" class="btn" type="button">Sign out</button>
+        <div class="topbar-actions">
+          <button id="feedback-button" class="btn" type="button">Feedback</button>
+          <button id="logout-button" class="btn" type="button">Sign out</button>
+        </div>
       </div>
     </header>
 
@@ -47,6 +50,7 @@
       <button class="mobile-nav-button" data-view="servers" type="button">Server</button>
       <button class="mobile-nav-button" data-view="nodes" type="button">Nodes</button>
       <button class="mobile-nav-button" data-view="create" type="button">Create</button>
+      <button id="mobile-feedback" class="mobile-nav-button mobile-nav-action" type="button">Feedback</button>
     </nav>
 
     <div class="layout">
@@ -203,6 +207,82 @@
         </section>
       </main>
     </div>
+  </div>
+
+  <div id="feedback-modal" class="modal-backdrop" hidden>
+    <section class="feedback-dialog" role="dialog" aria-modal="true" aria-labelledby="feedback-title" aria-describedby="feedback-lead">
+      <div class="feedback-head">
+        <div>
+          <h2 id="feedback-title">Feedback</h2>
+          <p id="feedback-lead" class="muted small">Send a bug, an idea or praise to the project owner. No account data or system details are added.</p>
+        </div>
+        <button id="feedback-close" class="btn feedback-x" type="button" aria-label="Close feedback">&times;</button>
+      </div>
+      <div id="feedback-success" class="feedback-success" role="status" hidden>
+        <p class="feedback-success-title">Thanks! Your feedback was sent.</p>
+        <p class="muted small">The project owner receives your message. The panel did not keep a local copy.</p>
+        <div class="feedback-actions">
+          <button id="feedback-done" class="btn primary" type="button">Close</button>
+        </div>
+      </div>
+      <form id="feedback-form" class="feedback-form" novalidate>
+        <fieldset class="feedback-field">
+          <legend>Category</legend>
+          <div class="feedback-choices">
+            <label class="feedback-choice">
+              <input type="radio" name="feedback-category" value="bug" checked>
+              <span>Bug</span>
+            </label>
+            <label class="feedback-choice">
+              <input type="radio" name="feedback-category" value="idea">
+              <span>Idea</span>
+            </label>
+            <label class="feedback-choice">
+              <input type="radio" name="feedback-category" value="praise">
+              <span>Praise</span>
+            </label>
+          </div>
+        </fieldset>
+        <fieldset class="feedback-field">
+          <legend>Rating</legend>
+          <div class="feedback-rating">
+            <label class="feedback-rating-option">
+              <input type="radio" name="feedback-rating" value="1" aria-label="1 star">
+              <span aria-hidden="true">&#9733; 1</span>
+            </label>
+            <label class="feedback-rating-option">
+              <input type="radio" name="feedback-rating" value="2" aria-label="2 stars">
+              <span aria-hidden="true">&#9733; 2</span>
+            </label>
+            <label class="feedback-rating-option">
+              <input type="radio" name="feedback-rating" value="3" aria-label="3 stars">
+              <span aria-hidden="true">&#9733; 3</span>
+            </label>
+            <label class="feedback-rating-option">
+              <input type="radio" name="feedback-rating" value="4" aria-label="4 stars">
+              <span aria-hidden="true">&#9733; 4</span>
+            </label>
+            <label class="feedback-rating-option">
+              <input type="radio" name="feedback-rating" value="5" aria-label="5 stars">
+              <span aria-hidden="true">&#9733; 5</span>
+            </label>
+          </div>
+        </fieldset>
+        <div class="feedback-field">
+          <label for="feedback-message">Message</label>
+          <textarea id="feedback-message" name="message" rows="5" maxlength="2000" minlength="10" placeholder="What should we fix, add or keep?" required></textarea>
+          <div class="feedback-meta">
+            <span id="feedback-count" class="muted small">0 / 2000 characters</span>
+            <span class="muted small">At least 10 characters.</span>
+          </div>
+        </div>
+        <p id="feedback-error" class="feedback-error" role="alert" hidden></p>
+        <div class="feedback-actions">
+          <button id="feedback-cancel" class="btn" type="button">Cancel</button>
+          <button id="feedback-submit" class="btn primary" type="submit">Send feedback</button>
+        </div>
+      </form>
+    </section>
   </div>
 </body>
 </html>

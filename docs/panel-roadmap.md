@@ -272,9 +272,10 @@ Implementation notes:
 - `src/panel_web.rs` holds the in-memory-testable HTTP handler, session logic,
   minimal bounded HTTP/1.1 parser and loopback HTTPS listener. Routes: static
   `/`, `/assets/panel.css`, `/assets/panel.js`; API `/api/login`,
-  `/api/session`, `/api/logout`, `/api/servers`, console, start, stop, files
-  (`files` list, `file` read/write), backups (`backups` list/create,
-  `backups/delete`). The desktop `App` is never imported by HTTP handlers.
+  `/api/session`, `/api/logout`, `/api/feedback`, `/api/servers`, console,
+  start, stop, files (`files` list, `file` read/write), backups (`backups`
+  list/create, `backups/delete`). The desktop `App` is never imported by HTTP
+  handlers.
 - Web sessions live in `PanelData.web_sessions`, separate from the desktop
   `session` and `cli_session` fields. A session cookie carries a random
   64-hex token (`OsRng`); only its SHA-256 hash is stored. Cookies are
@@ -288,6 +289,21 @@ Implementation notes:
   sign in from the web panel until the owner sets a password in the desktop
   app or CLI. Responses carry `Cache-Control: no-store`, `nosniff`,
   `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and a strict CSP.
+- Feedback is available to every signed-in account from the top bar and the
+  phone navigation bar. The modal form sends `category` (`bug`, `idea` or
+  `praise`), `rating` (1-5) and `message` (10-2000 UTF-16 units after trimming)
+  as JSON to `POST /api/feedback`. The handler applies the same auth and CSRF
+  checks as every other POST, validates those rules before any network call,
+  and limits each account to 5 messages per hour with `429` and `Retry-After`.
+  It relays one URL-encoded form request to
+  `https://crafthost.freebuff.site/api/feedback` with that site's `Origin` and
+  empty `name`, `email` and `website` fields, then maps a site error to a
+  clear `502` JSON error. The message is kept only in memory for the request:
+  it is not written to `PanelData`, the audit log or browser storage, and no
+  admin feedback list is exposed. The browser only calls the panel because the
+  CSP keeps `connect-src 'self'`. The dialog shows sending, sent thanks and an
+  error state, uses 44 px touch targets on phones and clears the message when
+  sent or closed.
 - Request limits are enforced twice: in `PanelWeb::handle_at` for in-memory
   callers and in `read_http_request` before body allocation (16 KiB headers,
   100 headers, 2 MiB body, 16 KiB login body, 4096-byte target, 1 MiB editor
@@ -303,7 +319,12 @@ Implementation notes:
   unrelated users, path traversal and encoded traversal on file list/read/write,
   request body/header/editor size limits, parser framing limits, backup and
   file round trips, shared audit entries, embedded static bundle and the
-  loopback guard. No test opens a listening socket or a real TLS connection.
+  loopback guard. Feedback tests cover validation of category, rating and
+  message; auth and CSRF; a non-admin sender; success, upstream error and the
+  hourly per-account limit against a loopback site stub; and no local copy of
+  the message. The static bundle test checks the feedback entry and phone
+  layout. No test opens the panel listener or a real TLS connection; only the
+  feedback relay tests bind a loopback stub socket.
 - Deferred: SQLite stays out of Step 7. The versioned JSON `PanelData`
   document remains the store behind `PanelStore`; moving panel records to
   SQLite behind a storage trait, schema migrations and database backup/restore

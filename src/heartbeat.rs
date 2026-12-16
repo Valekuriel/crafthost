@@ -9,10 +9,12 @@
 //! One worker thread owns the schedule and the HTTP call, so a slow or dead
 //! network never touches the UI. Every failure is dropped: no dialog, no log,
 //! no retry before the next interval. The setting stops the worker from making
-//! a request, and `Drop` tells it to exit when the app closes.
+//! a request, and `Drop` tells it to exit and sends one fail-safe stopped
+//! heartbeat so the live counter drops without waiting for the two-minute
+//! window.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,6 +35,7 @@ const INSTALL_ID_FILE: &str = "install-id";
 const FIRST_DELAY: Duration = Duration::from_secs(3);
 const INTERVAL: Duration = Duration::from_secs(60);
 const TICK: Duration = Duration::from_millis(200);
+const GOODBYE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Owns the on/off flag shared with the worker. `idle` is used by the CLI, the
 /// terminal UI and headless tests; only the desktop constructor starts a
@@ -40,6 +43,9 @@ const TICK: Duration = Duration::from_millis(200);
 pub struct Heartbeat {
     enabled: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
+    endpoint: String,
+    data_dir: PathBuf,
+    goodbye_started: Arc<AtomicBool>,
 }
 
 impl Heartbeat {
@@ -49,6 +55,9 @@ impl Heartbeat {
         Self {
             enabled: Arc::new(AtomicBool::new(false)),
             running: Arc::new(AtomicBool::new(false)),
+            endpoint: String::new(),
+            data_dir: PathBuf::new(),
+            goodbye_started: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -73,10 +82,26 @@ impl Heartbeat {
         let worker_running = running.clone();
         let endpoint = endpoint_for(manifest_url);
         let dir = data_dir.to_path_buf();
+        let worker_endpoint = endpoint.clone();
+        let worker_dir = dir.clone();
         let _ = std::thread::Builder::new()
             .name("crafthost-heartbeat".to_string())
-            .spawn(move || run(&endpoint, &dir, first, &worker_enabled, &worker_running));
-        Self { enabled, running }
+            .spawn(move || {
+                run(
+                    &worker_endpoint,
+                    &worker_dir,
+                    first,
+                    &worker_enabled,
+                    &worker_running,
+                )
+            });
+        Self {
+            enabled,
+            running,
+            endpoint,
+            data_dir: dir,
+            goodbye_started: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// Takes effect on the next worker tick. When this is false the worker
@@ -84,10 +109,35 @@ impl Heartbeat {
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::SeqCst);
     }
+
+    /// Sends one stopped heartbeat on a detached thread. This never waits for
+    /// the network, logs nothing, ignores a spawn failure and runs at most once.
+    /// The setting still wins: with sharing off no request is made. Called when
+    /// a clean window close is allowed and again from `Drop` as a backstop.
+    pub fn goodbye(&self) {
+        if !self.enabled.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.goodbye_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let endpoint = self.endpoint.clone();
+        let data_dir = self.data_dir.clone();
+        let _ = std::thread::Builder::new()
+            .name("crafthost-heartbeat-goodbye".to_string())
+            .spawn(move || {
+                let Ok(id) = install_id_in(&data_dir) else {
+                    return;
+                };
+                let body = stopped_body_json(&id, version::VERSION, os_name());
+                post(&endpoint, &body, GOODBYE_TIMEOUT);
+            });
+    }
 }
 
 impl Drop for Heartbeat {
     fn drop(&mut self) {
+        self.goodbye();
         self.running.store(false, Ordering::SeqCst);
     }
 }
@@ -188,6 +238,27 @@ struct Body<'a> {
 /// field can be added by hand to a format string.
 fn body_json(id: &str, version: &str, os: &str) -> String {
     serde_json::to_string(&Body { id, version, os }).unwrap_or_default()
+}
+
+#[derive(Serialize)]
+struct StoppedBody<'a> {
+    id: &'a str,
+    version: &'a str,
+    os: &'a str,
+    stopped: bool,
+}
+
+/// The goodbye adds one boolean to the same heartbeat body. An older worker
+/// ignores it and treats the message as a normal heartbeat; a worker that knows
+/// the flag removes this install from the live count immediately.
+fn stopped_body_json(id: &str, version: &str, os: &str) -> String {
+    serde_json::to_string(&StoppedBody {
+        id,
+        version,
+        os,
+        stopped: true,
+    })
+    .unwrap_or_default()
 }
 
 /// Fire and forget. A timeout, a 404, a 500 and a closed port all land here
@@ -577,6 +648,221 @@ mod tests {
             &body_json("id", "0.3.5", "windows"),
             Duration::from_millis(200),
         );
+    }
+
+    fn read_request(stream: &mut std::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+        loop {
+            let read = stream.read(&mut buffer).unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+            let Some(head_end) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
+                continue;
+            };
+            let header = String::from_utf8_lossy(&request[..head_end + 4]).to_string();
+            let length = header
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            if request.len() >= head_end + 4 + length {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&request).to_string()
+    }
+
+    fn wait_for_install_id(dir: &Path) -> String {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(text) = fs::read_to_string(dir.join(INSTALL_ID_FILE)) {
+                let id = text.trim().to_string();
+                if is_uuid_v4(&id) {
+                    return id;
+                }
+            }
+            assert!(Instant::now() < deadline, "the install id was not created");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn the_goodbye_body_keeps_the_heartbeat_fields_and_adds_stopped_true() {
+        let text = stopped_body_json("7f1c2a44-0000-4000-8000-000000000000", "0.3.9", "windows");
+        assert_eq!(
+            text,
+            r#"{"id":"7f1c2a44-0000-4000-8000-000000000000","version":"0.3.9","os":"windows","stopped":true}"#
+        );
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let object = value.as_object().unwrap();
+        assert_eq!(object.len(), 4);
+        assert_eq!(object["id"], "7f1c2a44-0000-4000-8000-000000000000");
+        assert_eq!(object["version"], "0.3.9");
+        assert_eq!(object["os"], "windows");
+        assert_eq!(object["stopped"], true);
+        // An old worker ignores the extra field and sees a normal heartbeat;
+        // a worker that knows stopped=true removes this install immediately.
+    }
+
+    #[test]
+    fn clean_exit_sends_stopped_heartbeat_for_the_same_install_id_without_waiting() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(pair) => break pair,
+                    Err(error) if Instant::now() < deadline => {
+                        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(error) => panic!("no goodbye arrived: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let request = read_request(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            request
+        });
+        let dir = temp_dir("goodbye");
+        let worker = Heartbeat::start_with(
+            &format!("http://127.0.0.1:{port}/updates.json"),
+            &dir,
+            true,
+            Duration::from_secs(3600),
+        );
+        let id = wait_for_install_id(&dir);
+        let started = Instant::now();
+        drop(worker);
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "drop waited for the goodbye"
+        );
+        let request = server.join().unwrap();
+        assert!(
+            request.starts_with("POST /api/instances/heartbeat HTTP/1.1"),
+            "{request}"
+        );
+        let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+        let value: serde_json::Value = serde_json::from_str(body.trim()).unwrap();
+        let object = value.as_object().unwrap();
+        assert_eq!(object.len(), 4);
+        assert_eq!(value["id"], id.as_str());
+        assert_eq!(value["version"], version::VERSION);
+        assert_eq!(value["os"], os_name());
+        assert_eq!(value["stopped"], true);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_slow_goodbye_never_blocks_drop_or_waits_for_the_reply() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request(&mut stream);
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = stream.write_all(
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+        let dir = temp_dir("slow-goodbye");
+        let worker = Heartbeat::start_with(
+            &format!("http://127.0.0.1:{port}/updates.json"),
+            &dir,
+            true,
+            Duration::from_secs(3600),
+        );
+        wait_for_install_id(&dir);
+        let started = Instant::now();
+        drop(worker);
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "a slow goodbye delayed exit"
+        );
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_goodbye_is_swallowed_and_the_off_switch_sends_nothing() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let dir = temp_dir("failed-goodbye");
+        let worker = Heartbeat::start_with(
+            &format!("http://127.0.0.1:{port}/updates.json"),
+            &dir,
+            true,
+            Duration::from_secs(3600),
+        );
+        wait_for_install_id(&dir);
+        let started = Instant::now();
+        drop(worker);
+        assert!(started.elapsed() < Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = fs::remove_dir_all(dir);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = temp_dir("off-goodbye");
+        let worker = Heartbeat::start_with(
+            &format!("http://127.0.0.1:{port}/updates.json"),
+            &dir,
+            false,
+            Duration::from_secs(3600),
+        );
+        wait_for_install_id(&dir);
+        drop(worker);
+        std::thread::sleep(Duration::from_millis(150));
+        match listener.accept() {
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock),
+            Ok(_) => panic!("sharing is off but a goodbye was sent"),
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn goodbye_is_sent_at_most_once() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            std::thread::sleep(Duration::from_millis(250));
+            listener.set_nonblocking(true).unwrap();
+            match listener.accept() {
+                Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock),
+                Ok(_) => panic!("a second goodbye was sent"),
+            }
+        });
+        let dir = temp_dir("once-goodbye");
+        let worker = Heartbeat::start_with(
+            &format!("http://127.0.0.1:{port}/updates.json"),
+            &dir,
+            true,
+            Duration::from_secs(3600),
+        );
+        wait_for_install_id(&dir);
+        worker.goodbye();
+        worker.goodbye();
+        drop(worker);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

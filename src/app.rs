@@ -13076,6 +13076,8 @@ pub fn sanitize(name: &str) -> String {
 
 impl Drop for App {
     fn drop(&mut self) {
+        // Backstop for every clean exit path: fail-safe and never waits.
+        self.heartbeat.goodbye();
         // A test client and an in-flight download must never outlive the app.
         self.join.job.request_cancel();
         if let Some(mut client) = self.join.client.take() {
@@ -13138,6 +13140,11 @@ impl App {
         }
 
         let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested && !self.update.pending_on_exit && self.can_close() {
+            // The window is really closing. Start the stopped heartbeat now,
+            // while the window is still tearing down; it never waits here.
+            self.heartbeat.goodbye();
+        }
         if close_requested && !self.update.pending_on_exit && !self.can_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             let create_running = self.jobs.iter().any(|job| {

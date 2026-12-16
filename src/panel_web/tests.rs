@@ -1,8 +1,9 @@
 use super::*;
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::thread::JoinHandle;
 
 use base64::Engine as _;
 
@@ -316,6 +317,14 @@ fn test_data(server_dir: &Path) -> PanelData {
 }
 
 fn fixture(name: &str) -> Fixture {
+    fixture_at(name, None)
+}
+
+fn fixture_with_feedback(name: &str, endpoint: &str) -> Fixture {
+    fixture_at(name, Some(endpoint))
+}
+
+fn fixture_at(name: &str, feedback_endpoint: Option<&str>) -> Fixture {
     let root = Scratch::new(name);
     let server_dir = root.path().join("server");
     fs::create_dir_all(server_dir.join("world")).unwrap();
@@ -335,10 +344,11 @@ fn fixture(name: &str) -> Fixture {
     let data = test_data(&server_dir);
     let store = Arc::new(MemoryPanelStore::new(data));
     let node = Arc::new(FakeNode::new());
-    let web = Arc::new(PanelWeb::new(
-        store.clone(),
-        Arc::new(LocalNodes::new(node.clone())),
-    ));
+    let mut web = PanelWeb::new(store.clone(), Arc::new(LocalNodes::new(node.clone())));
+    if let Some(endpoint) = feedback_endpoint {
+        web = web.with_feedback_endpoint(endpoint);
+    }
+    let web = Arc::new(web);
     Fixture {
         root,
         web,
@@ -346,6 +356,98 @@ fn fixture(name: &str) -> Fixture {
         node,
         server_dir,
     }
+}
+
+struct FeedbackStub {
+    endpoint: String,
+    origin: String,
+    requests: Arc<Mutex<Vec<String>>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl FeedbackStub {
+    fn replies(replies: Vec<(u16, &'static str)>) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+        let handle = std::thread::spawn(move || {
+            for (status, body) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let read = stream.read(&mut buffer).unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    let Some(head_end) =
+                        request.windows(4).position(|window| window == b"\r\n\r\n")
+                    else {
+                        continue;
+                    };
+                    let header = String::from_utf8_lossy(&request[..head_end + 4]);
+                    let length = header
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= head_end + 4 + length {
+                        break;
+                    }
+                }
+                captured
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(String::from_utf8_lossy(&request).to_string());
+                let response = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        Self {
+            endpoint: format!("http://127.0.0.1:{port}/api/feedback"),
+            origin: format!("http://127.0.0.1:{port}"),
+            requests,
+            handle: Some(handle),
+        }
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        if let Some(handle) = self.handle.take() {
+            handle.join().unwrap();
+        }
+        self.requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+}
+
+fn stub_header(request: &str, name: &str) -> Option<String> {
+    let head = request.split("\r\n\r\n").next().unwrap_or_default();
+    head.lines().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.eq_ignore_ascii_case(name) {
+            Some(value.trim().to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn stub_body(request: &str) -> &str {
+    request.split("\r\n\r\n").nth(1).unwrap_or_default()
 }
 
 struct Session {
@@ -460,6 +562,19 @@ fn static_bundle_has_phone_navigation_and_no_overflow_rules() {
         "id=\"mobile-new-server\"",
         "+ New server",
         "class=\"library-cards\"",
+        "id=\"feedback-button\"",
+        "id=\"mobile-feedback\"",
+        "id=\"feedback-modal\"",
+        "id=\"feedback-form\"",
+        "id=\"feedback-success\"",
+        "name=\"feedback-category\"",
+        "value=\"bug\"",
+        "value=\"idea\"",
+        "value=\"praise\"",
+        "name=\"feedback-rating\"",
+        "value=\"5\"",
+        "id=\"feedback-message\"",
+        "Thanks! Your feedback was sent.",
     ] {
         assert!(html.contains(marker), "HTML missing {marker}");
     }
@@ -469,6 +584,12 @@ fn static_bundle_has_phone_navigation_and_no_overflow_rules() {
         .body_text();
     for marker in [
         "@media (max-width: 820px)",
+        ".feedback-dialog",
+        ".feedback-choice",
+        ".feedback-rating-option",
+        ".feedback-error",
+        ".feedback-success",
+        "body.modal-open",
         "grid-template-columns: minmax(260px, 34%) 1fr",
         "grid-auto-columns: minmax(0, 1fr)",
         "min-height: 44px",
@@ -495,6 +616,10 @@ fn static_bundle_has_phone_navigation_and_no_overflow_rules() {
     for marker in [
         "setMobileView",
         "renderMobileDashboard",
+        "feedback-button",
+        "mobile-feedback",
+        "feedback-modal",
+        "/api/feedback",
         "mobile-nav-button",
         "mobile-server-select",
         "dataset.mobileView",
@@ -517,6 +642,366 @@ fn static_bundle_has_phone_navigation_and_no_overflow_rules() {
     ] {
         assert!(js.contains(marker), "JS missing {marker}");
     }
+}
+
+#[test]
+fn panel_feedback_form_is_in_static_bundle_with_phone_entry_and_no_direct_site_call() {
+    let fx = fixture("feedback-assets");
+    let html = fx.web.handle(&HttpRequest::new("GET", "/")).body_text();
+    for marker in [
+        "id=\"feedback-button\"",
+        "id=\"mobile-feedback\"",
+        "id=\"feedback-modal\"",
+        "role=\"dialog\"",
+        "aria-modal=\"true\"",
+        "id=\"feedback-form\"",
+        "id=\"feedback-success\"",
+        "id=\"feedback-error\"",
+        "value=\"bug\"",
+        "value=\"idea\"",
+        "value=\"praise\"",
+        "name=\"feedback-rating\"",
+        "value=\"5\"",
+        "id=\"feedback-message\"",
+        "maxlength=\"2000\"",
+        "At least 10 characters.",
+        "Thanks! Your feedback was sent.",
+    ] {
+        assert!(html.contains(marker), "HTML missing {marker}");
+    }
+    let css = fx
+        .web
+        .handle(&HttpRequest::new("GET", "/assets/panel.css"))
+        .body_text();
+    for marker in [
+        ".modal-backdrop",
+        ".feedback-dialog",
+        ".feedback-choice",
+        ".feedback-rating-option",
+        ".feedback-error",
+        ".feedback-success",
+        "body.modal-open",
+        "min-height: 44px",
+        ".feedback-actions .btn { flex: 1 1 auto; }",
+    ] {
+        assert!(css.contains(marker), "CSS missing {marker}");
+    }
+    let js = fx
+        .web
+        .handle(&HttpRequest::new("GET", "/assets/panel.js"))
+        .body_text();
+    for marker in [
+        "/api/feedback",
+        "feedback-button",
+        "mobile-feedback",
+        "feedback-modal",
+        "setFeedbackBusy",
+        "feedbackMessageUnits",
+        "showFeedbackError",
+        "closeFeedback",
+        "Choose bug, idea or praise.",
+        "Choose a rating from 1 to 5 stars.",
+        "Write at least 10 characters.",
+        "Write at most 2000 characters.",
+        "The feedback could not be confirmed.",
+        "Sending",
+    ] {
+        assert!(js.contains(marker), "JS missing {marker}");
+    }
+    assert!(!js.contains("localStorage"));
+    assert!(!js.contains("sessionStorage"));
+    assert!(!js.contains("crafthost.freebuff.site"));
+    let csp = fx
+        .web
+        .handle(&HttpRequest::new("GET", "/"))
+        .header("Content-Security-Policy")
+        .unwrap()
+        .to_string();
+    assert!(csp.contains("connect-src 'self'"), "{csp}");
+}
+
+#[test]
+fn feedback_route_requires_sign_in_csrf_and_post() {
+    let fx = fixture_with_feedback("feedback-auth", "http://127.0.0.1:1/api/feedback");
+    let body = json!({
+        "category": "bug",
+        "rating": 4,
+        "message": "A valid feedback message."
+    });
+    let anonymous = fx.web.handle_at(
+        &HttpRequest::new("POST", "/api/feedback").with_json(&body),
+        1_000,
+    );
+    assert_eq!(anonymous.status, 401, "{}", anonymous.body_text());
+
+    let session = login_at(&fx.web, "owner", 1_000);
+    let no_csrf = HttpRequest::new("POST", "/api/feedback")
+        .with_header("cookie", &session.cookie)
+        .with_json(&body);
+    let response = fx.web.handle_at(&no_csrf, 1_001);
+    assert_eq!(response.status, 403, "{}", response.body_text());
+    assert_eq!(
+        response.json_value().unwrap()["error"],
+        "Invalid CSRF token."
+    );
+    let wrong_csrf = HttpRequest::new("POST", "/api/feedback")
+        .with_header("cookie", &session.cookie)
+        .with_header("x-csrf-token", "wrong")
+        .with_json(&body);
+    assert_eq!(fx.web.handle_at(&wrong_csrf, 1_002).status, 403);
+
+    let get_response = fx.web.handle_at(&get("/api/feedback", &session), 1_003);
+    assert_eq!(get_response.status, 405);
+    assert_eq!(get_response.header("Allow"), Some("POST"));
+
+    let expired = fx.web.handle_at(
+        &post("/api/feedback", &session, body),
+        1_000 + SESSION_TTL_SECS + 1,
+    );
+    assert_eq!(expired.status, 401);
+}
+
+#[test]
+fn feedback_validates_category_rating_and_message_before_the_site() {
+    let stub = FeedbackStub::replies(vec![(201, r#"{"ok":true}"#), (201, r#"{"ok":true}"#)]);
+    let fx = fixture_with_feedback("feedback-validation", &stub.endpoint);
+    let session = login_at(&fx.web, "viewer", 1_000);
+    let cases = [
+        (
+            json!({ "category": "other", "rating": 5, "message": "A valid message." }),
+            "Choose bug, idea or praise.",
+        ),
+        (
+            json!({ "rating": 5, "message": "A valid message." }),
+            "Choose bug, idea or praise.",
+        ),
+        (
+            json!({ "category": "bug", "rating": 0, "message": "A valid message." }),
+            "Choose a rating from 1 to 5 stars.",
+        ),
+        (
+            json!({ "category": "bug", "rating": 6, "message": "A valid message." }),
+            "Choose a rating from 1 to 5 stars.",
+        ),
+        (
+            json!({ "category": "bug", "rating": "5", "message": "A valid message." }),
+            "Choose a rating from 1 to 5 stars.",
+        ),
+        (
+            json!({ "category": "bug", "rating": 2.5, "message": "A valid message." }),
+            "Choose a rating from 1 to 5 stars.",
+        ),
+        (
+            json!({ "category": "bug", "rating": 5, "message": "short" }),
+            "Write at least 10 characters.",
+        ),
+        (
+            json!({ "category": "bug", "rating": 5, "message": "  123456789  " }),
+            "Write at least 10 characters.",
+        ),
+        (
+            json!({ "category": "bug", "rating": 5, "message": "x".repeat(2001) }),
+            "Write at most 2000 characters.",
+        ),
+        (
+            json!({ "category": "bug", "rating": 5, "message": "😀".repeat(1001) }),
+            "Write at most 2000 characters.",
+        ),
+        (
+            json!({
+                "category": "bug",
+                "rating": 5,
+                "message": "A valid message.",
+                "email": "alex@example.com"
+            }),
+            "Unexpected feedback field.",
+        ),
+        (
+            json!(["bug", 5, "A valid message."]),
+            "The request body is not valid JSON.",
+        ),
+    ];
+    for (index, (body, expected)) in cases.into_iter().enumerate() {
+        let response = fx
+            .web
+            .handle_at(&post("/api/feedback", &session, body), 1_001 + index as i64);
+        assert_eq!(response.status, 400, "{}", response.body_text());
+        assert_eq!(
+            response.json_value().unwrap()["error"],
+            expected,
+            "case {index}"
+        );
+    }
+
+    let boundaries = ["1234567890".to_string(), "x".repeat(2000)];
+    for (index, message) in boundaries.into_iter().enumerate() {
+        let response = fx.web.handle_at(
+            &post(
+                "/api/feedback",
+                &session,
+                json!({ "category": "bug", "rating": 5, "message": message }),
+            ),
+            2_000 + index as i64,
+        );
+        assert_eq!(response.status, 201, "{}", response.body_text());
+    }
+    assert_eq!(stub.finish().len(), 2);
+}
+
+#[test]
+fn feedback_relays_non_admin_messages_to_the_site_and_keeps_no_local_copy() {
+    let stub = FeedbackStub::replies(vec![
+        (201, r#"{"ok":true,"id":41}"#),
+        (201, r#"{"ok":true,"id":42}"#),
+        (201, r#"{"ok":true,"id":43}"#),
+    ]);
+    let fx = fixture_with_feedback("feedback-success", &stub.endpoint);
+    let session = login_at(&fx.web, "viewer", 1_000);
+    let audits_before = fx.store.snapshot().audit.len();
+    let cases = [
+        (
+            "bug",
+            1,
+            "The first message is clear.",
+            "name=&email=&category=bug&rating=1&message=The+first+message+is+clear.&website=",
+        ),
+        (
+            "idea",
+            3,
+            "Please add a dark mode toggle.",
+            "name=&email=&category=idea&rating=3&message=Please+add+a+dark+mode+toggle.&website=",
+        ),
+        (
+            "praise",
+            5,
+            "  The new server cards look great!  ",
+            "name=&email=&category=praise&rating=5&message=The+new+server+cards+look+great%21&website=",
+        ),
+    ];
+    for (index, (category, rating, message, expected_body)) in cases.into_iter().enumerate() {
+        let response = fx.web.handle_at(
+            &post(
+                "/api/feedback",
+                &session,
+                json!({ "category": category, "rating": rating, "message": message }),
+            ),
+            1_001 + index as i64,
+        );
+        assert_eq!(response.status, 201, "{}", response.body_text());
+        assert_eq!(response.json_value().unwrap()["ok"], true);
+        let _ = expected_body;
+    }
+    let origin = stub.origin.clone();
+    let requests = stub.finish();
+    assert_eq!(requests.len(), 3);
+    for (request, (category, rating, message, expected_body)) in requests.iter().zip(cases) {
+        assert!(
+            request.starts_with("POST /api/feedback HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert_eq!(
+            stub_header(request, "content-type").as_deref(),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert_eq!(
+            stub_header(request, "origin").as_deref(),
+            Some(origin.as_str())
+        );
+        assert_eq!(
+            stub_body(request),
+            expected_body,
+            "{category} {rating} {message}"
+        );
+    }
+    assert_eq!(fx.store.snapshot().audit.len(), audits_before);
+    let stored = serde_json::to_string(&fx.store.snapshot()).unwrap();
+    assert!(!stored.contains("new server cards"));
+    assert!(!stored.contains("first message is clear"));
+    assert!(!stored.contains("dark mode toggle"));
+}
+
+#[test]
+fn feedback_maps_an_upstream_error_to_a_clear_502() {
+    let stub = FeedbackStub::replies(vec![(
+        503,
+        r#"{"ok":false,"error":"The feedback form is busy. Try again later."}"#,
+    )]);
+    let fx = fixture_with_feedback("feedback-upstream-error", &stub.endpoint);
+    let session = login_at(&fx.web, "viewer", 1_000);
+    let response = fx.web.handle_at(
+        &post(
+            "/api/feedback",
+            &session,
+            json!({
+                "category": "praise",
+                "rating": 5,
+                "message": "The upstream failure path is clear."
+            }),
+        ),
+        1_001,
+    );
+    assert_eq!(response.status, 502, "{}", response.body_text());
+    assert_eq!(
+        response.json_value().unwrap()["error"],
+        "The feedback form is busy. Try again later."
+    );
+    assert_eq!(stub.finish().len(), 1);
+}
+
+#[test]
+fn feedback_rate_limit_is_five_per_hour_per_account_and_expires() {
+    let stub = FeedbackStub::replies(vec![(201, r#"{"ok":true}"#); 6]);
+    let fx = fixture_with_feedback("feedback-ratelimit", &stub.endpoint);
+    let session = login_at(&fx.web, "viewer", 1_000);
+    let base = 2_000;
+    for attempt in 0..FEEDBACK_MAX_PER_WINDOW {
+        let response = fx.web.handle_at(
+            &post(
+                "/api/feedback",
+                &session,
+                json!({
+                    "category": "idea",
+                    "rating": 3,
+                    "message": format!("Rate limit message number {attempt}.")
+                }),
+            ),
+            base + attempt as i64,
+        );
+        assert_eq!(response.status, 201, "{}", response.body_text());
+    }
+    let blocked = fx.web.handle_at(
+        &post(
+            "/api/feedback",
+            &session,
+            json!({
+                "category": "idea",
+                "rating": 3,
+                "message": "One message too many."
+            }),
+        ),
+        base + 10,
+    );
+    assert_eq!(blocked.status, 429, "{}", blocked.body_text());
+    assert_eq!(
+        blocked.json_value().unwrap()["error"],
+        "Too many messages from this account. Try again in an hour."
+    );
+    let retry = (FEEDBACK_WINDOW_SECS - 10).to_string();
+    assert_eq!(blocked.header("Retry-After"), Some(retry.as_str()));
+    let allowed = fx.web.handle_at(
+        &post(
+            "/api/feedback",
+            &session,
+            json!({
+                "category": "idea",
+                "rating": 3,
+                "message": "The window has expired now."
+            }),
+        ),
+        base + FEEDBACK_WINDOW_SECS + 1,
+    );
+    assert_eq!(allowed.status, 201, "{}", allowed.body_text());
+    assert_eq!(stub.finish().len(), 6);
 }
 
 #[test]

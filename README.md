@@ -282,6 +282,28 @@ manual EXE replacement from such a build cannot be detected.
 Relaunches are never silent with servers running, and a failed check or download
 is retryable from the same card.
 
+Feedback and instance heartbeat
+--------------------------------
+
+The desktop app's Feedback card in Crafthost settings and the web panel's
+Feedback entry (top bar and phone navigation) open the same small form: a
+category (Bug, Idea or Praise), a 1-5 rating and a 10-2000 character message.
+The desktop app posts directly to the Crafthost site's public `/api/feedback`;
+the web panel sends JSON to its own `/api/feedback` endpoint, which validates
+the fields, limits each account to 5 messages per hour, and relays one
+URL-encoded form request to the site. The browser never calls the public site,
+and no feedback is written to the panel store, audit log or browser storage.
+
+While the desktop app is open, it sends one anonymous heartbeat at startup and
+then once a minute (the random install ID, app version and `windows` or
+`linux`). On a clean exit it also sends one best-effort heartbeat with
+`"stopped": true` to the same `/api/instances/heartbeat` endpoint. The goodbye
+runs on a detached thread with a short timeout: a failed or slow site never
+blocks or delays exit and shows no error. When sharing anonymous usage is off,
+neither request is sent. An older site worker ignores `stopped` and counts the
+install normally; a worker that handles `stopped: true` can remove that
+install's row at once so the live counter drops within seconds.
+
 Pro mode
 --------
 
