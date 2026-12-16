@@ -5584,6 +5584,57 @@ impl App {
         }
     }
 
+    /// Removes one name from the whitelist. Offline mode edits the file itself
+    /// and reloads it, matching the name by case so a lowercase stale entry is
+    /// removed when the owner types the correct spelling. Online mode and
+    /// remote servers keep the live command path.
+    pub(crate) fn whitelist_remove_player(&mut self, id: &str, name: &str) {
+        if !self.can_control_server(id) {
+            self.toast("You have view-only access to this server.", true);
+            return;
+        }
+        if let Some(reason) = self.server_offline_reason(id) {
+            self.toast(reason, true);
+            return;
+        }
+        let Some(cfg) = self.cfg.find(id).cloned() else {
+            self.toast("That server is no longer in the list.", true);
+            return;
+        };
+        if self.server_is_remote(id)
+            || minecraft::Properties::load(&cfg.dir).get_bool("online-mode", true)
+        {
+            self.send_players_command(id, &format!("whitelist remove {name}"));
+            return;
+        }
+        match minecraft::whitelist_remove_offline(&cfg.dir, name) {
+            Ok(removed) => {
+                if !removed {
+                    self.toast(format!("{name} is not in whitelist.json."), false);
+                    return;
+                }
+                let runtime_id = self.runtime_id_for_live_server(id);
+                let reloaded = self.send_players_command(id, "whitelist reload");
+                if reloaded {
+                    if let Some(runtime) = self.runtimes.get_mut(&runtime_id) {
+                        if let Some(names) = minecraft::whitelist_names(&cfg.dir) {
+                            runtime.observe_whitelist(names);
+                        }
+                    }
+                    self.toast(format!("Removed {name} from the whitelist."), false);
+                } else {
+                    self.toast(
+                        format!(
+                            "Removed {name} from whitelist.json. Restart the server to apply it."
+                        ),
+                        false,
+                    );
+                }
+            }
+            Err(error) => self.toast(error, true),
+        }
+    }
+
     /// Adds one player through the live server's own console. Used in online
     /// mode, where the server's Mojang lookup is authoritative. The runtime
     /// reads the reply and either moves the row or keeps the server's error.

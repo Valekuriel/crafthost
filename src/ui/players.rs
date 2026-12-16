@@ -8,6 +8,7 @@ use crate::theme;
 enum PlayersAction {
     Command(String),
     WhitelistAdd(String),
+    WhitelistRemove(String),
 }
 
 fn action_button(label: &str, color: egui::Color32) -> egui::Button<'static> {
@@ -470,10 +471,10 @@ impl App {
                             .corner_radius(egui::CornerRadius::ZERO),
                     );
                     if response.on_disabled_hover_text(hint).clicked() {
-                        action = Some(if verb == "whitelist add" {
-                            PlayersAction::WhitelistAdd(name.to_string())
-                        } else {
-                            PlayersAction::Command(format!("{verb} {name}"))
+                        action = Some(match verb {
+                            "whitelist add" => PlayersAction::WhitelistAdd(name.to_string()),
+                            "whitelist remove" => PlayersAction::WhitelistRemove(name.to_string()),
+                            _ => PlayersAction::Command(format!("{verb} {name}")),
                         });
                     }
                 }
@@ -499,6 +500,7 @@ impl App {
                     self.send_players_command(id, &command);
                 }
                 PlayersAction::WhitelistAdd(name) => self.whitelist_player(id, &name),
+                PlayersAction::WhitelistRemove(name) => self.whitelist_remove_player(id, &name),
             }
         }
     }

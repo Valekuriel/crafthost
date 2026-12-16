@@ -21298,6 +21298,132 @@ fn offline_whitelist_add_writes_the_offline_uuid_and_reloads() {
 }
 
 #[test]
+fn offline_one_click_add_replaces_a_lowercase_stale_entry_and_reloads() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "offline-stale-case";
+    let dir = server_dir(id);
+    let mut props = Properties::load(&dir);
+    props.set_bool("online-mode", false);
+    props.save(&dir).unwrap();
+    fs::write(
+        dir.join("whitelist.json"),
+        r#"[{"uuid":"ce1f29e8-c50a-3e24-84a8-d8ba183930c3","name":"crafthosttest"}]"#,
+    )
+    .unwrap();
+
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Offline Stale", &dir)]);
+    let shared = app.runtime(id).shared.clone();
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+    }
+    shared.ingest(
+        "[22:19:22 INFO]: Disconnecting CrafthostTest (/127.0.0.1:59071): You are not whitelisted on this server!",
+    );
+    app.tab = Tab::Players;
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Refused joins").is_some());
+    assert!(harness.query_by_label("CrafthostTest").is_some());
+    assert!(
+        harness
+            .state()
+            .runtimes
+            .get(id)
+            .unwrap()
+            .cache
+            .whitelisted
+            .is_empty(),
+        "a live refusal must hide the stale lowercase entry"
+    );
+
+    harness.get_by_label("Add to whitelist").click();
+    harness.run_steps(2);
+
+    assert_eq!(
+        String::from_utf8(
+            sent.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+        )
+        .unwrap(),
+        "whitelist reload\n"
+    );
+    let entries: Vec<serde_json::Value> = serde_json::from_str(
+        &fs::read_to_string(dir.join("whitelist.json")).expect("whitelist.json"),
+    )
+    .unwrap();
+    assert_eq!(entries.len(), 1, "the stale case variant must be replaced");
+    assert_eq!(entries[0]["name"], "CrafthostTest");
+    assert_eq!(entries[0]["uuid"], minecraft::offline_uuid("CrafthostTest"));
+    let cache = &harness.state().runtimes.get(id).unwrap().cache;
+    assert!(cache.refused.is_empty());
+    assert_eq!(cache.whitelisted, vec!["CrafthostTest".to_string()]);
+    assert!(harness.query_by_label("Refused joins").is_none());
+}
+
+#[test]
+fn offline_manual_remove_matches_a_lowercase_entry_by_case() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let id = "offline-manual-remove-case";
+    let dir = server_dir(id);
+    let mut props = Properties::load(&dir);
+    props.set_bool("online-mode", false);
+    props.save(&dir).unwrap();
+    fs::write(
+        dir.join("whitelist.json"),
+        r#"[{"uuid":"ce1f29e8-c50a-3e24-84a8-d8ba183930c3","name":"crafthosttest"}]"#,
+    )
+    .unwrap();
+
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![server_config(id, "Offline Remove", &dir)]);
+    {
+        let runtime = app.runtime(id);
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Running;
+        inner.stdin = Some(Box::new(RecordingStdin(sent.clone())));
+    }
+    app.tab = Tab::Players;
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    replace_text(&mut harness, "Player name", "CrafthostTest");
+    harness.get_by_label("Whitelist remove").click();
+    harness.run_steps(2);
+
+    assert_eq!(
+        String::from_utf8(
+            sent.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+        )
+        .unwrap(),
+        "whitelist reload\n"
+    );
+    let entries: Vec<serde_json::Value> = serde_json::from_str(
+        &fs::read_to_string(dir.join("whitelist.json")).expect("whitelist.json"),
+    )
+    .unwrap();
+    assert!(entries.is_empty(), "the lowercase entry must be removed");
+    let cache = &harness.state().runtimes.get(id).unwrap().cache;
+    assert!(cache.whitelisted.is_empty());
+    assert!(harness.state().toasts.iter().any(|toast| toast
+        .text
+        .contains("Removed CrafthostTest from the whitelist")));
+}
+
+#[test]
 fn online_whitelist_add_without_a_profile_gets_a_plain_error() {
     let _guard = serial();
     let _scratch = scratch();

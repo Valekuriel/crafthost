@@ -98,43 +98,26 @@ pub fn offline_uuid(name: &str) -> String {
     )
 }
 
-/// Add one name to `whitelist.json` for an offline-mode server. The server's
-/// own `whitelist add` asks Mojang for a profile even when online mode is off,
-/// so a name with no account fails there. This keeps every existing entry and
-/// writes only the `name` and offline `uuid` fields the server itself writes.
-/// Returns `true` when the name was added and `false` when it was already there.
-pub fn whitelist_add_offline(dir: &Path, name: &str) -> Result<bool, String> {
-    let name = name.trim();
-    if name.is_empty()
-        || name.starts_with('@')
-        || name.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err("That name cannot be written to the whitelist.".to_string());
-    }
-    let path = dir.join("whitelist.json");
-    let mut entries: Vec<serde_json::Value> = match fs::read_to_string(&path) {
-        Ok(text) if text.trim().is_empty() => Vec::new(),
+fn valid_whitelist_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('@')
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn read_whitelist_entries(path: &Path) -> Result<Vec<serde_json::Value>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) if text.trim().is_empty() => Ok(Vec::new()),
         Ok(text) => serde_json::from_str(&text).map_err(|error| {
-            format!(
-                "whitelist.json is not valid JSON: {error}. Fix or remove it before adding a name."
-            )
-        })?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(format!("could not read whitelist.json: {error}")),
-    };
-    if entries.iter().any(|entry| {
-        entry
-            .get("name")
-            .and_then(|value| value.as_str())
-            .is_some_and(|existing| existing.eq_ignore_ascii_case(name))
-    }) {
-        return Ok(false);
+            format!("whitelist.json is not valid JSON: {error}. Fix or remove it first.")
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!("could not read whitelist.json: {error}")),
     }
-    entries.push(serde_json::json!({
-        "uuid": offline_uuid(name),
-        "name": name
-    }));
-    let text = serde_json::to_string_pretty(&entries)
+}
+
+fn write_whitelist_entries(dir: &Path, entries: &[serde_json::Value]) -> Result<(), String> {
+    let path = dir.join("whitelist.json");
+    let text = serde_json::to_string_pretty(entries)
         .map_err(|error| format!("could not encode whitelist.json: {error}"))?;
     let tmp = dir.join(format!(".whitelist-{}.tmp", std::process::id()));
     if let Err(error) = fs::write(&tmp, text) {
@@ -145,6 +128,62 @@ pub fn whitelist_add_offline(dir: &Path, name: &str) -> Result<bool, String> {
         let _ = fs::remove_file(&tmp);
         return Err(format!("could not replace whitelist.json: {error}"));
     }
+    Ok(())
+}
+
+fn entry_has_name(entry: &serde_json::Value, name: &str) -> bool {
+    entry
+        .get("name")
+        .and_then(|value| value.as_str())
+        .is_some_and(|existing| existing.eq_ignore_ascii_case(name))
+}
+
+/// Add one name to `whitelist.json` for an offline-mode server. The server's
+/// own `whitelist add` asks Mojang for a profile even when online mode is off,
+/// so a name with no account fails there. This keeps every other entry and
+/// writes only the `name` and offline `uuid` fields the server itself writes.
+/// A name that differs only in case is replaced with the exact spelling, so the
+/// offline UUID matches and no duplicate case variant remains. Returns `true`
+/// when the file changed and `false` when the exact name was already there.
+pub fn whitelist_add_offline(dir: &Path, name: &str) -> Result<bool, String> {
+    let name = name.trim();
+    if !valid_whitelist_name(name) {
+        return Err("That name cannot be written to the whitelist.".to_string());
+    }
+    let path = dir.join("whitelist.json");
+    let mut entries = read_whitelist_entries(&path)?;
+    let matching: Vec<&serde_json::Value> = entries
+        .iter()
+        .filter(|entry| entry_has_name(entry, name))
+        .collect();
+    if matching.len() == 1 && matching[0].get("name").and_then(|value| value.as_str()) == Some(name)
+    {
+        return Ok(false);
+    }
+    entries.retain(|entry| !entry_has_name(entry, name));
+    entries.push(serde_json::json!({
+        "uuid": offline_uuid(name),
+        "name": name
+    }));
+    write_whitelist_entries(dir, &entries)?;
+    Ok(true)
+}
+
+/// Remove every case-insensitive match from `whitelist.json` for an
+/// offline-mode server. Returns `true` when an entry was removed.
+pub fn whitelist_remove_offline(dir: &Path, name: &str) -> Result<bool, String> {
+    let name = name.trim();
+    if !valid_whitelist_name(name) {
+        return Err("That name cannot be written to the whitelist.".to_string());
+    }
+    let path = dir.join("whitelist.json");
+    let mut entries = read_whitelist_entries(&path)?;
+    let before = entries.len();
+    entries.retain(|entry| !entry_has_name(entry, name));
+    if entries.len() == before {
+        return Ok(false);
+    }
+    write_whitelist_entries(dir, &entries)?;
     Ok(true)
 }
 
@@ -2715,12 +2754,43 @@ mod offline_whitelist_tests {
         assert_eq!(entries[1]["uuid"], "ce1f29e8-c50a-3e24-84a8-d8ba183930c3");
         assert_eq!(entries[1].as_object().unwrap().len(), 2);
 
+        assert!(
+            whitelist_add_offline(&temp.0, "CRAFTHOSTTEST").unwrap(),
+            "a different casing must replace the stale entry"
+        );
         assert!(!whitelist_add_offline(&temp.0, "CRAFTHOSTTEST").unwrap());
-        assert!(!whitelist_add_offline(&temp.0, "crafthosttest").unwrap());
         let entries: Vec<serde_json::Value> =
             serde_json::from_str(&fs::read_to_string(temp.0.join("whitelist.json")).unwrap())
                 .unwrap();
         assert_eq!(entries.len(), 2, "a duplicate must not be added twice");
+        assert_eq!(entries[0]["name"], "Notch");
+        assert_eq!(entries[1]["name"], "CRAFTHOSTTEST");
+        assert_eq!(entries[1]["uuid"], offline_uuid("CRAFTHOSTTEST"));
+    }
+
+    #[test]
+    fn offline_add_and_remove_match_case_insensitively_without_duplicates() {
+        let temp = temp("case");
+        fs::write(
+            temp.0.join("whitelist.json"),
+            r#"[{"uuid":"ce1f29e8-c50a-3e24-84a8-d8ba183930c3","name":"crafthosttest"}]"#,
+        )
+        .unwrap();
+
+        assert!(whitelist_add_offline(&temp.0, "CrafthostTest").unwrap());
+        let entries: Vec<serde_json::Value> =
+            serde_json::from_str(&fs::read_to_string(temp.0.join("whitelist.json")).unwrap())
+                .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["name"], "CrafthostTest");
+        assert_eq!(entries[0]["uuid"], offline_uuid("CrafthostTest"));
+
+        assert!(whitelist_remove_offline(&temp.0, "CRAFTHOSTTEST").unwrap());
+        let entries: Vec<serde_json::Value> =
+            serde_json::from_str(&fs::read_to_string(temp.0.join("whitelist.json")).unwrap())
+                .unwrap();
+        assert!(entries.is_empty());
+        assert!(!whitelist_remove_offline(&temp.0, "CrafthostTest").unwrap());
     }
 
     #[test]

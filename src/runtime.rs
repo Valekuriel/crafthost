@@ -422,11 +422,10 @@ fn only_whitelist_add_outstanding(inner: &mut Inner, name: &str) -> bool {
 /// settles the in-flight request when it belongs to that player.
 fn settle_whitelist_add(inner: &mut Inner, name: &str) {
     remove_outstanding_whitelist_add(inner, name);
-    if !inner
-        .whitelisted
-        .iter()
-        .any(|existing| existing.eq_ignore_ascii_case(name))
-    {
+    if !inner.whitelisted.iter().any(|existing| existing == name) {
+        inner
+            .whitelisted
+            .retain(|existing| !existing.eq_ignore_ascii_case(name));
         inner.whitelisted.push(name.to_string());
         inner
             .whitelisted
@@ -1910,11 +1909,7 @@ impl Runtime {
             .refused
             .iter()
             .any(|entry| entry.name.eq_ignore_ascii_case(name));
-        if !has_refused_row
-            && g.whitelisted
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(name))
-        {
+        if !has_refused_row && g.whitelisted.iter().any(|existing| existing == name) {
             drop(g);
             self.shared.bump();
             return Ok(());
@@ -2759,6 +2754,19 @@ mod log_tests {
             g.whitelisted.is_empty(),
             "the stale whitelist entry must be removed so the two lists agree"
         );
+    }
+
+    #[test]
+    fn confirming_a_whitelist_entry_replaces_a_case_variant_without_duplicates() {
+        let runtime = Runtime::new(&egui::Context::default());
+        runtime
+            .shared
+            .lock()
+            .whitelisted
+            .push("crafthosttest".to_string());
+        runtime.confirm_whitelisted("CrafthostTest");
+        let g = runtime.shared.lock();
+        assert_eq!(g.whitelisted, vec!["CrafthostTest".to_string()]);
     }
 
     #[test]
