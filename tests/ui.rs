@@ -8581,16 +8581,37 @@ fn server_list_opens_a_server_and_returns_to_the_list() {
         ],
     );
     app.show_server_list = true;
+    let alpha_runtime = app.runtime("list-alpha");
+    alpha_runtime.shared.lock().status = Status::Running;
+    alpha_runtime.refresh();
     let mut harness = harness(app);
     harness.run_steps(2);
 
     harness.get_by_label("YOUR LIBRARY");
+    harness.get_by_label(
+        "Two servers on this computer. Alpha is online; Beta is stopped. Open Alpha to see the console, players, files and backups.",
+    );
     assert_eq!(
         harness.get_all_by_label("Alpha").count(),
         2,
         "the sidebar and the card both name Alpha"
     );
     assert_eq!(harness.get_all_by_label("Beta").count(), 2);
+    for stat in ["PLAYERS", "UPTIME", "MEMORY", "JAVA"] {
+        assert_eq!(
+            harness.get_all_by_label(stat).count(),
+            2,
+            "each server card shows the {stat} stat"
+        );
+    }
+    for label in ["Online", "Offline", "Play", "Start", "Stop"] {
+        harness.get_by_label(label);
+    }
+    assert_eq!(
+        harness.get_all_by_label("+ New server").count(),
+        2,
+        "the sidebar and the page header both offer + New server"
+    );
     snapshot(&mut harness, "33-server-list");
 
     // The cards have the real actions; the first card belongs to Alpha.
@@ -8617,7 +8638,11 @@ fn server_list_opens_a_server_and_returns_to_the_list() {
 
     harness.get_by_label("Open All servers").click();
     harness.run_steps(2);
-    harness.get_by_label("New server").click();
+    harness
+        .get_all_by_label("+ New server")
+        .last()
+        .expect("the header + New server action")
+        .click();
     harness.run_steps(2);
     assert!(harness.state().new.open, "the list's action opens the form");
 }
