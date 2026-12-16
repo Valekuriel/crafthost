@@ -12487,6 +12487,8 @@ impl App {
                 }
             });
         });
+        ui.add_space(12.0);
+        self.partner_promo(ui);
     }
 
     /// The detailed form. The Server Assistant wraps this flow with a Quick

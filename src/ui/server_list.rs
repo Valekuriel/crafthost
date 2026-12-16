@@ -621,6 +621,8 @@ impl App {
                 if new_server_tile(ui) {
                     open_new = true;
                 }
+                ui.add_space(4.0);
+                self.partner_promo(ui);
             },
         );
 

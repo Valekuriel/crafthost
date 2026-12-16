@@ -24257,3 +24257,52 @@ fn hub_switches_between_desktop_cli_settings_and_accounts_without_a_server() {
         "https://127.0.0.1:45678/auto-login?token=test-token&next=%2Faccounts"
     );
 }
+
+#[test]
+fn partner_card_shows_on_the_server_list_and_empty_landing_screen() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let Some(promo) = crafthost::partners::active_promo() else {
+        return;
+    };
+    let ctx = settled_ctx();
+
+    let dir = server_dir("partner-list");
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("partner-list", "Partner List", &dir)],
+    );
+    app.show_server_list = true;
+    let mut list_harness = harness(app);
+    list_harness.run_steps(2);
+    for label in [
+        promo.ad_label,
+        promo.sponsor,
+        promo.price,
+        promo.cta,
+        promo.disclosure,
+    ] {
+        assert!(
+            list_harness.query_by_label(label).is_some(),
+            "the server list must show the partner ad label {label:?}"
+        );
+    }
+    drop(list_harness);
+
+    let mut empty = make_app(&ctx, Vec::new());
+    empty.show_server_list = true;
+    let mut empty_harness = harness(empty);
+    empty_harness.run_steps(2);
+    for label in [
+        promo.ad_label,
+        promo.sponsor,
+        promo.price,
+        promo.cta,
+        promo.disclosure,
+    ] {
+        assert!(
+            empty_harness.query_by_label(label).is_some(),
+            "the empty landing screen must show the partner ad label {label:?}"
+        );
+    }
+}

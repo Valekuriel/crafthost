@@ -133,7 +133,7 @@ impl App {
 
     /// A compact, clearly marked partner ad. It sits below the server table,
     /// never blocks the Dashboard, and only opens its link when clicked.
-    fn partner_promo(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn partner_promo(&mut self, ui: &mut egui::Ui) {
         let Some(promo) = crate::partners::active_promo() else {
             return;
         };
