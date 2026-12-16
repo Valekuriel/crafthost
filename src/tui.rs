@@ -119,7 +119,6 @@ struct Terminal {
 
 impl Terminal {
     fn enter(out: &mut dyn Write) -> Result<Self, Failure> {
-        enter_screen(out);
         #[cfg(unix)]
         {
             let saved = std::process::Command::new("stty")
@@ -131,7 +130,6 @@ impl Terminal {
                 .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
                 .filter(|saved| !saved.is_empty());
             let Some(saved) = saved else {
-                leave_screen(out);
                 return Err(Failure::hint(
                     "could not read the terminal settings.",
                     "Run crafthost --help for the plain command list.",
@@ -141,13 +139,13 @@ impl Terminal {
                 .args(["raw", "-echo"])
                 .status();
             if !matches!(status, Ok(status) if status.success()) {
-                leave_screen(out);
                 let _ = std::process::Command::new("stty").arg(&saved).status();
                 return Err(Failure::hint(
                     "could not put the terminal into interactive mode.",
                     "Run crafthost --help for the plain command list.",
                 ));
             }
+            enter_screen(out);
             Ok(Self { saved: Some(saved) })
         }
         #[cfg(windows)]
@@ -166,7 +164,6 @@ impl Terminal {
                     && GetConsoleMode(output, &mut output_mode) != 0
             };
             if !ok {
-                leave_screen(out);
                 return Err(Failure::hint(
                     "could not read the Windows console mode.",
                     "Run crafthost --help for the plain command list.",
@@ -185,12 +182,12 @@ impl Terminal {
                     let _ = SetConsoleMode(input, input_mode);
                     let _ = SetConsoleMode(output, output_mode);
                 }
-                leave_screen(out);
                 return Err(Failure::hint(
                     "could not put the Windows console into interactive mode.",
                     "Run crafthost --help for the plain command list.",
                 ));
             }
+            enter_screen(out);
             Ok(Self {
                 input_mode: Some(input_mode),
                 output_mode: Some(output_mode),

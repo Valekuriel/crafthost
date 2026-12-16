@@ -16,6 +16,10 @@ enum UserAction {
         password: String,
     },
     DeleteAccount(String),
+    Rename {
+        user_id: String,
+        username: String,
+    },
     ChangeRole(String, Role),
     SaveResetPassword(String, String),
     SaveOwnPassword(String, String),
@@ -201,7 +205,33 @@ impl App {
                 } else {
                     self.users_ui.confirm_delete = None;
                     self.users_ui.password_for = None;
+                    self.users_ui.rename_for = None;
+                    self.users_ui.rename_value.clear();
                     self.users_ui.notice = Some("Account deleted.".to_string());
+                }
+            }
+            UserAction::Rename { user_id, username } => {
+                let old = self
+                    .users
+                    .find(&user_id)
+                    .map(|user| user.username.clone())
+                    .unwrap_or_default();
+                match self.rename_user_account(&user_id, &username) {
+                    Ok(()) => {
+                        let new = self
+                            .users
+                            .find(&user_id)
+                            .map(|user| user.username.clone())
+                            .unwrap_or_default();
+                        self.users_ui.rename_for = None;
+                        self.users_ui.rename_value.clear();
+                        self.users_ui.notice = Some(if old == new {
+                            "Name unchanged.".to_string()
+                        } else {
+                            format!("Renamed {old} to {new}.")
+                        });
+                    }
+                    Err(error) => self.users_ui.error = Some(error),
                 }
             }
             UserAction::ChangeRole(id, role) => match self.change_user_role(&id, role) {
@@ -743,6 +773,8 @@ fn accounts_section(
                                 } else if theme::ghost_button(ui, "Delete").clicked() {
                                     state.confirm_delete = Some(user.id.clone());
                                     state.password_for = None;
+                                    state.rename_for = None;
+                                    state.rename_value.clear();
                                 }
                                 if state.password_for.as_deref() == Some(user.id.as_str()) {
                                     if theme::primary_button(ui, "Save password").clicked() {
@@ -759,7 +791,20 @@ fn accounts_section(
                                     state.password_for = Some(user.id.clone());
                                     state.password_value.clear();
                                     state.confirm_delete = None;
+                                    state.rename_for = None;
+                                    state.rename_value.clear();
                                 }
+                            }
+                            if (user.id == actor.id || can_manage)
+                                && state.rename_for.as_deref() != Some(user.id.as_str())
+                                && theme::ghost_button(ui, &format!("Rename {}", user.username))
+                                    .clicked()
+                            {
+                                state.rename_for = Some(user.id.clone());
+                                state.rename_value = user.username.clone();
+                                state.confirm_delete = None;
+                                state.password_for = None;
+                                state.password_value.clear();
                             }
                         });
                     });
@@ -785,6 +830,27 @@ fn accounts_section(
                                 true,
                             );
                             label_password_rule(ui);
+                        });
+                    }
+                    if state.rename_for.as_deref() == Some(user.id.as_str()) {
+                        ui.horizontal(|ui| {
+                            labelled_input(
+                                ui,
+                                &format!("New name for {}", user.username),
+                                &mut state.rename_value,
+                                220.0,
+                                false,
+                            );
+                            if theme::primary_button(ui, "Save name").clicked() {
+                                *action = Some(UserAction::Rename {
+                                    user_id: user.id.clone(),
+                                    username: state.rename_value.clone(),
+                                });
+                            }
+                            if theme::ghost_button(ui, "Cancel rename").clicked() {
+                                state.rename_for = None;
+                                state.rename_value.clear();
+                            }
                         });
                     }
                 });

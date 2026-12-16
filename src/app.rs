@@ -313,6 +313,10 @@ pub struct BrowseUi {
     /// order shown in the installed list. The first name wins.
     pub selected_packs: Vec<String>,
     pub packs_loaded: bool,
+    /// Result of checking each installed resource-pack ZIP, keyed by lower-case
+    /// file name. Filled when the Installed list loads so bad packs are marked
+    /// before the user clicks Serve.
+    pub pack_checks: HashMap<String, Result<(), String>>,
 }
 
 pub struct BrowseDetail {
@@ -369,6 +373,7 @@ impl Default for BrowseUi {
             pack_lan: false,
             selected_packs: Vec::new(),
             packs_loaded: false,
+            pack_checks: HashMap::new(),
         }
     }
 }
@@ -409,6 +414,7 @@ impl BrowseUi {
         self.serve = None;
         self.selected_packs.clear();
         self.packs_loaded = false;
+        self.pack_checks.clear();
         self.records_loaded = false;
     }
 
@@ -836,6 +842,8 @@ pub struct UsersUi {
     pub new_password: String,
     pub new_role: Role,
     pub confirm_delete: Option<String>,
+    pub rename_for: Option<String>,
+    pub rename_value: String,
     pub password_for: Option<String>,
     pub password_value: String,
     pub own_password: String,
@@ -2170,6 +2178,8 @@ impl App {
         self.users_ui.error = None;
         self.users_ui.notice = None;
         self.users_ui.confirm_delete = None;
+        self.users_ui.rename_for = None;
+        self.users_ui.rename_value.clear();
         self.users_ui.password_for = None;
         self.users_ui.password_value.clear();
     }
@@ -2243,6 +2253,33 @@ impl App {
             audit::action::ROLE_CHANGE,
             &target.username,
             format!("{} -> {}", old.label(), role.label()),
+        );
+        Ok(())
+    }
+
+    pub fn rename_user_account(&mut self, user_id: &str, new_username: &str) -> Result<(), String> {
+        let actor = self
+            .current_user()
+            .cloned()
+            .ok_or_else(|| "Sign in first.".to_string())?;
+        let target = self
+            .users
+            .find(user_id)
+            .cloned()
+            .ok_or_else(|| "That account no longer exists.".to_string())?;
+        let previous = self.users.clone();
+        let username = self.users.rename_user(&actor.id, user_id, new_username)?;
+        if username == target.username {
+            return Ok(());
+        }
+        if let Err(error) = self.save_users() {
+            self.users = previous;
+            return Err(error);
+        }
+        self.log_audit(
+            audit::action::USER_RENAME,
+            &username,
+            format!("{} -> {}", target.username, username),
         );
         Ok(())
     }
@@ -11186,6 +11223,7 @@ impl App {
                                 relative.parent().map(Path::to_path_buf).unwrap_or_default();
                             state.files.reload_requested = true;
                             state.catalog.browse.records_loaded = false;
+                            state.catalog.browse.packs_loaded = false;
                         }
                     }
                     JobKind::CatalogInstall {

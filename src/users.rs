@@ -428,6 +428,44 @@ impl UserStore {
         self.users.retain(|user| user.id != target_id);
         Ok(target)
     }
+
+    /// Renames an account. Every signed-in account can rename itself; an owner
+    /// can rename any other account and an admin can rename normal users,
+    /// following [`can_manage_user`]. The new name follows the same rules as
+    /// a new account and must not match another account, ignoring case.
+    pub fn rename_user(
+        &mut self,
+        actor_id: &str,
+        target_id: &str,
+        new_username: &str,
+    ) -> Result<String, String> {
+        let actor = self
+            .find(actor_id)
+            .cloned()
+            .ok_or_else(|| "You are not signed in to a valid account.".to_string())?;
+        let target = self
+            .find(target_id)
+            .cloned()
+            .ok_or_else(|| "That account no longer exists.".to_string())?;
+        if actor.id != target.id && !can_manage_user(&actor, &target) {
+            return Err("You cannot rename that account.".to_string());
+        }
+        let username = validate_username(new_username)?;
+        if self
+            .users
+            .iter()
+            .any(|user| user.id != target_id && user.username.eq_ignore_ascii_case(&username))
+        {
+            return Err(format!("The user name {username} is already in use."));
+        }
+        if target.username == username {
+            return Ok(username);
+        }
+        if let Some(user) = self.users.iter_mut().find(|user| user.id == target_id) {
+            user.username = username.clone();
+        }
+        Ok(username)
+    }
 }
 
 /// Owners and admins manage nodes and enroll machines. Normal users cannot.
@@ -792,6 +830,41 @@ mod tests {
         });
         prune_shares(&mut shares, &store, &["s1".to_string()]);
         assert!(shares.is_empty());
+    }
+
+    #[test]
+    fn accounts_can_be_renamed_by_themselves_or_by_their_managers() {
+        let mut store = UserStore::default();
+        store.users.push(account("o", "Owner", Role::Owner));
+        store.users.push(account("a", "Admin", Role::Admin));
+        store.users.push(account("u", "User", Role::User));
+        store.users.push(account("a2", "Admin2", Role::Admin));
+
+        assert_eq!(store.rename_user("u", "u", "Viewer").unwrap(), "Viewer");
+        assert_eq!(store.find("u").unwrap().username, "Viewer");
+        assert_eq!(store.find("u").unwrap().role, Role::User);
+
+        assert_eq!(store.rename_user("a", "u", "Viewer2").unwrap(), "Viewer2");
+        assert!(store.rename_user("a", "o", "Boss").is_err());
+        assert!(store.rename_user("a", "a2", "Other").is_err());
+        assert_eq!(store.rename_user("a", "a", "AdminOne").unwrap(), "AdminOne");
+        assert_eq!(
+            store.rename_user("o", "a2", "AdminTwo").unwrap(),
+            "AdminTwo"
+        );
+        assert_eq!(
+            store.rename_user("o", "o", "OwnerRenamed").unwrap(),
+            "OwnerRenamed"
+        );
+        assert_eq!(store.find("o").unwrap().username, "OwnerRenamed");
+
+        assert!(store.rename_user("u", "u", "ownerrenamed").is_err());
+        assert!(store.rename_user("u", "u", "Bad Name").is_err());
+        assert!(store.rename_user("u", "u", "ab").is_err());
+        assert_eq!(store.rename_user("u", "u", "Viewer2").unwrap(), "Viewer2");
+        assert!(store.rename_user("missing", "u", "Viewer3").is_err());
+        assert!(store.rename_user("u", "missing", "Viewer3").is_err());
+        assert_eq!(store.find("u").unwrap().username, "Viewer2");
     }
 
     #[test]

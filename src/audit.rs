@@ -97,6 +97,7 @@ pub mod action {
     pub const BACKUP_DELETE: &str = "backup_delete";
     pub const BACKUP_RETENTION: &str = "backup_retention";
     pub const USER_CREATE: &str = "user_create";
+    pub const USER_RENAME: &str = "user_rename";
     pub const USER_DELETE: &str = "user_delete";
     pub const ROLE_CHANGE: &str = "role_change";
     pub const PASSWORD_SET: &str = "password_set";
@@ -136,6 +137,7 @@ pub fn action_label(action: &str) -> &str {
         action::BACKUP_DELETE => "Backup delete",
         action::BACKUP_RETENTION => "Backup retention",
         action::USER_CREATE => "User create",
+        action::USER_RENAME => "User rename",
         action::USER_DELETE => "User delete",
         action::ROLE_CHANGE => "Role change",
         action::PASSWORD_SET => "Password set",
@@ -313,6 +315,7 @@ mod tests {
             action::CONFIG_CHANGE,
             action::FILE_EDIT,
             action::USER_CREATE,
+            action::USER_RENAME,
             action::ROLE_CHANGE,
             action::SHARE_CHANGE,
         ] {

@@ -5,9 +5,9 @@
 //! server folder so it never appears as another installed pack. Only the
 //! finished ZIP is hashed and served.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -53,6 +53,167 @@ pub fn save_selection(path: &Path, names: &[String]) -> Result<(), String> {
     let text = serde_json::to_string_pretty(names)
         .map_err(|error| format!("Could not encode the required-pack list: {error}"))?;
     fs::write(path, text).map_err(|error| format!("Could not write {}: {error}", path.display()))
+}
+
+/// Checks every resource-pack ZIP in one server's `resourcepacks` folder.
+/// The keys are lower-case file names so the Installed list can look up one
+/// short reason without opening each ZIP on every frame. An empty folder or a
+/// missing folder gives an empty map.
+pub fn check_installed_packs(server_dir: &Path) -> HashMap<String, Result<(), String>> {
+    let mut checks = HashMap::new();
+    let Ok(entries) = fs::read_dir(server_dir.join("resourcepacks")) else {
+        return checks;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.to_ascii_lowercase().ends_with(".zip") {
+            continue;
+        }
+        let result = check_pack_file(&entry.path());
+        checks.insert(name.to_ascii_lowercase(), result);
+    }
+    checks
+}
+
+/// Checks one resource-pack ZIP before it is offered for serving. It accepts
+/// the old `pack_format` / `supported_formats` metadata and the modern
+/// `min_format` / `max_format` pair added in Minecraft 1.21.9. `pack.mcmeta`
+/// must be a root entry in the ZIP.
+pub fn check_pack_file(path: &Path) -> Result<(), String> {
+    let file = fs::File::open(path).map_err(|_| "Could not open the pack file".to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|_| "Not a valid ZIP file".to_string())?;
+    let meta = read_root_meta(&mut archive)?;
+    let value: Value =
+        serde_json::from_slice(&meta).map_err(|_| "pack.mcmeta is not valid JSON".to_string())?;
+    validate_pack_meta(&value)
+}
+
+fn read_root_meta<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Result<Vec<u8>, String> {
+    let mut nested = false;
+    let mut root_index = None;
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .map_err(|_| "Could not read the ZIP".to_string())?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().replace('\\', "/");
+        if name == "pack.mcmeta" {
+            root_index = Some(index);
+            break;
+        }
+        if name
+            .rsplit('/')
+            .next()
+            .is_some_and(|base| base.eq_ignore_ascii_case("pack.mcmeta"))
+        {
+            nested = true;
+        }
+    }
+    let Some(index) = root_index else {
+        return Err(if nested {
+            "pack.mcmeta is not at the zip root".to_string()
+        } else {
+            "pack.mcmeta is missing from the zip".to_string()
+        });
+    };
+    let mut entry = archive
+        .by_index(index)
+        .map_err(|_| "Could not read pack.mcmeta".to_string())?;
+    let mut bytes = Vec::new();
+    entry
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Could not read pack.mcmeta".to_string())?;
+    Ok(bytes)
+}
+
+fn validate_pack_meta(value: &Value) -> Result<(), String> {
+    let Some(pack) = value.get("pack").and_then(Value::as_object) else {
+        return Err("pack.mcmeta has no pack section".to_string());
+    };
+    let any_format = [
+        "pack_format",
+        "supported_formats",
+        "min_format",
+        "max_format",
+    ]
+    .iter()
+    .any(|key| pack.contains_key(*key));
+    if !any_format {
+        return Err("pack.mcmeta does not declare a pack format".to_string());
+    }
+    let legacy = pack.get("pack_format").is_some_and(is_format_number)
+        || pack
+            .get("supported_formats")
+            .is_some_and(valid_supported_formats);
+    let modern = match (pack.get("min_format"), pack.get("max_format")) {
+        (Some(min), Some(max)) => {
+            is_format_value(min) && is_format_value(max) && format_range_is_ordered(min, max)
+        }
+        _ => false,
+    };
+    if legacy || modern {
+        Ok(())
+    } else {
+        Err("pack.mcmeta has an invalid pack format".to_string())
+    }
+}
+
+fn is_format_number(value: &Value) -> bool {
+    value.as_u64().is_some()
+}
+
+/// A format is one integer or `[major]` / `[major, minor]`, as used since
+/// Minecraft 1.21.9. Some modern packs also write their range as `[93]`.
+fn is_format_value(value: &Value) -> bool {
+    if is_format_number(value) {
+        return true;
+    }
+    let Some(items) = value.as_array() else {
+        return false;
+    };
+    (1..=2).contains(&items.len()) && items.iter().all(is_format_number)
+}
+
+fn valid_supported_formats(value: &Value) -> bool {
+    if is_format_number(value) {
+        return true;
+    }
+    if let Some(items) = value.as_array() {
+        return (1..=2).contains(&items.len()) && items.iter().all(is_format_number);
+    }
+    if let Some(range) = value.as_object() {
+        return range.get("min_inclusive").is_some_and(is_format_value)
+            && range.get("max_inclusive").is_some_and(is_format_value);
+    }
+    false
+}
+
+fn format_parts(value: &Value, is_max: bool) -> Option<(u64, u64)> {
+    if let Some(number) = value.as_u64() {
+        return Some((number, if is_max { u64::MAX } else { 0 }));
+    }
+    let items = value.as_array()?;
+    let major = items.first()?.as_u64()?;
+    let minor = if items.len() == 2 {
+        items[1].as_u64()?
+    } else if is_max {
+        u64::MAX
+    } else {
+        0
+    };
+    Some((major, minor))
+}
+
+fn format_range_is_ordered(min: &Value, max: &Value) -> bool {
+    match (format_parts(min, false), format_parts(max, true)) {
+        (Some(min), Some(max)) => min <= max,
+        _ => false,
+    }
 }
 
 /// Merges the selected packs into one ZIP. The first name has the highest
@@ -146,22 +307,22 @@ pub fn build_required(
 
             let Some(meta) = meta else {
                 return Err(format!(
-                    "{} has no pack.mcmeta at its root, so it is not a resource pack.",
+                    "{} cannot be served: pack.mcmeta is missing from the zip.",
                     selected[0]
                 ));
             };
-            let mut value: Value = serde_json::from_slice(&meta)
-                .map_err(|error| format!("{} has an invalid pack.mcmeta: {error}", selected[0]))?;
+            let mut value: Value = serde_json::from_slice(&meta).map_err(|_| {
+                format!(
+                    "{} cannot be served: pack.mcmeta is not valid JSON.",
+                    selected[0]
+                )
+            })?;
+            validate_pack_meta(&value)
+                .map_err(|reason| format!("{} cannot be served: {reason}.", selected[0]))?;
             let pack = value
                 .get_mut("pack")
                 .and_then(Value::as_object_mut)
-                .ok_or_else(|| format!("{} has no pack object in pack.mcmeta.", selected[0]))?;
-            if !pack.contains_key("pack_format") && !pack.contains_key("supported_formats") {
-                return Err(format!(
-                    "{} does not state a resource-pack format.",
-                    selected[0]
-                ));
-            }
+                .ok_or_else(|| format!("{} has no pack section in pack.mcmeta.", selected[0]))?;
             pack.insert(
                 "description".to_string(),
                 Value::String(format!(
@@ -355,6 +516,154 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("pack.mcmeta"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn modern_min_and_max_formats_are_accepted_and_kept_when_merged() {
+        let dir = scratch("modern");
+        let meta =
+            br#"{"pack":{"min_format":[93],"max_format":[97],"description":"Default Dark Mode"}}"#;
+        fs::write(
+            dir.join("resourcepacks/Default-Dark-Mode-26.3-2026.12.0.zip"),
+            pack(&[("pack.mcmeta", meta), ("assets/dark/icon.png", b"png")]),
+        )
+        .unwrap();
+        let path = dir.join("resourcepacks/Default-Dark-Mode-26.3-2026.12.0.zip");
+        assert_eq!(check_pack_file(&path), Ok(()));
+        let checks = check_installed_packs(&dir);
+        assert_eq!(
+            checks.get("default-dark-mode-26.3-2026.12.0.zip"),
+            Some(&Ok(()))
+        );
+
+        let built = build_required(
+            &dir,
+            &dir.join("app"),
+            "server",
+            &["Default-Dark-Mode-26.3-2026.12.0.zip".to_string()],
+        )
+        .unwrap();
+        let file = fs::File::open(&built.path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut text = String::new();
+        archive
+            .by_name("pack.mcmeta")
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["pack"]["min_format"], serde_json::json!([93]));
+        assert_eq!(value["pack"]["max_format"], serde_json::json!([97]));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_formats_and_supported_ranges_are_accepted() {
+        let dir = scratch("legacy");
+        let cases: [(&str, &[u8]); 4] = [
+            (
+                "Legacy.zip",
+                br#"{"pack":{"pack_format":15,"description":"Legacy"}}"#,
+            ),
+            (
+                "Range.zip",
+                br#"{"pack":{"pack_format":15,"supported_formats":[15,18],"description":"Range"}}"#,
+            ),
+            (
+                "ObjectRange.zip",
+                br#"{"pack":{"pack_format":15,"supported_formats":{"min_inclusive":15,"max_inclusive":18},"description":"Object"}}"#,
+            ),
+            (
+                "ModernInts.zip",
+                br#"{"pack":{"min_format":93,"max_format":97,"description":"Modern"}}"#,
+            ),
+        ];
+        for (name, meta) in cases {
+            let path = dir.join("resourcepacks").join(name);
+            fs::write(&path, pack(&[("pack.mcmeta", meta)])).unwrap();
+            assert_eq!(check_pack_file(&path), Ok(()), "{name}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn invalid_or_missing_metadata_has_a_short_reason() {
+        let dir = scratch("invalid");
+        let cases: [(&str, Vec<u8>, &str); 6] = [
+            (
+                "NoFormat.zip",
+                pack(&[("pack.mcmeta", br#"{"pack":{"description":"None"}}"#)]),
+                "does not declare a pack format",
+            ),
+            (
+                "BadFormat.zip",
+                pack(&[("pack.mcmeta", br#"{"pack":{"pack_format":"15"}}"#)]),
+                "invalid pack format",
+            ),
+            (
+                "OnlyMin.zip",
+                pack(&[("pack.mcmeta", br#"{"pack":{"min_format":93}}"#)]),
+                "invalid pack format",
+            ),
+            (
+                "Reversed.zip",
+                pack(&[(
+                    "pack.mcmeta",
+                    br#"{"pack":{"min_format":[97,2],"max_format":[97,1]}}"#,
+                )]),
+                "invalid pack format",
+            ),
+            (
+                "Nested.zip",
+                pack(&[(
+                    "Default-Dark-Mode/pack.mcmeta",
+                    br#"{"pack":{"pack_format":15}}"#,
+                )]),
+                "not at the zip root",
+            ),
+            (
+                "NoMeta.zip",
+                pack(&[("assets/example/a.txt", b"a")]),
+                "missing from the zip",
+            ),
+        ];
+        for (name, bytes, expected) in cases {
+            let path = dir.join("resourcepacks").join(name);
+            fs::write(&path, bytes).unwrap();
+            let error = check_pack_file(&path).unwrap_err();
+            assert!(error.contains(expected), "{name}: {error}");
+        }
+        let broken = dir.join("resourcepacks/Broken.zip");
+        fs::write(&broken, b"not a zip").unwrap();
+        assert_eq!(
+            check_pack_file(&broken).unwrap_err(),
+            "Not a valid ZIP file"
+        );
+        let checks = check_installed_packs(&dir);
+        assert!(checks["noformat.zip"].is_err());
+        assert!(checks["nometa.zip"].is_err());
+        assert!(!checks.contains_key("readme.txt"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn serving_an_invalid_pack_explains_the_reason() {
+        let dir = scratch("serve-invalid");
+        fs::write(
+            dir.join("resourcepacks/NoFormat.zip"),
+            pack(&[("pack.mcmeta", br#"{"pack":{"description":"None"}}"#)]),
+        )
+        .unwrap();
+        let error = build_required(
+            &dir,
+            &dir.join("app"),
+            "server",
+            &["NoFormat.zip".to_string()],
+        )
+        .unwrap_err();
+        assert!(error.contains("NoFormat.zip cannot be served"));
+        assert!(error.contains("does not declare a pack format"));
         let _ = fs::remove_dir_all(dir);
     }
 }

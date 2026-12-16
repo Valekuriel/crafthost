@@ -485,8 +485,14 @@ pub fn danger_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 pub fn ghost_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let response = ui.add(
-        egui::Button::new(egui::RichText::new(text).color(palette().text))
+    ghost_button_enabled(ui, text, true)
+}
+
+pub fn ghost_button_enabled(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    let color = if enabled { palette().text } else { muted() };
+    let response = ui.add_enabled(
+        enabled,
+        egui::Button::new(egui::RichText::new(text).color(color))
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::new(1.0_f32, line()))
             .corner_radius(egui::CornerRadius::ZERO)

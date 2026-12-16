@@ -6449,6 +6449,14 @@ fn mods_browse_live_snapshot() {
 }
 
 fn write_resource_pack(path: &Path, description: &str, files: &[(&str, &[u8])]) {
+    write_resource_pack_with_meta(
+        path,
+        format!(r#"{{"pack":{{"pack_format":15,"description":"{description}"}}}}"#).as_bytes(),
+        files,
+    );
+}
+
+fn write_resource_pack_with_meta(path: &Path, meta: &[u8], files: &[(&str, &[u8])]) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap();
     }
@@ -6456,10 +6464,7 @@ fn write_resource_pack(path: &Path, description: &str, files: &[(&str, &[u8])]) 
     let mut zip = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default();
     zip.start_file("pack.mcmeta", options).unwrap();
-    zip.write_all(
-        format!(r#"{{"pack":{{"pack_format":15,"description":"{description}"}}}}"#).as_bytes(),
-    )
-    .unwrap();
+    zip.write_all(meta).unwrap();
     for (name, bytes) in files {
         zip.start_file(*name, options).unwrap();
         zip.write_all(bytes).unwrap();
@@ -6638,6 +6643,101 @@ fn a_data_pack_dialog_never_reuses_the_resource_pack_row() {
     );
     assert!(harness.query_by_label("Pack link").is_none());
     snapshot_only(&mut harness, "mods_data_pack_details");
+}
+
+#[test]
+fn installed_resource_packs_are_checked_before_serving_and_modern_formats_work() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("mods-pack-check");
+    write_resource_pack_with_meta(
+        &dir.join("resourcepacks/A-Dark.zip"),
+        br#"{"pack":{"min_format":[93],"max_format":[97],"description":"Dark"}}"#,
+        &[("assets/dark.txt", b"dark")],
+    );
+    write_resource_pack(
+        &dir.join("resourcepacks/B-Legacy.zip"),
+        "Legacy",
+        &[("assets/legacy.txt", b"legacy")],
+    );
+    write_resource_pack_with_meta(
+        &dir.join("resourcepacks/C-NoFormat.zip"),
+        br#"{"pack":{"description":"No format"}}"#,
+        &[("assets/none.txt", b"none")],
+    );
+    let nested = dir.join("resourcepacks/D-Nested.zip");
+    let file = fs::File::create(&nested).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("Default-Dark-Mode/pack.mcmeta", options)
+        .unwrap();
+    zip.write_all(br#"{"pack":{"pack_format":15}}"#).unwrap();
+    zip.finish().unwrap();
+    fs::write(dir.join("resourcepacks/readme.txt"), "not a pack").unwrap();
+
+    let mut cfg = server_config("mods-pack-check", "Pack Check Server", &dir);
+    cfg.software = "Paper".to_string();
+    cfg.version = "26.4".to_string();
+    let app = make_app(&egui::Context::default(), vec![cfg]);
+    let mut harness = harness(app);
+
+    harness.get_by_label("Mods & Plugins").click();
+    harness.run_steps(2);
+    harness.get_by_label("Resource Packs").click();
+    harness.run_steps(2);
+    harness.get_by_label("Installed").click();
+    harness.run_steps(2);
+
+    assert!(harness
+        .query_by_label("Cannot serve: pack.mcmeta does not declare a pack format.")
+        .is_some());
+    assert!(harness
+        .query_by_label("Cannot serve: pack.mcmeta is not at the zip root.")
+        .is_some());
+    assert!(harness.query_by_label("A-Dark.zip").is_some());
+    assert!(harness.query_by_label("B-Legacy.zip").is_some());
+    assert!(harness.query_by_label("readme.txt").is_none());
+
+    let serve_states: Vec<bool> = harness
+        .get_all_by_label("Serve this pack")
+        .map(|node| node.is_disabled())
+        .collect();
+    assert_eq!(
+        serve_states,
+        vec![false, false, true, true],
+        "only the two valid packs may be served"
+    );
+    let use_states: Vec<bool> = harness
+        .get_all_by_label("Use")
+        .map(|node| node.is_disabled())
+        .collect();
+    assert_eq!(use_states, vec![false, false, true, true]);
+
+    harness.get_all_by_label("Use").next().unwrap().click();
+    harness.run_steps(1);
+    harness.get_all_by_label("Use").nth(1).unwrap().click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness
+            .state()
+            .server_ui
+            .get("mods-pack-check")
+            .unwrap()
+            .catalog
+            .browse
+            .selected_packs,
+        vec!["A-Dark.zip".to_string(), "B-Legacy.zip".to_string()]
+    );
+    harness.get_by_label("Serve required pack (2)");
+    harness
+        .get_all_by_label("Serve this pack")
+        .next()
+        .unwrap()
+        .click();
+    harness.run_steps(2);
+    assert!(harness
+        .query_by_label("Serve A-Dark.zip to players")
+        .is_some());
 }
 
 #[test]
@@ -22648,6 +22748,166 @@ fn sharing_grants_view_or_control_and_managers_alone_share_or_delete() {
             && entry.actor == owner_name
             && entry.target == "Share Bob"
     }));
+}
+
+#[test]
+fn account_rename_follows_role_rules_and_is_audited() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = app_with_identity(&ctx, Vec::new());
+    let owner_name = app.current_user().unwrap().username.clone();
+    let owner_id = app.current_user_id();
+    app.change_own_password("owner-pass-123").unwrap();
+    app.create_user_account("admin", Role::Admin, "admin-pass-123")
+        .unwrap();
+    app.create_user_account("alice", Role::User, "alice-pass-123")
+        .unwrap();
+    app.create_user_account("other-admin", Role::Admin, "other-pass-123")
+        .unwrap();
+    let admin_id = app.users.find_by_name("admin").unwrap().id.clone();
+    let alice_id = app.users.find_by_name("alice").unwrap().id.clone();
+    let other_admin_id = app.users.find_by_name("other-admin").unwrap().id.clone();
+
+    // The owner can rename itself and any other account.
+    app.rename_user_account(&owner_id, "OwnerNew").unwrap();
+    assert_eq!(app.current_user().unwrap().username, "OwnerNew");
+    app.rename_user_account(&alice_id, "AliceNew").unwrap();
+    assert_eq!(app.users.find(&alice_id).unwrap().username, "AliceNew");
+    let before_noop = audit::read_all_in(&crafthost::model::data_dir()).len();
+    app.rename_user_account(&alice_id, "AliceNew").unwrap();
+    assert_eq!(
+        audit::read_all_in(&crafthost::model::data_dir()).len(),
+        before_noop,
+        "renaming to the same name is a no-op"
+    );
+    assert!(app.rename_user_account(&alice_id, "ownErnew").is_err());
+    assert!(app.rename_user_account(&alice_id, "Bad Name").is_err());
+
+    // An admin renames normal users and itself, but not owners or other admins.
+    app.sign_out().unwrap();
+    app.sign_in("admin", "admin-pass-123").unwrap();
+    app.rename_user_account(&alice_id, "AliceTwo").unwrap();
+    assert!(app.rename_user_account(&owner_id, "Boss").is_err());
+    assert!(app
+        .rename_user_account(&other_admin_id, "OtherTwo")
+        .is_err());
+    app.rename_user_account(&admin_id, "AdminNew").unwrap();
+    assert_eq!(app.current_user().unwrap().username, "AdminNew");
+
+    // A normal user renames only itself; the new name signs in, the old does not.
+    app.sign_out().unwrap();
+    assert!(app.sign_in("AliceNew", "alice-pass-123").is_err());
+    app.sign_in("AliceTwo", "alice-pass-123").unwrap();
+    app.rename_user_account(&alice_id, "AliceThree").unwrap();
+    assert!(app.rename_user_account(&owner_id, "Boss").is_err());
+    assert!(app.rename_user_account(&admin_id, "AdminTwo").is_err());
+    app.sign_out().unwrap();
+    app.sign_in("AliceThree", "alice-pass-123").unwrap();
+
+    let entries = audit::read_all_in(&crafthost::model::data_dir());
+    assert!(entries.iter().any(|entry| {
+        entry.action == audit::action::USER_RENAME
+            && entry.actor == "OwnerNew"
+            && entry.target == "OwnerNew"
+            && entry.detail == format!("{owner_name} -> OwnerNew")
+    }));
+    assert!(entries.iter().any(|entry| {
+        entry.action == audit::action::USER_RENAME
+            && entry.actor == "OwnerNew"
+            && entry.target == "AliceNew"
+            && entry.detail == "alice -> AliceNew"
+    }));
+    assert!(entries.iter().any(|entry| {
+        entry.action == audit::action::USER_RENAME
+            && entry.actor == "admin"
+            && entry.target == "AliceTwo"
+            && entry.detail == "AliceNew -> AliceTwo"
+    }));
+    assert!(entries.iter().any(|entry| {
+        entry.action == audit::action::USER_RENAME
+            && entry.actor == "AdminNew"
+            && entry.target == "AdminNew"
+            && entry.detail == "admin -> AdminNew"
+    }));
+    assert!(entries.iter().any(|entry| {
+        entry.action == audit::action::USER_RENAME
+            && entry.actor == "AliceThree"
+            && entry.target == "AliceThree"
+            && entry.detail == "AliceTwo -> AliceThree"
+    }));
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.action == audit::action::USER_RENAME)
+            .count(),
+        5,
+        "failed and no-op renames must not enter the audit log"
+    );
+}
+
+#[test]
+fn users_can_rename_themselves_and_owner_renames_other_accounts_in_the_window() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = app_with_identity(&ctx, Vec::new());
+    let owner_name = app.current_user().unwrap().username.clone();
+    app.change_own_password("owner-pass-123").unwrap();
+    app.create_user_account("bob", Role::User, "bob-pass-123")
+        .unwrap();
+    let bob_id = app.users.find_by_name("bob").unwrap().id.clone();
+    app.open_users();
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    harness
+        .get_by_label(&format!("Rename {owner_name}"))
+        .click();
+    harness.run_steps(2);
+    replace_text(
+        &mut harness,
+        &format!("New name for {owner_name}"),
+        "OwnerNew",
+    );
+    harness.get_by_label("Save name").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().current_user().unwrap().username, "OwnerNew");
+    harness.get_by_label("Signed in as OwnerNew (Owner)");
+    harness.get_by_label(&format!("Renamed {owner_name} to OwnerNew."));
+    assert!(harness
+        .query_by_label(&format!("New name for {owner_name}"))
+        .is_none());
+
+    harness.get_by_label("Rename bob").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "New name for bob", "Robert");
+    harness.get_by_label("Save name").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().users.find(&bob_id).unwrap().username,
+        "Robert"
+    );
+    harness.get_by_label("Renamed bob to Robert.");
+
+    harness.get_by_label("Rename Robert").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "New name for Robert", "Bad Name");
+    harness.get_by_label("Save name").click();
+    harness.run_steps(2);
+    harness.get_by_label("Use letters, numbers, dots, dashes or underscores in the user name.");
+    harness.get_by_label("New name for Robert");
+    replace_text(&mut harness, "New name for Robert", "ownernew");
+    harness.get_by_label("Save name").click();
+    harness.run_steps(2);
+    harness.get_by_label("The user name ownernew is already in use.");
+    harness.get_by_label("Cancel rename").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("New name for Robert").is_none());
+    assert_eq!(
+        harness.state().users.find(&bob_id).unwrap().username,
+        "Robert"
+    );
 }
 
 #[test]

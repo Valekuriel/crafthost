@@ -155,16 +155,35 @@ pub fn run(args: &[OsString]) -> i32 {
     let stderr = io::stderr();
     let mut out = stdout.lock();
     let mut err = stderr.lock();
-    let mut input = io::stdin().lock();
     let data_dir = crate::model::data_dir();
-    run_inner(
-        args,
-        AppConfig::load(),
-        Some(&data_dir),
-        &mut input,
-        &mut out,
-        &mut err,
-    )
+    let parsed: Vec<String> = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    if matches!(parse_args(&parsed), Ok(Command::Tui)) {
+        // The TUI reads the console from its own reader thread. Holding the
+        // process stdin lock here would block that thread, so the dispatcher
+        // gets an empty reader and the TUI owns stdin.
+        let mut input = io::empty();
+        run_inner(
+            args,
+            AppConfig::load(),
+            Some(&data_dir),
+            &mut input,
+            &mut out,
+            &mut err,
+        )
+    } else {
+        let mut input = io::stdin().lock();
+        run_inner(
+            args,
+            AppConfig::load(),
+            Some(&data_dir),
+            &mut input,
+            &mut out,
+            &mut err,
+        )
+    }
 }
 
 /// Runs one command against an explicit configuration. Tests use this to
@@ -2372,8 +2391,33 @@ pub fn repair_cli_path() -> Result<String, String> {
     }
 }
 
+/// PowerShell command for the Open CLI button. The release exe is a GUI
+/// subsystem program, so PowerShell does not wait for it when called directly.
+/// `Start-Process -NoNewWindow` runs it in this console and `WaitForExit` keeps
+/// PowerShell in the foreground until the TUI ends, with no prompt left behind.
+#[cfg(windows)]
+fn cli_terminal_powershell_args() -> Vec<String> {
+    vec![
+        "-NoLogo".to_string(),
+        "-NoProfile".to_string(),
+        "-Command".to_string(),
+        "$p = Start-Process -FilePath $env:CRAFTHOST_CLI_EXE -ArgumentList 'tui' -NoNewWindow -PassThru; $null = $p.Handle; $p.WaitForExit(); exit $p.ExitCode".to_string(),
+    ]
+}
+
+/// cmd fallback for the Open CLI button. `/B` keeps the TUI in this console and
+/// `/WAIT` keeps cmd alive until it ends.
+#[cfg(windows)]
+fn cli_terminal_cmd_args() -> Vec<String> {
+    vec![
+        "/D".to_string(),
+        "/C".to_string(),
+        "start \"\" /B /WAIT \"%CRAFTHOST_CLI_EXE%\" tui".to_string(),
+    ]
+}
+
 /// Open a real terminal with this app folder first on PATH. PowerShell is the
-/// first choice, cmd the second, and the full exe path the last resort.
+/// first choice and cmd the second. Both wait for `crafthost tui` to end.
 #[cfg(windows)]
 pub fn open_cli_terminal() -> Result<(), String> {
     use std::os::windows::process::CommandExt;
@@ -2386,15 +2430,13 @@ pub fn open_cli_terminal() -> Result<(), String> {
     let path = child_path_with(folder);
     let mut errors = Vec::new();
     for (program, args) in [
-        (
-            "powershell.exe",
-            vec!["-NoLogo", "-NoExit", "-Command", "crafthost tui"],
-        ),
-        ("cmd.exe", vec!["/D", "/K", "crafthost tui"]),
+        ("powershell.exe", cli_terminal_powershell_args()),
+        ("cmd.exe", cli_terminal_cmd_args()),
     ] {
         match std::process::Command::new(program)
             .args(&args)
             .env("PATH", &path)
+            .env("CRAFTHOST_CLI_EXE", &exe)
             .creation_flags(CREATE_NEW_CONSOLE)
             .spawn()
         {
@@ -2402,19 +2444,11 @@ pub fn open_cli_terminal() -> Result<(), String> {
             Err(error) => errors.push(format!("{program}: {error}")),
         }
     }
-    match std::process::Command::new(&exe)
-        .arg("tui")
-        .env("PATH", &path)
-        .creation_flags(CREATE_NEW_CONSOLE)
-        .spawn()
-    {
-        Ok(_) => Ok(()),
-        Err(error) => Err(format!(
-            "Could not open a terminal ({}; full path: {error}). Run this in PowerShell: & '{}' tui",
-            errors.join("; "),
-            exe.display()
-        )),
-    }
+    Err(format!(
+        "Could not open a terminal ({}). Run this in PowerShell: Start-Process -FilePath '{}' -ArgumentList 'tui' -NoNewWindow -Wait",
+        errors.join("; "),
+        exe.display()
+    ))
 }
 
 #[cfg(not(windows))]
@@ -3155,6 +3189,29 @@ mod tests {
             vec![r"C:\Keep", r"C:\Other"]
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_open_cli_shell_waits_for_the_tui_without_a_prompt() {
+        let powershell = cli_terminal_powershell_args();
+        assert!(powershell.iter().any(|arg| arg == "-NoProfile"));
+        assert!(!powershell.iter().any(|arg| arg == "-NoExit"));
+        let command = powershell.last().unwrap();
+        assert!(command.contains("Start-Process"));
+        assert!(command.contains("CRAFTHOST_CLI_EXE"));
+        assert!(command.contains("-NoNewWindow"));
+        assert!(command.contains("$null = $p.Handle"));
+        assert!(command.contains("WaitForExit"));
+        assert!(command.contains("exit $p.ExitCode"));
+        assert!(!command.contains("crafthost tui"));
+
+        let cmd = cli_terminal_cmd_args();
+        assert!(!cmd.iter().any(|arg| arg == "/K"));
+        let command = cmd.last().unwrap();
+        assert!(command.contains("/B"));
+        assert!(command.contains("/WAIT"));
+        assert!(command.contains("CRAFTHOST_CLI_EXE"));
     }
 
     #[cfg(windows)]

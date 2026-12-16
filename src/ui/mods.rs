@@ -101,6 +101,11 @@ impl App {
         if !cat.browse.packs_loaded {
             let path = packs::selection_path(&crate::model::data_dir(), id);
             cat.browse.selected_packs = packs::load_selection(&path);
+            cat.browse.pack_checks = packs::check_installed_packs(&cfg.dir);
+            let checks = &cat.browse.pack_checks;
+            cat.browse
+                .selected_packs
+                .retain(|name| !matches!(checks.get(&name.to_ascii_lowercase()), Some(Err(_))));
             cat.browse.packs_loaded = true;
         }
         ensure_search(&mut cat.browse, &base, &cfg.version, now);
@@ -216,6 +221,9 @@ impl App {
                     };
                     self.start_content_install(id, plan);
                     cat.browse.records_loaded = false;
+                    if kind == InstallContentKind::ResourcePacks {
+                        cat.browse.packs_loaded = false;
+                    }
                 }
                 Action::Toggle {
                     file,
@@ -246,17 +254,34 @@ impl App {
                     }
                 }
                 Action::Serve(file_name) => {
-                    let selected = vec![file_name];
-                    match self.build_serve_pack(&cfg.dir, id, &selected) {
-                        Ok(pack) => cat.browse.serve = Some(pack),
-                        Err(error) => self.toast(error, true),
+                    if let Some(Err(reason)) =
+                        cat.browse.pack_checks.get(&file_name.to_ascii_lowercase())
+                    {
+                        self.toast(format!("{file_name} cannot be served: {reason}."), true);
+                    } else {
+                        let selected = vec![file_name];
+                        match self.build_serve_pack(&cfg.dir, id, &selected) {
+                            Ok(pack) => cat.browse.serve = Some(pack),
+                            Err(error) => self.toast(error, true),
+                        }
                     }
                 }
                 Action::ServeSelected => {
-                    if cat.browse.selected_packs.is_empty() {
+                    let selected: Vec<String> = cat
+                        .browse
+                        .selected_packs
+                        .iter()
+                        .filter(|name| {
+                            !matches!(
+                                cat.browse.pack_checks.get(&name.to_ascii_lowercase()),
+                                Some(Err(_))
+                            )
+                        })
+                        .cloned()
+                        .collect();
+                    if selected.is_empty() {
                         self.toast("Choose at least one resource pack first.", true);
                     } else {
-                        let selected = cat.browse.selected_packs.clone();
                         match self.build_serve_pack(&cfg.dir, id, &selected) {
                             Ok(pack) => cat.browse.serve = Some(pack),
                             Err(error) => self.toast(error, true),
@@ -265,7 +290,11 @@ impl App {
                 }
                 Action::TogglePack(file_name, selected) => {
                     if selected {
-                        if !cat
+                        if let Some(Err(reason)) =
+                            cat.browse.pack_checks.get(&file_name.to_ascii_lowercase())
+                        {
+                            self.toast(format!("{file_name} cannot be served: {reason}."), true);
+                        } else if !cat
                             .browse
                             .selected_packs
                             .iter()
@@ -1425,13 +1454,31 @@ fn installed(
                             rect.bottom() - 0.5,
                             Stroke::new(1.0_f32, theme::line()),
                         );
+                        let pack_error = if row.kind == ContentKind::ResourcePacks {
+                            match browse.pack_checks.get(&row.file_name.to_ascii_lowercase()) {
+                                Some(Ok(())) => None,
+                                Some(Err(error)) => Some(error.clone()),
+                                None => Some("not checked yet; press Refresh folder".to_string()),
+                            }
+                        } else {
+                            None
+                        };
                         ui.horizontal(|ui| {
                             if row.kind == ContentKind::ResourcePacks {
                                 let mut selected = browse
                                     .selected_packs
                                     .iter()
                                     .any(|name| name.eq_ignore_ascii_case(&row.file_name));
-                                if ui.checkbox(&mut selected, "Use").changed() {
+                                let response = ui.add_enabled(
+                                    pack_error.is_none(),
+                                    egui::Checkbox::new(&mut selected, "Use"),
+                                );
+                                let response = match &pack_error {
+                                    Some(error) => response
+                                        .on_disabled_hover_text(format!("Cannot serve: {error}.")),
+                                    None => response,
+                                };
+                                if response.changed() {
                                     actions
                                         .push(Action::TogglePack(row.file_name.clone(), selected));
                                 }
@@ -1475,12 +1522,30 @@ fn installed(
                                         theme::muted()
                                     }),
                                 );
+                                if let Some(error) = &pack_error {
+                                    ui.label(
+                                        RichText::new(format!("Cannot serve: {error}."))
+                                            .size(9.5)
+                                            .color(theme::red()),
+                                    );
+                                }
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if row.kind == ContentKind::ResourcePacks
-                                    && theme::ghost_button(ui, "Serve this pack").clicked()
-                                {
-                                    actions.push(Action::Serve(row.file_name.clone()));
+                                if row.kind == ContentKind::ResourcePacks {
+                                    let serve = theme::ghost_button_enabled(
+                                        ui,
+                                        "Serve this pack",
+                                        pack_error.is_none(),
+                                    );
+                                    let serve = match &pack_error {
+                                        Some(error) => serve.on_disabled_hover_text(format!(
+                                            "Cannot serve: {error}."
+                                        )),
+                                        None => serve,
+                                    };
+                                    if serve.clicked() {
+                                        actions.push(Action::Serve(row.file_name.clone()));
+                                    }
                                 }
                                 if row.kind == ContentKind::DataPacks
                                     && theme::ghost_button(ui, "Data pack details").clicked()
