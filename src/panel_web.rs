@@ -1694,10 +1694,10 @@ impl ServerNodes for PanelNodeRouter {
 /// with a small fake so the start/open flow runs without a real listener.
 pub trait RunningPanel: Send {
     fn url(&self) -> String;
-    /// Loopback address shown in the desktop UI. The port stays in the browser
-    /// URL and is never listed as an open port.
+    /// Full loopback address shown in the desktop UI, including the port, so
+    /// the user can see where the panel is listening.
     fn display_address(&self) -> String {
-        "https://127.0.0.1".to_string()
+        self.url()
     }
     fn wait_until_ready(&self) -> Result<(), String> {
         Ok(())

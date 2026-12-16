@@ -24176,7 +24176,7 @@ fn start_chooser_web_panel_starts_once_and_reuses_the_running_panel() {
     harness.get_by_label("Hub").click();
     harness.run_steps(2);
     assert!(harness
-        .query_by_label("Panel running at https://127.0.0.1")
+        .query_by_label("Panel running at https://127.0.0.1:45678")
         .is_some());
     harness.get_by_label("Open again").click();
     harness.run_steps(2);

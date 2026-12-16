@@ -598,26 +598,44 @@ pub fn open_official(path: &Path) -> Result<(), String> {
 }
 
 /// Opens one web link with the platform's own opener. No embedded browser.
+#[cfg(windows)]
 fn spawn_url(url: &str) -> std::io::Result<()> {
-    #[cfg(windows)]
-    let mut command = {
-        let mut command = Command::new("explorer.exe");
-        command.arg(url);
-        command
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    // explorer.exe treats a loopback URL with a port as a file path and opens
+    // File Explorer. ShellExecuteW "open" hands the full URL to the default
+    // browser instead.
+    let operation: Vec<u16> = "open\0".encode_utf16().collect();
+    let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
     };
-    #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut command = Command::new("open");
-        command.arg(url);
-        command
-    };
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    let mut command = {
-        let mut command = Command::new("xdg-open");
-        command.arg(url);
-        command
-    };
-    command.spawn().map(|_| ())
+    let code = result as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "ShellExecuteW failed with code {code}"
+        )))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_url(url: &str) -> std::io::Result<()> {
+    Command::new("open").arg(url).spawn().map(|_| ())
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn spawn_url(url: &str) -> std::io::Result<()> {
+    Command::new("xdg-open").arg(url).spawn().map(|_| ())
 }
 
 pub fn open_url(url: &str) -> Result<(), String> {
