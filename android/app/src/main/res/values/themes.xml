@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Crafthost" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/ch_bg</item>
+        <item name="android:colorAccent">@color/ch_accent</item>
+        <item name="android:statusBarColor">@color/ch_bg</item>
+        <item name="android:navigationBarColor">@color/ch_bg</item>
+        <item name="android:textColorPrimary">@color/ch_text</item>
+        <item name="android:textColorSecondary">@color/ch_muted</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

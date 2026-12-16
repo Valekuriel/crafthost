@@ -43,8 +43,8 @@
     </header>
 
     <nav id="mobile-nav" class="mobile-nav" aria-label="Panel sections">
-      <button class="mobile-nav-button active" data-view="dashboard" type="button">Dashboard</button>
-      <button class="mobile-nav-button" data-view="servers" type="button">Servers</button>
+      <button class="mobile-nav-button active" data-view="dashboard" type="button">Servers</button>
+      <button class="mobile-nav-button" data-view="servers" type="button">Server</button>
       <button class="mobile-nav-button" data-view="nodes" type="button">Nodes</button>
       <button class="mobile-nav-button" data-view="create" type="button">Create</button>
     </nav>
@@ -115,13 +115,19 @@
 
       <main class="content">
         <section id="mobile-dashboard" class="mobile-dashboard" hidden>
-          <div class="mobile-view-head">
-            <h2>Dashboard</h2>
-            <button id="mobile-dashboard-refresh" class="btn small" type="button">Refresh</button>
+          <div class="mobile-view-head library-head">
+            <div>
+              <p class="eyebrow">YOUR LIBRARY</p>
+              <h2 class="library-title">Servers</h2>
+              <p id="library-summary" class="muted small library-lead"></p>
+            </div>
+            <div class="library-head-actions">
+              <button id="mobile-dashboard-refresh" class="btn small" type="button">Refresh</button>
+              <button id="mobile-new-server" class="btn small primary" type="button">+ New server</button>
+            </div>
           </div>
           <p id="mobile-dashboard-notice" class="notice" role="status" hidden></p>
-          <p class="muted small">Server status at a glance. Open a server to use its console, files and backups.</p>
-          <div id="dashboard-cards" class="dashboard-cards"></div>
+          <div id="dashboard-cards" class="library-cards"></div>
           <p id="dashboard-empty" class="muted small" hidden>No servers are available to this account.</p>
         </section>
 

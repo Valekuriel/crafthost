@@ -201,6 +201,12 @@ pub struct ServerSummary {
     pub node_id: String,
     pub version: String,
     pub software: String,
+    pub folder: String,
+    pub port: u16,
+    pub memory_mb: u32,
+    pub java_major: Option<u32>,
+    pub players_online: Option<u32>,
+    pub players_max: Option<u32>,
     pub status: String,
     pub status_label: String,
     pub running: bool,
@@ -577,7 +583,8 @@ impl PanelService {
             if !access.can_view() {
                 continue;
             }
-            let (status, status_label, running, active, error) = match self.nodes.node_for(server) {
+            let node = self.nodes.node_for(server);
+            let (status, status_label, running, active, error) = match &node {
                 Ok(node) => {
                     let status = node.status(&server.id);
                     (
@@ -593,8 +600,38 @@ impl PanelService {
                     "Offline".to_string(),
                     false,
                     false,
-                    Some(error),
+                    Some(error.clone()),
                 ),
+            };
+            let (port, memory_mb, java_major, players_online, players_max) = match &node {
+                Ok(node) => {
+                    let properties = Self::read_properties(node.as_ref(), server);
+                    let players_max = Some(properties.get_u32("max-players", 20).max(1));
+                    let players_online = if running {
+                        match node.execute(NodeRequest::Players {
+                            server_id: server.id.clone(),
+                        }) {
+                            Ok(NodeReply::Players {
+                                players,
+                                online_count,
+                            }) => online_count.or(Some(players.len() as u32)),
+                            _ => None,
+                        }
+                    } else {
+                        Some(0)
+                    };
+                    let java_major = node
+                        .server_java_runtime(server)
+                        .map(|info| info.manifest.major);
+                    (
+                        properties.port(),
+                        server.memory_max_mb,
+                        java_major,
+                        players_online,
+                        players_max,
+                    )
+                }
+                Err(_) => (25565, server.memory_max_mb, None, None, None),
             };
             out.push(ServerSummary {
                 id: server.id.clone(),
@@ -602,6 +639,12 @@ impl PanelService {
                 node_id: server.node_id.clone(),
                 version: server.version.clone(),
                 software: server.software.clone(),
+                folder: path_display(&server.dir),
+                port,
+                memory_mb,
+                java_major,
+                players_online,
+                players_max,
                 status,
                 status_label,
                 running,

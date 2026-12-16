@@ -337,40 +337,117 @@
     if ((view === 'nodes' || view === 'create') && !state.nodesLoaded) loadNodes();
   }
 
+  function serverStatusLine(server) {
+    const label = server.status_label || server.status || '';
+    if (server.status === 'running') {
+      const players = server.players_online;
+      if (players === null || players === undefined) return label;
+      return `${label} · ${players} player${players === 1 ? '' : 's'} online`;
+    }
+    if (server.status === 'stopped') return 'Stopped · no Java process is running.';
+    return label;
+  }
+
+  function playButton(label, onClick) {
+    const button = el('button', 'btn primary play-button');
+    button.type = 'button';
+    button.append(el('span', 'play-icon'));
+    button.append(document.createTextNode(label));
+    button.addEventListener('click', onClick);
+    return button;
+  }
+
+  function openServerConsole(id) {
+    selectServer(id);
+    setMobileView('servers');
+    switchTab('console');
+  }
+
   function renderMobileDashboard() {
     const cards = $('dashboard-cards');
     cards.replaceChildren();
+    const summary = $('library-summary');
+    const count = state.servers.length;
+    if (summary) {
+      if (count === 0) {
+        summary.textContent = 'No servers yet. Create one to manage its console, files and backups.';
+      } else {
+        const states = state.servers
+          .map((server) => `${server.name} is ${String(server.status_label || server.status || 'unknown').toLowerCase()}`)
+          .join('; ');
+        summary.textContent = `${count} server${count === 1 ? '' : 's'} available. ${states}. Open a server to see its console, players, files and backups.`;
+      }
+    }
     for (const server of state.servers) {
-      const card = el('article', 'dashboard-card');
-      const head = el('div', 'dashboard-card-head');
-      head.append(el('strong', '', server.name));
-      const status = server.error ? 'error' : server.status;
-      head.append(el('span', `badge ${status}`, server.status_label || server.status));
-      card.append(head);
-      const meta = [server.software, server.version, server.access].filter(Boolean).join(' · ');
-      if (meta) card.append(el('p', 'muted small', meta));
-      if (server.error) card.append(el('p', 'error', server.error));
-      const actions = el('div', 'dashboard-card-actions');
+      const online = server.status === 'running';
+      const pending = server.status === 'starting' || server.status === 'stopping';
+      const card = el('article', `library-card ${online ? 'is-online' : 'is-offline'}`);
+      const thumb = el('div', 'library-thumb');
+      const image = el('img');
+      image.src = '/assets/hero.jpg';
+      image.alt = '';
+      image.loading = 'lazy';
+      thumb.append(image);
+      const pill = el('span', `library-status ${online ? 'online' : pending ? 'pending' : 'offline'}`);
+      pill.append(el('i'));
+      pill.append(document.createTextNode(server.status_label || server.status || 'Unknown'));
+      thumb.append(pill);
+      card.append(thumb);
+      const body = el('div', 'library-body');
+      const badges = el('div', 'chip-row library-badges');
+      if (server.software) badges.append(el('span', 'chip chip-blue', server.software));
+      if (server.version) badges.append(el('span', 'chip', `Minecraft ${server.version}`));
+      if (server.port) badges.append(el('span', 'chip chip-muted', `port ${server.port}`));
+      if (!server.can_control) {
+        badges.append(el('span', 'chip chip-muted', server.access ? `access ${server.access}` : 'view only'));
+      }
+      body.append(badges);
+      body.append(el('h3', 'library-name', server.name));
+      if (server.folder) body.append(el('p', 'library-path', server.folder));
+      const stats = el('div', 'library-stats');
+      let players = '—';
+      if (server.players_online !== null && server.players_online !== undefined) {
+        players = server.players_max !== null && server.players_max !== undefined
+          ? `${server.players_online} / ${server.players_max}`
+          : String(server.players_online);
+      }
+      const rows = [
+        ['Players', players],
+        ['Uptime', '—'],
+        ['Memory', server.memory_mb ? `${server.memory_mb} MB` : '—'],
+        ['Java', server.java_major ? String(server.java_major) : '—'],
+      ];
+      for (const [label, value] of rows) {
+        const item = el('div');
+        item.append(el('span', '', label));
+        item.append(el('strong', '', value));
+        stats.append(item);
+      }
+      body.append(stats);
+      const actions = el('div', 'library-actions');
       if (server.can_control) {
-        const start = el('button', 'btn small primary', 'Start');
-        start.type = 'button';
-        start.disabled = !!(server.active || server.status === 'starting' || server.status === 'stopping');
-        start.addEventListener('click', () => serverAction('start', server.id));
-        const stop = el('button', 'btn small', 'Stop');
+        if (server.active) {
+          actions.append(playButton('Play', () => openServerConsole(server.id)));
+        } else {
+          const start = playButton('Start', () => serverAction('start', server.id));
+          start.disabled = pending;
+          actions.append(start);
+        }
+      }
+      const open = el('button', 'btn', 'Open console');
+      open.type = 'button';
+      open.addEventListener('click', () => openServerConsole(server.id));
+      actions.append(open);
+      if (server.can_control) {
+        const stop = el('button', 'btn', 'Stop');
         stop.type = 'button';
         stop.disabled = !server.active;
         stop.addEventListener('click', () => serverAction('stop', server.id));
-        actions.append(start, stop);
+        actions.append(stop);
       }
-      const open = el('button', 'btn small', 'Console');
-      open.type = 'button';
-      open.addEventListener('click', () => {
-        selectServer(server.id);
-        setMobileView('servers');
-        switchTab('console');
-      });
-      actions.append(open);
-      card.append(actions);
+      actions.append(el('span', server.error ? 'library-state error' : 'library-state muted small', server.error || serverStatusLine(server)));
+      body.append(actions);
+      card.append(body);
       cards.append(card);
     }
     $('dashboard-empty').hidden = state.servers.length > 0;
@@ -395,6 +472,7 @@
     await loadServers();
     if (state.nodesLoaded) await loadNodes();
   });
+  $('mobile-new-server').addEventListener('click', () => setMobileView('create'));
   $('mobile-server-select').addEventListener('change', (event) => {
     selectServer(event.target.value);
   });

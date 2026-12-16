@@ -423,9 +423,19 @@ fn static_bundle_serves_html_css_and_js_with_security_headers() {
     let js = fx.web.handle(&HttpRequest::new("GET", "/assets/panel.js"));
     assert_eq!(js.status, 200);
     assert!(js.body_text().contains("X-CSRF-Token"));
+    let hero = fx.web.handle(&HttpRequest::new("GET", "/assets/hero.jpg"));
+    assert_eq!(hero.status, 200);
+    assert_eq!(hero.content_type, "image/jpeg");
+    assert!(hero.body.len() > 1000);
     assert_eq!(
         fx.web
             .handle(&HttpRequest::new("POST", "/assets/panel.js"))
+            .status,
+        405
+    );
+    assert_eq!(
+        fx.web
+            .handle(&HttpRequest::new("POST", "/assets/hero.jpg"))
             .status,
         405
     );
@@ -445,6 +455,11 @@ fn static_bundle_has_phone_navigation_and_no_overflow_rules() {
         "id=\"mobile-dashboard\"",
         "id=\"mobile-server-select\"",
         "id=\"dashboard-cards\"",
+        "YOUR LIBRARY",
+        "id=\"library-summary\"",
+        "id=\"mobile-new-server\"",
+        "+ New server",
+        "class=\"library-cards\"",
     ] {
         assert!(html.contains(marker), "HTML missing {marker}");
     }
@@ -463,6 +478,13 @@ fn static_bundle_has_phone_navigation_and_no_overflow_rules() {
         "word-break: break-word",
         "content: attr(data-label)",
         "font-size: 16px",
+        ".library-cards",
+        ".library-card",
+        ".library-thumb",
+        ".library-status",
+        ".library-stats",
+        ".library-actions",
+        "grid-template-columns: 1fr",
     ] {
         assert!(css.contains(marker), "CSS missing {marker}");
     }
@@ -478,6 +500,20 @@ fn static_bundle_has_phone_navigation_and_no_overflow_rules() {
         "dataset.mobileView",
         "dataset.label = 'Name'",
         "row-actions",
+        "library-card",
+        "library-thumb",
+        "/assets/hero.jpg",
+        "library-badges",
+        "library-name",
+        "library-path",
+        "library-stats",
+        "library-actions",
+        "players_online",
+        "players_max",
+        "memory_mb",
+        "java_major",
+        "Open console",
+        "Stopped · no Java process is running.",
     ] {
         assert!(js.contains(marker), "JS missing {marker}");
     }
@@ -532,6 +568,39 @@ fn owner_sign_in_creates_a_hashed_web_session_separate_from_desktop_and_cli() {
         servers.json_value().unwrap()["servers"][0]["name"],
         "Survival"
     );
+}
+
+#[test]
+fn server_summary_exposes_overview_card_fields() {
+    let fx = fixture("overview-card");
+    let session = login_at(&fx.web, "owner", 1_000);
+    let body = fx
+        .web
+        .handle_at(&get("/api/servers", &session), 1_002)
+        .json_value()
+        .unwrap();
+    let server = &body["servers"][0];
+    let folder = server["folder"].as_str().unwrap();
+    assert!(folder.ends_with("/server"), "{folder}");
+    assert_eq!(server["port"], 25570);
+    assert_eq!(server["memory_mb"], 4096);
+    assert_eq!(server["players_max"], 20);
+    assert_eq!(server["players_online"], 0);
+    assert!(server["java_major"].is_null());
+    assert_eq!(server["software"], "Paper");
+    assert_eq!(server["version"], "1.21.4");
+
+    let start = fx
+        .web
+        .handle_at(&post("/api/servers/s1/start", &session, json!({})), 1_003);
+    assert_eq!(start.status, 200, "{}", start.body_text());
+    let running = fx
+        .web
+        .handle_at(&get("/api/servers", &session), 1_004)
+        .json_value()
+        .unwrap();
+    assert_eq!(running["servers"][0]["running"], true);
+    assert!(running["servers"][0].get("port").is_some());
 }
 
 #[test]

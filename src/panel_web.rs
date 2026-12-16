@@ -47,6 +47,7 @@ const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-
 const INDEX_HTML: &str = include_str!("panel_assets/index.html");
 const PANEL_CSS: &str = include_str!("panel_assets/panel.css");
 const PANEL_JS: &str = include_str!("panel_assets/panel.js");
+const PANEL_HERO: &[u8] = include_bytes!("panel_assets/hero.jpg");
 
 // ------------------------------------------------------------------ requests
 
@@ -340,6 +341,17 @@ impl PanelWeb {
                 return method_not_allowed("GET");
             }
             return HttpResponse::text(200, "text/javascript; charset=utf-8", PANEL_JS);
+        }
+        if path == "/assets/hero.jpg" {
+            if method != "GET" {
+                return method_not_allowed("GET");
+            }
+            return HttpResponse {
+                status: 200,
+                content_type: "image/jpeg".to_string(),
+                headers: Vec::new(),
+                body: PANEL_HERO.to_vec(),
+            };
         }
         if path == "/favicon.ico" {
             if method != "GET" {

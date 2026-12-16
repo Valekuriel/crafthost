@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ch_bg">#1c1b19</color>
+    <color name="ch_surface">#232120</color>
+    <color name="ch_card">#292723</color>
+    <color name="ch_input">#181715</color>
+    <color name="ch_line">#39352e</color>
+    <color name="ch_line_strong">#52493a</color>
+    <color name="ch_text">#e7e1d6</color>
+    <color name="ch_strong">#f5efe4</color>
+    <color name="ch_muted">#a09788</color>
+    <color name="ch_accent">#d9a441</color>
+    <color name="ch_accent_dim">#3b301e</color>
+    <color name="ch_on_accent">#181510</color>
+    <color name="ch_red">#cf7b68</color>
+</resources>
