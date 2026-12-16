@@ -34,7 +34,7 @@ pub const VOID_HOSTING_PROMO: PartnerPromo = PartnerPromo {
     url: "https://voidhosting.vip/minecraft",
     cta: "View plans",
     disclosure: "Partner ad. Plans and availability are on their site.",
-    ad_label: "Sponsored partner",
+    ad_label: "Partner",
 };
 
 /// Returns the promotion when its on/off switch is set.
@@ -80,6 +80,15 @@ mod tests {
             active_promo().map(|promo| promo.sponsor),
             Some("Void Hosting")
         );
+    }
+
+    #[test]
+    fn partner_label_does_not_say_sponsored() {
+        let promo = active_promo().expect("promo is enabled");
+        assert_eq!(promo.ad_label, "Partner");
+        let lowered = promo.ad_label.to_ascii_lowercase();
+        assert!(!lowered.contains("sponsor"));
+        assert!(!lowered.contains("paid"));
     }
 
     #[test]

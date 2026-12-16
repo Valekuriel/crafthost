@@ -21391,6 +21391,11 @@ fn the_dashboard_shows_current_values_peaks_and_a_stopped_server() {
         "a stopped server keeps a real folder size"
     );
     if let Some(promo) = crafthost::partners::active_promo() {
+        assert_eq!(promo.ad_label, "Partner");
+        assert!(
+            harness.query_by_label("Sponsored partner").is_none(),
+            "the old sponsored label must not appear"
+        );
         for label in [
             promo.ad_label,
             promo.sponsor,
@@ -24265,6 +24270,7 @@ fn partner_card_shows_on_the_server_list_and_empty_landing_screen() {
     let Some(promo) = crafthost::partners::active_promo() else {
         return;
     };
+    assert_eq!(promo.ad_label, "Partner");
     let ctx = settled_ctx();
 
     let dir = server_dir("partner-list");
@@ -24293,6 +24299,10 @@ fn partner_card_shows_on_the_server_list_and_empty_landing_screen() {
     empty.show_server_list = true;
     let mut empty_harness = harness(empty);
     empty_harness.run_steps(2);
+    assert!(
+        empty_harness.query_by_label("Sponsored partner").is_none(),
+        "the old sponsored label must not appear on the landing screen"
+    );
     for label in [
         promo.ad_label,
         promo.sponsor,
