@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Align2, RichText};
 
-use super::common::card_header;
+use super::common::{card_header, help_text};
 use crate::app::App;
 use crate::audit;
 use crate::node::{
@@ -492,6 +492,10 @@ impl App {
                 .size(10.5)
                 .color(theme::muted()),
             );
+            help_text(
+                ui,
+                "Open Nodes adds, tests, disables or removes remote machines. The local node always stays available.",
+            );
         });
         if open {
             self.open_nodes();
@@ -555,6 +559,10 @@ impl App {
                         },
                     );
                 });
+                help_text(
+                    ui,
+                    "Refresh capacity reads CPU, memory and disk from reachable nodes. Offline or disabled nodes show no numbers.",
+                );
                 ui.label(
                     RichText::new(
                         "The local node stays on this computer over 127.0.0.1. Remote nodes use HTTPS with a pinned certificate fingerprint. Every enrollment or remote action needs an owner or admin account.",
@@ -756,6 +764,10 @@ impl App {
                                 });
                         }
 
+                        help_text(
+                            ui,
+                            "Test checks the connection. Disable keeps the record but stops using the node. Reconnect retries an offline node. Remove forgets it on this computer.",
+                        );
                         ui.add_space(10.0);
                         ui.label(RichText::new("Add remote node").size(13.0).strong());
                         ui.label(
@@ -811,12 +823,17 @@ impl App {
                             );
                             labelled_field(ui, "Join token", &mut join_token, 220.0);
                         });
-                        ui.label(
-                            RichText::new(
-                                "The certificate fingerprint is the SHA-256 hash of the node's TLS certificate. The node address defaults to port 443 without one.",
-                            )
-                            .size(10.0)
-                            .color(theme::muted()),
+                        help_text(
+                            ui,
+                            "Node name: a label to recognize this machine. HTTPS address: the remote node address; port 443 is used without one.",
+                        );
+                        help_text(
+                            ui,
+                            "Certificate fingerprint: SHA-256 hash of the node's TLS certificate. Join token: the one-time token from that node.",
+                        );
+                        help_text(
+                            ui,
+                            "Create join token makes a one-time token for another machine; it expires and is shown once.",
                         );
                         ui.add_space(4.0);
                         let can_add = can_manage

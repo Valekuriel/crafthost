@@ -8,6 +8,8 @@ use crate::presets::ServerPreset;
 use crate::theme;
 use crate::world_import;
 
+use super::common::help_text;
+
 impl App {
     /// Entry point at the top of Settings. The detailed flows live in dialogs
     /// so version migration, presets and multiworld stay discoverable without
@@ -38,6 +40,10 @@ impl App {
                 });
             });
             ui.add_space(4.0);
+            help_text(
+                ui,
+                "Switch software changes the loader after a safety backup and keeps worlds and player data. Server presets apply a saved setup. Multiworld adds worlds through Multiverse. Last switch report shows the latest change.",
+            );
             let commands = self
                 .server_ui
                 .get(id)

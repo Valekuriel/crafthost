@@ -18,3 +18,9 @@ pub(super) fn card_header(
     });
     ui.add_space(6.0);
 }
+
+/// One compact muted line that explains what an option does and how its on and
+/// off states differ. Kept short so the settings screens stay easy to scan.
+pub(super) fn help_text(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(10.0).color(theme::muted()));
+}

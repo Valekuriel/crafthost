@@ -3,7 +3,7 @@ use egui::{Align2, RichText};
 use crate::app::App;
 use crate::theme;
 
-use super::common::card_header;
+use super::common::{card_header, help_text};
 
 fn shorten_update_notes(notes: &str) -> String {
     let cleaned = notes.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -63,11 +63,11 @@ impl App {
                     |ui| {
                         self.appearance_card(ui);
                         ui.add_space(8.0);
-                        self.test_client_card(ui);
-                        ui.add_space(8.0);
                         self.update_card(ui);
                         ui.add_space(8.0);
                         self.startup_card(ui);
+                        ui.add_space(8.0);
+                        self.test_client_card(ui);
                         ui.add_space(8.0);
                         self.nodes_card(ui);
                         ui.add_space(8.0);
@@ -120,12 +120,9 @@ impl App {
             changed |= ui
                 .checkbox(&mut ask, "Ask what to use at startup")
                 .changed();
-            ui.label(
-                RichText::new(
-                    "When off, Crafthost opens the remembered choice directly. The start screen also has a \"Don't ask again\" checkbox.",
-                )
-                .size(10.5)
-                .color(theme::muted()),
+            help_text(
+                ui,
+                "When on, Crafthost asks which mode to use at each launch. When off, it opens the remembered choice directly.",
             );
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -157,6 +154,10 @@ impl App {
                 .response
                 .labelled_by(label.id);
             });
+            help_text(
+                ui,
+                "Used when the start question is off. The start screen's \"Don't ask again\" checkbox turns the question off and saves that mode too.",
+            );
         });
         if changed {
             self.cfg.ask_on_start = crate::model::AskOnStart(ask);
@@ -178,12 +179,9 @@ impl App {
                 "Colour scheme for the desktop app and terminal UI",
                 |_| {},
             );
-            ui.label(
-                RichText::new(
-                    "Amber is the warm default. Classic uses the old neutral surfaces and green accent. The layout stays the same.",
-                )
-                .size(10.5)
-                .color(theme::muted()),
+            help_text(
+                ui,
+                "Amber: warm dark grey surfaces with amber highlights. Classic: neutral grey surfaces with green highlights. Both keep the same layout.",
             );
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -271,6 +269,10 @@ impl App {
                     .size(10.5)
                     .color(theme::muted()),
                 );
+                help_text(
+                    ui,
+                    "Open Users & access creates local accounts, sets roles and shares servers. Open audit log lists sign-ins, settings changes and server actions.",
+                );
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     let label = ui.label(
@@ -301,6 +303,10 @@ impl App {
                 if theme::ghost_button(ui, "Sign out").clicked() {
                     sign_out = true;
                 }
+                help_text(
+                    ui,
+                    "Sign out closes this local session and asks for a password to open the app again.",
+                );
             } else {
                 ui.label(
                     RichText::new("No local account is signed in.")
@@ -345,12 +351,9 @@ impl App {
             changed = ui
                 .checkbox(&mut enabled, "Share anonymous usage (instance count)")
                 .changed();
-            ui.label(
-                RichText::new(
-                    "On by default. Crafthost sends only a random install ID, its version and the operating system. The count is used on the website. No server names, folders, player names or other machine details are sent.",
-                )
-                .size(10.5)
-                .color(theme::muted()),
+            help_text(
+                ui,
+                "On: Crafthost shares only a random install ID, its version and its operating system with the Crafthost website so it can count live instances. No server names, folders, player names or other machine details are sent. Off: no request is sent.",
             );
         });
         if changed {
@@ -446,6 +449,10 @@ impl App {
                 }
             };
             ui.add_space(4.0);
+            help_text(
+                ui,
+                "Fix PATH adds the Crafthost folder to your user PATH on Windows. Check again tests the command in a fresh shell.",
+            );
             ui.horizontal(|ui| {
                 if !matches!(status, CliPathStatus::Ready { .. })
                     && theme::primary_button(ui, "Fix PATH").clicked()
@@ -519,6 +526,10 @@ impl App {
                 .size(10.0)
                 .color(theme::muted()),
             );
+            help_text(
+                ui,
+                "Get a free key opens the CurseForge console in your browser. Remove saved key deletes the stored key from this computer.",
+            );
             if !self.cfg.curseforge_api_key.trim().is_empty()
                 && theme::ghost_button(ui, "Remove saved key").clicked()
             {
@@ -574,6 +585,10 @@ impl App {
                 &mut self.cfg.join_client_path,
             )
             .changed();
+            help_text(
+                ui,
+                "Path to the launcher's .exe. Leave empty to use Crafthost's own downloaded test client.",
+            );
             changed |= theme::field(
                 ui,
                 "Arguments",
@@ -581,6 +596,10 @@ impl App {
                 &mut self.cfg.join_client_args,
             )
             .changed();
+            help_text(
+                ui,
+                "Extra flags passed to that launcher. Leave empty when it needs no extra flags.",
+            );
             ui.label(
                 RichText::new(
                     "Placeholders: {server}, {port}, {address}, {version}, {player}. The command is split into arguments without a shell.",
@@ -866,6 +885,10 @@ impl App {
                         skip = Some(true);
                     }
                 });
+                help_text(
+                    ui,
+                    "Install and restart restarts Crafthost and keeps running servers running. Update on exit waits until you close the app. Skip this version hides automatic offers; manual checks still show it.",
+                );
             }
             if let Some(command) = &install_command {
                 ui.add_space(2.0);

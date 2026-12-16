@@ -33,7 +33,7 @@ fn command_mode_label(mode: &CommandMode) -> String {
     }
 }
 
-use super::common::card_header;
+use super::common::{card_header, help_text};
 
 impl App {
     /// The restart policy is stored outside the Settings draft. These controls
@@ -117,6 +117,10 @@ impl App {
                     RestartMode::Off => {}
                 }
             });
+            help_text(
+                ui,
+                "Restart schedule: Off turns timed restarts off. Every N hours restarts on a timer. Daily restarts at a local time each day.",
+            );
 
             let presets: [(&str, Vec<u32>); 4] = [
                 ("5 min, 1 min, 10 sec", vec![300, 60, 10]),
@@ -167,6 +171,10 @@ impl App {
                     changed = true;
                 }
             }
+            help_text(
+                ui,
+                "Warn players at sends in-game warning messages before the restart. No warning restarts without messages.",
+            );
 
             ui.add_space(4.0);
             if restart.mode == RestartMode::Off {
@@ -254,6 +262,10 @@ impl App {
                 "Scheduled commands",
                 "send a console command while the server runs",
                 |_| {},
+            );
+            help_text(
+                ui,
+                "Each command runs in the server console on its timer while the server is Running. Type commands without a leading slash.",
             );
             if tasks.is_empty() {
                 ui.label(
@@ -616,6 +628,10 @@ impl App {
                             "Server jar file inside the server folder"
                         };
                         ui.label(RichText::new(jar_help).size(11.0).color(theme::muted()));
+                        help_text(
+                            ui,
+                            "Download fetches the selected Minecraft version's server jar into this folder.",
+                        );
 
                         ui.add_space(2.0);
                         let current = if cfg.version.is_empty() {
@@ -661,6 +677,10 @@ impl App {
                                     .labelled_by(label.id);
                             }
                         });
+                        help_text(
+                            ui,
+                            "Minecraft version Crafthost downloads and launches for this server.",
+                        );
 
                         ui.add_space(4.0);
                         theme::slider_scope(ui, |ui| {
@@ -680,6 +700,10 @@ impl App {
                                     .text("Initial memory"),
                             )
                         });
+                        help_text(
+                            ui,
+                            "Maximum memory: most RAM the server may use. Initial memory: RAM reserved when it starts; keep it at or below the maximum.",
+                        );
 
                         ui.add_space(4.0);
                         let java_label = ui
@@ -716,6 +740,10 @@ impl App {
                             })
                             .response
                             .labelled_by(java_label);
+                        help_text(
+                            ui,
+                            "Automatic picks a compatible Java for this server. A manual choice always launches this server with that runtime.",
+                        );
 
                         if let Some(required) = required_java {
                             let compatible = selected_java_major.map(|major| major >= required);
@@ -796,6 +824,10 @@ impl App {
                                 }
                             }
                         });
+                        help_text(
+                            ui,
+                            "Install Java adds a verified runtime here without a separate system setup.",
+                        );
 
                         ui.add_space(6.0);
                         ui.separator();
@@ -972,8 +1004,20 @@ impl App {
 
                         ui.add_space(4.0);
                         theme::field(ui, "JVM arguments", "-XX:+UseG1GC", &mut cfg.jvm_args);
+                        help_text(
+                            ui,
+                            "Extra flags passed to Java before the server starts. Leave empty for Crafthost's standard flags.",
+                        );
                         theme::field(ui, "Server arguments", "--nogui", &mut cfg.server_args);
+                        help_text(
+                            ui,
+                            "Extra arguments passed to the server jar. Leave empty for Crafthost's normal launch arguments.",
+                        );
                         ui.checkbox(&mut cfg.auto_restart, "Restart automatically after a crash");
+                        help_text(
+                            ui,
+                            "When on, Crafthost tries one automatic restart after a crash. Manual stops are not restarted.",
+                        );
 
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
@@ -992,6 +1036,10 @@ impl App {
                                 );
                             }
                         });
+                        help_text(
+                            ui,
+                            "The Minecraft EULA must be accepted in eula.txt before the server can start.",
+                        );
 
                         ui.add_space(8.0);
                         ui.separator();
@@ -1014,6 +1062,10 @@ impl App {
                                 "View only: ask the server owner to delete or remove this server.",
                             );
                         });
+                        help_text(
+                            ui,
+                            "Open folder shows the server files. Delete or remove asks whether to delete the files or only forget the server here.",
+                        );
                     });
 
                     // ---------------------------------------------- properties
@@ -1048,6 +1100,10 @@ impl App {
                                 props.set("server-port", port.to_string());
                             }
                         });
+                        help_text(
+                            ui,
+                            "Network port players use to connect. The default is 25565.",
+                        );
 
                         ui.add_space(4.0);
                         // Only write when the user picks a value: drawing the combo must
@@ -1073,6 +1129,7 @@ impl App {
                         if gamemode != stored_mode {
                             props.set("gamemode", gamemode);
                         }
+                        help_text(ui, "Default game mode for players who join.");
 
                         let stored_difficulty = props.get_or("difficulty", "easy");
                         let mut difficulty = stored_difficulty.clone();
@@ -1096,6 +1153,7 @@ impl App {
                         if difficulty != stored_difficulty {
                             props.set("difficulty", difficulty);
                         }
+                        help_text(ui, "How hard the world is: mob damage and hunger.");
 
                         ui.add_space(4.0);
                         let mut max_players = props.get_u32("max-players", 20);
@@ -1106,6 +1164,7 @@ impl App {
                         {
                             props.set("max-players", max_players.to_string());
                         }
+                        help_text(ui, "Most players allowed online at the same time.");
 
                         let mut view_distance = props.get_u32("view-distance", 10);
                         if theme::slider_scope(ui, |ui| {
@@ -1117,6 +1176,10 @@ impl App {
                         {
                             props.set("view-distance", view_distance.to_string());
                         }
+                        help_text(
+                            ui,
+                            "How far the server sends chunks to players. Higher values use more network and memory.",
+                        );
 
                         let mut sim_distance = props.get_u32("simulation-distance", 10);
                         if theme::slider_scope(ui, |ui| {
@@ -1129,6 +1192,10 @@ impl App {
                         {
                             props.set("simulation-distance", sim_distance.to_string());
                         }
+                        help_text(
+                            ui,
+                            "How far from players the world keeps ticking. Higher values use more CPU.",
+                        );
 
                         let mut spawn_protection = props.get_u32("spawn-protection", 16);
                         if theme::slider_scope(ui, |ui| {
@@ -1141,6 +1208,10 @@ impl App {
                         {
                             props.set("spawn-protection", spawn_protection.to_string());
                         }
+                        help_text(
+                            ui,
+                            "Radius around spawn where non-operators cannot build. 0 turns it off.",
+                        );
 
                         ui.add_space(4.0);
                         let mut online_mode = props.get_bool("online-mode", true);
@@ -1150,15 +1221,21 @@ impl App {
                         {
                             props.set_bool("online-mode", online_mode);
                         }
+                        help_text(
+                            ui,
+                            "When on, players must sign in with a real Minecraft account. When off, anyone can join with a matching name.",
+                        );
                         let mut pvp = props.get_bool("pvp", true);
                         if ui.checkbox(&mut pvp, "PvP enabled").changed() {
                             props.set_bool("pvp", pvp);
                         }
+                        help_text(ui, "When on, players can damage each other.");
                         let mut whitelist =
                             props.get_bool("white-list", minecraft::whitelist_default(&cfg.version));
                         if ui.checkbox(&mut whitelist, "Whitelist enabled").changed() {
                             props.set_bool("white-list", whitelist);
                         }
+                        help_text(ui, "When on, only players on the whitelist can join.");
 
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
@@ -1171,6 +1248,10 @@ impl App {
                                 props.set_bool("hardcore", hardcore);
                             }
                         });
+                        help_text(
+                            ui,
+                            "Allow flight: lets players fly in survival. Hardcore: after death, the player becomes a spectator.",
+                        );
                         ui.horizontal(|ui| {
                             let mut command_blocks = props.get_bool("enable-command-block", false);
                             if ui.checkbox(&mut command_blocks, "Command blocks").changed() {
@@ -1184,6 +1265,10 @@ impl App {
                                 props.set_bool("force-gamemode", force_gamemode);
                             }
                         });
+                        help_text(
+                            ui,
+                            "Command blocks: lets command blocks run redstone commands. Force game mode: sets players to the default game mode each time they join.",
+                        );
                         ui.horizontal(|ui| {
                             let mut spawn_monsters = props.get_bool("spawn-monsters", true);
                             if ui.checkbox(&mut spawn_monsters, "Spawn monsters").changed() {
@@ -1197,6 +1282,10 @@ impl App {
                                 props.set_bool("generate-structures", structures);
                             }
                         });
+                        help_text(
+                            ui,
+                            "Spawn monsters: lets hostile mobs spawn. Generate structures: creates villages, temples and other structures in new chunks.",
+                        );
                         let mut idle_timeout = props.get_u32("player-idle-timeout", 0);
                         ui.horizontal(|ui| {
                             ui.label(
@@ -1215,6 +1304,10 @@ impl App {
                                 props.set("player-idle-timeout", idle_timeout.to_string());
                             }
                         });
+                        help_text(
+                            ui,
+                            "Kicks players who stand idle for this many minutes. 0 turns the idle kick off.",
+                        );
 
                         ui.add_space(6.0);
                         ui.label(

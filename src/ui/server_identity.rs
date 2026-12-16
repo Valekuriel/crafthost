@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use egui::text::{LayoutJob, LayoutSection, TextFormat};
 use egui::{Color32, FontId, RichText, Stroke};
 
-use super::common::card_header;
+use super::common::{card_header, help_text};
 use crate::app::{App, ServerIconDraft};
 use crate::minecraft::Properties;
 use crate::{motd, server_icon, theme};
@@ -83,6 +83,10 @@ impl App {
                         "View only: ask the server owner for control to save the MOTD.",
                     );
                 },
+            );
+            help_text(
+                ui,
+                "MOTD is the text under the server name in Minecraft's server list. The preview below shows both lines.",
             );
             ui.label(
                 RichText::new(
@@ -291,6 +295,13 @@ impl App {
                         });
                     });
                 });
+                cols[1].label(
+                    RichText::new(
+                        "Choose image picks a file. Save icon writes server-icon.png; Remove icon deletes it.",
+                    )
+                    .size(10.0)
+                    .color(theme::muted()),
+                );
                 cols[1].label(
                     RichText::new(
                         "PNG, JPEG and WebP are accepted. Crafthost centre-crops a square, scales \

@@ -4,7 +4,7 @@ use crate::app::App;
 use crate::java_cleanup::{self, CopyAction};
 use crate::theme;
 
-use super::common::card_header;
+use super::common::{card_header, help_text};
 
 impl App {
     /// App-level card. It stays reachable even after cleanup removed every Java
@@ -30,6 +30,10 @@ impl App {
                     }
                 },
             );
+            help_text(
+                ui,
+                "Clean up now removes only unused Crafthost Java copies and cache entries. Worlds, configs, jars, mods, logs and backups are never touched.",
+            );
             self.java_cleanup_body(ui);
         });
     }
@@ -54,6 +58,10 @@ impl App {
         let pending = self.java_cleanup.is_pending();
         let report = self.java_cleanup.report.clone();
         let mut start = false;
+        help_text(
+            ui,
+            "Automatic runs once after a Crafthost update. Clean up now checks again; the report lists every removed, kept and skipped copy.",
+        );
         ui.horizontal(|ui| {
             if theme::primary_button_enabled(ui, "Clean up now", !running && !pending).clicked() {
                 start = true;

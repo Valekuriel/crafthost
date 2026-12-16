@@ -3,7 +3,7 @@
 
 use egui::{Align, Align2, Layout, RichText};
 
-use super::common::card_header;
+use super::common::{card_header, help_text};
 use crate::app::App;
 use crate::audit;
 use crate::theme;
@@ -383,6 +383,10 @@ impl App {
                     .size(10.5)
                     .color(theme::muted()),
                 );
+                help_text(
+                    ui,
+                    "User, Action and Time narrow the list. Clear filters shows all entries again. Refresh loads new entries from the local log.",
+                );
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     let user_label =
@@ -705,6 +709,10 @@ fn accounts_section(
             "Local users on this computer. Passwords are stored as Argon2id hashes.",
             |_| {},
         );
+        help_text(
+            ui,
+            "Owner manages every user and server. Admin manages normal user accounts. User sees only servers it owns or that are shared with it.",
+        );
         if users.is_empty() {
             ui.label(
                 RichText::new("No accounts yet.")
@@ -856,6 +864,10 @@ fn accounts_section(
                 });
         }
 
+        help_text(
+            ui,
+            "Role changes take effect at once. Set password replaces that account's password. Rename changes the sign-in name. Delete removes the account and its shares after confirmation.",
+        );
         ui.add_space(4.0);
         theme::separator(ui);
         if !can_create_any {
@@ -921,6 +933,10 @@ fn accounts_section(
                 });
             }
         });
+        help_text(
+            ui,
+            "New user name is the sign-in name. Role sets what the account can manage. The password must meet the rule below.",
+        );
         label_password_rule(ui);
     });
 }
@@ -987,6 +1003,10 @@ fn own_password_section(
                 ));
             }
         });
+        help_text(
+            ui,
+            "Used to sign in on the desktop, in the web panel and after the idle lock. Type the new password twice.",
+        );
         label_password_rule(ui);
     });
 }
@@ -1008,6 +1028,10 @@ fn sharing_section(
             "Server sharing",
             "View or control for one server at a time",
             |_| {},
+        );
+        help_text(
+            ui,
+            "Pick a server and a user, then choose View or Control. View can look but not change; Control can manage the server. Only the server owner or an Owner account can share.",
         );
         if manageable.is_empty() {
             ui.label(

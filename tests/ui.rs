@@ -19664,6 +19664,9 @@ fn crafthost_settings_is_available_without_creating_a_server() {
     );
     harness.get_by_label("Updates");
     harness.get_by_label("Check for updates");
+    harness.get_by_label(
+        "Install and restart restarts Crafthost and keeps running servers running. Update on exit waits until you close the app. Skip this version hides automatic offers; manual checks still show it.",
+    );
     snapshot(&mut harness, "31-crafthost-settings");
 
     // The anonymous-usage switch is on by default and saves the off state.
@@ -24314,5 +24317,156 @@ fn partner_card_shows_on_the_server_list_and_empty_landing_screen() {
             empty_harness.query_by_label(label).is_some(),
             "the empty landing screen must show the partner ad label {label:?}"
         );
+    }
+}
+
+#[test]
+fn settings_screens_explain_options_with_short_help_lines() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+
+    // App-level settings: theme, startup, updates, accounts, CLI, CurseForge,
+    // test client, nodes, sharing and Java cleanup.
+    {
+        let app = make_app(&ctx, Vec::new());
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        harness.get_by_label("Crafthost settings").click();
+        harness.run_steps(2);
+        for help in [
+        "Amber: warm dark grey surfaces with amber highlights. Classic: neutral grey surfaces with green highlights. Both keep the same layout.",
+        "When on, Crafthost asks which mode to use at each launch. When off, it opens the remembered choice directly.",
+        "Used when the start question is off. The start screen's \"Don't ask again\" checkbox turns the question off and saves that mode too.",
+        "Not checked yet. Crafthost checks once on startup when online.",
+        "Open Users & access creates local accounts, sets roles and shares servers. Open audit log lists sign-ins, settings changes and server actions.",
+        "Sign out closes this local session and asks for a password to open the app again.",
+        "On: Crafthost shares only a random install ID, its version and its operating system with the Crafthost website so it can count live instances. No server names, folders, player names or other machine details are sent. Off: no request is sent.",
+        "Fix PATH adds the Crafthost folder to your user PATH on Windows. Check again tests the command in a fresh shell.",
+        "Get a free key opens the CurseForge console in your browser. Remove saved key deletes the stored key from this computer.",
+        "Path to the launcher's .exe. Leave empty to use Crafthost's own downloaded test client.",
+        "Extra flags passed to that launcher. Leave empty when it needs no extra flags.",
+        "Open Nodes adds, tests, disables or removes remote machines. The local node always stays available.",
+        "Clean up now removes only unused Crafthost Java copies and cache entries. Worlds, configs, jars, mods, logs and backups are never touched.",
+        "Automatic runs once after a Crafthost update. Clean up now checks again; the report lists every removed, kept and skipped copy.",
+    ] {
+        assert!(
+            harness.query_by_label(help).is_some(),
+            "app settings must show the help line: {help}"
+        );
+    }
+        drop(harness);
+    }
+
+    // Server Settings tab and Backups schedule.
+    {
+        let dir = server_dir("settings-help");
+        let app = make_app(
+            &ctx,
+            vec![server_config("settings-help", "Help Server", &dir)],
+        );
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        harness.get_by_label("Settings").click();
+        harness.run_steps(2);
+        for help in [
+        "Switch software changes the loader after a safety backup and keeps worlds and player data. Server presets apply a saved setup. Multiworld adds worlds through Multiverse. Last switch report shows the latest change.",
+        "Download fetches the selected Minecraft version's server jar into this folder.",
+        "Minecraft version Crafthost downloads and launches for this server.",
+        "Maximum memory: most RAM the server may use. Initial memory: RAM reserved when it starts; keep it at or below the maximum.",
+        "Automatic picks a compatible Java for this server. A manual choice always launches this server with that runtime.",
+        "Install Java adds a verified runtime here without a separate system setup.",
+        "Extra flags passed to Java before the server starts. Leave empty for Crafthost's standard flags.",
+        "Extra arguments passed to the server jar. Leave empty for Crafthost's normal launch arguments.",
+        "When on, Crafthost tries one automatic restart after a crash. Manual stops are not restarted.",
+        "The Minecraft EULA must be accepted in eula.txt before the server can start.",
+        "Open folder shows the server files. Delete or remove asks whether to delete the files or only forget the server here.",
+        "MOTD is the text under the server name in Minecraft's server list. The preview below shows both lines.",
+        "Choose image picks a file. Save icon writes server-icon.png; Remove icon deletes it.",
+        "Network port players use to connect. The default is 25565.",
+        "Default game mode for players who join.",
+        "How hard the world is: mob damage and hunger.",
+        "Most players allowed online at the same time.",
+        "How far the server sends chunks to players. Higher values use more network and memory.",
+        "How far from players the world keeps ticking. Higher values use more CPU.",
+        "Radius around spawn where non-operators cannot build. 0 turns it off.",
+        "When on, players must sign in with a real Minecraft account. When off, anyone can join with a matching name.",
+        "When on, players can damage each other.",
+        "When on, only players on the whitelist can join.",
+        "Allow flight: lets players fly in survival. Hardcore: after death, the player becomes a spectator.",
+        "Command blocks: lets command blocks run redstone commands. Force game mode: sets players to the default game mode each time they join.",
+        "Spawn monsters: lets hostile mobs spawn. Generate structures: creates villages, temples and other structures in new chunks.",
+        "Kicks players who stand idle for this many minutes. 0 turns the idle kick off.",
+        "Restart schedule: Off turns timed restarts off. Every N hours restarts on a timer. Daily restarts at a local time each day.",
+        "Warn players at sends in-game warning messages before the restart. No warning restarts without messages.",
+        "Each command runs in the server console on its timer while the server is Running. Type commands without a leading slash.",
+    ] {
+        assert!(
+            harness.query_by_label(help).is_some(),
+            "server settings must show the help line: {help}"
+        );
+    }
+        harness.get_by_label("Backups").click();
+        harness.run_steps(2);
+        for help in [
+        "Automatic backups: Off skips the timer. Every N hours saves at a fixed interval. Daily saves at the chosen local time while the server is Running.",
+        "Keep automatic backups: how many scheduled archives stay. Older scheduled archives are removed after a new one runs. Manual and before-restore backups are never removed.",
+        "Keep for at least: keeps scheduled archives newer than this many days, even above the count. Off uses only the count.",
+    ] {
+        assert!(
+            harness.query_by_label(help).is_some(),
+            "backups must show the help line: {help}"
+        );
+    }
+        drop(harness);
+    }
+
+    // Accounts, sharing and audit log.
+    {
+        let mut app = app_with_identity(&ctx, Vec::new());
+        app.change_own_password("owner-pass-123").unwrap();
+        app.open_users();
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        for help in [
+        "Owner manages every user and server. Admin manages normal user accounts. User sees only servers it owns or that are shared with it.",
+        "Role changes take effect at once. Set password replaces that account's password. Rename changes the sign-in name. Delete removes the account and its shares after confirmation.",
+        "New user name is the sign-in name. Role sets what the account can manage. The password must meet the rule below.",
+        "Used to sign in on the desktop, in the web panel and after the idle lock. Type the new password twice.",
+        "Pick a server and a user, then choose View or Control. View can look but not change; Control can manage the server. Only the server owner or an Owner account can share.",
+    ] {
+        assert!(
+            harness.query_by_label(help).is_some(),
+            "users window must show the help line: {help}"
+        );
+    }
+        harness.state_mut().users_ui.open = false;
+        harness.state_mut().open_audit();
+        harness.run_steps(2);
+        harness.get_by_label(
+        "User, Action and Time narrow the list. Clear filters shows all entries again. Refresh loads new entries from the local log.",
+    );
+        drop(harness);
+    }
+
+    // Nodes settings dialog.
+    {
+        let mut app = make_app(&ctx, Vec::new());
+        app.identity_persisted = false;
+        app.open_nodes();
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        for help in [
+        "Refresh capacity reads CPU, memory and disk from reachable nodes. Offline or disabled nodes show no numbers.",
+        "Test checks the connection. Disable keeps the record but stops using the node. Reconnect retries an offline node. Remove forgets it on this computer.",
+        "Node name: a label to recognize this machine. HTTPS address: the remote node address; port 443 is used without one.",
+        "Certificate fingerprint: SHA-256 hash of the node's TLS certificate. Join token: the one-time token from that node.",
+        "Create join token makes a one-time token for another machine; it expires and is shown once.",
+    ] {
+        assert!(
+            harness.query_by_label(help).is_some(),
+            "Nodes window must show the help line: {help}"
+        );
+    }
     }
 }

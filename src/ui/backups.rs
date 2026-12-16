@@ -7,6 +7,8 @@ use crate::runtime::Status;
 use crate::schedule::{self, DailyAt, ServerSchedules};
 use crate::theme;
 
+use super::common::help_text;
+
 const BACKUP_INTERVALS: [(u32, &str); 5] = [
     (60, "Every 1 hour"),
     (120, "Every 2 hours"),
@@ -203,6 +205,18 @@ impl App {
                         },
                     );
                 });
+                help_text(
+                    ui,
+                    "Automatic backups: Off skips the timer. Every N hours saves at a fixed interval. Daily saves at the chosen local time while the server is Running.",
+                );
+                help_text(
+                    ui,
+                    "Keep automatic backups: how many scheduled archives stay. Older scheduled archives are removed after a new one runs. Manual and before-restore backups are never removed.",
+                );
+                help_text(
+                    ui,
+                    "Keep for at least: keeps scheduled archives newer than this many days, even above the count. Off uses only the count.",
+                );
                 if when == When::Daily {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Backup at").size(11.5));
@@ -227,6 +241,7 @@ impl App {
                             policy_changed = true;
                         }
                     });
+                    help_text(ui, "Backup at uses this computer's local time.");
                 }
                 if when == When::Off {
                     ui.label(

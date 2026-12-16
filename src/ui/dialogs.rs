@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use egui::{Align2, RichText};
 
-use super::common::card_header;
+use super::common::{card_header, help_text};
 
 use crate::app::{suggested_dir, App, DirectCreateRequest, JoinSource};
 use crate::client_provision;
@@ -104,6 +104,10 @@ impl App {
                     )
                     .size(11.5)
                     .color(theme::muted()),
+                );
+                help_text(
+                    ui,
+                    "Shared cache entries are never launched; servers copy from them. Server-folder copies belong to one server. In use means a server config points at that copy.",
                 );
                 ui.add_space(4.0);
                 self.java_cleanup_section(ui);
