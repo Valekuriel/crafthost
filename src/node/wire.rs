@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::backup::RestoreOutcome;
 use crate::files::FileEntry;
 use crate::node::protocol::{
-    BackupCreateRequest, BackupRestoreRequest, NodeReply, NodeRequest, StartRequest,
+    BackupCreateRequest, BackupRestoreRequest, FileUploadRequest, NodeReply, NodeRequest,
+    ProvisionRequest, StartRequest,
 };
 use crate::node::token::{hash_matches, NodeToken};
 use crate::node::Node;
@@ -91,6 +92,15 @@ pub enum WireOperation {
         relative: PathBuf,
     },
     InstallFile(crate::node::protocol::InstallFileRequest),
+    FileDownload {
+        root: PathBuf,
+        relative: PathBuf,
+        offset: u64,
+        max_bytes: u32,
+    },
+    FileUpload(FileUploadRequest),
+    Provision(ProvisionRequest),
+    NodeStats,
     WriteProperties {
         dir: PathBuf,
         properties: crate::minecraft::Properties,
@@ -179,6 +189,20 @@ impl WireOperation {
                 relative: relative.clone(),
             },
             Self::InstallFile(request) => NodeRequest::InstallFile(request.clone()),
+            Self::FileDownload {
+                root,
+                relative,
+                offset,
+                max_bytes,
+            } => NodeRequest::FileDownload {
+                root: root.clone(),
+                relative: relative.clone(),
+                offset: *offset,
+                max_bytes: *max_bytes,
+            },
+            Self::FileUpload(request) => NodeRequest::FileUpload(request.clone()),
+            Self::Provision(request) => NodeRequest::Provision(request.clone()),
+            Self::NodeStats => NodeRequest::NodeStats,
             Self::WriteProperties { dir, properties } => NodeRequest::WriteProperties {
                 dir: dir.clone(),
                 properties: properties.clone(),
@@ -279,6 +303,10 @@ pub fn reply_matches(operation: &WireOperation, reply: &NodeReply) -> bool {
         WireOperation::Kill { .. } => matches!(reply, NodeReply::Unit),
         WireOperation::FileList { .. } => matches!(reply, NodeReply::Files(_)),
         WireOperation::FileRead { .. } => matches!(reply, NodeReply::Text(_)),
+        WireOperation::FileDownload { .. } => matches!(reply, NodeReply::FileChunk(_)),
+        WireOperation::FileUpload(_) => matches!(reply, NodeReply::FileWritten(_)),
+        WireOperation::Provision(_) => matches!(reply, NodeReply::Provisioned(_)),
+        WireOperation::NodeStats => matches!(reply, NodeReply::Stats(_)),
         WireOperation::FileWrite { .. }
         | WireOperation::CreateFolder { .. }
         | WireOperation::RenameEntry { .. }
@@ -663,6 +691,7 @@ mod tests {
     use super::*;
     use crate::backup::ArchiveContext;
     use crate::node::{LocalNode, NodeIdentity};
+    use base64::Engine as _;
     use std::fs;
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -731,17 +760,50 @@ mod tests {
             WireOperation::BackupRestore(BackupRestoreRequest {
                 server_dir: root.to_path_buf(),
                 archive: root.join("backups/world.zip"),
-                context,
+                context: context.clone(),
                 level: "world".to_string(),
+            }),
+            WireOperation::FileDownload {
+                root: root.to_path_buf(),
+                relative: PathBuf::from("server.properties"),
+                offset: 0,
+                max_bytes: 4096,
+            },
+            WireOperation::FileUpload(FileUploadRequest {
+                root: root.to_path_buf(),
+                relative: PathBuf::from("plugins/upload.bin"),
+                upload_id: "0123456789abcdef".to_string(),
+                offset: 0,
+                total: 3,
+                data: "YWJj".to_string(),
+                last: true,
+            }),
+            WireOperation::Provision(ProvisionRequest {
+                server_id: "srv".to_string(),
+                name: "Server".to_string(),
+                dir: root.join("new-server"),
+                software: crate::loader::ServerFlavor::Paper,
+                version: "1.21.4".to_string(),
+                port: 25565,
+                memory_mb: 2048,
+                players: 20,
+                motd: "A Minecraft server".to_string(),
+                accept_eula: true,
+            }),
+            WireOperation::NodeStats,
+            WireOperation::PruneBackups(crate::node::protocol::BackupPruneRequest {
+                server_dir: root.to_path_buf(),
+                retention: crate::backup::Retention { keep: 5, days: 0 },
+                now: 100,
             }),
         ]
     }
 
     #[test]
-    fn protocol_round_trips_all_ten_operations_over_http() {
+    fn protocol_round_trips_all_operations_over_http() {
         let root = scratch("roundtrip");
         let operations = all_operations(&root);
-        assert_eq!(operations.len(), 10);
+        assert_eq!(operations.len(), 15);
         for operation in operations {
             let wire = WireRequest::new(operation);
             let body = serde_json::to_vec(&wire).unwrap();
@@ -802,6 +864,7 @@ mod tests {
     #[test]
     fn http_file_operations_route_through_the_wire_handler() {
         let root = scratch("files");
+        fs::create_dir_all(root.join("plugins")).unwrap();
         fs::write(root.join("server.properties"), "server-port=25565\n").unwrap();
         let local = LocalNode::new(
             &egui::Context::default(),
@@ -863,6 +926,80 @@ mod tests {
             backups.reply.as_deref(),
             Some(NodeReply::Backups(_))
         ));
+
+        let chunk = call(WireOperation::FileDownload {
+            root: root.clone(),
+            relative: PathBuf::from("server.properties"),
+            offset: 0,
+            max_bytes: 8,
+        });
+        assert!(chunk.ok);
+        match chunk.reply.as_deref().unwrap() {
+            NodeReply::FileChunk(chunk) => {
+                assert_eq!(chunk.offset, 0);
+                assert_eq!(chunk.total, 18);
+                assert!(!chunk.eof);
+                assert_eq!(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(&chunk.data)
+                        .unwrap(),
+                    b"server-p"
+                );
+            }
+            _ => panic!("expected a file chunk"),
+        }
+        let uploaded = call(WireOperation::FileUpload(FileUploadRequest {
+            root: root.clone(),
+            relative: PathBuf::from("plugins/upload.bin"),
+            upload_id: "0123456789abcdef".to_string(),
+            offset: 0,
+            total: 3,
+            data: "YWJj".to_string(),
+            last: true,
+        }));
+        assert!(uploaded.ok);
+        assert!(matches!(
+            uploaded.reply.as_deref(),
+            Some(NodeReply::FileWritten(3))
+        ));
+        assert_eq!(fs::read(root.join("plugins/upload.bin")).unwrap(), b"abc");
+        let stats = call(WireOperation::NodeStats);
+        assert!(stats.ok);
+        assert!(matches!(stats.reply.as_deref(), Some(NodeReply::Stats(_))));
+        let traversal = call(WireOperation::FileDownload {
+            root: root.clone(),
+            relative: PathBuf::from("../outside.txt"),
+            offset: 0,
+            max_bytes: 8,
+        });
+        assert!(!traversal.ok);
+        assert!(traversal
+            .error
+            .unwrap_or_default()
+            .contains("outside the server folder"));
+        let bad_upload = call(WireOperation::FileUpload(FileUploadRequest {
+            root: root.clone(),
+            relative: PathBuf::from("../outside.bin"),
+            upload_id: "0123456789abcdef".to_string(),
+            offset: 0,
+            total: 1,
+            data: "eA==".to_string(),
+            last: true,
+        }));
+        assert!(!bad_upload.ok);
+        let bad_provision = call(WireOperation::Provision(ProvisionRequest {
+            server_id: "srv".to_string(),
+            name: "Bad".to_string(),
+            dir: PathBuf::from("relative/server"),
+            software: crate::loader::ServerFlavor::Paper,
+            version: "1.21.4".to_string(),
+            port: 25565,
+            memory_mb: 2048,
+            players: 20,
+            motd: "Bad".to_string(),
+            accept_eula: true,
+        }));
+        assert!(!bad_provision.ok);
 
         let malformed = parse_http_response(&handle_http_request(&local, b"nope")).unwrap();
         assert_eq!(malformed.status, 400);

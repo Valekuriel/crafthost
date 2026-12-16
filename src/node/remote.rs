@@ -6,11 +6,13 @@
 //! not need a second server-control path.
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+use crate::backup::RestoreOutcome;
 use crate::node::enroll::{reply_from_wire, NodeTarget, NodeTransport};
 use crate::node::wire::{reply_matches, WireOperation, WireRequest};
-use crate::node::{Node, NodeReply, NodeRequest};
+use crate::node::{Node, NodeReply, NodeRequest, ProvisionRequest, ProvisionResult};
 use crate::schedule;
 
 /// Last contact information for one enrolled node. `online` is `None` until
@@ -160,6 +162,20 @@ impl RemoteNode {
                 Ok(WireOperation::DeleteFile { root, relative })
             }
             NodeRequest::InstallFile(request) => Ok(WireOperation::InstallFile(request)),
+            NodeRequest::FileDownload {
+                root,
+                relative,
+                offset,
+                max_bytes,
+            } => Ok(WireOperation::FileDownload {
+                root,
+                relative,
+                offset,
+                max_bytes,
+            }),
+            NodeRequest::FileUpload(request) => Ok(WireOperation::FileUpload(request)),
+            NodeRequest::Provision(request) => Ok(WireOperation::Provision(request)),
+            NodeRequest::NodeStats => Ok(WireOperation::NodeStats),
             NodeRequest::ListBackups { server_dir } => Ok(WireOperation::BackupList { server_dir }),
             NodeRequest::CreateBackup(request) => Ok(WireOperation::BackupCreate(request)),
             NodeRequest::RestoreBackup(request) => Ok(WireOperation::BackupRestore(request)),
@@ -170,15 +186,19 @@ impl RemoteNode {
     }
 }
 
-impl Node for RemoteNode {
-    fn execute(&self, request: NodeRequest) -> Result<NodeReply, String> {
-        let operation = Self::operation(request)?;
+impl RemoteNode {
+    fn call_operation(
+        &self,
+        operation: &WireOperation,
+        progress: &mut dyn FnMut(f32, &str),
+    ) -> Result<NodeReply, String> {
         let wire_request = WireRequest::new(operation.clone());
-        let response = match self.transport.call(
+        let response = match self.transport.call_with_progress(
             &self.target,
             &self.node_token_hash,
             &self.panel_token,
             &wire_request,
+            progress,
         ) {
             Ok(response) => response,
             Err(error) => {
@@ -202,7 +222,7 @@ impl Node for RemoteNode {
                 return Err(error);
             }
         };
-        if !reply_matches(&operation, &reply) {
+        if !reply_matches(operation, &reply) {
             let error = "the remote node returned an unexpected reply".to_string();
             self.health.record_failure(&self.node_id, &error);
             return Err(error);
@@ -213,13 +233,58 @@ impl Node for RemoteNode {
     }
 }
 
+impl Node for RemoteNode {
+    fn execute(&self, request: NodeRequest) -> Result<NodeReply, String> {
+        let operation = Self::operation(request)?;
+        self.call_operation(&operation, &mut |_, _| {})
+    }
+
+    fn restore_backup_with_progress(
+        &self,
+        request: crate::node::BackupRestoreRequest,
+        progress: &mut dyn FnMut(f32, &str),
+    ) -> Result<RestoreOutcome, String> {
+        progress(0.05, "Contacting the node");
+        let operation = WireOperation::BackupRestore(request);
+        let reply = self.call_operation(&operation, progress)?;
+        match reply {
+            NodeReply::Restored(outcome) => {
+                progress(1.0, "Restore finished");
+                Ok(outcome)
+            }
+            _ => Err("the remote node returned an unexpected restore reply".to_string()),
+        }
+    }
+
+    fn provision(
+        &self,
+        request: ProvisionRequest,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(f32, &str),
+    ) -> Result<ProvisionResult, String> {
+        let _ = cancel;
+        progress(0.05, "Contacting the node");
+        let operation = WireOperation::Provision(request);
+        let reply = self.call_operation(&operation, progress)?;
+        match reply {
+            NodeReply::Provisioned(result) => {
+                progress(1.0, "Server folder ready");
+                Ok(result)
+            }
+            _ => Err("the remote node returned an unexpected provisioning reply".to_string()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loader::ServerFlavor;
     use crate::node::enroll::{EnrollmentRequest, EnrollmentResponse, NodeTarget, NodeTransport};
     use crate::node::wire::WireResponse;
-    use crate::node::ConsoleLine;
+    use crate::node::{ConsoleLine, FileChunk, FileUploadRequest, NodeStats};
     use std::collections::VecDeque;
+    use std::path::Path;
     use std::sync::Arc;
 
     #[derive(Default)]
@@ -399,5 +464,86 @@ mod tests {
         let error = node.execute(NodeRequest::Identity).unwrap_err();
         assert!(error.contains("local node"), "{error}");
         assert!(transport.calls().is_empty());
+    }
+
+    #[test]
+    fn remote_node_maps_chunked_files_stats_and_provisioning() {
+        let transport = Arc::new(QueueTransport::default());
+        let health = Arc::new(NodeHealth::default());
+        let node = remote(Arc::clone(&transport), Arc::clone(&health));
+        transport.push(Ok(WireResponse::ok(NodeReply::FileChunk(FileChunk {
+            offset: 0,
+            total: 3,
+            data: "YWJj".to_string(),
+            eof: true,
+        }))));
+        let chunk = node
+            .download_file_chunk(Path::new("/srv"), Path::new("a.txt"), 0, 1024)
+            .unwrap();
+        assert_eq!(chunk.total, 3);
+        assert!(chunk.eof);
+        transport.push(Ok(WireResponse::ok(NodeReply::FileWritten(3))));
+        let size = node
+            .upload_file_chunk(FileUploadRequest {
+                root: Path::new("/srv").to_path_buf(),
+                relative: Path::new("a.txt").to_path_buf(),
+                upload_id: "0123456789abcdef".to_string(),
+                offset: 0,
+                total: 3,
+                data: "YWJj".to_string(),
+                last: true,
+            })
+            .unwrap();
+        assert_eq!(size, 3);
+        transport.push(Ok(WireResponse::ok(NodeReply::Stats(NodeStats {
+            cpu_percent: Some(5.0),
+            memory_used_bytes: Some(1),
+            memory_total_bytes: Some(2),
+            disk_free_bytes: Some(3),
+        }))));
+        assert_eq!(node.node_stats().disk_free_bytes, Some(3));
+        transport.push(Ok(WireResponse::ok(NodeReply::Provisioned(
+            ProvisionResult {
+                server_id: "srv".to_string(),
+                dir: Path::new("/srv/new").to_path_buf(),
+                software: ServerFlavor::Paper,
+                version: "1.21.4".to_string(),
+                jar: "server.jar".to_string(),
+                port: 25565,
+                memory_mb: 2048,
+            },
+        ))));
+        let mut progress = Vec::new();
+        let result = node
+            .provision(
+                ProvisionRequest {
+                    server_id: "srv".to_string(),
+                    name: "New".to_string(),
+                    dir: Path::new("/srv/new").to_path_buf(),
+                    software: ServerFlavor::Paper,
+                    version: "1.21.4".to_string(),
+                    port: 25565,
+                    memory_mb: 2048,
+                    players: 20,
+                    motd: "New".to_string(),
+                    accept_eula: true,
+                },
+                &AtomicBool::new(false),
+                &mut |fraction, message| progress.push((fraction, message.to_string())),
+            )
+            .unwrap();
+        assert_eq!(result.port, 25565);
+        assert!(progress
+            .iter()
+            .any(|(fraction, message)| *fraction == 0.05 && message == "Contacting the node"));
+        assert!(progress
+            .iter()
+            .any(|(fraction, message)| *fraction == 1.0 && message == "Server folder ready"));
+        let calls = transport.calls();
+        assert_eq!(calls.len(), 4);
+        assert!(matches!(&calls[0], WireOperation::FileDownload { .. }));
+        assert!(matches!(&calls[1], WireOperation::FileUpload(_)));
+        assert!(matches!(&calls[2], WireOperation::NodeStats));
+        assert!(matches!(&calls[3], WireOperation::Provision(_)));
     }
 }

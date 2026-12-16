@@ -218,6 +218,86 @@ fn handle_connection(stream: TcpStream, state: Arc<ServerState>) {
         return;
     }
 
+    if let NodeRequest::RestoreBackup(request) = request {
+        let mut progress_writer = match writer.try_clone() {
+            Ok(stream) => stream,
+            Err(error) => {
+                write_message(
+                    &mut writer,
+                    &NodeMessage::error(format!("could not prepare the node response: {error}")),
+                );
+                return;
+            }
+        };
+        let result = state
+            .local
+            .restore_backup_with_progress(request, &mut |fraction, message| {
+                write_message(
+                    &mut progress_writer,
+                    &NodeMessage::Progress {
+                        fraction,
+                        message: message.to_string(),
+                    },
+                );
+            });
+        match result {
+            Ok(outcome) => write_message(
+                &mut writer,
+                &NodeMessage::ok(crate::node::NodeReply::Restored(outcome)),
+            ),
+            Err(error) => write_message(&mut writer, &NodeMessage::error(error)),
+        }
+        return;
+    }
+
+    if let NodeRequest::Provision(request) = request {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let request_id = envelope.request_id;
+        if let Some(id) = &request_id {
+            state
+                .cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.clone(), Arc::clone(&cancel));
+        }
+        let mut progress_writer = match writer.try_clone() {
+            Ok(stream) => stream,
+            Err(error) => {
+                write_message(
+                    &mut writer,
+                    &NodeMessage::error(format!("could not prepare the node response: {error}")),
+                );
+                return;
+            }
+        };
+        let result = state
+            .local
+            .provision(request, cancel.as_ref(), &mut |fraction, message| {
+                write_message(
+                    &mut progress_writer,
+                    &NodeMessage::Progress {
+                        fraction,
+                        message: message.to_string(),
+                    },
+                );
+            });
+        if let Some(id) = request_id {
+            state
+                .cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+        }
+        match result {
+            Ok(provisioned) => write_message(
+                &mut writer,
+                &NodeMessage::ok(crate::node::NodeReply::Provisioned(provisioned)),
+            ),
+            Err(error) => write_message(&mut writer, &NodeMessage::error(error)),
+        }
+        return;
+    }
+
     match state.local.execute(request) {
         Ok(reply) => write_message(&mut writer, &NodeMessage::ok(reply)),
         Err(error) => write_message(&mut writer, &NodeMessage::error(error)),

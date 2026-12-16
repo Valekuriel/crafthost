@@ -84,14 +84,18 @@ pub mod action {
     pub const SERVER_KILL: &str = "server_kill";
     pub const SERVER_RESTART: &str = "server_restart";
     pub const SERVER_CREATE: &str = "server_create";
+    pub const SERVER_PROVISION: &str = "server_provision";
     pub const SERVER_DELETE: &str = "server_delete";
     pub const CONFIG_CHANGE: &str = "config_change";
     pub const FILE_EDIT: &str = "file_edit";
     pub const FILE_DELETE: &str = "file_delete";
     pub const FILE_RENAME: &str = "file_rename";
+    pub const FILE_UPLOAD: &str = "file_upload";
+    pub const FILE_DOWNLOAD: &str = "file_download";
     pub const BACKUP_CREATE: &str = "backup_create";
     pub const BACKUP_RESTORE: &str = "backup_restore";
     pub const BACKUP_DELETE: &str = "backup_delete";
+    pub const BACKUP_RETENTION: &str = "backup_retention";
     pub const USER_CREATE: &str = "user_create";
     pub const USER_DELETE: &str = "user_delete";
     pub const ROLE_CHANGE: &str = "role_change";
@@ -108,6 +112,7 @@ pub mod action {
     pub const NODE_DISABLE: &str = "node_disable";
     pub const NODE_REMOVE: &str = "node_remove";
     pub const NODE_JOIN_TOKEN: &str = "node_join_token";
+    pub const NODE_STATS: &str = "node_stats";
 }
 
 /// A short English label for the audit table.
@@ -118,14 +123,18 @@ pub fn action_label(action: &str) -> &str {
         action::SERVER_KILL => "Server kill",
         action::SERVER_RESTART => "Server restart",
         action::SERVER_CREATE => "Server create",
+        action::SERVER_PROVISION => "Server provision",
         action::SERVER_DELETE => "Server delete",
         action::CONFIG_CHANGE => "Config change",
         action::FILE_EDIT => "File edit",
         action::FILE_DELETE => "File delete",
         action::FILE_RENAME => "File rename",
+        action::FILE_UPLOAD => "File upload",
+        action::FILE_DOWNLOAD => "File download",
         action::BACKUP_CREATE => "Backup create",
         action::BACKUP_RESTORE => "Backup restore",
         action::BACKUP_DELETE => "Backup delete",
+        action::BACKUP_RETENTION => "Backup retention",
         action::USER_CREATE => "User create",
         action::USER_DELETE => "User delete",
         action::ROLE_CHANGE => "Role change",
@@ -142,6 +151,7 @@ pub fn action_label(action: &str) -> &str {
         action::NODE_DISABLE => "Node disable",
         action::NODE_REMOVE => "Node remove",
         action::NODE_JOIN_TOKEN => "Node join token",
+        action::NODE_STATS => "Node capacity",
         _ => action,
     }
 }

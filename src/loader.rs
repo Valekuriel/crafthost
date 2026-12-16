@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::catalog::percent_encode;
 use crate::minecraft;
@@ -20,7 +20,8 @@ use crate::version::USER_AGENT as UA;
 
 /// A loader family the New Server dialog can create. Vanilla uses the original
 /// Mojang download path and never enters this module's installer.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ServerFlavor {
     #[default]
     Vanilla,

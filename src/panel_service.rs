@@ -7,20 +7,28 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
 
 use crate::audit::{self, AuditEntry};
-use crate::backup::{ArchiveContext, BackupInfo, Reason};
+use crate::backup::{ArchiveContext, BackupInfo, Reason, Retention};
 use crate::files::{self, EntryKind};
+use crate::loader::ServerFlavor;
 use crate::minecraft::Properties;
 use crate::model::ServerConfig;
-use crate::node::{BackupCreateRequest, ConsoleLine, Node, NodeReply, NodeRequest, StartRequest};
+use crate::node::{
+    BackupCreateRequest, BackupPruneRequest, BackupRestoreRequest, ConsoleLine, FileUploadRequest,
+    Node, NodeReply, NodeRequest, NodeStats, ProvisionRequest, StartRequest,
+};
 use crate::panel::{self, PanelData};
+use crate::presets;
 use crate::runtime::{Status, StopOutcome};
-use crate::users::{ServerAccess, UserAccount};
+use crate::schedule;
+use crate::users::{self, ServerAccess, UserAccount};
+use crate::wizard;
 
 /// Failure from a panel operation, with the HTTP status the web layer uses.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -151,6 +159,10 @@ impl PanelStore for MemoryPanelStore {
 /// every server; the web binary routes enrolled remote servers to a remote node.
 pub trait ServerNodes: Send + Sync {
     fn node_for(&self, server: &ServerConfig) -> Result<Arc<dyn Node>, String>;
+    /// Resolves one node id for node capacity and provisioning. The local node
+    /// id and an empty id both address the local node.
+    fn node_for_id(&self, node_id: &str) -> Result<Arc<dyn Node>, String>;
+    fn local_node_id(&self) -> String;
 }
 
 /// Local-only node directory, used by tests and single-machine setups.
@@ -167,6 +179,18 @@ impl LocalNodes {
 impl ServerNodes for LocalNodes {
     fn node_for(&self, _server: &ServerConfig) -> Result<Arc<dyn Node>, String> {
         Ok(Arc::clone(&self.node))
+    }
+
+    fn node_for_id(&self, node_id: &str) -> Result<Arc<dyn Node>, String> {
+        if node_id.trim().is_empty() || node_id.trim() == crate::node::LOCAL_NODE_ID {
+            Ok(Arc::clone(&self.node))
+        } else {
+            Err(format!("The node {node_id} is not enrolled."))
+        }
+    }
+
+    fn local_node_id(&self) -> String {
+        crate::node::LOCAL_NODE_ID.to_string()
     }
 }
 
@@ -232,6 +256,92 @@ pub struct BackupView {
     pub created: String,
     pub reason: String,
     pub sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct FileChunkView {
+    pub path: String,
+    pub offset: u64,
+    pub total: u64,
+    pub data: String,
+    pub eof: bool,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct FileUploadView {
+    pub path: String,
+    pub size: u64,
+    pub done: bool,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct RestoreView {
+    pub worlds: Vec<String>,
+    pub before: Option<String>,
+    pub progress: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct PruneView {
+    pub removed: usize,
+    pub cleanup_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct NodeStatsView {
+    pub cpu_percent: Option<f32>,
+    pub memory_used_bytes: Option<u64>,
+    pub memory_total_bytes: Option<u64>,
+    pub disk_free_bytes: Option<u64>,
+}
+
+impl From<NodeStats> for NodeStatsView {
+    fn from(stats: NodeStats) -> Self {
+        Self {
+            cpu_percent: stats.cpu_percent,
+            memory_used_bytes: stats.memory_used_bytes,
+            memory_total_bytes: stats.memory_total_bytes,
+            disk_free_bytes: stats.disk_free_bytes,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct NodeView {
+    pub id: String,
+    pub name: String,
+    pub local: bool,
+    pub status: String,
+    pub address: String,
+    pub last_seen: i64,
+    pub stats: NodeStatsView,
+}
+
+/// Input for creating a server on a chosen node through the web panel.
+#[derive(Clone, Debug)]
+pub struct ProvisionInput {
+    pub node_id: String,
+    pub name: String,
+    pub software: String,
+    pub version: String,
+    pub port: u16,
+    pub memory_mb: u32,
+    pub folder: String,
+    pub players: Option<u32>,
+    pub motd: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ProvisionView {
+    pub id: String,
+    pub name: String,
+    pub node_id: String,
+    pub dir: String,
+    pub software: String,
+    pub version: String,
+    pub port: u16,
+    pub memory_mb: u32,
+    pub progress: Vec<String>,
 }
 
 fn status_key(status: Status) -> &'static str {
@@ -789,13 +899,7 @@ impl PanelService {
         server_id: &str,
         name: &str,
     ) -> Result<(), PanelError> {
-        let valid_name = !name.is_empty()
-            && name.len() <= 255
-            && !name.contains(['/', '\\', ':', '\0'])
-            && name != "."
-            && name != ".."
-            && name.ends_with(".zip");
-        if !valid_name {
+        if !valid_backup_name(name) {
             return Err(PanelError::BadRequest(
                 "That backup name is not valid.".to_string(),
             ));
@@ -825,6 +929,459 @@ impl PanelService {
         }
         Ok(())
     }
+
+    /// Downloads one bounded chunk of a server file through the node. The node
+    /// enforces path containment and the transfer size limit.
+    pub fn download_file(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        relative: &str,
+        offset: u64,
+        max_bytes: u32,
+    ) -> Result<FileChunkView, PanelError> {
+        let relative_path = safe_relative_path(relative)?;
+        if relative_path.as_os_str().is_empty() {
+            return Err(PanelError::BadRequest("Choose a file.".to_string()));
+        }
+        let max_bytes = if max_bytes == 0 {
+            files::TRANSFER_CHUNK_BYTES as u32
+        } else {
+            max_bytes.min(files::TRANSFER_CHUNK_BYTES as u32)
+        };
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, user, _access) = self.server_view(&data, user_id, server_id)?;
+        let node = self.node_for(&server)?;
+        let chunk = node
+            .download_file_chunk(&server.dir, &relative_path, offset, max_bytes)
+            .map_err(map_file_error)?;
+        let display = path_display(&relative_path);
+        self.record_audit(
+            &user,
+            audit::action::FILE_DOWNLOAD,
+            &server.name,
+            &format!("Downloaded {display} from the web panel"),
+        )?;
+        Ok(FileChunkView {
+            path: display,
+            offset: chunk.offset,
+            total: chunk.total,
+            data: chunk.data,
+            eof: chunk.eof,
+        })
+    }
+
+    /// Uploads one chunk of a file through the node. The final chunk records
+    /// the upload in the audit log.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_file(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        relative: &str,
+        upload_id: &str,
+        offset: u64,
+        total: u64,
+        data: &str,
+        last: bool,
+    ) -> Result<FileUploadView, PanelError> {
+        let relative_path = safe_relative_path(relative)?;
+        if relative_path.as_os_str().is_empty() {
+            return Err(PanelError::BadRequest("Choose a file name.".to_string()));
+        }
+        if upload_id.len() < 8
+            || upload_id.len() > 64
+            || !upload_id
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+        {
+            return Err(PanelError::BadRequest(
+                "The upload id is not valid.".to_string(),
+            ));
+        }
+        if total > files::MAX_TRANSFER_BYTES {
+            return Err(PanelError::BadRequest(format!(
+                "That file is larger than the {} MiB transfer limit.",
+                files::MAX_TRANSFER_BYTES / (1024 * 1024)
+            )));
+        }
+        if offset > total {
+            return Err(PanelError::BadRequest(
+                "The upload offset is not valid.".to_string(),
+            ));
+        }
+        let max_base64 = files::TRANSFER_CHUNK_BYTES.div_ceil(3) * 4 + 4;
+        if data.len() > max_base64 {
+            return Err(PanelError::BadRequest(format!(
+                "The upload chunk is larger than the {} KiB limit.",
+                files::TRANSFER_CHUNK_BYTES / 1024
+            )));
+        }
+        let panel_data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, user, access) = self.server_view(&panel_data, user_id, server_id)?;
+        Self::require_control(&server, access)?;
+        let node = self.node_for(&server)?;
+        let size = node
+            .upload_file_chunk(FileUploadRequest {
+                root: server.dir.clone(),
+                relative: relative_path.clone(),
+                upload_id: upload_id.to_string(),
+                offset,
+                total,
+                data: data.to_string(),
+                last,
+            })
+            .map_err(map_file_error)?;
+        let display = path_display(&relative_path);
+        if last {
+            self.record_audit(
+                &user,
+                audit::action::FILE_UPLOAD,
+                &server.name,
+                &format!("Uploaded {display} from the web panel"),
+            )?;
+        }
+        Ok(FileUploadView {
+            path: display,
+            size,
+            done: last,
+        })
+    }
+
+    /// Restores one listed backup through the node. The node keeps a
+    /// before-restore undo copy and reports progress; the server must be
+    /// stopped first.
+    pub fn restore_backup(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        name: &str,
+    ) -> Result<RestoreView, PanelError> {
+        if !valid_backup_name(name) {
+            return Err(PanelError::BadRequest(
+                "That backup name is not valid.".to_string(),
+            ));
+        }
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, user, access) = self.server_view(&data, user_id, server_id)?;
+        Self::require_control(&server, access)?;
+        let node = self.node_for(&server)?;
+        if node.status(&server.id).is_active() {
+            return Err(PanelError::Conflict(format!(
+                "Stop {} before restoring a backup.",
+                server.name
+            )));
+        }
+        let backups = node
+            .list_backups(&server.dir)
+            .map_err(PanelError::Unavailable)?;
+        let Some(backup) = backups.iter().find(|backup| backup.name == name) else {
+            return Err(PanelError::NotFound(format!(
+                "The backup {name} is no longer in the list."
+            )));
+        };
+        let properties = Self::read_properties(node.as_ref(), &server);
+        let context = ArchiveContext {
+            server_id: server.id.clone(),
+            server_name: server.name.clone(),
+            minecraft_version: server.version.clone(),
+            loader: server.software.clone(),
+        };
+        let mut progress = Vec::new();
+        let outcome = node
+            .restore_backup_with_progress(
+                BackupRestoreRequest {
+                    server_dir: server.dir.clone(),
+                    archive: backup.path.clone(),
+                    context,
+                    level: properties.level_name(),
+                },
+                &mut |fraction, message| {
+                    progress.push(format!("{:.0}% {}", (fraction * 100.0).round(), message));
+                },
+            )
+            .map_err(PanelError::BadRequest)?;
+        self.record_audit(
+            &user,
+            audit::action::BACKUP_RESTORE,
+            &server.name,
+            &format!("Restored {name} from the web panel"),
+        )?;
+        if let Ok(remaining) = node.list_backups(&server.dir) {
+            self.refresh_backups(&server.id, &remaining);
+        }
+        let before = outcome.before.and_then(|created| {
+            created
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        });
+        Ok(RestoreView {
+            worlds: outcome.report.worlds,
+            before,
+            progress,
+        })
+    }
+
+    /// Applies backup retention through the node. Only scheduled archives are
+    /// removed; manual and before-restore archives are kept.
+    pub fn prune_backups(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        keep: u32,
+        days: u32,
+    ) -> Result<PruneView, PanelError> {
+        if !(1..=1000).contains(&keep) {
+            return Err(PanelError::BadRequest(
+                "Keep between 1 and 1000 automatic backups.".to_string(),
+            ));
+        }
+        if days > 3650 {
+            return Err(PanelError::BadRequest(
+                "The retention day window must be 3650 days or less.".to_string(),
+            ));
+        }
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, user, access) = self.server_view(&data, user_id, server_id)?;
+        Self::require_control(&server, access)?;
+        let node = self.node_for(&server)?;
+        let outcome = node
+            .prune_backups(BackupPruneRequest {
+                server_dir: server.dir.clone(),
+                retention: Retention { keep, days },
+                now: schedule::unix_now(),
+            })
+            .map_err(PanelError::Unavailable)?;
+        self.record_audit(
+            &user,
+            audit::action::BACKUP_RETENTION,
+            &server.name,
+            &format!(
+                "Retention keep {keep}, days {days}: removed {} from the web panel",
+                outcome.removed
+            ),
+        )?;
+        if let Ok(remaining) = node.list_backups(&server.dir) {
+            self.refresh_backups(&server.id, &remaining);
+        }
+        Ok(PruneView {
+            removed: outcome.removed,
+            cleanup_error: outcome.cleanup_error,
+        })
+    }
+
+    /// Lists every node with live disk, memory and CPU capacity. Only owners
+    /// and admins may see node capacity and pick a node.
+    pub fn list_nodes(&self, user_id: &str) -> Result<Vec<NodeView>, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can view node capacity.".to_string(),
+            ));
+        }
+        let local_id = self.nodes.local_node_id();
+        let mut out = Vec::new();
+        let (local_name, local_stats) = match self.nodes.node_for_id(&local_id) {
+            Ok(node) => {
+                let name = node.identity().name;
+                (
+                    if name.trim().is_empty() {
+                        "Local node".to_string()
+                    } else {
+                        name
+                    },
+                    node.node_stats(),
+                )
+            }
+            Err(_) => ("Local node".to_string(), NodeStats::default()),
+        };
+        out.push(NodeView {
+            id: local_id.clone(),
+            name: local_name,
+            local: true,
+            status: "online".to_string(),
+            address: "127.0.0.1".to_string(),
+            last_seen: schedule::unix_now(),
+            stats: local_stats.into(),
+        });
+        for record in &data.nodes {
+            let (status, stats) = if record.is_disabled() {
+                ("disabled".to_string(), NodeStats::default())
+            } else {
+                match self.nodes.node_for_id(&record.id) {
+                    Ok(node) => ("online".to_string(), node.node_stats()),
+                    Err(_) => ("offline".to_string(), NodeStats::default()),
+                }
+            };
+            out.push(NodeView {
+                id: record.id.clone(),
+                name: record.name.clone(),
+                local: false,
+                status,
+                address: record.address.clone(),
+                last_seen: record.last_seen,
+                stats: stats.into(),
+            });
+        }
+        self.record_audit(
+            &user,
+            audit::action::NODE_STATS,
+            "Nodes",
+            "Listed node capacity from the web panel",
+        )?;
+        Ok(out)
+    }
+
+    /// Creates a server on a chosen node. The node does the folder setup and
+    /// jar download; the panel registers the server only after it succeeds.
+    pub fn provision_server(
+        &self,
+        user_id: &str,
+        input: ProvisionInput,
+    ) -> Result<ProvisionView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can create a server on a node.".to_string(),
+            ));
+        }
+        let name = input.name.trim().to_string();
+        if let Some(problem) = wizard::name_problem(&name) {
+            return Err(PanelError::BadRequest(problem));
+        }
+        let version = input.version.trim().to_string();
+        if version.is_empty() {
+            return Err(PanelError::BadRequest(
+                "Choose a Minecraft version.".to_string(),
+            ));
+        }
+        if !(1024..=65535).contains(&input.port) {
+            return Err(PanelError::BadRequest(
+                "Use a port between 1024 and 65535.".to_string(),
+            ));
+        }
+        if !(wizard::MIN_RAM_MB..=wizard::MAX_RAM_MB).contains(&input.memory_mb) {
+            return Err(PanelError::BadRequest(format!(
+                "Use between {} and {} MB of memory.",
+                wizard::MIN_RAM_MB,
+                wizard::MAX_RAM_MB
+            )));
+        }
+        let software = ServerFlavor::from_software(&input.software).ok_or_else(|| {
+            PanelError::BadRequest(format!("Unknown server software: {}.", input.software))
+        })?;
+        if !crate::node::provision::supported_software(software) {
+            return Err(PanelError::BadRequest(format!(
+                "{} is not supported for node provisioning yet. Choose Vanilla or Paper.",
+                software.label()
+            )));
+        }
+        let dir = PathBuf::from(input.folder.trim());
+        if let Some(problem) = wizard::node_folder_problem(&dir) {
+            return Err(PanelError::BadRequest(problem));
+        }
+        let local_id = self.nodes.local_node_id();
+        let node_id = if input.node_id.trim().is_empty() {
+            local_id.clone()
+        } else {
+            input.node_id.trim().to_string()
+        };
+        let node = self
+            .nodes
+            .node_for_id(&node_id)
+            .map_err(PanelError::Unavailable)?;
+        let server_id = crate::model::new_id();
+        let players = input.players.unwrap_or(20).clamp(1, 200);
+        let motd = input
+            .motd
+            .filter(|motd| !motd.trim().is_empty())
+            .unwrap_or_else(|| presets::suggested_motd(&name));
+        let request = ProvisionRequest {
+            server_id: server_id.clone(),
+            name: name.clone(),
+            dir: dir.clone(),
+            software,
+            version: version.clone(),
+            port: input.port,
+            memory_mb: input.memory_mb,
+            players,
+            motd,
+            accept_eula: true,
+        };
+        let mut progress = Vec::new();
+        let result = node
+            .provision(
+                request,
+                &AtomicBool::new(false),
+                &mut |fraction, message| {
+                    progress.push(format!("{:.0}% {}", (fraction * 100.0).round(), message));
+                },
+            )
+            .map_err(PanelError::BadRequest)?;
+        let is_local_node = node_id == local_id || node_id == crate::node::LOCAL_NODE_ID;
+        let mut cfg = ServerConfig::new(&name, result.dir.clone());
+        cfg.id = server_id.clone();
+        cfg.owner = user.id.clone();
+        cfg.node_id = if is_local_node {
+            String::new()
+        } else {
+            node_id.clone()
+        };
+        cfg.version = result.version.clone();
+        cfg.software = result.software.software().to_string();
+        cfg.jar = result.jar.clone();
+        cfg.memory_max_mb = result.memory_mb;
+        cfg.memory_min_mb = (result.memory_mb / 2).max(512);
+        let cfg_for_store = cfg.clone();
+        self.store
+            .update(&mut |data| {
+                data.config.servers.push(cfg_for_store.clone());
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        self.record_audit(
+            &user,
+            audit::action::SERVER_PROVISION,
+            &name,
+            &format!(
+                "Created {} {} on node {}",
+                result.software.label(),
+                result.version,
+                if cfg.node_id.is_empty() {
+                    &local_id
+                } else {
+                    &node_id
+                }
+            ),
+        )?;
+        Ok(ProvisionView {
+            id: server_id,
+            name,
+            node_id: if cfg.node_id.is_empty() {
+                local_id
+            } else {
+                node_id
+            },
+            dir: result.dir.to_string_lossy().into_owned(),
+            software: result.software.label().to_string(),
+            version: result.version,
+            port: result.port,
+            memory_mb: result.memory_mb,
+            progress,
+        })
+    }
+}
+
+fn valid_backup_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.contains(['/', '\\', ':', '\0'])
+        && name != "."
+        && name != ".."
+        && name.ends_with(".zip")
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -23,7 +23,16 @@ pub const MAX_EDIT_BYTES: u64 = 1024 * 1024;
 /// world backup or installer must not be copied through this path forever.
 pub const MAX_INSTALL_BYTES: u64 = 250 * 1024 * 1024;
 
+/// Largest file that may be uploaded or downloaded through the chunked node
+/// transfer operations. Larger files are refused on the node before any bytes
+/// are written or sent.
+pub const MAX_TRANSFER_BYTES: u64 = 64 * 1024 * 1024;
+/// Largest single transfer chunk. Base64 JSON stays well below the node HTTP
+/// body limit and the web panel request limit.
+pub const TRANSFER_CHUNK_BYTES: usize = 512 * 1024;
+
 const INSTALL_TEMP_PREFIX: &str = ".crafthost-install-";
+const UPLOAD_TEMP_PREFIX: &str = ".crafthost-upload-";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InstallDestination {
@@ -436,9 +445,10 @@ pub fn list_directory(root: &Path, relative: &Path) -> Result<Vec<FileEntry>, St
         let Ok(name) = item.file_name().into_string() else {
             continue;
         };
-        // The installer's half-written temp file is an implementation detail,
-        // never a server file the user should see or try to edit.
-        if name.starts_with(INSTALL_TEMP_PREFIX) {
+        // The installer's half-written temp file and an in-progress chunked
+        // upload are implementation details, never server files the user
+        // should see or try to edit.
+        if name.starts_with(INSTALL_TEMP_PREFIX) || name.starts_with(UPLOAD_TEMP_PREFIX) {
             continue;
         }
         let path = item.path();
@@ -550,6 +560,186 @@ pub fn write_text_checked(
     }
     fs::write(&path, text)
         .map_err(|error| format!("Could not save {}: {error}", display_path(relative)))
+}
+
+/// Reads one bounded chunk of an existing file inside the server folder.
+/// Returns `(bytes, total_size, eof)`. The path is canonicalised and checked
+/// against the server root, and files above [`MAX_TRANSFER_BYTES`] are refused.
+pub fn read_chunk(
+    root: &Path,
+    relative: &Path,
+    offset: u64,
+    max_bytes: u32,
+) -> Result<(Vec<u8>, u64, bool), String> {
+    let path = resolve_existing(root, relative)?;
+    let metadata =
+        fs::metadata(&path).map_err(|error| format!("Could not read that file: {error}"))?;
+    if !metadata.is_file() {
+        return Err("That is a folder, not a file.".to_string());
+    }
+    let total = metadata.len();
+    if total > MAX_TRANSFER_BYTES {
+        return Err(format!(
+            "{} is larger than the {} MiB transfer limit.",
+            display_path(relative),
+            MAX_TRANSFER_BYTES / (1024 * 1024)
+        ));
+    }
+    if offset > total {
+        return Err("The download offset is past the end of the file.".to_string());
+    }
+    let limit = (max_bytes as usize).clamp(1, TRANSFER_CHUNK_BYTES);
+    let want = ((total - offset) as usize).min(limit);
+    let mut file = fs::File::open(&path)
+        .map_err(|error| format!("Could not open {}: {error}", display_path(relative)))?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|error| format!("Could not seek {}: {error}", display_path(relative)))?;
+    let mut data = vec![0u8; want];
+    let mut read_total = 0;
+    while read_total < want {
+        let read = file
+            .read(&mut data[read_total..])
+            .map_err(|error| format!("Could not read {}: {error}", display_path(relative)))?;
+        if read == 0 {
+            break;
+        }
+        read_total += read;
+    }
+    data.truncate(read_total);
+    let eof = offset + read_total as u64 >= total;
+    Ok((data, total, eof))
+}
+
+/// Writes one chunk of a chunked upload into a hidden temp file inside the
+/// server folder. The destination path is validated on every chunk, the temp
+/// file must grow in exact offset order, and the final chunk atomically swaps
+/// the completed file into place. Any failure removes the temp file.
+pub fn write_chunk(
+    root: &Path,
+    relative: &Path,
+    upload_id: &str,
+    offset: u64,
+    data: &[u8],
+    total: u64,
+    last: bool,
+) -> Result<u64, String> {
+    if upload_id.len() < 8
+        || upload_id.len() > 64
+        || !upload_id
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        return Err("The upload id is not valid.".to_string());
+    }
+    let root = canonical_root(root)?;
+    let temp = root.join(format!("{UPLOAD_TEMP_PREFIX}{upload_id}.part"));
+    let backup = root.join(format!("{UPLOAD_TEMP_PREFIX}{upload_id}.old"));
+    let result = (|| -> Result<u64, String> {
+        let clean = safe_relative(relative)?;
+        let name = clean
+            .file_name()
+            .ok_or_else(|| "Choose a file name for the upload.".to_string())?
+            .to_string_lossy()
+            .into_owned();
+        validate_name(&name)?;
+        if total > MAX_TRANSFER_BYTES {
+            return Err(format!(
+                "That file is larger than the {} MiB transfer limit.",
+                MAX_TRANSFER_BYTES / (1024 * 1024)
+            ));
+        }
+        if data.len() > TRANSFER_CHUNK_BYTES {
+            return Err(format!(
+                "The upload chunk is larger than the {} KiB limit.",
+                TRANSFER_CHUNK_BYTES / 1024
+            ));
+        }
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| "The upload offset is not valid.".to_string())?;
+        if end > total {
+            return Err("The upload chunk goes past the declared file size.".to_string());
+        }
+        if last && end != total {
+            return Err(
+                "The final upload chunk does not match the declared file size.".to_string(),
+            );
+        }
+
+        let parent_relative = clean.parent().unwrap_or_else(|| Path::new(""));
+        let parent = resolve_existing(&root, parent_relative)?;
+        let metadata = fs::metadata(&parent)
+            .map_err(|error| format!("Could not read that folder: {error}"))?;
+        if !metadata.is_dir() {
+            return Err("That is a file, not a folder.".to_string());
+        }
+        let destination = parent.join(&name);
+        if let Ok(existing) = fs::symlink_metadata(&destination) {
+            if existing.is_dir() {
+                return Err(format!("\"{name}\" is a folder, not a file."));
+            }
+            let canonical = fs::canonicalize(&destination)
+                .map_err(|error| format!("Could not verify {name}: {error}"))?;
+            if !canonical.starts_with(&root) {
+                return Err("That path is outside the server folder.".to_string());
+            }
+        }
+
+        if offset == 0 {
+            let mut file = fs::File::create(&temp)
+                .map_err(|error| format!("Could not start the upload for {name}: {error}"))?;
+            file.write_all(data)
+                .and_then(|()| file.sync_all())
+                .map_err(|error| format!("Could not write the upload for {name}: {error}"))?;
+        } else {
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(&temp)
+                .map_err(|_| {
+                    "The upload session is no longer active. Start the upload again.".to_string()
+                })?;
+            let current = file
+                .metadata()
+                .map_err(|error| format!("Could not check the upload for {name}: {error}"))?
+                .len();
+            if current != offset {
+                return Err(
+                    "The upload chunk arrived out of order. Start the upload again.".to_string(),
+                );
+            }
+            file.write_all(data)
+                .and_then(|()| file.sync_all())
+                .map_err(|error| format!("Could not write the upload for {name}: {error}"))?;
+        }
+        if !last {
+            return Ok(end);
+        }
+        if destination.exists() {
+            let _ = fs::remove_file(&backup);
+            fs::rename(&destination, &backup)
+                .map_err(|error| format!("Could not replace {name}: {error}"))?;
+            if let Err(error) = fs::rename(&temp, &destination) {
+                let restored = fs::rename(&backup, &destination).is_ok();
+                return Err(if restored {
+                    format!("Could not replace {name}: {error}. The old file was kept.")
+                } else {
+                    format!(
+                        "Could not replace {name}: {error}. The old file is at {}.",
+                        backup.display()
+                    )
+                });
+            }
+            let _ = fs::remove_file(&backup);
+        } else {
+            fs::rename(&temp, &destination)
+                .map_err(|error| format!("Could not finish the upload for {name}: {error}"))?;
+        }
+        Ok(total)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 /// Creates one folder directly inside the current directory.
@@ -1845,5 +2035,97 @@ mod tests {
         assert_eq!(state.entries.len(), 1);
         assert_eq!(state.entries[0].name, "kept.txt");
         assert_eq!(state.entries[0].relative, PathBuf::from("notes/kept.txt"));
+    }
+
+    #[test]
+    fn chunked_transfer_round_trips_and_enforces_limits() {
+        let (_scratch, root) = scratch("chunks");
+        fs::create_dir(root.join("plugins")).unwrap();
+        let upload_id = "0123456789abcdef";
+        let first = write_chunk(
+            &root,
+            Path::new("plugins/data.bin"),
+            upload_id,
+            0,
+            b"hello ",
+            11,
+            false,
+        )
+        .unwrap();
+        assert_eq!(first, 6);
+        let names: Vec<String> = list_directory(&root, Path::new(""))
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert!(!names
+            .iter()
+            .any(|name| name.starts_with(UPLOAD_TEMP_PREFIX)));
+        let size = write_chunk(
+            &root,
+            Path::new("plugins/data.bin"),
+            upload_id,
+            6,
+            b"world",
+            11,
+            true,
+        )
+        .unwrap();
+        assert_eq!(size, 11);
+        assert_eq!(
+            fs::read(root.join("plugins/data.bin")).unwrap(),
+            b"hello world"
+        );
+
+        let (data, total, eof) = read_chunk(&root, Path::new("plugins/data.bin"), 0, 4).unwrap();
+        assert_eq!((data.as_slice(), total, eof), (&b"hell"[..], 11, false));
+        let (data, total, eof) = read_chunk(&root, Path::new("plugins/data.bin"), 8, 4).unwrap();
+        assert_eq!((data.as_slice(), total, eof), (&b"rld"[..], 11, true));
+        assert!(read_chunk(&root, Path::new("plugins/data.bin"), 12, 4).is_err());
+
+        assert!(read_chunk(&root, Path::new("../outside"), 0, 4).is_err());
+        assert!(write_chunk(&root, Path::new("../outside"), upload_id, 0, b"x", 1, true).is_err());
+        assert!(write_chunk(
+            &root,
+            Path::new("big.bin"),
+            upload_id,
+            0,
+            b"x",
+            MAX_TRANSFER_BYTES + 1,
+            false
+        )
+        .is_err());
+        assert!(write_chunk(&root, Path::new("bad.bin"), "short", 0, b"x", 1, true).is_err());
+        assert!(write_chunk(
+            &root,
+            Path::new("short.bin"),
+            "fedcba9876543210",
+            0,
+            b"ab",
+            4,
+            true
+        )
+        .is_err());
+        assert!(!root.join("short.bin").exists());
+
+        let order_id = "abcdef0123456789";
+        write_chunk(&root, Path::new("order.bin"), order_id, 0, b"ab", 4, false).unwrap();
+        assert!(write_chunk(&root, Path::new("order.bin"), order_id, 3, b"c", 4, true).is_err());
+        assert!(!root
+            .join(format!("{UPLOAD_TEMP_PREFIX}{order_id}.part"))
+            .exists());
+
+        fs::write(root.join("replace.txt"), b"old").unwrap();
+        write_chunk(
+            &root,
+            Path::new("replace.txt"),
+            "1111222233334444",
+            0,
+            b"new",
+            3,
+            true,
+        )
+        .unwrap();
+        assert_eq!(fs::read(root.join("replace.txt")).unwrap(), b"new");
     }
 }

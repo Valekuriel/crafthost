@@ -55,6 +55,55 @@
           <tbody id="server-rows"></tbody>
         </table>
         <p id="server-empty" class="muted small" hidden>No servers are available to this account.</p>
+
+        <div id="nodes-section" class="sidebar-section" hidden>
+          <div class="sidebar-head">
+            <h2 class="section-title">Nodes</h2>
+            <button id="refresh-nodes" class="btn small" type="button">Refresh</button>
+          </div>
+          <table class="dense node-table">
+            <thead>
+              <tr><th>Node</th><th>Status</th><th>CPU</th><th>Memory</th><th>Disk free</th></tr>
+            </thead>
+            <tbody id="node-rows"></tbody>
+          </table>
+        </div>
+
+        <details id="create-server-box" class="sidebar-section create-box" hidden>
+          <summary>Create server on a node</summary>
+          <form id="create-form" class="create-form">
+            <label for="create-node">Node</label>
+            <select id="create-node" required></select>
+            <label for="create-name">Name</label>
+            <input id="create-name" type="text" maxlength="48" placeholder="My Minecraft server" required>
+            <label for="create-software">Software</label>
+            <select id="create-software">
+              <option value="Vanilla">Vanilla</option>
+              <option value="Paper" selected>Paper</option>
+              <option value="Folia">Folia</option>
+              <option value="Purpur">Purpur</option>
+              <option value="Pufferfish">Pufferfish</option>
+              <option value="Leaf">Leaf</option>
+              <option value="Velocity">Velocity</option>
+            </select>
+            <label for="create-version">Minecraft version</label>
+            <input id="create-version" type="text" maxlength="64" placeholder="e.g. 1.21.4" required>
+            <div class="create-row">
+              <div>
+                <label for="create-port">Port</label>
+                <input id="create-port" type="number" min="1024" max="65535" value="25565" required>
+              </div>
+              <div>
+                <label for="create-memory">Memory (MB)</label>
+                <input id="create-memory" type="number" min="1024" max="262144" value="2048" required>
+              </div>
+            </div>
+            <label for="create-folder">Folder on the node</label>
+            <input id="create-folder" type="text" placeholder="/srv/minecraft or C:\\servers\\minecraft" required>
+            <button id="create-submit" class="btn small primary" type="submit">Create server</button>
+            <p id="create-progress" class="muted small" hidden></p>
+          </form>
+        </details>
       </aside>
 
       <main class="content">
@@ -84,10 +133,12 @@
             <div class="toolbar">
               <button id="files-up" class="btn small" type="button">Up</button>
               <span id="files-path" class="path"></span>
+              <button id="files-upload-button" class="btn small" type="button">Upload file</button>
+              <input id="files-upload" type="file" hidden>
               <button id="files-refresh" class="btn small" type="button">Refresh</button>
             </div>
             <table class="dense">
-              <thead><tr><th>Name</th><th>Size</th><th>Modified</th></tr></thead>
+              <thead><tr><th>Name</th><th>Size</th><th>Modified</th><th></th></tr></thead>
               <tbody id="file-rows"></tbody>
             </table>
             <p id="files-empty" class="muted small" hidden>This folder is empty.</p>
@@ -106,6 +157,13 @@
             <div class="toolbar">
               <button id="backup-create" class="btn small primary" type="button">Create backup</button>
               <button id="backup-refresh" class="btn small" type="button">Refresh</button>
+              <span class="retention-controls">
+                <label for="backup-keep">Keep</label>
+                <input id="backup-keep" type="number" min="1" max="1000" value="10">
+                <label for="backup-days">Days</label>
+                <input id="backup-days" type="number" min="0" max="3650" value="30">
+                <button id="backup-prune" class="btn small" type="button">Apply retention</button>
+              </span>
             </div>
             <table class="dense">
               <thead><tr><th>Backup</th><th>Created</th><th>Size</th><th>Reason</th><th></th></tr></thead>

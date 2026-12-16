@@ -2,12 +2,19 @@ use super::*;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+use base64::Engine as _;
 
 use crate::audit;
+use crate::backup::RestoreOutcome;
 use crate::files;
 use crate::minecraft::JavaInstall;
 use crate::model::{AppConfig, ServerConfig};
-use crate::node::{ConsoleLine, NodeReply, NodeRequest, StartRequest};
+use crate::node::{
+    BackupRestoreRequest, ConsoleLine, FileChunk, NodeReply, NodeRequest, NodeStats,
+    ProvisionRequest, ProvisionResult, StartRequest,
+};
 use crate::panel_service::{LocalNodes, MemoryPanelStore};
 use crate::runtime::{LogKind, Status, StopOutcome};
 use crate::users::{hash_password, Role, ServerShare, ShareLevel, UserAccount};
@@ -44,6 +51,7 @@ struct FakeNode {
     status: Mutex<Status>,
     started: Mutex<Vec<StartRequest>>,
     stops: Mutex<u32>,
+    provisioned: Mutex<Vec<ProvisionRequest>>,
 }
 
 impl FakeNode {
@@ -52,7 +60,15 @@ impl FakeNode {
             status: Mutex::new(Status::Stopped),
             started: Mutex::new(Vec::new()),
             stops: Mutex::new(0),
+            provisioned: Mutex::new(Vec::new()),
         }
+    }
+
+    fn provisioned_requests(&self) -> Vec<ProvisionRequest> {
+        self.provisioned
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     fn status_value(&self) -> Status {
@@ -71,6 +87,38 @@ impl FakeNode {
 }
 
 impl Node for FakeNode {
+    fn restore_backup_with_progress(
+        &self,
+        request: BackupRestoreRequest,
+        progress: &mut dyn FnMut(f32, &str),
+    ) -> Result<RestoreOutcome, String> {
+        progress(0.05, "Saving the current world");
+        match self.execute(NodeRequest::RestoreBackup(request))? {
+            NodeReply::Restored(outcome) => {
+                progress(1.0, "Restore finished");
+                Ok(outcome)
+            }
+            _ => Err("unexpected restore reply".to_string()),
+        }
+    }
+
+    fn provision(
+        &self,
+        request: ProvisionRequest,
+        _cancel: &AtomicBool,
+        progress: &mut dyn FnMut(f32, &str),
+    ) -> Result<ProvisionResult, String> {
+        progress(0.2, "Creating the server folder");
+        progress(0.6, "Downloading the server jar");
+        match self.execute(NodeRequest::Provision(request))? {
+            NodeReply::Provisioned(result) => {
+                progress(1.0, "Server folder ready");
+                Ok(result)
+            }
+            _ => Err("unexpected provisioning reply".to_string()),
+        }
+    }
+
     fn execute(&self, request: NodeRequest) -> Result<NodeReply, String> {
         match request {
             NodeRequest::Status { .. } => Ok(NodeReply::Status(self.status_value())),
@@ -135,6 +183,74 @@ impl Node for FakeNode {
             NodeRequest::DeleteBackup { path } => crate::backup::delete(&path)
                 .map(|_| NodeReply::Unit)
                 .map_err(|error| format!("{error:#}")),
+            NodeRequest::FileDownload {
+                root,
+                relative,
+                offset,
+                max_bytes,
+            } => {
+                let (data, total, eof) = files::read_chunk(&root, &relative, offset, max_bytes)?;
+                Ok(NodeReply::FileChunk(FileChunk {
+                    offset,
+                    total,
+                    data: base64::engine::general_purpose::STANDARD.encode(data),
+                    eof,
+                }))
+            }
+            NodeRequest::FileUpload(request) => {
+                let data = base64::engine::general_purpose::STANDARD
+                    .decode(request.data.as_bytes())
+                    .map_err(|_| "The upload chunk is not valid base64.".to_string())?;
+                let size = files::write_chunk(
+                    &request.root,
+                    &request.relative,
+                    &request.upload_id,
+                    request.offset,
+                    &data,
+                    request.total,
+                    request.last,
+                )?;
+                Ok(NodeReply::FileWritten(size))
+            }
+            NodeRequest::RestoreBackup(request) => crate::backup::restore_with_snapshot(
+                &request.server_dir,
+                &request.archive,
+                &request.context,
+                &request.level,
+                &mut |_, _| {},
+            )
+            .map(NodeReply::Restored)
+            .map_err(|error| format!("{error:#}")),
+            NodeRequest::PruneBackups(request) => Ok(NodeReply::PruneOutcome(
+                crate::backup::apply_retention_logged(
+                    &request.server_dir,
+                    request.retention,
+                    request.now,
+                ),
+            )),
+            NodeRequest::NodeStats => Ok(NodeReply::Stats(NodeStats {
+                cpu_percent: Some(12.5),
+                memory_used_bytes: Some(2 * 1024 * 1024 * 1024),
+                memory_total_bytes: Some(8 * 1024 * 1024 * 1024),
+                disk_free_bytes: Some(100 * 1024 * 1024 * 1024),
+            })),
+            NodeRequest::Provision(request) => {
+                fs::create_dir_all(&request.dir).map_err(|error| error.to_string())?;
+                fs::write(request.dir.join("server.jar"), b"jar").map_err(|e| e.to_string())?;
+                self.provisioned
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(request.clone());
+                Ok(NodeReply::Provisioned(ProvisionResult {
+                    server_id: request.server_id,
+                    dir: request.dir,
+                    software: request.software,
+                    version: request.version,
+                    jar: "server.jar".to_string(),
+                    port: request.port,
+                    memory_mb: request.memory_mb,
+                }))
+            }
             NodeRequest::ScanJava { .. } => Ok(NodeReply::JavaInstalls(vec![JavaInstall {
                 path: "java".to_string(),
                 version: Some("21.0.1".to_string()),
@@ -653,6 +769,73 @@ fn shares_limit_every_web_operation_and_hide_other_servers() {
         .web
         .handle_at(&get("/api/servers/s1/console", &viewer), 1_001);
     assert_eq!(console.status, 200);
+    let download = fx.web.handle_at(
+        &get(
+            "/api/servers/s1/file/download?path=plugins%2Fconfig.yml&offset=0&max=4",
+            &viewer,
+        ),
+        1_001,
+    );
+    assert_eq!(download.status, 200, "{}", download.body_text());
+    assert_eq!(
+        fx.web
+            .handle_at(
+                &post(
+                    "/api/servers/s1/file/upload",
+                    &viewer,
+                    json!({
+                        "path": "plugins/new.txt",
+                        "upload_id": "0123456789abcdef",
+                        "offset": 0,
+                        "total": 1,
+                        "data": "eA==",
+                        "last": true
+                    }),
+                ),
+                1_002,
+            )
+            .status,
+        403
+    );
+    for path in [
+        "/api/servers/s1/backups/restore",
+        "/api/servers/s1/backups/prune",
+    ] {
+        assert_eq!(
+            fx.web
+                .handle_at(
+                    &post(path, &viewer, json!({ "name": "x.zip", "keep": 1 })),
+                    1_002
+                )
+                .status,
+            403,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        fx.web.handle_at(&get("/api/nodes", &viewer), 1_001).status,
+        403
+    );
+    assert_eq!(
+        fx.web
+            .handle_at(
+                &post(
+                    "/api/servers",
+                    &viewer,
+                    json!({
+                        "name": "Viewer server",
+                        "software": "Paper",
+                        "version": "1.21.4",
+                        "port": 25580,
+                        "memory_mb": 2048,
+                        "folder": "/srv/viewer"
+                    }),
+                ),
+                1_002,
+            )
+            .status,
+        403
+    );
 
     assert_eq!(
         fx.web
@@ -713,7 +896,9 @@ fn shares_limit_every_web_operation_and_hide_other_servers() {
         "/api/servers/s1/console",
         "/api/servers/s1/files?path=",
         "/api/servers/s1/file?path=server.properties",
+        "/api/servers/s1/file/download?path=server.properties&offset=0",
         "/api/servers/s1/backups",
+        "/api/nodes",
     ] {
         assert_eq!(
             fx.web.handle_at(&get(path, &outsider), 1_001).status,
@@ -724,6 +909,72 @@ fn shares_limit_every_web_operation_and_hide_other_servers() {
     assert_eq!(
         fx.web
             .handle_at(&post("/api/servers/s1/start", &outsider, json!({})), 1_002)
+            .status,
+        403
+    );
+    assert_eq!(
+        fx.web
+            .handle_at(
+                &post(
+                    "/api/servers/s1/file/upload",
+                    &outsider,
+                    json!({
+                        "path": "plugins/new.txt",
+                        "upload_id": "0123456789abcdef",
+                        "offset": 0,
+                        "total": 1,
+                        "data": "eA==",
+                        "last": true
+                    }),
+                ),
+                1_002,
+            )
+            .status,
+        403
+    );
+    assert_eq!(
+        fx.web
+            .handle_at(
+                &post(
+                    "/api/servers/s1/backups/restore",
+                    &outsider,
+                    json!({ "name": "x.zip" }),
+                ),
+                1_002,
+            )
+            .status,
+        403
+    );
+    assert_eq!(
+        fx.web
+            .handle_at(
+                &post(
+                    "/api/servers/s1/backups/prune",
+                    &outsider,
+                    json!({ "keep": 1, "days": 0 }),
+                ),
+                1_002,
+            )
+            .status,
+        403
+    );
+    assert_eq!(
+        fx.web
+            .handle_at(
+                &post(
+                    "/api/servers",
+                    &outsider,
+                    json!({
+                        "name": "Outsider server",
+                        "software": "Paper",
+                        "version": "1.21.4",
+                        "port": 25582,
+                        "memory_mb": 2048,
+                        "folder": "/srv/outsider"
+                    }),
+                ),
+                1_002,
+            )
             .status,
         403
     );
@@ -895,4 +1146,469 @@ fn loopback_guard_rejects_any_non_loopback_address_without_binding() {
     assert_eq!(loopback_addr(8443).port(), 8443);
     assert!(validate_port(0).is_err());
     assert!(validate_port(8443).is_ok());
+}
+
+fn b64(data: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(data)
+}
+
+#[test]
+fn chunked_file_transfer_checks_paths_limits_and_audit() {
+    let fx = fixture("chunked");
+    let owner = login_at(&fx.web, "owner", 1_000);
+    let upload_id = "0123456789abcdef";
+    let first = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/file/upload",
+            &owner,
+            json!({
+                "path": "plugins/new.bin",
+                "upload_id": upload_id,
+                "offset": 0,
+                "total": 11,
+                "data": b64(b"hello "),
+                "last": false
+            }),
+        ),
+        1_001,
+    );
+    assert_eq!(first.status, 200, "{}", first.body_text());
+    let first_body = first.json_value().unwrap();
+    assert_eq!(first_body["done"], false);
+    assert_eq!(first_body["size"], 6);
+    let second = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/file/upload",
+            &owner,
+            json!({
+                "path": "plugins/new.bin",
+                "upload_id": upload_id,
+                "offset": 6,
+                "total": 11,
+                "data": b64(b"world"),
+                "last": true
+            }),
+        ),
+        1_002,
+    );
+    assert_eq!(second.status, 200, "{}", second.body_text());
+    assert_eq!(second.json_value().unwrap()["done"], true);
+    assert_eq!(second.json_value().unwrap()["size"], 11);
+    assert_eq!(
+        fs::read(fx.server_dir.join("plugins").join("new.bin")).unwrap(),
+        b"hello world"
+    );
+
+    let chunk = fx.web.handle_at(
+        &get(
+            "/api/servers/s1/file/download?path=plugins%2Fnew.bin&offset=0&max=4",
+            &owner,
+        ),
+        1_003,
+    );
+    assert_eq!(chunk.status, 200, "{}", chunk.body_text());
+    let chunk_body = chunk.json_value().unwrap();
+    assert_eq!(chunk_body["offset"], 0);
+    assert_eq!(chunk_body["total"], 11);
+    assert_eq!(chunk_body["eof"], false);
+    assert_eq!(chunk_body["data"], b64(b"hell"));
+    let tail = fx.web.handle_at(
+        &get(
+            "/api/servers/s1/file/download?path=plugins%2Fnew.bin&offset=8&max=4",
+            &owner,
+        ),
+        1_003,
+    );
+    assert_eq!(tail.status, 200, "{}", tail.body_text());
+    let tail_body = tail.json_value().unwrap();
+    assert_eq!(tail_body["offset"], 8);
+    assert_eq!(tail_body["eof"], true);
+    assert_eq!(tail_body["data"], b64(b"rld"));
+
+    for path in ["../secret.txt", "..%2Fsecret.txt", "%2Fetc%2Fpasswd"] {
+        let download = fx.web.handle_at(
+            &get(
+                &format!("/api/servers/s1/file/download?path={path}&offset=0"),
+                &owner,
+            ),
+            1_004,
+        );
+        assert_eq!(download.status, 400, "{path}: {}", download.body_text());
+        assert!(!download.body_text().contains("top secret"));
+    }
+    for path in ["../escape.txt", "plugins/../../escape.txt", "/etc/passwd"] {
+        let upload = fx.web.handle_at(
+            &post(
+                "/api/servers/s1/file/upload",
+                &owner,
+                json!({
+                    "path": path,
+                    "upload_id": upload_id,
+                    "offset": 0,
+                    "total": 1,
+                    "data": b64(b"x"),
+                    "last": true
+                }),
+            ),
+            1_004,
+        );
+        assert_eq!(upload.status, 400, "{path}: {}", upload.body_text());
+    }
+    assert!(!fx.root.path().join("escape.txt").exists());
+    let too_big = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/file/upload",
+            &owner,
+            json!({
+                "path": "plugins/big.bin",
+                "upload_id": upload_id,
+                "offset": 0,
+                "total": files::MAX_TRANSFER_BYTES + 1,
+                "data": b64(b"x"),
+                "last": false
+            }),
+        ),
+        1_005,
+    );
+    assert_eq!(too_big.status, 400, "{}", too_big.body_text());
+    let bad_id = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/file/upload",
+            &owner,
+            json!({
+                "path": "plugins/bad.bin",
+                "upload_id": "short",
+                "offset": 0,
+                "total": 1,
+                "data": b64(b"x"),
+                "last": true
+            }),
+        ),
+        1_005,
+    );
+    assert_eq!(bad_id.status, 400, "{}", bad_id.body_text());
+    let out_of_order = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/file/upload",
+            &owner,
+            json!({
+                "path": "plugins/order.bin",
+                "upload_id": "abcdef0123456789",
+                "offset": 5,
+                "total": 10,
+                "data": b64(b"x"),
+                "last": false
+            }),
+        ),
+        1_006,
+    );
+    assert_eq!(out_of_order.status, 400, "{}", out_of_order.body_text());
+
+    for (method, path) in [
+        ("POST", "/api/servers/s1/file/download"),
+        ("GET", "/api/servers/s1/file/upload"),
+        ("POST", "/api/nodes"),
+        ("GET", "/api/servers/s1/backups/restore"),
+        ("GET", "/api/servers/s1/backups/prune"),
+    ] {
+        let response = if method == "POST" {
+            fx.web.handle_at(&post(path, &owner, json!({})), 1_007)
+        } else {
+            fx.web.handle_at(&get(path, &owner), 1_007)
+        };
+        assert_eq!(response.status, 405, "{method} {path}");
+    }
+
+    let actions = audit_actions(&fx.web);
+    assert!(actions.contains(&audit::action::FILE_UPLOAD.to_string()));
+    assert!(actions.contains(&audit::action::FILE_DOWNLOAD.to_string()));
+}
+
+#[test]
+fn backup_restore_and_retention_work_through_the_node_with_audit() {
+    let fx = fixture("restore");
+    let owner = login_at(&fx.web, "owner", 1_000);
+    let created = fx
+        .web
+        .handle_at(&post("/api/servers/s1/backups", &owner, json!({})), 1_001);
+    assert_eq!(created.status, 200, "{}", created.body_text());
+    let name = created.json_value().unwrap()["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(fx.server_dir.join("world").join("level.dat"), b"changed").unwrap();
+
+    let started = fx
+        .web
+        .handle_at(&post("/api/servers/s1/start", &owner, json!({})), 1_002);
+    assert_eq!(started.status, 200, "{}", started.body_text());
+    let busy = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/backups/restore",
+            &owner,
+            json!({ "name": name }),
+        ),
+        1_003,
+    );
+    assert_eq!(busy.status, 409, "{}", busy.body_text());
+    let stopped = fx
+        .web
+        .handle_at(&post("/api/servers/s1/stop", &owner, json!({})), 1_004);
+    assert_eq!(stopped.status, 200, "{}", stopped.body_text());
+
+    let restored = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/backups/restore",
+            &owner,
+            json!({ "name": name }),
+        ),
+        1_005,
+    );
+    assert_eq!(restored.status, 200, "{}", restored.body_text());
+    let body = restored.json_value().unwrap();
+    assert_eq!(body["worlds"][0], "world");
+    assert!(!body["progress"].as_array().unwrap().is_empty());
+    let before = body["before"].as_str().unwrap().to_string();
+    assert!(before.starts_with("before-restore-"), "{before}");
+    assert!(fx.server_dir.join("backups").join(&before).is_file());
+    assert_eq!(
+        fs::read(fx.server_dir.join("world").join("level.dat")).unwrap(),
+        b"world"
+    );
+    let missing = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/backups/restore",
+            &owner,
+            json!({ "name": "missing.zip" }),
+        ),
+        1_006,
+    );
+    assert_eq!(missing.status, 404, "{}", missing.body_text());
+    let bad_name = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/backups/restore",
+            &owner,
+            json!({ "name": "../escape.zip" }),
+        ),
+        1_006,
+    );
+    assert_eq!(bad_name.status, 400, "{}", bad_name.body_text());
+
+    let context = crate::backup::ArchiveContext {
+        server_id: "s1".to_string(),
+        server_name: "Survival".to_string(),
+        minecraft_version: "1.21.4".to_string(),
+        loader: "Paper".to_string(),
+    };
+    for _ in 0..3 {
+        crate::backup::create(
+            &fx.server_dir,
+            &context,
+            "world",
+            false,
+            crate::backup::Reason::Scheduled,
+        )
+        .unwrap();
+    }
+    let pruned = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/backups/prune",
+            &owner,
+            json!({ "keep": 1, "days": 0 }),
+        ),
+        1_007,
+    );
+    assert_eq!(pruned.status, 200, "{}", pruned.body_text());
+    assert_eq!(pruned.json_value().unwrap()["removed"], 2);
+    let remaining = crate::backup::list(&fx.server_dir);
+    assert_eq!(
+        remaining
+            .iter()
+            .filter(|backup| backup.reason == crate::backup::Reason::Scheduled)
+            .count(),
+        1
+    );
+    assert!(remaining
+        .iter()
+        .any(|backup| backup.reason == crate::backup::Reason::Manual));
+    assert!(remaining
+        .iter()
+        .any(|backup| backup.reason == crate::backup::Reason::BeforeRestore));
+    let bad_keep = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/backups/prune",
+            &owner,
+            json!({ "keep": 0, "days": 0 }),
+        ),
+        1_008,
+    );
+    assert_eq!(bad_keep.status, 400, "{}", bad_keep.body_text());
+
+    let actions = audit_actions(&fx.web);
+    assert!(actions.contains(&audit::action::BACKUP_RESTORE.to_string()));
+    assert!(actions.contains(&audit::action::BACKUP_RETENTION.to_string()));
+}
+
+#[test]
+fn node_capacity_and_provisioning_check_permissions_and_audit() {
+    let fx = fixture("provision");
+    let owner = login_at(&fx.web, "owner", 1_000);
+    let nodes = fx.web.handle_at(&get("/api/nodes", &owner), 1_001);
+    assert_eq!(nodes.status, 200, "{}", nodes.body_text());
+    let body = nodes.json_value().unwrap();
+    let list = body["nodes"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["local"], true);
+    assert_eq!(list[0]["status"], "online");
+    assert_eq!(list[0]["stats"]["cpu_percent"], 12.5);
+    assert_eq!(
+        list[0]["stats"]["memory_total_bytes"],
+        8_u64 * 1024 * 1024 * 1024
+    );
+    assert_eq!(
+        list[0]["stats"]["disk_free_bytes"],
+        100_u64 * 1024 * 1024 * 1024
+    );
+
+    let folder = fx.root.path().join("node-server");
+    let created = fx.web.handle_at(
+        &post(
+            "/api/servers",
+            &owner,
+            json!({
+                "node_id": "local",
+                "name": "Node Server",
+                "software": "Paper",
+                "version": "1.21.4",
+                "port": 25580,
+                "memory_mb": 2048,
+                "folder": folder.to_string_lossy()
+            }),
+        ),
+        1_002,
+    );
+    assert_eq!(created.status, 200, "{}", created.body_text());
+    let created_body = created.json_value().unwrap();
+    assert_eq!(created_body["name"], "Node Server");
+    assert_eq!(created_body["node_id"], "local");
+    assert_eq!(created_body["software"], "Paper");
+    assert_eq!(created_body["version"], "1.21.4");
+    assert_eq!(created_body["port"], 25580);
+    assert_eq!(created_body["memory_mb"], 2048);
+    assert!(!created_body["progress"].as_array().unwrap().is_empty());
+    assert!(folder.join("server.jar").is_file());
+    let data = fx.store.snapshot();
+    assert_eq!(data.config.servers.len(), 2);
+    let added = data
+        .config
+        .servers
+        .iter()
+        .find(|server| server.name == "Node Server")
+        .unwrap();
+    assert_eq!(added.id, created_body["id"].as_str().unwrap());
+    assert_eq!(added.owner, "u-owner");
+    assert!(added.node_id.is_empty());
+    assert_eq!(added.dir, folder);
+    let requests = fx.node.provisioned_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].name, "Node Server");
+    assert_eq!(requests[0].port, 25580);
+    assert_eq!(requests[0].memory_mb, 2048);
+    assert_eq!(requests[0].dir, folder);
+
+    for (label, payload) in [
+        (
+            "unsupported software",
+            json!({
+                "name": "Bad Software",
+                "software": "Fabric",
+                "version": "1.21.4",
+                "port": 25581,
+                "memory_mb": 2048,
+                "folder": fx.root.path().join("bad-software").to_string_lossy()
+            }),
+        ),
+        (
+            "relative folder",
+            json!({
+                "name": "Bad Folder",
+                "software": "Paper",
+                "version": "1.21.4",
+                "port": 25581,
+                "memory_mb": 2048,
+                "folder": "relative/server"
+            }),
+        ),
+        (
+            "traversal folder",
+            json!({
+                "name": "Bad Folder",
+                "software": "Paper",
+                "version": "1.21.4",
+                "port": 25581,
+                "memory_mb": 2048,
+                "folder": "/srv/../escape"
+            }),
+        ),
+        (
+            "bad port",
+            json!({
+                "name": "Bad Port",
+                "software": "Paper",
+                "version": "1.21.4",
+                "port": 80,
+                "memory_mb": 2048,
+                "folder": fx.root.path().join("bad-port").to_string_lossy()
+            }),
+        ),
+        (
+            "bad memory",
+            json!({
+                "name": "Bad Memory",
+                "software": "Paper",
+                "version": "1.21.4",
+                "port": 25581,
+                "memory_mb": 100,
+                "folder": fx.root.path().join("bad-memory").to_string_lossy()
+            }),
+        ),
+        (
+            "bad name",
+            json!({
+                "name": "bad/name",
+                "software": "Paper",
+                "version": "1.21.4",
+                "port": 25581,
+                "memory_mb": 2048,
+                "folder": fx.root.path().join("bad-name").to_string_lossy()
+            }),
+        ),
+    ] {
+        let response = fx
+            .web
+            .handle_at(&post("/api/servers", &owner, payload), 1_003);
+        assert_eq!(response.status, 400, "{label}: {}", response.body_text());
+    }
+    let unknown_node = fx.web.handle_at(
+        &post(
+            "/api/servers",
+            &owner,
+            json!({
+                "node_id": "missing-node",
+                "name": "Missing Node",
+                "software": "Paper",
+                "version": "1.21.4",
+                "port": 25581,
+                "memory_mb": 2048,
+                "folder": fx.root.path().join("missing-node").to_string_lossy()
+            }),
+        ),
+        1_004,
+    );
+    assert_eq!(unknown_node.status, 503, "{}", unknown_node.body_text());
+    assert_eq!(fx.node.provisioned_requests().len(), 1);
+
+    let actions = audit_actions(&fx.web);
+    assert!(actions.contains(&audit::action::NODE_STATS.to_string()));
+    assert!(actions.contains(&audit::action::SERVER_PROVISION.to_string()));
 }

@@ -1,13 +1,17 @@
 //! The Nodes screen: the local node, enrolled remote records, join tokens and
 //! role-gated add, test, disable and remove actions.
 
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
 use egui::{Align2, RichText};
 
 use super::common::card_header;
 use crate::app::App;
 use crate::audit;
 use crate::node::{
-    self, IssuedJoinToken, JoinTokens, NodeRecord, NodeRegistry, NodeStatus, NodeTarget, NodeToken,
+    self, IssuedJoinToken, JoinTokens, NodeRecord, NodeRegistry, NodeStats, NodeStatus, NodeTarget,
+    NodeToken,
 };
 use crate::schedule;
 use crate::theme;
@@ -23,10 +27,14 @@ pub struct NodesUi {
     pub new_fingerprint: String,
     pub join_token: String,
     pub issued_join_token: Option<IssuedJoinToken>,
+    /// Last capacity sample per node id. The local node uses `LOCAL_NODE_ID`.
+    pub stats: HashMap<String, NodeStats>,
+    pub stats_at: Option<Instant>,
 }
 
 enum NodesAction {
     CreateToken,
+    RefreshStats,
     Add,
     Test(String),
     Reconnect(String),
@@ -54,6 +62,37 @@ fn last_seen_label(unix: i64) -> String {
                 .to_string()
         })
         .unwrap_or_else(|| format!("Seen at {unix}"))
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else {
+        format!("{:.0} MiB", bytes as f64 / MIB as f64)
+    }
+}
+
+/// One compact capacity line for a node card or the wizard node picker.
+pub(crate) fn stats_line(stats: Option<&NodeStats>) -> String {
+    let Some(stats) = stats else {
+        return "Capacity not sampled yet".to_string();
+    };
+    let cpu = stats
+        .cpu_percent
+        .map(|value| format!("{value:.0}%"))
+        .unwrap_or_else(|| "n/a".to_string());
+    let memory = match (stats.memory_used_bytes, stats.memory_total_bytes) {
+        (Some(used), Some(total)) => format!("{} / {}", format_bytes(used), format_bytes(total)),
+        (None, Some(total)) => format!("? / {}", format_bytes(total)),
+        _ => "n/a".to_string(),
+    };
+    let disk = stats
+        .disk_free_bytes
+        .map(format_bytes)
+        .unwrap_or_else(|| "n/a".to_string());
+    format!("CPU {cpu} | Memory {memory} | Disk free {disk}")
 }
 
 fn short_hash(hash: &str) -> String {
@@ -100,6 +139,28 @@ impl App {
         self.nodes_ui.open = true;
         self.nodes_ui.error = None;
         self.nodes_ui.notice = None;
+        self.refresh_node_stats();
+    }
+
+    /// Samples disk, memory and CPU for the local node and every reachable
+    /// remote node. Offline or disabled nodes are skipped; their cards show
+    /// that capacity is unavailable.
+    pub fn refresh_node_stats(&mut self) {
+        let mut stats = HashMap::new();
+        let local_id = node::LOCAL_NODE_ID.to_string();
+        if let Ok(node) = self.node_client_for_id(&local_id) {
+            stats.insert(local_id, node.node_stats());
+        }
+        for record in self.nodes.nodes.clone() {
+            if record.is_disabled() {
+                continue;
+            }
+            if let Ok(node) = self.node_client_for_id(&record.id) {
+                stats.insert(record.id.clone(), node.node_stats());
+            }
+        }
+        self.nodes_ui.stats = stats;
+        self.nodes_ui.stats_at = Some(Instant::now());
     }
 
     pub(crate) fn panel_token(&self) -> Result<NodeToken, String> {
@@ -354,6 +415,7 @@ impl App {
                     self.nodes_ui.error = Some(error);
                 }
             }
+            NodesAction::RefreshStats => self.refresh_node_stats(),
             NodesAction::Add => {
                 let name = self.nodes_ui.new_name.trim().to_string();
                 let address = self.nodes_ui.new_address.trim().to_string();
@@ -444,11 +506,19 @@ impl App {
             self.nodes_ui.open = false;
             return;
         }
+        if self
+            .nodes_ui
+            .stats_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
+        {
+            self.refresh_node_stats();
+        }
         let can_manage = self.can_manage_nodes();
         let local_name = self.node_identity.name.clone();
         let local_id = self.node_identity.id.clone();
         let records = self.nodes.nodes.clone();
         let issued = self.nodes_ui.issued_join_token.clone();
+        let stats = self.nodes_ui.stats.clone();
 
         let mut open = self.nodes_ui.open;
         let mut close_clicked = false;
@@ -476,6 +546,14 @@ impl App {
                         count => format!("{count} remote nodes"),
                     };
                     theme::chip(ui, &count, theme::muted());
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if theme::ghost_button(ui, "Refresh capacity").clicked() {
+                                action = Some(NodesAction::RefreshStats);
+                            }
+                        },
+                    );
                 });
                 ui.label(
                     RichText::new(
@@ -535,6 +613,13 @@ impl App {
                                     RichText::new(format!(
                                         "This computer - loopback 127.0.0.1 only (id {})",
                                         short_hash(&local_id)
+                                    ))
+                                    .size(10.5)
+                                    .color(theme::muted()),
+                                );
+                                ui.label(
+                                    RichText::new(stats_line(
+                                        stats.get(node::LOCAL_NODE_ID),
                                     ))
                                     .size(10.5)
                                     .color(theme::muted()),
@@ -611,6 +696,15 @@ impl App {
                                                     short_hash(&record.token_hash)
                                                 ))
                                                 .size(10.0)
+                                                .color(theme::muted()),
+                                            );
+                                            ui.label(
+                                                RichText::new(if record.is_disabled() {
+                                                    "Capacity unavailable (node disabled)".to_string()
+                                                } else {
+                                                    stats_line(stats.get(&record.id))
+                                                })
+                                                .size(10.5)
                                                 .color(theme::muted()),
                                             );
                                         });

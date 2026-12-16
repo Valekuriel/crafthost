@@ -431,6 +431,21 @@ pub trait NodeTransport: Send + Sync {
         panel_token: &str,
         request: &WireRequest,
     ) -> Result<WireResponse, String>;
+
+    /// Calls a node operation and may report progress while it runs. The
+    /// default forwards to [`NodeTransport::call`] for transports that do not
+    /// stream progress yet.
+    fn call_with_progress(
+        &self,
+        target: &NodeTarget,
+        node_token_hash: &str,
+        panel_token: &str,
+        request: &WireRequest,
+        progress: &mut dyn FnMut(f32, &str),
+    ) -> Result<WireResponse, String> {
+        let _ = progress;
+        self.call(target, node_token_hash, panel_token, request)
+    }
 }
 
 /// Real HTTPS transport. It pins the node certificate fingerprint, sends the

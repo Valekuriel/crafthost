@@ -6,14 +6,16 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, RwLock};
 
-use crate::backup;
+use base64::Engine as _;
+
+use crate::backup::{self, RestoreOutcome};
 use crate::files::{self, InstallPlan};
 use crate::java_cleanup;
 use crate::java_runtime::{self, Prepared};
 use crate::node::identity::NodeIdentity;
 use crate::node::protocol::{
-    CleanupJavaRequest, ConsoleLine, InstallJavaRequest, NodeReply, NodeRequest,
-    CONSOLE_REPLAY_LINES,
+    CleanupJavaRequest, ConsoleLine, FileChunk, InstallJavaRequest, NodeReply, NodeRequest,
+    NodeStats, ProvisionRequest, ProvisionResult, CONSOLE_REPLAY_LINES,
 };
 use crate::node::Node;
 use crate::runtime::Runtime;
@@ -211,6 +213,42 @@ impl Node for LocalNode {
                 files::copy_install(&plan, &mut |_, _| {}).map_err(|error| error.to_string())?;
                 Ok(NodeReply::Unit)
             }
+            NodeRequest::FileDownload {
+                root,
+                relative,
+                offset,
+                max_bytes,
+            } => {
+                let (data, total, eof) = files::read_chunk(&root, &relative, offset, max_bytes)?;
+                Ok(NodeReply::FileChunk(FileChunk {
+                    offset,
+                    total,
+                    data: base64::engine::general_purpose::STANDARD.encode(data),
+                    eof,
+                }))
+            }
+            NodeRequest::FileUpload(request) => {
+                let data = base64::engine::general_purpose::STANDARD
+                    .decode(request.data.as_bytes())
+                    .map_err(|_| "The upload chunk is not valid base64.".to_string())?;
+                let size = files::write_chunk(
+                    &request.root,
+                    &request.relative,
+                    &request.upload_id,
+                    request.offset,
+                    &data,
+                    request.total,
+                    request.last,
+                )?;
+                Ok(NodeReply::FileWritten(size))
+            }
+            NodeRequest::Provision(request) => {
+                let result = self.provision(request, &AtomicBool::new(false), &mut |_, _| {})?;
+                Ok(NodeReply::Provisioned(result))
+            }
+            NodeRequest::NodeStats => Ok(NodeReply::Stats(crate::node::stats::collect(
+                &self.state_root,
+            ))),
             NodeRequest::ListBackups { server_dir } => {
                 Ok(NodeReply::Backups(backup::list(&server_dir)))
             }
@@ -223,15 +261,9 @@ impl Node for LocalNode {
             )
             .map(NodeReply::BackupCreated)
             .map_err(|error| format!("{error:#}")),
-            NodeRequest::RestoreBackup(request) => backup::restore_with_snapshot(
-                &request.server_dir,
-                &request.archive,
-                &request.context,
-                &request.level,
-                &mut |_, _| {},
-            )
-            .map(NodeReply::Restored)
-            .map_err(|error| format!("{error:#}")),
+            NodeRequest::RestoreBackup(request) => self
+                .restore_backup_with_progress(request, &mut |_, _| {})
+                .map(NodeReply::Restored),
             NodeRequest::DeleteBackup { path } => {
                 backup::delete(&path).map_err(|error| format!("{error:#}"))?;
                 Ok(NodeReply::Unit)
@@ -356,6 +388,34 @@ impl Node for LocalNode {
                 Ok(NodeReply::Cleanup(self.cleanup_java(request)?))
             }
         }
+    }
+
+    fn restore_backup_with_progress(
+        &self,
+        request: crate::node::BackupRestoreRequest,
+        progress: &mut dyn FnMut(f32, &str),
+    ) -> Result<RestoreOutcome, String> {
+        backup::restore_with_snapshot(
+            &request.server_dir,
+            &request.archive,
+            &request.context,
+            &request.level,
+            progress,
+        )
+        .map_err(|error| format!("{error:#}"))
+    }
+
+    fn provision(
+        &self,
+        request: ProvisionRequest,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(f32, &str),
+    ) -> Result<ProvisionResult, String> {
+        crate::node::provision::provision(&request, cancel, progress)
+    }
+
+    fn node_stats(&self) -> NodeStats {
+        crate::node::stats::collect(&self.state_root)
     }
 
     fn install_java(

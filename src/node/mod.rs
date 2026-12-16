@@ -11,8 +11,10 @@ pub mod identity;
 pub mod local;
 pub mod nodes;
 pub mod protocol;
+pub mod provision;
 pub mod remote;
 pub mod server;
+pub mod stats;
 pub mod tls;
 pub mod token;
 pub mod wire;
@@ -34,8 +36,8 @@ pub use local::LocalNode;
 pub use nodes::{NodeRecord, NodeRegistry, NodeStatus, LOCAL_NODE_ID, NODES_FILE};
 pub use protocol::{
     BackupCreateRequest, BackupPruneRequest, BackupRestoreRequest, CleanupJavaRequest, ConsoleLine,
-    InstallFileRequest, InstallJavaRequest, NodeReply, NodeRequest, StartRequest,
-    CONSOLE_REPLAY_LINES,
+    FileChunk, FileUploadRequest, InstallFileRequest, InstallJavaRequest, NodeReply, NodeRequest,
+    NodeStats, ProvisionRequest, ProvisionResult, StartRequest, CONSOLE_REPLAY_LINES,
 };
 pub use remote::{NodeContact, NodeHealth, RemoteNode};
 pub use server::{NodeServer, DEFAULT_NODE_PORT};
@@ -263,6 +265,67 @@ pub trait Node: Send + Sync {
         })
     }
 
+    /// Reads one bounded chunk of a file through the node. Path checks and
+    /// size limits run on the node boundary.
+    fn download_file_chunk(
+        &self,
+        root: &Path,
+        relative: &Path,
+        offset: u64,
+        max_bytes: u32,
+    ) -> Result<FileChunk, String> {
+        expect(
+            self.execute(NodeRequest::FileDownload {
+                root: root.to_path_buf(),
+                relative: relative.to_path_buf(),
+                offset,
+                max_bytes,
+            })?,
+            |reply| match reply {
+                NodeReply::FileChunk(chunk) => Some(chunk),
+                _ => None,
+            },
+        )
+    }
+
+    /// Writes one chunk of a chunked upload through the node. The node checks
+    /// the path, the declared size and the chunk order before writing.
+    fn upload_file_chunk(&self, request: FileUploadRequest) -> Result<u64, String> {
+        expect(
+            self.execute(NodeRequest::FileUpload(request))?,
+            |reply| match reply {
+                NodeReply::FileWritten(size) => Some(size),
+                _ => None,
+            },
+        )
+    }
+
+    /// Creates a server on the node. The node does the folder setup and jar
+    /// download and reports progress; cancellation stops the download.
+    fn provision(
+        &self,
+        request: ProvisionRequest,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(f32, &str),
+    ) -> Result<ProvisionResult, String> {
+        let _ = (cancel, progress);
+        expect(
+            self.execute(NodeRequest::Provision(request))?,
+            |reply| match reply {
+                NodeReply::Provisioned(result) => Some(result),
+                _ => None,
+            },
+        )
+    }
+
+    /// Live disk, memory and CPU for this node.
+    fn node_stats(&self) -> NodeStats {
+        match self.execute(NodeRequest::NodeStats) {
+            Ok(NodeReply::Stats(stats)) => stats,
+            _ => NodeStats::default(),
+        }
+    }
+
     fn list_backups(&self, server_dir: &Path) -> Result<Vec<BackupInfo>, String> {
         expect(
             self.execute(NodeRequest::ListBackups {
@@ -293,6 +356,18 @@ pub trait Node: Send + Sync {
                 _ => None,
             },
         )
+    }
+
+    /// Restores a backup with progress events. The node keeps a before-restore
+    /// undo copy before replacing the world. Implementations that stream
+    /// progress override this; the default keeps the plain request path.
+    fn restore_backup_with_progress(
+        &self,
+        request: BackupRestoreRequest,
+        progress: &mut dyn FnMut(f32, &str),
+    ) -> Result<RestoreOutcome, String> {
+        let _ = progress;
+        self.restore_backup(request)
     }
 
     fn delete_backup(&self, path: &Path) -> Result<(), String> {

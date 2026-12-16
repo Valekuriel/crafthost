@@ -154,6 +154,26 @@ table.dense tbody tr:hover { background: var(--card); }
 table.dense tbody tr.selected { background: var(--selected); }
 table.dense tbody tr.clickable { cursor: pointer; }
 .server-table td:first-child { width: 100%; }
+.sidebar-section { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
+.node-table td { font-size: 11.5px; }
+.create-box summary { cursor: pointer; color: var(--label); font-size: 12px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
+.create-form { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.create-form label { color: var(--label); font-size: 11.5px; }
+.create-form input, .create-form select, .retention-controls input {
+  width: 100%;
+  padding: 5px 7px;
+  background: var(--input);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font: inherit;
+}
+.create-form input:focus, .create-form select:focus, .retention-controls input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.create-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.create-row > div { display: flex; flex-direction: column; gap: 4px; }
+.retention-controls { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+.retention-controls label { color: var(--muted); font-size: 11.5px; }
+.retention-controls input { width: 64px; }
 .link-button {
   background: none;
   border: 0;

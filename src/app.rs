@@ -1214,6 +1214,12 @@ pub enum JobKind {
         /// remove everything; surfaced instead of claiming the folder is gone.
         cleanup_error: Arc<Mutex<Option<String>>>,
     },
+    /// A server created on a chosen node. The node does the folder setup and
+    /// jar download; the config is registered only after it succeeds.
+    Provision {
+        config: Arc<Mutex<Option<ServerConfig>>>,
+        cancel: Arc<AtomicBool>,
+    },
     /// Downloads and verifies one shared Temurin JDK, then (when a server was
     /// targeted) copies it into that server's folder. The result is the launch
     /// path placed in the shared slot so the UI can adopt it without re-scanning
@@ -1282,6 +1288,7 @@ impl Job {
             | JobKind::LoaderCreate { cancel, .. }
             | JobKind::SoftwareCreate { cancel, .. }
             | JobKind::DirectCreate { cancel, .. }
+            | JobKind::Provision { cancel, .. }
             | JobKind::CatalogInstall { cancel, .. }
             | JobKind::ContentInstall { cancel, .. }
             | JobKind::Multiworld { cancel, .. } => {
@@ -2817,6 +2824,52 @@ impl App {
         }
     }
 
+    /// Returns the node client for one node id. The local id and an empty id
+    /// address the local node; remote ids use the enrolled record and are
+    /// refused while the node is disabled or offline.
+    pub fn node_client_for_id(&self, node_id: &str) -> Result<Arc<dyn Node>, String> {
+        let node_id = node_id.trim();
+        if node_id.is_empty() || node_id == node::LOCAL_NODE_ID || node_id == self.node_identity.id
+        {
+            return Ok(Arc::clone(&self.node));
+        }
+        let record = self
+            .nodes
+            .find(node_id)
+            .ok_or_else(|| format!("The node {node_id} is not enrolled."))?
+            .clone();
+        if record.is_disabled() {
+            return Err(format!("The node {} is disabled.", record.name));
+        }
+        if record.status == node::NodeStatus::Offline {
+            return Err(format!("The node {} is offline.", record.name));
+        }
+        if let Some(contact) = self.node_health.contact(node_id) {
+            if contact.online == Some(false) {
+                return Err(format!(
+                    "The node {} is offline: {}",
+                    record.name,
+                    contact
+                        .last_error
+                        .unwrap_or_else(|| format!("{} did not answer", record.name))
+                ));
+            }
+        }
+        let panel_token = self.panel_token()?;
+        let target = node::NodeTarget {
+            address: record.address,
+            certificate_fingerprint: record.certificate_fingerprint,
+        };
+        Ok(Arc::new(node::RemoteNode::new(
+            node_id.to_string(),
+            Arc::clone(&self.node_health),
+            Arc::clone(&self.node_transport),
+            target,
+            record.token_hash,
+            panel_token.as_str().to_string(),
+        )))
+    }
+
     /// Returns the node client for this server. Local servers get the existing
     /// local node. Remote servers get an authenticated remote client pinned to
     /// the enrolled record, and are refused while their node is offline.
@@ -3482,7 +3535,8 @@ impl App {
                 JobKind::Java { .. } => "a Java runtime install",
                 JobKind::LoaderCreate { .. }
                 | JobKind::SoftwareCreate { .. }
-                | JobKind::DirectCreate { .. } => "a server software install",
+                | JobKind::DirectCreate { .. }
+                | JobKind::Provision { .. } => "a server software install",
                 JobKind::Restore { .. } => "a restore",
                 JobKind::Migration { .. } => "a migration",
                 JobKind::ServerDownload { .. } => "a server download",
@@ -5902,6 +5956,7 @@ impl App {
                             | JobKind::LoaderCreate { .. }
                             | JobKind::SoftwareCreate { .. }
                             | JobKind::DirectCreate { .. }
+                            | JobKind::Provision { .. }
                             | JobKind::Java { .. }
                             | JobKind::ServerDownload { initial: true, .. }
                     )
@@ -5989,7 +6044,10 @@ impl App {
                 archive_name,
             },
             Box::new(move |progress| {
-                let outcome = node.restore_backup(request)?;
+                let outcome =
+                    node.restore_backup_with_progress(request, &mut |fraction, message| {
+                        progress(fraction, message);
+                    })?;
                 let detail = if outcome.report.worlds.is_empty() {
                     "configuration files".to_string()
                 } else {
@@ -6078,6 +6136,7 @@ impl App {
             | JobKind::LoaderCreate { cancel, .. }
             | JobKind::SoftwareCreate { cancel, .. }
             | JobKind::DirectCreate { cancel, .. }
+            | JobKind::Provision { cancel, .. }
             | JobKind::CatalogInstall { cancel, .. }
             | JobKind::ContentInstall { cancel, .. }
             | JobKind::Multiworld { cancel, .. } => cancel.clone(),
@@ -10384,6 +10443,113 @@ impl App {
         self.ctx.request_repaint();
     }
 
+    /// Creates a server on a chosen node through the node protocol. The node
+    /// prepares the folder and downloads the jar with progress; the server is
+    /// registered only after the node reports success.
+    pub(crate) fn start_remote_provision(&mut self, plan: crate::wizard::Plan) {
+        if self.new.pending.is_some() {
+            let message =
+                "A server creation is already running. Wait for it to finish, then try again.";
+            self.wizard.error = Some(message.to_string());
+            self.new_server_failure(message);
+            return;
+        }
+        if let Err(error) = self.require_node_manager() {
+            self.wizard.error = Some(error);
+            return;
+        }
+        let node_id = plan.node_id.trim().to_string();
+        let local_target = node_id.is_empty()
+            || node_id == node::LOCAL_NODE_ID
+            || node_id == self.node_identity.id;
+        let node = match self.node_client_for_id(&node_id) {
+            Ok(node) => node,
+            Err(error) => {
+                self.wizard.error = Some(error);
+                return;
+            }
+        };
+        let id = crate::model::new_id();
+        let software = plan.software;
+        let version = plan.version.clone();
+        let dir = plan.dir.clone();
+        let name = plan.name.clone();
+        let request = node::ProvisionRequest {
+            server_id: id.clone(),
+            name: name.clone(),
+            dir: dir.clone(),
+            software,
+            version: version.clone(),
+            port: plan.port,
+            memory_mb: plan.ram_mb,
+            players: plan.players,
+            motd: presets::suggested_motd(&name),
+            accept_eula: true,
+        };
+        let node_label = if local_target {
+            "the local node".to_string()
+        } else {
+            self.nodes
+                .find(&node_id)
+                .map(|record| record.name.clone())
+                .unwrap_or_else(|| node_id.clone())
+        };
+        let label = format!(
+            "Creating {} {} server on {}",
+            software.label(),
+            version,
+            node_label
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let slot = Arc::new(Mutex::new(None));
+        let finish_slot = slot.clone();
+        let progress = self.spawn_job(
+            label.clone(),
+            None,
+            Some(dir),
+            JobKind::Provision {
+                config: finish_slot.clone(),
+                cancel: cancel.clone(),
+            },
+            Box::new(move |progress| {
+                let result =
+                    node.provision(request, worker_cancel.as_ref(), &mut |fraction, message| {
+                        progress(fraction, message);
+                    })?;
+                let mut cfg = ServerConfig::new(&name, result.dir.clone());
+                cfg.id = id.clone();
+                cfg.node_id = if local_target {
+                    String::new()
+                } else {
+                    node_id.clone()
+                };
+                cfg.version = result.version.clone();
+                cfg.software = result.software.software().to_string();
+                cfg.jar = result.jar.clone();
+                cfg.memory_max_mb = result.memory_mb;
+                cfg.memory_min_mb = (result.memory_mb / 2).max(512);
+                let mut guard = finish_slot
+                    .lock()
+                    .map_err(|_| "the creation result was lost".to_string())?;
+                *guard = Some(cfg);
+                progress(1.0, "Server folder ready");
+                Ok(())
+            }),
+        );
+        self.new.pending = Some(PendingNewServer {
+            label,
+            flavor: software,
+            progress,
+            cancel,
+            staged: false,
+        });
+        self.new.error = None;
+        self.new.open = true;
+        self.pending_auto_start = None;
+        self.ctx.request_repaint();
+    }
+
     fn poll_async(&mut self) {
         self.join.check.poll();
         self.sync_join_check();
@@ -10624,6 +10790,40 @@ impl App {
         }
     }
 
+    /// Registers a server the node already prepared. The panel must not touch
+    /// the server folder on its own disk: the folder lives on the node.
+    fn complete_provisioned_server(&mut self, config: ServerConfig, flavor_label: &str) {
+        self.new.pending = None;
+        self.initial_retry = None;
+        self.open_settings_after_create = false;
+        let dir = config.dir.clone();
+        if let Err(error) = self.try_add_server_config(config.clone()) {
+            let message = format!(
+                "The server was prepared on the node at {} but Crafthost could not save its \
+                 server list in {}: {error}. The folder remains on the node; remove it there \
+                 or fix the server list and create the server again.",
+                dir.display(),
+                crate::model::data_dir().display()
+            );
+            self.new.open = true;
+            self.pending_auto_start = None;
+            self.new.error = Some(message.clone());
+            self.toast(message, true);
+            return;
+        }
+        self.selected = Some(config.id.clone());
+        self.show_server_list = false;
+        self.load_server(&config.id);
+        self.tab = Tab::Console;
+        self.new = NewServerForm::default();
+        self.action_error = None;
+        self.pending_auto_start = None;
+        self.toast(
+            format!("Created {} ({flavor_label}) on its node", config.name),
+            false,
+        );
+    }
+
     /// The worker reported success but produced no config. That is a bug, not a
     /// user mistake; keep the form and say so instead of failing silently.
     fn created_server_lost(&mut self, label: &str) {
@@ -10730,6 +10930,7 @@ impl App {
                         JobKind::LoaderCreate { .. }
                             | JobKind::SoftwareCreate { .. }
                             | JobKind::DirectCreate { .. }
+                            | JobKind::Provision { .. }
                     ) {
                         // The worker removed anything it had prepared. Keep the
                         // completed form and show the reason in the dialog, not
@@ -11053,6 +11254,16 @@ impl App {
                             }) => {
                                 let software = config.software.clone();
                                 self.complete_created_server(config, &software, created_dir);
+                            }
+                            None => self.created_server_lost("The server"),
+                        }
+                    }
+                    JobKind::Provision { config, .. } => {
+                        let config = config.lock().ok().and_then(|mut slot| slot.take());
+                        match config {
+                            Some(config) => {
+                                let software = config.software.clone();
+                                self.complete_provisioned_server(config, &software);
                             }
                             None => self.created_server_lost("The server"),
                         }

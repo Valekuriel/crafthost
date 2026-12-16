@@ -9,9 +9,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use crate::backup::RestoreOutcome;
 use crate::node::local::LocalNode;
 use crate::node::protocol::{
-    InstallJavaRequest, NodeEnvelope, NodeMessage, NodeReply, NodeRequest,
+    InstallJavaRequest, NodeEnvelope, NodeMessage, NodeReply, NodeRequest, ProvisionRequest,
+    ProvisionResult,
 };
 use crate::node::token::NodeToken;
 use crate::node::Node;
@@ -118,6 +120,67 @@ impl LoopbackClient {
         Err("the node closed the connection without a reply".to_string())
     }
 
+    fn stream_request(
+        &self,
+        request: NodeRequest,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(f32, &str),
+    ) -> Result<NodeReply, String> {
+        let request_id = format!(
+            "{}-{}",
+            std::process::id(),
+            NEXT_REQUEST_ID.fetch_add(1, Ordering::SeqCst)
+        );
+        let envelope = NodeEnvelope {
+            token: self.token_value().to_string(),
+            request_id: Some(request_id.clone()),
+            cancel: None,
+            request: Some(request),
+        };
+        let stream = self.open(&envelope)?;
+        let read_stream = stream
+            .try_clone()
+            .map_err(|error| format!("could not read the node stream: {error}"))?;
+        let (sender, receiver) = mpsc::channel::<NodeMessage>();
+        thread::spawn(move || {
+            let reader = BufReader::new(read_stream);
+            for line in reader.lines() {
+                let Ok(line) = line else {
+                    break;
+                };
+                let Ok(message) = serde_json::from_str::<NodeMessage>(&line) else {
+                    break;
+                };
+                let is_result = matches!(message, NodeMessage::Result { .. });
+                if sender.send(message).is_err() || is_result {
+                    break;
+                }
+            }
+        });
+        let mut cancel_sent = false;
+        loop {
+            if cancel.load(Ordering::SeqCst) && !cancel_sent {
+                cancel_sent = true;
+                self.send_cancel(&request_id);
+            }
+            match receiver.recv_timeout(Duration::from_millis(50)) {
+                Ok(NodeMessage::Progress { fraction, message }) => progress(fraction, &message),
+                Ok(NodeMessage::Result { ok, reply, error }) => {
+                    if ok {
+                        return reply
+                            .map(|reply| *reply)
+                            .ok_or_else(|| "the node returned no reply".to_string());
+                    }
+                    return Err(error.unwrap_or_else(|| "the node request failed".to_string()));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("the node closed the connection without a reply".to_string());
+                }
+            }
+        }
+    }
+
     fn send_cancel(&self, request_id: &str) {
         let envelope = NodeEnvelope {
             token: self.token_value().to_string(),
@@ -167,59 +230,36 @@ impl Node for LoopbackClient {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(f32, &str),
     ) -> Result<PathBuf, String> {
-        let request_id = format!(
-            "{}-{}",
-            std::process::id(),
-            NEXT_REQUEST_ID.fetch_add(1, Ordering::SeqCst)
-        );
-        let envelope = NodeEnvelope {
-            token: self.token_value().to_string(),
-            request_id: Some(request_id.clone()),
-            cancel: None,
-            request: Some(NodeRequest::InstallJava(request)),
-        };
-        let stream = self.open(&envelope)?;
-        let read_stream = stream
-            .try_clone()
-            .map_err(|error| format!("could not read the node stream: {error}"))?;
-        let (sender, receiver) = mpsc::channel::<NodeMessage>();
-        thread::spawn(move || {
-            let reader = BufReader::new(read_stream);
-            for line in reader.lines() {
-                let Ok(line) = line else {
-                    break;
-                };
-                let Ok(message) = serde_json::from_str::<NodeMessage>(&line) else {
-                    break;
-                };
-                let is_result = matches!(message, NodeMessage::Result { .. });
-                if sender.send(message).is_err() || is_result {
-                    break;
-                }
-            }
-        });
-        let mut cancel_sent = false;
-        loop {
-            if cancel.load(Ordering::SeqCst) && !cancel_sent {
-                cancel_sent = true;
-                self.send_cancel(&request_id);
-            }
-            match receiver.recv_timeout(Duration::from_millis(50)) {
-                Ok(NodeMessage::Progress { fraction, message }) => progress(fraction, &message),
-                Ok(NodeMessage::Result { ok, reply, error }) => {
-                    if ok {
-                        return match reply.map(|reply| *reply) {
-                            Some(NodeReply::JavaPath(path)) => Ok(path),
-                            _ => Err("the node returned an unexpected Java reply".to_string()),
-                        };
-                    }
-                    return Err(error.unwrap_or_else(|| "Java installation failed".to_string()));
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err("the node closed the connection without a reply".to_string());
-                }
-            }
+        let reply = self.stream_request(NodeRequest::InstallJava(request), cancel, progress)?;
+        match reply {
+            NodeReply::JavaPath(path) => Ok(path),
+            _ => Err("the node returned an unexpected Java reply".to_string()),
+        }
+    }
+
+    fn restore_backup_with_progress(
+        &self,
+        request: crate::node::BackupRestoreRequest,
+        progress: &mut dyn FnMut(f32, &str),
+    ) -> Result<RestoreOutcome, String> {
+        let cancel = AtomicBool::new(false);
+        let reply = self.stream_request(NodeRequest::RestoreBackup(request), &cancel, progress)?;
+        match reply {
+            NodeReply::Restored(outcome) => Ok(outcome),
+            _ => Err("the node returned an unexpected restore reply".to_string()),
+        }
+    }
+
+    fn provision(
+        &self,
+        request: ProvisionRequest,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(f32, &str),
+    ) -> Result<ProvisionResult, String> {
+        let reply = self.stream_request(NodeRequest::Provision(request), cancel, progress)?;
+        match reply {
+            NodeReply::Provisioned(result) => Ok(result),
+            _ => Err("the node returned an unexpected provisioning reply".to_string()),
         }
     }
 }

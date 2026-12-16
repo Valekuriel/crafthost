@@ -1,11 +1,14 @@
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
+
+use crate::loader::ServerFlavor;
 use crate::minecraft::Properties;
-use crate::node::protocol::{BackupPruneRequest, NodeRequest};
+use crate::node::protocol::{BackupPruneRequest, FileUploadRequest, NodeRequest, ProvisionRequest};
 use crate::node::{identity, LocalNode, LoopbackClient, Node, NodeIdentity, NodeServer, NodeToken};
 use crate::schedule::Scheduler;
 
@@ -90,6 +93,86 @@ fn local_node_identity_is_stable_and_node_interface_handles_files_and_schedules(
     );
     assert!(!node.send("not-running", "say hi"));
     assert_eq!(node.status("not-running"), crate::runtime::Status::Stopped);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn local_node_serves_chunked_files_stats_and_refuses_bad_provision() {
+    let (local, dir) = local_node("step8");
+    let root = dir.join("server");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("data.bin"), b"hello world").unwrap();
+    let node: &dyn Node = local.as_ref();
+    let chunk = node
+        .download_file_chunk(&root, Path::new("data.bin"), 0, 4)
+        .unwrap();
+    assert_eq!(chunk.offset, 0);
+    assert_eq!(chunk.total, 11);
+    assert!(!chunk.eof);
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(&chunk.data)
+            .unwrap(),
+        b"hell"
+    );
+    let tail = node
+        .download_file_chunk(&root, Path::new("data.bin"), 8, 4)
+        .unwrap();
+    assert!(tail.eof);
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(&tail.data)
+            .unwrap(),
+        b"rld"
+    );
+    let size = node
+        .upload_file_chunk(FileUploadRequest {
+            root: root.clone(),
+            relative: PathBuf::from("uploaded.bin"),
+            upload_id: "0123456789abcdef".to_string(),
+            offset: 0,
+            total: 3,
+            data: "YWJj".to_string(),
+            last: true,
+        })
+        .unwrap();
+    assert_eq!(size, 3);
+    assert_eq!(fs::read(root.join("uploaded.bin")).unwrap(), b"abc");
+    assert!(node
+        .download_file_chunk(&root, Path::new("../outside"), 0, 4)
+        .is_err());
+    assert!(node
+        .upload_file_chunk(FileUploadRequest {
+            root: root.clone(),
+            relative: PathBuf::from("../outside.bin"),
+            upload_id: "0123456789abcdef".to_string(),
+            offset: 0,
+            total: 1,
+            data: "eA==".to_string(),
+            last: true,
+        })
+        .is_err());
+    let stats = node.node_stats();
+    assert!(stats.memory_total_bytes.is_some() || stats.disk_free_bytes.is_some());
+    let bad = node
+        .provision(
+            ProvisionRequest {
+                server_id: "srv".to_string(),
+                name: "Bad".to_string(),
+                dir: PathBuf::from("relative/server"),
+                software: ServerFlavor::Paper,
+                version: "1.21.4".to_string(),
+                port: 25565,
+                memory_mb: 2048,
+                players: 20,
+                motd: "Bad".to_string(),
+                accept_eula: true,
+            },
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+    assert!(bad.contains("full folder path"), "{bad}");
     let _ = fs::remove_dir_all(dir);
 }
 

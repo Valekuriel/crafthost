@@ -10,6 +10,7 @@ use crate::backup::{
 use crate::files::{FileEntry, InstallDestination};
 use crate::java_cleanup::CleanupReport;
 use crate::java_runtime::{RuntimeEntry, RuntimeInfo};
+use crate::loader::ServerFlavor;
 use crate::minecraft::{JavaInstall, Properties};
 use crate::model::ServerConfig;
 use crate::node::identity::NodeIdentity;
@@ -31,6 +32,67 @@ pub struct InstallFileRequest {
     pub relative: PathBuf,
     pub destination: InstallDestination,
     pub overwrite: bool,
+}
+
+/// One chunked upload request. `data` is base64 so the payload stays JSON.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileUploadRequest {
+    pub root: PathBuf,
+    pub relative: PathBuf,
+    pub upload_id: String,
+    pub offset: u64,
+    pub total: u64,
+    pub data: String,
+    pub last: bool,
+}
+
+/// One chunked download reply. `data` is base64 of the requested byte range.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileChunk {
+    pub offset: u64,
+    pub total: u64,
+    pub data: String,
+    pub eof: bool,
+}
+
+/// Server creation request handled entirely by the node: folder, settings and
+/// the server jar download. The panel registers the server only after this
+/// succeeds.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProvisionRequest {
+    pub server_id: String,
+    pub name: String,
+    pub dir: PathBuf,
+    pub software: ServerFlavor,
+    pub version: String,
+    pub port: u16,
+    pub memory_mb: u32,
+    pub players: u32,
+    pub motd: String,
+    pub accept_eula: bool,
+}
+
+/// Result of a successful node-side server creation.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProvisionResult {
+    pub server_id: String,
+    pub dir: PathBuf,
+    pub software: ServerFlavor,
+    pub version: String,
+    pub jar: String,
+    pub port: u16,
+    pub memory_mb: u32,
+}
+
+/// Live capacity of one node, used by admins to pick a machine with free
+/// disk, memory and CPU. Missing values mean the platform could not report
+/// that metric.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct NodeStats {
+    pub cpu_percent: Option<f32>,
+    pub memory_used_bytes: Option<u64>,
+    pub memory_total_bytes: Option<u64>,
+    pub disk_free_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -148,6 +210,15 @@ pub enum NodeRequest {
         relative: PathBuf,
     },
     InstallFile(InstallFileRequest),
+    FileDownload {
+        root: PathBuf,
+        relative: PathBuf,
+        offset: u64,
+        max_bytes: u32,
+    },
+    FileUpload(FileUploadRequest),
+    Provision(ProvisionRequest),
+    NodeStats,
     ListBackups {
         server_dir: PathBuf,
     },
@@ -245,6 +316,10 @@ pub enum NodeReply {
     Files(Vec<FileEntry>),
     Text(String),
     Path(PathBuf),
+    FileChunk(FileChunk),
+    FileWritten(u64),
+    Provisioned(ProvisionResult),
+    Stats(NodeStats),
     Backups(Vec<BackupInfo>),
     BackupCreated(Created),
     Restored(RestoreOutcome),

@@ -24,7 +24,9 @@ use crate::node::enroll::TlsNodeTransport;
 use crate::node::token::{generate, hash_matches, hash_token};
 use crate::node::{LocalNode, Node, NodeHealth, NodeToken, RemoteNode, TlsIdentity};
 use crate::panel::{self, PanelData, WebSession};
-use crate::panel_service::{FsPanelStore, PanelError, PanelService, PanelStore, ServerNodes};
+use crate::panel_service::{
+    FsPanelStore, PanelError, PanelService, PanelStore, ProvisionInput, ServerNodes,
+};
 
 pub const DEFAULT_PORT: u16 = 8443;
 pub const SESSION_COOKIE: &str = "crafthost_panel_session";
@@ -395,15 +397,42 @@ impl PanelWeb {
         if method == "POST" && !csrf_matches(&session, request) {
             return Ok(HttpResponse::error(403, "Invalid CSRF token."));
         }
-        if request.path == "/api/servers" {
+        if request.path == "/api/nodes" {
             if method != "GET" {
                 return Ok(method_not_allowed("GET"));
             }
-            let servers = self
-                .service
-                .list_servers(&user.id)
-                .map_err(|error| PanelError::Internal(error.message().to_string()))?;
-            return Ok(HttpResponse::json(200, &json!({ "servers": servers })));
+            let nodes = self.service.list_nodes(&user.id)?;
+            return Ok(HttpResponse::json(200, &json!({ "nodes": nodes })));
+        }
+        if request.path == "/api/servers" {
+            return match method {
+                "GET" => {
+                    let servers = self
+                        .service
+                        .list_servers(&user.id)
+                        .map_err(|error| PanelError::Internal(error.message().to_string()))?;
+                    Ok(HttpResponse::json(200, &json!({ "servers": servers })))
+                }
+                "POST" => {
+                    let body: ProvisionBody = parse_json_body(request)?;
+                    let view = self.service.provision_server(
+                        &user.id,
+                        ProvisionInput {
+                            node_id: body.node_id,
+                            name: body.name,
+                            software: body.software,
+                            version: body.version,
+                            port: body.port,
+                            memory_mb: body.memory_mb,
+                            folder: body.folder,
+                            players: body.players,
+                            motd: body.motd,
+                        },
+                    )?;
+                    Ok(HttpResponse::json(200, &view))
+                }
+                _ => Ok(method_not_allowed("GET, POST")),
+            };
         }
         let Some(rest) = request.path.strip_prefix("/api/servers/") else {
             return Ok(HttpResponse::error(404, "Not found."));
@@ -469,6 +498,39 @@ impl PanelWeb {
                     .write_file(&user.id, &server_id, &body.path, &expected, &body.text)?;
                 HttpResponse::json(200, &file)
             }
+            ("GET", Some("file"), Some("download")) => {
+                let path = query_param(&request.query, "path")?.unwrap_or_default();
+                let offset = match query_param(&request.query, "offset")? {
+                    Some(value) if !value.is_empty() => value.parse::<u64>().map_err(|_| {
+                        PanelError::BadRequest("The download offset is not valid.".to_string())
+                    })?,
+                    _ => 0,
+                };
+                let max = match query_param(&request.query, "max")? {
+                    Some(value) if !value.is_empty() => value.parse::<u32>().map_err(|_| {
+                        PanelError::BadRequest("The download chunk size is not valid.".to_string())
+                    })?,
+                    _ => 0,
+                };
+                let chunk = self
+                    .service
+                    .download_file(&user.id, &server_id, &path, offset, max)?;
+                HttpResponse::json(200, &chunk)
+            }
+            ("POST", Some("file"), Some("upload")) => {
+                let body: UploadFileBody = parse_json_body(request)?;
+                let uploaded = self.service.upload_file(
+                    &user.id,
+                    &server_id,
+                    &body.path,
+                    &body.upload_id,
+                    body.offset,
+                    body.total,
+                    &body.data,
+                    body.last,
+                )?;
+                HttpResponse::json(200, &uploaded)
+            }
             ("GET", Some("backups"), None) => {
                 let backups = self.service.list_backups(&user.id, &server_id)?;
                 HttpResponse::json(200, &json!({ "backups": backups }))
@@ -486,10 +548,28 @@ impl PanelWeb {
                     .delete_backup(&user.id, &server_id, &body.name)?;
                 HttpResponse::json(200, &json!({ "ok": true }))
             }
+            ("POST", Some("backups"), Some("restore")) => {
+                let body: RestoreBackupBody = parse_json_body(request)?;
+                let view = self
+                    .service
+                    .restore_backup(&user.id, &server_id, &body.name)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("backups"), Some("prune")) => {
+                let body: PruneBackupsBody = parse_json_body(request)?;
+                let view = self
+                    .service
+                    .prune_backups(&user.id, &server_id, body.keep, body.days)?;
+                HttpResponse::json(200, &view)
+            }
             ("GET", Some("start"), None) => method_not_allowed("POST"),
             ("GET", Some("stop"), None) => method_not_allowed("POST"),
             ("GET", Some("backups"), Some("delete")) => method_not_allowed("POST"),
             ("GET", Some("backups"), Some("create")) => method_not_allowed("POST"),
+            ("GET", Some("backups"), Some("restore")) => method_not_allowed("POST"),
+            ("GET", Some("backups"), Some("prune")) => method_not_allowed("POST"),
+            ("POST", Some("file"), Some("download")) => method_not_allowed("GET"),
+            ("GET", Some("file"), Some("upload")) => method_not_allowed("POST"),
             ("POST", Some("console"), None)
             | ("POST", Some("files"), None)
             | ("GET", Some("file"), Some(_)) => method_not_allowed("GET"),
@@ -710,6 +790,45 @@ struct WriteFileBody {
 #[derive(Deserialize)]
 struct DeleteBackupBody {
     name: String,
+}
+
+#[derive(Deserialize)]
+struct RestoreBackupBody {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct PruneBackupsBody {
+    keep: u32,
+    #[serde(default)]
+    days: u32,
+}
+
+#[derive(Deserialize)]
+struct UploadFileBody {
+    path: String,
+    upload_id: String,
+    offset: u64,
+    total: u64,
+    data: String,
+    #[serde(default)]
+    last: bool,
+}
+
+#[derive(Deserialize)]
+struct ProvisionBody {
+    #[serde(default)]
+    node_id: String,
+    name: String,
+    software: String,
+    version: String,
+    port: u16,
+    memory_mb: u32,
+    folder: String,
+    #[serde(default)]
+    players: Option<u32>,
+    #[serde(default)]
+    motd: Option<String>,
 }
 
 fn parse_json_body<T: DeserializeOwned>(request: &HttpRequest) -> Result<T, PanelError> {
@@ -1117,6 +1236,51 @@ impl ServerNodes for PanelNodeRouter {
             record.token_hash.clone(),
             self.panel_token.as_str().to_string(),
         )))
+    }
+
+    fn node_for_id(&self, node_id: &str) -> Result<Arc<dyn Node>, String> {
+        let node_id = node_id.trim();
+        if node_id.is_empty() || node_id == self.local_id || node_id == crate::node::LOCAL_NODE_ID {
+            return Ok(Arc::clone(&self.local));
+        }
+        let data = panel::load_from(&self.data_dir)?;
+        let registry = data.node_registry();
+        let record = registry
+            .find(node_id)
+            .ok_or_else(|| format!("The node {node_id} is not enrolled."))?;
+        if record.is_disabled() {
+            return Err(format!("The node {} is disabled.", record.name));
+        }
+        if record.status == crate::node::NodeStatus::Offline {
+            return Err(format!("The node {} is offline.", record.name));
+        }
+        if let Some(contact) = self.health.contact(node_id) {
+            if contact.online == Some(false) {
+                return Err(format!(
+                    "The node {} is offline: {}",
+                    record.name,
+                    contact
+                        .last_error
+                        .unwrap_or_else(|| format!("{} did not answer", record.name))
+                ));
+            }
+        }
+        let target = crate::node::enroll::NodeTarget {
+            address: record.address.clone(),
+            certificate_fingerprint: record.certificate_fingerprint.clone(),
+        };
+        Ok(Arc::new(RemoteNode::new(
+            node_id.to_string(),
+            Arc::clone(&self.health),
+            Arc::clone(&self.transport),
+            target,
+            record.token_hash.clone(),
+            self.panel_token.as_str().to_string(),
+        )))
+    }
+
+    fn local_node_id(&self) -> String {
+        self.local_id.clone()
     }
 }
 

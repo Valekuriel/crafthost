@@ -8,7 +8,9 @@ use egui::{Align, Layout, RichText};
 use crate::app::{App, NewServerForm};
 use crate::loader::ServerFlavor;
 use crate::minecraft;
+use crate::node;
 use crate::theme;
+use crate::ui::nodes::stats_line;
 use crate::wizard::{self, Purpose, Step, WorldChoice};
 
 enum Action {
@@ -64,6 +66,9 @@ impl App {
         self.wizard
             .open_chooser(&wizard::default_base(), latest.as_deref(), &reserved);
         self.ensure_versions();
+        if self.can_manage_nodes() {
+            self.refresh_node_stats();
+        }
     }
 
     pub fn wizard_dialog(&mut self, ctx: &egui::Context) {
@@ -120,6 +125,35 @@ impl App {
             !self.wizard.software.needs_loader() || !self.loader_catalog.versions.is_empty();
         let loader_loading = self.loader_async.running();
         let loader_error = self.loader_error.clone();
+        let can_pick_node = self.can_manage_nodes();
+        let node_stats = self.nodes_ui.stats.clone();
+        let node_options: Vec<(String, String, Option<node::NodeStats>)> = {
+            let local_name = if self.node_identity.name.trim().is_empty() {
+                "Local node".to_string()
+            } else {
+                self.node_identity.name.clone()
+            };
+            let mut options = vec![(
+                String::new(),
+                format!("{local_name} (local)"),
+                node_stats.get(node::LOCAL_NODE_ID).cloned(),
+            )];
+            for record in &self.nodes.nodes {
+                if record.is_disabled() {
+                    continue;
+                }
+                options.push((
+                    record.id.clone(),
+                    record.name.clone(),
+                    node_stats.get(&record.id).cloned(),
+                ));
+            }
+            options
+        };
+        let remote_node = {
+            let id = self.wizard.node_id.trim();
+            !id.is_empty() && id != node::LOCAL_NODE_ID && id != self.node_identity.id
+        };
 
         let mut action: Option<Action> = None;
         let mut open = self.wizard.open;
@@ -164,6 +198,18 @@ impl App {
                             ui,
                             "Answer one question if you want, or use all recommended values.",
                         );
+                        if can_pick_node {
+                            ui.add_space(8.0);
+                            field_label(ui, "Node");
+                            for (id, name, stats) in &node_options {
+                                ui.horizontal(|ui| {
+                                    if choice(ui, w.node_id == *id, name) {
+                                        w.node_id = id.clone();
+                                    }
+                                    note(ui, &stats_line(stats.as_ref()));
+                                });
+                            }
+                        }
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             if theme::primary_button(ui, "Quick setup").clicked() {
@@ -599,26 +645,40 @@ impl App {
                         }
                         ui.add_space(6.0);
                         let name_ok = wizard::name_problem(&w.name).is_none();
-                        let folder_ok = wizard::folder_problem(
-                            std::path::Path::new(&w.folder),
-                            &servers,
-                        )
-                        .is_none();
+                        let folder_ok = if remote_node {
+                            wizard::node_folder_problem(std::path::Path::new(&w.folder)).is_none()
+                        } else {
+                            wizard::folder_problem(std::path::Path::new(&w.folder), &servers)
+                                .is_none()
+                        };
                         let other = server_ports
                             .iter()
                             .find(|(port, _)| *port == w.port)
                             .map(|(_, name)| name.as_str());
-                        let port_ok = wizard::port_problem(w.port, other).is_none();
+                        let port_ok = if remote_node {
+                            (1024..=65535).contains(&w.port)
+                        } else {
+                            wizard::port_problem(w.port, other).is_none()
+                        };
+                        let remote_software_ok = !remote_node
+                            || crate::node::provision::supported_software(w.software);
                         let can_create = !w.version.is_empty()
                             && name_ok
                             && folder_ok
                             && port_ok
-                            && loader_ready;
+                            && loader_ready
+                            && remote_software_ok;
                         if theme::primary_button_enabled(ui, "Create server", can_create).clicked() {
                             action = Some(Action::Create);
                         }
                         if !loader_ready {
                             note(ui, "The loader build list is still loading.");
+                        }
+                        if !remote_software_ok {
+                            warning(
+                                ui,
+                                "Choose Vanilla or Paper for a server created on a node.",
+                            );
                         }
                     }
                 }
@@ -740,6 +800,9 @@ impl App {
             .unwrap_or(8192);
         let servers = self.cfg.servers.clone();
         let plan = self.wizard.plan();
+        let remote = !plan.node_id.is_empty()
+            && plan.node_id != node::LOCAL_NODE_ID
+            && plan.node_id != self.node_identity.id;
         if let Some(problem) = wizard::name_problem(&plan.name) {
             self.wizard.step = Step::Identity;
             self.wizard.error = Some(problem);
@@ -750,9 +813,88 @@ impl App {
             self.wizard.error = Some("Choose a Minecraft version.".to_string());
             return;
         }
-        if let Some(problem) = wizard::folder_problem(&plan.dir, &servers) {
+        let folder_problem = if remote {
+            wizard::node_folder_problem(&plan.dir)
+        } else {
+            wizard::folder_problem(&plan.dir, &servers)
+        };
+        if let Some(problem) = folder_problem {
             self.wizard.step = Step::Identity;
             self.wizard.error = Some(problem);
+            return;
+        }
+        if remote {
+            if !crate::node::provision::supported_software(plan.software) {
+                self.wizard.step = Step::Software;
+                self.wizard.error = Some(format!(
+                    "{} is not supported for node creation yet. Choose Vanilla or Paper.",
+                    plan.software.label()
+                ));
+                return;
+            }
+            if plan.import_world.is_some() {
+                self.wizard.step = Step::World;
+                self.wizard.error = Some(
+                    "World import is not available for node creation yet. Choose a new world."
+                        .to_string(),
+                );
+                return;
+            }
+            if plan.pro_mode {
+                self.wizard.step = Step::Pro;
+                self.wizard.error =
+                    Some("Pro Mode is not available for node creation yet.".to_string());
+                return;
+            }
+            if !plan.online_mode || plan.whitelist {
+                self.wizard.step = Step::Access;
+                self.wizard.error = Some(
+                    "Offline mode and whitelist are not available for node creation yet. Keep \
+                     online mode on and whitelist off."
+                        .to_string(),
+                );
+                return;
+            }
+            if !(1024..=65535).contains(&plan.port) {
+                self.wizard.step = Step::Port;
+                self.wizard.error = Some("Use a port between 1024 and 65535.".to_string());
+                return;
+            }
+            let node_total_mb = self
+                .nodes_ui
+                .stats
+                .get(&plan.node_id)
+                .and_then(|stats| stats.memory_total_bytes)
+                .map(|bytes| bytes / (1024 * 1024))
+                .unwrap_or(0);
+            if let Some(problem) = wizard::ram_problem(
+                plan.ram_mb,
+                node_total_mb,
+                plan.players,
+                self.wizard.purpose.modded(),
+            ) {
+                let unsafe_value = plan.ram_mb < wizard::MIN_RAM_MB
+                    || (node_total_mb > 0
+                        && u64::from(plan.ram_mb) > node_total_mb.saturating_sub(1024));
+                if unsafe_value {
+                    self.wizard.step = Step::Memory;
+                    self.wizard.error = Some(problem);
+                    return;
+                }
+            }
+            self.start_remote_provision(plan);
+            if self.new.pending.is_some() {
+                self.wizard.open = false;
+            } else {
+                self.wizard.open = true;
+                self.wizard.step = Step::Review;
+                self.wizard.error = self
+                    .new
+                    .error
+                    .clone()
+                    .or_else(|| self.action_error.clone())
+                    .or_else(|| Some("The server could not be created on the node.".to_string()));
+            }
             return;
         }
         let other = servers

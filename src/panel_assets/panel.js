@@ -5,6 +5,7 @@
     csrf: '',
     user: null,
     servers: [],
+    nodes: [],
     selectedId: null,
     tab: 'console',
     consoleTimer: null,
@@ -29,7 +30,41 @@
     const value = Number(bytes) || 0;
     if (value < 1024) return `${value} B`;
     if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KiB`;
-    return `${(value / (1024 * 1024)).toFixed(1)} MiB`;
+    if (value < 1024 * 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MiB`;
+    if (value < 1024 * 1024 * 1024 * 1024) return `${(value / (1024 * 1024 * 1024)).toFixed(1)} GiB`;
+    return `${(value / (1024 * 1024 * 1024 * 1024)).toFixed(1)} TiB`;
+  }
+
+  function formatOptionalBytes(bytes) {
+    return bytes === null || bytes === undefined ? 'n/a' : formatBytes(bytes);
+  }
+
+  function bytesToBase64(bytes) {
+    let binary = '';
+    const step = 0x8000;
+    for (let index = 0; index < bytes.length; index += step) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(index, index + step));
+    }
+    return btoa(binary);
+  }
+
+  function base64ToBytes(text) {
+    const binary = atob(text || '');
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) {
+      bytes[index] = binary.charCodeAt(index);
+    }
+    return bytes;
+  }
+
+  function randomUploadId() {
+    const bytes = new Uint8Array(16);
+    if (window.crypto && window.crypto.getRandomValues) {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (let index = 0; index < bytes.length; index += 1) bytes[index] = Math.floor(Math.random() * 256);
+    }
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
   }
 
   function formatTime(unixSeconds) {
@@ -108,6 +143,7 @@
       state.user = data.user;
       showApp();
       await loadServers();
+      await loadNodes();
     } catch (_) {
       showLogin();
     }
@@ -127,6 +163,7 @@
       state.user = data.user;
       showApp();
       await loadServers();
+      await loadNodes();
     } catch (error) {
       showLoginError(error.message);
     } finally {
@@ -166,6 +203,94 @@
       $('no-server').hidden = false;
     }
   }
+
+  // Nodes
+  async function loadNodes() {
+    try {
+      const data = await api('/api/nodes');
+      state.nodes = data.nodes || [];
+    } catch (error) {
+      if (error.status === 401) return;
+      state.nodes = [];
+      if (error.status !== 403) showNotice(error.message, true);
+    }
+    renderNodes();
+  }
+
+  function renderNodes() {
+    const rows = $('node-rows');
+    rows.replaceChildren();
+    for (const node of state.nodes) {
+      const row = el('tr');
+      const name = node.local ? `${node.name} (local)` : node.name;
+      row.append(el('td', '', name));
+      row.append(el('td', '', node.status));
+      const stats = node.stats || {};
+      const cpu = stats.cpu_percent === null || stats.cpu_percent === undefined
+        ? 'n/a'
+        : `${Math.round(stats.cpu_percent)}%`;
+      const memory = stats.memory_used_bytes === null || stats.memory_used_bytes === undefined
+        ? `? / ${formatOptionalBytes(stats.memory_total_bytes)}`
+        : `${formatBytes(stats.memory_used_bytes)} / ${formatOptionalBytes(stats.memory_total_bytes)}`;
+      row.append(el('td', '', cpu));
+      row.append(el('td', '', memory));
+      row.append(el('td', '', formatOptionalBytes(stats.disk_free_bytes)));
+      rows.append(row);
+    }
+    const canManage = state.nodes.length > 0;
+    $('nodes-section').hidden = !canManage;
+    $('create-server-box').hidden = !canManage;
+    const select = $('create-node');
+    const previous = select.value;
+    select.replaceChildren();
+    for (const node of state.nodes) {
+      if (node.status === 'disabled') continue;
+      const option = el('option', '', node.local ? `${node.name} (local)` : node.name);
+      option.value = node.id;
+      option.disabled = node.status === 'offline';
+      select.append(option);
+    }
+    if (previous && Array.from(select.options).some((option) => option.value === previous)) {
+      select.value = previous;
+    }
+  }
+
+  $('refresh-nodes').addEventListener('click', loadNodes);
+
+  $('create-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const button = $('create-submit');
+    const progress = $('create-progress');
+    button.disabled = true;
+    progress.hidden = false;
+    progress.textContent = 'Creating the server on the node...';
+    try {
+      const result = await api('/api/servers', {
+        method: 'POST',
+        body: {
+          node_id: $('create-node').value,
+          name: $('create-name').value,
+          software: $('create-software').value,
+          version: $('create-version').value,
+          port: Number($('create-port').value),
+          memory_mb: Number($('create-memory').value),
+          folder: $('create-folder').value,
+        },
+      });
+      const steps = (result.progress || []).join(' · ');
+      progress.textContent = steps || 'Server created.';
+      showNotice(`Created ${result.name} on its node.`);
+      $('create-name').value = '';
+      $('create-folder').value = '';
+      await loadServers();
+      await loadNodes();
+    } catch (error) {
+      progress.hidden = true;
+      if (error.status !== 401) showNotice(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
 
   function renderServers() {
     const rows = $('server-rows');
@@ -369,6 +494,17 @@
       row.append(el('td', entry.is_dir ? 'folder' : '', name));
       row.append(el('td', '', entry.is_dir ? '—' : formatBytes(entry.size)));
       row.append(el('td', '', formatTime(entry.modified)));
+      const actions = el('td');
+      if (!entry.is_dir) {
+        const download = el('button', 'btn small', 'Download');
+        download.type = 'button';
+        download.addEventListener('click', (clickEvent) => {
+          clickEvent.stopPropagation();
+          downloadFile(entry.path, download);
+        });
+        actions.append(download);
+      }
+      row.append(actions);
       rows.append(row);
     }
     $('files-empty').hidden = entries.length > 0;
@@ -382,6 +518,85 @@
     loadFiles(parts.join('/'));
   });
   $('files-refresh').addEventListener('click', () => loadFiles(state.filesPath));
+
+  $('files-upload-button').addEventListener('click', () => $('files-upload').click());
+  $('files-upload').addEventListener('change', async () => {
+    const input = $('files-upload');
+    const file = input.files && input.files[0];
+    input.value = '';
+    if (!file) return;
+    const server = currentServer();
+    if (!server) return;
+    const relative = state.filesPath ? `${state.filesPath}/${file.name}` : file.name;
+    const uploadId = randomUploadId();
+    const chunkSize = 512 * 1024;
+    const total = file.size;
+    let offset = 0;
+    try {
+      if (total === 0) {
+        await api(`/api/servers/${encodeURIComponent(server.id)}/file/upload`, {
+          method: 'POST',
+          body: { path: relative, upload_id: uploadId, offset: 0, total: 0, data: '', last: true },
+        });
+      } else {
+        while (offset < total) {
+          const end = Math.min(offset + chunkSize, total);
+          const buffer = await file.slice(offset, end).arrayBuffer();
+          const data = bytesToBase64(new Uint8Array(buffer));
+          showNotice(`Uploading ${file.name}: ${Math.round((offset / total) * 100)}%`);
+          await api(`/api/servers/${encodeURIComponent(server.id)}/file/upload`, {
+            method: 'POST',
+            body: {
+              path: relative,
+              upload_id: uploadId,
+              offset,
+              total,
+              data,
+              last: end >= total,
+            },
+          });
+          offset = end;
+        }
+      }
+      showNotice(`Uploaded ${relative}.`);
+      await loadFiles(state.filesPath);
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    }
+  });
+
+  async function downloadFile(path, button) {
+    const server = currentServer();
+    if (!server) return;
+    if (button) button.disabled = true;
+    try {
+      const parts = [];
+      let offset = 0;
+      let total = 0;
+      for (;;) {
+        const chunk = await api(`/api/servers/${encodeURIComponent(server.id)}/file/download?path=${encodeURIComponent(path)}&offset=${offset}`);
+        const bytes = base64ToBytes(chunk.data);
+        parts.push(bytes);
+        total = chunk.total;
+        offset = chunk.offset + bytes.length;
+        if (chunk.eof || bytes.length === 0) break;
+      }
+      const blob = new Blob(parts);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = path.split('/').pop() || 'download';
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showNotice(`Downloaded ${path} (${formatBytes(total)}).`);
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
 
   async function openFile(path) {
     const server = currentServer();
@@ -450,6 +665,26 @@
       const actions = el('td');
       const server = currentServer();
       if (server && server.can_control) {
+        const restore = el('button', 'btn small', 'Restore');
+        restore.type = 'button';
+        restore.addEventListener('click', async () => {
+          if (!window.confirm(`Restore backup ${backup.name}? The server must be stopped. A before-restore copy is kept on the node.`)) return;
+          restore.disabled = true;
+          try {
+            const result = await api(`/api/servers/${encodeURIComponent(server.id)}/backups/restore`, {
+              method: 'POST',
+              body: { name: backup.name },
+            });
+            const worlds = (result.worlds || []).join(', ');
+            const before = result.before ? ` Undo copy: ${result.before}.` : '';
+            const steps = (result.progress || []).join(' · ');
+            showNotice(`Restored ${backup.name}${worlds ? ` (${worlds})` : ''}.${before}${steps ? ` ${steps}` : ''}`);
+            await loadBackups();
+          } catch (error) {
+            if (error.status !== 401) showNotice(error.message, true);
+            restore.disabled = false;
+          }
+        });
         const remove = el('button', 'btn small danger', 'Delete');
         remove.type = 'button';
         remove.addEventListener('click', async () => {
@@ -467,7 +702,7 @@
             remove.disabled = false;
           }
         });
-        actions.append(remove);
+        actions.append(restore, remove);
       }
       row.append(actions);
       rows.append(row);
@@ -476,6 +711,28 @@
   }
 
   $('backup-refresh').addEventListener('click', loadBackups);
+  $('backup-prune').addEventListener('click', async () => {
+    const server = currentServer();
+    if (!server) return;
+    const keep = Number($('backup-keep').value);
+    const days = Number($('backup-days').value);
+    if (!window.confirm(`Remove automatic backups beyond ${keep} kept and ${days} days? Manual and before-restore backups are kept.`)) return;
+    const button = $('backup-prune');
+    button.disabled = true;
+    try {
+      const result = await api(`/api/servers/${encodeURIComponent(server.id)}/backups/prune`, {
+        method: 'POST',
+        body: { keep, days },
+      });
+      const cleanup = result.cleanup_error ? ` Cleanup note: ${result.cleanup_error}` : '';
+      showNotice(`Retention removed ${result.removed} automatic backup(s).${cleanup}`);
+      await loadBackups();
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
   $('backup-create').addEventListener('click', async () => {
     const server = currentServer();
     if (!server) return;

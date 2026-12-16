@@ -325,6 +325,30 @@ Implementation notes:
   capacity.
 - Add permission checks for every new endpoint and record them in the audit log.
 
+Implementation notes:
+
+- The node protocol stays at version 1 and adds `FileDownload`, `FileUpload`,
+  `Provision`, `NodeStats` and `PruneBackups` operations. Chunked transfers use
+  base64 JSON chunks of 512 KiB with a 64 MiB file limit; the node canonicalises
+  every path, rejects anything outside the server folder, enforces chunk order
+  and swaps completed uploads into place from a hidden temp file.
+- Backup restore and retention run on the node. Restore keeps a
+  `before-restore-*` undo copy and reports progress; retention removes only
+  scheduled archives. Loopback and remote clients stream restore and provision
+  progress (remote TLS currently reports coarse start/finish progress).
+- Node provisioning supports Vanilla and direct-download flavors (Paper, Folia,
+  Purpur, Pufferfish, Leaf, Velocity); loader/build-tool flavors are refused.
+  The node creates the folder, writes settings and downloads the jar, and
+  removes the folder again when any step fails.
+- Node capacity samples CPU, memory and disk on the node. The desktop Nodes
+  screen and wizard node picker show the samples; the web panel adds
+  `/api/nodes` (owner/admin only), `/api/servers` provisioning, chunked file
+  download/upload and backup restore/prune endpoints, each permission-checked
+  and audited.
+- Tests cover chunk round trips, traversal and size limits, restore with undo
+  copy, retention, provisioning, node stats, permissions and audit entries.
+  No test opens a listening socket; all network tests stay on loopback.
+
 ## Step 9: Operations and safety
 
 - Add node health checks, reconnect backoff and an alert when a node goes

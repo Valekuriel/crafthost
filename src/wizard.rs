@@ -164,6 +164,8 @@ pub enum WorldChoice {
 #[derive(Clone, Debug)]
 pub struct Wizard {
     pub open: bool,
+    /// Node that will run the new server. Empty means the local node.
+    pub node_id: String,
     pub step: Step,
     pub purpose: Purpose,
     pub software: ServerFlavor,
@@ -191,6 +193,7 @@ impl Default for Wizard {
     fn default() -> Self {
         Self {
             open: false,
+            node_id: String::new(),
             step: Step::Start,
             purpose: Purpose::Friends,
             software: ServerFlavor::Paper,
@@ -221,6 +224,7 @@ impl Wizard {
     /// chosen, so Quick setup needs no further input.
     pub fn open_chooser(&mut self, base: &Path, latest: Option<&str>, reserved: &[u16]) {
         self.open = true;
+        self.node_id.clear();
         self.step = Step::Start;
         self.error = None;
         self.purpose = Purpose::Friends;
@@ -335,6 +339,7 @@ impl Wizard {
 /// A plain result for the app. It keeps the wizard independent of `App`.
 #[derive(Clone, Debug)]
 pub struct Plan {
+    pub node_id: String,
     pub name: String,
     pub dir: PathBuf,
     pub software: ServerFlavor,
@@ -351,6 +356,7 @@ pub struct Plan {
 impl Wizard {
     pub fn plan(&self) -> Plan {
         Plan {
+            node_id: self.node_id.trim().to_string(),
             name: self.name.trim().to_string(),
             dir: PathBuf::from(self.folder.trim()),
             software: self.software,
@@ -441,6 +447,34 @@ pub fn name_problem(name: &str) -> Option<String> {
     );
     if reserved {
         return Some("That name is reserved by Windows. Choose another name.".to_string());
+    }
+    None
+}
+
+/// Folder validation for a remote node: the panel cannot inspect the node's
+/// disk, so it only checks that the path is absolute and has no `..`. The node
+/// checks that the folder is new or empty before writing anything.
+pub fn node_folder_problem(folder: &Path) -> Option<String> {
+    let text = folder.to_string_lossy();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Some("Choose a folder for the server.".to_string());
+    }
+    let bytes = trimmed.as_bytes();
+    let windows_absolute = (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\'))
+        || trimmed.starts_with("\\\\");
+    let posix_absolute = trimmed.starts_with('/');
+    if !windows_absolute && !posix_absolute {
+        return Some(
+            "Use a full folder path on the node, for example /srv/minecraft or C:\\servers\\minecraft."
+                .to_string(),
+        );
+    }
+    if trimmed.split(['/', '\\']).any(|part| part == "..") {
+        return Some("The server folder cannot contain ..".to_string());
     }
     None
 }
@@ -595,6 +629,15 @@ pub fn review_rows(wizard: &Wizard) -> Vec<ReviewRow> {
             step: Step::Purpose,
             label: "Use",
             value: wizard.purpose.label().to_string(),
+        },
+        ReviewRow {
+            step: Step::Start,
+            label: "Node",
+            value: if wizard.node_id.trim().is_empty() {
+                "Local node".to_string()
+            } else {
+                wizard.node_id.trim().to_string()
+            },
         },
         ReviewRow {
             step: Step::Software,
@@ -758,9 +801,25 @@ mod tests {
         wizard.choose_purpose(Purpose::Modded);
         assert_eq!(wizard.software, ServerFlavor::Fabric);
         let rows = review_rows(&wizard);
-        assert_eq!(rows.len(), 9);
+        assert_eq!(rows.len(), 10);
         assert!(rows.iter().any(|row| row.label == "Memory"));
         assert!(rows.iter().any(|row| row.value.contains("Java")));
+        assert!(rows
+            .iter()
+            .any(|row| row.label == "Node" && row.value == "Local node"));
+        wizard.node_id = "node-2".to_string();
+        assert_eq!(wizard.plan().node_id, "node-2");
+        assert!(review_rows(&wizard)
+            .iter()
+            .any(|row| row.label == "Node" && row.value == "node-2"));
+    }
+
+    #[test]
+    fn node_folder_validation_checks_only_the_remote_path_shape() {
+        assert!(node_folder_problem(Path::new("/srv/minecraft")).is_none());
+        assert!(node_folder_problem(Path::new("relative/server")).is_some());
+        assert!(node_folder_problem(Path::new("/srv/../escape")).is_some());
+        assert!(node_folder_problem(Path::new("")).is_some());
     }
 
     #[test]
