@@ -14,9 +14,13 @@ pub struct ReleaseNote {
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     version: env!("CARGO_PKG_VERSION"),
     items: &[
-        "This is a mandatory update. It moves Crafthost to the new site address https://crafthost.freebuff.site.",
-        "The update feed, the anonymous heartbeat and the feedback form now use the new site address.",
-        "The old site address redirects to the new site, so this update is downloaded from the new release feed.",
+        "This is a normal update, not a mandatory one.",
+        "The web panel now fits phone screens: a phone-first navigation bar with Dashboard, Servers, Nodes and Create, server cards, and tables, forms, console output and controls sized for 360-430 px displays.",
+        "The web panel and remote nodes now support chunked file upload and download, backup restore with an undo copy and retention, server creation on a chosen node, and node CPU, memory and disk stats.",
+        "The Dashboard shows a clearly marked Void Hosting partner card with plan facts and a View plans link; it makes no network call unless clicked.",
+        "Installed resource packs are checked before serving, bad packs are marked Cannot serve, and modern pack.mcmeta min_format and max_format values are accepted and kept when packs are merged.",
+        "Open CLI on Windows now opens a PowerShell console that waits for the terminal UI and exits with it, and the terminal UI reads its own keys without a blocked input lock.",
+        "Accounts can rename themselves, and the owner or an admin can rename accounts they manage; the change uses the normal name rules and writes an audit entry.",
     ],
 }];
 
@@ -53,12 +57,24 @@ mod tests {
         let note = notes_for(VERSION).expect("notes for the running version");
         let all = note.items.join("\n");
         for expected in [
-            "mandatory update",
-            "https://crafthost.freebuff.site",
-            "update feed",
-            "heartbeat",
-            "feedback form",
-            "redirects to the new site",
+            "normal update, not a mandatory",
+            "phone screens",
+            "Dashboard, Servers, Nodes and Create",
+            "360-430 px",
+            "chunked file upload and download",
+            "backup restore with an undo copy and retention",
+            "server creation on a chosen node",
+            "node CPU, memory and disk stats",
+            "Void Hosting",
+            "View plans",
+            "min_format",
+            "max_format",
+            "Cannot serve",
+            "Open CLI on Windows",
+            "waits for the terminal UI",
+            "rename themselves",
+            "owner or an admin",
+            "audit entry",
         ] {
             assert!(all.contains(expected), "the notes must name {expected:?}");
         }
