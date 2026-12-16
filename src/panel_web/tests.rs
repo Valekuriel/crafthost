@@ -2218,3 +2218,289 @@ fn node_capacity_and_provisioning_check_permissions_and_audit() {
     assert!(actions.contains(&audit::action::NODE_STATS.to_string()));
     assert!(actions.contains(&audit::action::SERVER_PROVISION.to_string()));
 }
+
+#[test]
+fn static_bundle_has_accounts_and_own_account_views() {
+    let fx = fixture("accounts-assets");
+    let html = fx.web.handle(&HttpRequest::new("GET", "/")).body_text();
+    for marker in [
+        "id=\"accounts-button\"",
+        "id=\"account-button\"",
+        "Your account",
+        "id=\"accounts-view\"",
+        "id=\"account-view\"",
+        "id=\"account-rows\"",
+        "id=\"account-name-form\"",
+        "id=\"account-password-form\"",
+        "id=\"account-current-password\"",
+        "id=\"account-new-password\"",
+        "id=\"account-confirm-password\"",
+        "id=\"account-password-hint\"",
+        "Change password",
+        "data-view=\"accounts\"",
+        "data-view=\"account\"",
+    ] {
+        assert!(html.contains(marker), "HTML missing {marker}");
+    }
+    let js = fx
+        .web
+        .handle(&HttpRequest::new("GET", "/assets/panel.js"))
+        .body_text();
+    for marker in [
+        "/api/accounts",
+        "/api/account",
+        "renderAccounts",
+        "renderAccount",
+        "account-password-form",
+        "Password changed",
+        "Display name saved",
+    ] {
+        assert!(js.contains(marker), "JS missing {marker}");
+    }
+    let css = fx
+        .web
+        .handle(&HttpRequest::new("GET", "/assets/panel.css"))
+        .body_text();
+    for marker in [".account-form", ".account-grid", ".role-help"] {
+        assert!(css.contains(marker), "CSS missing {marker}");
+    }
+}
+
+#[test]
+fn owner_and_admin_see_accounts_but_normal_users_do_not() {
+    let fx = fixture("accounts-list");
+    let owner = login_at(&fx.web, "owner", 1_000);
+    let response = fx.web.handle_at(&get("/api/accounts", &owner), 1_001);
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let body = response.json_value().unwrap();
+    let accounts = body["accounts"].as_array().unwrap();
+    assert_eq!(accounts.len(), 3);
+    let owner_row = accounts
+        .iter()
+        .find(|account| account["username"] == "owner")
+        .unwrap();
+    assert_eq!(owner_row["role"], "Owner");
+    assert_eq!(owner_row["enabled"], true);
+    assert_eq!(owner_row["password_set"], true);
+    assert_eq!(owner_row["created_at"], 1);
+    assert!(owner_row["last_seen_at"].as_i64().is_some());
+    assert!(body["roles"]["Owner"]
+        .as_str()
+        .unwrap()
+        .contains("every user"));
+    assert!(body["roles"]["User"].as_str().unwrap().contains("shared"));
+
+    let viewer = login_at(&fx.web, "viewer", 1_002);
+    let forbidden = fx.web.handle_at(&get("/api/accounts", &viewer), 1_003);
+    assert_eq!(forbidden.status, 403);
+    assert!(forbidden.body_text().contains("owners and admins"));
+}
+
+#[test]
+fn every_signed_in_user_can_view_their_own_account() {
+    let fx = fixture("own-account");
+    let viewer = login_at(&fx.web, "viewer", 1_000);
+    let response = fx.web.handle_at(&get("/api/account", &viewer), 1_001);
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let body = response.json_value().unwrap();
+    assert_eq!(body["account"]["username"], "viewer");
+    assert_eq!(body["account"]["role"], "User");
+    assert_eq!(body["account"]["enabled"], true);
+    assert_eq!(body["account"]["password_set"], true);
+    assert!(body["account"]["last_seen_at"].as_i64().is_some());
+    assert!(body["roles"]["Admin"].as_str().is_some());
+}
+
+#[test]
+fn own_password_change_requires_current_password_and_clear_rules() {
+    let fx = fixture("own-password");
+    let viewer = login_at(&fx.web, "viewer", 1_000);
+
+    let no_csrf = HttpRequest::new("POST", "/api/account")
+        .with_header("cookie", &viewer.cookie)
+        .with_json(&json!({ "new_password": "new-secret-pass" }));
+    assert_eq!(fx.web.handle_at(&no_csrf, 1_001).status, 403);
+
+    let wrong = fx.web.handle_at(
+        &post(
+            "/api/account",
+            &viewer,
+            json!({ "current_password": "wrong-pass", "new_password": "new-secret-pass" }),
+        ),
+        1_002,
+    );
+    assert_eq!(wrong.status, 400);
+    assert!(wrong.body_text().contains("current password"));
+
+    let short = fx.web.handle_at(
+        &post(
+            "/api/account",
+            &viewer,
+            json!({ "current_password": "secret-pass", "new_password": "short" }),
+        ),
+        1_003,
+    );
+    assert_eq!(short.status, 400);
+    assert!(short.body_text().contains("at least 8"));
+
+    let changed = fx.web.handle_at(
+        &post(
+            "/api/account",
+            &viewer,
+            json!({ "current_password": "secret-pass", "new_password": "new-secret-pass" }),
+        ),
+        1_004,
+    );
+    assert_eq!(changed.status, 200, "{}", changed.body_text());
+    assert_eq!(
+        changed.json_value().unwrap()["account"]["password_set"],
+        true
+    );
+    assert!(audit_actions(&fx.web).contains(&audit::action::PASSWORD_SET.to_string()));
+
+    let old_login = fx
+        .web
+        .handle_at(&login_post("viewer", "secret-pass"), 1_010);
+    assert_eq!(old_login.status, 401);
+    let new_login = fx
+        .web
+        .handle_at(&login_post("viewer", "new-secret-pass"), 1_011);
+    assert_eq!(new_login.status, 200, "{}", new_login.body_text());
+}
+
+#[test]
+fn own_display_name_can_be_changed_without_touching_the_owner() {
+    let fx = fixture("own-name");
+    let viewer = login_at(&fx.web, "viewer", 1_000);
+    let renamed = fx.web.handle_at(
+        &post("/api/account", &viewer, json!({ "username": "viewer-two" })),
+        1_001,
+    );
+    assert_eq!(renamed.status, 200, "{}", renamed.body_text());
+    assert_eq!(
+        renamed.json_value().unwrap()["account"]["username"],
+        "viewer-two"
+    );
+    assert!(audit_actions(&fx.web).contains(&audit::action::USER_RENAME.to_string()));
+
+    let duplicate = fx.web.handle_at(
+        &post("/api/account", &viewer, json!({ "username": "owner" })),
+        1_002,
+    );
+    assert_eq!(duplicate.status, 400);
+    assert!(duplicate.body_text().contains("already in use"));
+
+    let login = fx
+        .web
+        .handle_at(&login_post("viewer-two", "secret-pass"), 1_010);
+    assert_eq!(login.status, 200, "{}", login.body_text());
+    let owner =
+        fx.store.snapshot().users.iter().any(|user| {
+            user.id == "u-owner" && user.role == Role::Owner && user.username == "owner"
+        });
+    assert!(owner, "the owner account must stay untouched");
+}
+
+#[test]
+fn auto_login_token_is_single_use_short_lived_and_rejects_bad_tokens() {
+    let fx = fixture("auto-login");
+    let raw = issue_auto_login_token_in(
+        fx.web.store().as_ref(),
+        "u-owner",
+        1_000,
+        AUTO_LOGIN_TTL_SECS,
+    )
+    .unwrap();
+    let stored = fx.store.snapshot().auto_login_tokens;
+    assert_eq!(stored.len(), 1);
+    assert_ne!(stored[0].token_hash, raw, "only the token hash is stored");
+    assert_eq!(stored[0].expires_at, 1_000 + AUTO_LOGIN_TTL_SECS);
+
+    let response = fx.web.handle_at(
+        &HttpRequest::new("GET", &format!("/auto-login?token={raw}&next=%2Faccounts")),
+        1_001,
+    );
+    assert_eq!(response.status, 303, "{}", response.body_text());
+    assert_eq!(response.header("Location"), Some("/accounts"));
+    let set_cookie = response.header("Set-Cookie").unwrap();
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("Secure"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    let cookie = set_cookie.split(';').next().unwrap().to_string();
+    let session = fx.web.handle_at(
+        &HttpRequest::new("GET", "/api/session").with_header("cookie", &cookie),
+        1_002,
+    );
+    assert_eq!(session.status, 200);
+    assert_eq!(session.json_value().unwrap()["user"]["username"], "owner");
+    assert!(fx.store.snapshot().auto_login_tokens.is_empty());
+    assert!(fx
+        .store
+        .snapshot()
+        .audit
+        .iter()
+        .any(|entry| entry.action == audit::action::SIGN_IN
+            && entry.detail.contains("Automatic sign-in")));
+
+    let reused = fx.web.handle_at(
+        &HttpRequest::new("GET", &format!("/auto-login?token={raw}")),
+        1_003,
+    );
+    assert_eq!(reused.status, 401);
+
+    let expired = issue_auto_login_token_in(
+        fx.web.store().as_ref(),
+        "u-owner",
+        2_000,
+        AUTO_LOGIN_TTL_SECS,
+    )
+    .unwrap();
+    let late = fx.web.handle_at(
+        &HttpRequest::new("GET", &format!("/auto-login?token={expired}")),
+        2_000 + AUTO_LOGIN_TTL_SECS + 1,
+    );
+    assert_eq!(late.status, 401);
+
+    let bad = fx.web.handle_at(
+        &HttpRequest::new("GET", "/auto-login?token=not-a-real-token"),
+        2_100,
+    );
+    assert_eq!(bad.status, 401);
+    assert!(bad.body_text().contains("invalid"));
+    let missing = fx
+        .web
+        .handle_at(&HttpRequest::new("GET", "/auto-login"), 2_101);
+    assert_eq!(missing.status, 401);
+}
+
+#[test]
+fn auto_login_redirect_never_leaves_the_panel() {
+    let fx = fixture("auto-login-next");
+    let raw = issue_auto_login_token_in(
+        fx.web.store().as_ref(),
+        "u-owner",
+        1_000,
+        AUTO_LOGIN_TTL_SECS,
+    )
+    .unwrap();
+    let response = fx.web.handle_at(
+        &HttpRequest::new(
+            "GET",
+            &format!("/auto-login?token={raw}&next=https%3A%2F%2Fevil.example"),
+        ),
+        1_001,
+    );
+    assert_eq!(response.status, 303);
+    assert_eq!(response.header("Location"), Some("/"));
+}
+
+#[test]
+fn desktop_panel_starts_on_a_free_loopback_port() {
+    let root = Scratch::new("auto-port");
+    let server = start_panel_auto(root.path().to_path_buf()).expect("panel starts");
+    assert!(server.local_addr().ip().is_loopback());
+    assert_ne!(server.local_addr().port(), 0);
+    server.wait_ready(Duration::from_secs(3)).unwrap();
+    assert!(server.url().starts_with("https://127.0.0.1:"));
+    drop(server);
+}

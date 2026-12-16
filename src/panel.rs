@@ -55,6 +55,16 @@ pub struct WebSession {
     pub expires_at: i64,
 }
 
+/// A short-lived, single-use sign-in token issued by the desktop app. Only the
+/// SHA-256 hash is stored here; the raw token is handed to the browser once.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutoLoginToken {
+    pub token_hash: String,
+    pub user_id: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
 /// The one central panel document.
 ///
 /// `config` is flattened into the top level so existing settings fields and
@@ -79,6 +89,8 @@ pub struct PanelData {
     pub cli_session: Option<String>,
     /// Web panel sessions, separate from both desktop and CLI sessions.
     pub web_sessions: Vec<WebSession>,
+    /// One-time auto-login tokens handed to the local browser by the desktop app.
+    pub auto_login_tokens: Vec<AutoLoginToken>,
     pub audit: Vec<AuditEntry>,
 }
 
@@ -94,6 +106,7 @@ impl Default for PanelData {
             session: None,
             cli_session: None,
             web_sessions: Vec::new(),
+            auto_login_tokens: Vec::new(),
             audit: Vec::new(),
         }
     }
@@ -228,6 +241,8 @@ impl PanelData {
         if self.web_sessions.len() != before_web {
             changes.cleared_sessions += 1;
         }
+        self.auto_login_tokens
+            .retain(|token| user_ids.iter().any(|id| id == &token.user_id));
         self.backups
             .retain(|server_id, _| server_ids.iter().any(|id| id == server_id));
         changes

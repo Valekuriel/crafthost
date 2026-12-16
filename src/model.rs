@@ -283,6 +283,19 @@ impl Default for AnonymousUsage {
     }
 }
 
+/// On/off switch for the start chooser. It defaults to on, including for
+/// configs written before the field existed, so existing installs are asked
+/// once what they want to use.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct AskOnStart(pub bool);
+
+impl Default for AskOnStart {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct AppConfig {
@@ -317,6 +330,10 @@ pub struct AppConfig {
     /// Share a random install ID, the version and the OS for the live instance
     /// count. On by default; no server names, folders or player data are sent.
     pub share_anonymous_usage: AnonymousUsage,
+    /// Ask on launch which Crafthost view to use. On by default.
+    pub ask_on_start: AskOnStart,
+    /// Last used start view: `desktop`, `panel` or `cli`. Empty means desktop.
+    pub start_mode: String,
     /// The version the app last ran. Written once per version at startup, so a
     /// first start after an update can show the new release notes once. Empty
     /// on a fresh install, which has no previous version.
@@ -547,6 +564,22 @@ mod tests {
         assert_eq!(server.playit_tunnel, PlayitTunnel::RawTcp);
         assert!(server.playit_bedrock);
         assert_eq!(server.bedrock_port, 19134);
+    }
+
+    #[test]
+    fn older_configs_ask_on_start_and_keep_an_empty_start_mode() {
+        let old: AppConfig = serde_json::from_str(
+            r#"{"servers":[],"accepted_terms_hash":"kept","color_scheme":"classic"}"#,
+        )
+        .unwrap();
+        assert!(old.ask_on_start.0, "existing installs see the chooser once");
+        assert_eq!(old.start_mode, "");
+        assert_eq!(old.accepted_terms_hash, "kept");
+
+        let off: AppConfig =
+            serde_json::from_str(r#"{"ask_on_start":false,"start_mode":"panel"}"#).unwrap();
+        assert!(!off.ask_on_start.0);
+        assert_eq!(off.start_mode, "panel");
     }
 
     #[test]

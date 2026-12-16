@@ -27,7 +27,7 @@ use crate::panel::{self, PanelData};
 use crate::presets;
 use crate::runtime::{Status, StopOutcome};
 use crate::schedule;
-use crate::users::{self, ServerAccess, UserAccount};
+use crate::users::{self, Role, ServerAccess, UserAccount};
 use crate::wizard;
 
 /// Failure from a panel operation, with the HTTP status the web layer uses.
@@ -192,6 +192,20 @@ impl ServerNodes for LocalNodes {
     fn local_node_id(&self) -> String {
         crate::node::LOCAL_NODE_ID.to_string()
     }
+}
+
+/// One account row for the owner/admin accounts view and the signed-in user's
+/// own account area. Last seen is derived from the shared audit history, so no
+/// separate timestamp has to be migrated on existing accounts.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct AccountSummary {
+    pub id: String,
+    pub username: String,
+    pub role: String,
+    pub created_at: i64,
+    pub last_seen_at: Option<i64>,
+    pub enabled: bool,
+    pub password_set: bool,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -451,6 +465,138 @@ impl PanelService {
 
     pub fn store(&self) -> Arc<dyn PanelStore> {
         Arc::clone(&self.store)
+    }
+
+    fn account_summary(data: &PanelData, user: &UserAccount) -> AccountSummary {
+        let last_seen_at = data
+            .audit
+            .iter()
+            .filter(|entry| entry.actor_id == user.id)
+            .map(|entry| entry.at)
+            .max();
+        AccountSummary {
+            id: user.id.clone(),
+            username: user.username.clone(),
+            role: user.role.label().to_string(),
+            created_at: user.created_at,
+            last_seen_at,
+            enabled: true,
+            password_set: user.has_password(),
+        }
+    }
+
+    /// Lists every local account. Only owners and admins may see the list.
+    pub fn list_accounts(&self, actor_id: &str) -> Result<Vec<AccountSummary>, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let actor = self.user(&data, actor_id)?;
+        if actor.role == Role::User {
+            return Err(PanelError::Forbidden(
+                "Only owners and admins can see all accounts.".to_string(),
+            ));
+        }
+        Ok(data
+            .users
+            .iter()
+            .map(|user| Self::account_summary(&data, user))
+            .collect())
+    }
+
+    /// Returns the signed-in user's own account details.
+    pub fn own_account(&self, actor_id: &str) -> Result<AccountSummary, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, actor_id)?;
+        Ok(Self::account_summary(&data, &user))
+    }
+
+    /// Changes the signed-in user's display name and/or password. A password
+    /// change requires the current password except for the auto-created local
+    /// owner that has no password yet. Owner and admin roles are not changed
+    /// here, so the last owner can never be removed or demoted by this path.
+    pub fn update_own_account(
+        &self,
+        actor_id: &str,
+        username: Option<&str>,
+        current_password: Option<&str>,
+        new_password: Option<&str>,
+    ) -> Result<AccountSummary, PanelError> {
+        if username.is_none() && new_password.is_none() {
+            return Err(PanelError::BadRequest(
+                "Nothing to change. Enter a new name or a new password.".to_string(),
+            ));
+        }
+        let mut failure: Option<PanelError> = None;
+        let updated = self.store.update(&mut |data| {
+            let Some(user) = data.users.iter().find(|user| user.id == actor_id).cloned() else {
+                failure = Some(PanelError::Forbidden("Sign in to continue.".to_string()));
+                return Err("sign in to continue".to_string());
+            };
+            if let Some(password) = new_password {
+                if let Err(error) = users::validate_password(password) {
+                    failure = Some(PanelError::BadRequest(error));
+                    return Err("invalid password".to_string());
+                }
+                let current = current_password.unwrap_or("");
+                let accepted = if user.has_password() {
+                    users::verify_password(&user.password_hash, current)
+                } else {
+                    current.is_empty()
+                };
+                if !accepted {
+                    failure = Some(PanelError::BadRequest(
+                        "The current password is not correct.".to_string(),
+                    ));
+                    return Err("wrong current password".to_string());
+                }
+            }
+            let mut store = data.user_store();
+            let mut entries = Vec::new();
+            if let Some(name) = username {
+                let renamed = match store.rename_user(actor_id, actor_id, name) {
+                    Ok(name) => name,
+                    Err(error) => {
+                        failure = Some(PanelError::BadRequest(error));
+                        return Err("invalid user name".to_string());
+                    }
+                };
+                if renamed != user.username {
+                    entries.push(AuditEntry::new(
+                        user.username.clone(),
+                        user.id.clone(),
+                        audit::action::USER_RENAME,
+                        renamed.clone(),
+                        format!("{} -> {renamed}", user.username),
+                    ));
+                }
+            }
+            if let Some(password) = new_password {
+                if let Err(error) = store.set_password(actor_id, password) {
+                    failure = Some(PanelError::BadRequest(error));
+                    return Err("invalid password".to_string());
+                }
+                let current_name = store
+                    .find(actor_id)
+                    .map(|account| account.username.clone())
+                    .unwrap_or_else(|| user.username.clone());
+                entries.push(AuditEntry::new(
+                    current_name.clone(),
+                    user.id.clone(),
+                    audit::action::PASSWORD_SET,
+                    current_name,
+                    "Own password changed from the web panel",
+                ));
+            }
+            data.users = store.users;
+            data.audit.extend(entries);
+            Ok(())
+        });
+        let data = match updated {
+            Ok(data) => data,
+            Err(error) => {
+                return Err(failure.unwrap_or(PanelError::Internal(error)));
+            }
+        };
+        let user = self.user(&data, actor_id)?;
+        Ok(Self::account_summary(&data, &user))
     }
 
     fn user(&self, data: &PanelData, user_id: &str) -> Result<UserAccount, PanelError> {

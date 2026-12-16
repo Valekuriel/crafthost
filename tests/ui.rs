@@ -24082,3 +24082,178 @@ fn remote_tabs_use_node_client_without_touching_a_local_folder() {
     harness.run_steps(2);
     assert!(!remote_dir.exists());
 }
+
+// ------------------------------------------------- start chooser, hub, panel
+
+struct FakeRunningPanel {
+    url: String,
+}
+
+impl crafthost::panel_web::RunningPanel for FakeRunningPanel {
+    fn url(&self) -> String {
+        self.url.clone()
+    }
+}
+
+#[test]
+fn start_chooser_shows_three_modes_and_remembers_the_choice() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, Vec::new());
+    app.start_chooser_open = true;
+    app.cfg.start_mode = "panel".to_string();
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    assert!(harness
+        .query_by_label("Choose how you want to use Crafthost.")
+        .is_some());
+    for label in ["Desktop servers", "Web panel", "CLI"] {
+        harness.get_by_label(label);
+    }
+    assert!(harness.query_by_label("Last used").is_some());
+    harness
+        .get_by_label("Don't ask again — use this choice next time")
+        .click();
+    harness.get_by_label("Desktop servers").click();
+    harness.run_steps(2);
+
+    assert!(!harness.state().start_chooser_open);
+    assert_eq!(harness.state().cfg.start_mode, "desktop");
+    assert!(!harness.state().cfg.ask_on_start.0);
+    assert!(harness.query_by_label("Create a server").is_some());
+}
+
+#[test]
+fn start_chooser_web_panel_starts_once_and_reuses_the_running_panel() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, Vec::new());
+    app.start_chooser_open = true;
+    let launches = Arc::new(AtomicUsize::new(0));
+    let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+    let launch_count = Arc::clone(&launches);
+    app.panel_launcher = Arc::new(move || {
+        launch_count.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(FakeRunningPanel {
+            url: "https://127.0.0.1:45678".to_string(),
+        }))
+    });
+    app.panel_token_issuer = Arc::new(|_user_id| Ok("test-token".to_string()));
+    let opened_urls = Arc::clone(&opened);
+    app.panel_url_opener = Arc::new(move |url: &str| {
+        opened_urls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(url.to_string());
+        Ok(())
+    });
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label("Web panel").click();
+    harness.run_steps(2);
+
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
+    let urls = opened.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(urls.len(), 1);
+    assert_eq!(
+        urls[0],
+        "https://127.0.0.1:45678/auto-login?token=test-token&next=%2F"
+    );
+    assert!(harness.state().panel_running());
+
+    harness.get_by_label("Hub").click();
+    harness.run_steps(2);
+    assert!(harness
+        .query_by_label("Panel running at https://127.0.0.1")
+        .is_some());
+    harness.get_by_label("Open again").click();
+    harness.run_steps(2);
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        opened.lock().unwrap_or_else(|e| e.into_inner()).len(),
+        2,
+        "opening an already running panel must not start a second one"
+    );
+    harness.get_by_label("Stop panel").click();
+    harness.run_steps(2);
+    assert!(!harness.state().panel_running());
+    assert!(harness.query_by_label("Panel is not running.").is_some());
+}
+
+#[test]
+fn hub_switches_between_desktop_cli_settings_and_accounts_without_a_server() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, Vec::new());
+    let launches = Arc::new(AtomicUsize::new(0));
+    let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+    let launch_count = Arc::clone(&launches);
+    app.panel_launcher = Arc::new(move || {
+        launch_count.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(FakeRunningPanel {
+            url: "https://127.0.0.1:45678".to_string(),
+        }))
+    });
+    app.panel_token_issuer = Arc::new(|_user_id| Ok("test-token".to_string()));
+    let opened_urls = Arc::clone(&opened);
+    app.panel_url_opener = Arc::new(move |url: &str| {
+        opened_urls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(url.to_string());
+        Ok(())
+    });
+    let cli_calls = Arc::new(AtomicUsize::new(0));
+    let cli_count = Arc::clone(&cli_calls);
+    app.cli_opener = Arc::new(move || {
+        cli_count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(harness.state().show_server_list);
+
+    harness.get_by_label("Hub").click();
+    harness.run_steps(2);
+    harness.get_by_label("Desktop servers").click();
+    harness.run_steps(2);
+    assert!(!harness.state().hub_open);
+    assert!(harness.state().show_server_list);
+
+    harness.get_by_label("Hub").click();
+    harness.run_steps(2);
+    harness.get_by_label("Settings").click();
+    harness.run_steps(2);
+    assert!(harness.state().update.settings_open);
+    assert!(harness.query_by_label("Startup").is_some());
+    assert!(harness
+        .query_by_label("Ask what to use at startup")
+        .is_some());
+    harness.state_mut().update.settings_open = false;
+    harness.run_steps(2);
+
+    harness.get_by_label("Hub").click();
+    harness.run_steps(2);
+    harness.get_by_label("CLI").click();
+    harness.run_steps(2);
+    assert_eq!(cli_calls.load(Ordering::SeqCst), 1);
+
+    harness.get_by_label("Hub").click();
+    harness.run_steps(2);
+    harness.get_by_label("Accounts").click();
+    harness.run_steps(2);
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
+    assert!(harness.state().panel_running());
+    let urls = opened.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(urls.len(), 1);
+    assert_eq!(
+        urls[0],
+        "https://127.0.0.1:45678/auto-login?token=test-token&next=%2Faccounts"
+    );
+}

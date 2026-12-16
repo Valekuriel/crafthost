@@ -7,6 +7,7 @@ pub mod dashboard;
 pub mod dialogs;
 pub mod feedback;
 pub mod files;
+pub mod hub;
 pub mod java_cleanup;
 pub mod mods;
 pub mod nodes;

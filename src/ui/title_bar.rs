@@ -25,6 +25,17 @@ const RESIZE_EDGE: f32 = 5.0;
 const SUBTITLE_MIN_WIDTH: f32 = 980.0;
 
 pub fn show(ctx: &egui::Context, content: impl FnOnce(&mut Ui)) {
+    show_with_action(ctx, |_| {}, content);
+}
+
+/// Same title bar with one quiet action after the brand on the left side. The
+/// desktop app uses it for the persistent Hub entry, keeping the right-hand
+/// settings/CLI/runtime row unchanged.
+pub fn show_with_action(
+    ctx: &egui::Context,
+    action: impl FnOnce(&mut Ui),
+    content: impl FnOnce(&mut Ui),
+) {
     let maximized = ctx
         .input(|input| input.viewport().maximized)
         .unwrap_or(false);
@@ -86,6 +97,7 @@ pub fn show(ctx: &egui::Context, content: impl FnOnce(&mut Ui)) {
                         .color(theme::muted()),
                 );
             }
+            action(&mut row);
 
             row.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 window_controls(ui, maximized);

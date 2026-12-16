@@ -363,6 +363,33 @@ body.modal-open { overflow: hidden; }
 .feedback-success { display: flex; flex-direction: column; gap: 10px; }
 .feedback-success-title { color: var(--strong); font-size: 15px; font-weight: 650; }
 
+/* Accounts and own-account views */
+.eyebrow { margin: 0 0 4px; color: var(--accent); font-size: 10px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; }
+.account-panel { min-height: 0; }
+.account-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.account-head p { margin-top: 4px; line-height: 1.5; }
+.role-help { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-bottom: 12px; padding: 8px 10px; background: var(--card); border: 1px solid var(--line); border-radius: 4px; color: var(--muted); font-size: 11.5px; line-height: 1.45; }
+.role-help strong { color: var(--label); }
+.account-table-wrap { overflow-x: auto; }
+.accounts-table td { font-size: 12px; }
+.account-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
+.account-form { display: flex; flex-direction: column; gap: 6px; padding: 12px; background: var(--card); border: 1px solid var(--line); border-radius: 4px; min-width: 0; }
+.account-form h3 { margin: 0; color: var(--strong); font-size: 13.5px; }
+.account-form label { margin-top: 4px; color: var(--label); font-size: 11.5px; }
+.account-form input { width: 100%; padding: 7px 9px; background: var(--input); color: var(--text); border: 1px solid var(--line); border-radius: 4px; font: inherit; }
+.account-form input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.account-form .btn { align-self: flex-start; margin-top: 4px; }
+.account-form .error, .account-form .notice { margin-top: 2px; }
+
+#app-view[data-mobile-view="accounts"] .layout,
+#app-view[data-mobile-view="account"] .layout { grid-template-columns: 1fr; }
+#app-view[data-mobile-view="accounts"] .sidebar,
+#app-view[data-mobile-view="account"] .sidebar,
+#app-view[data-mobile-view="accounts"] #no-server,
+#app-view[data-mobile-view="accounts"] #server-view,
+#app-view[data-mobile-view="account"] #no-server,
+#app-view[data-mobile-view="account"] #server-view { display: none !important; }
+
 /* Mobile-only shell pieces stay hidden on desktop. */
 .mobile-nav,
 .mobile-dashboard,
@@ -493,7 +520,7 @@ body.modal-open { overflow: hidden; }
   .topbar .brand-row p { display: none; }
   .topbar-right { width: 100%; justify-content: space-between; gap: 8px; }
   #who { overflow-wrap: anywhere; min-width: 0; }
-  .topbar-actions { flex: none; gap: 6px; }
+  .topbar-actions { flex: none; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 
   .mobile-nav {
     display: grid;
@@ -502,9 +529,14 @@ body.modal-open { overflow: hidden; }
     position: sticky;
     top: 0;
     z-index: 10;
+    overflow-x: auto;
     background: var(--sidebar);
     border-bottom: 1px solid var(--line);
   }
+  .account-grid { grid-template-columns: 1fr; }
+  .account-head { flex-direction: column; align-items: stretch; gap: 8px; }
+  .account-form .btn { width: 100%; min-height: 44px; }
+  .account-form input { min-height: 44px; font-size: 16px; }
   .mobile-nav-button {
     min-height: 44px;
     padding: 8px 4px;

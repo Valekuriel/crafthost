@@ -9,11 +9,11 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -24,7 +24,7 @@ use crate::feedback::{self, Category};
 use crate::node::enroll::TlsNodeTransport;
 use crate::node::token::{generate, hash_matches, hash_token};
 use crate::node::{LocalNode, Node, NodeHealth, NodeToken, RemoteNode, TlsIdentity};
-use crate::panel::{self, PanelData, WebSession};
+use crate::panel::{self, AutoLoginToken, PanelData, WebSession};
 use crate::panel_service::{
     FsPanelStore, PanelError, PanelService, PanelStore, ProvisionInput, ServerNodes,
 };
@@ -41,6 +41,9 @@ pub const LOGIN_MAX_FAILURES: u32 = 5;
 pub const LOGIN_WINDOW_SECS: i64 = 300;
 pub const FEEDBACK_MAX_PER_WINDOW: u32 = 5;
 pub const FEEDBACK_WINDOW_SECS: i64 = 3600;
+/// Lifetime of a one-time sign-in token issued by the desktop app.
+pub const AUTO_LOGIN_TTL_SECS: i64 = 60;
+const AUTO_LOGIN_ERROR_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Crafthost Panel</title></head><body style=\"background:#201f1d;color:#e7e1d6;font-family:Segoe UI,system-ui,sans-serif;padding:32px\"><h1 style=\"color:#f5efe4\">Sign-in link not valid</h1><p>This automatic sign-in link is invalid, already used, or has expired.</p><p><a style=\"color:#d9a441\" href=\"/\">Go to the panel sign-in</a></p></body></html>";
 const MAX_HEADERS: usize = 100;
 const MAX_CONNECTIONS: usize = 64;
 const ACCEPT_PAUSE: Duration = Duration::from_millis(25);
@@ -436,6 +439,12 @@ impl PanelWeb {
                 body: Vec::new(),
             };
         }
+        if path == "/auto-login" {
+            if method != "GET" {
+                return method_not_allowed("GET");
+            }
+            return self.auto_login(request, now);
+        }
         if path == "/api" || path.starts_with("/api/") {
             return self
                 .route_api(request, now)
@@ -480,6 +489,41 @@ impl PanelWeb {
         };
         if method == "POST" && !csrf_matches(&session, request) {
             return Ok(HttpResponse::error(403, "Invalid CSRF token."));
+        }
+        if request.path == "/api/accounts" {
+            if method != "GET" {
+                return Ok(method_not_allowed("GET"));
+            }
+            let accounts = self.service.list_accounts(&user.id)?;
+            return Ok(HttpResponse::json(
+                200,
+                &json!({ "accounts": accounts, "roles": role_help() }),
+            ));
+        }
+        if request.path == "/api/account" {
+            return match method {
+                "GET" => {
+                    let account = self.service.own_account(&user.id)?;
+                    Ok(HttpResponse::json(
+                        200,
+                        &json!({ "account": account, "roles": role_help() }),
+                    ))
+                }
+                "POST" => {
+                    let body: AccountUpdateBody = parse_json_body(request)?;
+                    let account = self.service.update_own_account(
+                        &user.id,
+                        body.username.as_deref(),
+                        body.current_password.as_deref(),
+                        body.new_password.as_deref(),
+                    )?;
+                    Ok(HttpResponse::json(
+                        200,
+                        &json!({ "ok": true, "account": account }),
+                    ))
+                }
+                _ => Ok(method_not_allowed("GET, POST")),
+            };
         }
         if request.path == "/api/feedback" {
             if method != "POST" {
@@ -820,6 +864,107 @@ impl PanelWeb {
         )
     }
 
+    /// Consumes a one-time desktop sign-in token and creates a normal web
+    /// session. The token is removed atomically, so a second use fails even if
+    /// two requests arrive together. Expired and unknown tokens get the same
+    /// 401 page. The session, CSRF token, rate limits and audit log stay the
+    /// same as for a password sign-in.
+    fn auto_login(&self, request: &HttpRequest, now: i64) -> HttpResponse {
+        let raw = match query_param(&request.query, "token") {
+            Ok(Some(value)) => value,
+            _ => return invalid_auto_login(),
+        };
+        let next = safe_next_path(query_param(&request.query, "next").ok().flatten());
+        if raw.is_empty() || raw.len() > 256 {
+            return invalid_auto_login();
+        }
+        let mut user_id: Option<String> = None;
+        let consumed = self.store.update(&mut |data| {
+            data.auto_login_tokens
+                .retain(|token| token.expires_at > now);
+            let Some(index) = data
+                .auto_login_tokens
+                .iter()
+                .position(|token| hash_matches(&token.token_hash, &raw))
+            else {
+                return Err("invalid auto-login token".to_string());
+            };
+            let token = data.auto_login_tokens.remove(index);
+            if token.expires_at <= now || !data.users.iter().any(|user| user.id == token.user_id) {
+                return Err("invalid auto-login token".to_string());
+            }
+            user_id = Some(token.user_id);
+            Ok(())
+        });
+        let Some(user_id) = user_id else {
+            return invalid_auto_login();
+        };
+        if consumed.is_err() {
+            return invalid_auto_login();
+        }
+        let raw_session = generate();
+        let token_hash = hash_token(&raw_session);
+        let csrf = generate();
+        let expires_at = now.saturating_add(self.session_ttl_secs);
+        let update = self.store.update(&mut |data| {
+            let Some(current) = data.users.iter().find(|user| user.id == user_id).cloned() else {
+                return Err("That account no longer exists.".to_string());
+            };
+            data.web_sessions.retain(|session| session.expires_at > now);
+            let mut for_user: Vec<(String, i64)> = data
+                .web_sessions
+                .iter()
+                .filter(|session| session.user_id == user_id)
+                .map(|session| (session.token_hash.clone(), session.created_at))
+                .collect();
+            while for_user.len() >= MAX_SESSIONS_PER_USER {
+                let Some((oldest, _)) = for_user
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (_, created))| *created)
+                    .map(|(_, item)| item.clone())
+                else {
+                    break;
+                };
+                data.web_sessions
+                    .retain(|session| session.token_hash != oldest);
+                for_user.retain(|(hash, _)| hash != &oldest);
+            }
+            data.web_sessions.push(WebSession {
+                token_hash: token_hash.clone(),
+                csrf_token: csrf.clone(),
+                user_id: user_id.clone(),
+                created_at: now,
+                expires_at,
+            });
+            data.auto_login_tokens
+                .retain(|token| token.user_id != user_id);
+            data.audit.push(AuditEntry::new(
+                current.username.clone(),
+                current.id.clone(),
+                audit::action::SIGN_IN,
+                current.username.clone(),
+                "Automatic sign-in from the desktop app",
+            ));
+            Ok(())
+        });
+        if let Err(error) = update {
+            return HttpResponse::error(500, error);
+        }
+        HttpResponse {
+            status: 303,
+            content_type: String::new(),
+            headers: vec![
+                ("Location".to_string(), next),
+                (
+                    "Set-Cookie".to_string(),
+                    session_cookie(&raw_session, self.session_ttl_secs),
+                ),
+            ],
+            body: Vec::new(),
+        }
+    }
+
     fn session_info(&self, request: &HttpRequest, now: i64) -> HttpResponse {
         let data = match self.store.load() {
             Ok(data) => data,
@@ -910,6 +1055,16 @@ struct PruneBackupsBody {
     keep: u32,
     #[serde(default)]
     days: u32,
+}
+
+#[derive(Deserialize)]
+struct AccountUpdateBody {
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    current_password: Option<String>,
+    #[serde(default)]
+    new_password: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1004,6 +1159,85 @@ fn feedback_draft(request: &HttpRequest) -> Result<feedback::Draft, PanelError> 
         message: message.to_string(),
         email: String::new(),
     })
+}
+
+fn invalid_auto_login() -> HttpResponse {
+    HttpResponse::text(401, "text/html; charset=utf-8", AUTO_LOGIN_ERROR_HTML)
+}
+
+/// Issues a one-time sign-in token in an existing panel store. The raw token is
+/// returned once; only its hash is stored.
+pub fn issue_auto_login_token_in(
+    store: &dyn PanelStore,
+    user_id: &str,
+    now: i64,
+    ttl_secs: i64,
+) -> Result<String, String> {
+    if ttl_secs <= 0 {
+        return Err("The auto-login token lifetime must be positive.".to_string());
+    }
+    let raw = generate();
+    let token_hash = hash_token(&raw);
+    let expires_at = now.saturating_add(ttl_secs);
+    store.update(&mut |data| {
+        if !data.users.iter().any(|user| user.id == user_id) {
+            return Err("That account no longer exists.".to_string());
+        }
+        data.auto_login_tokens
+            .retain(|token| token.expires_at > now && token.user_id != user_id);
+        data.auto_login_tokens.push(AutoLoginToken {
+            token_hash: token_hash.clone(),
+            user_id: user_id.to_string(),
+            created_at: now,
+            expires_at,
+        });
+        Ok(())
+    })?;
+    Ok(raw)
+}
+
+/// Issues a one-time sign-in token in the panel document on disk. The desktop
+/// app calls this before opening the browser so the local owner is signed in
+/// without typing a password.
+pub fn issue_auto_login_token(
+    data_dir: &Path,
+    user_id: &str,
+    now: i64,
+    ttl_secs: i64,
+) -> Result<String, String> {
+    let store = FsPanelStore::new(data_dir.to_path_buf());
+    issue_auto_login_token_in(&store, user_id, now, ttl_secs)
+}
+
+fn role_help() -> Value {
+    let mut roles = serde_json::Map::new();
+    for role in crate::users::Role::ALL {
+        roles.insert(
+            role.label().to_string(),
+            Value::String(role.description().to_string()),
+        );
+    }
+    Value::Object(roles)
+}
+
+/// Rejects redirect targets that could leave the panel. Only same-origin
+/// paths are allowed, never a scheme, host or control character.
+fn safe_next_path(raw: Option<String>) -> String {
+    let Some(next) = raw else {
+        return "/".to_string();
+    };
+    let valid = next.starts_with('/')
+        && !next.starts_with("//")
+        && next.len() <= 256
+        && next.chars().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || matches!(ch, '/' | '-' | '_' | '.' | '?' | '=' | '&' | '%' | '#')
+        });
+    if valid {
+        next
+    } else {
+        "/".to_string()
+    }
 }
 
 fn user_json(user: &crate::users::UserAccount) -> Value {
@@ -1263,6 +1497,7 @@ fn reason_phrase(status: u16) -> &'static str {
         200 => "OK",
         201 => "Created",
         204 => "No Content",
+        303 => "See Other",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -1455,6 +1690,20 @@ impl ServerNodes for PanelNodeRouter {
 }
 
 /// Running HTTPS panel listener bound to `127.0.0.1` only.
+/// A running panel service as the desktop app sees it. Tests replace this
+/// with a small fake so the start/open flow runs without a real listener.
+pub trait RunningPanel: Send {
+    fn url(&self) -> String;
+    /// Loopback address shown in the desktop UI. The port stays in the browser
+    /// URL and is never listed as an open port.
+    fn display_address(&self) -> String {
+        "https://127.0.0.1".to_string()
+    }
+    fn wait_until_ready(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 pub struct PanelServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -1468,6 +1717,21 @@ impl PanelServer {
 
     pub fn url(&self) -> String {
         format!("https://{}", self.addr)
+    }
+
+    /// Waits until the loopback listener accepts a TCP connection. The
+    /// listener is bound before this is called, so it normally returns at once.
+    pub fn wait_ready(&self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if TcpStream::connect_timeout(&self.addr, Duration::from_millis(100)).is_ok() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("The panel did not answer at {}.", self.url()));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Keeps the foreground `crafthost-panel` process alive until stopped.
@@ -1497,6 +1761,16 @@ impl PanelServer {
     }
 }
 
+impl RunningPanel for PanelServer {
+    fn url(&self) -> String {
+        PanelServer::url(self)
+    }
+
+    fn wait_until_ready(&self) -> Result<(), String> {
+        self.wait_ready(Duration::from_secs(5))
+    }
+}
+
 impl Drop for PanelServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -1506,11 +1780,14 @@ impl Drop for PanelServer {
     }
 }
 
-/// Starts the HTTPS web panel on `127.0.0.1:<port>`. Only the separate
-/// `crafthost-panel` binary calls this, after the owner starts it explicitly;
-/// the desktop app never calls it on launch or login.
-pub fn start_panel(data_dir: PathBuf, port: u16) -> Result<PanelServer, String> {
-    validate_port(port)?;
+fn start_panel_with_port(
+    data_dir: PathBuf,
+    port: u16,
+    allow_ephemeral: bool,
+) -> Result<PanelServer, String> {
+    if !allow_ephemeral {
+        validate_port(port)?;
+    }
     let addr = loopback_addr(port);
     ensure_loopback(addr.ip())?;
     let data = panel::load_from(&data_dir)?;
@@ -1542,6 +1819,19 @@ pub fn start_panel(data_dir: PathBuf, port: u16) -> Result<PanelServer, String> 
         .map_err(|error| format!("could not read the panel listener address: {error}"))?;
     ensure_loopback(bound.ip())?;
     PanelServer::start_on(listener, tls_config, web, bound)
+}
+
+/// Starts the HTTPS web panel on `127.0.0.1:<port>`. The separate
+/// `crafthost-panel` binary calls this after an explicit owner start.
+pub fn start_panel(data_dir: PathBuf, port: u16) -> Result<PanelServer, String> {
+    start_panel_with_port(data_dir, port, false)
+}
+
+/// Starts the HTTPS web panel on a free loopback port chosen by the OS. The
+/// desktop app uses this so starting the panel never conflicts with another
+/// local service and never needs a fixed port.
+pub fn start_panel_auto(data_dir: PathBuf) -> Result<PanelServer, String> {
+    start_panel_with_port(data_dir, 0, true)
 }
 
 fn accept_loop(

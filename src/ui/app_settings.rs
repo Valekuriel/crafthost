@@ -67,6 +67,8 @@ impl App {
                         ui.add_space(8.0);
                         self.update_card(ui);
                         ui.add_space(8.0);
+                        self.startup_card(ui);
+                        ui.add_space(8.0);
                         self.nodes_card(ui);
                         ui.add_space(8.0);
                         self.accounts_card(ui);
@@ -94,6 +96,72 @@ impl App {
         }
         if open_whats_new {
             self.open_whats_new();
+        }
+    }
+
+    /// Start chooser preference and the remembered mode used when the
+    /// chooser is switched off.
+    fn startup_card(&mut self, ui: &mut egui::Ui) {
+        let mut ask = self.cfg.ask_on_start.0;
+        let mut mode = if self.cfg.start_mode.is_empty() {
+            "desktop".to_string()
+        } else {
+            self.cfg.start_mode.clone()
+        };
+        let mut changed = false;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            card_header(
+                ui,
+                "Startup",
+                "What the desktop app shows when it opens",
+                |_| {},
+            );
+            changed |= ui
+                .checkbox(&mut ask, "Ask what to use at startup")
+                .changed();
+            ui.label(
+                RichText::new(
+                    "When off, Crafthost opens the remembered choice directly. The start screen also has a \"Don't ask again\" checkbox.",
+                )
+                .size(10.5)
+                .color(theme::muted()),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let label = ui.label(
+                    RichText::new("Remembered choice")
+                        .size(10.5)
+                        .color(theme::muted()),
+                );
+                theme::combo_box(
+                    ui,
+                    egui::ComboBox::from_id_salt("start-mode")
+                        .selected_text(crate::ui::hub::start_mode_name(&mode))
+                        .width(190.0),
+                    |ui| {
+                        for (value, text) in [
+                            ("desktop", "Desktop servers"),
+                            ("panel", "Web panel"),
+                            ("cli", "CLI"),
+                        ] {
+                            if ui
+                                .selectable_value(&mut mode, value.to_string(), text)
+                                .clicked()
+                            {
+                                changed = true;
+                            }
+                        }
+                    },
+                )
+                .response
+                .labelled_by(label.id);
+            });
+        });
+        if changed {
+            self.cfg.ask_on_start = crate::model::AskOnStart(ask);
+            self.cfg.start_mode = mode;
+            self.cfg.save();
         }
     }
 

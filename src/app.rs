@@ -1315,6 +1315,16 @@ pub(crate) struct ContentInstallPlan {
     pub record: InstallRecord,
 }
 
+/// Builds a running panel service for the desktop app.
+pub type PanelLauncher =
+    Arc<dyn Fn() -> Result<Box<dyn crate::panel_web::RunningPanel>, String> + Send + Sync>;
+/// Issues a one-time panel auto-login token for one account id.
+pub type PanelTokenIssuer = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+/// Opens a URL in the system browser.
+pub type PanelUrlOpener = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+/// Opens the CLI terminal.
+pub type CliOpener = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
 pub struct App {
     pub ctx: egui::Context,
     pub cfg: AppConfig,
@@ -1336,6 +1346,27 @@ pub struct App {
     /// True while the separate server-list screen is shown. The server view is
     /// shown when a server is opened from the list or the sidebar.
     pub show_server_list: bool,
+    /// Launch chooser shown by the real desktop constructor until the user
+    /// picks a mode or turns the question off.
+    pub start_chooser_open: bool,
+    /// True while the "Don't ask again" checkbox on the start chooser is set.
+    pub start_remember: bool,
+    /// Persistent hub window opened from the top bar.
+    pub hub_open: bool,
+    /// Running local web panel, if the desktop app started it. Dropping it
+    /// stops the loopback listener.
+    pub panel_server: Option<Box<dyn crate::panel_web::RunningPanel>>,
+    /// Builds a running panel service. Production starts the real loopback
+    /// panel; tests replace it with a small fake.
+    pub panel_launcher: PanelLauncher,
+    /// Issues a one-time auto-login token for the given account id.
+    pub panel_token_issuer: PanelTokenIssuer,
+    /// Opens the system browser at a panel URL.
+    pub panel_url_opener: PanelUrlOpener,
+    /// Opens the CLI terminal. Tests replace this so no terminal window opens.
+    pub cli_opener: CliOpener,
+    /// Last panel start or open error, shown in the hub.
+    pub panel_error: Option<String>,
     /// Local accounts and the signed-in account. The session is only a local
     /// user id in the central panel store; no network session exists.
     pub users: UserStore,
@@ -1695,7 +1726,11 @@ impl App {
     /// window paints first.
     pub fn new(ctx: &egui::Context) -> Self {
         let mut app = Self::construct(ctx);
+        app.start_chooser_open = app.cfg.ask_on_start.0;
         app.heartbeat = crate::heartbeat::Heartbeat::start(app.cfg.share_anonymous_usage.0);
+        if !app.cfg.ask_on_start.0 {
+            app.apply_remembered_start_mode();
+        }
         app
     }
 
@@ -1834,6 +1869,32 @@ impl App {
             pending_properties: HashMap::new(),
             tab: Tab::Console,
             show_server_list: true,
+            start_chooser_open: false,
+            start_remember: false,
+            hub_open: false,
+            panel_server: None,
+            panel_launcher: {
+                let dir = data_dir.clone();
+                Arc::new(move || {
+                    let server = crate::panel_web::start_panel_auto(dir.clone())?;
+                    server.wait_ready(Duration::from_secs(5))?;
+                    Ok(Box::new(server) as Box<dyn crate::panel_web::RunningPanel>)
+                })
+            },
+            panel_token_issuer: {
+                let dir = data_dir.clone();
+                Arc::new(move |user_id: &str| {
+                    crate::panel_web::issue_auto_login_token(
+                        &dir,
+                        user_id,
+                        crate::schedule::unix_now(),
+                        crate::panel_web::AUTO_LOGIN_TTL_SECS,
+                    )
+                })
+            },
+            panel_url_opener: Arc::new(|url: &str| crate::join::open_url(url)),
+            cli_opener: Arc::new(crate::cli::open_cli_terminal),
+            panel_error: None,
             users,
             session: owner_id,
             session_locked: false,
@@ -11720,8 +11781,108 @@ impl App {
     /// Opens a terminal with this app folder first on PATH. The shell runs
     /// `crafthost tui`, so the button works even if the global PATH is stale.
     pub fn open_cli_terminal(&mut self) {
-        if let Err(error) = crate::cli::open_cli_terminal() {
+        if let Err(error) = (self.cli_opener)() {
             self.toast(error, true);
+        }
+    }
+
+    /// Runs the remembered start mode when the chooser is switched off. An
+    /// empty value means Desktop servers, which is already the normal view.
+    pub fn apply_remembered_start_mode(&mut self) {
+        match self.cfg.start_mode.as_str() {
+            "panel" => self.open_panel(""),
+            "cli" => self.open_cli_terminal(),
+            _ => {}
+        }
+    }
+
+    /// Applies one start chooser choice: saves the last used mode, optionally
+    /// turns the question off, closes the chooser, and performs the action.
+    pub fn choose_start_mode(&mut self, mode: &str, remember: bool) {
+        let mode = match mode {
+            "panel" => "panel",
+            "cli" => "cli",
+            _ => "desktop",
+        };
+        self.cfg.start_mode = mode.to_string();
+        if remember {
+            self.cfg.ask_on_start = crate::model::AskOnStart(false);
+        }
+        self.cfg.save();
+        self.start_chooser_open = false;
+        match mode {
+            "panel" => self.open_panel(""),
+            "cli" => self.open_cli_terminal(),
+            _ => self.show_server_list = true,
+        }
+    }
+
+    /// Starts the panel service if needed, waits until it answers, then opens
+    /// the system browser. A fresh single-use token signs in the current local
+    /// account automatically; an already running panel is reused.
+    pub fn open_panel(&mut self, next: &str) {
+        self.panel_error = None;
+        if self.panel_server.is_none() {
+            match (self.panel_launcher)() {
+                Ok(server) => {
+                    if let Err(error) = server.wait_until_ready() {
+                        self.panel_error = Some(error.clone());
+                        self.toast(error, true);
+                        return;
+                    }
+                    self.panel_server = Some(server);
+                }
+                Err(error) => {
+                    let message = format!("The web panel could not start: {error}");
+                    self.panel_error = Some(message.clone());
+                    self.toast(message, true);
+                    return;
+                }
+            }
+        }
+        let base = self
+            .panel_server
+            .as_ref()
+            .map(|server| server.url())
+            .unwrap_or_default();
+        let next_path = if next.is_empty() { "/" } else { next };
+        let mut target = format!("{base}{next_path}");
+        // Only the signed-in local account receives an automatic sign-in. A
+        // signed-out desktop app opens the normal panel sign-in instead.
+        let user_id = self.current_user().map(|user| user.id.clone());
+        if let Some(user_id) = user_id {
+            if let Ok(token) = (self.panel_token_issuer)(&user_id) {
+                target = format!(
+                    "{base}/auto-login?token={}&next={}",
+                    url_encode(&token),
+                    url_encode(next_path)
+                );
+            }
+        }
+        if let Err(error) = (self.panel_url_opener)(&target) {
+            self.toast(error, true);
+        }
+    }
+
+    /// Stops the panel service and frees its loopback listener.
+    pub fn stop_panel(&mut self) {
+        if self.panel_server.take().is_some() {
+            self.panel_error = None;
+            self.toast("Web panel stopped.", false);
+        }
+    }
+
+    pub fn panel_running(&self) -> bool {
+        self.panel_server.is_some()
+    }
+
+    /// Opens the panel on its accounts page. If the panel cannot start, the
+    /// built-in desktop Users & access window opens instead.
+    pub fn open_accounts(&mut self) {
+        self.hub_open = false;
+        self.open_panel("/accounts");
+        if self.panel_server.is_none() {
+            self.open_users();
         }
     }
 
@@ -13212,6 +13373,11 @@ impl App {
             return;
         }
 
+        if self.start_chooser_open {
+            self.start_screen(ctx);
+            return;
+        }
+
         // An idle-locked session shows only the lock window. Server data,
         // dialogs and the console stay hidden until the password is entered.
         if self.session_locked {
@@ -13237,7 +13403,24 @@ impl App {
             return;
         }
 
-        crate::ui::title_bar::show(ctx, |ui| self.top_bar(ui));
+        let mut open_hub = false;
+        crate::ui::title_bar::show_with_action(
+            ctx,
+            |ui| {
+                if theme::ghost_button(ui, "Hub")
+                    .on_hover_text(
+                        "Switch between Desktop servers, Web panel, CLI, Settings and Accounts",
+                    )
+                    .clicked()
+                {
+                    open_hub = true;
+                }
+            },
+            |ui| self.top_bar(ui),
+        );
+        if open_hub {
+            self.hub_open = true;
+        }
 
         // A failed action must stay readable after the five-second toast is
         // gone. This banner wraps the whole message (the toast is truncated)
@@ -13683,6 +13866,19 @@ fn next_world_to_send(commands: &[WorldCommand], now: f64) -> Option<usize> {
         .iter()
         .position(|command| command.state == WorldCommandState::Queued)?;
     (now >= commands[index].send_at).then_some(index)
+}
+
+/// Percent-encodes one query value for the local panel auto-login URL.
+fn url_encode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn shorten(text: &str, max: usize) -> String {

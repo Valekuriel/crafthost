@@ -39,6 +39,8 @@
       <div class="topbar-right">
         <span id="who" class="muted small"></span>
         <div class="topbar-actions">
+          <button id="accounts-button" class="btn" type="button" hidden>Accounts</button>
+          <button id="account-button" class="btn" type="button">Your account</button>
           <button id="feedback-button" class="btn" type="button">Feedback</button>
           <button id="logout-button" class="btn" type="button">Sign out</button>
         </div>
@@ -50,6 +52,8 @@
       <button class="mobile-nav-button" data-view="servers" type="button">Server</button>
       <button class="mobile-nav-button" data-view="nodes" type="button">Nodes</button>
       <button class="mobile-nav-button" data-view="create" type="button">Create</button>
+      <button id="mobile-accounts" class="mobile-nav-button" data-view="accounts" type="button" hidden>Accounts</button>
+      <button id="mobile-account" class="mobile-nav-button" data-view="account" type="button">Account</button>
       <button id="mobile-feedback" class="mobile-nav-button mobile-nav-action" type="button">Feedback</button>
     </nav>
 
@@ -139,6 +143,67 @@
           <label for="mobile-server-select">Server</label>
           <select id="mobile-server-select"></select>
         </div>
+
+        <section id="accounts-view" class="panel account-panel" hidden>
+          <div class="account-head">
+            <div>
+              <p class="eyebrow">LOCAL ACCOUNTS</p>
+              <h2>Accounts</h2>
+              <p class="muted small">These accounts can sign in to this Crafthost install. Only owners and admins see this list.</p>
+            </div>
+            <button id="accounts-refresh" class="btn small" type="button">Refresh</button>
+          </div>
+          <div id="accounts-role-help" class="role-help"></div>
+          <div class="account-table-wrap">
+            <table class="dense accounts-table">
+              <thead>
+                <tr><th>User</th><th>Role</th><th>Created</th><th>Last seen</th><th>Status</th><th>Password</th></tr>
+              </thead>
+              <tbody id="account-rows"></tbody>
+            </table>
+          </div>
+          <p id="accounts-empty" class="muted small" hidden>No accounts were found.</p>
+          <p id="accounts-notice" class="notice" role="status" hidden></p>
+        </section>
+
+        <section id="account-view" class="panel account-panel" hidden>
+          <div class="account-head">
+            <div>
+              <p class="eyebrow">SIGNED IN</p>
+              <h2>Your account</h2>
+              <p id="account-summary" class="muted small"></p>
+            </div>
+            <a class="btn small" href="/">Back to servers</a>
+          </div>
+          <div id="account-role-help" class="role-help"></div>
+          <div class="account-grid">
+            <form id="account-name-form" class="account-form">
+              <h3>Display name</h3>
+              <p class="muted small">This name is shown in the app and when you sign in.</p>
+              <label for="account-username">Display name</label>
+              <input id="account-username" type="text" maxlength="32" autocomplete="username" required>
+              <p class="muted small">3 to 32 characters. Letters, numbers, dots, dashes and underscores.</p>
+              <button id="account-name-submit" class="btn small primary" type="submit">Save name</button>
+              <p id="account-name-error" class="error" role="alert" hidden></p>
+              <p id="account-name-success" class="notice" role="status" hidden></p>
+            </form>
+            <form id="account-password-form" class="account-form">
+              <h3>Password</h3>
+              <p class="muted small">Change the password you use in the web panel and desktop app.</p>
+              <label for="account-current-password">Current password</label>
+              <input id="account-current-password" type="password" maxlength="256" autocomplete="current-password">
+              <p id="account-current-hint" class="muted small"></p>
+              <label for="account-new-password">New password</label>
+              <input id="account-new-password" type="password" maxlength="256" autocomplete="new-password" required>
+              <label for="account-confirm-password">Repeat new password</label>
+              <input id="account-confirm-password" type="password" maxlength="256" autocomplete="new-password" required>
+              <p id="account-password-hint" class="muted small">Use at least 8 characters. Longer is stronger.</p>
+              <button id="account-password-submit" class="btn small primary" type="submit">Change password</button>
+              <p id="account-password-error" class="error" role="alert" hidden></p>
+              <p id="account-password-success" class="notice" role="status" hidden></p>
+            </form>
+          </div>
+        </section>
 
         <section id="no-server" class="empty muted">Select a server to open its console, files and backups.</section>
         <section id="server-view" hidden>

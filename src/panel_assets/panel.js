@@ -18,6 +18,9 @@
     mobileView: 'dashboard',
     nodesLoaded: false,
     feedbackSending: false,
+    accounts: [],
+    account: null,
+    roles: {},
   };
 
   const $ = (id) => document.getElementById(id);
@@ -130,16 +133,29 @@
     closeFeedback(true, false);
     state.csrf = '';
     state.user = null;
+    state.accounts = [];
+    state.account = null;
     $('app-view').hidden = true;
     $('login-view').hidden = false;
     $('login-password').value = '';
+  }
+
+  function canSeeAccounts() {
+    return !!state.user && ['Owner', 'Admin'].includes(state.user.role);
   }
 
   function showApp() {
     $('login-view').hidden = true;
     $('app-view').hidden = false;
     $('who').textContent = `${state.user.username} · ${state.user.role}`;
-    setMobileView('dashboard');
+    const allowed = canSeeAccounts();
+    $('accounts-button').hidden = !allowed;
+    $('mobile-accounts').hidden = !allowed;
+    const path = window.location.pathname;
+    let view = 'dashboard';
+    if (path === '/accounts' && allowed) view = 'accounts';
+    else if (path === '/account') view = 'account';
+    setMobileView(view);
   }
 
   async function checkSession() {
@@ -321,7 +337,8 @@
 
   // Mobile navigation and Dashboard
   function setMobileView(view) {
-    if (!['dashboard', 'servers', 'nodes', 'create'].includes(view)) view = 'dashboard';
+    if (view === 'accounts' && !canSeeAccounts()) view = 'dashboard';
+    if (!['dashboard', 'servers', 'nodes', 'create', 'accounts', 'account'].includes(view)) view = 'dashboard';
     state.mobileView = view;
     const app = $('app-view');
     app.dataset.mobileView = view;
@@ -333,10 +350,14 @@
     }
     $('mobile-dashboard').hidden = view !== 'dashboard';
     $('mobile-server-bar').hidden = view !== 'servers' || state.servers.length === 0;
+    $('accounts-view').hidden = view !== 'accounts';
+    $('account-view').hidden = view !== 'account';
     if (view === 'dashboard') renderMobileDashboard();
     if (view === 'servers') populateMobileServerSelect();
     if (view === 'create') $('create-server-box').open = true;
     if ((view === 'nodes' || view === 'create') && !state.nodesLoaded) loadNodes();
+    if (view === 'accounts') loadAccounts();
+    if (view === 'account') loadAccount();
   }
 
   function serverStatusLine(server) {
@@ -1109,6 +1130,175 @@
     } finally {
       state.feedbackSending = false;
       setFeedbackBusy(false);
+    }
+  });
+
+  // Accounts and own account
+  function renderRoleHelp(container, roles) {
+    if (!container) return;
+    container.replaceChildren();
+    for (const role of ['Owner', 'Admin', 'User']) {
+      const item = el('span');
+      item.append(el('strong', '', role));
+      item.append(document.createTextNode(`: ${(roles && roles[role]) || ''}`));
+      container.append(item);
+    }
+  }
+
+  async function loadAccounts() {
+    try {
+      const data = await api('/api/accounts');
+      state.accounts = data.accounts || [];
+      state.roles = data.roles || {};
+    } catch (error) {
+      if (error.status === 401) return;
+      if (error.status === 403) {
+        showNotice(error.message, true);
+        setMobileView('dashboard');
+        return;
+      }
+      showNotice(error.message, true);
+      return;
+    }
+    renderAccounts();
+  }
+
+  function renderAccounts() {
+    renderRoleHelp($('accounts-role-help'), state.roles);
+    const rows = $('account-rows');
+    rows.replaceChildren();
+    for (const account of state.accounts) {
+      const row = el('tr');
+      const userCell = el('td', '', account.username);
+      userCell.dataset.label = 'User';
+      row.append(userCell);
+      const roleCell = el('td', '', account.role);
+      roleCell.dataset.label = 'Role';
+      roleCell.title = (state.roles && state.roles[account.role]) || '';
+      row.append(roleCell);
+      const createdCell = el('td', '', formatTime(account.created_at));
+      createdCell.dataset.label = 'Created';
+      row.append(createdCell);
+      const seenCell = el('td', '', account.last_seen_at ? formatTime(account.last_seen_at) : 'Never');
+      seenCell.dataset.label = 'Last seen';
+      row.append(seenCell);
+      const statusCell = el('td');
+      statusCell.dataset.label = 'Status';
+      statusCell.append(el('span', `badge ${account.enabled ? 'running' : 'error'}`, account.enabled ? 'Enabled' : 'Disabled'));
+      row.append(statusCell);
+      const passwordCell = el('td', '', account.password_set ? 'Set' : 'Not set');
+      passwordCell.dataset.label = 'Password';
+      row.append(passwordCell);
+      rows.append(row);
+    }
+    $('accounts-empty').hidden = state.accounts.length > 0;
+  }
+
+  async function loadAccount() {
+    try {
+      const data = await api('/api/account');
+      state.account = data.account;
+      state.roles = data.roles || state.roles;
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+      return;
+    }
+    renderAccount();
+  }
+
+  function renderAccount() {
+    const account = state.account;
+    if (!account) return;
+    $('account-username').value = account.username;
+    $('account-summary').textContent = `${account.username} · ${account.role} · created ${formatTime(account.created_at)} · last seen ${account.last_seen_at ? formatTime(account.last_seen_at) : 'never'}`;
+    renderRoleHelp($('account-role-help'), state.roles);
+    $('account-current-hint').textContent = account.password_set
+      ? 'Enter your current password to change it.'
+      : 'No password is set yet. Leave this empty and choose a new password.';
+  }
+
+  function showAccountMessage(prefix, message, isError) {
+    const error = $(`account-${prefix}-error`);
+    const success = $(`account-${prefix}-success`);
+    if (error) {
+      error.textContent = isError ? message : '';
+      error.hidden = !isError || !message;
+    }
+    if (success) {
+      success.textContent = isError ? '' : message;
+      success.hidden = isError || !message;
+    }
+  }
+
+  function updatePasswordHint() {
+    const value = $('account-new-password').value;
+    const hint = $('account-password-hint');
+    if (value.length < 8) {
+      hint.textContent = 'Use at least 8 characters. Longer is stronger.';
+    } else if (value.length < 12) {
+      hint.textContent = 'Good. 12 or more characters is stronger.';
+    } else {
+      hint.textContent = 'Strong. 12 or more characters.';
+    }
+  }
+
+  $('accounts-button').addEventListener('click', () => setMobileView('accounts'));
+  $('account-button').addEventListener('click', () => setMobileView('account'));
+  $('accounts-refresh').addEventListener('click', loadAccounts);
+  $('account-new-password').addEventListener('input', updatePasswordHint);
+  $('account-name-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    showAccountMessage('name', '', false);
+    const button = $('account-name-submit');
+    button.disabled = true;
+    try {
+      const data = await api('/api/account', {
+        method: 'POST',
+        body: { username: $('account-username').value.trim() },
+      });
+      state.account = data.account;
+      if (state.user) state.user.username = data.account.username;
+      $('who').textContent = `${state.user.username} · ${state.user.role}`;
+      renderAccount();
+      showAccountMessage('name', 'Display name saved.', false);
+    } catch (error) {
+      if (error.status !== 401) showAccountMessage('name', error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  $('account-password-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    showAccountMessage('password', '', false);
+    const current = $('account-current-password').value;
+    const next = $('account-new-password').value;
+    const confirm = $('account-confirm-password').value;
+    if (next.length < 8) {
+      showAccountMessage('password', 'The password needs at least 8 characters.', true);
+      return;
+    }
+    if (next !== confirm) {
+      showAccountMessage('password', 'The two passwords do not match.', true);
+      return;
+    }
+    const button = $('account-password-submit');
+    button.disabled = true;
+    try {
+      const data = await api('/api/account', {
+        method: 'POST',
+        body: { current_password: current, new_password: next },
+      });
+      state.account = data.account;
+      $('account-current-password').value = '';
+      $('account-new-password').value = '';
+      $('account-confirm-password').value = '';
+      updatePasswordHint();
+      renderAccount();
+      showAccountMessage('password', 'Password changed. Use it next time you sign in.', false);
+    } catch (error) {
+      if (error.status !== 401) showAccountMessage('password', error.message, true);
+    } finally {
+      button.disabled = false;
     }
   });
 

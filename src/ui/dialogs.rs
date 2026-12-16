@@ -73,6 +73,7 @@ impl App {
         self.import_menu_dialog(ctx);
         self.world_pick_dialog(ctx);
         self.java_runtimes_dialog(ctx);
+        self.hub_dialog(ctx);
     }
 
     /// The top-bar "N runtimes" panel. It shows only runtime folders that

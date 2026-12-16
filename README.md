@@ -304,6 +304,38 @@ neither request is sent. An older site worker ignores `stopped` and counts the
 install normally; a worker that handles `stopped: true` can remove that
 install's row at once so the live counter drops within seconds.
 
+Desktop start chooser and hub
+------------------------------
+
+On launch, the desktop app asks which view to use on a flat dark grey/amber
+screen: **Desktop servers** (the normal server manager), **Web panel** (opens
+the local panel in the browser) or **CLI** (opens a terminal with the console
+interface). The last used mode is marked, and *Don't ask again* remembers the
+choice. Crafthost settings → **Startup** can turn the question on or off at any
+time and change the remembered choice.
+
+The top-bar **Hub** button is always available, even with no server running.
+It switches between Desktop servers, Web panel, CLI, Settings and Accounts, and
+shows the panel status with **Open again** and **Stop panel**.
+
+Choosing **Web panel** starts the panel service when it is not running, on a
+free loopback address (`127.0.0.1`) chosen by the operating system, waits until
+it answers and opens the browser. The signed-in local account is signed in
+automatically with a short-lived single-use token (60 seconds, stored only as a
+SHA-256 hash, recorded in the audit log); a signed-out desktop app opens the
+normal panel sign-in. Normal sessions, CSRF checks, rate limits and audit
+entries stay in place. The desktop UI shows the loopback address without
+listing open ports.
+
+In the web panel, owners and admins have an **Accounts** view with each local
+account's role, creation time, last seen time, enabled state and whether a
+password is set, plus a short explanation of what each role can do. Every
+signed-in user has **Your account** to see their own account, change their
+display name and change their password (with current password, strength hint,
+clear errors and a success message). The desktop **Accounts** hub entry opens
+the panel's `/accounts` page and starts the panel if needed; if the panel
+cannot start, the built-in Users & access window opens instead.
+
 Pro mode
 --------
 
