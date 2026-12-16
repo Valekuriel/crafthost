@@ -295,14 +295,17 @@ URL-encoded form request to the site. The browser never calls the public site,
 and no feedback is written to the panel store, audit log or browser storage.
 
 While the desktop app is open, it sends one anonymous heartbeat at startup and
-then once a minute (the random install ID, app version and `windows` or
-`linux`). On a clean exit it also sends one best-effort heartbeat with
-`"stopped": true` to the same `/api/instances/heartbeat` endpoint. The goodbye
-runs on a detached thread with a short timeout: a failed or slow site never
-blocks or delays exit and shows no error. When sharing anonymous usage is off,
-neither request is sent. An older site worker ignores `stopped` and counts the
-install normally; a worker that handles `stopped: true` can remove that
-install's row at once so the live counter drops within seconds.
+then once a minute (the random install ID, app version, `windows` or `linux`,
+and how many Minecraft servers are in the Running state, clamped to 0-50). The
+website adds up the running counts from heartbeats seen in the last two
+minutes, so an open app with no running server adds zero. No server names,
+folders, ports or player data are sent. On a clean exit it also sends one
+best-effort heartbeat with `"stopped": true` to the same
+`/api/instances/heartbeat` endpoint. The goodbye runs on a detached thread with
+a short timeout: a failed or slow site never blocks or delays exit and shows no
+error. When sharing anonymous usage is off, neither request is sent. A worker
+that handles `stopped: true` deletes that install's row at once so the live
+counter drops within seconds.
 
 Desktop start chooser and hub
 ------------------------------

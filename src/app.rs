@@ -11965,6 +11965,15 @@ impl App {
         for runtime in self.runtimes.values_mut() {
             runtime.refresh();
         }
+        // The heartbeat reports only how many configured servers are in the
+        // Running state. Starting, stopping and stopped servers are not counted.
+        let running_servers = self
+            .cfg
+            .servers
+            .iter()
+            .filter(|cfg| self.status_of(&cfg.id) == Status::Running)
+            .count();
+        self.heartbeat.set_running_servers(running_servers);
         // A backup pause must never outlive its job. The completion normally
         // resumes saving; this covers a lost completion or a very slow archive.
         let stale_saves: Vec<String> = self

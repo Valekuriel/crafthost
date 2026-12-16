@@ -334,7 +334,7 @@ impl App {
         }
     }
 
-    /// Anonymous instance count. The note names every field the request
+    /// Anonymous running-server count. The note names every field the request
     /// carries, so the switch is not a mystery. Off means no worker request at
     /// all, not a request with an empty body.
     fn anonymous_usage_card(&mut self, ui: &mut egui::Ui) {
@@ -345,15 +345,15 @@ impl App {
             card_header(
                 ui,
                 "Anonymous usage",
-                "Live instance count on the website",
+                "Live running server count on the website",
                 |_| {},
             );
             changed = ui
-                .checkbox(&mut enabled, "Share anonymous usage (instance count)")
+                .checkbox(&mut enabled, "Share anonymous usage (running server count)")
                 .changed();
             help_text(
                 ui,
-                "On: Crafthost shares only a random install ID, its version and its operating system with the Crafthost website so it can count live instances. No server names, folders, player names or other machine details are sent. Off: no request is sent.",
+                "On: Crafthost shares only a random install ID, its version, its operating system and how many Minecraft servers are running. No server names, folders, ports, player names or other machine details are sent. Off: no request is sent.",
             );
         });
         if changed {

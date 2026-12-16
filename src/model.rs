@@ -327,8 +327,9 @@ pub struct AppConfig {
     /// never shipped. It is stored only in this local config file and is sent
     /// only to the CurseForge API.
     pub curseforge_api_key: String,
-    /// Share a random install ID, the version and the OS for the live instance
-    /// count. On by default; no server names, folders or player data are sent.
+    /// Share a random install ID, the version, the OS and the number of
+    /// running Minecraft servers for the live count. On by default; no server
+    /// names, folders, ports or player data are sent.
     pub share_anonymous_usage: AnonymousUsage,
     /// Ask on launch which Crafthost view to use. On by default.
     pub ask_on_start: AskOnStart,

@@ -1,10 +1,10 @@
-//! Anonymous instance heartbeat.
+//! Anonymous running-server heartbeat.
 //!
-//! Once every interval the app sends a random install ID, its version and the
-//! operating system to the Crafthost site. That is the whole body. No server
-//! names, folders, player data, user name, hardware ID or machine fingerprint
-//! is read, stored or sent. The site uses the count for the live instance
-//! number.
+//! Once every interval the app sends a random install ID, its version, the
+//! operating system and how many Minecraft servers are in the Running state to
+//! the Crafthost site. That is the whole body. No server names, folders, ports,
+//! player data, user name, hardware ID or machine fingerprint is read, stored
+//! or sent. The site adds up the running counts for its live number.
 //!
 //! One worker thread owns the schedule and the HTTP call, so a slow or dead
 //! network never touches the UI. Every failure is dropped: no dialog, no log,
@@ -15,7 +15,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,8 @@ const FIRST_DELAY: Duration = Duration::from_secs(3);
 const INTERVAL: Duration = Duration::from_secs(60);
 const TICK: Duration = Duration::from_millis(200);
 const GOODBYE_TIMEOUT: Duration = Duration::from_secs(2);
+/// The site clamps the count to this range too. A count above it is capped.
+const MAX_RUNNING_SERVERS: u32 = 50;
 
 /// Owns the on/off flag shared with the worker. `idle` is used by the CLI, the
 /// terminal UI and headless tests; only the desktop constructor starts a
@@ -43,6 +45,7 @@ const GOODBYE_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct Heartbeat {
     enabled: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
+    running_servers: Arc<AtomicU32>,
     endpoint: String,
     data_dir: PathBuf,
     goodbye_started: Arc<AtomicBool>,
@@ -55,6 +58,7 @@ impl Heartbeat {
         Self {
             enabled: Arc::new(AtomicBool::new(false)),
             running: Arc::new(AtomicBool::new(false)),
+            running_servers: Arc::new(AtomicU32::new(0)),
             endpoint: String::new(),
             data_dir: PathBuf::new(),
             goodbye_started: Arc::new(AtomicBool::new(true)),
@@ -78,8 +82,10 @@ impl Heartbeat {
     fn start_with(manifest_url: &str, data_dir: &Path, enabled: bool, first: Duration) -> Self {
         let enabled = Arc::new(AtomicBool::new(enabled));
         let running = Arc::new(AtomicBool::new(true));
+        let running_servers = Arc::new(AtomicU32::new(0));
         let worker_enabled = enabled.clone();
         let worker_running = running.clone();
+        let worker_running_servers = running_servers.clone();
         let endpoint = endpoint_for(manifest_url);
         let dir = data_dir.to_path_buf();
         let worker_endpoint = endpoint.clone();
@@ -93,11 +99,13 @@ impl Heartbeat {
                     first,
                     &worker_enabled,
                     &worker_running,
+                    &worker_running_servers,
                 )
             });
         Self {
             enabled,
             running,
+            running_servers,
             endpoint,
             data_dir: dir,
             goodbye_started: Arc::new(AtomicBool::new(false)),
@@ -108,6 +116,18 @@ impl Heartbeat {
     /// makes no request at all.
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Sets how many Minecraft servers are in the Running state. The next
+    /// heartbeat reports this number, clamped to 0..=50.
+    pub fn set_running_servers(&self, count: usize) {
+        self.running_servers
+            .store(clamp_running(count), Ordering::SeqCst);
+    }
+
+    /// The count the next heartbeat will report.
+    pub fn running_servers(&self) -> u32 {
+        self.running_servers.load(Ordering::SeqCst)
     }
 
     /// Sends one stopped heartbeat on a detached thread. This never waits for
@@ -148,13 +168,11 @@ fn run(
     first: Duration,
     enabled: &AtomicBool,
     running: &AtomicBool,
+    running_servers: &AtomicU32,
 ) {
     // The ID is created on first start even when sharing is off. It stays local
     // until a heartbeat is allowed.
     let id = install_id_in(data_dir).ok();
-    let body = id
-        .as_deref()
-        .map(|id| body_json(id, version::VERSION, os_name()));
     run_loop(
         enabled,
         running,
@@ -162,8 +180,14 @@ fn run(
         Instant::now,
         || std::thread::sleep(TICK),
         || {
-            if let Some(body) = &body {
-                post(endpoint, body, HTTP_TIMEOUT);
+            if let Some(id) = &id {
+                let body = body_json(
+                    id,
+                    version::VERSION,
+                    os_name(),
+                    running_servers.load(Ordering::SeqCst),
+                );
+                post(endpoint, &body, HTTP_TIMEOUT);
             }
         },
     );
@@ -232,12 +256,23 @@ struct Body<'a> {
     id: &'a str,
     version: &'a str,
     os: &'a str,
+    running: u32,
 }
 
-/// Exactly three fields, in this order. Kept as a struct so no accidental
+/// Exactly four fields, in this order. Kept as a struct so no accidental
 /// field can be added by hand to a format string.
-fn body_json(id: &str, version: &str, os: &str) -> String {
-    serde_json::to_string(&Body { id, version, os }).unwrap_or_default()
+fn body_json(id: &str, version: &str, os: &str, running: u32) -> String {
+    serde_json::to_string(&Body {
+        id,
+        version,
+        os,
+        running: running.min(MAX_RUNNING_SERVERS),
+    })
+    .unwrap_or_default()
+}
+
+fn clamp_running(count: usize) -> u32 {
+    count.min(MAX_RUNNING_SERVERS as usize) as u32
 }
 
 #[derive(Serialize)]
@@ -405,23 +440,44 @@ mod tests {
     }
 
     #[test]
-    fn the_body_has_exactly_the_three_documented_fields() {
-        let text = body_json("7f1c2a44-0000-4000-8000-000000000000", "0.3.5", "windows");
+    fn the_body_has_exactly_the_four_documented_fields() {
+        let text = body_json(
+            "7f1c2a44-0000-4000-8000-000000000000",
+            "0.3.5",
+            "windows",
+            2,
+        );
         assert_eq!(
             text,
-            r#"{"id":"7f1c2a44-0000-4000-8000-000000000000","version":"0.3.5","os":"windows"}"#
+            r#"{"id":"7f1c2a44-0000-4000-8000-000000000000","version":"0.3.5","os":"windows","running":2}"#
         );
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         let object = value.as_object().unwrap();
-        assert_eq!(object.len(), 3);
+        assert_eq!(object.len(), 4);
         assert_eq!(object["version"], "0.3.5");
         assert_eq!(object["os"], "windows");
         assert_eq!(object["id"], "7f1c2a44-0000-4000-8000-000000000000");
+        assert_eq!(object["running"], 2);
         if cfg!(windows) {
             assert_eq!(os_name(), "windows");
         } else if cfg!(target_os = "linux") {
             assert_eq!(os_name(), "linux");
         }
+    }
+
+    #[test]
+    fn the_running_count_is_zero_when_no_server_runs_and_clamped_to_fifty() {
+        let zero = body_json("id", "0.3.9", "windows", 0);
+        assert!(zero.ends_with(r#","running":0}"#), "{zero}");
+        let high = body_json("id", "0.3.9", "windows", 999);
+        assert!(high.ends_with(r#","running":50}"#), "{high}");
+
+        let worker = Heartbeat::idle();
+        assert_eq!(worker.running_servers(), 0);
+        worker.set_running_servers(2);
+        assert_eq!(worker.running_servers(), 2);
+        worker.set_running_servers(999);
+        assert_eq!(worker.running_servers(), 50);
     }
 
     #[test]
@@ -525,7 +581,7 @@ mod tests {
         });
         post(
             &format!("http://127.0.0.1:{port}/api/instances/heartbeat"),
-            &body_json("id", "0.3.5", "windows"),
+            &body_json("id", "0.3.5", "windows", 0),
             Duration::from_secs(2),
         );
         let request = server.join().unwrap();
@@ -553,7 +609,7 @@ mod tests {
         });
         post(
             &format!("http://127.0.0.1:{port}/api/instances/heartbeat"),
-            &body_json("id", "0.3.5", "windows"),
+            &body_json("id", "0.3.5", "windows", 0),
             Duration::from_millis(100),
         );
         server.join().unwrap();
@@ -626,6 +682,8 @@ mod tests {
             serde_json::from_str(body.trim()).expect("the heartbeat body is JSON");
         assert_eq!(value["os"], os_name(), "the platform must be named");
         assert_eq!(value["version"], version::VERSION);
+        assert_eq!(value["running"], 0, "no server is running in this test");
+        assert_eq!(value.as_object().unwrap().len(), 4);
         let id = value["id"].as_str().expect("an install id");
         assert!(is_uuid_v4(id), "{id}");
         assert_eq!(
@@ -639,13 +697,55 @@ mod tests {
     }
 
     #[test]
+    fn the_started_worker_reports_the_current_running_server_count() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(pair) => break pair,
+                    Err(error) if Instant::now() < deadline => {
+                        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(error) => panic!("no heartbeat arrived: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let request = read_request(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            request
+        });
+        let dir = temp_dir("running-count");
+        let worker = Heartbeat::start_with(
+            &format!("http://127.0.0.1:{port}/updates.json"),
+            &dir,
+            true,
+            Duration::from_millis(80),
+        );
+        worker.set_running_servers(2);
+        let request = server.join().unwrap();
+        drop(worker);
+        let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+        let value: serde_json::Value =
+            serde_json::from_str(body.trim()).expect("the heartbeat body is JSON");
+        assert_eq!(value["running"], 2);
+        assert_eq!(value.as_object().unwrap().len(), 4);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_closed_port_is_swallowed() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         post(
             &format!("http://127.0.0.1:{port}/api/instances/heartbeat"),
-            &body_json("id", "0.3.5", "windows"),
+            &body_json("id", "0.3.5", "windows", 0),
             Duration::from_millis(200),
         );
     }

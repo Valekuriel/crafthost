@@ -19672,7 +19672,7 @@ fn crafthost_settings_is_available_without_creating_a_server() {
     // The anonymous-usage switch is on by default and saves the off state.
     assert!(harness.state().cfg.share_anonymous_usage.0);
     harness
-        .get_by_label("Share anonymous usage (instance count)")
+        .get_by_label("Share anonymous usage (running server count)")
         .click();
     harness.run_steps(2);
     assert!(!harness.state().cfg.share_anonymous_usage.0);
@@ -24341,7 +24341,7 @@ fn settings_screens_explain_options_with_short_help_lines() {
         "Not checked yet. Crafthost checks once on startup when online.",
         "Open Users & access creates local accounts, sets roles and shares servers. Open audit log lists sign-ins, settings changes and server actions.",
         "Sign out closes this local session and asks for a password to open the app again.",
-        "On: Crafthost shares only a random install ID, its version and its operating system with the Crafthost website so it can count live instances. No server names, folders, player names or other machine details are sent. Off: no request is sent.",
+        "On: Crafthost shares only a random install ID, its version, its operating system and how many Minecraft servers are running. No server names, folders, ports, player names or other machine details are sent. Off: no request is sent.",
         "Fix PATH adds the Crafthost folder to your user PATH on Windows. Check again tests the command in a fresh shell.",
         "Get a free key opens the CurseForge console in your browser. Remove saved key deletes the stored key from this computer.",
         "Path to the launcher's .exe. Leave empty to use Crafthost's own downloaded test client.",
@@ -24469,4 +24469,57 @@ fn settings_screens_explain_options_with_short_help_lines() {
         );
     }
     }
+}
+
+#[test]
+fn heartbeat_reports_only_servers_in_the_running_state() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+    let alpha = server_dir("heartbeat-alpha");
+    let beta = server_dir("heartbeat-beta");
+    let gamma = server_dir("heartbeat-gamma");
+    let mut app = make_app(
+        &ctx,
+        vec![
+            server_config("alpha", "Alpha", &alpha),
+            server_config("beta", "Beta", &beta),
+            server_config("gamma", "Gamma", &gamma),
+        ],
+    );
+    let set_status = |app: &mut App, id: &str, status: Status| {
+        let runtime = app.runtime(id);
+        runtime.shared.lock().status = status;
+        runtime.cache.status = status;
+    };
+
+    set_status(&mut app, "alpha", Status::Running);
+    set_status(&mut app, "beta", Status::Starting);
+    set_status(&mut app, "gamma", Status::Stopped);
+    app.tick(&ctx);
+    assert_eq!(
+        app.heartbeat.running_servers(),
+        1,
+        "only the Running server counts; Starting and Stopped do not"
+    );
+
+    set_status(&mut app, "beta", Status::Running);
+    app.tick(&ctx);
+    assert_eq!(app.heartbeat.running_servers(), 2);
+
+    set_status(&mut app, "alpha", Status::Stopping);
+    app.tick(&ctx);
+    assert_eq!(
+        app.heartbeat.running_servers(),
+        1,
+        "a stopping server is no longer Running"
+    );
+
+    set_status(&mut app, "beta", Status::Stopped);
+    app.tick(&ctx);
+    assert_eq!(
+        app.heartbeat.running_servers(),
+        0,
+        "an open app with no running server reports zero"
+    );
 }
