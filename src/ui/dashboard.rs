@@ -126,8 +126,68 @@ impl App {
                 .color(theme::muted()),
             );
         });
+        self.partner_promo(ui);
         ui.ctx()
             .request_repaint_after(crate::dashboard::SAMPLE_INTERVAL);
+    }
+
+    /// A compact, clearly marked partner ad. It sits below the server table,
+    /// never blocks the Dashboard, and only opens its link when clicked.
+    fn partner_promo(&mut self, ui: &mut egui::Ui) {
+        let Some(promo) = crate::partners::active_promo() else {
+            return;
+        };
+        ui.add_space(8.0);
+        let mut open_link = false;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                theme::chip(ui, promo.ad_label, theme::accent());
+                ui.label(
+                    RichText::new(promo.sponsor)
+                        .size(13.0)
+                        .strong()
+                        .color(theme::text_strong()),
+                );
+                ui.label(
+                    RichText::new(promo.headline)
+                        .size(12.0)
+                        .color(theme::text()),
+                );
+            });
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(promo.price)
+                        .size(12.0)
+                        .strong()
+                        .color(theme::accent()),
+                );
+                for fact in promo.facts {
+                    ui.label(
+                        RichText::new(format!("· {fact}"))
+                            .size(10.5)
+                            .color(theme::muted()),
+                    );
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if theme::primary_button(ui, promo.cta).clicked() {
+                    open_link = true;
+                }
+                ui.label(
+                    RichText::new(promo.disclosure)
+                        .size(10.0)
+                        .color(theme::muted()),
+                );
+            });
+        });
+        if open_link {
+            if let Err(error) = crate::partners::open_link(promo) {
+                self.toast(error, true);
+            }
+        }
     }
 }
 

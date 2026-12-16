@@ -21265,6 +21265,20 @@ fn the_dashboard_shows_current_values_peaks_and_a_stopped_server() {
         harness.query_by_label("1024 MB (1.00 GB)").is_some(),
         "a stopped server keeps a real folder size"
     );
+    if let Some(promo) = crafthost::partners::active_promo() {
+        for label in [
+            promo.ad_label,
+            promo.sponsor,
+            promo.price,
+            promo.cta,
+            promo.disclosure,
+        ] {
+            assert!(
+                harness.query_by_label(label).is_some(),
+                "the Dashboard partner ad must show {label:?}"
+            );
+        }
+    }
     let image = snapshot_only(&mut harness, "42-dashboard");
     assert_eq!(image.width(), WIDTH as u32);
 }
