@@ -432,6 +432,58 @@ fn static_bundle_serves_html_css_and_js_with_security_headers() {
 }
 
 #[test]
+fn static_bundle_has_phone_navigation_and_no_overflow_rules() {
+    let fx = fixture("mobile-assets");
+    let html = fx.web.handle(&HttpRequest::new("GET", "/")).body_text();
+    assert!(html.contains("name=\"viewport\" content=\"width=device-width, initial-scale=1\""));
+    for marker in [
+        "id=\"mobile-nav\"",
+        "data-view=\"dashboard\"",
+        "data-view=\"servers\"",
+        "data-view=\"nodes\"",
+        "data-view=\"create\"",
+        "id=\"mobile-dashboard\"",
+        "id=\"mobile-server-select\"",
+        "id=\"dashboard-cards\"",
+    ] {
+        assert!(html.contains(marker), "HTML missing {marker}");
+    }
+    let css = fx
+        .web
+        .handle(&HttpRequest::new("GET", "/assets/panel.css"))
+        .body_text();
+    for marker in [
+        "@media (max-width: 820px)",
+        "grid-template-columns: minmax(260px, 34%) 1fr",
+        "grid-auto-columns: minmax(0, 1fr)",
+        "min-height: 44px",
+        "#app-view[data-mobile-view=\"dashboard\"] .sidebar",
+        "overflow-x: hidden",
+        "overflow-wrap: anywhere",
+        "word-break: break-word",
+        "content: attr(data-label)",
+        "font-size: 16px",
+    ] {
+        assert!(css.contains(marker), "CSS missing {marker}");
+    }
+    let js = fx
+        .web
+        .handle(&HttpRequest::new("GET", "/assets/panel.js"))
+        .body_text();
+    for marker in [
+        "setMobileView",
+        "renderMobileDashboard",
+        "mobile-nav-button",
+        "mobile-server-select",
+        "dataset.mobileView",
+        "dataset.label = 'Name'",
+        "row-actions",
+    ] {
+        assert!(js.contains(marker), "JS missing {marker}");
+    }
+}
+
+#[test]
 fn owner_sign_in_creates_a_hashed_web_session_separate_from_desktop_and_cli() {
     let fx = fixture("login");
     let session = login_at(&fx.web, "owner", 1_000);

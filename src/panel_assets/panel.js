@@ -15,6 +15,8 @@
     filesPath: '',
     editor: null,
     noticeTimer: null,
+    mobileView: 'dashboard',
+    nodesLoaded: false,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -105,12 +107,15 @@
   }
 
   function showNotice(message, isError = false) {
-    const notice = $('notice');
-    notice.textContent = message;
-    notice.className = isError ? 'notice error' : 'notice';
-    notice.hidden = false;
+    for (const notice of document.querySelectorAll('.notice')) {
+      notice.textContent = message;
+      notice.className = isError ? 'notice error' : 'notice';
+      notice.hidden = false;
+    }
     if (state.noticeTimer) clearTimeout(state.noticeTimer);
-    state.noticeTimer = setTimeout(() => { notice.hidden = true; }, isError ? 7000 : 3500);
+    state.noticeTimer = setTimeout(() => {
+      for (const notice of document.querySelectorAll('.notice')) notice.hidden = true;
+    }, isError ? 7000 : 3500);
   }
 
   function showLoginError(message) {
@@ -132,6 +137,7 @@
     $('login-view').hidden = true;
     $('app-view').hidden = false;
     $('who').textContent = `${state.user.username} · ${state.user.role}`;
+    setMobileView('dashboard');
   }
 
   async function checkSession() {
@@ -194,14 +200,20 @@
       state.selectedId = null;
     }
     renderServers();
+    const noServer = $('no-server');
+    noServer.textContent = state.servers.length === 0
+      ? 'No servers are available to this account.'
+      : 'Select a server to open its console, files and backups.';
     if (!state.selectedId && state.servers.length > 0) {
       selectServer(state.servers[0].id);
     } else if (state.selectedId) {
       renderServerHeader();
     } else {
       $('server-view').hidden = true;
-      $('no-server').hidden = false;
+      noServer.hidden = false;
     }
+    renderMobileDashboard();
+    populateMobileServerSelect();
   }
 
   // Nodes
@@ -214,6 +226,7 @@
       state.nodes = [];
       if (error.status !== 403) showNotice(error.message, true);
     }
+    state.nodesLoaded = true;
     renderNodes();
   }
 
@@ -224,7 +237,9 @@
       const row = el('tr');
       const name = node.local ? `${node.name} (local)` : node.name;
       row.append(el('td', '', name));
+      row.lastElementChild.dataset.label = 'Node';
       row.append(el('td', '', node.status));
+      row.lastElementChild.dataset.label = 'Status';
       const stats = node.stats || {};
       const cpu = stats.cpu_percent === null || stats.cpu_percent === undefined
         ? 'n/a'
@@ -233,13 +248,23 @@
         ? `? / ${formatOptionalBytes(stats.memory_total_bytes)}`
         : `${formatBytes(stats.memory_used_bytes)} / ${formatOptionalBytes(stats.memory_total_bytes)}`;
       row.append(el('td', '', cpu));
+      row.lastElementChild.dataset.label = 'CPU';
       row.append(el('td', '', memory));
+      row.lastElementChild.dataset.label = 'Memory';
       row.append(el('td', '', formatOptionalBytes(stats.disk_free_bytes)));
+      row.lastElementChild.dataset.label = 'Disk free';
       rows.append(row);
     }
     const canManage = state.nodes.length > 0;
     $('nodes-section').hidden = !canManage;
     $('create-server-box').hidden = !canManage;
+    for (const view of ['nodes', 'create']) {
+      const button = document.querySelector(`.mobile-nav-button[data-view="${view}"]`);
+      if (button) button.hidden = !canManage;
+    }
+    if (!canManage && (state.mobileView === 'nodes' || state.mobileView === 'create')) {
+      setMobileView('dashboard');
+    }
     const select = $('create-node');
     const previous = select.value;
     select.replaceChildren();
@@ -292,6 +317,88 @@
     }
   });
 
+  // Mobile navigation and Dashboard
+  function setMobileView(view) {
+    if (!['dashboard', 'servers', 'nodes', 'create'].includes(view)) view = 'dashboard';
+    state.mobileView = view;
+    const app = $('app-view');
+    app.dataset.mobileView = view;
+    for (const button of document.querySelectorAll('.mobile-nav-button')) {
+      const active = button.dataset.view === view;
+      button.classList.toggle('active', active);
+      if (active) button.setAttribute('aria-current', 'page');
+      else button.removeAttribute('aria-current');
+    }
+    $('mobile-dashboard').hidden = view !== 'dashboard';
+    $('mobile-server-bar').hidden = view !== 'servers' || state.servers.length === 0;
+    if (view === 'dashboard') renderMobileDashboard();
+    if (view === 'servers') populateMobileServerSelect();
+    if (view === 'create') $('create-server-box').open = true;
+    if ((view === 'nodes' || view === 'create') && !state.nodesLoaded) loadNodes();
+  }
+
+  function renderMobileDashboard() {
+    const cards = $('dashboard-cards');
+    cards.replaceChildren();
+    for (const server of state.servers) {
+      const card = el('article', 'dashboard-card');
+      const head = el('div', 'dashboard-card-head');
+      head.append(el('strong', '', server.name));
+      const status = server.error ? 'error' : server.status;
+      head.append(el('span', `badge ${status}`, server.status_label || server.status));
+      card.append(head);
+      const meta = [server.software, server.version, server.access].filter(Boolean).join(' · ');
+      if (meta) card.append(el('p', 'muted small', meta));
+      if (server.error) card.append(el('p', 'error', server.error));
+      const actions = el('div', 'dashboard-card-actions');
+      if (server.can_control) {
+        const start = el('button', 'btn small primary', 'Start');
+        start.type = 'button';
+        start.disabled = !!(server.active || server.status === 'starting' || server.status === 'stopping');
+        start.addEventListener('click', () => serverAction('start', server.id));
+        const stop = el('button', 'btn small', 'Stop');
+        stop.type = 'button';
+        stop.disabled = !server.active;
+        stop.addEventListener('click', () => serverAction('stop', server.id));
+        actions.append(start, stop);
+      }
+      const open = el('button', 'btn small', 'Console');
+      open.type = 'button';
+      open.addEventListener('click', () => {
+        selectServer(server.id);
+        setMobileView('servers');
+        switchTab('console');
+      });
+      actions.append(open);
+      card.append(actions);
+      cards.append(card);
+    }
+    $('dashboard-empty').hidden = state.servers.length > 0;
+  }
+
+  function populateMobileServerSelect() {
+    const select = $('mobile-server-select');
+    select.replaceChildren();
+    for (const server of state.servers) {
+      const option = el('option', '', `${server.name} · ${server.status_label || server.status}`);
+      option.value = server.id;
+      select.append(option);
+    }
+    if (state.selectedId) select.value = state.selectedId;
+    $('mobile-server-bar').hidden = state.mobileView !== 'servers' || state.servers.length === 0;
+  }
+
+  for (const button of document.querySelectorAll('.mobile-nav-button')) {
+    button.addEventListener('click', () => setMobileView(button.dataset.view));
+  }
+  $('mobile-dashboard-refresh').addEventListener('click', async () => {
+    await loadServers();
+    if (state.nodesLoaded) await loadNodes();
+  });
+  $('mobile-server-select').addEventListener('change', (event) => {
+    selectServer(event.target.value);
+  });
+
   function renderServers() {
     const rows = $('server-rows');
     rows.replaceChildren();
@@ -301,17 +408,23 @@
       row.addEventListener('click', () => selectServer(server.id));
 
       const nameCell = el('td');
+      nameCell.dataset.label = 'Name';
       nameCell.append(el('button', 'link-button', server.name));
       row.append(nameCell);
 
       const statusCell = el('td');
+      statusCell.dataset.label = 'Status';
       const status = server.error ? 'error' : server.status;
       statusCell.append(el('span', `badge ${status}`, server.status_label || server.status));
       row.append(statusCell);
 
       const software = [server.software, server.version].filter(Boolean).join(' ');
-      row.append(el('td', '', software || '—'));
-      row.append(el('td', '', server.access));
+      const softwareCell = el('td', '', software || '—');
+      softwareCell.dataset.label = 'Software';
+      row.append(softwareCell);
+      const accessCell = el('td', '', server.access);
+      accessCell.dataset.label = 'Access';
+      row.append(accessCell);
       rows.append(row);
     }
     $('server-empty').hidden = state.servers.length > 0;
@@ -327,6 +440,8 @@
     $('editor-wrap').hidden = true;
     $('no-server').hidden = true;
     $('server-view').hidden = false;
+    const mobileSelect = $('mobile-server-select');
+    if (mobileSelect) mobileSelect.value = id;
     renderServers();
     renderServerHeader();
     renderFiles([]);
@@ -362,11 +477,12 @@
     }
   }
 
-  async function serverAction(action) {
+  async function serverAction(action, serverId) {
     const server = currentServer();
-    if (!server) return;
+    const id = serverId || (server && server.id);
+    if (!id) return;
     try {
-      const result = await api(`/api/servers/${encodeURIComponent(server.id)}/${action}`, { method: 'POST', body: {} });
+      const result = await api(`/api/servers/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: {} });
       showNotice(result.message || 'Request sent.');
     } catch (error) {
       if (error.status !== 401) showNotice(error.message, true);
@@ -439,6 +555,8 @@
       server.running = data.running;
       server.active = data.active;
       renderServers();
+      renderMobileDashboard();
+      populateMobileServerSelect();
       if (state.selectedId === id) renderServerHeader();
     }
   }
@@ -491,10 +609,16 @@
         }
       });
       const name = entry.is_dir ? `${entry.name}/` : entry.name;
-      row.append(el('td', entry.is_dir ? 'folder' : '', name));
-      row.append(el('td', '', entry.is_dir ? '—' : formatBytes(entry.size)));
-      row.append(el('td', '', formatTime(entry.modified)));
-      const actions = el('td');
+      const nameCell = el('td', entry.is_dir ? 'folder' : '', name);
+      nameCell.dataset.label = 'Name';
+      row.append(nameCell);
+      const sizeCell = el('td', '', entry.is_dir ? '—' : formatBytes(entry.size));
+      sizeCell.dataset.label = 'Size';
+      row.append(sizeCell);
+      const modifiedCell = el('td', '', formatTime(entry.modified));
+      modifiedCell.dataset.label = 'Modified';
+      row.append(modifiedCell);
+      const actions = el('td', 'row-actions');
       if (!entry.is_dir) {
         const download = el('button', 'btn small', 'Download');
         download.type = 'button';
@@ -658,11 +782,19 @@
     rows.replaceChildren();
     for (const backup of backups) {
       const row = el('tr');
-      row.append(el('td', '', backup.name));
-      row.append(el('td', '', formatBackupTime(backup.created)));
-      row.append(el('td', '', formatBytes(backup.size)));
-      row.append(el('td', '', backup.reason));
-      const actions = el('td');
+      const nameCell = el('td', '', backup.name);
+      nameCell.dataset.label = 'Backup';
+      row.append(nameCell);
+      const createdCell = el('td', '', formatBackupTime(backup.created));
+      createdCell.dataset.label = 'Created';
+      row.append(createdCell);
+      const sizeCell = el('td', '', formatBytes(backup.size));
+      sizeCell.dataset.label = 'Size';
+      row.append(sizeCell);
+      const reasonCell = el('td', '', backup.reason);
+      reasonCell.dataset.label = 'Reason';
+      row.append(reasonCell);
+      const actions = el('td', 'row-actions');
       const server = currentServer();
       if (server && server.can_control) {
         const restore = el('button', 'btn small', 'Restore');

@@ -27,7 +27,7 @@
     </form>
   </main>
 
-  <div id="app-view" class="app" hidden>
+  <div id="app-view" class="app" data-mobile-view="dashboard" hidden>
     <header class="topbar">
       <div class="brand-row">
         <span class="brand-mark" aria-hidden="true">C</span>
@@ -41,6 +41,13 @@
         <button id="logout-button" class="btn" type="button">Sign out</button>
       </div>
     </header>
+
+    <nav id="mobile-nav" class="mobile-nav" aria-label="Panel sections">
+      <button class="mobile-nav-button active" data-view="dashboard" type="button">Dashboard</button>
+      <button class="mobile-nav-button" data-view="servers" type="button">Servers</button>
+      <button class="mobile-nav-button" data-view="nodes" type="button">Nodes</button>
+      <button class="mobile-nav-button" data-view="create" type="button">Create</button>
+    </nav>
 
     <div class="layout">
       <aside class="sidebar">
@@ -107,6 +114,22 @@
       </aside>
 
       <main class="content">
+        <section id="mobile-dashboard" class="mobile-dashboard" hidden>
+          <div class="mobile-view-head">
+            <h2>Dashboard</h2>
+            <button id="mobile-dashboard-refresh" class="btn small" type="button">Refresh</button>
+          </div>
+          <p id="mobile-dashboard-notice" class="notice" role="status" hidden></p>
+          <p class="muted small">Server status at a glance. Open a server to use its console, files and backups.</p>
+          <div id="dashboard-cards" class="dashboard-cards"></div>
+          <p id="dashboard-empty" class="muted small" hidden>No servers are available to this account.</p>
+        </section>
+
+        <div id="mobile-server-bar" class="mobile-server-bar" hidden>
+          <label for="mobile-server-select">Server</label>
+          <select id="mobile-server-select"></select>
+        </div>
+
         <section id="no-server" class="empty muted">Select a server to open its console, files and backups.</section>
         <section id="server-view" hidden>
           <div class="server-head">
