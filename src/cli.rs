@@ -2396,53 +2396,80 @@ pub fn repair_cli_path() -> Result<String, String> {
 /// `Start-Process -NoNewWindow` runs it in this console and `WaitForExit` keeps
 /// PowerShell in the foreground until the TUI ends, with no prompt left behind.
 #[cfg(windows)]
-fn cli_terminal_powershell_args() -> Vec<String> {
-    vec![
-        "-NoLogo".to_string(),
-        "-NoProfile".to_string(),
-        "-Command".to_string(),
-        "$p = Start-Process -FilePath $env:CRAFTHOST_CLI_EXE -ArgumentList 'tui' -NoNewWindow -PassThru; $null = $p.Handle; $p.WaitForExit(); exit $p.ExitCode".to_string(),
-    ]
+fn cli_terminal_powershell_command(exe: &Path, folder: &Path) -> String {
+    let exe = exe.display().to_string().replace('\'', "''");
+    let folder = folder.display().to_string().replace('\'', "''");
+    format!(
+        "$env:PATH = '{folder};' + $env:PATH; $p = Start-Process -FilePath '{exe}' -ArgumentList 'tui' -NoNewWindow -PassThru; $null = $p.Handle; $p.WaitForExit(); exit $p.ExitCode"
+    )
+}
+
+/// Parameters for `ShellExecuteW` on `powershell.exe`. ShellExecuteW creates a
+/// real console with valid handles even when the desktop app is a GUI process.
+#[cfg(windows)]
+fn cli_terminal_powershell_params(exe: &Path, folder: &Path) -> String {
+    format!(
+        "-NoLogo -NoProfile -Command \"{}\"",
+        cli_terminal_powershell_command(exe, folder)
+    )
 }
 
 /// cmd fallback for the Open CLI button. `/B` keeps the TUI in this console and
 /// `/WAIT` keeps cmd alive until it ends.
 #[cfg(windows)]
-fn cli_terminal_cmd_args() -> Vec<String> {
-    vec![
-        "/D".to_string(),
-        "/C".to_string(),
-        "start \"\" /B /WAIT \"%CRAFTHOST_CLI_EXE%\" tui".to_string(),
-    ]
+fn cli_terminal_cmd_params(exe: &Path, folder: &Path) -> String {
+    format!(
+        "/D /C \"set \"PATH={};%PATH%\" && start \"\" /B /WAIT \"{}\" tui\"",
+        folder.display(),
+        exe.display()
+    )
+}
+
+#[cfg(windows)]
+fn wide_chars(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// Open a real terminal with this app folder first on PATH. PowerShell is the
 /// first choice and cmd the second. Both wait for `crafthost tui` to end.
+/// ShellExecuteW starts the shell in a new console with valid handles; a plain
+/// `Command` spawn from the GUI app can inherit invalid handles and make the
+/// TUI exit at once.
 #[cfg(windows)]
 pub fn open_cli_terminal() -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let exe = ensure_installed_exe()?;
     let folder = exe
         .parent()
         .ok_or_else(|| "could not find the program folder.".to_string())?;
-    let path = child_path_with(folder);
+    let operation = wide_chars("open");
     let mut errors = Vec::new();
-    for (program, args) in [
-        ("powershell.exe", cli_terminal_powershell_args()),
-        ("cmd.exe", cli_terminal_cmd_args()),
+    for (program, params) in [
+        (
+            "powershell.exe",
+            cli_terminal_powershell_params(&exe, folder),
+        ),
+        ("cmd.exe", cli_terminal_cmd_params(&exe, folder)),
     ] {
-        match std::process::Command::new(program)
-            .args(&args)
-            .env("PATH", &path)
-            .env("CRAFTHOST_CLI_EXE", &exe)
-            .creation_flags(CREATE_NEW_CONSOLE)
-            .spawn()
-        {
-            Ok(_) => return Ok(()),
-            Err(error) => errors.push(format!("{program}: {error}")),
+        let file = wide_chars(program);
+        let params = wide_chars(&params);
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                file.as_ptr(),
+                params.as_ptr(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        let code = result as isize;
+        if code > 32 {
+            return Ok(());
         }
+        errors.push(format!("{program}: ShellExecuteW code {code}"));
     }
     Err(format!(
         "Could not open a terminal ({}). Run this in PowerShell: Start-Process -FilePath '{}' -ArgumentList 'tui' -NoNewWindow -Wait",
@@ -3194,24 +3221,33 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_open_cli_shell_waits_for_the_tui_without_a_prompt() {
-        let powershell = cli_terminal_powershell_args();
-        assert!(powershell.iter().any(|arg| arg == "-NoProfile"));
-        assert!(!powershell.iter().any(|arg| arg == "-NoExit"));
-        let command = powershell.last().unwrap();
-        assert!(command.contains("Start-Process"));
-        assert!(command.contains("CRAFTHOST_CLI_EXE"));
-        assert!(command.contains("-NoNewWindow"));
-        assert!(command.contains("$null = $p.Handle"));
-        assert!(command.contains("WaitForExit"));
-        assert!(command.contains("exit $p.ExitCode"));
-        assert!(!command.contains("crafthost tui"));
+        let exe = Path::new(r"C:\Program Files\Crafthost\crafthost.exe");
+        let folder = Path::new(r"C:\Program Files\Crafthost");
+        let powershell = cli_terminal_powershell_params(exe, folder);
+        assert!(powershell.contains("-NoProfile"));
+        assert!(!powershell.contains("-NoExit"));
+        assert!(powershell.contains("Start-Process"));
+        assert!(powershell.contains(r"'C:\Program Files\Crafthost\crafthost.exe'"));
+        assert!(powershell.contains("-NoNewWindow"));
+        assert!(powershell.contains("$null = $p.Handle"));
+        assert!(powershell.contains("WaitForExit"));
+        assert!(powershell.contains("exit $p.ExitCode"));
+        assert!(powershell.contains(r"$env:PATH = 'C:\Program Files\Crafthost;'"));
+        assert!(!powershell.contains("crafthost tui"));
 
-        let cmd = cli_terminal_cmd_args();
-        assert!(!cmd.iter().any(|arg| arg == "/K"));
-        let command = cmd.last().unwrap();
-        assert!(command.contains("/B"));
-        assert!(command.contains("/WAIT"));
-        assert!(command.contains("CRAFTHOST_CLI_EXE"));
+        let cmd = cli_terminal_cmd_params(exe, folder);
+        assert!(!cmd.contains("/K"));
+        assert!(cmd.contains("/B"));
+        assert!(cmd.contains("/WAIT"));
+        assert!(cmd.contains(r#""C:\Program Files\Crafthost\crafthost.exe" tui"#));
+        assert!(cmd.contains(r#"set "PATH=C:\Program Files\Crafthost;%PATH%""#));
+
+        let quoted = cli_terminal_powershell_command(
+            Path::new(r"C:\O'Brien\crafthost.exe"),
+            Path::new(r"C:\O'Brien"),
+        );
+        assert!(quoted.contains(r"'C:\O''Brien\crafthost.exe'"));
+        assert!(quoted.contains(r"'C:\O''Brien;'"));
     }
 
     #[cfg(windows)]

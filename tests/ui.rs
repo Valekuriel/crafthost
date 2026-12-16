@@ -24267,6 +24267,36 @@ fn hub_switches_between_desktop_cli_settings_and_accounts_without_a_server() {
 }
 
 #[test]
+fn hub_accounts_falls_back_to_the_built_in_window_when_the_panel_cannot_start() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, Vec::new());
+    app.panel_launcher = Arc::new(|| Err("panel unavailable".to_string()));
+    let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+    let opened_urls = Arc::clone(&opened);
+    app.panel_url_opener = Arc::new(move |url: &str| {
+        opened_urls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(url.to_string());
+        Ok(())
+    });
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label("Hub").click();
+    harness.run_steps(2);
+    harness.get_by_label("Accounts").click();
+    harness.run_steps(2);
+
+    assert!(!harness.state().panel_running());
+    assert!(harness.state().users_ui.open);
+    assert!(opened.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    assert!(harness.query_by_label("Users & access").is_some());
+}
+
+#[test]
 fn partner_card_shows_on_the_server_list_and_empty_landing_screen() {
     let _guard = serial();
     let _scratch = scratch();
