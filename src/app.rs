@@ -1325,6 +1325,19 @@ pub type PanelUrlOpener = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 /// Opens the CLI terminal.
 pub type CliOpener = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
+/// Cached per-server card data. Reading `server.properties` and probing the
+/// server-local Java runtime on every frame caused visible stutter on the
+/// server list and header. The cache refreshes when the properties file
+/// changes and at most every two seconds for the runtime.
+#[derive(Clone, Default)]
+pub struct ServerCardCache {
+    pub props: Properties,
+    pub props_loaded: bool,
+    pub props_stamp: Option<(Option<SystemTime>, u64)>,
+    pub runtime: Option<java_runtime::RuntimeInfo>,
+    pub runtime_at: Option<Instant>,
+}
+
 pub struct App {
     pub ctx: egui::Context,
     pub cfg: AppConfig,
@@ -1340,6 +1353,7 @@ pub struct App {
     config_watch: crate::config_watch::ConfigWatch,
     pub runtimes: HashMap<String, Runtime>,
     pub server_ui: HashMap<String, ServerUi>,
+    pub card_cache: HashMap<String, ServerCardCache>,
     pending_properties: HashMap<String, PendingPropertiesSave>,
     pub selected: Option<String>,
     pub tab: Tab,
@@ -1866,6 +1880,7 @@ impl App {
             ),
             runtimes: HashMap::new(),
             server_ui: HashMap::new(),
+            card_cache: HashMap::new(),
             pending_properties: HashMap::new(),
             tab: Tab::Console,
             show_server_list: true,
@@ -12994,9 +13009,10 @@ impl App {
             .and_then(|server| server.fallback.as_ref())
             .map(|tunnel| tunnel.address.clone());
         let selected_path = self.java_for(&cfg, required_java);
+        let server_runtime = self.cached_server_runtime(&cfg);
         let selected_java = selected_path.as_ref().and_then(|path| {
-            self.node
-                .server_java_runtime(&cfg)
+            server_runtime
+                .as_ref()
                 .filter(|info| info.java.to_string_lossy().eq_ignore_ascii_case(path))
                 .map(|info| info.manifest.major)
                 .or_else(|| {
@@ -13009,10 +13025,7 @@ impl App {
         // The header names the server-local executable when one exists. This
         // keeps the displayed runtime and its provenance tied to the selected
         // server, not to a globally newest cache entry.
-        let java_origin = self
-            .node
-            .server_java_runtime(&cfg)
-            .map(|info| info.origin_label());
+        let java_origin = server_runtime.as_ref().map(|info| info.origin_label());
         let resolved_java = match (required_java, selected_java) {
             (Some(required), Some(selected)) if selected < required => self
                 .java_list
@@ -13347,6 +13360,89 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn properties_stamp(dir: &Path) -> Option<(Option<SystemTime>, u64)> {
+        let metadata = fs::metadata(dir.join("server.properties")).ok()?;
+        Some((metadata.modified().ok(), metadata.len()))
+    }
+
+    /// Refreshes the cached card data for the visible servers. Properties are
+    /// re-read only when the file stamp changed; the Java runtime is probed at
+    /// most every two seconds.
+    pub fn refresh_card_cache(&mut self, servers: &[ServerConfig]) {
+        let known: HashSet<String> = servers.iter().map(|server| server.id.clone()).collect();
+        self.card_cache.retain(|id, _| known.contains(id));
+        let now = Instant::now();
+        for cfg in servers {
+            let remote = self.server_is_remote(&cfg.id);
+            let entry = self.card_cache.entry(cfg.id.clone()).or_default();
+            if remote {
+                if let Some(ui) = self.server_ui.get(&cfg.id).filter(|ui| ui.props_loaded) {
+                    entry.props = ui.props.clone();
+                    entry.props_loaded = true;
+                } else if !entry.props_loaded {
+                    entry.props = Properties::from_text("");
+                    entry.props_loaded = true;
+                }
+            } else {
+                let stamp = Self::properties_stamp(&cfg.dir);
+                if !entry.props_loaded || entry.props_stamp != stamp {
+                    entry.props = Properties::load(&cfg.dir);
+                    entry.props_loaded = true;
+                    entry.props_stamp = stamp;
+                }
+            }
+            let runtime_due = entry
+                .runtime_at
+                .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(2));
+            if runtime_due {
+                entry.runtime = self.node.server_java_runtime(cfg);
+                entry.runtime_at = Some(now);
+            }
+        }
+    }
+
+    /// Cached properties for one server, refreshed on the same rules as the
+    /// server cards. Used by tabs that only need the port or a few keys.
+    pub fn cached_properties(&mut self, cfg: &ServerConfig) -> Properties {
+        let remote = self.server_is_remote(&cfg.id);
+        let entry = self.card_cache.entry(cfg.id.clone()).or_default();
+        if remote {
+            if let Some(ui) = self.server_ui.get(&cfg.id).filter(|ui| ui.props_loaded) {
+                entry.props = ui.props.clone();
+                entry.props_loaded = true;
+            } else if !entry.props_loaded {
+                entry.props = Properties::from_text("");
+                entry.props_loaded = true;
+            }
+        } else {
+            let stamp = Self::properties_stamp(&cfg.dir);
+            if !entry.props_loaded || entry.props_stamp != stamp {
+                entry.props = Properties::load(&cfg.dir);
+                entry.props_loaded = true;
+                entry.props_stamp = stamp;
+            }
+        }
+        entry.props.clone()
+    }
+
+    /// Cached server-local Java runtime for the header. Refreshed at most every
+    /// two seconds so a frame never probes the disk for every server.
+    pub fn cached_server_runtime(
+        &mut self,
+        cfg: &ServerConfig,
+    ) -> Option<java_runtime::RuntimeInfo> {
+        let now = Instant::now();
+        let entry = self.card_cache.entry(cfg.id.clone()).or_default();
+        let due = entry
+            .runtime_at
+            .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(2));
+        if due {
+            entry.runtime = self.node.server_java_runtime(cfg);
+            entry.runtime_at = Some(now);
+        }
+        entry.runtime.clone()
+    }
+
     /// Point the Dashboard workers at the current servers and keep the peaks
     /// current. Only small values move through memory; no sample runs here.
     fn sync_dashboard(&mut self) {

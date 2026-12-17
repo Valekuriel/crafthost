@@ -91,9 +91,8 @@ impl App {
                 if remote {
                     None
                 } else {
-                    self.cfg
-                        .find(&runtime_id)
-                        .map(|cfg| crate::minecraft::Properties::load(&cfg.dir).port())
+                    let cfg = self.cfg.find(&runtime_id).cloned();
+                    cfg.map(|cfg| self.cached_properties(&cfg).port())
                 }
             })
             .unwrap_or(25565);

@@ -230,7 +230,6 @@ fn server_card(
 ) {
     let status = app.status_of(&cfg.id);
     let node_offline = app.server_node_offline(&cfg.id);
-    let remote = app.server_is_remote(&cfg.id);
     let players = app.runtimes.get(&cfg.id).and_then(|runtime| {
         runtime.cache.online_count.or_else(|| {
             (!runtime.cache.players.is_empty()).then_some(runtime.cache.players.len() as u32)
@@ -240,20 +239,14 @@ fn server_card(
         .runtimes
         .get(&cfg.id)
         .and_then(|runtime| runtime.uptime_secs());
-    let props = if remote {
-        app.server_ui
-            .get(&cfg.id)
-            .filter(|ui| ui.props_loaded)
-            .map(|ui| ui.props.clone())
-            .unwrap_or_else(|| Properties::from_text(""))
-    } else {
-        Properties::load(&cfg.dir)
-    };
+    let cached = app.card_cache.get(&cfg.id);
+    let props = cached
+        .map(|entry| entry.props.clone())
+        .unwrap_or_else(|| Properties::from_text(""));
     let port = props.port();
     let max_players = props.get_u32("max-players", 20);
-    let java = app
-        .node
-        .server_java_runtime(cfg)
+    let java = cached
+        .and_then(|entry| entry.runtime.as_ref())
         .map(|info| info.manifest.major)
         .or_else(|| app.java_list.first().and_then(JavaInstall::major));
 
@@ -538,6 +531,7 @@ impl App {
             .filter(|server| self.can_view_server(&server.id))
             .cloned()
             .collect();
+        self.refresh_card_cache(&servers);
         let summary = library_summary(self, &servers);
 
         let available = ui.available_width();
