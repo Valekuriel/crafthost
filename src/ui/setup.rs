@@ -198,10 +198,10 @@ impl App {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(640.0)
+            .default_width(theme::dialog_width(ctx, 640.0))
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.set_width(620.0);
+                ui.set_width(theme::dialog_content_width(ui, 620.0));
                 ui.label(
                     RichText::new(format!(
                         "{} is on Minecraft {} ({})",
@@ -495,10 +495,10 @@ impl App {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(600.0)
+            .default_width(theme::dialog_width(ctx, 600.0))
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.set_width(580.0);
+                ui.set_width(theme::dialog_content_width(ui, 580.0));
                 ui.label(
                     RichText::new(
                         "One click writes a known-good gameplay profile to server.properties. \
@@ -610,10 +610,10 @@ impl App {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(620.0)
+            .default_width(theme::dialog_width(ctx, 620.0))
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.set_width(600.0);
+                ui.set_width(theme::dialog_content_width(ui, 600.0));
                 ui.label(
                     RichText::new(
                         "Run several independent worlds in one server with Multiverse-Core. \

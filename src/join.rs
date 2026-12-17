@@ -633,7 +633,12 @@ fn spawn_url(url: &str) -> std::io::Result<()> {
     Command::new("open").arg(url).spawn().map(|_| ())
 }
 
-#[cfg(all(not(windows), not(target_os = "macos")))]
+#[cfg(target_os = "android")]
+fn spawn_url(url: &str) -> std::io::Result<()> {
+    crate::android::open_url(url).map_err(std::io::Error::other)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos"), not(target_os = "android")))]
 fn spawn_url(url: &str) -> std::io::Result<()> {
     Command::new("xdg-open").arg(url).spawn().map(|_| ())
 }

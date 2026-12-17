@@ -265,6 +265,22 @@ pub const SIDEBAR_WIDTH: f32 = 238.0;
 pub const ITEM_GAP: f32 = 6.0;
 pub const GROUP_GAP: f32 = 12.0;
 
+/// Narrow phone layout. The desktop window minimum is 1020 points; Android
+/// phones report roughly 360 to 430 points.
+pub fn is_mobile(ctx: &egui::Context) -> bool {
+    ctx.screen_rect().width() < 760.0
+}
+
+/// Dialog width that never exceeds the visible screen.
+pub fn dialog_width(ctx: &egui::Context, desired: f32) -> f32 {
+    desired.min((ctx.screen_rect().width() - 24.0).max(240.0))
+}
+
+/// Content width inside a dialog, leaving room for the window frame.
+pub fn dialog_content_width(ui: &egui::Ui, desired: f32) -> f32 {
+    desired.min((ui.ctx().screen_rect().width() - 56.0).max(200.0))
+}
+
 pub fn install(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     let colors = palette();

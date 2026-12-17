@@ -1,6 +1,6 @@
 [package]
 name = "crafthost"
-version = "0.4.6"
+version = "0.4.7"
 edition = "2021"
 description = "Native desktop manager for Minecraft servers"
 
@@ -27,7 +27,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 png = "0.18"
 # Self-signed TLS identities for remote node and panel connections.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
-rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # TLS client and server connections for non-loopback node traffic. The ring
@@ -36,6 +35,16 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 semver = "1"
 ureq = { version = "3", features = ["json"] }
 zip = "2"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rfd = "0.15"
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Android NativeActivity support for winit/eframe.
+eframe = { version = "=0.31.1", features = ["android-native-activity"] }
+# Small Java bridge for the app data folder, browser links and the APK installer.
+jni = "0.22"
+ndk-context = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Process identity, signals and filesystem statistics come from libc directly.

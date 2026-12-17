@@ -105,9 +105,9 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(780.0)
+            .default_width(theme::dialog_width(ctx, 780.0))
             .show(ctx, |ui| {
-                ui.set_width(750.0);
+                ui.set_width(theme::dialog_content_width(ui, 750.0));
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
@@ -371,9 +371,9 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(880.0)
+            .default_width(theme::dialog_width(ctx, 880.0))
             .show(ctx, |ui| {
-                ui.set_width(850.0);
+                ui.set_width(theme::dialog_content_width(ui, 850.0));
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Who did what").size(14.0).strong());
                     let count = if filtering {
@@ -660,9 +660,9 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(400.0)
+            .default_width(theme::dialog_width(ctx, 400.0))
             .show(ctx, |ui| {
-                ui.set_width(380.0);
+                ui.set_width(theme::dialog_content_width(ui, 380.0));
                 ui.label(
                     RichText::new("Session locked after inactivity")
                         .size(14.0)
@@ -715,9 +715,9 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(400.0)
+            .default_width(theme::dialog_width(ctx, 400.0))
             .show(ctx, |ui| {
-                ui.set_width(380.0);
+                ui.set_width(theme::dialog_content_width(ui, 380.0));
                 ui.label(
                     RichText::new("Local accounts on this computer. Sessions stay on this device.")
                         .size(10.5)

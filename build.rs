@@ -2,8 +2,10 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/crafthost.ico");
     println!("cargo:rerun-if-changed=build.rs");
 
-    #[cfg(windows)]
-    {
+    // build.rs runs on the host. Cross builds (for example the Android APK on
+    // Windows) must not try to embed a Windows resource into a non-Windows
+    // target.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let version = std::env::var("CARGO_PKG_VERSION").expect("cargo package version");
         let mut resource = winresource::WindowsResource::new();
         resource.set_icon("assets/crafthost.ico");

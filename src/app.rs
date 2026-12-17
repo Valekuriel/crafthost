@@ -1760,6 +1760,12 @@ impl App {
 
     fn construct(ctx: &egui::Context) -> Self {
         update::cleanup_stale();
+        #[cfg(target_os = "android")]
+        if let Ok(top) = crate::android::safe_top_points() {
+            ctx.data_mut(|data| {
+                data.insert_temp(egui::Id::new("ch-safe-top-points"), top);
+            });
+        }
         let dir = crate::model::data_dir();
         let identity =
             node::ensure_identity(&dir).unwrap_or_else(|_| NodeIdentity::local_default());
@@ -12818,7 +12824,7 @@ impl App {
     }
 
     pub fn pick_world_folder(&mut self) {
-        let Some(folder) = rfd::FileDialog::new()
+        let Some(folder) = crate::rfd::FileDialog::new()
             .set_title("Choose a Minecraft world or saves folder")
             .pick_folder()
         else {
@@ -12828,7 +12834,7 @@ impl App {
     }
 
     pub fn pick_world_zip(&mut self) {
-        let Some(file) = rfd::FileDialog::new()
+        let Some(file) = crate::rfd::FileDialog::new()
             .set_title("Choose a Minecraft world .zip")
             .add_filter("Minecraft world zip", &["zip"])
             .pick_file()
@@ -12902,7 +12908,7 @@ impl App {
     }
 
     pub fn import_folder(&mut self) {
-        let Some(folder) = rfd::FileDialog::new()
+        let Some(folder) = crate::rfd::FileDialog::new()
             .set_title("Choose a Minecraft server folder")
             .pick_folder()
         else {
@@ -13062,10 +13068,8 @@ impl App {
             tabs.push((Tab::Join, "Test join"));
         }
         let mut chosen: Option<Tab> = None;
-        let mut strip = ui.available_rect_before_wrap();
-        strip.set_height(theme::TAB_HEIGHT);
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(strip), |ui| {
-            ui.horizontal(|ui| {
+        if theme::is_mobile(ui.ctx()) {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for (tab, label) in tabs {
                     if tab_button(ui, label, self.tab == tab).clicked() {
@@ -13073,12 +13077,32 @@ impl App {
                     }
                 }
             });
-        });
-        let line = egui::Rect::from_min_max(
-            egui::pos2(strip.left(), strip.bottom() - 1.0),
-            egui::pos2(strip.right(), strip.bottom()),
-        );
-        ui.painter().rect_filled(line, 0, theme::line());
+            ui.add_space(2.0);
+            let line = egui::Rect::from_min_max(
+                egui::pos2(ui.max_rect().left(), ui.cursor().top()),
+                egui::pos2(ui.max_rect().right(), ui.cursor().top() + 1.0),
+            );
+            ui.painter().rect_filled(line, 0, theme::line());
+            ui.add_space(2.0);
+        } else {
+            let mut strip = ui.available_rect_before_wrap();
+            strip.set_height(theme::TAB_HEIGHT);
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(strip), |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (tab, label) in tabs {
+                        if tab_button(ui, label, self.tab == tab).clicked() {
+                            chosen = Some(tab);
+                        }
+                    }
+                });
+            });
+            let line = egui::Rect::from_min_max(
+                egui::pos2(strip.left(), strip.bottom() - 1.0),
+                egui::pos2(strip.right(), strip.bottom()),
+            );
+            ui.painter().rect_filled(line, 0, theme::line());
+        }
         if let Some(tab) = chosen {
             if tab == Tab::Join {
                 if let Some(id) = self.selected.clone() {
@@ -13237,111 +13261,126 @@ impl App {
                     ui.label(RichText::new(&cfg.name).size(9.5).color(theme::text()));
                 });
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(&cfg.name)
-                                    .size(22.0)
-                                    .strong()
-                                    .color(theme::text_strong()),
-                            );
-                            theme::chip(ui, status.label(), status.color());
-                            // A start/stop is not a background job, so give the
-                            // status chip a moving indicator of its own instead
-                            // of a label that can look frozen during JVM boot.
-                            if matches!(status, Status::Starting | Status::Stopping) {
-                                ui.add(egui::Spinner::new().size(13.0));
-                            }
-                            if !cfg.version.is_empty() {
-                                theme::chip(ui, &format!("MC {}", cfg.version), theme::blue());
-                            }
-                            if !cfg.software.is_empty()
-                                && cfg.software != minecraft::SOFTWARE_VANILLA
-                                && cfg.software != minecraft::SOFTWARE_UNKNOWN
-                            {
-                                theme::chip(ui, &cfg.software, theme::muted());
-                            }
-                            theme::chip(ui, &format!("port {port}"), theme::muted());
-                            if view_only {
-                                theme::chip(ui, "View only", theme::blue());
-                            }
-                            if let Some((java, color)) = &java_chip {
-                                let response = theme::chip(ui, java, *color);
-                                if let Some(origin) = &java_origin {
-                                    response.on_hover_text(format!(
-                                        "Stored in this server folder - {origin}"
-                                    ));
+                let title_chips = |ui: &mut egui::Ui| {
+                    ui.label(
+                        RichText::new(&cfg.name)
+                            .size(22.0)
+                            .strong()
+                            .color(theme::text_strong()),
+                    );
+                    theme::chip(ui, status.label(), status.color());
+                    // A start/stop is not a background job, so give the
+                    // status chip a moving indicator of its own instead
+                    // of a label that can look frozen during JVM boot.
+                    if matches!(status, Status::Starting | Status::Stopping) {
+                        ui.add(egui::Spinner::new().size(13.0));
+                    }
+                    if !cfg.version.is_empty() {
+                        theme::chip(ui, &format!("MC {}", cfg.version), theme::blue());
+                    }
+                    if !cfg.software.is_empty()
+                        && cfg.software != minecraft::SOFTWARE_VANILLA
+                        && cfg.software != minecraft::SOFTWARE_UNKNOWN
+                    {
+                        theme::chip(ui, &cfg.software, theme::muted());
+                    }
+                    theme::chip(ui, &format!("port {port}"), theme::muted());
+                    if view_only {
+                        theme::chip(ui, "View only", theme::blue());
+                    }
+                    if let Some((java, color)) = &java_chip {
+                        let response = theme::chip(ui, java, *color);
+                        if let Some(origin) = &java_origin {
+                            response.on_hover_text(format!(
+                                "Stored in this server folder - {origin}"
+                            ));
+                        }
+                    }
+                };
+                let server_info = |ui: &mut egui::Ui| {
+                    if theme::is_mobile(ui.ctx()) {
+                        ui.horizontal_wrapped(|ui| title_chips(ui));
+                    } else {
+                        ui.horizontal(|ui| title_chips(ui));
+                    }
+                    ui.label(
+                        RichText::new(cfg.dir.to_string_lossy().to_string())
+                            .size(9.5)
+                            .color(theme::muted()),
+                    );
+                    if cfg.tunnel_enabled {
+                        ui.horizontal_wrapped(|ui| {
+                            match &tunnel_public {
+                                Some(public) => {
+                                    ui.label(
+                                        RichText::new(format!("PUBLIC - {public}"))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(theme::accent()),
+                                    );
+                                    if theme::ghost_button(ui, "Copy public address").clicked()
+                                    {
+                                        ui.ctx().copy_text(public.clone());
+                                    }
+                                    if let Some(fallback) = &tunnel_fallback {
+                                        ui.label(
+                                            RichText::new(format!("FALLBACK - {fallback}"))
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(theme::muted()),
+                                        );
+                                    }
+                                }
+                                None => {
+                                    ui.label(
+                                        RichText::new(
+                                            "Public invite address appears while the relay is running.",
+                                        )
+                                        .size(10.5)
+                                        .color(theme::muted()),
+                                    );
                                 }
                             }
                         });
+                    }
+                };
+                let mut server_actions = |ui: &mut egui::Ui| {
+                    if view_only {
                         ui.label(
-                            RichText::new(cfg.dir.to_string_lossy().to_string())
-                                .size(9.5)
-                                .color(theme::muted()),
+                            RichText::new(format!(
+                                "View only - owned by {}",
+                                self.server_owner_name(id)
+                            ))
+                            .size(10.5)
+                            .color(theme::muted()),
                         );
-                        if cfg.tunnel_enabled {
-                            ui.horizontal(|ui| {
-                                match &tunnel_public {
-                                    Some(public) => {
-                                        ui.label(
-                                            RichText::new(format!("PUBLIC - {public}"))
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(theme::accent()),
-                                        );
-                                        if theme::ghost_button(ui, "Copy public address").clicked()
-                                        {
-                                            ui.ctx().copy_text(public.clone());
-                                        }
-                                        if let Some(fallback) = &tunnel_fallback {
-                                            ui.label(
-                                                RichText::new(format!("FALLBACK - {fallback}"))
-                                                    .monospace()
-                                                    .size(10.0)
-                                                    .color(theme::muted()),
-                                            );
-                                        }
-                                    }
-                                    None => {
-                                        ui.label(
-                                            RichText::new(
-                                                "Public invite address appears while the relay is running.",
-                                            )
-                                            .size(10.5)
-                                            .color(theme::muted()),
-                                        );
-                                    }
-                                }
-                            });
+                    } else if status.is_active() {
+                        if theme::danger_button(ui, "Kill").clicked() {
+                            action = Some("kill");
                         }
-                    });
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if view_only {
-                            ui.label(
-                                RichText::new(format!(
-                                    "View only - owned by {}",
-                                    self.server_owner_name(id)
-                                ))
-                                .size(10.5)
-                                .color(theme::muted()),
-                            );
-                        } else if status.is_active() {
-                            if theme::danger_button(ui, "Kill").clicked() {
-                                action = Some("kill");
-                            }
-                            if theme::ghost_button(ui, "Restart").clicked() {
-                                action = Some("restart");
-                            }
-                            if theme::ghost_button(ui, "Stop").clicked() {
-                                action = Some("stop");
-                            }
-                        } else if theme::primary_button(ui, "Start server").clicked() {
-                            action = Some("start");
+                        if theme::ghost_button(ui, "Restart").clicked() {
+                            action = Some("restart");
                         }
+                        if theme::ghost_button(ui, "Stop").clicked() {
+                            action = Some("stop");
+                        }
+                    } else if theme::primary_button(ui, "Start server").clicked() {
+                        action = Some("start");
+                    }
+                };
+                if theme::is_mobile(ui.ctx()) {
+                    ui.vertical(|ui| {
+                        server_info(ui);
+                        ui.horizontal_wrapped(|ui| server_actions(ui));
                     });
-                });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| server_info(ui));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            server_actions(ui);
+                        });
+                    });
+                }
             });
 
         egui::Frame::new()
@@ -13354,7 +13393,7 @@ impl App {
                 ui.painter().hline(rect.x_range(), rect.top(), hairline);
                 ui.painter()
                     .hline(rect.x_range(), rect.bottom() - 0.5, hairline);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let uptime_text = match uptime {
                         Some(secs) => format_duration(secs),
                         None => "-".to_string(),
@@ -13791,10 +13830,16 @@ impl App {
             return;
         }
 
+        let mobile = theme::is_mobile(ctx);
+        let mobile_menu_id = egui::Id::new("crafthost-mobile-servers");
         let mut open_hub = false;
+        let mut toggle_servers = false;
         crate::ui::title_bar::show_with_action(
             ctx,
             |ui| {
+                if mobile && theme::ghost_button(ui, "Servers").clicked() {
+                    toggle_servers = true;
+                }
                 if theme::ghost_button(ui, "Hub")
                     .on_hover_text(
                         "Switch between Desktop servers, Web panel, CLI, Settings and Accounts",
@@ -13804,8 +13849,18 @@ impl App {
                     open_hub = true;
                 }
             },
-            |ui| self.top_bar(ui),
+            |ui| {
+                if !mobile {
+                    self.top_bar(ui);
+                }
+            },
         );
+        if toggle_servers {
+            let open = ctx
+                .data(|data| data.get_temp::<bool>(mobile_menu_id))
+                .unwrap_or(false);
+            ctx.data_mut(|data| data.insert_temp(mobile_menu_id, !open));
+        }
         if open_hub {
             self.hub_open = true;
         }
@@ -13891,28 +13946,81 @@ impl App {
                 });
         }
 
-        egui::SidePanel::left("servers")
-            .exact_width(theme::SIDEBAR_WIDTH)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::sidebar())
-                    .stroke(egui::Stroke::new(1.0_f32, theme::line()))
-                    .inner_margin(egui::Margin::symmetric(10, 10)),
-            )
-            .show(ctx, |ui| self.sidebar(ui));
+        if mobile {
+            let mut menu_open = ctx
+                .data(|data| data.get_temp::<bool>(mobile_menu_id))
+                .unwrap_or(false);
+            if menu_open {
+                let screen = ctx.screen_rect();
+                let before_selected = self.selected.clone();
+                let before_list = self.show_server_list;
+                let mut close_menu = false;
+                egui::TopBottomPanel::top("servers-mobile")
+                    .resizable(false)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme::sidebar())
+                            .stroke(egui::Stroke::new(1.0_f32, theme::line()))
+                            .inner_margin(egui::Margin::symmetric(10, 8)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.set_max_height(screen.height() * 0.55);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Servers")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(theme::text_strong()),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if theme::ghost_button(ui, "Close").clicked() {
+                                    close_menu = true;
+                                }
+                            });
+                        });
+                        egui::ScrollArea::vertical()
+                            .max_height(screen.height() * 0.45)
+                            .show(ui, |ui| self.sidebar(ui));
+                    });
+                if close_menu
+                    || self.selected != before_selected
+                    || self.show_server_list != before_list
+                {
+                    menu_open = false;
+                }
+            }
+            ctx.data_mut(|data| data.insert_temp(mobile_menu_id, menu_open));
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::bg())
+                        .inner_margin(egui::Margin::symmetric(10, 8)),
+                )
+                .show(ctx, |ui| self.main_panel(ui));
+        } else {
+            egui::SidePanel::left("servers")
+                .exact_width(theme::SIDEBAR_WIDTH)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::sidebar())
+                        .stroke(egui::Stroke::new(1.0_f32, theme::line()))
+                        .inner_margin(egui::Margin::symmetric(10, 10)),
+                )
+                .show(ctx, |ui| self.sidebar(ui));
 
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::bg())
-                    .inner_margin(egui::Margin::symmetric(
-                        theme::PAGE_MARGIN_X,
-                        theme::PAGE_MARGIN_Y,
-                    )),
-            )
-            .show(ctx, |ui| self.main_panel(ui));
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::bg())
+                        .inner_margin(egui::Margin::symmetric(
+                            theme::PAGE_MARGIN_X,
+                            theme::PAGE_MARGIN_Y,
+                        )),
+                )
+                .show(ctx, |ui| self.main_panel(ui));
+        }
 
         self.dialogs(ctx);
         self.whats_new_panel(ctx);

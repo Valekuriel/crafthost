@@ -539,9 +539,9 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(760.0)
+            .default_width(theme::dialog_width(ctx, 760.0))
             .show(ctx, |ui| {
-                ui.set_width(730.0);
+                ui.set_width(theme::dialog_content_width(ui, 730.0));
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Machines").size(14.0).strong());
                     let count = match records.len() {
@@ -596,7 +596,7 @@ impl App {
                             .corner_radius(egui::CornerRadius::ZERO)
                             .inner_margin(10)
                             .show(ui, |ui| {
-                                ui.set_width(700.0);
+                                ui.set_width(theme::dialog_content_width(ui, 700.0));
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(&local_name)
@@ -649,7 +649,7 @@ impl App {
                                 .corner_radius(egui::CornerRadius::ZERO)
                                 .inner_margin(10)
                                 .show(ui, |ui| {
-                                    ui.set_width(700.0);
+                                    ui.set_width(theme::dialog_content_width(ui, 700.0));
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
                                             ui.horizontal(|ui| {

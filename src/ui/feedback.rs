@@ -64,9 +64,9 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(620.0)
+            .default_width(theme::dialog_width(ctx, 620.0))
             .show(ctx, |ui| {
-                ui.set_width(600.0);
+                ui.set_width(theme::dialog_content_width(ui, 600.0));
                 ui.label(
                     RichText::new(
                         "The message goes to the project owner. No account is needed. \

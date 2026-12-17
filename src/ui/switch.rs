@@ -19,10 +19,10 @@ impl App {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(700.0)
+            .default_width(theme::dialog_width(ctx, 700.0))
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.set_width(680.0);
+                ui.set_width(theme::dialog_content_width(ui, 680.0));
                 if let Some(error) = &error {
                     ui.label(RichText::new(error).size(11.5).color(theme::red()));
                 }

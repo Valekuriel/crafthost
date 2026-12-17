@@ -38,9 +38,9 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(660.0)
+            .default_width(theme::dialog_width(ctx, 660.0))
             .show(ctx, |ui| {
-                ui.set_width(640.0);
+                ui.set_width(theme::dialog_content_width(ui, 640.0));
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(
@@ -713,7 +713,7 @@ impl App {
             );
         });
         if browse {
-            if let Some(file) = rfd::FileDialog::new().pick_file() {
+            if let Some(file) = crate::rfd::FileDialog::new().pick_file() {
                 self.cfg.join_client_path = file.display().to_string();
                 changed = true;
             }
@@ -1100,7 +1100,7 @@ impl App {
                         .stroke(egui::Stroke::new(1.0_f32, theme::line()))
                         .inner_margin(egui::Margin::same(18))
                         .show(ui, |ui| {
-                            ui.set_width(520.0);
+                            ui.set_width(theme::dialog_content_width(ui, 520.0));
                             if let Some(notes) = update_notes(&manifest.notes) {
                                 ui.label(RichText::new(notes).size(11.0).color(theme::muted()));
                                 ui.add_space(10.0);

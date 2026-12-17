@@ -39,15 +39,23 @@ pub fn show_with_action(
     let maximized = ctx
         .input(|input| input.viewport().maximized)
         .unwrap_or(false);
-    handle_resize_edges(ctx, maximized);
+    let mobile = theme::is_mobile(ctx);
+    // Android draws edge-to-edge behind the status bar. The title bar owns the
+    // safe top inset so its buttons are below the system icons and clickable.
+    let safe_top = ctx
+        .data(|data| data.get_temp::<f32>(egui::Id::new("ch-safe-top-points")))
+        .unwrap_or(0.0);
+    if !mobile {
+        handle_resize_edges(ctx, maximized);
+    }
 
     egui::TopBottomPanel::top("topbar")
-        .exact_height(HEIGHT)
+        .exact_height(HEIGHT + safe_top)
         .show_separator_line(false)
         .frame(
             egui::Frame::new()
                 .fill(theme::sidebar())
-                .inner_margin(egui::Margin::symmetric(SIDE_PADDING, 0)),
+                .inner_margin(egui::Margin::symmetric(if mobile { 8 } else { SIDE_PADDING }, 0)),
         )
         .show(ctx, |ui| {
             let rect = ui.max_rect();
@@ -63,14 +71,21 @@ pub fn show_with_action(
             } else {
                 Rect::from_min_max(rect.min + Vec2::new(0.0, RESIZE_EDGE), rect.max)
             };
-            let drag = ui.interact(
-                drag_rect,
-                ui.id().with("titlebar-drag"),
-                Sense::click_and_drag(),
-            );
+            let drag = if mobile {
+                None
+            } else {
+                Some(ui.interact(
+                    drag_rect,
+                    ui.id().with("titlebar-drag"),
+                    Sense::click_and_drag(),
+                ))
+            };
 
             let row_rect = Rect::from_min_size(
-                Pos2::new(rect.left(), rect.top() + (HEIGHT - ITEM_HEIGHT) / 2.0),
+                Pos2::new(
+                    rect.left(),
+                    rect.top() + safe_top + (HEIGHT - ITEM_HEIGHT) / 2.0,
+                ),
                 Vec2::new(rect.width(), ITEM_HEIGHT),
             );
             let mut row = ui.new_child(
@@ -100,16 +115,20 @@ pub fn show_with_action(
             action(&mut row);
 
             row.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                window_controls(ui, maximized);
+                if !mobile {
+                    window_controls(ui, maximized);
+                }
                 content(ui);
             });
 
-            if drag.double_clicked() {
-                ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
-            } else if drag.drag_started() {
-                // Windows treats a caption drag on a maximized window as
-                // restore-and-move; winit forwards that same message.
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            if let Some(drag) = drag {
+                if drag.double_clicked() {
+                    ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                } else if drag.drag_started() {
+                    // Windows treats a caption drag on a maximized window as
+                    // restore-and-move; winit forwards that same message.
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
             }
         });
 }

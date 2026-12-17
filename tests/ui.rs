@@ -18655,6 +18655,7 @@ fn update_test_manifest(
             deb: Some(asset.clone()),
             rpm: Some(asset),
         },
+        android: crafthost::update::AndroidAssets::default(),
     }
 }
 

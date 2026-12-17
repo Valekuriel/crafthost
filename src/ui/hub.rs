@@ -176,9 +176,9 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(500.0)
+            .default_width(theme::dialog_width(ctx, 500.0))
             .show(ctx, |ui| {
-                ui.set_width(480.0);
+                ui.set_width(theme::dialog_content_width(ui, 480.0));
                 ui.label(
                     RichText::new("Everything Crafthost can do, from one place.")
                         .size(11.5)

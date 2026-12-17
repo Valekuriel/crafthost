@@ -353,7 +353,7 @@ impl App {
             self.toast("You have view-only access to this server.", true);
         }
         if pick_icon && can_control {
-            let picked = rfd::FileDialog::new()
+            let picked = crate::rfd::FileDialog::new()
                 .set_title("Choose a server icon")
                 .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
                 .pick_file();

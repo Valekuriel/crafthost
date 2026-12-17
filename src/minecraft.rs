@@ -1597,6 +1597,13 @@ impl Drop for JavaStaging {
     }
 }
 
+#[cfg(target_os = "android")]
+fn extract_java_archive(archive: &Path, root: &Path, cancel: &AtomicBool) -> Result<()> {
+    let _ = (archive, root, cancel);
+    bail!("Installing a Java runtime is not supported inside the Android app yet.")
+}
+
+#[cfg(not(target_os = "android"))]
 fn extract_java_archive(archive: &Path, root: &Path, cancel: &AtomicBool) -> Result<()> {
     #[cfg(windows)]
     {

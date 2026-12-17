@@ -1,5 +1,7 @@
 pub mod app;
 pub mod applog;
+#[cfg(target_os = "android")]
+pub mod android;
 pub mod audit;
 pub mod backup;
 pub mod catalog;
@@ -41,6 +43,43 @@ pub mod presets;
 pub mod pro;
 pub mod process_state;
 pub mod resources;
+// Desktop uses the native rfd picker. Android has no rfd backend, so the
+// shared UI gets a small no-op dialog there.
+pub mod rfd {
+    #[cfg(not(target_os = "android"))]
+    pub use ::rfd::FileDialog;
+
+    #[cfg(target_os = "android")]
+    #[derive(Default)]
+    pub struct FileDialog;
+
+    #[cfg(target_os = "android")]
+    impl FileDialog {
+        pub fn new() -> Self {
+            Self
+        }
+
+        pub fn set_title(self, _title: impl Into<String>) -> Self {
+            self
+        }
+
+        pub fn add_filter(self, _name: impl Into<String>, _extensions: &[impl AsRef<str>]) -> Self {
+            self
+        }
+
+        pub fn pick_folder(self) -> Option<std::path::PathBuf> {
+            None
+        }
+
+        pub fn pick_file(self) -> Option<std::path::PathBuf> {
+            None
+        }
+
+        pub fn save_file(self) -> Option<std::path::PathBuf> {
+            None
+        }
+    }
+}
 pub mod runtime;
 pub mod schedule;
 pub mod server_icon;

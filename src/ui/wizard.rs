@@ -162,9 +162,9 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(720.0)
+            .default_width(theme::dialog_width(ctx, 720.0))
             .show(ctx, |ui| {
-                ui.set_width(700.0);
+                ui.set_width(theme::dialog_content_width(ui, 700.0));
                 let w = &mut self.wizard;
                 if w.step != Step::Start {
                     ui.horizontal(|ui| {
@@ -748,7 +748,7 @@ impl App {
                 self.wizard.port_auto = true;
             }
             Some(Action::PickServerFolder) => {
-                if let Some(dir) = rfd::FileDialog::new()
+                if let Some(dir) = crate::rfd::FileDialog::new()
                     .set_title("Choose a folder for the server")
                     .pick_folder()
                 {
@@ -757,7 +757,7 @@ impl App {
                 }
             }
             Some(Action::PickWorldFolder) => {
-                if let Some(dir) = rfd::FileDialog::new()
+                if let Some(dir) = crate::rfd::FileDialog::new()
                     .set_title("Choose a Minecraft world or saves folder")
                     .pick_folder()
                 {
@@ -765,7 +765,7 @@ impl App {
                 }
             }
             Some(Action::PickWorldZip) => {
-                if let Some(file) = rfd::FileDialog::new()
+                if let Some(file) = crate::rfd::FileDialog::new()
                     .set_title("Choose a Minecraft world .zip")
                     .add_filter("Minecraft world zip", &["zip"])
                     .pick_file()

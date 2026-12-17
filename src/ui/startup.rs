@@ -62,9 +62,9 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(780.0)
+            .default_width(theme::dialog_width(ctx, 780.0))
             .show(ctx, |ui| {
-                ui.set_width(750.0);
+                ui.set_width(theme::dialog_content_width(ui, 750.0));
                 ui.label(
                     RichText::new(format!("Crafthost {VERSION}"))
                         .size(11.5)
@@ -134,9 +134,9 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(600.0)
+            .default_width(theme::dialog_width(ctx, 600.0))
             .show(ctx, |ui| {
-                ui.set_width(570.0);
+                ui.set_width(theme::dialog_content_width(ui, 570.0));
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("Crafthost {VERSION}"))

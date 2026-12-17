@@ -52,7 +52,15 @@ pub fn firewall_hint(port: u16) -> String {
              firewall commands."
         )
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "android")]
+    {
+        format!(
+            "Automatic firewall rules are not available on Android. If players on another device \
+             cannot connect, allow inbound TCP port {port} in your network or router firewall. \
+             Crafthost never runs firewall commands."
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         let _ = port;
         "Automatic firewall rules are Windows-only. Allow Java in your system firewall if needed."
@@ -61,9 +69,10 @@ pub fn firewall_hint(port: u16) -> String {
 }
 
 /// In-app updates use the package for the running install type: a Windows EXE,
-/// an AppImage, or a Debian/RPM package handed to the system installer.
+/// an AppImage, a Debian/RPM package handed to the system installer, or an
+/// Android APK handed to the Android package installer.
 pub fn app_updates_supported() -> bool {
-    cfg!(any(windows, target_os = "linux"))
+    cfg!(any(windows, target_os = "linux", target_os = "android"))
 }
 
 /// Short name used in sentences such as "one claim per Windows user".
@@ -72,6 +81,8 @@ pub fn account_user() -> &'static str {
         "Windows user"
     } else if cfg!(target_os = "linux") {
         "Linux user"
+    } else if cfg!(target_os = "android") {
+        "Android user"
     } else {
         "user"
     }
@@ -83,6 +94,8 @@ pub fn account_scope() -> &'static str {
         "this Windows user"
     } else if cfg!(target_os = "linux") {
         "this Linux user"
+    } else if cfg!(target_os = "android") {
+        "this Android device"
     } else {
         "this user"
     }
@@ -94,6 +107,8 @@ pub fn secret_storage_label() -> &'static str {
         "Windows DPAPI"
     } else if cfg!(target_os = "linux") {
         "a private file that only this user can read"
+    } else if cfg!(target_os = "android") {
+        "a private app file"
     } else {
         "a private local file"
     }
@@ -318,10 +333,10 @@ mod tests {
     }
 
     #[test]
-    fn app_updates_are_supported_on_windows_and_linux() {
+    fn app_updates_are_supported_on_windows_linux_and_android() {
         assert_eq!(
             app_updates_supported(),
-            cfg!(any(windows, target_os = "linux"))
+            cfg!(any(windows, target_os = "linux", target_os = "android"))
         );
     }
 

@@ -69,6 +69,9 @@ pub struct UpdateManifest {
     pub mandatory: bool,
     #[serde(default)]
     pub linux: LinuxAssets,
+    /// Android APK asset for the native Android app.
+    #[serde(default)]
+    pub android: AndroidAssets,
 }
 
 impl UpdateManifest {
@@ -82,12 +85,17 @@ impl UpdateManifest {
             UpdateKind::AppImage => self.linux.appimage.clone(),
             UpdateKind::Deb => self.linux.deb.clone(),
             UpdateKind::Rpm => self.linux.rpm.clone(),
+            UpdateKind::Apk => self.android.apk.clone(),
         }
         .ok_or_else(|| {
-            format!(
-                "The update feed has no {} for this Linux install.",
-                kind.package_label()
-            )
+            if kind == UpdateKind::Apk {
+                "The update feed has no Android APK for this install.".to_string()
+            } else {
+                format!(
+                    "The update feed has no {} for this Linux install.",
+                    kind.package_label()
+                )
+            }
         })?;
         validate_asset(&asset, kind)?;
         Ok(asset)
@@ -108,6 +116,7 @@ pub enum UpdateKind {
     AppImage,
     Deb,
     Rpm,
+    Apk,
 }
 
 impl UpdateKind {
@@ -117,6 +126,7 @@ impl UpdateKind {
             Self::AppImage => "AppImage",
             Self::Deb => "deb package",
             Self::Rpm => "rpm package",
+            Self::Apk => "Android APK",
         }
     }
 
@@ -143,6 +153,15 @@ pub struct LinuxAssets {
     pub appimage: Option<UpdateAsset>,
     pub deb: Option<UpdateAsset>,
     pub rpm: Option<UpdateAsset>,
+}
+
+/// Android package in the same update feed. Old feeds without this object keep
+/// working on desktop, and an Android build reports a clear missing-package
+/// reason until the feed names its APK.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AndroidAssets {
+    pub apk: Option<UpdateAsset>,
 }
 
 /// Persisted user intent. Kept in its own file so an update preference cannot
@@ -244,6 +263,7 @@ pub fn validate_manifest(manifest: &UpdateManifest) -> Result<(), String> {
         (UpdateKind::AppImage, manifest.linux.appimage.as_ref()),
         (UpdateKind::Deb, manifest.linux.deb.as_ref()),
         (UpdateKind::Rpm, manifest.linux.rpm.as_ref()),
+        (UpdateKind::Apk, manifest.android.apk.as_ref()),
     ] {
         if let Some(asset) = asset {
             validate_asset(asset, kind)?;
@@ -342,14 +362,18 @@ pub fn current_kind() -> Option<UpdateKind> {
             Path::new("/etc/debian_version").exists(),
         )
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    {
+        Some(UpdateKind::Apk)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
     {
         None
     }
 }
 
 pub fn kind_uses_system_installer(kind: UpdateKind) -> bool {
-    matches!(kind, UpdateKind::Deb | UpdateKind::Rpm)
+    matches!(kind, UpdateKind::Deb | UpdateKind::Rpm | UpdateKind::Apk)
 }
 
 /// One `INFO` line that explains the result of a check: the two versions, and
@@ -378,7 +402,9 @@ pub fn describe_check(manifest: &UpdateManifest, newer: bool, kind: Option<Updat
 /// What the user must do after the install step. A self-replacing build does
 /// it alone; a system package needs the package manager and one fresh start.
 pub fn install_next_step(kind: UpdateKind) -> &'static str {
-    if kind_uses_system_installer(kind) {
+    if kind == UpdateKind::Apk {
+        "Finish the install in the Android installer, then open Crafthost again. This window keeps the old version until then."
+    } else if kind_uses_system_installer(kind) {
         "Finish the install in the package manager, then close and reopen Crafthost. This window keeps the old version until then; your servers keep running."
     } else {
         "Crafthost replaces its own file and restarts. Running servers keep running and reattach afterwards."
@@ -397,7 +423,7 @@ fn install_command_for(kind: UpdateKind, path: &Path, os_release: &str) -> Optio
             Some(format!("sudo zypper install --allow-unsigned-rpm {quoted}"))
         }
         UpdateKind::Rpm => Some(format!("sudo dnf install --nogpgcheck {quoted}")),
-        UpdateKind::Windows | UpdateKind::AppImage => None,
+        UpdateKind::Windows | UpdateKind::AppImage | UpdateKind::Apk => None,
     }
 }
 
@@ -418,6 +444,7 @@ pub fn install_command(kind: UpdateKind, path: &Path) -> Option<String> {
 /// used to look like success, so the user saw nothing. The first moments now
 /// decide: a non-zero exit is a real error with the copyable command, and only
 /// a handler that is still busy after the wait is treated as opened.
+#[cfg(not(target_os = "android"))]
 pub fn open_package_installer(path: &Path) -> Result<(), String> {
     let mut child = Command::new("xdg-open")
         .arg(path)
@@ -460,6 +487,12 @@ pub fn open_package_installer(path: &Path) -> Result<(), String> {
             }
         }
     }
+}
+
+/// Android hands the verified APK to the package installer activity.
+#[cfg(target_os = "android")]
+pub fn open_package_installer(path: &Path) -> Result<(), String> {
+    crate::android::install_apk(path)
 }
 
 fn appimage_path() -> Option<PathBuf> {
@@ -567,6 +600,7 @@ pub fn package_name(kind: UpdateKind, version: &str) -> String {
         UpdateKind::AppImage => format!("Crafthost-{version}-x86_64.AppImage"),
         UpdateKind::Deb => format!("crafthost_{version}_amd64.deb"),
         UpdateKind::Rpm => format!("crafthost-{version}-1.x86_64.rpm"),
+        UpdateKind::Apk => format!("crafthost-{version}-android.apk"),
     }
 }
 
@@ -677,6 +711,7 @@ pub fn cleanup_stale() {
                     || name.ends_with(".exe")
                     || name.ends_with(".deb")
                     || name.ends_with(".rpm")
+                    || name.ends_with(".apk")
             })
         {
             let _ = fs::remove_file(path);
@@ -1147,6 +1182,8 @@ where
     let result = apply_appimage_helper(&target, &staged, &version, &sha256, size, parent_pid);
     #[cfg(not(any(windows, target_os = "linux")))]
     let result: Result<(), String> = Err("Updates are not supported on this system.".to_string());
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let _ = (&target, &staged, &version, &sha256, size, parent_pid);
     if let Err(error) = &result {
         if let Some(parent) = helper_error_path().parent() {
             let _ = fs::create_dir_all(parent);
@@ -1237,6 +1274,7 @@ mod tests {
                 deb: Some(asset.clone()),
                 rpm: Some(asset),
             },
+            android: AndroidAssets::default(),
         }
     }
 
@@ -1246,6 +1284,7 @@ mod tests {
             UpdateKind::AppImage => manifest.linux.appimage.as_mut(),
             UpdateKind::Deb => manifest.linux.deb.as_mut(),
             UpdateKind::Rpm => manifest.linux.rpm.as_mut(),
+            UpdateKind::Apk => manifest.android.apk.as_mut(),
         }
     }
 
@@ -1304,6 +1343,9 @@ mod tests {
                     "appimage": {{"download_url": "https://example.com/Crafthost-9.9.9-x86_64.AppImage", "sha256": "{hash}", "size": 20}},
                     "deb": {{"download_url": "https://example.com/crafthost_9.9.9_amd64.deb", "sha256": "{hash}", "size": 30}},
                     "rpm": {{"download_url": "https://example.com/crafthost-9.9.9-1.x86_64.rpm", "sha256": "{hash}", "size": 40}}
+                }},
+                "android": {{
+                    "apk": {{"download_url": "https://example.com/crafthost-9.9.9-android.apk", "sha256": "{hash}", "size": 50}}
                 }}
             }}"#
         );
@@ -1320,9 +1362,17 @@ mod tests {
             .ends_with(".AppImage"));
         assert!(manifest.asset_for(UpdateKind::Deb).unwrap().size == 30);
         assert!(manifest.asset_for(UpdateKind::Rpm).unwrap().size == 40);
+        assert!(manifest
+            .asset_for(UpdateKind::Apk)
+            .unwrap()
+            .download_url
+            .ends_with("-android.apk"));
         let mut missing = manifest;
         missing.linux.deb = None;
         assert!(missing.asset_for(UpdateKind::Deb).is_err());
+        missing.android.apk = None;
+        let android_error = missing.asset_for(UpdateKind::Apk).unwrap_err();
+        assert!(android_error.contains("no Android APK"), "{android_error}");
     }
 
     #[test]
@@ -1334,6 +1384,10 @@ mod tests {
         assert_eq!(
             package_name(UpdateKind::Deb, "9.9.9"),
             "crafthost_9.9.9_amd64.deb"
+        );
+        assert_eq!(
+            package_name(UpdateKind::Apk, "9.9.9"),
+            "crafthost-9.9.9-android.apk"
         );
         assert_eq!(
             package_name(UpdateKind::Rpm, "9.9.9"),
@@ -1384,6 +1438,7 @@ mod tests {
                 deb: Some(deb),
                 rpm: None,
             },
+            android: AndroidAssets::default(),
         };
         let line = describe_check(&manifest, true, Some(UpdateKind::Deb));
         assert!(line.contains(CURRENT_VERSION), "{line}");

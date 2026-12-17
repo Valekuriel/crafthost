@@ -2478,7 +2478,12 @@ pub fn open_cli_terminal() -> Result<(), String> {
     ))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
+pub fn open_cli_terminal() -> Result<(), String> {
+    Err("A separate terminal is not available in the Android app.".to_string())
+}
+
+#[cfg(all(not(windows), not(target_os = "android")))]
 pub fn open_cli_terminal() -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|error| format!("could not find the program file: {error}"))?;

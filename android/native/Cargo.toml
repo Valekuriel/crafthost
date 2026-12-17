@@ -1,0 +1,14 @@
+[package]
+name = "crafthost-native"
+version = "0.4.7"
+edition = "2021"
+description = "Native Android activity for Crafthost"
+
+[lib]
+name = "crafthost_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+crafthost = { path = "../.." }
+eframe = { version = "=0.31.1", default-features = false, features = ["glow", "default_fonts", "android-native-activity"] }
+winit = { version = "0.30", default-features = false }

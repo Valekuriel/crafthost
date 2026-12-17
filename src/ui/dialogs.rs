@@ -93,9 +93,9 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(560.0)
+            .default_width(theme::dialog_width(ctx, 560.0))
             .show(ctx, |ui| {
-                ui.set_width(540.0);
+                ui.set_width(theme::dialog_content_width(ui, 540.0));
                 ui.label(
                     RichText::new(
                         "These are the Java runtimes that really exist in Crafthost's folders. \
@@ -126,7 +126,7 @@ impl App {
                             .corner_radius(egui::CornerRadius::ZERO)
                             .inner_margin(10)
                             .show(ui, |ui| {
-                                ui.set_width(510.0);
+                                ui.set_width(theme::dialog_content_width(ui, 510.0));
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(format!("Java {}", entry.major()))
@@ -241,9 +241,9 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(500.0)
+            .default_width(theme::dialog_width(ctx, 500.0))
             .show(ctx, |ui| {
-                ui.set_width(480.0);
+                ui.set_width(theme::dialog_content_width(ui, 480.0));
                 ui.label(RichText::new("Playit.gg invite relay").size(18.0).strong());
                 ui.label(
                     RichText::new(format!(
@@ -408,9 +408,9 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(480.0)
+            .default_width(theme::dialog_width(ctx, 480.0))
             .show(ctx, |ui| {
-                ui.set_width(460.0);
+                ui.set_width(theme::dialog_content_width(ui, 460.0));
                 ui.label(
                     RichText::new(format!("Eclipse Temurin JDK {major}"))
                         .size(15.0)
@@ -2222,7 +2222,7 @@ impl App {
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.set_width(460.0);
+                ui.set_width(theme::dialog_content_width(ui, 460.0));
                 ui.label(
                     RichText::new("Stop Windows Firewall from asking about Java?")
                         .size(14.0)
@@ -2297,7 +2297,7 @@ impl App {
         egui::Window::new("Restore failed")
             .collapsible(false)
             .resizable(true)
-            .default_width(560.0)
+            .default_width(theme::dialog_width(ctx, 560.0))
             .show(ctx, |ui| {
                 ui.set_max_width(560.0);
                 ui.label(
@@ -2363,9 +2363,9 @@ impl App {
             .collapsible(false)
             .resizable(true)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(760.0)
+            .default_width(theme::dialog_width(ctx, 760.0))
             .show(ctx, |ui| {
-                ui.set_width(740.0);
+                ui.set_width(theme::dialog_content_width(ui, 740.0));
                 ui.label(
                     RichText::new("Worlds found on this PC")
                         .size(17.0)
@@ -2501,9 +2501,9 @@ impl App {
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .default_width(620.0)
+                .default_width(theme::dialog_width(ctx, 620.0))
                 .show(ctx, |ui| {
-                    ui.set_width(600.0);
+                    ui.set_width(theme::dialog_content_width(ui, 600.0));
                     ui.label(
                         RichText::new("This pick contains more than one world")
                             .size(16.0)
@@ -2569,9 +2569,9 @@ impl App {
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .default_width(520.0)
+                .default_width(theme::dialog_width(ctx, 520.0))
                 .show(ctx, |ui| {
-                    ui.set_width(500.0);
+                    ui.set_width(theme::dialog_content_width(ui, 500.0));
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(RichText::new(label).size(13.0).strong());
@@ -2728,9 +2728,9 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(720.0)
+            .default_width(theme::dialog_width(ctx, 720.0))
             .show(ctx, |ui| {
-                ui.set_width(700.0);
+                ui.set_width(theme::dialog_content_width(ui, 700.0));
                 // The first-run form intentionally carries Java, port, identity
                 // and reachability guidance. Keep the Create/Cancel actions
                 // outside the scroll area so they remain visible at 1020x640.
@@ -2739,7 +2739,7 @@ impl App {
                     .max_height(scroll_height)
                     ,
         |ui| {
-                        ui.set_width(690.0);
+                        ui.set_width(theme::dialog_content_width(ui, 690.0));
                 if let Some(source) = self.new.import_world.clone() {
                     let server_dir = PathBuf::from(self.new.dir.trim());
                     let safe_name = world_import::safe_world_name(&source.folder_name);
@@ -3053,7 +3053,7 @@ impl App {
                                         .map(|(_, label)| label.clone())
                                         .unwrap_or(current),
                                 )
-                                .width(360.0)
+                                .width(if theme::is_mobile(ui.ctx()) { 200.0 } else { 360.0 })
                                 ,
         |ui| {
                                     for (id, label) in &choices {
@@ -3077,7 +3077,7 @@ impl App {
                 let mut chosen_type = self.new.server_type;
                 theme::combo_box(ui, egui::ComboBox::from_label("Server software")
                     .selected_text(chosen_type.label())
-                    .width(300.0)
+                    .width(if theme::is_mobile(ui.ctx()) { 190.0 } else { 300.0 })
                     ,
         |ui| {
                         for flavor in ServerFlavor::ALL {
@@ -3186,7 +3186,7 @@ impl App {
                         let mut chosen_loader = None;
                         theme::combo_box(ui, egui::ComboBox::from_label("Loader version")
                             .selected_text(selected)
-                            .width(300.0)
+                            .width(if theme::is_mobile(ui.ctx()) { 190.0 } else { 300.0 })
                             ,
         |ui| {
                                 for version in &versions {
@@ -3331,7 +3331,7 @@ impl App {
                         Some(preset) => preset.label(),
                         None => "Vanilla defaults",
                     })
-                    .width(300.0)
+                    .width(if theme::is_mobile(ui.ctx()) { 190.0 } else { 300.0 })
                     ,
         |ui| {
                         if ui
@@ -3496,7 +3496,7 @@ impl App {
                 );
 
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if !self.new.server_type.is_proxy() {
                         ui.label(RichText::new("World name").size(11.0).color(theme::muted()));
                         if let Some(source) = &self.new.import_world {
@@ -3534,7 +3534,7 @@ impl App {
                     "Invite friends without port forwarding",
                 );
                 if self.new.invite_friends {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.radio_value(
                             &mut self.new.invite_provider,
                             crate::model::TunnelProvider::Playit,
@@ -3989,7 +3989,7 @@ impl App {
             });
 
         if browse {
-            if let Some(dir) = rfd::FileDialog::new()
+            if let Some(dir) = crate::rfd::FileDialog::new()
                 .set_title("Choose a folder for the server")
                 .pick_folder()
             {
@@ -4271,9 +4271,9 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(470.0)
+            .default_width(theme::dialog_width(ctx, 470.0))
             .show(ctx, |ui| {
-                ui.set_width(450.0);
+                ui.set_width(theme::dialog_content_width(ui, 450.0));
                 ui.label(
                     RichText::new(format!(
                         "\"{}\" cannot start until the Minecraft EULA is accepted.",
@@ -4355,7 +4355,7 @@ impl App {
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.set_width(470.0);
+                ui.set_width(theme::dialog_content_width(ui, 470.0));
                 ui.label(
                     RichText::new(format!("Delete \"{}\"?", cfg.name)).size(13.0),
                 );
@@ -4484,7 +4484,7 @@ impl App {
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.set_width(430.0);
+                ui.set_width(theme::dialog_content_width(ui, 430.0));
                 ui.label(
                     RichText::new(format!(
                         "This replaces the current world of {server_name}. Continue?"
@@ -4548,7 +4548,7 @@ impl App {
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.set_width(380.0);
+                ui.set_width(theme::dialog_content_width(ui, 380.0));
                 ui.label(RichText::new(format!("Delete {name} from disk?")).size(13.0));
                 ui.label(
                     RichText::new("This cannot be undone.")
