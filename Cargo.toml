@@ -1,6 +1,6 @@
 [package]
 name = "crafthost"
-version = "0.4.7"
+version = "0.4.1"
 edition = "2021"
 description = "Native desktop manager for Minecraft servers"
 
@@ -42,9 +42,12 @@ rfd = "0.15"
 [target.'cfg(target_os = "android")'.dependencies]
 # Android NativeActivity support for winit/eframe.
 eframe = { version = "=0.31.1", features = ["android-native-activity"] }
-# Small Java bridge for the app data folder, browser links and the APK installer.
+# Small Java bridge for the app data folder, browser links, pickers and the APK installer.
 jni = "0.22"
 ndk-context = "0.1"
+# Android Java runtimes are xz-compressed tar archives.
+tar = "0.4"
+xz2 = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Process identity, signals and filesystem statistics come from libc directly.

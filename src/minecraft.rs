@@ -260,7 +260,28 @@ pub fn command(exe: &str) -> Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    {
+        let mut cmd = Command::new(exe);
+        // Android's Java launcher finds libjli.so and libjvm.so next to its
+        // own bin/java, so point the dynamic linker at the runtime lib folder.
+        if let Some(root) = Path::new(exe).parent().and_then(Path::parent) {
+            let lib = root.join("lib");
+            if lib.is_dir() {
+                let value = match std::env::var_os("LD_LIBRARY_PATH") {
+                    Some(existing) if !existing.is_empty() => format!(
+                        "{}:{}",
+                        lib.display(),
+                        existing.to_string_lossy()
+                    ),
+                    _ => lib.to_string_lossy().into_owned(),
+                };
+                cmd.env("LD_LIBRARY_PATH", value);
+            }
+        }
+        cmd
+    }
+    #[cfg(all(not(windows), not(target_os = "android")))]
     {
         Command::new(exe)
     }
@@ -1337,6 +1358,7 @@ pub fn download_paper_server_cancellable(
 
 // ------------------------------------------------------------------- java jre
 
+#[cfg(not(target_os = "android"))]
 fn adoptium_platform() -> (&'static str, &'static str) {
     crate::platform::java::adoptium_platform()
 }
@@ -1360,6 +1382,7 @@ pub struct JavaPackage {
     pub version: String,
 }
 
+#[cfg(not(target_os = "android"))]
 #[derive(Deserialize)]
 struct AdoptiumAsset {
     binary: AdoptiumBinary,
@@ -1367,11 +1390,13 @@ struct AdoptiumAsset {
     release_name: String,
 }
 
+#[cfg(not(target_os = "android"))]
 #[derive(Deserialize)]
 struct AdoptiumBinary {
     package: AdoptiumPackage,
 }
 
+#[cfg(not(target_os = "android"))]
 #[derive(Deserialize)]
 struct AdoptiumPackage {
     link: String,
@@ -1382,6 +1407,23 @@ struct AdoptiumPackage {
     name: String,
 }
 
+#[cfg(target_os = "android")]
+pub fn fetch_java_package(major: u32, _api_base: &str) -> Result<JavaPackage> {
+    let arch = crate::platform::java::android_jre_arch()
+        .ok_or_else(|| anyhow!("this Android CPU architecture has no Java runtime build"))?;
+    let (url, checksum, version) = crate::platform::java::android_jre_asset(major, arch)
+        .ok_or_else(|| {
+            anyhow!("Android Java runtime is available for Java 8, 17, 21 and 25")
+        })?;
+    Ok(JavaPackage {
+        url: url.to_string(),
+        checksum: checksum.to_string(),
+        size: 0,
+        version: version.to_string(),
+    })
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn fetch_java_package(major: u32, api_base: &str) -> Result<JavaPackage> {
     let (os, arch) = adoptium_platform();
     let base = api_base.trim_end_matches('/');
@@ -1566,7 +1608,7 @@ fn install_java_into(
         &final_root,
         major,
         &package.version,
-        "downloaded from Adoptium",
+        crate::platform::java::managed_origin(),
         None,
         Some(package.checksum.clone()),
     ) {
@@ -1599,8 +1641,36 @@ impl Drop for JavaStaging {
 
 #[cfg(target_os = "android")]
 fn extract_java_archive(archive: &Path, root: &Path, cancel: &AtomicBool) -> Result<()> {
-    let _ = (archive, root, cancel);
-    bail!("Installing a Java runtime is not supported inside the Android app yet.")
+    let file = fs::File::open(archive).context("could not open the Android Java archive")?;
+    let decoder = xz2::read::XzDecoder::new(file);
+    let mut tar = tar::Archive::new(decoder);
+    let entries = tar
+        .entries()
+        .context("could not read the Android Java archive")?;
+    for entry in entries {
+        if cancel.load(Ordering::SeqCst) {
+            bail!("Java installation was cancelled");
+        }
+        let mut entry = entry.context("could not read the Android Java archive")?;
+        entry
+            .unpack_in(root)
+            .context("could not extract the Android Java archive")?;
+    }
+    // Some archive managers drop the executable bit; the Java launcher and the
+    // tools in bin must stay executable for every server copy.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(bin) = fs::read_dir(root.join("bin")) {
+            for entry in bin.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(target_os = "android"))]

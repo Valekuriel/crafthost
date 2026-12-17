@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "crafthost"
-version = "0.4.7"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -952,12 +952,13 @@ dependencies = [
  "ureq",
  "windows-sys 0.59.0",
  "winresource",
+ "xz2",
  "zip",
 ]
 
 [[package]]
 name = "crafthost-native"
-version = "0.4.7"
+version = "0.4.1"
 dependencies = [
  "crafthost",
  "eframe",

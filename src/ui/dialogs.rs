@@ -412,12 +412,26 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(theme::dialog_content_width(ui, 460.0));
                 ui.label(
-                    RichText::new(format!("Eclipse Temurin JDK {major}"))
+                    RichText::new(format!(
+                        "{} {major}",
+                        crate::platform::java::provider_label()
+                    ))
                         .size(15.0)
                         .strong(),
                 );
                 ui.label(
-                    RichText::new(if targeted_server.is_some() {
+                    RichText::new(if cfg!(target_os = "android") {
+                        if targeted_server.is_some() {
+                            "The Android OpenJDK build supplies the runtime and its published SHA-256. \
+                             Crafthost downloads once into a hidden staging folder, verifies the archive, \
+                             then copies the verified runtime into this server's folder. Other servers \
+                             needing the same major reuse that copy without downloading again."
+                        } else {
+                            "The Android OpenJDK build supplies the runtime and its published SHA-256. \
+                             Crafthost verifies the archive and keeps one shared download. The first Start \
+                             copies it into the target server's folder; no system Java is installed."
+                        }
+                    } else if targeted_server.is_some() {
                         "The official Adoptium API supplies the JDK and its published SHA-256. \
                          Crafthost downloads once into a hidden staging folder, verifies the archive, \
                          then copies the verified runtime into this server's folder. Other servers \
@@ -498,10 +512,14 @@ impl App {
                     });
                     ui.add_space(4.0);
                     ui.hyperlink_to(
-                        RichText::new("Get Java manually from Adoptium")
+                        RichText::new(if cfg!(target_os = "android") {
+                            "Get Java manually from the Android OpenJDK build"
+                        } else {
+                            "Get Java manually from Adoptium"
+                        })
                             .color(theme::accent())
                             .underline(),
-                        "https://adoptium.net/temurin/releases/",
+                        crate::platform::java::manual_download_url(),
                     );
                 }
             });
@@ -3991,7 +4009,7 @@ impl App {
         if browse {
             if let Some(dir) = crate::rfd::FileDialog::new()
                 .set_title("Choose a folder for the server")
-                .pick_folder()
+                .pick_folder_for_new_server()
             {
                 self.new.dir = dir.to_string_lossy().to_string();
             }

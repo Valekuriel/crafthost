@@ -1087,6 +1087,15 @@ pub(crate) fn launch_arguments(
     if minecraft::supports_native_access(java_major) {
         args.push(minecraft::NATIVE_ACCESS_FLAG.to_string());
     }
+    #[cfg(target_os = "android")]
+    {
+        // Android has no writable /tmp shared by every app; temp files go into
+        // the server folder so Java's io and native libraries can use them.
+        args.push(format!(
+            "-Djava.io.tmpdir={}",
+            cfg.dir.join(".crafthost-tmp").display()
+        ));
+    }
     args.extend(cfg.jvm_args.split_whitespace().map(str::to_string));
     if cfg.launch_args.trim().is_empty() {
         args.push("-jar".to_string());
@@ -1106,6 +1115,10 @@ pub(crate) fn launch_command(
     java_major: Option<u32>,
 ) -> Result<std::process::Command, String> {
     let args = launch_arguments(cfg, java_major)?;
+    #[cfg(target_os = "android")]
+    {
+        let _ = std::fs::create_dir_all(cfg.dir.join(".crafthost-tmp"));
+    }
     let mut cmd = minecraft::command(java);
     cmd.args(args).current_dir(&cfg.dir);
     Ok(cmd)

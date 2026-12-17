@@ -854,7 +854,12 @@ impl App {
                 );
             } else if let Some(manifest) = &found {
                 ui.label(
-                    RichText::new(if ready && system_installer {
+                    RichText::new(if ready && install_kind == Some(crate::update::UpdateKind::Apk) {
+                        format!(
+                            "Version {} is downloaded and SHA-256 verified. Open it with the Android installer.",
+                            manifest.version
+                        )
+                    } else if ready && system_installer {
                         format!(
                             "Version {} is downloaded and SHA-256 verified. Open it with your system installer.",
                             manifest.version
@@ -924,7 +929,15 @@ impl App {
                 }
             }
 
-            if system_installer {
+            if install_kind == Some(crate::update::UpdateKind::Apk) {
+                ui.label(
+                    RichText::new(
+                        "Android may ask once to allow installs from Crafthost. Finish the install in the Android installer, then open Crafthost again to run the new version.",
+                    )
+                    .size(10.5)
+                    .color(theme::muted()),
+                );
+            } else if system_installer {
                 ui.label(
                     RichText::new(
                         "The system package manager may ask for your administrator password. Crafthost never starts apt, dnf or zypper with root rights. After the install finishes, close and reopen Crafthost to run the new version; your servers keep running.",
@@ -980,10 +993,12 @@ impl App {
                         skip = Some(true);
                     }
                 });
-                help_text(
-                    ui,
-                    "Install and restart restarts Crafthost and keeps running servers running. Update on exit waits until you close the app. Skip this version hides automatic offers; manual checks still show it.",
-                );
+                if !system_installer {
+                    help_text(
+                        ui,
+                        "Install and restart restarts Crafthost and keeps running servers running. Update on exit waits until you close the app. Skip this version hides automatic offers; manual checks still show it.",
+                    );
+                }
             }
             if let Some(command) = &install_command {
                 ui.add_space(2.0);
@@ -1005,7 +1020,9 @@ impl App {
                 });
             }
             ui.label(
-                RichText::new(if system_installer {
+                RichText::new(if install_kind == Some(crate::update::UpdateKind::Apk) {
+                    "The APK comes from the Crafthost site. Crafthost verifies its SHA-256 and hands it to the Android package installer."
+                } else if system_installer {
                     "The package comes from the Crafthost site. Crafthost verifies its SHA-256 and hands it to your system installer. It never runs the package manager as root. If no installer appears, the exact command is shown above."
                 } else {
                     "The update comes from the Crafthost site. Crafthost verifies the download's SHA-256 before offering it and never replaces this executable while it is running."

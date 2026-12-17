@@ -6,7 +6,7 @@
 //! to the Android package installer. `ndk_context` exposes the Application
 //! context, which is enough for all three with `FLAG_ACTIVITY_NEW_TASK`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use jni::objects::{JObject, JString};
 use jni::{jni_sig, jni_str, JValue};
@@ -82,6 +82,59 @@ pub fn install_apk(path: &Path) -> Result<(), String> {
         )
         .map_err(|error| format!("Could not open the Android installer: {error}"))?;
         Ok(())
+    })
+}
+
+/// Pick one document and return the private app copy. `extensions` is a
+/// comma-separated list such as `zip` or `png,jpg`. Returns `None` on cancel.
+pub fn pick_file(extensions: &str) -> Result<Option<PathBuf>, String> {
+    with_context(|env, context| {
+        let extensions_text = env
+            .new_string(extensions)
+            .map_err(|error| format!("Could not open the Android file picker: {error}"))?;
+        let result = env
+            .call_static_method(
+                jni_str!("com/crafthost/android/MainActivity"),
+                jni_str!("pickFile"),
+                jni_sig!("(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;"),
+                &[JValue::Object(context), JValue::from(&extensions_text)],
+            )
+            .map_err(|error| format!("Could not open the Android file picker: {error}"))?;
+        let object = result
+            .l()
+            .map_err(|error| format!("Android file picker failed: {error}"))?;
+        if object.as_raw().is_null() {
+            return Ok(None);
+        }
+        let text = env
+            .cast_local::<JString>(object)
+            .map_err(|error| format!("Android file picker failed: {error}"))?;
+        Ok(Some(PathBuf::from(text.to_string())))
+    })
+}
+
+/// Pick a folder. `for_new_server` creates an empty destination folder inside
+/// the app sandbox; otherwise the selected tree is copied into it.
+pub fn pick_folder(for_new_server: bool) -> Result<Option<PathBuf>, String> {
+    with_context(|env, context| {
+        let result = env
+            .call_static_method(
+                jni_str!("com/crafthost/android/MainActivity"),
+                jni_str!("pickFolder"),
+                jni_sig!("(Landroid/content/Context;Z)Ljava/lang/String;"),
+                &[JValue::Object(context), JValue::Bool(for_new_server)],
+            )
+            .map_err(|error| format!("Could not open the Android folder picker: {error}"))?;
+        let object = result
+            .l()
+            .map_err(|error| format!("Android folder picker failed: {error}"))?;
+        if object.as_raw().is_null() {
+            return Ok(None);
+        }
+        let text = env
+            .cast_local::<JString>(object)
+            .map_err(|error| format!("Android folder picker failed: {error}"))?;
+        Ok(Some(PathBuf::from(text.to_string())))
     })
 }
 

@@ -1,10 +1,13 @@
 package com.crafthost.android;
 
 import android.app.NativeActivity;
+import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.widget.Toast;
 
 import java.io.File;
@@ -12,15 +15,40 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.ref.WeakReference;
 
 /**
  * Entry activity for the native egui app. Android loads libcrafthost_native.so
  * and calls its android_main() function.
  */
 public class MainActivity extends NativeActivity {
+    private static WeakReference<MainActivity> instance;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        instance = new WeakReference<>(this);
+    }
+
+    @Override
+    protected void onDestroy() {
+        Picker.cancel();
+        WeakReference<MainActivity> ref = instance;
+        if (ref != null && ref.get() == this) {
+            instance = null;
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        Picker.handleResult(this, requestCode, resultCode, data);
+    }
+
+    private static MainActivity currentActivity() {
+        WeakReference<MainActivity> ref = instance;
+        return ref == null ? null : ref.get();
     }
 
     /** Height of the system status bar in density-independent points. */
@@ -37,6 +65,30 @@ public class MainActivity extends NativeActivity {
             dir.mkdirs();
         }
         return dir.getAbsolutePath();
+    }
+
+    /**
+     * Show the Android document picker for one file. Returns the path of the
+     * private copy, or null when the user cancels.
+     */
+    public static String pickFile(Context context, String extensions) {
+        MainActivity activity = currentActivity();
+        if (activity == null) {
+            return null;
+        }
+        return Picker.pickFile(activity, extensions);
+    }
+
+    /**
+     * Show the Android folder picker. A destination folder is created inside
+     * the app sandbox; an import folder is copied into the app sandbox.
+     */
+    public static String pickFolder(Context context, boolean forNewServer) {
+        MainActivity activity = currentActivity();
+        if (activity == null) {
+            return null;
+        }
+        return Picker.pickFolder(activity, forNewServer);
     }
 
     public static void openUrl(Context context, final String url) {
@@ -70,9 +122,23 @@ public class MainActivity extends NativeActivity {
                 android.os.Handler handler = new android.os.Handler(context.getMainLooper());
                 handler.post(() -> {
                     try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                                && !context.getPackageManager().canRequestPackageInstalls()) {
+                            Intent allow = new Intent(
+                                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:" + context.getPackageName()));
+                            allow.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            context.startActivity(allow);
+                            Toast.makeText(
+                                    context,
+                                    "Allow installs from Crafthost, then tap Open installer again.",
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
                         Uri uri = Uri.parse("content://com.crafthost.android.updates/update.apk");
                         Intent intent = new Intent(Intent.ACTION_VIEW);
                         intent.setDataAndType(uri, "application/vnd.android.package-archive");
+                        intent.setClipData(ClipData.newRawUri("update", uri));
                         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
                         context.startActivity(intent);
                     } catch (Exception error) {

@@ -66,16 +66,23 @@ $adb = "$env:ANDROID_HOME\platform-tools\adb.exe"
 & $adb shell am start -n com.crafthost.android/.MainActivity
 ```
 
-## Phone layout and limits
+## Phone layout and features
 
 - Narrow screens use a compact layout: `Servers` opens a top server drawer,
   tabs wrap, dialogs clamp to the screen width and the status bar inset keeps
   the title bar clear of system icons.
-- The file-picker buttons (folder/zip/icon/jar) return no selection on Android
-  for now because `rfd` has no Android backend.
-- Managed Java installation inside the app reports that it is not available on
-  Android yet; server folders and existing runtimes still work when the
-  device provides them.
+- File and folder pickers use the Android Storage Access Framework. Picked
+  files (zip, icon, jar) are copied into the app's private folder; imported
+  folders (world or server folder) are copied there as well. A destination
+  folder for a new server is created inside the app sandbox.
+- Managed Java installation downloads the OpenJDK Android build for Java 8,
+  17, 21 or 25 (`arm64-v8a` and `x86_64`), verifies its SHA-256, unpacks it into
+  the shared cache and copies the runtime into each server folder. The server
+  starts it with `LD_LIBRARY_PATH` pointing at the runtime's `lib` folder.
+- The manifest targets SDK 28 on purpose: Android 10 and newer block executing
+  files from the app data folder when the target SDK is 29 or higher. The
+  managed Java launcher needs that permission. The app is side-loaded, not a
+  Play Store release.
 - In-app updates: the app reads the same update feed as the desktop app,
   downloads the `android.apk` asset, verifies size and SHA-256, then hands the
   verified file to the Android package installer. The device asks once for

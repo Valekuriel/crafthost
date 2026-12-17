@@ -750,7 +750,7 @@ impl App {
             Some(Action::PickServerFolder) => {
                 if let Some(dir) = crate::rfd::FileDialog::new()
                     .set_title("Choose a folder for the server")
-                    .pick_folder()
+                    .pick_folder_for_new_server()
                 {
                     self.wizard.folder = dir.to_string_lossy().to_string();
                     self.wizard.folder_auto = false;

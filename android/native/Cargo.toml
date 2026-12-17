@@ -1,6 +1,6 @@
 [package]
 name = "crafthost-native"
-version = "0.4.7"
+version = "0.4.1"
 edition = "2021"
 description = "Native Android activity for Crafthost"
 

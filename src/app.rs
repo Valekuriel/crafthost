@@ -9629,7 +9629,10 @@ impl App {
             done: false,
             installed: None,
         };
-        let label = format!("Preparing Java {major} (Temurin JDK)");
+        let label = format!(
+            "Preparing Java {major} ({})",
+            crate::platform::java::provider_label()
+        );
         let api_base = self.java_api_base.clone();
         let job_result = result.clone();
         let job_dir = target.as_ref().map(|cfg| cfg.dir.clone());

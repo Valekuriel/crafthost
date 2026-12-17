@@ -127,6 +127,83 @@ pub mod java {
         }
     }
 
+    /// Human-readable name of the runtime provider on this platform.
+    pub fn provider_label() -> &'static str {
+        if cfg!(target_os = "android") {
+            "OpenJDK for Android (AngelAuraMC build)"
+        } else {
+            "Eclipse Temurin JDK"
+        }
+    }
+
+    /// Where a user can download a Java runtime manually.
+    pub fn manual_download_url() -> &'static str {
+        if cfg!(target_os = "android") {
+            "https://github.com/AngelAuraMC/angelauramc-openjdk-build/releases"
+        } else {
+            "https://adoptium.net/temurin/releases/"
+        }
+    }
+
+    /// Origin text stored in the runtime manifest.
+    pub fn managed_origin() -> &'static str {
+        if cfg!(target_os = "android") {
+            "downloaded from the Android OpenJDK build"
+        } else {
+            "downloaded from Adoptium"
+        }
+    }
+
+    /// Android ABI name used by the Android OpenJDK release assets.
+    pub fn android_jre_arch() -> Option<&'static str> {
+        if cfg!(target_arch = "aarch64") {
+            Some("arm64")
+        } else if cfg!(target_arch = "x86_64") {
+            Some("x86_64")
+        } else {
+            None
+        }
+    }
+
+    /// A downloadable Android JRE (OpenJDK Android build) for a Java major.
+    /// Returns `(url, sha256, release_label)`.
+    pub fn android_jre_asset(
+        major: u32,
+        arch: &str,
+    ) -> Option<(&'static str, &'static str, &'static str)> {
+        let (tag, version) = match major {
+            8 => ("download_jre8", "OpenJDK 8 for Android"),
+            17 => ("download", "OpenJDK 17 for Android"),
+            21 => ("download_jre21", "OpenJDK 21 for Android"),
+            25 => ("download_jre25", "OpenJDK 25 for Android"),
+            _ => return None,
+        };
+        let checksum = match (major, arch) {
+            (8, "arm64") => "9a59124d9791957d55c68be664ab76831f336cf2e1e1cd4414220c6fdbf0e06d",
+            (8, "x86_64") => "b1fbcef4965c17925894febe8216d089c6dd47b37950b5f945a89616443c1d0e",
+            (17, "arm64") => "e162c860fe05ee4a4e4af7606437419879f6c748386a7b09fa77d10db6a64091",
+            (17, "x86_64") => "893e27d2aed8b40407f29fe939e2a0f193e5d55f72892a303db634b0808a2b61",
+            (21, "arm64") => "8d41ec401ee59f7722df60ed991f81ad146e130452804bfdd8a05d3436f7bbfe",
+            (21, "x86_64") => "cb88723961f5f9ad63afa1f212eb199816c27cabfd7dc66567bde1d8fb69713b",
+            (25, "arm64") => "d3eb7afe2240c26728a1bb440502c5f18ac3883e932d202dd7f0c9bcbbce4c37",
+            (25, "x86_64") => "7fca862ee1b2d5fe23cd9c9c3d9b7ad3c241947ad1a6cc9464ef2e674867105d",
+            _ => return None,
+        };
+        let url = match (major, arch) {
+            (8, "arm64") => "https://github.com/AngelAuraMC/angelauramc-openjdk-build/releases/download/download_jre8/jre8-android-arm64.tar.xz",
+            (8, "x86_64") => "https://github.com/AngelAuraMC/angelauramc-openjdk-build/releases/download/download_jre8/jre8-android-x86_64.tar.xz",
+            (17, "arm64") => "https://github.com/AngelAuraMC/angelauramc-openjdk-build/releases/download/download/jre17-android-arm64.tar.xz",
+            (17, "x86_64") => "https://github.com/AngelAuraMC/angelauramc-openjdk-build/releases/download/download/jre17-android-x86_64.tar.xz",
+            (21, "arm64") => "https://github.com/AngelAuraMC/angelauramc-openjdk-build/releases/download/download_jre21/jre21-android-arm64.tar.xz",
+            (21, "x86_64") => "https://github.com/AngelAuraMC/angelauramc-openjdk-build/releases/download/download_jre21/jre21-android-x86_64.tar.xz",
+            (25, "arm64") => "https://github.com/AngelAuraMC/angelauramc-openjdk-build/releases/download/download_jre25/jre25-android-arm64.tar.xz",
+            (25, "x86_64") => "https://github.com/AngelAuraMC/angelauramc-openjdk-build/releases/download/download_jre25/jre25-android-x86_64.tar.xz",
+            _ => return None,
+        };
+        let _ = tag;
+        Some((url, checksum, version))
+    }
+
     /// Adoptium's OS and architecture names used by the release API.
     pub fn adoptium_platform() -> (&'static str, &'static str) {
         let os = if cfg!(windows) {
@@ -144,9 +221,11 @@ pub mod java {
         (os, arch)
     }
 
-    /// The archive format Adoptium publishes for this platform.
+    /// The archive format the managed runtime uses on this platform.
     pub fn archive_name() -> &'static str {
-        if cfg!(windows) {
+        if cfg!(target_os = "android") {
+            "jre-android.tar.xz"
+        } else if cfg!(windows) {
             "jdk.zip"
         } else {
             "jdk.tar.gz"
