@@ -1546,10 +1546,12 @@ impl App {
         // Pro pickers change only the draft. Nothing is copied over an existing
         // folder or jar: the picked files are validated and recorded.
         if pro_pick_folder {
-            if let Some(folder) = crate::rfd::FileDialog::new()
-                .set_title("Choose an existing Minecraft server folder")
-                .pick_folder()
-            {
+            if let Some(folder) = self.pick_folder_for(
+                crate::rfd::FileDialog::new()
+                    .set_title("Choose an existing Minecraft server folder"),
+                false,
+                crate::rfd::PickAction::ProFolder(id.to_string()),
+            ) {
                 match pro::apply_custom_folder(&mut cfg, &folder) {
                     Ok(detected) => {
                         props = Properties::load(&cfg.dir);
@@ -1567,11 +1569,12 @@ impl App {
             }
         }
         if pro_pick_jar {
-            if let Some(jar) = crate::rfd::FileDialog::new()
-                .set_title("Choose a Minecraft server jar")
-                .add_filter("Java server jar", &["jar"])
-                .pick_file()
-            {
+            if let Some(jar) = self.pick_file_for(
+                crate::rfd::FileDialog::new()
+                    .set_title("Choose a Minecraft server jar")
+                    .add_filter("Java server jar", &["jar"]),
+                crate::rfd::PickAction::CustomJar(id.to_string()),
+            ) {
                 match pro::apply_custom_jar(&mut cfg, &jar) {
                     Ok(detected) => self.toast(
                         format!(

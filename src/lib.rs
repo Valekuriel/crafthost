@@ -44,16 +44,34 @@ pub mod pro;
 pub mod process_state;
 pub mod resources;
 // Desktop uses the native rfd picker. Android has no rfd backend, so the
-// shared UI talks to the Android Storage Access Framework instead. Picked
-// files and folders are copied into the app sandbox and returned as paths.
+// shared UI starts the Android Storage Access Framework instead and polls the
+// result later. Blocking the native thread while the system picker is open
+// would freeze input dispatch and Android would kill the app with an ANR.
 pub mod rfd {
     use std::path::PathBuf;
+
+    /// What the picked file or folder is for. Android delivers the result on a
+    /// later frame, so the UI needs to remember which action started the pick.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum PickAction {
+        NewServerFolder,
+        ImportServerFolder,
+        WorldFolder,
+        WorldZip,
+        WizardServerFolder,
+        WizardWorldFolder,
+        WizardWorldZip,
+        TestJoinClient,
+        ServerIcon(String),
+        ProFolder(String),
+        CustomJar(String),
+    }
 
     pub struct FileDialog {
         #[cfg(not(target_os = "android"))]
         inner: ::rfd::FileDialog,
         #[cfg(target_os = "android")]
-        extensions: Vec<String>,
+        pub(crate) extensions: Vec<String>,
     }
 
     impl Default for FileDialog {
@@ -104,6 +122,9 @@ pub mod rfd {
             self
         }
 
+        /// Desktop blocks inside the native picker. Android callers use
+        /// `App::pick_file_for` / `App::pick_folder_for`, which return None and
+        /// deliver the result on a later frame.
         pub fn pick_folder(self) -> Option<PathBuf> {
             #[cfg(not(target_os = "android"))]
             {
@@ -111,15 +132,11 @@ pub mod rfd {
             }
             #[cfg(target_os = "android")]
             {
-                crate::android::pick_folder(false)
-                    .map_err(|error| crate::applog::info(&error))
-                    .ok()
-                    .flatten()
+                None
             }
         }
 
-        /// Destination folder for a new server. Android creates it inside the
-        /// app sandbox; desktop shows the normal folder picker.
+        /// Destination folder for a new server.
         pub fn pick_folder_for_new_server(self) -> Option<PathBuf> {
             #[cfg(not(target_os = "android"))]
             {
@@ -127,10 +144,7 @@ pub mod rfd {
             }
             #[cfg(target_os = "android")]
             {
-                crate::android::pick_folder(true)
-                    .map_err(|error| crate::applog::info(&error))
-                    .ok()
-                    .flatten()
+                None
             }
         }
 
@@ -141,11 +155,7 @@ pub mod rfd {
             }
             #[cfg(target_os = "android")]
             {
-                let extensions = self.extensions.join(",");
-                crate::android::pick_file(&extensions)
-                    .map_err(|error| crate::applog::info(&error))
-                    .ok()
-                    .flatten()
+                None
             }
         }
 
@@ -157,6 +167,90 @@ pub mod rfd {
             }
             #[cfg(target_os = "android")]
             {
+                None
+            }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    struct PendingPick {
+        id: i32,
+        action: PickAction,
+    }
+
+    #[cfg(target_os = "android")]
+    static PENDING_PICK: std::sync::Mutex<Option<PendingPick>> = std::sync::Mutex::new(None);
+
+    #[cfg(target_os = "android")]
+    static NEXT_PICK_ID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+
+    #[cfg(target_os = "android")]
+    fn begin_pick(
+        action: PickAction,
+        start: impl FnOnce(i32) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        {
+            let guard = PENDING_PICK
+                .lock()
+                .map_err(|_| "The Android picker state is unavailable.".to_string())?;
+            if guard.is_some() {
+                return Err("A file picker is already open.".to_string());
+            }
+        }
+        let id = NEXT_PICK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !start(id)? {
+            return Err("A file picker is already open.".to_string());
+        }
+        let mut guard = PENDING_PICK
+            .lock()
+            .map_err(|_| "The Android picker state is unavailable.".to_string())?;
+        *guard = Some(PendingPick { id, action });
+        Ok(())
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn begin_file(dialog: FileDialog, action: PickAction) -> Result<(), String> {
+        let extensions = dialog.extensions.join(",");
+        begin_pick(action, |id| {
+            crate::android::request_pick_file(&extensions, id)
+        })
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn begin_folder(for_new_server: bool, action: PickAction) -> Result<(), String> {
+        begin_pick(action, |id| {
+            crate::android::request_pick_folder(for_new_server, id)
+        })
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn pick_pending() -> bool {
+        PENDING_PICK
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Finished Android pick as `(action, path)`. A None path means the user
+    /// cancelled or the copy failed; the pending action is then cleared too.
+    #[cfg(target_os = "android")]
+    pub fn take_pick_result() -> Option<(PickAction, Option<PathBuf>)> {
+        match crate::android::take_pick_result() {
+            Ok(Some((id, path))) => {
+                let mut guard = PENDING_PICK.lock().ok()?;
+                let pending = guard.take()?;
+                if pending.id == id {
+                    Some((pending.action, path))
+                } else {
+                    None
+                }
+            }
+            Ok(None) => None,
+            Err(error) => {
+                crate::applog::info(&error);
+                if let Ok(mut guard) = PENDING_PICK.lock() {
+                    *guard = None;
+                }
                 None
             }
         }

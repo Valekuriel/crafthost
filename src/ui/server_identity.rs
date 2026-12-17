@@ -18,6 +18,38 @@ use crate::{motd, server_icon, theme};
 static NEXT_DRAFT_TEXTURE: AtomicU64 = AtomicU64::new(1);
 
 impl App {
+    /// Turn a picked image into the pending 64×64 icon draft. Used directly on
+    /// desktop and from the async Android picker result on a later frame.
+    pub(crate) fn apply_picked_server_icon(&mut self, id: &str, path: &Path) {
+        match server_icon::prepare(path) {
+            Ok(prepared) => {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [
+                        server_icon::ICON_SIZE as usize,
+                        server_icon::ICON_SIZE as usize,
+                    ],
+                    &prepared.rgba,
+                );
+                let number = NEXT_DRAFT_TEXTURE.fetch_add(1, Ordering::Relaxed);
+                let texture = self.ctx.load_texture(
+                    format!("crafthost-server-icon-draft-{number}"),
+                    image,
+                    egui::TextureOptions::NEAREST,
+                );
+                self.icon_draft = Some(ServerIconDraft {
+                    server_id: id.to_string(),
+                    png: prepared.png,
+                    texture,
+                });
+                self.toast(
+                    "Image cropped to 64×64. Check the preview, then press Save icon.",
+                    false,
+                );
+            }
+            Err(error) => self.toast(error, true),
+        }
+    }
+
     pub(crate) fn server_identity_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -353,38 +385,13 @@ impl App {
             self.toast("You have view-only access to this server.", true);
         }
         if pick_icon && can_control {
-            let picked = crate::rfd::FileDialog::new()
-                .set_title("Choose a server icon")
-                .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-                .pick_file();
-            if let Some(path) = picked {
-                match server_icon::prepare(&path) {
-                    Ok(prepared) => {
-                        let image = egui::ColorImage::from_rgba_unmultiplied(
-                            [
-                                server_icon::ICON_SIZE as usize,
-                                server_icon::ICON_SIZE as usize,
-                            ],
-                            &prepared.rgba,
-                        );
-                        let number = NEXT_DRAFT_TEXTURE.fetch_add(1, Ordering::Relaxed);
-                        let texture = ui.ctx().load_texture(
-                            format!("crafthost-server-icon-draft-{number}"),
-                            image,
-                            egui::TextureOptions::NEAREST,
-                        );
-                        self.icon_draft = Some(ServerIconDraft {
-                            server_id: id.to_string(),
-                            png: prepared.png,
-                            texture,
-                        });
-                        self.toast(
-                            "Image cropped to 64×64. Check the preview, then press Save icon.",
-                            false,
-                        );
-                    }
-                    Err(error) => self.toast(error, true),
-                }
+            if let Some(path) = self.pick_file_for(
+                crate::rfd::FileDialog::new()
+                    .set_title("Choose a server icon")
+                    .add_filter("Images", &["png", "jpg", "jpeg", "webp"]),
+                crate::rfd::PickAction::ServerIcon(id.to_string()),
+            ) {
+                self.apply_picked_server_icon(id, &path);
             }
         }
 

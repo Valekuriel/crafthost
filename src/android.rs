@@ -84,56 +84,82 @@ pub fn install_apk(path: &Path) -> Result<(), String> {
     })
 }
 
-/// Pick one document and return the private app copy. `extensions` is a
-/// comma-separated list such as `zip` or `png,jpg`. Returns `None` on cancel.
-pub fn pick_file(extensions: &str) -> Result<Option<PathBuf>, String> {
+/// Start the Android document picker for one file. `extensions` is a
+/// comma-separated list such as `zip` or `png,jpg`. The call returns at once;
+/// the picked private copy is read later through [`take_pick_result`].
+pub fn request_pick_file(extensions: &str, id: i32) -> Result<bool, String> {
     with_context(|env, context| {
         let extensions_text = env
             .new_string(extensions)
             .map_err(|error| format!("Could not open the Android file picker: {error}"))?;
-        let result = env
-            .call_static_method(
-                jni_str!("com/crafthost/android/MainActivity"),
-                jni_str!("pickFile"),
-                jni_sig!("(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;"),
-                &[JValue::Object(context), JValue::from(&extensions_text)],
-            )
-            .map_err(|error| format!("Could not open the Android file picker: {error}"))?;
-        let object = result
-            .l()
-            .map_err(|error| format!("Android file picker failed: {error}"))?;
-        if object.as_raw().is_null() {
-            return Ok(None);
-        }
-        let text = env
-            .cast_local::<JString>(object)
-            .map_err(|error| format!("Android file picker failed: {error}"))?;
-        Ok(Some(PathBuf::from(text.to_string())))
+        env.call_static_method(
+            jni_str!("com/crafthost/android/MainActivity"),
+            jni_str!("requestPickFile"),
+            jni_sig!("(Landroid/content/Context;Ljava/lang/String;I)Z"),
+            &[
+                JValue::Object(context),
+                JValue::from(&extensions_text),
+                JValue::Int(id),
+            ],
+        )
+        .map_err(|error| format!("Could not open the Android file picker: {error}"))?
+        .z()
+        .map_err(|error| format!("Could not open the Android file picker: {error}"))
     })
 }
 
-/// Pick a folder. `for_new_server` creates an empty destination folder inside
-/// the app sandbox; otherwise the selected tree is copied into it.
-pub fn pick_folder(for_new_server: bool) -> Result<Option<PathBuf>, String> {
+/// Start the Android folder picker. `for_new_server` creates an empty
+/// destination folder inside the app sandbox; otherwise the selected tree is
+/// copied into the app sandbox. The result is polled through
+/// [`take_pick_result`].
+pub fn request_pick_folder(for_new_server: bool, id: i32) -> Result<bool, String> {
     with_context(|env, context| {
+        env.call_static_method(
+            jni_str!("com/crafthost/android/MainActivity"),
+            jni_str!("requestPickFolder"),
+            jni_sig!("(Landroid/content/Context;ZI)Z"),
+            &[
+                JValue::Object(context),
+                JValue::Bool(for_new_server),
+                JValue::Int(id),
+            ],
+        )
+        .map_err(|error| format!("Could not open the Android folder picker: {error}"))?
+        .z()
+        .map_err(|error| format!("Could not open the Android folder picker: {error}"))
+    })
+}
+
+/// Read one finished pick from the Java side. `None` means the picker is still
+/// open; `Some((id, None))` means it was cancelled or failed.
+pub fn take_pick_result() -> Result<Option<(i32, Option<PathBuf>)>, String> {
+    with_context(|env, _context| {
         let result = env
             .call_static_method(
                 jni_str!("com/crafthost/android/MainActivity"),
-                jni_str!("pickFolder"),
-                jni_sig!("(Landroid/content/Context;Z)Ljava/lang/String;"),
-                &[JValue::Object(context), JValue::Bool(for_new_server)],
+                jni_str!("takePickerResult"),
+                jni_sig!("()Ljava/lang/String;"),
+                &[],
             )
-            .map_err(|error| format!("Could not open the Android folder picker: {error}"))?;
+            .map_err(|error| format!("Android picker result failed: {error}"))?;
         let object = result
             .l()
-            .map_err(|error| format!("Android folder picker failed: {error}"))?;
+            .map_err(|error| format!("Android picker result failed: {error}"))?;
         if object.as_raw().is_null() {
             return Ok(None);
         }
         let text = env
             .cast_local::<JString>(object)
-            .map_err(|error| format!("Android folder picker failed: {error}"))?;
-        Ok(Some(PathBuf::from(text.to_string())))
+            .map_err(|error| format!("Android picker result failed: {error}"))?;
+        let raw = text.to_string();
+        let (id_text, path_text) = raw
+            .split_once('\n')
+            .ok_or_else(|| "Android picker result was malformed".to_string())?;
+        let id = id_text
+            .parse::<i32>()
+            .map_err(|error| format!("Android picker result was malformed: {error}"))?;
+        let path = (!path_text.is_empty()).then(|| PathBuf::from(path_text));
+        Ok(Some((id, path)))
     })
 }
 

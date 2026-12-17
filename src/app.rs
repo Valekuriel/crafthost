@@ -1744,10 +1744,20 @@ impl App {
     /// window paints first.
     pub fn new(ctx: &egui::Context) -> Self {
         let mut app = Self::construct(ctx);
-        app.start_chooser_open = app.cfg.ask_on_start.0;
         app.heartbeat = crate::heartbeat::Heartbeat::start(app.cfg.share_anonymous_usage.0);
-        if !app.cfg.ask_on_start.0 {
-            app.apply_remembered_start_mode();
+        // Android has no desktop servers, web panel or CLI terminal to choose
+        // between; it always opens the server list. The desktop start chooser
+        // only offered desktop-only modes there and swallowed the first launch.
+        #[cfg(not(target_os = "android"))]
+        {
+            app.start_chooser_open = app.cfg.ask_on_start.0;
+            if !app.cfg.ask_on_start.0 {
+                app.apply_remembered_start_mode();
+            }
+        }
+        #[cfg(target_os = "android")]
+        {
+            app.start_chooser_open = false;
         }
         app
     }
@@ -12826,22 +12836,176 @@ impl App {
         self.ctx.request_repaint();
     }
 
+    /// Show a file picker on desktop. On Android this starts the system picker
+    /// without blocking and returns None; the result arrives in
+    /// `poll_android_pick` on a later frame.
+    pub fn pick_file_for(
+        &mut self,
+        dialog: crate::rfd::FileDialog,
+        action: crate::rfd::PickAction,
+    ) -> Option<PathBuf> {
+        #[cfg(target_os = "android")]
+        {
+            match crate::rfd::begin_file(dialog, action) {
+                Ok(()) => self
+                    .ctx
+                    .request_repaint_after(std::time::Duration::from_millis(150)),
+                Err(error) => self.toast(error, true),
+            }
+            None
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = action;
+            dialog.pick_file()
+        }
+    }
+
+    /// Show a folder picker on desktop. On Android this starts the system
+    /// picker without blocking and returns None.
+    pub fn pick_folder_for(
+        &mut self,
+        dialog: crate::rfd::FileDialog,
+        for_new_server: bool,
+        action: crate::rfd::PickAction,
+    ) -> Option<PathBuf> {
+        #[cfg(target_os = "android")]
+        {
+            let _ = dialog;
+            match crate::rfd::begin_folder(for_new_server, action) {
+                Ok(()) => self
+                    .ctx
+                    .request_repaint_after(std::time::Duration::from_millis(150)),
+                Err(error) => self.toast(error, true),
+            }
+            None
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = action;
+            if for_new_server {
+                dialog.pick_folder_for_new_server()
+            } else {
+                dialog.pick_folder()
+            }
+        }
+    }
+
+    fn poll_android_pick(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "android")]
+        {
+            if crate::rfd::pick_pending() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(150));
+                if let Some((action, path)) = crate::rfd::take_pick_result() {
+                    if let Some(path) = path {
+                        self.handle_picked_path(action, path);
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = ctx;
+        }
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn handle_picked_path(&mut self, action: crate::rfd::PickAction, path: PathBuf) {
+        use crate::rfd::PickAction;
+        match action {
+            PickAction::NewServerFolder => {
+                if self.new.open {
+                    self.new.dir = path.to_string_lossy().to_string();
+                }
+            }
+            PickAction::ImportServerFolder => self.finish_import_folder(path),
+            PickAction::WorldFolder | PickAction::WorldZip => self.accept_world_pick(path),
+            PickAction::WizardServerFolder => {
+                self.wizard.folder = path.to_string_lossy().to_string();
+                self.wizard.folder_auto = false;
+            }
+            PickAction::WizardWorldFolder | PickAction::WizardWorldZip => {
+                self.scan_wizard_world(path);
+            }
+            PickAction::TestJoinClient => {
+                self.cfg.join_client_path = path.display().to_string();
+                self.cfg.save();
+            }
+            PickAction::ServerIcon(id) => self.apply_picked_server_icon(&id, &path),
+            PickAction::ProFolder(id) => self.apply_picked_pro_folder(&id, &path),
+            PickAction::CustomJar(id) => self.apply_picked_custom_jar(&id, &path),
+        }
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn apply_picked_pro_folder(&mut self, id: &str, folder: &Path) {
+        let outcome: Result<String, String> = {
+            let Some(state) = self.server_ui.get_mut(id) else {
+                return;
+            };
+            let Some(cfg) = state.draft.as_mut() else {
+                return;
+            };
+            match crate::pro::apply_custom_folder(cfg, folder) {
+                Ok(detected) => {
+                    let dir = cfg.dir.clone();
+                    state.props = minecraft::Properties::load(&dir);
+                    Ok(format!(
+                        "Pro folder recorded: {} (detected {}). Press Save Pro & runtime to keep it.",
+                        dir.display(),
+                        detected.software
+                    ))
+                }
+                Err(error) => Err(error),
+            }
+        };
+        match outcome {
+            Ok(message) => self.toast(message, false),
+            Err(error) => self.toast(error, true),
+        }
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn apply_picked_custom_jar(&mut self, id: &str, jar: &Path) {
+        let outcome: Result<String, String> = {
+            let Some(state) = self.server_ui.get_mut(id) else {
+                return;
+            };
+            let Some(cfg) = state.draft.as_mut() else {
+                return;
+            };
+            match crate::pro::apply_custom_jar(cfg, jar) {
+                Ok(detected) => Ok(format!(
+                    "Pro jar recorded: {} (detected {}). Press Save Pro & runtime to keep it.",
+                    cfg.jar, detected.software
+                )),
+                Err(error) => Err(error),
+            }
+        };
+        match outcome {
+            Ok(message) => self.toast(message, false),
+            Err(error) => self.toast(error, true),
+        }
+    }
+
     pub fn pick_world_folder(&mut self) {
-        let Some(folder) = crate::rfd::FileDialog::new()
-            .set_title("Choose a Minecraft world or saves folder")
-            .pick_folder()
-        else {
+        let Some(folder) = self.pick_folder_for(
+            crate::rfd::FileDialog::new().set_title("Choose a Minecraft world or saves folder"),
+            false,
+            crate::rfd::PickAction::WorldFolder,
+        ) else {
             return;
         };
         self.accept_world_pick(folder);
     }
 
     pub fn pick_world_zip(&mut self) {
-        let Some(file) = crate::rfd::FileDialog::new()
-            .set_title("Choose a Minecraft world .zip")
-            .add_filter("Minecraft world zip", &["zip"])
-            .pick_file()
-        else {
+        let Some(file) = self.pick_file_for(
+            crate::rfd::FileDialog::new()
+                .set_title("Choose a Minecraft world .zip")
+                .add_filter("Minecraft world zip", &["zip"]),
+            crate::rfd::PickAction::WorldZip,
+        ) else {
             return;
         };
         self.accept_world_pick(file);
@@ -12911,12 +13075,17 @@ impl App {
     }
 
     pub fn import_folder(&mut self) {
-        let Some(folder) = crate::rfd::FileDialog::new()
-            .set_title("Choose a Minecraft server folder")
-            .pick_folder()
-        else {
+        let Some(folder) = self.pick_folder_for(
+            crate::rfd::FileDialog::new().set_title("Choose a Minecraft server folder"),
+            false,
+            crate::rfd::PickAction::ImportServerFolder,
+        ) else {
             return;
         };
+        self.finish_import_folder(folder);
+    }
+
+    fn finish_import_folder(&mut self, folder: PathBuf) {
         let Some(jar) = minecraft::find_server_jar(&folder) else {
             self.toast("That folder has no .jar file to run.", true);
             return;
@@ -13509,13 +13678,17 @@ fn small_stat(ui: &mut egui::Ui, label: &str, value: &str) {
 /// One tile in the server view's section bar. The button owns the click and
 /// the accessible name; the frame only supplies the selected tile look.
 fn tab_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
-    let response = ui.add_sized(
-        egui::vec2(0.0, theme::TAB_HEIGHT),
+    // Natural text width plus the normal button padding: `horizontal_wrapped`
+    // needs a real width to decide where the next tab wraps on phones. A fixed
+    // zero-width allocation made every tab report width 0, so the row never
+    // wrapped and Settings/Test join were clipped off screen.
+    let response = ui.add(
         egui::Button::new(RichText::new(label).size(11.5).color(if selected {
             theme::accent()
         } else {
             theme::muted()
         }))
+        .min_size(egui::vec2(0.0, theme::TAB_HEIGHT))
         .fill(if selected {
             theme::card_selected()
         } else {
@@ -13719,6 +13892,7 @@ impl App {
             self.theme_applied = true;
         }
         self.ctx = ctx.clone();
+        self.poll_android_pick(ctx);
         self.tick(ctx);
         self.sync_dashboard();
 

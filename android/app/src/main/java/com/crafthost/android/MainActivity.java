@@ -68,27 +68,26 @@ public class MainActivity extends NativeActivity {
     }
 
     /**
-     * Show the Android document picker for one file. Returns the path of the
-     * private copy, or null when the user cancels.
+     * Start the Android document picker for one file. The result is polled
+     * later through takePickerResult; this call never blocks the native UI.
      */
-    public static String pickFile(Context context, String extensions) {
+    public static boolean requestPickFile(Context context, String extensions, int id) {
         MainActivity activity = currentActivity();
-        if (activity == null) {
-            return null;
-        }
-        return Picker.pickFile(activity, extensions);
+        return activity != null && Picker.pickFile(activity, extensions, id);
     }
 
     /**
-     * Show the Android folder picker. A destination folder is created inside
+     * Start the Android folder picker. A destination folder is created inside
      * the app sandbox; an import folder is copied into the app sandbox.
      */
-    public static String pickFolder(Context context, boolean forNewServer) {
+    public static boolean requestPickFolder(Context context, boolean forNewServer, int id) {
         MainActivity activity = currentActivity();
-        if (activity == null) {
-            return null;
-        }
-        return Picker.pickFolder(activity, forNewServer);
+        return activity != null && Picker.pickFolder(activity, forNewServer, id);
+    }
+
+    /** Finished pick as "id\npath" (empty path means cancelled), or null. */
+    public static String takePickerResult() {
+        return Picker.takeResult();
     }
 
     public static void openUrl(Context context, final String url) {

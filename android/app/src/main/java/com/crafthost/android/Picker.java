@@ -14,33 +14,36 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 
 /**
  * Storage Access Framework pickers for the native UI.
  *
- * The Rust UI thread blocks on the returned latch while the Java UI thread
- * shows the Android picker. The picked document is copied into the app's
- * private folder so the rest of the Rust code can use normal file paths.
+ * The native app thread must never block while Android shows the system
+ * picker: blocking it freezes input dispatch for the Crafthost window and
+ * Android kills the activity with an ANR. Requests are therefore asynchronous:
+ * start one picker with an id, keep drawing the app, and poll the finished
+ * result later. The picked document is copied into the app's private folder so
+ * the rest of the Rust code can use normal file paths.
  */
 final class Picker {
     private static final int REQUEST_FILE = 4101;
     private static final int REQUEST_FOLDER = 4102;
     private static final Object LOCK = new Object();
 
-    private static CountDownLatch latch;
-    private static String result;
-    private static boolean copyFolder;
-    private static boolean destinationFolder;
+    private static int pendingId;
+    private static boolean pendingFolder;
+    private static boolean pendingDestination;
+
+    private static boolean finished;
+    private static int finishedId;
+    private static String finishedPath;
 
     private Picker() {
     }
 
-    static String pickFile(Activity activity, String extensions) {
-        CountDownLatch wait = begin(false, false);
-        if (wait == null) {
-            return null;
+    static boolean pickFile(Activity activity, String extensions, int id) {
+        if (!begin(id, false, false)) {
+            return false;
         }
         activity.runOnUiThread(() -> {
             try {
@@ -54,16 +57,15 @@ final class Picker {
                 intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 activity.startActivityForResult(intent, REQUEST_FILE);
             } catch (Exception error) {
-                fail(activity, "Could not open the Android file picker: " + error.getMessage());
+                fail(activity, id, "Could not open the Android file picker: " + error.getMessage());
             }
         });
-        return await(wait);
+        return true;
     }
 
-    static String pickFolder(Activity activity, boolean forNewServer) {
-        CountDownLatch wait = begin(true, forNewServer);
-        if (wait == null) {
-            return null;
+    static boolean pickFolder(Activity activity, boolean forNewServer, int id) {
+        if (!begin(id, true, forNewServer)) {
+            return false;
         }
         activity.runOnUiThread(() -> {
             try {
@@ -72,54 +74,22 @@ final class Picker {
                         | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
                 activity.startActivityForResult(intent, REQUEST_FOLDER);
             } catch (Exception error) {
-                fail(activity, "Could not open the Android folder picker: " + error.getMessage());
+                fail(activity, id, "Could not open the Android folder picker: " + error.getMessage());
             }
         });
-        return await(wait);
+        return true;
     }
 
-    private static CountDownLatch begin(boolean folder, boolean destination) {
+    private static boolean begin(int id, boolean folder, boolean destination) {
         synchronized (LOCK) {
-            if (latch != null) {
-                return null;
+            if (pendingId != 0) {
+                return false;
             }
-            latch = new CountDownLatch(1);
-            result = null;
-            copyFolder = folder;
-            destinationFolder = destination;
-            return latch;
+            pendingId = id;
+            pendingFolder = folder;
+            pendingDestination = destination;
+            return true;
         }
-    }
-
-    private static String await(CountDownLatch wait) {
-        try {
-            if (!wait.await(30, TimeUnit.MINUTES)) {
-                finish(null);
-            }
-        } catch (InterruptedException error) {
-            Thread.currentThread().interrupt();
-            finish(null);
-        }
-        synchronized (LOCK) {
-            String value = result;
-            latch = null;
-            result = null;
-            return value;
-        }
-    }
-
-    private static void finish(String value) {
-        synchronized (LOCK) {
-            result = value;
-            if (latch != null) {
-                latch.countDown();
-            }
-        }
-    }
-
-    private static void fail(Activity activity, String message) {
-        Toast.makeText(activity, message, Toast.LENGTH_LONG).show();
-        finish(null);
     }
 
     /** Called from MainActivity.onActivityResult on the Android UI thread. */
@@ -127,31 +97,68 @@ final class Picker {
         if (requestCode != REQUEST_FILE && requestCode != REQUEST_FOLDER) {
             return;
         }
+        final int id;
+        final boolean folder;
+        final boolean destination;
+        synchronized (LOCK) {
+            if (pendingId == 0) {
+                return;
+            }
+            id = pendingId;
+            folder = pendingFolder;
+            destination = pendingDestination;
+            pendingId = 0;
+        }
         if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
-            finish(null);
+            complete(id, null);
             return;
         }
         final Uri uri = data.getData();
-        final boolean folder = requestCode == REQUEST_FOLDER;
-        final boolean destination;
-        synchronized (LOCK) {
-            destination = destinationFolder;
-        }
         new Thread(() -> {
             try {
                 String path = folder
                         ? copyTree(activity, uri, destination)
                         : copyFile(activity, uri);
-                finish(path);
+                complete(id, path);
             } catch (Exception error) {
-                fail(activity, "Could not copy the selected item: " + error.getMessage());
+                fail(activity, id, "Could not copy the selected item: " + error.getMessage());
             }
         }, "crafthost-picker").start();
     }
 
+    private static void complete(int id, String path) {
+        synchronized (LOCK) {
+            finished = true;
+            finishedId = id;
+            finishedPath = path;
+        }
+    }
+
+    private static void fail(Activity activity, int id, String message) {
+        activity.runOnUiThread(
+                () -> Toast.makeText(activity, message, Toast.LENGTH_LONG).show());
+        complete(id, null);
+    }
+
+    /** Returns "id\npath" for the next finished pick, or null while none is ready. */
+    static String takeResult() {
+        synchronized (LOCK) {
+            if (!finished) {
+                return null;
+            }
+            String value = finishedId + "\n" + (finishedPath == null ? "" : finishedPath);
+            finished = false;
+            finishedId = 0;
+            finishedPath = null;
+            return value;
+        }
+    }
+
     /** Release a waiting native call when the activity goes away. */
     static void cancel() {
-        finish(null);
+        synchronized (LOCK) {
+            pendingId = 0;
+        }
     }
 
     private static File baseDir(Activity activity, String child) {

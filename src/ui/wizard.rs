@@ -748,35 +748,39 @@ impl App {
                 self.wizard.port_auto = true;
             }
             Some(Action::PickServerFolder) => {
-                if let Some(dir) = crate::rfd::FileDialog::new()
-                    .set_title("Choose a folder for the server")
-                    .pick_folder_for_new_server()
-                {
+                if let Some(dir) = self.pick_folder_for(
+                    crate::rfd::FileDialog::new().set_title("Choose a folder for the server"),
+                    true,
+                    crate::rfd::PickAction::WizardServerFolder,
+                ) {
                     self.wizard.folder = dir.to_string_lossy().to_string();
                     self.wizard.folder_auto = false;
                 }
             }
             Some(Action::PickWorldFolder) => {
-                if let Some(dir) = crate::rfd::FileDialog::new()
-                    .set_title("Choose a Minecraft world or saves folder")
-                    .pick_folder()
-                {
+                if let Some(dir) = self.pick_folder_for(
+                    crate::rfd::FileDialog::new()
+                        .set_title("Choose a Minecraft world or saves folder"),
+                    false,
+                    crate::rfd::PickAction::WizardWorldFolder,
+                ) {
                     self.scan_wizard_world(dir);
                 }
             }
             Some(Action::PickWorldZip) => {
-                if let Some(file) = crate::rfd::FileDialog::new()
-                    .set_title("Choose a Minecraft world .zip")
-                    .add_filter("Minecraft world zip", &["zip"])
-                    .pick_file()
-                {
+                if let Some(file) = self.pick_file_for(
+                    crate::rfd::FileDialog::new()
+                        .set_title("Choose a Minecraft world .zip")
+                        .add_filter("Minecraft world zip", &["zip"]),
+                    crate::rfd::PickAction::WizardWorldZip,
+                ) {
                     self.scan_wizard_world(file);
                 }
             }
         }
     }
 
-    fn scan_wizard_world(&mut self, path: std::path::PathBuf) {
+    pub(crate) fn scan_wizard_world(&mut self, path: std::path::PathBuf) {
         match crate::world_import::scan(&path) {
             Ok(worlds) if !worlds.is_empty() => self.wizard.set_import_options(worlds),
             Ok(_) => {

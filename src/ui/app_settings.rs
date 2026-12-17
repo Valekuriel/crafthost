@@ -713,7 +713,10 @@ impl App {
             );
         });
         if browse {
-            if let Some(file) = crate::rfd::FileDialog::new().pick_file() {
+            if let Some(file) = self.pick_file_for(
+                crate::rfd::FileDialog::new(),
+                crate::rfd::PickAction::TestJoinClient,
+            ) {
                 self.cfg.join_client_path = file.display().to_string();
                 changed = true;
             }
