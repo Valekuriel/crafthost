@@ -19665,8 +19665,13 @@ fn crafthost_settings_is_available_without_creating_a_server() {
     );
     harness.get_by_label("Updates");
     harness.get_by_label("Check for updates");
+    #[cfg(not(target_os = "linux"))]
     harness.get_by_label(
         "Install and restart restarts Crafthost and keeps running servers running. Update on exit waits until you close the app. Skip this version hides automatic offers; manual checks still show it.",
+    );
+    #[cfg(target_os = "linux")]
+    harness.get_by_label(
+        "The system package manager may ask for your administrator password. Crafthost never starts apt, dnf or zypper with root rights. After the install finishes, close and reopen Crafthost to run the new version; your servers keep running.",
     );
     snapshot(&mut harness, "31-crafthost-settings");
 
