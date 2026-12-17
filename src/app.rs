@@ -1519,6 +1519,10 @@ pub struct App {
     pub restore_failures: Vec<RestoreFailure>,
 
     pub firewall: Async<u32>,
+    pub defender_check: Async<bool>,
+    pub defender_add: Async<Result<(), String>>,
+    pub defender_checked: bool,
+    pub defender_exclusion: Option<bool>,
     pub firewall_prompt: Option<FirewallPrompt>,
     pub firewall_pending_start: Option<String>,
     /// Java path for the in-flight Allow Java request; persisted into the
@@ -1980,6 +1984,10 @@ impl App {
             delete_grace: Duration::from_secs(10),
             restore_failures: Vec::new(),
             firewall: Async::new(),
+            defender_check: Async::new(),
+            defender_add: Async::new(),
+            defender_checked: false,
+            defender_exclusion: None,
             firewall_prompt: None,
             firewall_pending_start: None,
             firewall_pending_java: None,

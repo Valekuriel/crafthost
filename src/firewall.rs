@@ -265,6 +265,121 @@ pub fn remove_java_rule(_java: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Fixed PowerShell helper that asks for administrator approval once and adds
+/// one Windows Defender exclusion for the Crafthost app folder. The folder
+/// travels in an environment variable, so no path is interpolated into the
+/// script text.
+pub const DEFENDER_ADD_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
+$path = $env:CRAFTHOST_DEFENDER_PATH
+if (-not $path) { exit 2 }
+$cmd = "Add-MpPreference -ExclusionPath `"$path`""
+try {
+    $p = Start-Process -FilePath powershell.exe -ArgumentList "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command `"$cmd`"" -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+    exit $p.ExitCode
+} catch { exit 1 }
+"#;
+
+/// Read-only check for an existing Defender exclusion that matches the app
+/// folder. It never changes Defender settings and never opens a UAC prompt.
+#[cfg(windows)]
+const DEFENDER_CHECK_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
+$path = $env:CRAFTHOST_DEFENDER_PATH
+if (-not $path) { exit 2 }
+try { $prefs = Get-MpPreference -ErrorAction Stop } catch { exit 3 }
+$target = $path.TrimEnd('\')
+foreach ($item in @($prefs.ExclusionPath)) {
+    if ($item -and ($item.TrimEnd('\') -ieq $target)) { exit 0 }
+}
+exit 1
+"#;
+
+/// Plain English explanation shown next to the Defender action. It names the
+/// exact folder and says why the exclusion exists and what it does not cover.
+pub fn defender_explanation(path: &Path) -> String {
+    format!(
+        "Some antivirus tools flag the unsigned Crafthost executable as a false positive and may block or remove it. This action adds one Windows Defender exclusion for the Crafthost folder: {}. It does not exclude other folders, your Minecraft servers or the whole PC. Windows asks for administrator approval first; Crafthost changes nothing if you cancel that prompt.",
+        path.display()
+    )
+}
+
+/// The folder that holds the running Crafthost executable.
+pub fn app_folder() -> Option<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+}
+
+#[cfg(windows)]
+pub fn defender_exclusion_installed(path: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            DEFENDER_CHECK_SCRIPT,
+        ])
+        .env("CRAFTHOST_DEFENDER_PATH", path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+pub fn defender_exclusion_installed(_path: &Path) -> bool {
+    false
+}
+
+/// Adds one Defender exclusion for `path` through a UAC prompt and verifies it.
+#[cfg(windows)]
+pub fn add_defender_exclusion(path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            DEFENDER_ADD_SCRIPT,
+        ])
+        .env("CRAFTHOST_DEFENDER_PATH", path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|error| format!("could not ask Windows for approval: {error}"))?;
+    let code = output.status.code().unwrap_or(-1);
+    if code != 0 {
+        return Err(format!(
+            "Windows did not add the Defender exclusion (helper exit {code}). Administrator approval may have been cancelled."
+        ));
+    }
+    if !defender_exclusion_installed(path) {
+        return Err(
+            "The Defender exclusion was requested but Windows does not report it. Check Windows Security > Virus & threat protection > Exclusions."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn add_defender_exclusion(_path: &Path) -> Result<(), String> {
+    Err("Windows Defender exclusions are only available on Windows.".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,6 +487,19 @@ mod tests {
             Some(2),
             "the helper must stop before elevation when its arguments are missing"
         );
+    }
+
+    #[test]
+    fn defender_helper_uses_one_folder_and_asks_for_approval() {
+        assert!(DEFENDER_ADD_SCRIPT.contains("Add-MpPreference -ExclusionPath"));
+        assert!(DEFENDER_ADD_SCRIPT.contains("CRAFTHOST_DEFENDER_PATH"));
+        assert!(DEFENDER_ADD_SCRIPT.contains("-Verb RunAs"));
+        assert!(!DEFENDER_ADD_SCRIPT.contains(r"C:\Program Files"));
+        let text = defender_explanation(Path::new(r"C:\Users\Test\Crafthost"));
+        assert!(text.contains(r"C:\Users\Test\Crafthost"), "{text}");
+        assert!(text.contains("false positive"), "{text}");
+        assert!(text.contains("administrator approval"), "{text}");
+        assert!(text.contains("does not exclude other folders"), "{text}");
     }
 
     #[test]

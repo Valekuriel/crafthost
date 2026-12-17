@@ -83,6 +83,8 @@ impl App {
                         ui.add_space(8.0);
                         about_card(ui);
                         ui.add_space(8.0);
+                        self.defender_card(ui);
+                        ui.add_space(8.0);
                         self.java_cleanup_card(ui);
                     },
                 );
@@ -96,6 +98,99 @@ impl App {
         }
         if open_whats_new {
             self.open_whats_new();
+        }
+    }
+
+    /// Optional Windows Defender exclusion for the app folder. The card names
+    /// the exact folder, explains why a false positive can happen, and asks for
+    /// UAC approval through the fixed PowerShell helper.
+    fn defender_card(&mut self, ui: &mut egui::Ui) {
+        let Some(folder) = crate::firewall::app_folder() else {
+            return;
+        };
+        if !self.defender_checked && !self.defender_check.running() {
+            let path = folder.clone();
+            self.defender_check
+                .spawn(move || Ok(crate::firewall::defender_exclusion_installed(&path)));
+        }
+        if let Some(result) = self.defender_check.take() {
+            self.defender_checked = true;
+            self.defender_exclusion = result.ok();
+        }
+        if let Some(result) = self.defender_add.take() {
+            match result {
+                Ok(Ok(())) => {
+                    self.defender_exclusion = Some(true);
+                    self.toast(
+                        "Windows Defender exclusion added for the Crafthost folder.",
+                        false,
+                    );
+                }
+                Ok(Err(error)) => self.toast(error, true),
+                Err(error) => self.toast(error, true),
+            }
+        }
+        let mut add = false;
+        let mut recheck = false;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            card_header(
+                ui,
+                "Windows Defender exclusion",
+                "Optional: stop a false positive from blocking Crafthost",
+                |ui| {
+                    if theme::ghost_button(ui, "Check again").clicked() {
+                        recheck = true;
+                    }
+                },
+            );
+            ui.label(
+                RichText::new(crate::firewall::defender_explanation(&folder))
+                    .size(10.5)
+                    .color(theme::muted()),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                match self.defender_exclusion {
+                    Some(true) => {
+                        theme::chip(ui, "Exclusion active", theme::accent());
+                    }
+                    Some(false) => {
+                        theme::chip(ui, "Not added", theme::muted());
+                        if self.defender_add.running() {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Waiting for administrator approval...")
+                                    .size(10.5)
+                                    .color(theme::muted()),
+                            );
+                        } else if theme::primary_button(ui, "Add Defender exclusion").clicked() {
+                            add = true;
+                        }
+                    }
+                    None => {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Checking Defender...")
+                                .size(10.5)
+                                .color(theme::muted()),
+                        );
+                    }
+                }
+            });
+            help_text(
+                ui,
+                "Windows shows a UAC prompt for this change. Only this Crafthost folder is excluded; other folders and servers are not changed.",
+            );
+        });
+        if recheck {
+            self.defender_checked = false;
+            self.defender_exclusion = None;
+        }
+        if add {
+            let path = folder.clone();
+            self.defender_add
+                .spawn(move || Ok(crate::firewall::add_defender_exclusion(&path)));
         }
     }
 
