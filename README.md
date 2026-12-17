@@ -31,6 +31,14 @@ On Ubuntu, install the native libraries listed in
 `.github/workflows/linux.yml`. Debug builds also work (`cargo build && cargo
 run`); on Windows they keep a console window attached for logs.
 
+Android emulator test
+---------------------
+
+The Android test APK is at `dist/crafthost-latest-android.apk`. Start the test
+emulator with `scripts/android-emulator-test.ps1`; the first run installs the
+APK once, later runs only start the emulator so in-app updates can be tested.
+See [docs/android-emulator-test.md](docs/android-emulator-test.md).
+
 Command line and SSH
 --------------------
 
