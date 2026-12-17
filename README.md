@@ -108,11 +108,6 @@ It does not publish a release. Each package installs the same single binary at
 `/usr/bin/crafthost`, a desktop entry and a 256 px icon. The AppImage also adds
 its menu entry and icon to `$XDG_DATA_HOME` on first run.
 
-`verify-release.sh` checks a release build made in this workspace against
-`RELEASE-0.2.0.txt`. It is not a fresh-clone check: a clone has no built
-`target/release` binary, and a rebuild is not byte-identical to the recorded
-release artifact.
-
 What's new in 0.2.8
 -------------------
 
