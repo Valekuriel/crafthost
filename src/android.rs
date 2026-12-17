@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 use jni::objects::{JObject, JString};
 use jni::{jni_sig, jni_str, JValue};
 
-
 fn with_context<R>(
     task: impl FnOnce(&mut jni::Env, &JObject) -> Result<R, String>,
 ) -> Result<R, String> {

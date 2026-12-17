@@ -13294,9 +13294,8 @@ impl App {
                     if let Some((java, color)) = &java_chip {
                         let response = theme::chip(ui, java, *color);
                         if let Some(origin) = &java_origin {
-                            response.on_hover_text(format!(
-                                "Stored in this server folder - {origin}"
-                            ));
+                            response
+                                .on_hover_text(format!("Stored in this server folder - {origin}"));
                         }
                     }
                 };
@@ -13312,37 +13311,34 @@ impl App {
                             .color(theme::muted()),
                     );
                     if cfg.tunnel_enabled {
-                        ui.horizontal_wrapped(|ui| {
-                            match &tunnel_public {
-                                Some(public) => {
+                        ui.horizontal_wrapped(|ui| match &tunnel_public {
+                            Some(public) => {
+                                ui.label(
+                                    RichText::new(format!("PUBLIC - {public}"))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(theme::accent()),
+                                );
+                                if theme::ghost_button(ui, "Copy public address").clicked() {
+                                    ui.ctx().copy_text(public.clone());
+                                }
+                                if let Some(fallback) = &tunnel_fallback {
                                     ui.label(
-                                        RichText::new(format!("PUBLIC - {public}"))
+                                        RichText::new(format!("FALLBACK - {fallback}"))
                                             .monospace()
-                                            .size(11.0)
-                                            .color(theme::accent()),
-                                    );
-                                    if theme::ghost_button(ui, "Copy public address").clicked()
-                                    {
-                                        ui.ctx().copy_text(public.clone());
-                                    }
-                                    if let Some(fallback) = &tunnel_fallback {
-                                        ui.label(
-                                            RichText::new(format!("FALLBACK - {fallback}"))
-                                                .monospace()
-                                                .size(10.0)
-                                                .color(theme::muted()),
-                                        );
-                                    }
-                                }
-                                None => {
-                                    ui.label(
-                                        RichText::new(
-                                            "Public invite address appears while the relay is running.",
-                                        )
-                                        .size(10.5)
-                                        .color(theme::muted()),
+                                            .size(10.0)
+                                            .color(theme::muted()),
                                     );
                                 }
+                            }
+                            None => {
+                                ui.label(
+                                    RichText::new(
+                                        "Public invite address appears while the relay is running.",
+                                    )
+                                    .size(10.5)
+                                    .color(theme::muted()),
+                                );
                             }
                         });
                     }

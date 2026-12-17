@@ -269,11 +269,9 @@ pub fn command(exe: &str) -> Command {
             let lib = root.join("lib");
             if lib.is_dir() {
                 let value = match std::env::var_os("LD_LIBRARY_PATH") {
-                    Some(existing) if !existing.is_empty() => format!(
-                        "{}:{}",
-                        lib.display(),
-                        existing.to_string_lossy()
-                    ),
+                    Some(existing) if !existing.is_empty() => {
+                        format!("{}:{}", lib.display(), existing.to_string_lossy())
+                    }
                     _ => lib.to_string_lossy().into_owned(),
                 };
                 cmd.env("LD_LIBRARY_PATH", value);
@@ -1412,9 +1410,7 @@ pub fn fetch_java_package(major: u32, _api_base: &str) -> Result<JavaPackage> {
     let arch = crate::platform::java::android_jre_arch()
         .ok_or_else(|| anyhow!("this Android CPU architecture has no Java runtime build"))?;
     let (url, checksum, version) = crate::platform::java::android_jre_asset(major, arch)
-        .ok_or_else(|| {
-            anyhow!("Android Java runtime is available for Java 8, 17, 21 and 25")
-        })?;
+        .ok_or_else(|| anyhow!("Android Java runtime is available for Java 8, 17, 21 and 25"))?;
     Ok(JavaPackage {
         url: url.to_string(),
         checksum: checksum.to_string(),

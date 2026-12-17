@@ -747,7 +747,9 @@ impl PanelWeb {
             }
             ("POST", Some("command"), None) => {
                 let body: CommandBody = parse_json_body(request)?;
-                let view = self.service.send_command(&user.id, &server_id, &body.command)?;
+                let view = self
+                    .service
+                    .send_command(&user.id, &server_id, &body.command)?;
                 HttpResponse::json(200, &view)
             }
             ("GET", Some("overview"), None) => {
@@ -774,7 +776,9 @@ impl PanelWeb {
             }
             ("POST", Some("java"), Some("install")) => {
                 let body: InstallJavaBody = parse_json_body(request)?;
-                let view = self.service.install_java(&user.id, &server_id, body.major)?;
+                let view = self
+                    .service
+                    .install_java(&user.id, &server_id, body.major)?;
                 HttpResponse::json(200, &view)
             }
             ("GET", Some("players"), None) => {
@@ -812,7 +816,9 @@ impl PanelWeb {
             }
             ("POST", Some("mods"), Some("delete")) => {
                 let body: ModDeleteBody = parse_json_body(request)?;
-                let view = self.service.delete_mod(&user.id, &server_id, &body.folder, &body.name)?;
+                let view =
+                    self.service
+                        .delete_mod(&user.id, &server_id, &body.folder, &body.name)?;
                 HttpResponse::json(200, &view)
             }
             ("GET", Some("worlds"), None) => {
@@ -821,7 +827,9 @@ impl PanelWeb {
             }
             ("POST", Some("worlds"), Some("switch")) => {
                 let body: SwitchWorldBody = parse_json_body(request)?;
-                let view = self.service.switch_world(&user.id, &server_id, &body.level_name)?;
+                let view = self
+                    .service
+                    .switch_world(&user.id, &server_id, &body.level_name)?;
                 HttpResponse::json(200, &view)
             }
             ("GET", Some("schedules"), None) => {
@@ -853,7 +861,8 @@ impl PanelWeb {
             }
             ("POST", Some("files"), Some("delete")) => {
                 let body: DeleteEntryBody = parse_json_body(request)?;
-                self.service.delete_entry(&user.id, &server_id, &body.path)?;
+                self.service
+                    .delete_entry(&user.id, &server_id, &body.path)?;
                 HttpResponse::json(200, &json!({ "ok": true }))
             }
             ("GET", Some("files"), None) => {
@@ -2338,7 +2347,11 @@ mod parity_routes {
         std::fs::write(server_dir.join("world").join("level.dat"), b"world").unwrap();
         std::fs::write(server_dir.join("server.jar"), b"jar").unwrap();
         std::fs::write(server_dir.join("plugins").join("sample.jar"), b"jar").unwrap();
-        std::fs::write(server_dir.join("server.properties"), "server-port=25571\nlevel-name=world\nmotd=Hello\n").unwrap();
+        std::fs::write(
+            server_dir.join("server.properties"),
+            "server-port=25571\nlevel-name=world\nmotd=Hello\n",
+        )
+        .unwrap();
         let hash = hash_password("secret-pass").unwrap();
         let owner = UserAccount {
             id: "u-owner".to_string(),
@@ -2411,7 +2424,10 @@ mod parity_routes {
         let (owner_cookie, owner_csrf) = login(&web, "owner");
         let (viewer_cookie, viewer_csrf) = login(&web, "viewer");
         let get_owner = |path: &str| {
-            web.handle_at(&HttpRequest::new("GET", path).with_header("cookie", &owner_cookie), 10)
+            web.handle_at(
+                &HttpRequest::new("GET", path).with_header("cookie", &owner_cookie),
+                10,
+            )
         };
         for path in [
             "/api/servers/s1/overview",
@@ -2468,7 +2484,13 @@ mod parity_routes {
             10,
         );
         assert_eq!(player.status, 200, "{}", player.body_text());
-        assert_eq!(player.json_value().unwrap()["whitelist"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            player.json_value().unwrap()["whitelist"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         let command = web.handle_at(
             &HttpRequest::new("POST", "/api/servers/s1/command")
                 .with_header("cookie", &owner_cookie)

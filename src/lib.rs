@@ -1,7 +1,7 @@
-pub mod app;
-pub mod applog;
 #[cfg(target_os = "android")]
 pub mod android;
+pub mod app;
+pub mod applog;
 pub mod audit;
 pub mod backup;
 pub mod catalog;
@@ -85,11 +85,7 @@ pub mod rfd {
         }
 
         #[cfg(not(target_os = "android"))]
-        pub fn add_filter(
-            self,
-            name: impl Into<String>,
-            extensions: &[impl ToString],
-        ) -> Self {
+        pub fn add_filter(self, name: impl Into<String>, extensions: &[impl ToString]) -> Self {
             Self {
                 inner: self.inner.add_filter(name, extensions),
             }

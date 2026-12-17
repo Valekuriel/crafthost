@@ -2173,7 +2173,9 @@ fn validate_player_name(name: &str) -> Result<String, PanelError> {
 fn validate_world_name(name: &str) -> Result<String, PanelError> {
     let name = name.trim();
     if name.is_empty() || name.len() > 64 {
-        return Err(PanelError::BadRequest("Enter a world folder name.".to_string()));
+        return Err(PanelError::BadRequest(
+            "Enter a world folder name.".to_string(),
+        ));
     }
     files::validate_name(name).map_err(PanelError::BadRequest)?;
     Ok(name.to_string())
@@ -2230,14 +2232,12 @@ fn write_json_list(
 }
 
 fn now_rfc3339() -> String {
-    chrono::Utc::now().format("%Y-%m-%d %H:%M:%S +00:00").to_string()
+    chrono::Utc::now()
+        .format("%Y-%m-%d %H:%M:%S +00:00")
+        .to_string()
 }
 
-fn collect_worlds(
-    node: &dyn Node,
-    server: &ServerConfig,
-    active: &str,
-) -> Vec<WorldInfo> {
+fn collect_worlds(node: &dyn Node, server: &ServerConfig, active: &str) -> Vec<WorldInfo> {
     let entries = match node.list_files(&server.dir, Path::new("")) {
         Ok(entries) => entries,
         Err(_) => return Vec::new(),
@@ -2272,7 +2272,11 @@ fn collect_worlds(
 impl PanelService {
     /// Summary for the server overview tab: state, properties, players,
     /// runtime and world folders in one permission-checked read.
-    pub fn server_overview(&self, user_id: &str, server_id: &str) -> Result<ServerOverview, PanelError> {
+    pub fn server_overview(
+        &self,
+        user_id: &str,
+        server_id: &str,
+    ) -> Result<ServerOverview, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, _user, access) = self.server_view(&data, user_id, server_id)?;
         let node = self.node_for(&server)?;
@@ -2343,7 +2347,10 @@ impl PanelService {
         Self::require_control(&server, access)?;
         let node = self.node_for(&server)?;
         if !node.status(&server.id).is_active() {
-            return Err(PanelError::Conflict(format!("{} is not running.", server.name)));
+            return Err(PanelError::Conflict(format!(
+                "{} is not running.",
+                server.name
+            )));
         }
         node.kill(&server.id).map_err(PanelError::Unavailable)?;
         self.record_audit(
@@ -2394,10 +2401,17 @@ impl PanelService {
     }
 
     /// Sends one console command to a running server.
-    pub fn send_command(&self, user_id: &str, server_id: &str, command: &str) -> Result<ActionView, PanelError> {
+    pub fn send_command(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        command: &str,
+    ) -> Result<ActionView, PanelError> {
         let command = command.trim();
         if command.is_empty() {
-            return Err(PanelError::BadRequest("Enter a console command.".to_string()));
+            return Err(PanelError::BadRequest(
+                "Enter a console command.".to_string(),
+            ));
         }
         if command.len() > 1000 || command.chars().any(|c| c.is_control()) {
             return Err(PanelError::BadRequest(
@@ -2410,7 +2424,10 @@ impl PanelService {
         let node = self.node_for(&server)?;
         let status = node.status(&server.id);
         if !status.is_active() {
-            return Err(PanelError::Conflict(format!("{} is not running.", server.name)));
+            return Err(PanelError::Conflict(format!(
+                "{} is not running.",
+                server.name
+            )));
         }
         if !node.send(&server.id, command) {
             return Err(PanelError::Unavailable(
@@ -2434,7 +2451,13 @@ impl PanelService {
     }
 
     /// Creates one folder inside the server folder.
-    pub fn create_folder(&self, user_id: &str, server_id: &str, parent: &str, name: &str) -> Result<String, PanelError> {
+    pub fn create_folder(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        parent: &str,
+        name: &str,
+    ) -> Result<String, PanelError> {
         let name = validate_entry_name(name)?;
         let parent = safe_relative_path(parent)?;
         let data = self.store.load().map_err(PanelError::Internal)?;
@@ -2454,10 +2477,18 @@ impl PanelService {
     }
 
     /// Renames one file or folder inside the server folder.
-    pub fn rename_entry(&self, user_id: &str, server_id: &str, relative: &str, new_name: &str) -> Result<String, PanelError> {
+    pub fn rename_entry(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        relative: &str,
+        new_name: &str,
+    ) -> Result<String, PanelError> {
         let relative_path = safe_relative_path(relative)?;
         if relative_path.as_os_str().is_empty() {
-            return Err(PanelError::BadRequest("Choose a file or folder to rename.".to_string()));
+            return Err(PanelError::BadRequest(
+                "Choose a file or folder to rename.".to_string(),
+            ));
         }
         let new_name = validate_entry_name(new_name)?;
         let data = self.store.load().map_err(PanelError::Internal)?;
@@ -2471,16 +2502,27 @@ impl PanelService {
             &user,
             audit::action::FILE_RENAME,
             &server.name,
-            &format!("Renamed {} to {} from the web panel", path_display(&relative_path), new_name),
+            &format!(
+                "Renamed {} to {} from the web panel",
+                path_display(&relative_path),
+                new_name
+            ),
         )?;
         Ok(path_display(&path))
     }
 
     /// Deletes one file inside the server folder.
-    pub fn delete_entry(&self, user_id: &str, server_id: &str, relative: &str) -> Result<(), PanelError> {
+    pub fn delete_entry(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        relative: &str,
+    ) -> Result<(), PanelError> {
         let relative_path = safe_relative_path(relative)?;
         if relative_path.as_os_str().is_empty() {
-            return Err(PanelError::BadRequest("Choose a file to delete.".to_string()));
+            return Err(PanelError::BadRequest(
+                "Choose a file to delete.".to_string(),
+            ));
         }
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
@@ -2492,7 +2534,10 @@ impl PanelService {
             &user,
             audit::action::FILE_DELETE,
             &server.name,
-            &format!("Deleted {} from the web panel", path_display(&relative_path)),
+            &format!(
+                "Deleted {} from the web panel",
+                path_display(&relative_path)
+            ),
         )?;
         Ok(())
     }
@@ -2526,7 +2571,12 @@ impl PanelService {
     }
 
     /// Applies validated server.properties changes and records the edit.
-    pub fn update_properties(&self, user_id: &str, server_id: &str, update: PropertiesUpdate) -> Result<PropertiesView, PanelError> {
+    pub fn update_properties(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        update: PropertiesUpdate,
+    ) -> Result<PropertiesView, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
         Self::require_control(&server, access)?;
@@ -2534,20 +2584,26 @@ impl PanelService {
         let mut properties = Self::read_properties(node.as_ref(), &server);
         if let Some(port) = update.port {
             if port == 0 {
-                return Err(PanelError::BadRequest("The port must be between 1 and 65535.".to_string()));
+                return Err(PanelError::BadRequest(
+                    "The port must be between 1 and 65535.".to_string(),
+                ));
             }
             properties.set("server-port", port.to_string());
         }
         if let Some(motd) = update.motd {
             let motd = motd.trim();
             if motd.len() > 2000 || motd.chars().any(|c| c.is_control()) {
-                return Err(PanelError::BadRequest("The MOTD is too long or has a line break.".to_string()));
+                return Err(PanelError::BadRequest(
+                    "The MOTD is too long or has a line break.".to_string(),
+                ));
             }
             properties.set("motd", motd.to_string());
         }
         if let Some(max) = update.max_players {
             if !(1..=10000).contains(&max) {
-                return Err(PanelError::BadRequest("Max players must be between 1 and 10000.".to_string()));
+                return Err(PanelError::BadRequest(
+                    "Max players must be between 1 and 10000.".to_string(),
+                ));
             }
             properties.set("max-players", max.to_string());
         }
@@ -2558,14 +2614,18 @@ impl PanelService {
         if let Some(difficulty) = update.difficulty {
             let value = difficulty.to_ascii_lowercase();
             if !["peaceful", "easy", "normal", "hard"].contains(&value.as_str()) {
-                return Err(PanelError::BadRequest("Choose peaceful, easy, normal or hard.".to_string()));
+                return Err(PanelError::BadRequest(
+                    "Choose peaceful, easy, normal or hard.".to_string(),
+                ));
             }
             properties.set("difficulty", value);
         }
         if let Some(gamemode) = update.gamemode {
             let value = gamemode.to_ascii_lowercase();
             if !["survival", "creative", "adventure", "spectator"].contains(&value.as_str()) {
-                return Err(PanelError::BadRequest("Choose survival, creative, adventure or spectator.".to_string()));
+                return Err(PanelError::BadRequest(
+                    "Choose survival, creative, adventure or spectator.".to_string(),
+                ));
             }
             properties.set("gamemode", value);
         }
@@ -2581,13 +2641,17 @@ impl PanelService {
         }
         if let Some(distance) = update.view_distance {
             if !(3..=32).contains(&distance) {
-                return Err(PanelError::BadRequest("View distance must be between 3 and 32.".to_string()));
+                return Err(PanelError::BadRequest(
+                    "View distance must be between 3 and 32.".to_string(),
+                ));
             }
             properties.set("view-distance", distance.to_string());
         }
         if let Some(distance) = update.simulation_distance {
             if !(3..=32).contains(&distance) {
-                return Err(PanelError::BadRequest("Simulation distance must be between 3 and 32.".to_string()));
+                return Err(PanelError::BadRequest(
+                    "Simulation distance must be between 3 and 32.".to_string(),
+                ));
             }
             properties.set("simulation-distance", distance.to_string());
         }
@@ -2604,7 +2668,12 @@ impl PanelService {
 }
 
 impl PanelService {
-    fn startup_view(&self, node: &dyn Node, server: &ServerConfig, servers: &[ServerConfig]) -> StartupView {
+    fn startup_view(
+        &self,
+        node: &dyn Node,
+        server: &ServerConfig,
+        servers: &[ServerConfig],
+    ) -> StartupView {
         let runtime = node.server_java_runtime(server);
         let java_options = node
             .scan_java(servers)
@@ -2625,7 +2694,9 @@ impl PanelService {
             java_path: server.java_path.clone(),
             java_major: runtime.as_ref().map(|info| info.manifest.major),
             runtime_java: runtime.map(|info| info.java.to_string_lossy().into_owned()),
-            runtime_major: node.server_java_runtime(server).map(|info| info.manifest.major),
+            runtime_major: node
+                .server_java_runtime(server)
+                .map(|info| info.manifest.major),
             java_options,
         }
     }
@@ -2639,7 +2710,12 @@ impl PanelService {
     }
 
     /// Validates and saves startup fields in the central panel document.
-    pub fn update_startup(&self, user_id: &str, server_id: &str, update: StartupUpdate) -> Result<StartupView, PanelError> {
+    pub fn update_startup(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        update: StartupUpdate,
+    ) -> Result<StartupView, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
         Self::require_control(&server, access)?;
@@ -2648,39 +2724,71 @@ impl PanelService {
         let memory_min = update.memory_min_mb.unwrap_or(current.memory_min_mb);
         let memory_max = update.memory_max_mb.unwrap_or(current.memory_max_mb);
         if !(128..=1_048_576).contains(&memory_min) || !(128..=1_048_576).contains(&memory_max) {
-            return Err(PanelError::BadRequest("Memory must be between 128 and 1048576 MB.".to_string()));
+            return Err(PanelError::BadRequest(
+                "Memory must be between 128 and 1048576 MB.".to_string(),
+            ));
         }
         if memory_min > memory_max {
-            return Err(PanelError::BadRequest("Minimum memory cannot be larger than maximum memory.".to_string()));
+            return Err(PanelError::BadRequest(
+                "Minimum memory cannot be larger than maximum memory.".to_string(),
+            ));
         }
         let clean_arg = |value: String, label: &str| -> Result<String, PanelError> {
             let value = value.trim().to_string();
             if value.len() > 4096 || value.chars().any(|c| c == '\0' || c == '\n' || c == '\r') {
-                return Err(PanelError::BadRequest(format!("{label} is too long or has a line break.")));
+                return Err(PanelError::BadRequest(format!(
+                    "{label} is too long or has a line break."
+                )));
             }
             Ok(value)
         };
-        let jvm_args = update.jvm_args.map(|value| clean_arg(value, "JVM arguments")).transpose()?.unwrap_or(current.jvm_args);
-        let server_args = update.server_args.map(|value| clean_arg(value, "Server arguments")).transpose()?.unwrap_or(current.server_args);
-        let launch_args = update.launch_args.map(|value| clean_arg(value, "Launch arguments")).transpose()?.unwrap_or(current.launch_args);
+        let jvm_args = update
+            .jvm_args
+            .map(|value| clean_arg(value, "JVM arguments"))
+            .transpose()?
+            .unwrap_or(current.jvm_args);
+        let server_args = update
+            .server_args
+            .map(|value| clean_arg(value, "Server arguments"))
+            .transpose()?
+            .unwrap_or(current.server_args);
+        let launch_args = update
+            .launch_args
+            .map(|value| clean_arg(value, "Launch arguments"))
+            .transpose()?
+            .unwrap_or(current.launch_args);
         let mut jar = current.jar.clone();
         if let Some(value) = update.jar {
             let relative = safe_relative_path(value.trim())?;
             if relative.as_os_str().is_empty() {
-                return Err(PanelError::BadRequest("Enter the server jar file name.".to_string()));
+                return Err(PanelError::BadRequest(
+                    "Enter the server jar file name.".to_string(),
+                ));
             }
             let is_jar = relative
                 .extension()
                 .map(|ext| ext.eq_ignore_ascii_case("jar"))
                 .unwrap_or(false);
             if !is_jar {
-                return Err(PanelError::BadRequest("The server jar must end with .jar.".to_string()));
+                return Err(PanelError::BadRequest(
+                    "The server jar must end with .jar.".to_string(),
+                ));
             }
             let parent = relative.parent().unwrap_or_else(|| Path::new(""));
-            let file_name = relative.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-            let entries = node.list_files(&server.dir, parent).map_err(map_file_error)?;
-            if !entries.iter().any(|entry| entry.kind == EntryKind::File && entry.name == file_name) {
-                return Err(PanelError::BadRequest(format!("{file_name} does not exist in the server folder.")));
+            let file_name = relative
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let entries = node
+                .list_files(&server.dir, parent)
+                .map_err(map_file_error)?;
+            if !entries
+                .iter()
+                .any(|entry| entry.kind == EntryKind::File && entry.name == file_name)
+            {
+                return Err(PanelError::BadRequest(format!(
+                    "{file_name} does not exist in the server folder."
+                )));
             }
             jar = path_display(&relative);
         }
@@ -2688,11 +2796,16 @@ impl PanelService {
         if let Some(value) = update.java_path {
             let value = value.trim().to_string();
             if !value.is_empty() {
-                let known = current.java_options.iter().any(|option| option.path == value)
+                let known = current
+                    .java_options
+                    .iter()
+                    .any(|option| option.path == value)
                     || current.runtime_java.as_deref() == Some(value.as_str())
                     || current.java_path == value;
                 if !known {
-                    return Err(PanelError::BadRequest("Choose a Java runtime that the node reported.".to_string()));
+                    return Err(PanelError::BadRequest(
+                        "Choose a Java runtime that the node reported.".to_string(),
+                    ));
                 }
             }
             java_path = value;
@@ -2724,9 +2837,16 @@ impl PanelService {
     }
 
     /// Downloads or copies a verified Java runtime for one server.
-    pub fn install_java(&self, user_id: &str, server_id: &str, major: u32) -> Result<StartupView, PanelError> {
+    pub fn install_java(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        major: u32,
+    ) -> Result<StartupView, PanelError> {
         if ![8, 17, 21, 25].contains(&major) {
-            return Err(PanelError::BadRequest("Choose Java 8, 17, 21 or 25.".to_string()));
+            return Err(PanelError::BadRequest(
+                "Choose Java 8, 17, 21 or 25.".to_string(),
+            ));
         }
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
@@ -2743,7 +2863,13 @@ impl PanelService {
             &AtomicBool::new(false),
             &mut |_fraction, note| last_note = note.to_string(),
         )
-        .map_err(|error| PanelError::Unavailable(if last_note.is_empty() { error } else { format!("{error} ({last_note})") }))?;
+        .map_err(|error| {
+            PanelError::Unavailable(if last_note.is_empty() {
+                error
+            } else {
+                format!("{error} ({last_note})")
+            })
+        })?;
         self.record_audit(
             &user,
             audit::action::CONFIG_CHANGE,
@@ -2828,26 +2954,40 @@ impl PanelService {
         let (_, mut items) = read_json_list(node.as_ref(), &server, file)?;
         let reason = reason.trim();
         if reason.len() > 200 || reason.chars().any(|c| c.is_control()) {
-            return Err(PanelError::BadRequest("The reason is too long or has a line break.".to_string()));
+            return Err(PanelError::BadRequest(
+                "The reason is too long or has a line break.".to_string(),
+            ));
         }
         let key = |item: &Value| -> String {
             if list == "banned-ips" {
-                item.get("ip").and_then(Value::as_str).unwrap_or("").to_string()
+                item.get("ip")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
             } else {
-                item.get("name").and_then(Value::as_str).unwrap_or("").to_string()
+                item.get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
             }
         };
         let target = if list == "banned-ips" {
             let ip = name.trim();
-            ip.parse::<std::net::IpAddr>()
-                .map_err(|_| PanelError::BadRequest("Enter a valid IP address, such as 203.0.113.5.".to_string()))?;
+            ip.parse::<std::net::IpAddr>().map_err(|_| {
+                PanelError::BadRequest("Enter a valid IP address, such as 203.0.113.5.".to_string())
+            })?;
             ip.to_string()
         } else {
             validate_player_name(name)?
         };
         if action == "add" {
-            if items.iter().any(|item| key(item).eq_ignore_ascii_case(&target)) {
-                return Err(PanelError::Conflict(format!("{target} is already in the {label}.")));
+            if items
+                .iter()
+                .any(|item| key(item).eq_ignore_ascii_case(&target))
+            {
+                return Err(PanelError::Conflict(format!(
+                    "{target} is already in the {label}."
+                )));
             }
             let entry = match list {
                 "whitelist" => json!({
@@ -2857,7 +2997,9 @@ impl PanelService {
                 "ops" => {
                     let level = level.unwrap_or(4);
                     if !(1..=4).contains(&level) {
-                        return Err(PanelError::BadRequest("Operator level must be 1 to 4.".to_string()));
+                        return Err(PanelError::BadRequest(
+                            "Operator level must be 1 to 4.".to_string(),
+                        ));
                     }
                     json!({
                         "uuid": crate::minecraft::offline_uuid(&target),
@@ -2887,7 +3029,9 @@ impl PanelService {
             let before = items.len();
             items.retain(|item| !key(item).eq_ignore_ascii_case(&target));
             if items.len() == before {
-                return Err(PanelError::NotFound(format!("{target} is not in the {label}.")));
+                return Err(PanelError::NotFound(format!(
+                    "{target} is not in the {label}."
+                )));
             }
         }
         write_json_list(node.as_ref(), &server, file, &items)?;
@@ -2910,18 +3054,29 @@ impl PanelService {
                 let modded = matches!(software, "Fabric" | "Quilt" | "Forge" | "NeoForge");
                 Ok(if modded { "mods" } else { "plugins" }.to_string())
             }
-            _ => Err(PanelError::BadRequest("Choose plugins or mods.".to_string())),
+            _ => Err(PanelError::BadRequest(
+                "Choose plugins or mods.".to_string(),
+            )),
         }
     }
 
     /// Lists plugin or mod jar files with their enabled state.
-    pub fn mods(&self, user_id: &str, server_id: &str, folder: Option<&str>) -> Result<ModsView, PanelError> {
+    pub fn mods(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        folder: Option<&str>,
+    ) -> Result<ModsView, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, _user, access) = self.server_view(&data, user_id, server_id)?;
         let folder = Self::mod_folder(folder, &server.software)?;
         let node = self.node_for(&server)?;
-        let root = node.list_files(&server.dir, Path::new("")).map_err(map_file_error)?;
-        let folder_exists = root.iter().any(|entry| entry.kind == EntryKind::Directory && entry.name == folder);
+        let root = node
+            .list_files(&server.dir, Path::new(""))
+            .map_err(map_file_error)?;
+        let folder_exists = root
+            .iter()
+            .any(|entry| entry.kind == EntryKind::Directory && entry.name == folder);
         if !folder_exists {
             return Ok(ModsView {
                 folder,
@@ -2970,10 +3125,19 @@ impl PanelService {
     }
 
     /// Enables or disables one plugin/mod by adding or removing `.disabled`.
-    pub fn set_mod_enabled(&self, user_id: &str, server_id: &str, folder: &str, name: &str, enabled: bool) -> Result<ModsView, PanelError> {
+    pub fn set_mod_enabled(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        folder: &str,
+        name: &str,
+        enabled: bool,
+    ) -> Result<ModsView, PanelError> {
         let folder = Self::mod_folder(Some(folder), "")?;
         if name.contains(['/', '\\']) || name == "." || name == ".." {
-            return Err(PanelError::BadRequest("That file is not inside the plugin or mod folder.".to_string()));
+            return Err(PanelError::BadRequest(
+                "That file is not inside the plugin or mod folder.".to_string(),
+            ));
         }
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
@@ -2982,11 +3146,20 @@ impl PanelService {
         let entries = node
             .list_files(&server.dir, Path::new(&folder))
             .map_err(map_file_error)?;
-        if !entries.iter().any(|entry| entry.kind == EntryKind::File && entry.name == name) {
-            return Err(PanelError::NotFound(format!("{name} is no longer in the {folder} folder.")));
+        if !entries
+            .iter()
+            .any(|entry| entry.kind == EntryKind::File && entry.name == name)
+        {
+            return Err(PanelError::NotFound(format!(
+                "{name} is no longer in the {folder} folder."
+            )));
         }
         let base = name.strip_suffix(".disabled").unwrap_or(name);
-        let target = if enabled { base.to_string() } else { format!("{base}.disabled") };
+        let target = if enabled {
+            base.to_string()
+        } else {
+            format!("{base}.disabled")
+        };
         if target == name {
             return self.mods(user_id, server_id, Some(&folder));
         }
@@ -3000,16 +3173,28 @@ impl PanelService {
             &user,
             audit::action::FILE_RENAME,
             &server.name,
-            &format!("{} {} in {folder} from the web panel", if enabled { "Enabled" } else { "Disabled" }, base),
+            &format!(
+                "{} {} in {folder} from the web panel",
+                if enabled { "Enabled" } else { "Disabled" },
+                base
+            ),
         )?;
         self.mods(user_id, server_id, Some(&folder))
     }
 
     /// Deletes one plugin/mod file.
-    pub fn delete_mod(&self, user_id: &str, server_id: &str, folder: &str, name: &str) -> Result<ModsView, PanelError> {
+    pub fn delete_mod(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        folder: &str,
+        name: &str,
+    ) -> Result<ModsView, PanelError> {
         let folder = Self::mod_folder(Some(folder), "")?;
         if name.contains(['/', '\\']) || name == "." || name == ".." {
-            return Err(PanelError::BadRequest("That file is not inside the plugin or mod folder.".to_string()));
+            return Err(PanelError::BadRequest(
+                "That file is not inside the plugin or mod folder.".to_string(),
+            ));
         }
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
@@ -3018,8 +3203,13 @@ impl PanelService {
         let entries = node
             .list_files(&server.dir, Path::new(&folder))
             .map_err(map_file_error)?;
-        if !entries.iter().any(|entry| entry.kind == EntryKind::File && entry.name == name) {
-            return Err(PanelError::NotFound(format!("{name} is no longer in the {folder} folder.")));
+        if !entries
+            .iter()
+            .any(|entry| entry.kind == EntryKind::File && entry.name == name)
+        {
+            return Err(PanelError::NotFound(format!(
+                "{name} is no longer in the {folder} folder."
+            )));
         }
         let relative = PathBuf::from(&folder).join(name);
         node.delete_file(&server.dir, &relative)
@@ -3045,7 +3235,12 @@ impl PanelService {
     }
 
     /// Switches level-name to an existing world folder that has level.dat.
-    pub fn switch_world(&self, user_id: &str, server_id: &str, level_name: &str) -> Result<WorldsView, PanelError> {
+    pub fn switch_world(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        level_name: &str,
+    ) -> Result<WorldsView, PanelError> {
         let level_name = validate_world_name(level_name)?;
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
@@ -3054,10 +3249,14 @@ impl PanelService {
         let mut properties = Self::read_properties(node.as_ref(), &server);
         let worlds = collect_worlds(node.as_ref(), &server, &properties.level_name());
         let Some(world) = worlds.iter().find(|world| world.name == level_name) else {
-            return Err(PanelError::NotFound(format!("The world folder {level_name} does not exist.")));
+            return Err(PanelError::NotFound(format!(
+                "The world folder {level_name} does not exist."
+            )));
         };
         if !world.has_level_data {
-            return Err(PanelError::BadRequest(format!("{level_name} has no level.dat and is not a Minecraft world.")));
+            return Err(PanelError::BadRequest(format!(
+                "{level_name} has no level.dat and is not a Minecraft world."
+            )));
         }
         properties.set("level-name", level_name.clone());
         node.write_properties(&server.dir, &properties)
@@ -3082,7 +3281,12 @@ impl PanelService {
 
     /// Validates and replaces a server's schedule policy. Timers are owned by
     /// the shared scheduler; this call never invents a next-run time.
-    pub fn update_schedules(&self, user_id: &str, server_id: &str, mut next: ServerSchedules) -> Result<ServerSchedules, PanelError> {
+    pub fn update_schedules(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        mut next: ServerSchedules,
+    ) -> Result<ServerSchedules, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
         Self::require_control(&server, access)?;
@@ -3114,10 +3318,20 @@ impl PanelService {
                 }
             }
         }
-        if next.restart.warn_seconds.len() > 12 || next.restart.warn_seconds.iter().any(|seconds| *seconds == 0 || *seconds > 86_400) {
-            return Err(bad("Restart warnings must be 1 to 86400 seconds, at most 12 values."));
+        if next.restart.warn_seconds.len() > 12
+            || next
+                .restart
+                .warn_seconds
+                .iter()
+                .any(|seconds| *seconds == 0 || *seconds > 86_400)
+        {
+            return Err(bad(
+                "Restart warnings must be 1 to 86400 seconds, at most 12 values.",
+            ));
         }
-        next.restart.warn_seconds.sort_by(|left, right| right.cmp(left));
+        next.restart
+            .warn_seconds
+            .sort_by(|left, right| right.cmp(left));
         next.restart.warn_seconds.dedup();
         if next.commands.len() > schedule::MAX_COMMAND_TASKS {
             return Err(bad("A server can have at most 8 scheduled commands."));
@@ -3126,8 +3340,13 @@ impl PanelService {
         let mut seen: Vec<u64> = Vec::new();
         for task in &mut next.commands {
             task.command = task.command.trim().to_string();
-            if task.command.is_empty() || task.command.len() > 1000 || task.command.chars().any(|c| c.is_control()) {
-                return Err(bad("Scheduled commands need 1 to 1000 characters without a line break."));
+            if task.command.is_empty()
+                || task.command.len() > 1000
+                || task.command.chars().any(|c| c.is_control())
+            {
+                return Err(bad(
+                    "Scheduled commands need 1 to 1000 characters without a line break.",
+                ));
             }
             match &task.mode {
                 schedule::CommandMode::EveryMinutes { minutes } => {
@@ -3394,13 +3613,23 @@ mod tests {
         assert_eq!(overview.port, 25570);
         assert_eq!(overview.motd, "Hello");
         assert_eq!(overview.worlds.len(), 2);
-        assert!(overview.worlds.iter().any(|world| world.name == "world" && world.active));
+        assert!(overview
+            .worlds
+            .iter()
+            .any(|world| world.name == "world" && world.active));
         assert_eq!(overview.access, "view");
         assert!(!overview.can_control);
         let read = service.properties("u-viewer", "s1").unwrap();
         assert_eq!(read.max_players, 20);
         let forbidden = service
-            .update_properties("u-viewer", "s1", PropertiesUpdate { motd: Some("Nope".to_string()), ..Default::default() })
+            .update_properties(
+                "u-viewer",
+                "s1",
+                PropertiesUpdate {
+                    motd: Some("Nope".to_string()),
+                    ..Default::default()
+                },
+            )
             .unwrap_err();
         assert_eq!(forbidden.status(), 403);
         let updated = service
@@ -3418,12 +3647,20 @@ mod tests {
         assert_eq!(updated.motd, "New MOTD");
         assert_eq!(updated.max_players, 30);
         assert!(updated.white_list);
-        let text = std::fs::read_to_string(root.path().join("server").join("server.properties")).unwrap();
+        let text =
+            std::fs::read_to_string(root.path().join("server").join("server.properties")).unwrap();
         assert!(text.contains("motd=New MOTD"));
         assert!(text.contains("max-players=30"));
         assert!(text.contains("white-list=true"));
         let bad = service
-            .update_properties("u-owner", "s1", PropertiesUpdate { port: Some(0), ..Default::default() })
+            .update_properties(
+                "u-owner",
+                "s1",
+                PropertiesUpdate {
+                    port: Some(0),
+                    ..Default::default()
+                },
+            )
             .unwrap_err();
         assert_eq!(bad.status(), 400);
     }
@@ -3432,22 +3669,34 @@ mod tests {
     fn file_operations_are_checked_and_audited() {
         let (root, service, store) = parity_fixture("files");
         let server_dir = root.path().join("server");
-        let created = service.create_folder("u-owner", "s1", "", "configs").unwrap();
+        let created = service
+            .create_folder("u-owner", "s1", "", "configs")
+            .unwrap();
         assert_eq!(created, "configs");
         assert!(server_dir.join("configs").is_dir());
-        let renamed = service.rename_entry("u-owner", "s1", "configs", "settings").unwrap();
+        let renamed = service
+            .rename_entry("u-owner", "s1", "configs", "settings")
+            .unwrap();
         assert_eq!(renamed, "settings");
         assert!(server_dir.join("settings").is_dir());
         std::fs::write(server_dir.join("temp.txt"), b"temp").unwrap();
         service.delete_entry("u-owner", "s1", "temp.txt").unwrap();
         assert!(!server_dir.join("temp.txt").exists());
-        let forbidden = service.create_folder("u-viewer", "s1", "", "nope").unwrap_err();
+        let forbidden = service
+            .create_folder("u-viewer", "s1", "", "nope")
+            .unwrap_err();
         assert_eq!(forbidden.status(), 403);
-        let traversal = service.rename_entry("u-owner", "s1", "../escape", "nope").unwrap_err();
+        let traversal = service
+            .rename_entry("u-owner", "s1", "../escape", "nope")
+            .unwrap_err();
         assert_eq!(traversal.status(), 400);
         let audit = store.snapshot().audit;
-        assert!(audit.iter().any(|entry| entry.action == audit::action::FILE_RENAME));
-        assert!(audit.iter().any(|entry| entry.action == audit::action::FILE_DELETE));
+        assert!(audit
+            .iter()
+            .any(|entry| entry.action == audit::action::FILE_RENAME));
+        assert!(audit
+            .iter()
+            .any(|entry| entry.action == audit::action::FILE_DELETE));
     }
 
     #[test]
@@ -3470,12 +3719,28 @@ mod tests {
         assert_eq!(ops.ops.len(), 1);
         assert_eq!(ops.ops[0]["level"], 3);
         let banned = service
-            .update_player_list("u-owner", "s1", "banned-players", "add", "Griefer", "Griefing", None)
+            .update_player_list(
+                "u-owner",
+                "s1",
+                "banned-players",
+                "add",
+                "Griefer",
+                "Griefing",
+                None,
+            )
             .unwrap();
         assert_eq!(banned.banned_players.len(), 1);
         assert_eq!(banned.banned_players[0]["reason"], "Griefing");
         let ips = service
-            .update_player_list("u-owner", "s1", "banned-ips", "add", "203.0.113.7", "Spam", None)
+            .update_player_list(
+                "u-owner",
+                "s1",
+                "banned-ips",
+                "add",
+                "203.0.113.7",
+                "Spam",
+                None,
+            )
             .unwrap();
         assert_eq!(ips.banned_ips.len(), 1);
         assert_eq!(ips.banned_ips[0]["ip"], "203.0.113.7");
@@ -3508,19 +3773,30 @@ mod tests {
         assert_eq!(mods.files.len(), 1);
         assert_eq!(mods.files[0].base_name, "sample.jar");
         assert!(!mods.can_control);
-        let forbidden = service.set_mod_enabled("u-viewer", "s1", "plugins", "sample.jar", false).unwrap_err();
+        let forbidden = service
+            .set_mod_enabled("u-viewer", "s1", "plugins", "sample.jar", false)
+            .unwrap_err();
         assert_eq!(forbidden.status(), 403);
-        let disabled = service.set_mod_enabled("u-owner", "s1", "plugins", "sample.jar", false).unwrap();
+        let disabled = service
+            .set_mod_enabled("u-owner", "s1", "plugins", "sample.jar", false)
+            .unwrap();
         assert!(disabled.files[0].disabled);
-        assert!(server_dir.join("plugins").join("sample.jar.disabled").is_file());
-        let enabled = service.set_mod_enabled("u-owner", "s1", "plugins", "sample.jar.disabled", true).unwrap();
+        assert!(server_dir
+            .join("plugins")
+            .join("sample.jar.disabled")
+            .is_file());
+        let enabled = service
+            .set_mod_enabled("u-owner", "s1", "plugins", "sample.jar.disabled", true)
+            .unwrap();
         assert!(!enabled.files[0].disabled);
 
         let worlds = service.worlds("u-viewer", "s1").unwrap();
         assert_eq!(worlds.active, "world");
         let switched = service.switch_world("u-owner", "s1", "world_two").unwrap();
         assert_eq!(switched.active, "world_two");
-        let missing = service.switch_world("u-owner", "s1", "missing").unwrap_err();
+        let missing = service
+            .switch_world("u-owner", "s1", "missing")
+            .unwrap_err();
         assert_eq!(missing.status(), 404);
 
         let startup = service.startup("u-viewer", "s1").unwrap();
@@ -3541,22 +3817,46 @@ mod tests {
         assert_eq!(startup.memory_max_mb, 2048);
         assert_eq!(startup.jvm_args, "-XX:+UseG1GC");
         let bad_memory = service
-            .update_startup("u-owner", "s1", StartupUpdate { memory_min_mb: Some(4096), ..Default::default() })
+            .update_startup(
+                "u-owner",
+                "s1",
+                StartupUpdate {
+                    memory_min_mb: Some(4096),
+                    ..Default::default()
+                },
+            )
             .unwrap_err();
         assert_eq!(bad_memory.status(), 400);
         let bad_jar = service
-            .update_startup("u-owner", "s1", StartupUpdate { jar: Some("missing.jar".to_string()), ..Default::default() })
+            .update_startup(
+                "u-owner",
+                "s1",
+                StartupUpdate {
+                    jar: Some("missing.jar".to_string()),
+                    ..Default::default()
+                },
+            )
             .unwrap_err();
         assert_eq!(bad_jar.status(), 400);
         let bad_java = service
-            .update_startup("u-owner", "s1", StartupUpdate { java_path: Some("/bin/sh".to_string()), ..Default::default() })
+            .update_startup(
+                "u-owner",
+                "s1",
+                StartupUpdate {
+                    java_path: Some("/bin/sh".to_string()),
+                    ..Default::default()
+                },
+            )
             .unwrap_err();
         assert_eq!(bad_java.status(), 400);
 
         let mut next = service.schedules("u-owner", "s1").unwrap();
         next.backup.interval_minutes = 60;
         next.backup.retention = 3;
-        next.backup.daily = Some(schedule::DailyAt { hour: 4, minute: 30 });
+        next.backup.daily = Some(schedule::DailyAt {
+            hour: 4,
+            minute: 30,
+        });
         next.restart.mode = schedule::RestartMode::EveryHours { hours: 6 };
         next.restart.warn_seconds = vec![300, 60, 10];
         next.commands = vec![schedule::CommandTask {
@@ -3573,8 +3873,20 @@ mod tests {
         assert!(saved.commands[0].id > 0);
         let mut bad = service.schedules("u-owner", "s1").unwrap();
         bad.backup.interval_minutes = 99_999;
-        assert_eq!(service.update_schedules("u-owner", "s1", bad).unwrap_err().status(), 400);
-        let forbidden = service.update_schedules("u-viewer", "s1", service.schedules("u-viewer", "s1").unwrap()).unwrap_err();
+        assert_eq!(
+            service
+                .update_schedules("u-owner", "s1", bad)
+                .unwrap_err()
+                .status(),
+            400
+        );
+        let forbidden = service
+            .update_schedules(
+                "u-viewer",
+                "s1",
+                service.schedules("u-viewer", "s1").unwrap(),
+            )
+            .unwrap_err();
         assert_eq!(forbidden.status(), 403);
 
         let join = service.join_info("u-viewer", "s1").unwrap();

@@ -55,7 +55,10 @@ pub fn show_with_action(
         .frame(
             egui::Frame::new()
                 .fill(theme::sidebar())
-                .inner_margin(egui::Margin::symmetric(if mobile { 8 } else { SIDE_PADDING }, 0)),
+                .inner_margin(egui::Margin::symmetric(
+                    if mobile { 8 } else { SIDE_PADDING },
+                    0,
+                )),
         )
         .show(ctx, |ui| {
             let rect = ui.max_rect();
