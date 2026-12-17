@@ -387,11 +387,15 @@ body.modal-open { overflow: hidden; }
 .account-form code { overflow-wrap: anywhere; font-size: 11.5px; }
 
 #app-view[data-mobile-view="accounts"] .layout,
+#app-view[data-mobile-view="audit"] .layout,
 #app-view[data-mobile-view="account"] .layout { grid-template-columns: 1fr; }
 #app-view[data-mobile-view="accounts"] .sidebar,
+#app-view[data-mobile-view="audit"] .sidebar,
 #app-view[data-mobile-view="account"] .sidebar,
 #app-view[data-mobile-view="accounts"] #no-server,
 #app-view[data-mobile-view="accounts"] #server-view,
+#app-view[data-mobile-view="audit"] #no-server,
+#app-view[data-mobile-view="audit"] #server-view,
 #app-view[data-mobile-view="account"] #no-server,
 #app-view[data-mobile-view="account"] #server-view { display: none !important; }
 
@@ -523,9 +527,9 @@ body.modal-open { overflow: hidden; }
   body { font-size: 14px; }
   .topbar { flex-wrap: wrap; gap: 8px; padding: 10px 12px; }
   .topbar .brand-row p { display: none; }
-  .topbar-right { width: 100%; justify-content: space-between; gap: 8px; }
-  #who { overflow-wrap: anywhere; min-width: 0; }
-  .topbar-actions { flex: none; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+  .topbar-right { width: 100%; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
+  #who { flex: 1 1 100%; overflow-wrap: anywhere; min-width: 0; }
+  .topbar-actions { width: 100%; flex: none; gap: 6px; flex-wrap: wrap; justify-content: flex-start; }
 
   .mobile-nav {
     display: grid;

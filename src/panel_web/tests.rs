@@ -600,6 +600,8 @@ fn static_bundle_has_phone_navigation_and_no_overflow_rules() {
         "grid-auto-columns: minmax(0, 1fr)",
         "min-height: 44px",
         "#app-view[data-mobile-view=\"dashboard\"] .sidebar",
+        "#app-view[data-mobile-view=\"audit\"] .sidebar",
+        "#app-view[data-mobile-view=\"audit\"] #server-view",
         "overflow-x: hidden",
         "overflow-wrap: anywhere",
         "word-break: break-word",
