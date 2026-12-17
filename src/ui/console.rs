@@ -100,49 +100,57 @@ impl App {
             }
         };
 
-        let console_label = ui
-            .horizontal(|ui| {
-                let heading = ui.label(
-                    RichText::new("Live console")
-                        .size(13.0)
-                        .strong()
-                        .color(theme::text()),
-                );
-                ui.label(
-                    RichText::new(format!("{} lines", logs.len()))
-                        .size(11.0)
-                        .color(theme::muted()),
-                );
-                ui.add_space(6.0);
-                ui.label(RichText::new(status_line).size(11.0).color(if offline {
-                    theme::red()
-                } else {
-                    match status {
-                        Status::Starting | Status::Stopping => theme::accent(),
-                        Status::StoppedUnexpectedly => theme::red(),
-                        _ => theme::muted(),
-                    }
-                }));
+        let mobile = theme::is_mobile(ui.ctx());
+        let mut console_label = None;
+        ui.horizontal_wrapped(|ui| {
+            let heading = ui.label(
+                RichText::new("Live console")
+                    .size(if mobile { 12.5 } else { 13.0 })
+                    .strong()
+                    .color(theme::text()),
+            );
+            ui.label(
+                RichText::new(format!("{} lines", logs.len()))
+                    .size(11.0)
+                    .color(theme::muted()),
+            );
+            ui.add_space(6.0);
+            ui.label(RichText::new(status_line).size(11.0).color(if offline {
+                theme::red()
+            } else {
+                match status {
+                    Status::Starting | Status::Stopping => theme::accent(),
+                    Status::StoppedUnexpectedly => theme::red(),
+                    _ => theme::muted(),
+                }
+            }));
+            let mut controls = |ui: &mut egui::Ui| {
+                if theme::ghost_button(ui, "Clear").clicked() {
+                    clear = true;
+                }
+                if theme::ghost_button(ui, "Copy").clicked() {
+                    let text = logs
+                        .iter()
+                        .map(|l| l.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ui.ctx().copy_text(text);
+                }
+                if theme::ghost_button(ui, "Load latest.log").clicked() {
+                    load_history = true;
+                }
+                ui.checkbox(&mut self.autoscroll, "Follow output");
+            };
+            if mobile {
+                controls(ui);
+            } else {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::ghost_button(ui, "Clear").clicked() {
-                        clear = true;
-                    }
-                    if theme::ghost_button(ui, "Copy").clicked() {
-                        let text = logs
-                            .iter()
-                            .map(|l| l.text.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        ui.ctx().copy_text(text);
-                    }
-                    if theme::ghost_button(ui, "Load latest.log").clicked() {
-                        load_history = true;
-                    }
-                    ui.checkbox(&mut self.autoscroll, "Follow output");
+                    controls(ui);
                 });
-                heading.id
-            })
-            .inner;
+            }
+            console_label = Some(heading.id);
+        });
+        let console_label = console_label.unwrap_or_else(|| ui.id().with("live-console"));
 
         if let Some(note) = crashed_note {
             ui.label(

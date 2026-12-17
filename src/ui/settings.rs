@@ -579,9 +579,14 @@ impl App {
                 }
                 self.setup_card(ui, id);
                 ui.add_space(10.0);
-                ui.columns(2, |cols| {
+                // Keep the runtime and server-properties cards side by side on
+                // wide screens. At phone width one column avoids clipped text
+                // and controls that extended past the right edge.
+                let settings_narrow = ui.available_width() < 560.0;
+                macro_rules! settings_columns {
+                    ($left:expr, $right:expr) => {{
                     // ------------------------------------------------- runtime
-                    theme::card().show(&mut cols[0], |ui| {
+                    theme::card().show($left, |ui| {
                         ui.set_width(ui.available_width());
                         card_header(ui, "Runtime", "how Java is launched", |ui| {
                             let save = ui.add_enabled_ui(can_control, |ui| {
@@ -1069,7 +1074,7 @@ impl App {
                     });
 
                     // ---------------------------------------------- properties
-                    theme::card().show(&mut cols[1], |ui| {
+                    theme::card().show($right, |ui| {
                         ui.set_width(ui.available_width());
                         card_header(ui, "Server properties", "server.properties", |ui| {
                             let save = ui.add_enabled_ui(can_control, |ui| {
@@ -1319,7 +1324,15 @@ impl App {
                             .color(theme::muted()),
                         );
                     });
-                });
+                    }};
+                }
+                if settings_narrow {
+                    settings_columns!(ui, ui);
+                } else {
+                    ui.columns(2, |cols| {
+                        settings_columns!(&mut cols[0], &mut cols[1]);
+                    });
+                }
                 ui.add_space(10.0);
                 // MOTD and icon are stored in the server folder, not in the app
                 // config. The card writes only when its own Save buttons click.

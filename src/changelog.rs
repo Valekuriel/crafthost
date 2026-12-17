@@ -23,7 +23,6 @@ pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
         "The web panel has an Accounts view for owners and admins and a Your account view for every signed-in user, with display name and password changes.",
         "The Void Hosting partner card now shows on the landing screen, server list and per-server Dashboard with the short Partner label. It makes no network call unless clicked.",
         "Every settings screen now has a short plain help line under each option that explains what it does and what changes when it is on or off.",
-        "This release ships Windows and Linux desktop builds only; no Android app or APK is included.",
     ],
 }];
 
@@ -79,8 +78,6 @@ mod tests {
             "landing screen, server list and per-server Dashboard",
             "short Partner label",
             "plain help line",
-            "Windows and Linux desktop builds only",
-            "no Android app or APK",
         ] {
             assert!(all.contains(expected), "the notes must name {expected:?}");
         }

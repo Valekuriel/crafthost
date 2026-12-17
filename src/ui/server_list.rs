@@ -228,6 +228,7 @@ fn server_card(
     width: f32,
     action: &mut Option<(String, ListAction)>,
 ) {
+    let mobile = theme::is_mobile(ui.ctx());
     let status = app.status_of(&cfg.id);
     let node_offline = app.server_node_offline(&cfg.id);
     let players = app.runtimes.get(&cfg.id).and_then(|runtime| {
@@ -290,22 +291,26 @@ fn server_card(
         .show(ui, |ui| {
             ui.set_width(width);
             ui.set_max_width(width);
+            let hero_height = if mobile { 100.0 } else { HERO_HEIGHT };
             let (hero_rect, _) =
-                ui.allocate_exact_size(Vec2::new(width, HERO_HEIGHT), Sense::hover());
+                ui.allocate_exact_size(Vec2::new(width, hero_height), Sense::hover());
             paint_hero(ui, hero_rect, dimmed);
             status_badge(ui, hero_rect, &cfg.id, badge_label, badge_color);
 
             egui::Frame::new()
-                .inner_margin(egui::Margin {
-                    left: 18,
-                    right: 18,
-                    top: 15,
-                    bottom: 16,
+                .inner_margin(if mobile {
+                    egui::Margin { left: 12, right: 12, top: 10, bottom: 12 }
+                } else {
+                    egui::Margin { left: 18, right: 18, top: 15, bottom: 16 }
                 })
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                        ui.spacing_mut().item_spacing = if mobile {
+                            Vec2::new(4.0, 4.0)
+                        } else {
+                            Vec2::new(6.0, 5.0)
+                        };
                         if !cfg.software.is_empty() {
                             theme::chip(ui, &cfg.software, theme::accent());
                         }
@@ -318,11 +323,11 @@ fn server_card(
                         }
                         theme::chip(ui, &format!("port {port}"), theme::muted());
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(if mobile { 6.0 } else { 8.0 });
                     ui.add(
                         egui::Label::new(
                             RichText::new(&cfg.name)
-                                .size(22.0)
+                                .size(if mobile { 18.0 } else { 22.0 })
                                 .strong()
                                 .color(theme::text_strong()),
                         )
@@ -338,17 +343,21 @@ fn server_card(
                         )
                         .truncate(),
                     );
-                    ui.add_space(13.0);
+                    ui.add_space(if mobile { 8.0 } else { 13.0 });
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 22.0;
+                        ui.spacing_mut().item_spacing.x = if mobile { 14.0 } else { 22.0 };
                         stat(ui, "PLAYERS", &players_value);
                         stat(ui, "UPTIME", &uptime_value);
                         stat(ui, "MEMORY", &memory_value);
                         stat(ui, "JAVA", &java_value);
                     });
-                    ui.add_space(14.0);
+                    ui.add_space(if mobile { 8.0 } else { 14.0 });
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
+                        ui.spacing_mut().item_spacing = if mobile {
+                            Vec2::new(6.0, 4.0)
+                        } else {
+                            Vec2::new(8.0, 5.0)
+                        };
                         if node_offline {
                             if theme::ghost_button(ui, "Open console").clicked() {
                                 *action = Some((cfg.id.clone(), ListAction::Open));
@@ -453,15 +462,22 @@ fn library_summary(app: &App, servers: &[ServerConfig]) -> String {
 }
 
 fn new_server_tile(ui: &mut egui::Ui) -> bool {
+    let mobile = theme::is_mobile(ui.ctx());
     let response = egui::Frame::new()
         .fill(theme::panel())
         .stroke(Stroke::new(1.0_f32, theme::line()))
         .corner_radius(egui::CornerRadius::ZERO)
-        .inner_margin(egui::Margin::symmetric(18, 14))
+        .inner_margin(egui::Margin::symmetric(
+            if mobile { 12 } else { 18 },
+            if mobile { 10 } else { 14 },
+        ))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let (orb, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+                let (orb, _) = ui.allocate_exact_size(
+                    Vec2::splat(if mobile { 30.0 } else { 38.0 }),
+                    Sense::hover(),
+                );
                 ui.painter().rect_filled(orb, 0, theme::accent_dim());
                 ui.painter().rect_stroke(
                     orb,
@@ -489,7 +505,7 @@ fn new_server_tile(ui: &mut egui::Ui) -> bool {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(
                         RichText::new("New server")
-                            .size(13.0)
+                            .size(if mobile { 12.5 } else { 13.0 })
                             .strong()
                             .color(theme::text_strong()),
                     );
@@ -497,13 +513,15 @@ fn new_server_tile(ui: &mut egui::Ui) -> bool {
                         RichText::new(
                             "Vanilla, Paper, Fabric, Forge and more. Crafthost downloads and verifies the jar.",
                         )
-                        .size(10.5)
+                        .size(if mobile { 10.0 } else { 10.5 })
                         .color(theme::muted()),
                     );
                 });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new("Open").size(10.5).color(theme::muted()));
-                });
+                if !mobile {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new("Open").size(10.5).color(theme::muted()));
+                    });
+                }
             });
         })
         .response
@@ -534,54 +552,87 @@ impl App {
         self.refresh_card_cache(&servers);
         let summary = library_summary(self, &servers);
 
-        let available = ui.available_width();
-        let actions_width = 286.0;
-        let text_width = (available - actions_width).clamp(260.0, SUMMARY_MAX_WIDTH);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 16.0;
-            ui.allocate_ui_with_layout(
-                Vec2::new(text_width, HEADER_HEIGHT),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_width(text_width);
-                    ui.set_min_height(HEADER_HEIGHT);
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(
-                        RichText::new("YOUR LIBRARY")
-                            .size(9.5)
-                            .strong()
-                            .color(theme::accent()),
-                    );
-                    ui.add_space(1.0);
-                    ui.label(
-                        RichText::new("Servers")
-                            .size(32.0)
-                            .strong()
-                            .color(theme::text_strong()),
-                    );
-                    ui.add_space(2.0);
-                    ui.add(
-                        egui::Label::new(RichText::new(summary).size(12.0).color(theme::muted()))
+        let mobile = theme::is_mobile(ui.ctx());
+        if mobile {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(
+                RichText::new("YOUR LIBRARY")
+                    .size(9.0)
+                    .strong()
+                    .color(theme::accent()),
+            );
+            ui.label(
+                RichText::new("Servers")
+                    .size(24.0)
+                    .strong()
+                    .color(theme::text_strong()),
+            );
+            ui.add(
+                egui::Label::new(RichText::new(summary).size(11.0).color(theme::muted())).wrap(),
+            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                if theme::primary_button(ui, "+ New server").clicked() {
+                    open_new = true;
+                }
+                if theme::ghost_button(ui, "Server Assistant").clicked() {
+                    open_assistant = true;
+                }
+            });
+            ui.add_space(10.0);
+        } else {
+            let available = ui.available_width();
+            let actions_width = 286.0;
+            let text_width = (available - actions_width).clamp(260.0, SUMMARY_MAX_WIDTH);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(text_width, HEADER_HEIGHT),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(text_width);
+                        ui.set_min_height(HEADER_HEIGHT);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            RichText::new("YOUR LIBRARY")
+                                .size(9.5)
+                                .strong()
+                                .color(theme::accent()),
+                        );
+                        ui.add_space(1.0);
+                        ui.label(
+                            RichText::new("Servers")
+                                .size(32.0)
+                                .strong()
+                                .color(theme::text_strong()),
+                        );
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(summary).size(12.0).color(theme::muted()),
+                            )
                             .wrap(),
-                    );
-                },
-            );
-            let right_width = (available - text_width - 16.0).max(180.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(right_width, HEADER_HEIGHT),
-                Layout::right_to_left(Align::Max),
-                |ui| {
-                    ui.set_min_height(HEADER_HEIGHT);
-                    if theme::primary_button(ui, "+ New server").clicked() {
-                        open_new = true;
-                    }
-                    if theme::ghost_button(ui, "Server Assistant").clicked() {
-                        open_assistant = true;
-                    }
-                },
-            );
-        });
-        ui.add_space(16.0);
+                        );
+                    },
+                );
+                let right_width = (available - text_width - 16.0).max(180.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(right_width, HEADER_HEIGHT),
+                    Layout::right_to_left(Align::Max),
+                    |ui| {
+                        ui.set_min_height(HEADER_HEIGHT);
+                        if theme::primary_button(ui, "+ New server").clicked() {
+                            open_new = true;
+                        }
+                        if theme::ghost_button(ui, "Server Assistant").clicked() {
+                            open_assistant = true;
+                        }
+                    },
+                );
+            });
+            ui.add_space(16.0);
+        }
 
         let mut action: Option<(String, ListAction)> = None;
         theme::scroll_area(
@@ -589,16 +640,14 @@ impl App {
             egui::ScrollArea::vertical().auto_shrink([false, false]),
             |ui| {
                 let available = ui.available_width();
-                let columns = if available >= TWO_COLUMN_MIN_WIDTH {
-                    2
-                } else {
-                    1
-                };
+                let gap = if mobile { 8.0 } else { CARD_GAP };
+                let two_column_min = if mobile { 640.0 } else { TWO_COLUMN_MIN_WIDTH };
+                let columns = if available >= two_column_min { 2 } else { 1 };
                 let card_width =
-                    ((available - CARD_GAP * (columns - 1) as f32) / columns as f32).max(260.0);
+                    ((available - gap * (columns - 1) as f32) / columns as f32).max(260.0);
                 for row in servers.chunks(columns) {
                     ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = CARD_GAP;
+                        ui.spacing_mut().item_spacing.x = gap;
                         for cfg in row {
                             ui.allocate_ui_with_layout(
                                 Vec2::new(card_width, 0.0),
@@ -610,7 +659,7 @@ impl App {
                             );
                         }
                     });
-                    ui.add_space(CARD_GAP);
+                    ui.add_space(gap);
                 }
                 if new_server_tile(ui) {
                     open_new = true;

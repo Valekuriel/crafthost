@@ -17,14 +17,14 @@ impl App {
     pub fn setup_card(&mut self, ui: &mut egui::Ui, id: &str) {
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Setup").size(15.0).strong());
+            if ui.available_width() < 420.0 {
+                ui.label(RichText::new("Setup").size(14.5).strong());
                 ui.label(
                     RichText::new("switch, presets and multiworld")
-                        .size(11.5)
+                        .size(11.0)
                         .color(theme::muted()),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.horizontal_wrapped(|ui| {
                     if theme::ghost_button(ui, "Multiworld").clicked() {
                         self.open_multiworld(id);
                     }
@@ -38,7 +38,30 @@ impl App {
                         self.open_switch_report(id);
                     }
                 });
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Setup").size(15.0).strong());
+                    ui.label(
+                        RichText::new("switch, presets and multiworld")
+                            .size(11.5)
+                            .color(theme::muted()),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::ghost_button(ui, "Multiworld").clicked() {
+                            self.open_multiworld(id);
+                        }
+                        if theme::ghost_button(ui, "Server presets").clicked() {
+                            self.open_presets(id);
+                        }
+                        if theme::ghost_button(ui, "Switch software").clicked() {
+                            self.open_migration(id);
+                        }
+                        if theme::ghost_button(ui, "Last switch report").clicked() {
+                            self.open_switch_report(id);
+                        }
+                    });
+                });
+            }
             ui.add_space(4.0);
             help_text(
                 ui,

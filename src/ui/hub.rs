@@ -166,6 +166,7 @@ impl App {
         let mut action: Option<&'static str> = None;
         let mut open_panel_now = false;
         let mut stop_panel_now = false;
+        let android = cfg!(target_os = "android");
         let last_mode = if self.cfg.start_mode.is_empty() {
             "desktop"
         } else {
@@ -186,39 +187,57 @@ impl App {
                 );
                 ui.add_space(8.0);
 
-                let entries = [
-                    (
-                        "desktop",
-                        "Desktop servers",
-                        "The local server manager and normal desktop window.",
-                    ),
-                    (
-                        "panel",
-                        "Web panel",
-                        "Open the local web panel in your browser and sign in automatically.",
-                    ),
-                    (
-                        "cli",
-                        "CLI",
-                        "Open a terminal with the Crafthost console interface.",
-                    ),
-                    (
-                        "settings",
-                        "Settings",
-                        "Appearance, startup, accounts, updates and feedback.",
-                    ),
-                    (
-                        "accounts",
-                        "Accounts",
-                        "Open the panel accounts page, or the built-in account window if the panel cannot start.",
-                    ),
-                ];
+                // Android has no local web panel or desktop terminal. Keep its
+                // Hub limited to the screens that exist in the Android app.
+                let entries: Vec<(&str, &str, &str)> = if android {
+                    vec![
+                        ("desktop", "Servers", "Open your Minecraft server list."),
+                        (
+                            "settings",
+                            "Settings",
+                            "Appearance, updates, accounts and feedback.",
+                        ),
+                        (
+                            "accounts",
+                            "Accounts",
+                            "Open local accounts, server sharing and the audit log.",
+                        ),
+                    ]
+                } else {
+                    vec![
+                        (
+                            "desktop",
+                            "Desktop servers",
+                            "The local server manager and normal desktop window.",
+                        ),
+                        (
+                            "panel",
+                            "Web panel",
+                            "Open the local web panel in your browser and sign in automatically.",
+                        ),
+                        (
+                            "cli",
+                            "CLI",
+                            "Open a terminal with the Crafthost console interface.",
+                        ),
+                        (
+                            "settings",
+                            "Settings",
+                            "Appearance, startup, accounts, updates and feedback.",
+                        ),
+                        (
+                            "accounts",
+                            "Accounts",
+                            "Open the panel accounts page, or the built-in account window if the panel cannot start.",
+                        ),
+                    ]
+                };
                 for (key, title, description) in entries {
                     ui.horizontal_wrapped(|ui| {
                         if theme::ghost_button(ui, title).clicked() {
                             action = Some(key);
                         }
-                        if key == last_mode && key != "settings" && key != "accounts" {
+                        if !android && key == last_mode && key != "settings" && key != "accounts" {
                             theme::chip(ui, "Last used", theme::accent());
                         }
                         ui.label(
@@ -230,41 +249,43 @@ impl App {
                     ui.add_space(4.0);
                 }
 
-                ui.separator();
-                ui.add_space(4.0);
-                if let Some(panel) = &self.panel_server {
-                    ui.label(
-                        RichText::new(format!(
-                            "Panel running at {}",
-                            panel.display_address()
-                        ))
-                        .size(12.0)
-                        .strong()
-                        .color(theme::accent()),
-                    );
-                    ui.label(
-                        RichText::new("Local loopback only. The browser opens with a one-time sign-in.")
-                            .size(10.5)
-                            .color(theme::muted()),
-                    );
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if theme::primary_button(ui, "Open again").clicked() {
+                if !android {
+                    ui.separator();
+                    ui.add_space(4.0);
+                    if let Some(panel) = &self.panel_server {
+                        ui.label(
+                            RichText::new(format!(
+                                "Panel running at {}",
+                                panel.display_address()
+                            ))
+                            .size(12.0)
+                            .strong()
+                            .color(theme::accent()),
+                        );
+                        ui.label(
+                            RichText::new("Local loopback only. The browser opens with a one-time sign-in.")
+                                .size(10.5)
+                                .color(theme::muted()),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if theme::primary_button(ui, "Open again").clicked() {
+                                open_panel_now = true;
+                            }
+                            if theme::ghost_button(ui, "Stop panel").clicked() {
+                                stop_panel_now = true;
+                            }
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new("Panel is not running.")
+                                .size(12.0)
+                                .color(theme::muted()),
+                        );
+                        ui.add_space(6.0);
+                        if theme::primary_button(ui, "Start & open panel").clicked() {
                             open_panel_now = true;
                         }
-                        if theme::ghost_button(ui, "Stop panel").clicked() {
-                            stop_panel_now = true;
-                        }
-                    });
-                } else {
-                    ui.label(
-                        RichText::new("Panel is not running.")
-                            .size(12.0)
-                            .color(theme::muted()),
-                    );
-                    ui.add_space(6.0);
-                    if theme::primary_button(ui, "Start & open panel").clicked() {
-                        open_panel_now = true;
                     }
                 }
                 if let Some(error) = &self.panel_error {
@@ -304,7 +325,11 @@ impl App {
                     self.update.settings_open = true;
                 }
                 "accounts" => {
-                    self.open_accounts();
+                    if android {
+                        self.open_users();
+                    } else {
+                        self.open_accounts();
+                    }
                 }
                 _ => {}
             }

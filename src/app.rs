@@ -13386,26 +13386,32 @@ impl App {
 
         let mut action: Option<&str> = None;
         let mut open_list = false;
+        let mobile = theme::is_mobile(ui.ctx());
         let banner_icon = self
             .icons
             .local_texture(ui.ctx(), &crate::server_icon::icon_path(&cfg.dir));
         egui::Frame::new()
             .fill(theme::bg())
-            .inner_margin(egui::Margin::symmetric(0, 6))
+            .inner_margin(egui::Margin::symmetric(0, if mobile { 2 } else { 6 }))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 // A large, low-opacity server icon sits behind the title as a
                 // soft banner. It is painted before the widgets so the text
                 // stays readable, and it fades into the page background.
                 let header_rect = ui.available_rect_before_wrap();
+                let banner_height = if mobile { 84.0 } else { 118.0 };
                 let banner_rect = egui::Rect::from_min_size(
                     header_rect.min,
-                    egui::vec2(header_rect.width(), 118.0),
+                    egui::vec2(header_rect.width(), banner_height),
                 );
                 if let Some(texture) = &banner_icon {
-                    let size = 156.0;
+                    let size = if mobile { 64.0 } else { 156.0 };
+                    let icon_top = if mobile { -4.0 } else { -14.0 };
                     let icon_rect = egui::Rect::from_min_size(
-                        egui::pos2(header_rect.right() - size - 6.0, header_rect.top() - 14.0),
+                        egui::pos2(
+                            header_rect.right() - size - 6.0,
+                            header_rect.top() + icon_top,
+                        ),
                         egui::vec2(size, size),
                     );
                     let painter = ui.painter().with_clip_rect(banner_rect);
@@ -13436,7 +13442,11 @@ impl App {
                 let title_chips = |ui: &mut egui::Ui| {
                     ui.label(
                         RichText::new(&cfg.name)
-                            .size(22.0)
+                            .size(if theme::is_mobile(ui.ctx()) {
+                                18.0
+                            } else {
+                                22.0
+                            })
                             .strong()
                             .color(theme::text_strong()),
                     );
@@ -13586,7 +13596,7 @@ impl App {
                         .color(theme::muted()),
                     );
                     ui.label(RichText::new(jar_state).size(11.0).color(color));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut file_actions = |ui: &mut egui::Ui| {
                         if theme::ghost_button(ui, "Open folder").clicked() {
                             minecraft::reveal_dir(&cfg.dir);
                         }
@@ -13610,7 +13620,14 @@ impl App {
                                 self.download_version(id, wanted);
                             }
                         }
-                    });
+                    };
+                    if mobile {
+                        file_actions(ui);
+                    } else {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            file_actions(ui);
+                        });
+                    }
                 });
             });
 

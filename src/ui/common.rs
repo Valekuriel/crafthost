@@ -8,6 +8,17 @@ pub(super) fn card_header(
     note: &str,
     buttons: impl FnOnce(&mut egui::Ui),
 ) {
+    if ui.available_width() < 330.0 {
+        // Phone width: keep the title readable and let card buttons wrap
+        // below it instead of pushing the card wider than the screen.
+        ui.label(RichText::new(title).size(14.5).strong());
+        if !note.is_empty() {
+            ui.label(RichText::new(note).size(11.0).color(theme::muted()));
+        }
+        ui.horizontal_wrapped(|ui| buttons(ui));
+        ui.add_space(4.0);
+        return;
+    }
     ui.horizontal(|ui| {
         ui.label(RichText::new(title).size(15.0).strong());
         // The note is decorative: drop it before the buttons can overlap it.

@@ -61,30 +61,49 @@ impl App {
                         .max_height(430.0)
                         .auto_shrink([false, true]),
                     |ui| {
+                        let android = cfg!(target_os = "android");
+                        let mut first = true;
+                        let mut gap = |ui: &mut egui::Ui| {
+                            if !first {
+                                ui.add_space(8.0);
+                            }
+                            first = false;
+                        };
+                        gap(ui);
                         self.appearance_card(ui);
-                        ui.add_space(8.0);
+                        gap(ui);
                         self.update_card(ui);
-                        ui.add_space(8.0);
-                        self.startup_card(ui);
-                        ui.add_space(8.0);
-                        self.test_client_card(ui);
-                        ui.add_space(8.0);
-                        self.nodes_card(ui);
-                        ui.add_space(8.0);
+                        if !android {
+                            gap(ui);
+                            self.startup_card(ui);
+                        }
+                        if !android {
+                            gap(ui);
+                            self.test_client_card(ui);
+                        }
+                        if !android {
+                            gap(ui);
+                            self.nodes_card(ui);
+                        }
+                        gap(ui);
                         self.accounts_card(ui);
-                        ui.add_space(8.0);
-                        self.command_line_card(ui);
-                        ui.add_space(8.0);
+                        if !android {
+                            gap(ui);
+                            self.command_line_card(ui);
+                        }
+                        gap(ui);
                         self.curseforge_card(ui);
-                        ui.add_space(8.0);
+                        gap(ui);
                         self.feedback_card(ui);
-                        ui.add_space(8.0);
+                        gap(ui);
                         self.anonymous_usage_card(ui);
-                        ui.add_space(8.0);
+                        gap(ui);
                         about_card(ui);
-                        ui.add_space(8.0);
-                        self.defender_card(ui);
-                        ui.add_space(8.0);
+                        if !android {
+                            gap(ui);
+                            self.defender_card(ui);
+                        }
+                        gap(ui);
                         self.java_cleanup_card(ui);
                     },
                 );
