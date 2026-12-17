@@ -48,6 +48,7 @@ pub mod software;
 pub mod status;
 pub mod test_join;
 pub mod theme;
+pub mod totp;
 pub mod tui;
 pub mod tunnel;
 pub mod ui;

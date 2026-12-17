@@ -114,6 +114,16 @@ pub mod action {
     pub const NODE_REMOVE: &str = "node_remove";
     pub const NODE_JOIN_TOKEN: &str = "node_join_token";
     pub const NODE_STATS: &str = "node_stats";
+    pub const NODE_OFFLINE: &str = "node_offline";
+    pub const NODE_ONLINE: &str = "node_online";
+    pub const USER_DISABLE: &str = "user_disable";
+    pub const USER_ENABLE: &str = "user_enable";
+    pub const API_KEY_CREATE: &str = "api_key_create";
+    pub const API_KEY_REVOKE: &str = "api_key_revoke";
+    pub const TOTP_ENABLE: &str = "totp_enable";
+    pub const TOTP_DISABLE: &str = "totp_disable";
+    pub const AUDIT_EXPORT: &str = "audit_export";
+    pub const AUDIT_PRUNE: &str = "audit_prune";
 }
 
 /// A short English label for the audit table.
@@ -154,6 +164,16 @@ pub fn action_label(action: &str) -> &str {
         action::NODE_REMOVE => "Node remove",
         action::NODE_JOIN_TOKEN => "Node join token",
         action::NODE_STATS => "Node capacity",
+        action::NODE_OFFLINE => "Node offline",
+        action::NODE_ONLINE => "Node online",
+        action::USER_DISABLE => "User disabled",
+        action::USER_ENABLE => "User enabled",
+        action::API_KEY_CREATE => "API key created",
+        action::API_KEY_REVOKE => "API key revoked",
+        action::TOTP_ENABLE => "Two-factor enabled",
+        action::TOTP_DISABLE => "Two-factor disabled",
+        action::AUDIT_EXPORT => "Audit export",
+        action::AUDIT_PRUNE => "Audit retention",
         _ => action,
     }
 }
@@ -234,6 +254,56 @@ pub fn recent_in(dir: &Path, limit: usize) -> Vec<AuditEntry> {
     entries.reverse();
     entries.truncate(limit);
     entries
+}
+
+/// CSV export for the audit page. The header is stable and every field is
+/// quoted when needed, so commas and newlines in a detail stay in one cell.
+pub fn export_csv(entries: &[AuditEntry]) -> String {
+    let mut out = String::from("time_utc,actor,actor_id,action,target,detail\n");
+    for entry in entries {
+        let time = chrono::DateTime::from_timestamp(entry.at, 0)
+            .map(|utc| utc.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+            .unwrap_or_else(|| entry.at.to_string());
+        let cells = [
+            time,
+            entry.actor.clone(),
+            entry.actor_id.clone(),
+            entry.action.clone(),
+            entry.target.clone(),
+            entry.detail.clone(),
+        ];
+        for (index, cell) in cells.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            if cell.contains([',', '"', '\n', '\r']) {
+                out.push('"');
+                out.push_str(&cell.replace('"', "\"\""));
+                out.push('"');
+            } else {
+                out.push_str(cell);
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// JSON export for the audit page.
+pub fn export_json(entries: &[AuditEntry]) -> Result<String, String> {
+    serde_json::to_string_pretty(entries)
+        .map_err(|error| format!("could not encode the audit log: {error}"))
+}
+
+/// Drops entries older than `retention_days`. Zero keeps everything.
+pub fn prune_entries(entries: &mut Vec<AuditEntry>, retention_days: u32, now: i64) -> usize {
+    if retention_days == 0 {
+        return 0;
+    }
+    let cutoff = now.saturating_sub(i64::from(retention_days) * 24 * 60 * 60);
+    let before = entries.len();
+    entries.retain(|entry| entry.at >= cutoff);
+    before.saturating_sub(entries.len())
 }
 
 #[cfg(test)]
@@ -322,6 +392,40 @@ mod tests {
             assert_ne!(action_label(value), value, "{value} needs a label");
         }
         assert_eq!(action_label("custom_event"), "custom_event");
+    }
+
+    #[test]
+    fn export_helpers_escape_csv_and_round_trip_json() {
+        let mut entry = AuditEntry::new(
+            "Owner",
+            "u1",
+            action::SERVER_START,
+            "Survival, main",
+            "detail with \"quotes\"",
+        );
+        entry.at = 1_700_000_000;
+        let csv = export_csv(std::slice::from_ref(&entry));
+        assert!(csv.starts_with("time_utc,actor,actor_id,action,target,detail\n"));
+        assert!(csv.contains("\"Survival, main\",\"detail with \"\"quotes\"\"\""));
+        let json = export_json(std::slice::from_ref(&entry)).unwrap();
+        let parsed: Vec<AuditEntry> = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, vec![entry]);
+    }
+
+    #[test]
+    fn prune_entries_keeps_the_window_and_zero_keeps_everything() {
+        let now = 10_000_000;
+        let mut entries = vec![
+            AuditEntry::new("a", "u", action::SERVER_START, "s", "old"),
+            AuditEntry::new("a", "u", action::SERVER_STOP, "s", "new"),
+        ];
+        entries[0].at = now - 40 * 24 * 60 * 60;
+        entries[1].at = now - 24 * 60 * 60;
+        assert_eq!(prune_entries(&mut entries, 0, now), 0);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(prune_entries(&mut entries, 30, now), 1);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].detail, "new");
     }
 
     #[test]

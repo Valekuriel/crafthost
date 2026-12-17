@@ -21,6 +21,9 @@
     accounts: [],
     account: null,
     roles: {},
+    apiKeys: [],
+    totpSetup: null,
+    auditEntries: [],
   };
 
   const $ = (id) => document.getElementById(id);
@@ -138,6 +141,7 @@
     $('app-view').hidden = true;
     $('login-view').hidden = false;
     $('login-password').value = '';
+    $('login-code').value = '';
   }
 
   function canSeeAccounts() {
@@ -151,9 +155,12 @@
     const allowed = canSeeAccounts();
     $('accounts-button').hidden = !allowed;
     $('mobile-accounts').hidden = !allowed;
+    $('audit-button').hidden = !allowed;
+    $('mobile-audit').hidden = !allowed;
     const path = window.location.pathname;
     let view = 'dashboard';
     if (path === '/accounts' && allowed) view = 'accounts';
+    else if (path === '/audit' && allowed) view = 'audit';
     else if (path === '/account') view = 'account';
     setMobileView(view);
   }
@@ -181,7 +188,8 @@
     try {
       const data = await api('/api/login', {
         method: 'POST',
-        body: { username: $('login-user').value, password: $('login-password').value },
+        body: { username: $('login-user').value, password: $('login-password').value, code: $('login-code').value },
+
       });
       state.csrf = data.csrf_token || '';
       state.user = data.user;
@@ -337,8 +345,8 @@
 
   // Mobile navigation and Dashboard
   function setMobileView(view) {
-    if (view === 'accounts' && !canSeeAccounts()) view = 'dashboard';
-    if (!['dashboard', 'servers', 'nodes', 'create', 'accounts', 'account'].includes(view)) view = 'dashboard';
+    if ((view === 'accounts' || view === 'audit') && !canSeeAccounts()) view = 'dashboard';
+    if (!['dashboard', 'servers', 'nodes', 'create', 'accounts', 'audit', 'account'].includes(view)) view = 'dashboard';
     state.mobileView = view;
     const app = $('app-view');
     app.dataset.mobileView = view;
@@ -351,12 +359,14 @@
     $('mobile-dashboard').hidden = view !== 'dashboard';
     $('mobile-server-bar').hidden = view !== 'servers' || state.servers.length === 0;
     $('accounts-view').hidden = view !== 'accounts';
+    $('audit-view').hidden = view !== 'audit';
     $('account-view').hidden = view !== 'account';
     if (view === 'dashboard') renderMobileDashboard();
     if (view === 'servers') populateMobileServerSelect();
     if (view === 'create') $('create-server-box').open = true;
     if ((view === 'nodes' || view === 'create') && !state.nodesLoaded) loadNodes();
     if (view === 'accounts') loadAccounts();
+    if (view === 'audit') loadAudit();
     if (view === 'account') loadAccount();
   }
 
@@ -1189,6 +1199,27 @@
       const passwordCell = el('td', '', account.password_set ? 'Set' : 'Not set');
       passwordCell.dataset.label = 'Password';
       row.append(passwordCell);
+      const actionCell = el('td');
+      actionCell.dataset.label = 'Action';
+      if (state.user && account.id !== state.user.id) {
+        const toggle = el('button', 'btn small', account.enabled ? 'Disable' : 'Enable');
+        toggle.type = 'button';
+        toggle.addEventListener('click', async () => {
+          toggle.disabled = true;
+          try {
+            await api('/api/accounts/disable', {
+              method: 'POST',
+              body: { id: account.id, disabled: account.enabled },
+            });
+            await loadAccounts();
+          } catch (error) {
+            if (error.status !== 401) showNotice(error.message, true);
+            toggle.disabled = false;
+          }
+        });
+        actionCell.append(toggle);
+      }
+      row.append(actionCell);
       rows.append(row);
     }
     $('accounts-empty').hidden = state.accounts.length > 0;
@@ -1204,6 +1235,7 @@
       return;
     }
     renderAccount();
+    await loadApiKeys();
   }
 
   function renderAccount() {
@@ -1215,6 +1247,100 @@
     $('account-current-hint').textContent = account.password_set
       ? 'Enter your current password to change it.'
       : 'No password is set yet. Leave this empty and choose a new password.';
+    const status = $('account-totp-status');
+    $('account-totp-start').hidden = true;
+    $('account-totp-setup').hidden = true;
+    $('account-totp-enabled').hidden = true;
+    if (account.two_factor) {
+      status.textContent = 'Two-factor sign-in is on. Sign-in requires a code from your authenticator app.';
+      $('account-totp-enabled').hidden = false;
+    } else if (state.totpSetup) {
+      status.textContent = 'Two-factor sign-in is off. Finish setup below to turn it on.';
+      $('account-totp-secret').textContent = state.totpSetup.secret;
+      $('account-totp-uri').textContent = state.totpSetup.uri;
+      $('account-totp-setup').hidden = false;
+    } else {
+      status.textContent = 'Two-factor sign-in is off.';
+      $('account-totp-start').hidden = false;
+    }
+  }
+
+  async function loadApiKeys() {
+    try {
+      const data = await api('/api/keys');
+      state.apiKeys = data.keys || [];
+    } catch (error) {
+      if (error.status !== 401) showAccountMessage('key', error.message, true);
+      return;
+    }
+    renderApiKeys();
+  }
+
+  function renderApiKeys() {
+    const list = $('account-key-list');
+    list.replaceChildren();
+    for (const key of state.apiKeys) {
+      const item = el('li');
+      const info = el('div');
+      info.append(el('strong', '', key.label));
+      info.append(el('div', 'muted', `Created ${formatTime(key.created_at)} · last used ${key.last_used_at ? formatTime(key.last_used_at) : 'never'}`));
+      item.append(info);
+      const revoke = el('button', 'btn small', 'Revoke');
+      revoke.type = 'button';
+      revoke.addEventListener('click', async () => {
+        revoke.disabled = true;
+        try {
+          await api('/api/keys/revoke', { method: 'POST', body: { id: key.id } });
+          await loadApiKeys();
+          showAccountMessage('key', 'API key revoked.', false);
+        } catch (error) {
+          if (error.status !== 401) showAccountMessage('key', error.message, true);
+          revoke.disabled = false;
+        }
+      });
+      item.append(revoke);
+      list.append(item);
+    }
+  }
+
+  async function loadAudit() {
+    try {
+      const data = await api('/api/audit');
+      state.auditEntries = data.entries || [];
+    } catch (error) {
+      if (error.status === 401) return;
+      showNotice(error.message, true);
+      return;
+    }
+    renderAudit();
+  }
+
+  function humanAction(action) {
+    const text = String(action || '').replace(/_/g, ' ');
+    return text.charAt(0).toUpperCase() + text.slice(1);
+  }
+
+  function renderAudit() {
+    const rows = $('audit-rows');
+    rows.replaceChildren();
+    for (const entry of state.auditEntries) {
+      const row = el('tr');
+      const cells = [
+        formatTime(entry.at),
+        entry.actor,
+        humanAction(entry.action),
+        entry.target,
+        entry.detail,
+      ];
+      const labels = ['Time', 'User', 'Action', 'Target', 'Detail'];
+      cells.forEach((value, index) => {
+        const cell = el('td', '', value);
+        cell.dataset.label = labels[index];
+        row.append(cell);
+      });
+      rows.append(row);
+    }
+    $('audit-empty').hidden = state.auditEntries.length > 0;
   }
 
   function showAccountMessage(prefix, message, isError) {
@@ -1243,8 +1369,100 @@
   }
 
   $('accounts-button').addEventListener('click', () => setMobileView('accounts'));
+  $('audit-button').addEventListener('click', () => setMobileView('audit'));
   $('account-button').addEventListener('click', () => setMobileView('account'));
   $('accounts-refresh').addEventListener('click', loadAccounts);
+  $('audit-refresh').addEventListener('click', loadAudit);
+  $('audit-export-csv').addEventListener('click', () => { window.location.href = '/api/audit/export?format=csv'; });
+  $('audit-export-json').addEventListener('click', () => { window.location.href = '/api/audit/export?format=json'; });
+  $('account-totp-begin').addEventListener('click', async () => {
+    showAccountMessage('totp', '', false);
+    const button = $('account-totp-begin');
+    button.disabled = true;
+    try {
+      const data = await api('/api/account/totp/begin', {
+        method: 'POST',
+        body: { current_password: $('account-totp-password').value },
+      });
+      state.totpSetup = data.setup;
+      $('account-totp-password').value = '';
+      $('account-totp-code').value = '';
+      renderAccount();
+    } catch (error) {
+      if (error.status !== 401) showAccountMessage('totp', error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  $('account-totp-cancel').addEventListener('click', () => {
+    state.totpSetup = null;
+    showAccountMessage('totp', '', false);
+    renderAccount();
+  });
+  $('account-totp-confirm').addEventListener('click', async () => {
+    showAccountMessage('totp', '', false);
+    const button = $('account-totp-confirm');
+    button.disabled = true;
+    try {
+      const data = await api('/api/account/totp/enable', {
+        method: 'POST',
+        body: { code: $('account-totp-code').value },
+      });
+      state.account = data.account;
+      state.totpSetup = null;
+      $('account-totp-code').value = '';
+      renderAccount();
+      showAccountMessage('totp', 'Two-factor sign-in is on. Use a code next time you sign in.', false);
+    } catch (error) {
+      if (error.status !== 401) showAccountMessage('totp', error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  $('account-totp-disable').addEventListener('click', async () => {
+    showAccountMessage('totp', '', false);
+    const button = $('account-totp-disable');
+    button.disabled = true;
+    try {
+      const data = await api('/api/account/totp/disable', {
+        method: 'POST',
+        body: {
+          current_password: $('account-totp-disable-password').value,
+          code: $('account-totp-disable-code').value,
+        },
+      });
+      state.account = data.account;
+      $('account-totp-disable-password').value = '';
+      $('account-totp-disable-code').value = '';
+      renderAccount();
+      showAccountMessage('totp', 'Two-factor sign-in is off.', false);
+    } catch (error) {
+      if (error.status !== 401) showAccountMessage('totp', error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  $('account-key-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    showAccountMessage('key', '', false);
+    const button = $('account-key-submit');
+    button.disabled = true;
+    try {
+      const data = await api('/api/keys', {
+        method: 'POST',
+        body: { label: $('account-key-label').value.trim() },
+      });
+      $('account-key-token').textContent = data.token;
+      $('account-key-created').hidden = false;
+      $('account-key-label').value = '';
+      await loadApiKeys();
+      showAccountMessage('key', 'API key created.', false);
+    } catch (error) {
+      if (error.status !== 401) showAccountMessage('key', error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
   $('account-new-password').addEventListener('input', updatePasswordHint);
   $('account-name-form').addEventListener('submit', async (event) => {
     event.preventDefault();

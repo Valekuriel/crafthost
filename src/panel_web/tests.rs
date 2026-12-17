@@ -278,6 +278,8 @@ fn test_data(server_dir: &Path) -> PanelData {
         role: Role::Owner,
         password_hash: hash.clone(),
         created_at: 1,
+        disabled: false,
+        totp_secret: String::new(),
     };
     let viewer = UserAccount {
         id: "u-viewer".to_string(),
@@ -285,6 +287,8 @@ fn test_data(server_dir: &Path) -> PanelData {
         role: Role::User,
         password_hash: hash.clone(),
         created_at: 1,
+        disabled: false,
+        totp_secret: String::new(),
     };
     let outsider = UserAccount {
         id: "u-outsider".to_string(),
@@ -292,6 +296,8 @@ fn test_data(server_dir: &Path) -> PanelData {
         role: Role::User,
         password_hash: hash,
         created_at: 1,
+        disabled: false,
+        totp_secret: String::new(),
     };
     let mut server = ServerConfig::new("Survival", server_dir.to_path_buf());
     server.id = "s1".to_string();
@@ -1098,6 +1104,8 @@ fn passwordless_account_cannot_sign_in_from_the_web_panel() {
         role: Role::Owner,
         password_hash: String::new(),
         created_at: 1,
+        disabled: false,
+        totp_secret: String::new(),
     });
     let store = Arc::new(MemoryPanelStore::new(data));
     let web = PanelWeb::new(
@@ -2492,6 +2500,193 @@ fn auto_login_redirect_never_leaves_the_panel() {
     );
     assert_eq!(response.status, 303);
     assert_eq!(response.header("Location"), Some("/"));
+}
+
+#[test]
+fn two_factor_sign_in_requires_a_valid_code_after_setup() {
+    let fx = fixture("totp");
+    let now = 50_000;
+    let session = login_at(&fx.web, "owner", now);
+    let begin = fx.web.handle_at(
+        &post(
+            "/api/account/totp/begin",
+            &session,
+            json!({ "current_password": "secret-pass" }),
+        ),
+        now,
+    );
+    assert_eq!(begin.status, 200, "{}", begin.body_text());
+    let setup = &begin.json_value().unwrap()["setup"];
+    let secret = setup["secret"].as_str().unwrap().to_string();
+    assert!(setup["uri"]
+        .as_str()
+        .unwrap()
+        .starts_with("otpauth://totp/"));
+    let code = crate::totp::code_at(&secret, now).unwrap();
+    let enable = fx.web.handle_at(
+        &post(
+            "/api/account/totp/enable",
+            &session,
+            json!({ "code": code }),
+        ),
+        now,
+    );
+    assert_eq!(enable.status, 200, "{}", enable.body_text());
+    assert!(enable.json_value().unwrap()["account"]["two_factor"] == json!(true));
+
+    let without = fx
+        .web
+        .handle_at(&login_post("owner", "secret-pass"), now + 1);
+    assert_eq!(without.status, 401);
+    let wrong = fx.web.handle_at(
+        &HttpRequest::new("POST", "/api/login")
+            .with_remote_ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .with_json(
+                &json!({ "username": "owner", "password": "secret-pass", "code": "000000" }),
+            ),
+        now + 2,
+    );
+    assert_eq!(wrong.status, 401);
+    let with_code = fx.web.handle_at(
+        &HttpRequest::new("POST", "/api/login")
+            .with_remote_ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .with_json(&json!({ "username": "owner", "password": "secret-pass", "code": code })),
+        now + 3,
+    );
+    assert_eq!(with_code.status, 200, "{}", with_code.body_text());
+}
+
+#[test]
+fn api_keys_are_read_only_and_revocation_takes_effect() {
+    let fx = fixture("api-keys");
+    let now = 60_000;
+    let session = login_at(&fx.web, "owner", now);
+    let created = fx.web.handle_at(
+        &post("/api/keys", &session, json!({ "label": "Monitor" })),
+        now,
+    );
+    assert_eq!(created.status, 201, "{}", created.body_text());
+    let body = created.json_value().unwrap();
+    let token = body["token"].as_str().unwrap().to_string();
+    let key_id = body["key"]["id"].as_str().unwrap().to_string();
+    assert!(token.starts_with("ck_"));
+    assert!(!fx.store.snapshot().api_keys[0].token_hash.contains(&token));
+
+    let read = fx.web.handle_at(
+        &HttpRequest::new("GET", "/api/servers")
+            .with_header("Authorization", &format!("Bearer {token}")),
+        now + 1,
+    );
+    assert_eq!(read.status, 200, "{}", read.body_text());
+    assert_eq!(fx.store.snapshot().api_keys[0].last_used_at, Some(now + 1));
+    let other_header = fx.web.handle_at(
+        &HttpRequest::new("GET", "/api/servers").with_header("X-API-Key", &token),
+        now + 2,
+    );
+    assert_eq!(other_header.status, 200);
+    let write = fx.web.handle_at(
+        &HttpRequest::new("POST", "/api/feedback")
+            .with_header("Authorization", &format!("Bearer {token}"))
+            .with_json(&json!({ "category": "Bug", "message": "test" })),
+        now + 3,
+    );
+    assert_eq!(write.status, 403);
+
+    let revoked = fx.web.handle_at(
+        &post("/api/keys/revoke", &session, json!({ "id": key_id })),
+        now + 4,
+    );
+    assert_eq!(revoked.status, 200);
+    let after = fx.web.handle_at(
+        &HttpRequest::new("GET", "/api/servers")
+            .with_header("Authorization", &format!("Bearer {token}")),
+        now + 5,
+    );
+    assert_eq!(after.status, 401);
+}
+
+#[test]
+fn disabled_accounts_cannot_sign_in_or_keep_sessions() {
+    let fx = fixture("disabled");
+    let now = 70_000;
+    let owner = login_at(&fx.web, "owner", now);
+    let viewer = login_at(&fx.web, "viewer", now);
+    let disabled = fx.web.handle_at(
+        &post(
+            "/api/accounts/disable",
+            &owner,
+            json!({ "id": "u-viewer", "disabled": true }),
+        ),
+        now + 1,
+    );
+    assert_eq!(disabled.status, 200, "{}", disabled.body_text());
+    assert_eq!(
+        disabled.json_value().unwrap()["account"]["enabled"],
+        json!(false)
+    );
+    let old_session = fx.web.handle_at(&get("/api/account", &viewer), now + 2);
+    assert_eq!(old_session.status, 401);
+    let relogin = fx
+        .web
+        .handle_at(&login_post("viewer", "secret-pass"), now + 3);
+    assert_eq!(relogin.status, 401);
+    let self_disable = fx.web.handle_at(
+        &post(
+            "/api/accounts/disable",
+            &owner,
+            json!({ "id": "u-owner", "disabled": true }),
+        ),
+        now + 4,
+    );
+    assert_eq!(self_disable.status, 400);
+    let enabled = fx.web.handle_at(
+        &post(
+            "/api/accounts/disable",
+            &owner,
+            json!({ "id": "u-viewer", "disabled": false }),
+        ),
+        now + 5,
+    );
+    assert_eq!(enabled.status, 200);
+    assert_eq!(
+        fx.web
+            .handle_at(&login_post("viewer", "secret-pass"), now + 6)
+            .status,
+        200
+    );
+}
+
+#[test]
+fn audit_api_exports_for_owners_only() {
+    let fx = fixture("audit-api");
+    let now = 80_000;
+    let owner = login_at(&fx.web, "owner", now);
+    let viewer = login_at(&fx.web, "viewer", now);
+    let list = fx.web.handle_at(&get("/api/audit", &owner), now + 1);
+    assert_eq!(list.status, 200, "{}", list.body_text());
+    assert!(!list.json_value().unwrap()["entries"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let denied = fx.web.handle_at(&get("/api/audit", &viewer), now + 2);
+    assert_eq!(denied.status, 403);
+    let csv = fx
+        .web
+        .handle_at(&get("/api/audit/export?format=csv", &owner), now + 3);
+    assert_eq!(csv.status, 200);
+    assert!(csv
+        .body_text()
+        .starts_with("time_utc,actor,actor_id,action,target,detail\n"));
+    assert!(csv
+        .header("Content-Disposition")
+        .unwrap()
+        .contains("crafthost-audit.csv"));
+    let json_export = fx
+        .web
+        .handle_at(&get("/api/audit/export?format=json", &owner), now + 4);
+    assert_eq!(json_export.status, 200);
+    assert!(json_export.body_text().starts_with('['));
+    assert!(audit_actions(&fx.web).contains(&crate::audit::action::AUDIT_EXPORT.to_string()));
 }
 
 #[test]

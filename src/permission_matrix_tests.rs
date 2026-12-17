@@ -143,6 +143,8 @@ fn matrix_app(actor: MatrixActor) -> (App, String, PathBuf) {
                 role: actor.role(),
                 password_hash: String::new(),
                 created_at: 0,
+                disabled: false,
+                totp_secret: String::new(),
             },
             UserAccount {
                 id: "matrix-server-owner".to_string(),
@@ -150,6 +152,8 @@ fn matrix_app(actor: MatrixActor) -> (App, String, PathBuf) {
                 role: Role::User,
                 password_hash: String::new(),
                 created_at: 0,
+                disabled: false,
+                totp_secret: String::new(),
             },
         ],
     };

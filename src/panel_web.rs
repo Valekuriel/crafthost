@@ -480,15 +480,38 @@ impl PanelWeb {
             return Ok(method_not_allowed("GET, POST"));
         }
         let data = self.store.load().map_err(PanelError::Internal)?;
-        let Some((session, user)) = self.authenticated(request, &data, now) else {
-            let mut response = HttpResponse::error(401, "Sign in to continue.");
-            if cookie_value(request, SESSION_COOKIE).is_some() {
-                response = response.with_header("Set-Cookie", clear_cookie());
+        let (session, user, api_key_auth) = match self.authenticated(request, &data, now) {
+            Some((session, user)) => (Some(session), user, false),
+            None => {
+                let Some((key, user)) = self.api_key_auth(request, &data, now) else {
+                    let mut response = HttpResponse::error(401, "Sign in to continue.");
+                    if cookie_value(request, SESSION_COOKIE).is_some() {
+                        response = response.with_header("Set-Cookie", clear_cookie());
+                    }
+                    return Ok(response);
+                };
+                self.store
+                    .update(&mut |data| {
+                        if let Some(entry) = data.api_keys.iter_mut().find(|item| item.id == key.id)
+                        {
+                            entry.last_used_at = Some(now);
+                        }
+                        Ok(())
+                    })
+                    .ok();
+                (None, user, true)
             }
-            return Ok(response);
         };
-        if method == "POST" && !csrf_matches(&session, request) {
-            return Ok(HttpResponse::error(403, "Invalid CSRF token."));
+        if method == "POST" {
+            if api_key_auth {
+                return Ok(HttpResponse::error(403, "API keys can only read data."));
+            }
+            let Some(session) = &session else {
+                return Ok(HttpResponse::error(401, "Sign in to continue."));
+            };
+            if !csrf_matches(session, request) {
+                return Ok(HttpResponse::error(403, "Invalid CSRF token."));
+            }
         }
         if request.path == "/api/accounts" {
             if method != "GET" {
@@ -498,6 +521,111 @@ impl PanelWeb {
             return Ok(HttpResponse::json(
                 200,
                 &json!({ "accounts": accounts, "roles": role_help() }),
+            ));
+        }
+        if request.path == "/api/accounts/disable" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: AccountStateBody = parse_json_body(request)?;
+            let account = self
+                .service
+                .set_account_enabled(&user.id, &body.id, !body.disabled)?;
+            return Ok(HttpResponse::json(
+                200,
+                &json!({ "ok": true, "account": account }),
+            ));
+        }
+        if request.path == "/api/keys" {
+            return match method {
+                "GET" => {
+                    let keys = self.service.list_api_keys(&user.id)?;
+                    Ok(HttpResponse::json(200, &json!({ "keys": keys })))
+                }
+                "POST" => {
+                    let body: ApiKeyCreateBody = parse_json_body(request)?;
+                    let (key, token) = self.service.create_api_key(&user.id, &body.label, now)?;
+                    Ok(HttpResponse::json(
+                        201,
+                        &json!({ "ok": true, "key": key, "token": token }),
+                    ))
+                }
+                _ => Ok(method_not_allowed("GET, POST")),
+            };
+        }
+        if request.path == "/api/keys/revoke" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: ApiKeyRevokeBody = parse_json_body(request)?;
+            self.service.revoke_api_key(&user.id, &body.id)?;
+            return Ok(HttpResponse::json(200, &json!({ "ok": true })));
+        }
+        if request.path == "/api/account/totp/begin" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: TotpBeginBody = parse_json_body(request)?;
+            let setup = self
+                .service
+                .begin_totp(&user.id, &body.current_password, now)?;
+            return Ok(HttpResponse::json(
+                200,
+                &json!({ "ok": true, "setup": setup }),
+            ));
+        }
+        if request.path == "/api/account/totp/enable" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: TotpCodeBody = parse_json_body(request)?;
+            let account = self.service.confirm_totp(&user.id, &body.code, now)?;
+            return Ok(HttpResponse::json(
+                200,
+                &json!({ "ok": true, "account": account }),
+            ));
+        }
+        if request.path == "/api/account/totp/disable" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: TotpDisableBody = parse_json_body(request)?;
+            let account =
+                self.service
+                    .disable_totp(&user.id, &body.current_password, &body.code, now)?;
+            return Ok(HttpResponse::json(
+                200,
+                &json!({ "ok": true, "account": account }),
+            ));
+        }
+        if request.path == "/api/audit" {
+            if method != "GET" {
+                return Ok(method_not_allowed("GET"));
+            }
+            let entries = self.service.list_audit(&user.id, 500)?;
+            return Ok(HttpResponse::json(200, &json!({ "entries": entries })));
+        }
+        if request.path == "/api/audit/export" {
+            if method != "GET" {
+                return Ok(method_not_allowed("GET"));
+            }
+            let entries = self.service.list_audit(&user.id, 5000)?;
+            let json_format = request.query.split('&').any(|pair| pair == "format=json");
+            let (body, content_type, extension) = if json_format {
+                let text = audit::export_json(&entries).map_err(PanelError::Internal)?;
+                (text, "application/json; charset=utf-8", "json")
+            } else {
+                (
+                    audit::export_csv(&entries),
+                    "text/csv; charset=utf-8",
+                    "csv",
+                )
+            };
+            self.service
+                .log_audit_export(&user.id, extension, entries.len())?;
+            return Ok(HttpResponse::text(200, content_type, &body).with_header(
+                "Content-Disposition",
+                format!("attachment; filename=\"crafthost-audit.{extension}\""),
             ));
         }
         if request.path == "/api/account" {
@@ -745,9 +873,42 @@ impl PanelWeb {
         let user = data
             .users
             .iter()
-            .find(|user| user.id == session.user_id)?
+            .find(|user| user.id == session.user_id && user.is_enabled())?
             .clone();
         Some((session, user))
+    }
+
+    /// Resolves a read-only API key from `Authorization: Bearer` or
+    /// `X-API-Key`. Keys are compared by hash only; disabled accounts fail.
+    fn api_key_auth(
+        &self,
+        request: &HttpRequest,
+        data: &PanelData,
+        now: i64,
+    ) -> Option<(crate::panel::ApiKey, crate::users::UserAccount)> {
+        let raw = if let Some(value) = request.header("Authorization") {
+            value
+                .strip_prefix("Bearer ")
+                .or_else(|| value.strip_prefix("bearer "))?
+                .trim()
+        } else {
+            request.header("X-API-Key")?.trim()
+        };
+        if raw.is_empty() || raw.len() > 256 {
+            return None;
+        }
+        let key = data
+            .api_keys
+            .iter()
+            .find(|key| hash_matches(&key.token_hash, raw))?
+            .clone();
+        let user = data
+            .users
+            .iter()
+            .find(|user| user.id == key.user_id && user.is_enabled())?
+            .clone();
+        let _ = now;
+        Some((key, user))
     }
 
     fn login(&self, request: &HttpRequest, now: i64) -> HttpResponse {
@@ -797,6 +958,23 @@ impl PanelWeb {
         if !crate::users::verify_password(&user.password_hash, &body.password) {
             self.record_login_failure(&key, now);
             return HttpResponse::error(401, "Invalid user name or password.");
+        }
+        if !user.is_enabled() {
+            self.record_login_failure(&key, now);
+            return HttpResponse::error(401, "Invalid user name or password.");
+        }
+        if user.has_totp() {
+            if body.code.trim().is_empty() {
+                self.record_login_failure(&key, now);
+                return HttpResponse::error(
+                    401,
+                    "Enter the six-digit code from your authenticator app.",
+                );
+            }
+            if !crate::totp::verify(&user.totp_secret, &body.code, now) {
+                self.record_login_failure(&key, now);
+                return HttpResponse::error(401, "Invalid two-factor code.");
+            }
         }
 
         let raw_token = generate();
@@ -890,7 +1068,12 @@ impl PanelWeb {
                 return Err("invalid auto-login token".to_string());
             };
             let token = data.auto_login_tokens.remove(index);
-            if token.expires_at <= now || !data.users.iter().any(|user| user.id == token.user_id) {
+            if token.expires_at <= now
+                || !data
+                    .users
+                    .iter()
+                    .any(|user| user.id == token.user_id && user.is_enabled())
+            {
                 return Err("invalid auto-login token".to_string());
             }
             user_id = Some(token.user_id);
@@ -1030,6 +1213,46 @@ struct LoginBody {
     username: String,
     #[serde(default)]
     password: String,
+    #[serde(default)]
+    code: String,
+}
+
+#[derive(Deserialize)]
+struct AccountStateBody {
+    id: String,
+    #[serde(default)]
+    disabled: bool,
+}
+
+#[derive(Deserialize)]
+struct ApiKeyCreateBody {
+    #[serde(default)]
+    label: String,
+}
+
+#[derive(Deserialize)]
+struct ApiKeyRevokeBody {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct TotpBeginBody {
+    #[serde(default)]
+    current_password: String,
+}
+
+#[derive(Deserialize)]
+struct TotpCodeBody {
+    #[serde(default)]
+    code: String,
+}
+
+#[derive(Deserialize)]
+struct TotpDisableBody {
+    #[serde(default)]
+    current_password: String,
+    #[serde(default)]
+    code: String,
 }
 
 #[derive(Deserialize)]
@@ -1180,8 +1403,12 @@ pub fn issue_auto_login_token_in(
     let token_hash = hash_token(&raw);
     let expires_at = now.saturating_add(ttl_secs);
     store.update(&mut |data| {
-        if !data.users.iter().any(|user| user.id == user_id) {
-            return Err("That account no longer exists.".to_string());
+        if !data
+            .users
+            .iter()
+            .any(|user| user.id == user_id && user.is_enabled())
+        {
+            return Err("That account does not exist or is disabled.".to_string());
         }
         data.auto_login_tokens
             .retain(|token| token.expires_at > now && token.user_id != user_id);

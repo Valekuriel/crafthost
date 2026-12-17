@@ -1,6 +1,6 @@
 [package]
 name = "crafthost"
-version = "0.4.4"
+version = "0.4.5"
 edition = "2021"
 description = "Native desktop manager for Minecraft servers"
 
@@ -11,6 +11,9 @@ anyhow = "1"
 argon2 = "0.5"
 # OS randomness for Argon2 salts. Matches password-hash's rand_core version.
 rand_core = { version = "0.6", features = ["getrandom"] }
+# HMAC-SHA1 for optional web panel two-factor codes. Already in the tree
+# through rustls, so no new download or platform dependency is added.
+ring = "0.17"
 base64 = "0.23"
 chrono = "0.4"
 dirs = "5"

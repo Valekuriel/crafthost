@@ -119,11 +119,25 @@ pub struct UserAccount {
     /// until that owner sets a password. New accounts always have a hash.
     pub password_hash: String,
     pub created_at: i64,
+    /// Disabled accounts keep their data but cannot sign in anywhere.
+    #[serde(default)]
+    pub disabled: bool,
+    /// Optional TOTP secret for web panel two-factor sign-in. Empty means off.
+    #[serde(default)]
+    pub totp_secret: String,
 }
 
 impl UserAccount {
     pub fn has_password(&self) -> bool {
         !self.password_hash.trim().is_empty()
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        !self.disabled
+    }
+
+    pub fn has_totp(&self) -> bool {
+        !self.totp_secret.trim().is_empty()
     }
 }
 
@@ -268,6 +282,8 @@ impl UserStore {
             role: Role::Owner,
             password_hash: String::new(),
             created_at: unix_now(),
+            disabled: false,
+            totp_secret: String::new(),
         };
         store.users.push(user);
         store
@@ -342,6 +358,8 @@ impl UserStore {
             role,
             password_hash,
             created_at: unix_now(),
+            disabled: false,
+            totp_secret: String::new(),
         };
         self.users.push(user.clone());
         Ok(user)
@@ -365,10 +383,64 @@ impl UserStore {
     /// its real password.
     pub fn authenticate(&self, username: &str, password: &str) -> Option<UserAccount> {
         let user = self.find_by_name(username)?;
+        if user.disabled {
+            return None;
+        }
         if !user.has_password() {
             return password.is_empty().then(|| user.clone());
         }
         verify_password(&user.password_hash, password).then(|| user.clone())
+    }
+
+    /// Disables or enables one account. The actor follows the normal account
+    /// management rules, cannot change itself, and the last enabled owner
+    /// cannot be disabled.
+    pub fn set_disabled(
+        &mut self,
+        actor_id: &str,
+        target_id: &str,
+        disabled: bool,
+    ) -> Result<(), String> {
+        let actor = self
+            .find(actor_id)
+            .cloned()
+            .ok_or_else(|| "You are not signed in to a valid account.".to_string())?;
+        let target = self
+            .find(target_id)
+            .cloned()
+            .ok_or_else(|| "That account no longer exists.".to_string())?;
+        if actor.id == target.id {
+            return Err("You cannot disable your own account.".to_string());
+        }
+        if !can_manage_user(&actor, &target) {
+            return Err("You cannot change that account.".to_string());
+        }
+        if disabled
+            && target.role == Role::Owner
+            && self
+                .users
+                .iter()
+                .filter(|user| user.role == Role::Owner && !user.disabled && user.id != target.id)
+                .count()
+                == 0
+        {
+            return Err("Crafthost needs at least one enabled owner.".to_string());
+        }
+        if let Some(user) = self.users.iter_mut().find(|user| user.id == target_id) {
+            user.disabled = disabled;
+        }
+        Ok(())
+    }
+
+    /// Stores or clears the TOTP secret for one account. Callers check access.
+    pub fn set_totp_secret(&mut self, user_id: &str, secret: &str) -> Result<(), String> {
+        let user = self
+            .users
+            .iter_mut()
+            .find(|user| user.id == user_id)
+            .ok_or_else(|| "That account no longer exists.".to_string())?;
+        user.totp_secret = secret.trim().to_string();
+        Ok(())
     }
 
     /// Changes a user's role. Only an owner can do this, and the last owner
@@ -618,6 +690,8 @@ mod tests {
             role,
             password_hash: String::new(),
             created_at: 1,
+            disabled: false,
+            totp_secret: String::new(),
         }
     }
 

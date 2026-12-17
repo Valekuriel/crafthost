@@ -2169,7 +2169,10 @@ impl App {
     }
 
     pub fn current_user(&self) -> Option<&UserAccount> {
-        self.session.as_deref().and_then(|id| self.users.find(id))
+        self.session
+            .as_deref()
+            .and_then(|id| self.users.find(id))
+            .filter(|user| user.is_enabled())
     }
 
     pub fn current_user_id(&self) -> String {
@@ -2423,6 +2426,38 @@ impl App {
             audit::action::PASSWORD_SET,
             &target.username,
             "Password reset by another user",
+        );
+        Ok(())
+    }
+
+    pub fn set_user_disabled(&mut self, user_id: &str, disabled: bool) -> Result<(), String> {
+        let actor = self
+            .current_user()
+            .cloned()
+            .ok_or_else(|| "Sign in first.".to_string())?;
+        let target = self
+            .users
+            .find(user_id)
+            .cloned()
+            .ok_or_else(|| "That account no longer exists.".to_string())?;
+        let previous = self.users.clone();
+        self.users.set_disabled(&actor.id, user_id, disabled)?;
+        if let Err(error) = self.save_users() {
+            self.users = previous;
+            return Err(error);
+        }
+        self.log_audit(
+            if disabled {
+                audit::action::USER_DISABLE
+            } else {
+                audit::action::USER_ENABLE
+            },
+            &target.username,
+            if disabled {
+                "Account disabled"
+            } else {
+                "Account enabled"
+            },
         );
         Ok(())
     }
@@ -3050,6 +3085,8 @@ impl App {
     fn sync_node_health(&mut self) {
         let snapshot = self.node_health.snapshot();
         let mut changed = false;
+        let mut went_offline: Vec<(String, String)> = Vec::new();
+        let mut came_online: Vec<String> = Vec::new();
         for record in &mut self.nodes.nodes {
             if record.is_disabled() {
                 continue;
@@ -3063,6 +3100,7 @@ impl App {
                     let seen_changed = record.last_seen != contact.last_contact;
                     if status_changed {
                         record.status = node::NodeStatus::Online;
+                        came_online.push(record.name.clone());
                     }
                     if seen_changed && contact.last_contact > record.last_seen {
                         record.last_seen = contact.last_contact;
@@ -3072,6 +3110,13 @@ impl App {
                 Some(false) if record.status != node::NodeStatus::Offline => {
                     record.status = node::NodeStatus::Offline;
                     changed = true;
+                    went_offline.push((
+                        record.name.clone(),
+                        contact
+                            .last_error
+                            .clone()
+                            .unwrap_or_else(|| "the node did not answer".to_string()),
+                    ));
                 }
                 Some(false) | None => {}
             }
@@ -3079,6 +3124,89 @@ impl App {
         if changed && self.identity_persisted {
             let _ = self.nodes.save(&crate::model::data_dir());
         }
+        for (name, error) in went_offline {
+            self.toast(
+                format!("Node {name} went offline: {error}. Its servers keep their last known state until the node returns."),
+                true,
+            );
+            self.log_audit(audit::action::NODE_OFFLINE, name, error);
+        }
+        for name in came_online {
+            self.log_audit(audit::action::NODE_ONLINE, name, "Node is online");
+        }
+    }
+
+    /// Writes the visible audit entries to a CSV or JSON file in the app data
+    /// folder and keeps the reason in the audit log.
+    pub fn export_audit(&mut self, json: bool) {
+        let entries = self.users_ui.audit_entries.clone();
+        let extension = if json { "json" } else { "csv" };
+        let path = crate::model::data_dir()
+            .join(format!("audit-export-{}.{extension}", audit::unix_now()));
+        let text = if json {
+            match audit::export_json(&entries) {
+                Ok(text) => text,
+                Err(error) => {
+                    self.toast(error, true);
+                    return;
+                }
+            }
+        } else {
+            audit::export_csv(&entries)
+        };
+        if let Some(parent) = path.parent() {
+            if let Err(error) = fs::create_dir_all(parent) {
+                self.toast(format!("Could not create the export folder: {error}"), true);
+                return;
+            }
+        }
+        match fs::write(&path, text) {
+            Ok(()) => {
+                self.log_audit(
+                    audit::action::AUDIT_EXPORT,
+                    path.display().to_string(),
+                    format!("Exported {} entries as {extension}", entries.len()),
+                );
+                self.toast(format!("Audit log exported to {}", path.display()), false);
+            }
+            Err(error) => self.toast(format!("Could not export the audit log: {error}"), true),
+        }
+    }
+
+    /// Saves the retention setting and removes entries older than that window.
+    pub fn apply_audit_retention(&mut self, days: u32) {
+        self.cfg.audit_retention_days = days;
+        self.cfg.save();
+        let mut removed = 0usize;
+        if self.identity_persisted {
+            let now = audit::unix_now();
+            let result = crate::panel::update(&crate::model::data_dir(), |data| {
+                removed = audit::prune_entries(&mut data.audit, days, now);
+                Ok(())
+            });
+            if let Err(error) = result {
+                self.toast(format!("Could not prune the audit log: {error}"), true);
+                return;
+            }
+        }
+        self.refresh_audit();
+        self.log_audit(
+            audit::action::AUDIT_PRUNE,
+            if days == 0 {
+                "Keep all entries".to_string()
+            } else {
+                format!("Keep {days} days")
+            },
+            format!("Removed {removed} old entries"),
+        );
+        self.toast(
+            if days == 0 {
+                "Audit retention is off; every entry is kept.".to_string()
+            } else {
+                format!("Audit retention set to {days} days; removed {removed} old entries.")
+            },
+            false,
+        );
     }
 
     fn probe_node_internal(&mut self, node_id: &str) -> Result<(), String> {
@@ -3244,11 +3372,15 @@ impl App {
                         node::NodeStatus::Offline | node::NodeStatus::Unknown
                     )
                 });
-            let due = offline
-                || self
-                    .node_probe_at
-                    .get(&node_id)
-                    .is_none_or(|at| now.duration_since(*at) >= Duration::from_secs(5));
+            let interval = if offline {
+                self.node_health.probe_backoff(&node_id)
+            } else {
+                Duration::from_secs(5)
+            };
+            let due = self
+                .node_probe_at
+                .get(&node_id)
+                .is_none_or(|at| now.duration_since(*at) >= interval);
             if due {
                 self.node_probe_at.insert(node_id.clone(), now);
                 let _ = self.probe_node_internal(&node_id);

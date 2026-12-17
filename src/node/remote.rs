@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::backup::RestoreOutcome;
 use crate::node::enroll::{reply_from_wire, NodeTarget, NodeTransport};
@@ -22,6 +23,8 @@ pub struct NodeContact {
     pub online: Option<bool>,
     pub last_contact: i64,
     pub last_error: Option<String>,
+    /// Consecutive failed probes. A success resets this to zero.
+    pub failures: u32,
 }
 
 /// Shared health tracker updated by remote node calls and node probes.
@@ -47,6 +50,7 @@ impl NodeHealth {
                 online: Some(true),
                 last_contact: at,
                 last_error: None,
+                failures: 0,
             },
         );
     }
@@ -56,6 +60,24 @@ impl NodeHealth {
         let entry = state.entry(node_id.to_string()).or_default();
         entry.online = Some(false);
         entry.last_error = Some(error.to_string());
+        entry.failures = entry.failures.saturating_add(1);
+    }
+
+    /// Delay before the next automatic probe after failures. Healthy nodes
+    /// are still checked every five seconds; repeated failures back off up to
+    /// one minute so an offline node does not cause a request every second.
+    pub fn probe_backoff(&self, node_id: &str) -> Duration {
+        let failures = self
+            .contact(node_id)
+            .map(|contact| contact.failures)
+            .unwrap_or(0);
+        let secs = match failures {
+            0 | 1 => 5,
+            2 => 10,
+            3 => 20,
+            _ => 60,
+        };
+        Duration::from_secs(secs)
     }
 
     pub fn snapshot(&self) -> HashMap<String, NodeContact> {
@@ -286,6 +308,24 @@ mod tests {
     use std::collections::VecDeque;
     use std::path::Path;
     use std::sync::Arc;
+
+    #[test]
+    fn node_health_backs_off_after_failures_and_resets_on_success() {
+        let health = NodeHealth::default();
+        assert_eq!(health.probe_backoff("node-1"), Duration::from_secs(5));
+        health.record_failure("node-1", "timeout");
+        assert_eq!(health.probe_backoff("node-1"), Duration::from_secs(5));
+        health.record_failure("node-1", "timeout");
+        assert_eq!(health.probe_backoff("node-1"), Duration::from_secs(10));
+        health.record_failure("node-1", "timeout");
+        assert_eq!(health.probe_backoff("node-1"), Duration::from_secs(20));
+        health.record_failure("node-1", "timeout");
+        assert_eq!(health.probe_backoff("node-1"), Duration::from_secs(60));
+        assert_eq!(health.contact("node-1").unwrap().failures, 4);
+        health.record_success("node-1", 42);
+        assert_eq!(health.contact("node-1").unwrap().failures, 0);
+        assert_eq!(health.probe_backoff("node-1"), Duration::from_secs(5));
+    }
 
     #[derive(Default)]
     struct QueueTransport {

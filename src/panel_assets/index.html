@@ -21,6 +21,8 @@
       <input id="login-user" name="username" type="text" autocomplete="username" maxlength="128" required>
       <label for="login-password">Password</label>
       <input id="login-password" name="password" type="password" autocomplete="current-password" maxlength="1024" required>
+      <label for="login-code">Authenticator code (only if two-factor is on)</label>
+      <input id="login-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="123456">
       <button id="login-submit" class="btn primary wide" type="submit">Sign in</button>
       <p id="login-error" class="error" role="alert" hidden></p>
       <p class="muted small login-note">The panel listens on 127.0.0.1 only. It uses the accounts from the Crafthost panel store.</p>
@@ -40,6 +42,7 @@
         <span id="who" class="muted small"></span>
         <div class="topbar-actions">
           <button id="accounts-button" class="btn" type="button" hidden>Accounts</button>
+          <button id="audit-button" class="btn" type="button" hidden>Audit</button>
           <button id="account-button" class="btn" type="button">Your account</button>
           <button id="feedback-button" class="btn" type="button">Feedback</button>
           <button id="logout-button" class="btn" type="button">Sign out</button>
@@ -53,6 +56,7 @@
       <button class="mobile-nav-button" data-view="nodes" type="button">Nodes</button>
       <button class="mobile-nav-button" data-view="create" type="button">Create</button>
       <button id="mobile-accounts" class="mobile-nav-button" data-view="accounts" type="button" hidden>Accounts</button>
+      <button id="mobile-audit" class="mobile-nav-button" data-view="audit" type="button" hidden>Audit</button>
       <button id="mobile-account" class="mobile-nav-button" data-view="account" type="button">Account</button>
       <button id="mobile-feedback" class="mobile-nav-button mobile-nav-action" type="button">Feedback</button>
     </nav>
@@ -157,7 +161,7 @@
           <div class="account-table-wrap">
             <table class="dense accounts-table">
               <thead>
-                <tr><th>User</th><th>Role</th><th>Created</th><th>Last seen</th><th>Status</th><th>Password</th></tr>
+                <tr><th>User</th><th>Role</th><th>Created</th><th>Last seen</th><th>Status</th><th>Password</th><th></th></tr>
               </thead>
               <tbody id="account-rows"></tbody>
             </table>
@@ -203,6 +207,74 @@
               <p id="account-password-success" class="notice" role="status" hidden></p>
             </form>
           </div>
+          <div class="account-grid">
+            <form id="account-totp-form" class="account-form">
+              <h3>Two-factor sign-in</h3>
+              <p class="muted small">Add a six-digit code from an authenticator app when you sign in to the web panel.</p>
+              <p id="account-totp-status" class="muted small"></p>
+              <div id="account-totp-start">
+                <label for="account-totp-password">Current password</label>
+                <input id="account-totp-password" type="password" maxlength="256" autocomplete="current-password">
+                <button id="account-totp-begin" class="btn small primary" type="button">Start setup</button>
+              </div>
+              <div id="account-totp-setup" hidden>
+                <p class="muted small">Add this key to your authenticator app, or use the setup link. Then enter the six-digit code to finish.</p>
+                <p class="muted small">Key: <code id="account-totp-secret"></code></p>
+                <p class="muted small">Setup link: <code id="account-totp-uri"></code></p>
+                <label for="account-totp-code">Six-digit code</label>
+                <input id="account-totp-code" type="text" inputmode="numeric" maxlength="8" autocomplete="one-time-code">
+                <button id="account-totp-confirm" class="btn small primary" type="button">Confirm and turn on</button>
+                <button id="account-totp-cancel" class="btn small" type="button">Cancel setup</button>
+              </div>
+              <div id="account-totp-enabled" hidden>
+                <label for="account-totp-disable-code">Current code</label>
+                <input id="account-totp-disable-code" type="text" inputmode="numeric" maxlength="8" autocomplete="one-time-code">
+                <label for="account-totp-disable-password">Current password</label>
+                <input id="account-totp-disable-password" type="password" maxlength="256" autocomplete="current-password">
+                <button id="account-totp-disable" class="btn small" type="button">Turn off two-factor</button>
+              </div>
+              <p id="account-totp-error" class="error" role="alert" hidden></p>
+              <p id="account-totp-success" class="notice" role="status" hidden></p>
+            </form>
+            <form id="account-key-form" class="account-form">
+              <h3>Read-only API keys</h3>
+              <p class="muted small">API keys can read this panel with <code>Authorization: Bearer</code> or <code>X-API-Key</code>. They cannot change anything.</p>
+              <label for="account-key-label">Key label</label>
+              <input id="account-key-label" type="text" maxlength="60" placeholder="Monitoring script">
+              <button id="account-key-submit" class="btn small primary" type="submit">Create key</button>
+              <div id="account-key-created" hidden>
+                <p class="notice">Copy this key now. It is shown once and cannot be recovered.</p>
+                <p><code id="account-key-token"></code></p>
+              </div>
+              <ul id="account-key-list" class="key-list"></ul>
+              <p id="account-key-error" class="error" role="alert" hidden></p>
+              <p id="account-key-success" class="notice" role="status" hidden></p>
+            </form>
+          </div>
+        </section>
+
+        <section id="audit-view" class="panel account-panel" hidden>
+          <div class="account-head">
+            <div>
+              <p class="eyebrow">LOCAL HISTORY</p>
+              <h2>Audit log</h2>
+              <p class="muted small">Newest events first. Owners and admins see this list. Exports use the newest 5,000 entries.</p>
+            </div>
+            <div class="actions">
+              <button id="audit-refresh" class="btn small" type="button">Refresh</button>
+              <button id="audit-export-csv" class="btn small" type="button">Export CSV</button>
+              <button id="audit-export-json" class="btn small" type="button">Export JSON</button>
+            </div>
+          </div>
+          <div class="account-table-wrap">
+            <table class="dense accounts-table">
+              <thead>
+                <tr><th>Time</th><th>User</th><th>Action</th><th>Target</th><th>Detail</th></tr>
+              </thead>
+              <tbody id="audit-rows"></tbody>
+            </table>
+          </div>
+          <p id="audit-empty" class="muted small" hidden>No audit entries yet.</p>
         </section>
 
         <section id="no-server" class="empty muted">Select a server to open its console, files and backups.</section>

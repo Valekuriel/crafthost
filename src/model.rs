@@ -351,6 +351,8 @@ pub struct AppConfig {
     pub accepted_terms_hash: String,
     /// SHA-256 of the Privacy text the user accepted. Empty until accepted.
     pub accepted_privacy_hash: String,
+    /// Days of audit history to keep. Zero keeps every entry.
+    pub audit_retention_days: u32,
 }
 
 #[derive(Deserialize)]

@@ -36,6 +36,7 @@ enum UserAction {
         server_id: String,
         user_id: String,
     },
+    SetDisabled(String, bool),
     SignOut,
 }
 
@@ -240,6 +241,16 @@ impl App {
                 }
                 Err(error) => self.users_ui.error = Some(error),
             },
+            UserAction::SetDisabled(id, disabled) => match self.set_user_disabled(&id, disabled) {
+                Ok(()) => {
+                    self.users_ui.notice = Some(if disabled {
+                        "Account disabled.".to_string()
+                    } else {
+                        "Account enabled.".to_string()
+                    });
+                }
+                Err(error) => self.users_ui.error = Some(error),
+            },
             UserAction::SaveResetPassword(id, password) => {
                 match self.reset_user_password(&id, &password) {
                     Ok(()) => {
@@ -351,6 +362,10 @@ impl App {
         let mut open = self.users_ui.audit_open;
         let mut refresh = false;
         let mut close = false;
+        let mut export_csv = false;
+        let mut export_json = false;
+        let mut apply_retention = false;
+        let mut retention_days = self.cfg.audit_retention_days;
         egui::Window::new("Audit log")
             .open(&mut open)
             .collapsible(false)
@@ -373,6 +388,12 @@ impl App {
                         }
                         if theme::ghost_button(ui, "Refresh").clicked() {
                             refresh = true;
+                        }
+                        if theme::ghost_button(ui, "Export JSON").clicked() {
+                            export_json = true;
+                        }
+                        if theme::ghost_button(ui, "Export CSV").clicked() {
+                            export_csv = true;
                         }
                     });
                 });
@@ -483,6 +504,33 @@ impl App {
                         filter_changed = true;
                     }
                 });
+                ui.horizontal_wrapped(|ui| {
+                    let label = ui.label(
+                        RichText::new("Keep audit entries")
+                            .size(10.5)
+                            .color(theme::muted()),
+                    );
+                    theme::combo_box(
+                        ui,
+                        egui::ComboBox::from_id_salt("audit-retention")
+                            .selected_text(match retention_days {
+                                0 => "All entries".to_string(),
+                                days => format!("{days} days"),
+                            })
+                            .width(130.0),
+                        |ui| {
+                            ui.selectable_value(&mut retention_days, 0, "All entries");
+                            ui.selectable_value(&mut retention_days, 30, "30 days");
+                            ui.selectable_value(&mut retention_days, 90, "90 days");
+                            ui.selectable_value(&mut retention_days, 365, "365 days");
+                        },
+                    )
+                    .response
+                    .labelled_by(label.id);
+                    if theme::ghost_button(ui, "Apply retention").clicked() {
+                        apply_retention = true;
+                    }
+                });
                 ui.add_space(6.0);
                 let widths = [128.0_f32, 84.0, 100.0, 132.0, 280.0];
                 ui.horizontal(|ui| {
@@ -583,6 +631,15 @@ impl App {
         }
         if refresh {
             self.refresh_audit();
+        }
+        if export_csv {
+            self.export_audit(false);
+        }
+        if export_json {
+            self.export_audit(true);
+        }
+        if apply_retention {
+            self.apply_audit_retention(retention_days);
         }
     }
 
@@ -744,6 +801,9 @@ fn accounts_section(
                                 if user.id == actor.id {
                                     theme::chip(ui, "you", theme::accent());
                                 }
+                                if user.disabled {
+                                    theme::chip(ui, "Disabled", theme::red());
+                                }
                             },
                         );
                         let can_manage = users::can_manage_user(actor, user);
@@ -771,6 +831,11 @@ fn accounts_section(
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if can_manage {
+                                let toggle = if user.disabled { "Enable" } else { "Disable" };
+                                if theme::ghost_button(ui, toggle).clicked() {
+                                    *action =
+                                        Some(UserAction::SetDisabled(user.id.clone(), !user.disabled));
+                                }
                                 if state.confirm_delete.as_deref() == Some(user.id.as_str()) {
                                     if theme::danger_button(ui, "Delete account").clicked() {
                                         *action = Some(UserAction::DeleteAccount(user.id.clone()));

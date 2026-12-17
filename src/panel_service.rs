@@ -206,6 +206,23 @@ pub struct AccountSummary {
     pub last_seen_at: Option<i64>,
     pub enabled: bool,
     pub password_set: bool,
+    pub two_factor: bool,
+}
+
+/// One read-only API key row. The hash and raw token never leave the server.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ApiKeySummary {
+    pub id: String,
+    pub label: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+/// Secret and `otpauth://` URI for a pending two-factor setup. Returned once.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct TotpSetup {
+    pub secret: String,
+    pub uri: String,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -480,8 +497,9 @@ impl PanelService {
             role: user.role.label().to_string(),
             created_at: user.created_at,
             last_seen_at,
-            enabled: true,
+            enabled: user.is_enabled(),
             password_set: user.has_password(),
+            two_factor: user.has_totp(),
         }
     }
 
@@ -602,9 +620,415 @@ impl PanelService {
     fn user(&self, data: &PanelData, user_id: &str) -> Result<UserAccount, PanelError> {
         data.users
             .iter()
-            .find(|user| user.id == user_id)
+            .find(|user| user.id == user_id && user.is_enabled())
             .cloned()
             .ok_or_else(|| PanelError::Forbidden("Sign in to continue.".to_string()))
+    }
+
+    /// Disables or enables one account. Owners and admins follow the same rules
+    /// as the desktop app. Disabling also ends the account's web sessions and
+    /// removes pending desktop sign-in links.
+    pub fn set_account_enabled(
+        &self,
+        actor_id: &str,
+        target_id: &str,
+        enabled: bool,
+    ) -> Result<AccountSummary, PanelError> {
+        let mut failure: Option<PanelError> = None;
+        let updated = self.store.update(&mut |data| {
+            let mut store = data.user_store();
+            let actor = match store.find(actor_id) {
+                Some(actor) if actor.is_enabled() => actor.clone(),
+                _ => {
+                    failure = Some(PanelError::Forbidden("Sign in to continue.".to_string()));
+                    return Err("sign in to continue".to_string());
+                }
+            };
+            let target = match store.find(target_id) {
+                Some(target) => target.clone(),
+                None => {
+                    failure = Some(PanelError::NotFound(
+                        "That account no longer exists.".to_string(),
+                    ));
+                    return Err("account not found".to_string());
+                }
+            };
+            if !matches!(actor.role, Role::Owner | Role::Admin) {
+                failure = Some(PanelError::Forbidden(
+                    "Only owners and admins can change accounts.".to_string(),
+                ));
+                return Err("forbidden".to_string());
+            }
+            if let Err(error) = store.set_disabled(actor_id, target_id, !enabled) {
+                failure = Some(PanelError::BadRequest(error));
+                return Err("invalid account change".to_string());
+            }
+            data.users = store.users;
+            if !enabled {
+                data.web_sessions
+                    .retain(|session| session.user_id != target_id);
+                data.auto_login_tokens
+                    .retain(|token| token.user_id != target_id);
+                data.totp_pending
+                    .retain(|pending| pending.user_id != target_id);
+            }
+            data.audit.push(AuditEntry::new(
+                actor.username.clone(),
+                actor.id.clone(),
+                if enabled {
+                    audit::action::USER_ENABLE
+                } else {
+                    audit::action::USER_DISABLE
+                },
+                target.username.clone(),
+                if enabled {
+                    "Account enabled from the web panel"
+                } else {
+                    "Account disabled from the web panel"
+                },
+            ));
+            Ok(())
+        });
+        let data = match updated {
+            Ok(data) => data,
+            Err(error) => {
+                return Err(failure.unwrap_or(PanelError::Internal(error)));
+            }
+        };
+        let target = data
+            .users
+            .iter()
+            .find(|user| user.id == target_id)
+            .ok_or_else(|| PanelError::NotFound("That account no longer exists.".to_string()))?;
+        Ok(Self::account_summary(&data, target))
+    }
+
+    fn verify_current_password(user: &UserAccount, password: &str) -> Result<(), PanelError> {
+        let accepted = if user.has_password() {
+            users::verify_password(&user.password_hash, password)
+        } else {
+            password.is_empty()
+        };
+        if accepted {
+            Ok(())
+        } else {
+            Err(PanelError::BadRequest(
+                "The current password is not correct.".to_string(),
+            ))
+        }
+    }
+
+    /// Creates a pending TOTP secret. The account is not protected until the
+    /// user confirms it with a valid code via [`Self::confirm_totp`].
+    pub fn begin_totp(
+        &self,
+        actor_id: &str,
+        current_password: &str,
+        now: i64,
+    ) -> Result<TotpSetup, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, actor_id)?;
+        if user.has_totp() {
+            return Err(PanelError::Conflict(
+                "Two-factor sign-in is already on. Turn it off before setting it up again."
+                    .to_string(),
+            ));
+        }
+        Self::verify_current_password(&user, current_password)?;
+        let secret = crate::totp::generate_secret();
+        let uri = crate::totp::otpauth_uri("Crafthost", &user.username, &secret);
+        self.store
+            .update(&mut |data| {
+                if !data
+                    .users
+                    .iter()
+                    .any(|user| user.id == actor_id && user.is_enabled())
+                {
+                    return Err("sign in to continue".to_string());
+                }
+                data.totp_pending
+                    .retain(|pending| pending.user_id != actor_id);
+                data.totp_pending.push(crate::panel::PendingTotp {
+                    user_id: actor_id.to_string(),
+                    secret: secret.clone(),
+                    created_at: now,
+                });
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        Ok(TotpSetup { secret, uri })
+    }
+
+    /// Confirms the pending secret with a six-digit code and turns 2FA on.
+    pub fn confirm_totp(
+        &self,
+        actor_id: &str,
+        code: &str,
+        now: i64,
+    ) -> Result<AccountSummary, PanelError> {
+        let mut failure: Option<PanelError> = None;
+        let updated = self.store.update(&mut |data| {
+            let Some(user) = data
+                .users
+                .iter()
+                .find(|user| user.id == actor_id && user.is_enabled())
+                .cloned()
+            else {
+                failure = Some(PanelError::Forbidden("Sign in to continue.".to_string()));
+                return Err("sign in to continue".to_string());
+            };
+            let Some(pending) = data
+                .totp_pending
+                .iter()
+                .find(|pending| pending.user_id == actor_id)
+                .cloned()
+            else {
+                failure = Some(PanelError::BadRequest(
+                    "Start two-factor setup first.".to_string(),
+                ));
+                return Err("no pending setup".to_string());
+            };
+            if !crate::totp::verify(&pending.secret, code, now) {
+                failure = Some(PanelError::BadRequest(
+                    "That code is not valid. Check the clock on your phone and try again."
+                        .to_string(),
+                ));
+                return Err("invalid code".to_string());
+            }
+            let mut store = data.user_store();
+            if let Err(error) = store.set_totp_secret(actor_id, &pending.secret) {
+                failure = Some(PanelError::BadRequest(error));
+                return Err("invalid user".to_string());
+            }
+            data.users = store.users;
+            data.totp_pending
+                .retain(|pending| pending.user_id != actor_id);
+            data.audit.push(AuditEntry::new(
+                user.username.clone(),
+                user.id.clone(),
+                audit::action::TOTP_ENABLE,
+                user.username.clone(),
+                "Two-factor sign-in enabled from the web panel",
+            ));
+            Ok(())
+        });
+        let data = match updated {
+            Ok(data) => data,
+            Err(error) => {
+                return Err(failure.unwrap_or(PanelError::Internal(error)));
+            }
+        };
+        let user = self.user(&data, actor_id)?;
+        Ok(Self::account_summary(&data, &user))
+    }
+
+    /// Turns 2FA off after checking the password and a current code.
+    pub fn disable_totp(
+        &self,
+        actor_id: &str,
+        current_password: &str,
+        code: &str,
+        now: i64,
+    ) -> Result<AccountSummary, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, actor_id)?;
+        if !user.has_totp() {
+            return Err(PanelError::BadRequest(
+                "Two-factor sign-in is not on.".to_string(),
+            ));
+        }
+        Self::verify_current_password(&user, current_password)?;
+        if !crate::totp::verify(&user.totp_secret, code, now) {
+            return Err(PanelError::BadRequest(
+                "That code is not valid. Check the clock on your phone and try again.".to_string(),
+            ));
+        }
+        self.store
+            .update(&mut |data| {
+                let mut store = data.user_store();
+                store.set_totp_secret(actor_id, "")?;
+                data.users = store.users;
+                data.totp_pending
+                    .retain(|pending| pending.user_id != actor_id);
+                data.audit.push(AuditEntry::new(
+                    user.username.clone(),
+                    user.id.clone(),
+                    audit::action::TOTP_DISABLE,
+                    user.username.clone(),
+                    "Two-factor sign-in disabled from the web panel",
+                ));
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, actor_id)?;
+        Ok(Self::account_summary(&data, &user))
+    }
+
+    /// Lists the signed-in account's read-only API keys.
+    pub fn list_api_keys(&self, actor_id: &str) -> Result<Vec<ApiKeySummary>, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, actor_id)?;
+        Ok(data
+            .api_keys
+            .iter()
+            .filter(|key| key.user_id == user.id)
+            .map(|key| ApiKeySummary {
+                id: key.id.clone(),
+                label: key.label.clone(),
+                created_at: key.created_at,
+                last_used_at: key.last_used_at,
+            })
+            .collect())
+    }
+
+    /// Creates a read-only API key for the signed-in account. The raw key is
+    /// returned once and never stored in plain text.
+    pub fn create_api_key(
+        &self,
+        actor_id: &str,
+        label: &str,
+        now: i64,
+    ) -> Result<(ApiKeySummary, String), PanelError> {
+        let label = label.trim();
+        if label.is_empty() {
+            return Err(PanelError::BadRequest(
+                "Give the key a short label so you can recognise it later.".to_string(),
+            ));
+        }
+        if label.chars().count() > 60 {
+            return Err(PanelError::BadRequest(
+                "The key label can have at most 60 characters.".to_string(),
+            ));
+        }
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, actor_id)?;
+        if data
+            .api_keys
+            .iter()
+            .filter(|key| key.user_id == user.id)
+            .count()
+            >= 20
+        {
+            return Err(PanelError::Conflict(
+                "This account already has 20 API keys. Revoke an old key first.".to_string(),
+            ));
+        }
+        let raw = format!("ck_{}", crate::node::token::generate());
+        let token_hash = crate::node::token::hash_token(&raw);
+        let id = format!("key-{}", crate::node::token::generate());
+        let key = crate::panel::ApiKey {
+            id: id.clone(),
+            user_id: user.id.clone(),
+            label: label.to_string(),
+            token_hash,
+            created_at: now,
+            last_used_at: None,
+        };
+        let summary = ApiKeySummary {
+            id,
+            label: key.label.clone(),
+            created_at: now,
+            last_used_at: None,
+        };
+        self.store
+            .update(&mut |data| {
+                if !data
+                    .users
+                    .iter()
+                    .any(|user| user.id == actor_id && user.is_enabled())
+                {
+                    return Err("sign in to continue".to_string());
+                }
+                data.api_keys.push(key.clone());
+                data.audit.push(AuditEntry::new(
+                    user.username.clone(),
+                    user.id.clone(),
+                    audit::action::API_KEY_CREATE,
+                    label.to_string(),
+                    "Read-only API key created",
+                ));
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        Ok((summary, raw))
+    }
+
+    /// Revokes one of the signed-in account's API keys.
+    pub fn revoke_api_key(&self, actor_id: &str, key_id: &str) -> Result<(), PanelError> {
+        let mut failure: Option<PanelError> = None;
+        self.store
+            .update(&mut |data| {
+                let Some(user) = data
+                    .users
+                    .iter()
+                    .find(|user| user.id == actor_id && user.is_enabled())
+                    .cloned()
+                else {
+                    failure = Some(PanelError::Forbidden("Sign in to continue.".to_string()));
+                    return Err("sign in to continue".to_string());
+                };
+                let Some(index) = data
+                    .api_keys
+                    .iter()
+                    .position(|key| key.id == key_id && key.user_id == actor_id)
+                else {
+                    failure = Some(PanelError::NotFound(
+                        "That API key no longer exists.".to_string(),
+                    ));
+                    return Err("key not found".to_string());
+                };
+                let removed = data.api_keys.remove(index);
+                data.audit.push(AuditEntry::new(
+                    user.username.clone(),
+                    user.id.clone(),
+                    audit::action::API_KEY_REVOKE,
+                    removed.label,
+                    "Read-only API key revoked",
+                ));
+                Ok(())
+            })
+            .map_err(|error| failure.unwrap_or(PanelError::Internal(error)))?;
+        Ok(())
+    }
+
+    /// Returns the newest audit entries. Owners and admins only.
+    pub fn list_audit(&self, actor_id: &str, limit: usize) -> Result<Vec<AuditEntry>, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let actor = self.user(&data, actor_id)?;
+        if actor.role == Role::User {
+            return Err(PanelError::Forbidden(
+                "Only owners and admins can see the audit log.".to_string(),
+            ));
+        }
+        let mut entries = data.audit;
+        entries.reverse();
+        entries.truncate(limit.min(5000));
+        Ok(entries)
+    }
+
+    /// Records that an owner or admin exported the audit log.
+    pub fn log_audit_export(
+        &self,
+        actor_id: &str,
+        format: &str,
+        count: usize,
+    ) -> Result<(), PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let actor = self.user(&data, actor_id)?;
+        self.store
+            .update(&mut |data| {
+                data.audit.push(AuditEntry::new(
+                    actor.username.clone(),
+                    actor.id.clone(),
+                    audit::action::AUDIT_EXPORT,
+                    format.to_string(),
+                    format!("Exported {count} entries from the web panel"),
+                ));
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        Ok(())
     }
 
     fn server_view(

@@ -380,6 +380,11 @@ body.modal-open { overflow: hidden; }
 .account-form input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
 .account-form .btn { align-self: flex-start; margin-top: 4px; }
 .account-form .error, .account-form .notice { margin-top: 2px; }
+.key-list { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.key-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; background: var(--input); border: 1px solid var(--line); border-radius: 4px; font-size: 12px; }
+.key-list .muted { font-size: 11px; }
+.key-list .btn { margin-top: 0; }
+.account-form code { overflow-wrap: anywhere; font-size: 11.5px; }
 
 #app-view[data-mobile-view="accounts"] .layout,
 #app-view[data-mobile-view="account"] .layout { grid-template-columns: 1fr; }

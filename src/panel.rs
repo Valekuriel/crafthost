@@ -55,6 +55,30 @@ pub struct WebSession {
     pub expires_at: i64,
 }
 
+/// A TOTP secret that an account has generated but not yet confirmed with a
+/// valid code. It is kept apart from the active secret so a half-finished
+/// setup can never lock someone out of sign-in.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct PendingTotp {
+    pub user_id: String,
+    pub secret: String,
+    pub created_at: i64,
+}
+
+/// A long-lived API key for read-only web panel access. Only the SHA-256 hash
+/// is stored; the raw key is shown once when it is created.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ApiKey {
+    pub id: String,
+    pub user_id: String,
+    pub label: String,
+    pub token_hash: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
 /// A short-lived, single-use sign-in token issued by the desktop app. Only the
 /// SHA-256 hash is stored here; the raw token is handed to the browser once.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -91,6 +115,10 @@ pub struct PanelData {
     pub web_sessions: Vec<WebSession>,
     /// One-time auto-login tokens handed to the local browser by the desktop app.
     pub auto_login_tokens: Vec<AutoLoginToken>,
+    /// Read-only API keys for the web panel, stored as SHA-256 hashes.
+    pub api_keys: Vec<ApiKey>,
+    /// Unconfirmed two-factor setup secrets, one per account at most.
+    pub totp_pending: Vec<PendingTotp>,
     pub audit: Vec<AuditEntry>,
 }
 
@@ -107,6 +135,8 @@ impl Default for PanelData {
             cli_session: None,
             web_sessions: Vec::new(),
             auto_login_tokens: Vec::new(),
+            api_keys: Vec::new(),
+            totp_pending: Vec::new(),
             audit: Vec::new(),
         }
     }
@@ -243,6 +273,10 @@ impl PanelData {
         }
         self.auto_login_tokens
             .retain(|token| user_ids.iter().any(|id| id == &token.user_id));
+        self.api_keys
+            .retain(|key| user_ids.iter().any(|id| id == &key.user_id));
+        self.totp_pending
+            .retain(|pending| user_ids.iter().any(|id| id == &pending.user_id));
         self.backups
             .retain(|server_id, _| server_ids.iter().any(|id| id == server_id));
         changes
@@ -662,6 +696,8 @@ mod tests {
             role,
             password_hash: hash_password("password-123").unwrap(),
             created_at: 10,
+            disabled: false,
+            totp_secret: String::new(),
         }
     }
 

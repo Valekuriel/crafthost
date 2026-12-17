@@ -23656,6 +23656,8 @@ fn nodes_roles_protect_management_and_local_node_and_gate_remote_actions() {
         role: Role::Admin,
         password_hash: String::new(),
         created_at: 1,
+        disabled: false,
+        totp_secret: String::new(),
     };
     let user = crafthost::users::UserAccount {
         id: "u-user".to_string(),
@@ -23663,6 +23665,8 @@ fn nodes_roles_protect_management_and_local_node_and_gate_remote_actions() {
         role: Role::User,
         password_hash: String::new(),
         created_at: 2,
+        disabled: false,
+        totp_secret: String::new(),
     };
     app.users.users = vec![owner.clone(), admin.clone(), user.clone()];
     app.session = Some(user.id.clone());
@@ -24125,6 +24129,8 @@ fn remote_server_routes_all_controls_and_enforces_offline_and_shares() {
         role: Role::User,
         password_hash: String::new(),
         created_at: 2,
+        disabled: false,
+        totp_secret: String::new(),
     };
     let control = UserAccount {
         id: "u-control".to_string(),
@@ -24132,6 +24138,8 @@ fn remote_server_routes_all_controls_and_enforces_offline_and_shares() {
         role: Role::User,
         password_hash: String::new(),
         created_at: 3,
+        disabled: false,
+        totp_secret: String::new(),
     };
     app.users.users.push(view.clone());
     app.users.users.push(control.clone());
