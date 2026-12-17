@@ -13050,11 +13050,37 @@ impl App {
 
         let mut action: Option<&str> = None;
         let mut open_list = false;
+        let banner_icon = self
+            .icons
+            .local_texture(ui.ctx(), &crate::server_icon::icon_path(&cfg.dir));
         egui::Frame::new()
             .fill(theme::bg())
             .inner_margin(egui::Margin::symmetric(0, 6))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                // A large, low-opacity server icon sits behind the title as a
+                // soft banner. It is painted before the widgets so the text
+                // stays readable, and it fades into the page background.
+                let header_rect = ui.available_rect_before_wrap();
+                let banner_rect = egui::Rect::from_min_size(
+                    header_rect.min,
+                    egui::vec2(header_rect.width(), 118.0),
+                );
+                if let Some(texture) = &banner_icon {
+                    let size = 156.0;
+                    let icon_rect = egui::Rect::from_min_size(
+                        egui::pos2(header_rect.right() - size - 6.0, header_rect.top() - 14.0),
+                        egui::vec2(size, size),
+                    );
+                    let painter = ui.painter().with_clip_rect(banner_rect);
+                    painter.image(
+                        texture.id(),
+                        icon_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::from_white_alpha(44),
+                    );
+                    paint_banner_fade(&painter, banner_rect, theme::bg());
+                }
                 ui.horizontal(|ui| {
                     if ui
                         .add(
@@ -13255,6 +13281,40 @@ impl App {
         }
         ui.add_space(6.0);
     }
+}
+
+/// Fades the banner icon into the page background from left to right, so the
+/// large icon reads as a soft backdrop instead of a hard square.
+fn paint_banner_fade(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let mut mesh = egui::epaint::Mesh::default();
+    let left = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 235);
+    let right = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 0);
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rect.left_top(),
+        uv: egui::epaint::WHITE_UV,
+        color: left,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rect.right_top(),
+        uv: egui::epaint::WHITE_UV,
+        color: right,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rect.left_bottom(),
+        uv: egui::epaint::WHITE_UV,
+        color: left,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rect.right_bottom(),
+        uv: egui::epaint::WHITE_UV,
+        color: right,
+    });
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(2, 1, 3);
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn small_stat(ui: &mut egui::Ui, label: &str, value: &str) {
