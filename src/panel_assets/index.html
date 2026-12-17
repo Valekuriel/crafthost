@@ -288,15 +288,111 @@
           </div>
 
           <nav class="tabs" aria-label="Server sections">
+            <button class="tab" data-tab="overview" type="button">Overview</button>
             <button class="tab" data-tab="console" type="button">Console</button>
+            <button class="tab" data-tab="players" type="button">Players</button>
+            <button class="tab" data-tab="mods" type="button">Mods &amp; Plugins</button>
             <button class="tab" data-tab="files" type="button">Files</button>
             <button class="tab" data-tab="backups" type="button">Backups</button>
+            <button class="tab" data-tab="settings" type="button">Settings</button>
+            <button class="tab" data-tab="startup" type="button">Startup</button>
+            <button class="tab" data-tab="worlds" type="button">Worlds</button>
+            <button class="tab" data-tab="schedules" type="button">Schedules</button>
+            <button class="tab" data-tab="join" type="button">Test join</button>
           </nav>
 
           <p id="notice" class="notice" role="status" hidden></p>
 
+          <section id="overview-panel" class="panel" hidden>
+            <div id="overview-grid" class="overview-grid"></div>
+            <h3 class="panel-title">Worlds</h3>
+            <div id="overview-worlds" class="chip-row"></div>
+            <p id="overview-empty" class="muted small" hidden>No world folders were found.</p>
+          </section>
+
           <section id="console-panel" class="panel">
             <div id="console" class="console" aria-live="polite"></div>
+            <form id="console-form" class="command-row">
+              <input id="console-input" type="text" maxlength="1000" autocomplete="off" placeholder="Console command, e.g. say Hello or whitelist add Alex" aria-label="Console command">
+              <button id="console-send" class="btn small primary" type="submit">Send command</button>
+            </form>
+            <p class="muted small">Commands need control access and a running server.</p>
+          </section>
+
+          <section id="players-panel" class="panel" hidden>
+            <div class="toolbar">
+              <strong>Online players</strong>
+              <button id="players-refresh" class="btn small" type="button">Refresh</button>
+            </div>
+            <table class="dense">
+              <thead><tr><th>Player</th><th>Joined</th></tr></thead>
+              <tbody id="players-online-rows"></tbody>
+            </table>
+            <p id="players-online-empty" class="muted small" hidden>No players are online.</p>
+            <div id="player-add-wrap" class="panel-section">
+              <h3 class="panel-title">Manage player lists</h3>
+              <p class="muted small">Changes are written to Minecraft's JSON files in the server folder. Run <code>/whitelist reload</code> in the console if the server is running.</p>
+              <form id="player-add-form" class="inline-form">
+                <label for="player-list">List</label>
+                <select id="player-list">
+                  <option value="whitelist">Whitelist</option>
+                  <option value="ops">Operators</option>
+                  <option value="banned-players">Banned players</option>
+                  <option value="banned-ips">Banned IPs</option>
+                </select>
+                <label for="player-name">Player or IP</label>
+                <input id="player-name" type="text" maxlength="64" placeholder="Alex" required>
+                <label for="player-level">Op level</label>
+                <select id="player-level">
+                  <option value="1">1</option>
+                  <option value="2">2</option>
+                  <option value="3">3</option>
+                  <option value="4" selected>4</option>
+                </select>
+                <label for="player-reason">Reason (optional)</label>
+                <input id="player-reason" type="text" maxlength="200" placeholder="Griefing">
+                <button id="player-add" class="btn small primary" type="submit">Add entry</button>
+              </form>
+            </div>
+            <div class="panel-section">
+              <h3 class="panel-title">Whitelist</h3>
+              <table class="dense"><tbody id="whitelist-rows"></tbody></table>
+              <p id="whitelist-empty" class="muted small" hidden>No whitelist entries.</p>
+            </div>
+            <div class="panel-section">
+              <h3 class="panel-title">Operators</h3>
+              <table class="dense"><tbody id="ops-rows"></tbody></table>
+              <p id="ops-empty" class="muted small" hidden>No operator entries.</p>
+            </div>
+            <div class="panel-section">
+              <h3 class="panel-title">Banned players</h3>
+              <table class="dense"><tbody id="banned-players-rows"></tbody></table>
+              <p id="banned-players-empty" class="muted small" hidden>No banned players.</p>
+            </div>
+            <div class="panel-section">
+              <h3 class="panel-title">Banned IPs</h3>
+              <table class="dense"><tbody id="banned-ips-rows"></tbody></table>
+              <p id="banned-ips-empty" class="muted small" hidden>No banned IPs.</p>
+            </div>
+          </section>
+
+          <section id="mods-panel" class="panel" hidden>
+            <div class="toolbar">
+              <label for="mods-folder">Folder</label>
+              <select id="mods-folder">
+                <option value="plugins">plugins</option>
+                <option value="mods">mods</option>
+              </select>
+              <button id="mods-refresh" class="btn small" type="button">Refresh</button>
+              <button id="mods-upload-button" class="btn small primary" type="button">Upload jar</button>
+              <input id="mods-upload" type="file" accept=".jar,.zip,.disabled" hidden>
+            </div>
+            <p id="mods-note" class="muted small" hidden></p>
+            <table class="dense">
+              <thead><tr><th>File</th><th>Status</th><th>Size</th><th>Modified</th><th></th></tr></thead>
+              <tbody id="mods-rows"></tbody>
+            </table>
+            <p id="mods-empty" class="muted small" hidden>No plugins or mods in this folder.</p>
           </section>
 
           <section id="files-panel" class="panel" hidden>
@@ -305,6 +401,7 @@
               <span id="files-path" class="path"></span>
               <button id="files-upload-button" class="btn small" type="button">Upload file</button>
               <input id="files-upload" type="file" hidden>
+              <button id="files-mkdir" class="btn small" type="button">New folder</button>
               <button id="files-refresh" class="btn small" type="button">Refresh</button>
             </div>
             <table class="dense">
@@ -340,6 +437,118 @@
               <tbody id="backup-rows"></tbody>
             </table>
             <p id="backups-empty" class="muted small" hidden>No backups yet.</p>
+          </section>
+
+          <section id="settings-panel" class="panel" hidden>
+            <h3 class="panel-title">Server properties</h3>
+            <p class="muted small">These fields edit <code>server.properties</code>. Other keys remain unchanged. Restart the server to apply changes.</p>
+            <form id="properties-form" class="grid-form">
+              <div class="form-field"><label for="prop-motd">MOTD</label><input id="prop-motd" type="text" maxlength="2000"></div>
+              <div class="form-field"><label for="prop-port">Port</label><input id="prop-port" type="number" min="1" max="65535" required></div>
+              <div class="form-field"><label for="prop-max-players">Max players</label><input id="prop-max-players" type="number" min="1" max="10000" required></div>
+              <div class="form-field"><label for="prop-level-name">Level name</label><input id="prop-level-name" type="text" maxlength="64" required></div>
+              <div class="form-field"><label for="prop-difficulty">Difficulty</label><select id="prop-difficulty"><option value="peaceful">Peaceful</option><option value="easy">Easy</option><option value="normal">Normal</option><option value="hard">Hard</option></select></div>
+              <div class="form-field"><label for="prop-gamemode">Game mode</label><select id="prop-gamemode"><option value="survival">Survival</option><option value="creative">Creative</option><option value="adventure">Adventure</option><option value="spectator">Spectator</option></select></div>
+              <div class="form-field"><label for="prop-view-distance">View distance</label><input id="prop-view-distance" type="number" min="3" max="32" required></div>
+              <div class="form-field"><label for="prop-simulation-distance">Simulation distance</label><input id="prop-simulation-distance" type="number" min="3" max="32" required></div>
+              <label class="check-field"><input id="prop-online-mode" type="checkbox"> Online mode</label>
+              <label class="check-field"><input id="prop-pvp" type="checkbox"> PvP</label>
+              <label class="check-field"><input id="prop-white-list" type="checkbox"> Whitelist</label>
+              <label class="check-field"><input id="prop-allow-flight" type="checkbox"> Allow flight</label>
+              <div class="form-actions"><button id="properties-save" class="btn small primary" type="submit">Save settings</button></div>
+            </form>
+          </section>
+
+          <section id="startup-panel" class="panel" hidden>
+            <h3 class="panel-title">Memory and arguments</h3>
+            <form id="startup-form" class="grid-form">
+              <div class="form-field"><label for="startup-min-memory">Min memory (MB)</label><input id="startup-min-memory" type="number" min="128" max="1048576" required></div>
+              <div class="form-field"><label for="startup-max-memory">Max memory (MB)</label><input id="startup-max-memory" type="number" min="128" max="1048576" required></div>
+              <div class="form-field wide-field"><label for="startup-jar">Server jar</label><input id="startup-jar" type="text" maxlength="1024" required></div>
+              <div class="form-field wide-field"><label for="startup-jvm-args">JVM arguments</label><input id="startup-jvm-args" type="text" maxlength="4096"></div>
+              <div class="form-field wide-field"><label for="startup-server-args">Server arguments</label><input id="startup-server-args" type="text" maxlength="4096"></div>
+              <div class="form-field wide-field"><label for="startup-launch-args">Launch arguments file</label><input id="startup-launch-args" type="text" maxlength="4096" placeholder="Empty uses -jar &lt;server jar&gt;"></div>
+              <div class="form-field wide-field">
+                <label for="startup-java">Java runtime</label>
+                <select id="startup-java"><option value="">Automatic (use the server folder runtime)</option></select>
+                <p id="startup-runtime" class="muted small"></p>
+              </div>
+              <div class="form-actions"><button id="startup-save" class="btn small primary" type="submit">Save startup</button></div>
+            </form>
+            <div class="panel-section">
+              <h3 class="panel-title">Install Java</h3>
+              <p class="muted small">Installs a verified Java runtime into this server folder. This can download up to about 200 MiB on the node.</p>
+              <div class="inline-form">
+                <label for="java-major">Java version</label>
+                <select id="java-major"><option value="8">Java 8</option><option value="17">Java 17</option><option value="21">Java 21</option><option value="25">Java 25</option></select>
+                <button id="java-install" class="btn small primary" type="button">Install Java</button>
+              </div>
+              <p id="java-install-note" class="muted small" hidden></p>
+            </div>
+          </section>
+
+          <section id="worlds-panel" class="panel" hidden>
+            <div class="toolbar">
+              <strong>Worlds</strong>
+              <span id="worlds-active" class="path"></span>
+              <button id="worlds-refresh" class="btn small" type="button">Refresh</button>
+            </div>
+            <p class="muted small">Switching changes <code>level-name</code> in <code>server.properties</code>. Restart the server to load that world. The world folder must contain <code>level.dat</code>.</p>
+            <table class="dense">
+              <thead><tr><th>World folder</th><th>Status</th><th></th></tr></thead>
+              <tbody id="world-rows"></tbody>
+            </table>
+            <p id="worlds-empty" class="muted small" hidden>No world folders were found.</p>
+          </section>
+
+          <section id="schedules-panel" class="panel" hidden>
+            <div class="toolbar">
+              <strong>Schedules</strong>
+              <button id="schedules-refresh" class="btn small" type="button">Refresh</button>
+            </div>
+            <p class="muted small">These are the same schedules the desktop app runs. Use 0 minutes to turn off an interval.</p>
+            <form id="schedules-form" class="schedule-form">
+              <div class="panel-section">
+                <h3 class="panel-title">Automatic backups</h3>
+                <div class="grid-form">
+                  <div class="form-field"><label for="sched-backup-interval">Every N minutes (0 = off)</label><input id="sched-backup-interval" type="number" min="0" max="10080"></div>
+                  <div class="form-field"><label for="sched-backup-retention">Keep backups</label><input id="sched-backup-retention" type="number" min="1" max="1000"></div>
+                  <div class="form-field"><label for="sched-backup-days">Keep days (0 = off)</label><input id="sched-backup-days" type="number" min="0" max="3650"></div>
+                  <label class="check-field"><input id="sched-backup-daily-on" type="checkbox"> Run daily at</label>
+                  <div class="form-field"><label for="sched-backup-hour">Hour</label><input id="sched-backup-hour" type="number" min="0" max="23"></div>
+                  <div class="form-field"><label for="sched-backup-minute">Minute</label><input id="sched-backup-minute" type="number" min="0" max="59"></div>
+                </div>
+              </div>
+              <div class="panel-section">
+                <h3 class="panel-title">Automatic restart</h3>
+                <div class="grid-form">
+                  <div class="form-field"><label for="sched-restart-mode">Mode</label><select id="sched-restart-mode"><option value="off">Off</option><option value="every_hours">Every N hours</option><option value="daily">Daily at</option></select></div>
+                  <div class="form-field"><label for="sched-restart-hours">Hours</label><input id="sched-restart-hours" type="number" min="1" max="720"></div>
+                  <div class="form-field"><label for="sched-restart-hour">Hour</label><input id="sched-restart-hour" type="number" min="0" max="23"></div>
+                  <div class="form-field"><label for="sched-restart-minute">Minute</label><input id="sched-restart-minute" type="number" min="0" max="59"></div>
+                  <div class="form-field wide-field"><label for="sched-warnings">Warning seconds (comma separated)</label><input id="sched-warnings" type="text" maxlength="120" placeholder="300, 60, 10"></div>
+                </div>
+              </div>
+              <div class="panel-section">
+                <div class="toolbar">
+                  <h3 class="panel-title">Scheduled commands</h3>
+                  <button id="sched-command-add" class="btn small" type="button">Add command</button>
+                </div>
+                <div id="sched-commands"></div>
+                <p id="sched-commands-empty" class="muted small" hidden>No scheduled commands.</p>
+              </div>
+              <div class="form-actions"><button id="schedules-save" class="btn small primary" type="submit">Save schedules</button></div>
+            </form>
+          </section>
+
+          <section id="join-panel" class="panel" hidden>
+            <div class="toolbar">
+              <strong>Test join</strong>
+              <button id="join-refresh" class="btn small" type="button">Check server status</button>
+            </div>
+            <p class="muted small">The web panel cannot start a game client. It shows the local server address and performs a read-only Minecraft status ping.</p>
+            <div id="join-grid" class="overview-grid"></div>
+            <p id="join-error" class="muted small" hidden></p>
           </section>
         </section>
       </main>

@@ -26,8 +26,10 @@ use crate::node::token::{generate, hash_matches, hash_token};
 use crate::node::{LocalNode, Node, NodeHealth, NodeToken, RemoteNode, TlsIdentity};
 use crate::panel::{self, AutoLoginToken, PanelData, WebSession};
 use crate::panel_service::{
-    FsPanelStore, PanelError, PanelService, PanelStore, ProvisionInput, ServerNodes,
+    FsPanelStore, PanelError, PanelService, PanelStore, PropertiesUpdate, ProvisionInput,
+    ServerNodes, StartupUpdate,
 };
+use crate::schedule::ServerSchedules;
 
 pub const DEFAULT_PORT: u16 = 8443;
 pub const SESSION_COOKIE: &str = "crafthost_panel_session";
@@ -735,6 +737,125 @@ impl PanelWeb {
                 let view = self.service.stop_server(&user.id, &server_id)?;
                 HttpResponse::json(200, &view)
             }
+            ("POST", Some("kill"), None) => {
+                let view = self.service.kill_server(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("restart"), None) => {
+                let view = self.service.restart_server(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("command"), None) => {
+                let body: CommandBody = parse_json_body(request)?;
+                let view = self.service.send_command(&user.id, &server_id, &body.command)?;
+                HttpResponse::json(200, &view)
+            }
+            ("GET", Some("overview"), None) => {
+                let view = self.service.server_overview(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
+            ("GET", Some("properties"), None) => {
+                let view = self.service.properties(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("properties"), None) => {
+                let body: PropertiesUpdate = parse_json_body(request)?;
+                let view = self.service.update_properties(&user.id, &server_id, body)?;
+                HttpResponse::json(200, &view)
+            }
+            ("GET", Some("startup"), None) => {
+                let view = self.service.startup(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("startup"), None) => {
+                let body: StartupUpdate = parse_json_body(request)?;
+                let view = self.service.update_startup(&user.id, &server_id, body)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("java"), Some("install")) => {
+                let body: InstallJavaBody = parse_json_body(request)?;
+                let view = self.service.install_java(&user.id, &server_id, body.major)?;
+                HttpResponse::json(200, &view)
+            }
+            ("GET", Some("players"), None) => {
+                let view = self.service.players(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("players"), None) => {
+                let body: PlayerListBody = parse_json_body(request)?;
+                let view = self.service.update_player_list(
+                    &user.id,
+                    &server_id,
+                    &body.list,
+                    &body.action,
+                    &body.name,
+                    &body.reason,
+                    body.level,
+                )?;
+                HttpResponse::json(200, &view)
+            }
+            ("GET", Some("mods"), None) => {
+                let folder = query_param(&request.query, "folder")?;
+                let view = self.service.mods(&user.id, &server_id, folder.as_deref())?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("mods"), Some("toggle")) => {
+                let body: ModToggleBody = parse_json_body(request)?;
+                let view = self.service.set_mod_enabled(
+                    &user.id,
+                    &server_id,
+                    &body.folder,
+                    &body.name,
+                    body.enabled,
+                )?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("mods"), Some("delete")) => {
+                let body: ModDeleteBody = parse_json_body(request)?;
+                let view = self.service.delete_mod(&user.id, &server_id, &body.folder, &body.name)?;
+                HttpResponse::json(200, &view)
+            }
+            ("GET", Some("worlds"), None) => {
+                let view = self.service.worlds(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("worlds"), Some("switch")) => {
+                let body: SwitchWorldBody = parse_json_body(request)?;
+                let view = self.service.switch_world(&user.id, &server_id, &body.level_name)?;
+                HttpResponse::json(200, &view)
+            }
+            ("GET", Some("schedules"), None) => {
+                let view = self.service.schedules(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("schedules"), None) => {
+                let body: ServerSchedules = parse_json_body(request)?;
+                let view = self.service.update_schedules(&user.id, &server_id, body)?;
+                HttpResponse::json(200, &view)
+            }
+            ("GET", Some("join"), None) => {
+                let view = self.service.join_info(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("files"), Some("mkdir")) => {
+                let body: FolderCreateBody = parse_json_body(request)?;
+                let path = self
+                    .service
+                    .create_folder(&user.id, &server_id, &body.path, &body.name)?;
+                HttpResponse::json(200, &json!({ "ok": true, "path": path }))
+            }
+            ("POST", Some("files"), Some("rename")) => {
+                let body: RenameEntryBody = parse_json_body(request)?;
+                let path = self
+                    .service
+                    .rename_entry(&user.id, &server_id, &body.path, &body.name)?;
+                HttpResponse::json(200, &json!({ "ok": true, "path": path }))
+            }
+            ("POST", Some("files"), Some("delete")) => {
+                let body: DeleteEntryBody = parse_json_body(request)?;
+                self.service.delete_entry(&user.id, &server_id, &body.path)?;
+                HttpResponse::json(200, &json!({ "ok": true }))
+            }
             ("GET", Some("files"), None) => {
                 let path = query_param(&request.query, "path")?.unwrap_or_default();
                 let entries = self.service.list_files(&user.id, &server_id, &path)?;
@@ -1299,6 +1420,65 @@ struct UploadFileBody {
     data: String,
     #[serde(default)]
     last: bool,
+}
+
+#[derive(Deserialize)]
+struct CommandBody {
+    #[serde(default)]
+    command: String,
+}
+
+#[derive(Deserialize)]
+struct FolderCreateBody {
+    #[serde(default)]
+    path: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct RenameEntryBody {
+    path: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct DeleteEntryBody {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct InstallJavaBody {
+    major: u32,
+}
+
+#[derive(Deserialize)]
+struct PlayerListBody {
+    list: String,
+    action: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    level: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct ModToggleBody {
+    folder: String,
+    name: String,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct ModDeleteBody {
+    folder: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct SwitchWorldBody {
+    level_name: String,
 }
 
 #[derive(Deserialize)]
@@ -2125,3 +2305,177 @@ fn handle_tls_connection(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod parity_routes {
+    use super::*;
+    use crate::model::{AppConfig, ServerConfig};
+    use crate::node::{LocalNode, NodeIdentity};
+    use crate::panel_service::{LocalNodes, MemoryPanelStore};
+    use crate::users::{hash_password, Role, ServerShare, ShareLevel, UserAccount};
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn web_fixture() -> (TempDir, Arc<PanelWeb>) {
+        let root = std::env::temp_dir().join(format!(
+            "crafthost-panel-routes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let server_dir = root.join("server");
+        for folder in ["world", "plugins"] {
+            std::fs::create_dir_all(server_dir.join(folder)).unwrap();
+        }
+        std::fs::write(server_dir.join("world").join("level.dat"), b"world").unwrap();
+        std::fs::write(server_dir.join("server.jar"), b"jar").unwrap();
+        std::fs::write(server_dir.join("plugins").join("sample.jar"), b"jar").unwrap();
+        std::fs::write(server_dir.join("server.properties"), "server-port=25571\nlevel-name=world\nmotd=Hello\n").unwrap();
+        let hash = hash_password("secret-pass").unwrap();
+        let owner = UserAccount {
+            id: "u-owner".to_string(),
+            username: "owner".to_string(),
+            role: Role::Owner,
+            password_hash: hash.clone(),
+            created_at: 1,
+            disabled: false,
+            totp_secret: String::new(),
+        };
+        let viewer = UserAccount {
+            id: "u-viewer".to_string(),
+            username: "viewer".to_string(),
+            role: Role::User,
+            password_hash: hash,
+            created_at: 1,
+            disabled: false,
+            totp_secret: String::new(),
+        };
+        let mut server = ServerConfig::new("Survival", server_dir);
+        server.id = "s1".to_string();
+        server.owner = "u-owner".to_string();
+        server.software = "Paper".to_string();
+        let data = PanelData {
+            users: vec![owner, viewer],
+            config: AppConfig {
+                servers: vec![server],
+                shares: vec![ServerShare {
+                    server_id: "s1".to_string(),
+                    user_id: "u-viewer".to_string(),
+                    access: ShareLevel::View,
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let store = Arc::new(MemoryPanelStore::new(data));
+        let ctx = egui::Context::default();
+        let node: Arc<dyn Node> = Arc::new(LocalNode::new(
+            &ctx,
+            NodeIdentity::local_default(),
+            root.join("state"),
+        ));
+        let web = Arc::new(PanelWeb::new(store, Arc::new(LocalNodes::new(node))));
+        (TempDir(root), web)
+    }
+
+    fn login(web: &PanelWeb, username: &str) -> (String, String) {
+        let response = web.handle_at(
+            &HttpRequest::new("POST", "/api/login")
+                .with_json(&json!({ "username": username, "password": "secret-pass" })),
+            10,
+        );
+        assert_eq!(response.status, 200, "{}", response.body_text());
+        let body = response.json_value().unwrap();
+        let csrf = body["csrf_token"].as_str().unwrap().to_string();
+        let cookie = response
+            .header("Set-Cookie")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        (cookie, csrf)
+    }
+
+    #[test]
+    fn new_panel_routes_work_and_check_control_access() {
+        let (_root, web) = web_fixture();
+        let (owner_cookie, owner_csrf) = login(&web, "owner");
+        let (viewer_cookie, viewer_csrf) = login(&web, "viewer");
+        let get_owner = |path: &str| {
+            web.handle_at(&HttpRequest::new("GET", path).with_header("cookie", &owner_cookie), 10)
+        };
+        for path in [
+            "/api/servers/s1/overview",
+            "/api/servers/s1/players",
+            "/api/servers/s1/mods",
+            "/api/servers/s1/properties",
+            "/api/servers/s1/startup",
+            "/api/servers/s1/worlds",
+            "/api/servers/s1/schedules",
+            "/api/servers/s1/join",
+        ] {
+            let response = get_owner(path);
+            assert_eq!(response.status, 200, "{path}: {}", response.body_text());
+        }
+        let overview = get_owner("/api/servers/s1/overview").json_value().unwrap();
+        assert_eq!(overview["port"], 25571);
+        assert_eq!(overview["can_control"], true);
+        let mods = get_owner("/api/servers/s1/mods").json_value().unwrap();
+        assert_eq!(mods["folder"], "plugins");
+        assert_eq!(mods["files"].as_array().unwrap().len(), 1);
+
+        let viewer_post = web.handle_at(
+            &HttpRequest::new("POST", "/api/servers/s1/properties")
+                .with_header("cookie", &viewer_cookie)
+                .with_header("x-csrf-token", &viewer_csrf)
+                .with_json(&json!({ "motd": "Nope" })),
+            10,
+        );
+        assert_eq!(viewer_post.status, 403);
+
+        let owner_post = web.handle_at(
+            &HttpRequest::new("POST", "/api/servers/s1/properties")
+                .with_header("cookie", &owner_cookie)
+                .with_header("x-csrf-token", &owner_csrf)
+                .with_json(&json!({ "motd": "Updated" })),
+            10,
+        );
+        assert_eq!(owner_post.status, 200, "{}", owner_post.body_text());
+        assert_eq!(owner_post.json_value().unwrap()["motd"], "Updated");
+
+        let mkdir = web.handle_at(
+            &HttpRequest::new("POST", "/api/servers/s1/files/mkdir")
+                .with_header("cookie", &owner_cookie)
+                .with_header("x-csrf-token", &owner_csrf)
+                .with_json(&json!({ "path": "", "name": "backups2" })),
+            10,
+        );
+        assert_eq!(mkdir.status, 200, "{}", mkdir.body_text());
+        let player = web.handle_at(
+            &HttpRequest::new("POST", "/api/servers/s1/players")
+                .with_header("cookie", &owner_cookie)
+                .with_header("x-csrf-token", &owner_csrf)
+                .with_json(&json!({ "list": "whitelist", "action": "add", "name": "Alex" })),
+            10,
+        );
+        assert_eq!(player.status, 200, "{}", player.body_text());
+        assert_eq!(player.json_value().unwrap()["whitelist"].as_array().unwrap().len(), 1);
+        let command = web.handle_at(
+            &HttpRequest::new("POST", "/api/servers/s1/command")
+                .with_header("cookie", &owner_cookie)
+                .with_header("x-csrf-token", &owner_csrf)
+                .with_json(&json!({ "command": "say hi" })),
+            10,
+        );
+        assert_eq!(command.status, 409);
+    }
+}

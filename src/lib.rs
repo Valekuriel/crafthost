@@ -56,6 +56,12 @@ pub mod rfd {
         extensions: Vec<String>,
     }
 
+    impl Default for FileDialog {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
     impl FileDialog {
         pub fn new() -> Self {
             Self {

@@ -24,6 +24,15 @@
     apiKeys: [],
     totpSetup: null,
     auditEntries: [],
+    overview: null,
+    properties: null,
+    startup: null,
+    players: null,
+    mods: null,
+    modsFolder: '',
+    worlds: null,
+    schedules: null,
+    join: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -558,6 +567,15 @@
     renderFiles([]);
     $('backup-rows').replaceChildren();
     $('backups-empty').hidden = true;
+    state.overview = null;
+    state.properties = null;
+    state.startup = null;
+    state.players = null;
+    state.mods = null;
+    state.modsFolder = '';
+    state.worlds = null;
+    state.schedules = null;
+    state.join = null;
     switchTab('console');
   }
 
@@ -683,12 +701,20 @@
     for (const button of document.querySelectorAll('.tab')) {
       button.classList.toggle('active', button.dataset.tab === tab);
     }
-    $('console-panel').hidden = tab !== 'console';
-    $('files-panel').hidden = tab !== 'files';
-    $('backups-panel').hidden = tab !== 'backups';
+    for (const panel of document.querySelectorAll('#server-view > .panel')) {
+      panel.hidden = panel.id !== `${tab}-panel`;
+    }
+    if (tab === 'overview') loadOverview();
     if (tab === 'console') startConsole();
+    if (tab === 'players') loadPlayers();
+    if (tab === 'mods') loadMods();
     if (tab === 'files') loadFiles(state.filesPath);
     if (tab === 'backups') loadBackups();
+    if (tab === 'settings') loadProperties();
+    if (tab === 'startup') loadStartup();
+    if (tab === 'worlds') loadWorlds();
+    if (tab === 'schedules') loadSchedules();
+    if (tab === 'join') loadJoin();
   }
 
   // Files
@@ -739,6 +765,47 @@
         });
         actions.append(download);
       }
+      const server = currentServer();
+      if (server && server.can_control) {
+        const rename = el('button', 'btn small', 'Rename');
+        rename.type = 'button';
+        rename.addEventListener('click', async (clickEvent) => {
+          clickEvent.stopPropagation();
+          const newName = window.prompt('New name for ' + entry.name, entry.name);
+          if (!newName || newName === entry.name) return;
+          try {
+            await api(`/api/servers/${encodeURIComponent(server.id)}/files/rename`, {
+              method: 'POST',
+              body: { path: entry.path, name: newName },
+            });
+            showNotice(`Renamed ${entry.name} to ${newName}.`);
+            closeEditor();
+            await loadFiles(state.filesPath);
+          } catch (error) {
+            if (error.status !== 401) showNotice(error.message, true);
+          }
+        });
+        const remove = el('button', 'btn small danger', 'Delete');
+        remove.type = 'button';
+        remove.disabled = entry.is_dir;
+        if (entry.is_dir) remove.title = 'Delete files inside the folder first';
+        remove.addEventListener('click', async (clickEvent) => {
+          clickEvent.stopPropagation();
+          if (!window.confirm(`Delete ${entry.name}?`)) return;
+          try {
+            await api(`/api/servers/${encodeURIComponent(server.id)}/files/delete`, {
+              method: 'POST',
+              body: { path: entry.path },
+            });
+            showNotice(`Deleted ${entry.name}.`);
+            closeEditor();
+            await loadFiles(state.filesPath);
+          } catch (error) {
+            if (error.status !== 401) showNotice(error.message, true);
+          }
+        });
+        actions.append(rename, remove);
+      }
       row.append(actions);
       rows.append(row);
     }
@@ -754,6 +821,31 @@
   });
   $('files-refresh').addEventListener('click', () => loadFiles(state.filesPath));
 
+  async function uploadFileTo(serverId, relative, file) {
+    const uploadId = randomUploadId();
+    const chunkSize = 512 * 1024;
+    const total = file.size;
+    let offset = 0;
+    if (total === 0) {
+      await api(`/api/servers/${encodeURIComponent(serverId)}/file/upload`, {
+        method: 'POST',
+        body: { path: relative, upload_id: uploadId, offset: 0, total: 0, data: '', last: true },
+      });
+      return;
+    }
+    while (offset < total) {
+      const end = Math.min(offset + chunkSize, total);
+      const buffer = await file.slice(offset, end).arrayBuffer();
+      const data = bytesToBase64(new Uint8Array(buffer));
+      showNotice(`Uploading ${file.name}: ${Math.round((offset / total) * 100)}%`);
+      await api(`/api/servers/${encodeURIComponent(serverId)}/file/upload`, {
+        method: 'POST',
+        body: { path: relative, upload_id: uploadId, offset, total, data, last: end >= total },
+      });
+      offset = end;
+    }
+  }
+
   $('files-upload-button').addEventListener('click', () => $('files-upload').click());
   $('files-upload').addEventListener('change', async () => {
     const input = $('files-upload');
@@ -763,37 +855,26 @@
     const server = currentServer();
     if (!server) return;
     const relative = state.filesPath ? `${state.filesPath}/${file.name}` : file.name;
-    const uploadId = randomUploadId();
-    const chunkSize = 512 * 1024;
-    const total = file.size;
-    let offset = 0;
     try {
-      if (total === 0) {
-        await api(`/api/servers/${encodeURIComponent(server.id)}/file/upload`, {
-          method: 'POST',
-          body: { path: relative, upload_id: uploadId, offset: 0, total: 0, data: '', last: true },
-        });
-      } else {
-        while (offset < total) {
-          const end = Math.min(offset + chunkSize, total);
-          const buffer = await file.slice(offset, end).arrayBuffer();
-          const data = bytesToBase64(new Uint8Array(buffer));
-          showNotice(`Uploading ${file.name}: ${Math.round((offset / total) * 100)}%`);
-          await api(`/api/servers/${encodeURIComponent(server.id)}/file/upload`, {
-            method: 'POST',
-            body: {
-              path: relative,
-              upload_id: uploadId,
-              offset,
-              total,
-              data,
-              last: end >= total,
-            },
-          });
-          offset = end;
-        }
-      }
+      await uploadFileTo(server.id, relative, file);
       showNotice(`Uploaded ${relative}.`);
+      await loadFiles(state.filesPath);
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    }
+  });
+
+  $('files-mkdir').addEventListener('click', async () => {
+    const server = currentServer();
+    if (!server) return;
+    const name = window.prompt('New folder name in /' + state.filesPath);
+    if (!name) return;
+    try {
+      const result = await api(`/api/servers/${encodeURIComponent(server.id)}/files/mkdir`, {
+        method: 'POST',
+        body: { path: state.filesPath, name },
+      });
+      showNotice(`Created folder ${result.path}.`);
       await loadFiles(state.filesPath);
     } catch (error) {
       if (error.status !== 401) showNotice(error.message, true);
@@ -993,6 +1074,692 @@
   });
 
   $('refresh-servers').addEventListener('click', loadServers);
+
+  // Overview
+  function renderStats(container, items) {
+    container.replaceChildren();
+    for (const item of items) {
+      const card = el('div', 'stat-card');
+      card.append(el('span', 'stat-label', item[0]));
+      card.append(el('strong', 'stat-value', item[1] === null || item[1] === undefined || item[1] === '' ? '—' : String(item[1])));
+      container.append(card);
+    }
+  }
+
+  async function loadOverview() {
+    const server = currentServer();
+    if (!server) return;
+    try {
+      state.overview = await api(`/api/servers/${encodeURIComponent(server.id)}/overview`);
+      renderOverview();
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    }
+  }
+
+  function renderOverview() {
+    const data = state.overview;
+    if (!data) return;
+    renderStats($('overview-grid'), [
+      ['Status', data.status_label],
+      ['Software', `${data.software} ${data.version}`.trim()],
+      ['Port', data.port],
+      ['Players', data.online_count === null ? 'n/a' : `${data.online_count} / ${data.max_players}`],
+      ['Memory', `${data.memory_min_mb} - ${data.memory_max_mb} MB`],
+      ['Java', data.java_major ? `Java ${data.java_major}` : (data.java_path || 'Automatic')],
+      ['MOTD', data.motd],
+      ['Server jar', data.jar],
+      ['Level name', data.level_name],
+      ['Folder', data.folder],
+      ['Access', data.access],
+      ['Server icon', data.has_icon ? 'Present' : 'None'],
+    ]);
+    const worlds = $('overview-worlds');
+    worlds.replaceChildren();
+    for (const world of data.worlds || []) {
+      const label = world.active ? `${world.name} (active)` : world.name;
+      worlds.append(el('span', world.active ? 'chip chip-blue' : 'chip', label));
+    }
+    $('overview-empty').hidden = (data.worlds || []).length > 0;
+  }
+
+  // Console command input
+  $('console-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const server = currentServer();
+    if (!server) return;
+    const input = $('console-input');
+    const command = input.value.trim();
+    if (!command) return;
+    const button = $('console-send');
+    button.disabled = true;
+    try {
+      const result = await api(`/api/servers/${encodeURIComponent(server.id)}/command`, {
+        method: 'POST',
+        body: { command },
+      });
+      input.value = '';
+      showNotice(result.message || 'Command sent.');
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  // Players
+  function renderPlayerEntries(tbodyId, emptyId, items, list, keyField) {
+    const body = $(tbodyId);
+    body.replaceChildren();
+    const server = currentServer();
+    for (const item of items || []) {
+      const target = item[keyField] || '';
+      const row = el('tr');
+      const nameCell = el('td', '', target);
+      nameCell.dataset.label = list === 'banned-ips' ? 'IP' : 'Player';
+      row.append(nameCell);
+      const detail = [];
+      if (item.uuid) detail.push(String(item.uuid).slice(0, 8));
+      if (item.level) detail.push(`level ${item.level}`);
+      if (item.reason) detail.push(item.reason);
+      const detailCell = el('td', '', detail.join(' · ') || '—');
+      detailCell.dataset.label = 'Details';
+      row.append(detailCell);
+      const actions = el('td', 'row-actions');
+      if (server && server.can_control && target) {
+        const remove = el('button', 'btn small danger', 'Remove');
+        remove.type = 'button';
+        remove.addEventListener('click', async () => {
+          if (!window.confirm(`Remove ${target} from ${list}?`)) return;
+          remove.disabled = true;
+          try {
+            state.players = await api(`/api/servers/${encodeURIComponent(server.id)}/players`, {
+              method: 'POST',
+              body: { list, action: 'remove', name: target },
+            });
+            renderPlayers();
+            showNotice(`Removed ${target}.`);
+          } catch (error) {
+            if (error.status !== 401) showNotice(error.message, true);
+            remove.disabled = false;
+          }
+        });
+        actions.append(remove);
+      }
+      row.append(actions);
+      body.append(row);
+    }
+    $(emptyId).hidden = (items || []).length > 0;
+  }
+
+  function renderPlayers() {
+    const data = state.players;
+    if (!data) return;
+    const onlineBody = $('players-online-rows');
+    onlineBody.replaceChildren();
+    for (const player of data.online || []) {
+      const row = el('tr');
+      const name = el('td', '', player.name);
+      name.dataset.label = 'Player';
+      const joined = el('td', '', player.joined || '—');
+      joined.dataset.label = 'Joined';
+      row.append(name, joined);
+      onlineBody.append(row);
+    }
+    $('players-online-empty').hidden = (data.online || []).length > 0;
+    renderPlayerEntries('whitelist-rows', 'whitelist-empty', data.whitelist, 'whitelist', 'name');
+    renderPlayerEntries('ops-rows', 'ops-empty', data.ops, 'ops', 'name');
+    renderPlayerEntries('banned-players-rows', 'banned-players-empty', data.banned_players, 'banned-players', 'name');
+    renderPlayerEntries('banned-ips-rows', 'banned-ips-empty', data.banned_ips, 'banned-ips', 'ip');
+    const server = currentServer();
+    $('player-add-wrap').hidden = !(server && server.can_control);
+  }
+
+  async function loadPlayers() {
+    const server = currentServer();
+    if (!server) return;
+    try {
+      state.players = await api(`/api/servers/${encodeURIComponent(server.id)}/players`);
+      renderPlayers();
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    }
+  }
+
+  $('players-refresh').addEventListener('click', loadPlayers);
+  $('player-add-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const server = currentServer();
+    if (!server) return;
+    const button = $('player-add');
+    button.disabled = true;
+    try {
+      state.players = await api(`/api/servers/${encodeURIComponent(server.id)}/players`, {
+        method: 'POST',
+        body: {
+          list: $('player-list').value,
+          action: 'add',
+          name: $('player-name').value,
+          reason: $('player-reason').value,
+          level: Number($('player-level').value),
+        },
+      });
+      renderPlayers();
+      $('player-name').value = '';
+      $('player-reason').value = '';
+      showNotice('Player list updated.');
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  // Mods and plugins
+  function renderMods() {
+    const data = state.mods;
+    if (!data) return;
+    $('mods-folder').value = data.folder;
+    $('mods-note').hidden = data.folder_exists;
+    $('mods-note').textContent = data.folder_exists ? '' : `The ${data.folder} folder does not exist yet. Uploading a file creates it.`;
+    $('mods-upload-button').disabled = !data.can_control;
+    const rows = $('mods-rows');
+    rows.replaceChildren();
+    for (const file of data.files || []) {
+      const row = el('tr');
+      const name = el('td', '', file.base_name);
+      name.dataset.label = 'File';
+      const status = el('td', '');
+      status.dataset.label = 'Status';
+      status.append(el('span', file.disabled ? 'badge stopped' : 'badge running', file.disabled ? 'Not loaded' : 'Enabled'));
+      const size = el('td', '', formatBytes(file.size));
+      size.dataset.label = 'Size';
+      const modified = el('td', '', formatTime(file.modified));
+      modified.dataset.label = 'Modified';
+      const actions = el('td', 'row-actions');
+      if (data.can_control) {
+        const toggle = el('button', 'btn small', file.disabled ? 'Enable' : 'Disable');
+        toggle.type = 'button';
+        toggle.addEventListener('click', async () => {
+          toggle.disabled = true;
+          try {
+            state.mods = await api(`/api/servers/${encodeURIComponent(currentServer().id)}/mods/toggle`, {
+              method: 'POST',
+              body: { folder: data.folder, name: file.name, enabled: file.disabled },
+            });
+            renderMods();
+            showNotice(`${file.base_name} ${file.disabled ? 'enabled' : 'disabled'}.`);
+          } catch (error) {
+            if (error.status !== 401) showNotice(error.message, true);
+            toggle.disabled = false;
+          }
+        });
+        const remove = el('button', 'btn small danger', 'Delete');
+        remove.type = 'button';
+        remove.addEventListener('click', async () => {
+          if (!window.confirm(`Delete ${file.name}?`)) return;
+          remove.disabled = true;
+          try {
+            state.mods = await api(`/api/servers/${encodeURIComponent(currentServer().id)}/mods/delete`, {
+              method: 'POST',
+              body: { folder: data.folder, name: file.name },
+            });
+            renderMods();
+            showNotice(`Deleted ${file.name}.`);
+          } catch (error) {
+            if (error.status !== 401) showNotice(error.message, true);
+            remove.disabled = false;
+          }
+        });
+        actions.append(toggle, remove);
+      }
+      row.append(name, status, size, modified, actions);
+      rows.append(row);
+    }
+    $('mods-empty').hidden = (data.files || []).length > 0;
+  }
+
+  async function loadMods(folder) {
+    const server = currentServer();
+    if (!server) return;
+    const selected = folder || state.modsFolder;
+    try {
+      state.mods = await api(`/api/servers/${encodeURIComponent(server.id)}/mods${selected ? `?folder=${encodeURIComponent(selected)}` : ''}`);
+      state.modsFolder = state.mods.folder;
+      renderMods();
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    }
+  }
+
+  $('mods-refresh').addEventListener('click', () => loadMods());
+  $('mods-folder').addEventListener('change', (event) => { state.modsFolder = event.target.value; loadMods(event.target.value); });
+  $('mods-upload-button').addEventListener('click', () => $('mods-upload').click());
+  $('mods-upload').addEventListener('change', async () => {
+    const input = $('mods-upload');
+    const file = input.files && input.files[0];
+    input.value = '';
+    const server = currentServer();
+    if (!file || !server) return;
+    const data = state.mods || { folder: state.modsFolder || 'plugins', folder_exists: false };
+    try {
+      if (!data.folder_exists) {
+        await api(`/api/servers/${encodeURIComponent(server.id)}/files/mkdir`, {
+          method: 'POST',
+          body: { path: '', name: data.folder },
+        });
+        data.folder_exists = true;
+      }
+      await uploadFileTo(server.id, `${data.folder}/${file.name}`, file);
+      showNotice(`Uploaded ${data.folder}/${file.name}.`);
+      await loadMods(data.folder);
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    }
+  });
+
+  // Server properties
+  function fillProperties(data) {
+    $('prop-motd').value = data.motd || '';
+    $('prop-port').value = data.port;
+    $('prop-max-players').value = data.max_players;
+    $('prop-level-name').value = data.level_name || '';
+    $('prop-difficulty').value = data.difficulty || 'normal';
+    $('prop-gamemode').value = data.gamemode || 'survival';
+    $('prop-view-distance').value = data.view_distance;
+    $('prop-simulation-distance').value = data.simulation_distance;
+    $('prop-online-mode').checked = !!data.online_mode;
+    $('prop-pvp').checked = !!data.pvp;
+    $('prop-white-list').checked = !!data.white_list;
+    $('prop-allow-flight').checked = !!data.allow_flight;
+    const server = currentServer();
+    const disabled = !(server && server.can_control);
+    for (const field of $('properties-form').querySelectorAll('input, select, button')) field.disabled = disabled;
+  }
+
+  async function loadProperties() {
+    const server = currentServer();
+    if (!server) return;
+    try {
+      state.properties = await api(`/api/servers/${encodeURIComponent(server.id)}/properties`);
+      fillProperties(state.properties);
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    }
+  }
+
+  $('properties-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const server = currentServer();
+    if (!server) return;
+    const button = $('properties-save');
+    button.disabled = true;
+    try {
+      state.properties = await api(`/api/servers/${encodeURIComponent(server.id)}/properties`, {
+        method: 'POST',
+        body: {
+          motd: $('prop-motd').value,
+          port: Number($('prop-port').value),
+          max_players: Number($('prop-max-players').value),
+          level_name: $('prop-level-name').value,
+          difficulty: $('prop-difficulty').value,
+          gamemode: $('prop-gamemode').value,
+          view_distance: Number($('prop-view-distance').value),
+          simulation_distance: Number($('prop-simulation-distance').value),
+          online_mode: $('prop-online-mode').checked,
+          pvp: $('prop-pvp').checked,
+          white_list: $('prop-white-list').checked,
+          allow_flight: $('prop-allow-flight').checked,
+        },
+      });
+      fillProperties(state.properties);
+      showNotice('Settings saved.');
+      await loadServers();
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  // Startup and Java
+  function fillStartup(data) {
+    $('startup-min-memory').value = data.memory_min_mb;
+    $('startup-max-memory').value = data.memory_max_mb;
+    $('startup-jar').value = data.jar || '';
+    $('startup-jvm-args').value = data.jvm_args || '';
+    $('startup-server-args').value = data.server_args || '';
+    $('startup-launch-args').value = data.launch_args || '';
+    const select = $('startup-java');
+    select.replaceChildren();
+    const auto = el('option', '', 'Automatic (use the server folder runtime)');
+    auto.value = '';
+    select.append(auto);
+    const seen = new Set(['']);
+    for (const option of data.java_options || []) {
+      if (seen.has(option.path)) continue;
+      seen.add(option.path);
+      const item = el('option', '', `${option.major ? `Java ${option.major}` : 'Java'} · ${option.version || option.path}`);
+      item.value = option.path;
+      select.append(item);
+    }
+    if (data.runtime_java && !seen.has(data.runtime_java)) {
+      const item = el('option', '', `Server runtime · Java ${data.runtime_major || ''}`);
+      item.value = data.runtime_java;
+      select.append(item);
+    }
+    if (data.java_path && !seen.has(data.java_path)) {
+      const item = el('option', '', `Configured · ${data.java_path}`);
+      item.value = data.java_path;
+      select.append(item);
+    }
+    select.value = data.java_path || '';
+    $('startup-runtime').textContent = data.runtime_java
+      ? `Verified server runtime: Java ${data.runtime_major || ''} at ${data.runtime_java}`
+      : 'No verified server runtime is in the server folder yet.';
+    const server = currentServer();
+    const disabled = !(server && server.can_control);
+    for (const field of $('startup-form').querySelectorAll('input, select, button')) field.disabled = disabled;
+    $('java-install').disabled = disabled;
+  }
+
+  async function loadStartup() {
+    const server = currentServer();
+    if (!server) return;
+    try {
+      state.startup = await api(`/api/servers/${encodeURIComponent(server.id)}/startup`);
+      fillStartup(state.startup);
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    }
+  }
+
+  $('startup-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const server = currentServer();
+    if (!server) return;
+    const button = $('startup-save');
+    button.disabled = true;
+    try {
+      state.startup = await api(`/api/servers/${encodeURIComponent(server.id)}/startup`, {
+        method: 'POST',
+        body: {
+          memory_min_mb: Number($('startup-min-memory').value),
+          memory_max_mb: Number($('startup-max-memory').value),
+          jar: $('startup-jar').value,
+          jvm_args: $('startup-jvm-args').value,
+          server_args: $('startup-server-args').value,
+          launch_args: $('startup-launch-args').value,
+          java_path: $('startup-java').value,
+        },
+      });
+      fillStartup(state.startup);
+      showNotice('Startup settings saved.');
+      await loadServers();
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    } finally {
+      button.disabled = false;
+      if (state.startup) {
+        const serverNow = currentServer();
+        button.disabled = !(serverNow && serverNow.can_control);
+      }
+    }
+  });
+
+  $('java-install').addEventListener('click', async () => {
+    const server = currentServer();
+    if (!server) return;
+    const button = $('java-install');
+    const note = $('java-install-note');
+    const major = Number($('java-major').value);
+    button.disabled = true;
+    note.hidden = false;
+    note.textContent = `Installing Java ${major}. This can take a few minutes while the runtime downloads and verifies...`;
+    try {
+      state.startup = await api(`/api/servers/${encodeURIComponent(server.id)}/java/install`, {
+        method: 'POST',
+        body: { major },
+      });
+      fillStartup(state.startup);
+      note.textContent = `Java ${major} is ready.`;
+      showNotice(`Java ${major} installed.`);
+      await loadServers();
+    } catch (error) {
+      note.hidden = true;
+      if (error.status !== 401) showNotice(error.message, true);
+      button.disabled = false;
+    }
+  });
+
+  // Worlds
+  function renderWorlds() {
+    const data = state.worlds;
+    if (!data) return;
+    $('worlds-active').textContent = data.active || '';
+    const rows = $('world-rows');
+    rows.replaceChildren();
+    const server = currentServer();
+    for (const world of data.worlds || []) {
+      const row = el('tr');
+      const name = el('td', '', world.name);
+      name.dataset.label = 'World folder';
+      const status = el('td', '');
+      status.dataset.label = 'Status';
+      if (world.active) status.append(el('span', 'badge running', 'Active'));
+      else if (!world.has_level_data) status.append(el('span', 'badge stopped', 'No level.dat'));
+      else status.append(el('span', 'badge stopped', 'Available'));
+      const actions = el('td', 'row-actions');
+      if (server && server.can_control && !world.active && world.has_level_data) {
+        const button = el('button', 'btn small primary', 'Use this world');
+        button.type = 'button';
+        button.addEventListener('click', async () => {
+          if (!window.confirm(`Switch level-name to ${world.name}? Restart the server to load it.`)) return;
+          button.disabled = true;
+          try {
+            state.worlds = await api(`/api/servers/${encodeURIComponent(server.id)}/worlds/switch`, {
+              method: 'POST',
+              body: { level_name: world.name },
+            });
+            renderWorlds();
+            showNotice(`Active world is now ${world.name}.`);
+            await loadServers();
+          } catch (error) {
+            if (error.status !== 401) showNotice(error.message, true);
+            button.disabled = false;
+          }
+        });
+        actions.append(button);
+      }
+      row.append(name, status, actions);
+      rows.append(row);
+    }
+    $('worlds-empty').hidden = (data.worlds || []).length > 0;
+  }
+
+  async function loadWorlds() {
+    const server = currentServer();
+    if (!server) return;
+    try {
+      state.worlds = await api(`/api/servers/${encodeURIComponent(server.id)}/worlds`);
+      renderWorlds();
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    }
+  }
+
+  $('worlds-refresh').addEventListener('click', loadWorlds);
+
+  // Schedules
+  function commandModeOf(mode) {
+    if (mode && typeof mode === 'object' && mode.daily) return 'daily';
+    if (mode && typeof mode === 'object' && mode.every_minutes) return 'every_minutes';
+    return 'every_minutes';
+  }
+
+  function renderScheduleCommands() {
+    const box = $('sched-commands');
+    box.replaceChildren();
+    const tasks = (state.schedules && state.schedules.commands) || [];
+    tasks.forEach((task, index) => {
+      const row = el('div', 'schedule-command-row');
+      row.dataset.index = String(index);
+      const kind = commandModeOf(task.mode);
+      const command = el('input', 'sched-command-text');
+      command.type = 'text';
+      command.maxLength = 1000;
+      command.placeholder = 'say Restarting soon';
+      command.value = task.command || '';
+      const mode = el('select', 'sched-command-mode');
+      for (const [value, label] of [['every_minutes', 'Every N minutes'], ['daily', 'Daily at']]) {
+        const option = el('option', '', label);
+        option.value = value;
+        mode.append(option);
+      }
+      mode.value = kind;
+      const every = task.mode && task.mode.every_minutes ? task.mode.every_minutes.minutes : 60;
+      const daily = task.mode && task.mode.daily ? task.mode.daily : { hour: 4, minute: 0 };
+      const minutes = el('input', 'sched-command-minutes');
+      minutes.type = 'number'; minutes.min = '1'; minutes.max = '10080'; minutes.value = every;
+      const hour = el('input', 'sched-command-hour');
+      hour.type = 'number'; hour.min = '0'; hour.max = '23'; hour.value = daily.hour;
+      const minute = el('input', 'sched-command-minute');
+      minute.type = 'number'; minute.min = '0'; minute.max = '59'; minute.value = daily.minute;
+      const remove = el('button', 'btn small danger', 'Remove');
+      remove.type = 'button';
+      remove.addEventListener('click', () => {
+        state.schedules.commands.splice(index, 1);
+        renderScheduleCommands();
+      });
+      row.append(command, mode, minutes, hour, minute, remove);
+      box.append(row);
+    });
+    $('sched-commands-empty').hidden = tasks.length > 0;
+  }
+
+  function fillSchedules(data) {
+    const backup = data.backup || {};
+    const restart = data.restart || {};
+    $('sched-backup-interval').value = backup.interval_minutes || 0;
+    $('sched-backup-retention').value = backup.retention || 5;
+    $('sched-backup-days').value = backup.retention_days || 0;
+    $('sched-backup-daily-on').checked = !!backup.daily;
+    $('sched-backup-hour').value = backup.daily ? backup.daily.hour : 4;
+    $('sched-backup-minute').value = backup.daily ? backup.daily.minute : 0;
+    let mode = 'off';
+    if (restart.mode && typeof restart.mode === 'object') {
+      if (restart.mode.every_hours) mode = 'every_hours';
+      if (restart.mode.daily) mode = 'daily';
+    }
+    $('sched-restart-mode').value = mode;
+    $('sched-restart-hours').value = restart.mode && restart.mode.every_hours ? restart.mode.every_hours.hours : 6;
+    $('sched-restart-hour').value = restart.mode && restart.mode.daily ? restart.mode.daily.hour : 4;
+    $('sched-restart-minute').value = restart.mode && restart.mode.daily ? restart.mode.daily.minute : 0;
+    $('sched-warnings').value = (restart.warn_seconds || [300, 60, 10]).join(', ');
+    renderScheduleCommands();
+    const server = currentServer();
+    const disabled = !(server && server.can_control);
+    for (const field of $('schedules-form').querySelectorAll('input, select, button')) field.disabled = disabled;
+  }
+
+  async function loadSchedules() {
+    const server = currentServer();
+    if (!server) return;
+    try {
+      state.schedules = await api(`/api/servers/${encodeURIComponent(server.id)}/schedules`);
+      fillSchedules(state.schedules);
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    }
+  }
+
+  $('schedules-refresh').addEventListener('click', loadSchedules);
+  $('sched-command-add').addEventListener('click', () => {
+    if (!state.schedules) return;
+    state.schedules.commands = state.schedules.commands || [];
+    if (state.schedules.commands.length >= 8) {
+      showNotice('A server can have at most 8 scheduled commands.', true);
+      return;
+    }
+    state.schedules.commands.push({ id: 0, command: '', mode: { every_minutes: { minutes: 60 } }, next_run: null, last_run: null });
+    renderScheduleCommands();
+  });
+  $('schedules-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const server = currentServer();
+    if (!server || !state.schedules) return;
+    const button = $('schedules-save');
+    button.disabled = true;
+    try {
+      const old = state.schedules;
+      const backup = Object.assign({}, old.backup, {
+        interval_minutes: Number($('sched-backup-interval').value),
+        retention: Number($('sched-backup-retention').value),
+        retention_days: Number($('sched-backup-days').value),
+        daily: $('sched-backup-daily-on').checked
+          ? { hour: Number($('sched-backup-hour').value), minute: Number($('sched-backup-minute').value) }
+          : null,
+      });
+      const restartKind = $('sched-restart-mode').value;
+      let mode = 'off';
+      if (restartKind === 'every_hours') mode = { every_hours: { hours: Number($('sched-restart-hours').value) } };
+      if (restartKind === 'daily') mode = { daily: { hour: Number($('sched-restart-hour').value), minute: Number($('sched-restart-minute').value) } };
+      const warn_seconds = $('sched-warnings').value.split(',').map((part) => Number(part.trim())).filter((value) => Number.isFinite(value) && value > 0);
+      const restart = Object.assign({}, old.restart, { mode, warn_seconds });
+      const commands = [];
+      for (const row of $('sched-commands').querySelectorAll('.schedule-command-row')) {
+        const index = Number(row.dataset.index);
+        const previous = (old.commands || [])[index] || { id: 0, next_run: null, last_run: null };
+        const command = row.querySelector('.sched-command-text').value;
+        const kind = row.querySelector('.sched-command-mode').value;
+        let commandMode = { every_minutes: { minutes: Number(row.querySelector('.sched-command-minutes').value) } };
+        if (kind === 'daily') {
+          commandMode = { daily: { hour: Number(row.querySelector('.sched-command-hour').value), minute: Number(row.querySelector('.sched-command-minute').value) } };
+        }
+        commands.push({ id: previous.id || 0, command, mode: commandMode, next_run: previous.next_run ?? null, last_run: previous.last_run ?? null });
+      }
+      state.schedules = await api(`/api/servers/${encodeURIComponent(server.id)}/schedules`, {
+        method: 'POST',
+        body: Object.assign({}, old, { backup, restart, commands }),
+      });
+      fillSchedules(state.schedules);
+      showNotice('Schedules saved.');
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    } finally {
+      button.disabled = false;
+      if (state.schedules) {
+        const serverNow = currentServer();
+        button.disabled = !(serverNow && serverNow.can_control);
+      }
+    }
+  });
+
+  // Test join
+  async function loadJoin() {
+    const server = currentServer();
+    if (!server) return;
+    try {
+      state.join = await api(`/api/servers/${encodeURIComponent(server.id)}/join`);
+      const data = state.join;
+      renderStats($('join-grid'), [
+        ['Address', data.address],
+        ['Scope', data.local ? 'Local node' : 'Remote node'],
+        ['Reachable', data.reachable ? 'Yes' : 'No'],
+        ['MOTD', data.motd],
+        ['Version', data.version],
+        ['Players', data.players_online === null || data.players_online === undefined ? 'n/a' : `${data.players_online} / ${data.players_max ?? '?'}`],
+        ['Latency', data.latency_ms === null || data.latency_ms === undefined ? 'n/a' : `${data.latency_ms} ms`],
+      ]);
+      const box = $('join-error');
+      box.textContent = data.error || '';
+      box.hidden = !data.error;
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    }
+  }
+
+  $('join-refresh').addEventListener('click', loadJoin);
 
   // Feedback
   function feedbackMessageUnits(text) {
