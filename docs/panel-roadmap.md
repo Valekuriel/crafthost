@@ -404,10 +404,24 @@ Implementation notes:
   newest 500 entries, while `audit.jsonl` keeps the full history; legacy
   `audit.jsonl` is preserved during migration. Explicit retention pruning
   remains the only automatic shrinking of the log.
+- Accounts and web sign-in: admin password resets set `must_change_password`
+  on the target account; Desktop blocks on a change dialog and the web panel
+  limits the session to `/api/account` until the password changes, while the
+  normal own-password path clears the flag. Disabling an account clears its
+  Desktop, CLI, web and pending sign-in state, keeps servers and shares, and
+  still protects the last enabled owner. Web API keys accept an optional
+  expiry, keep showing the raw key only once, store only the SHA-256 hash,
+  reject expired or revoked keys immediately and audit create/revoke. TOTP
+  setup returns the secret and `otpauth://` URI, confirms with a code, and
+  stores eight hashed single-use recovery codes; login accepts a valid TOTP
+  code or an unused recovery code, which is consumed atomically. No cloud or
+  SMS service, extra port or Windows notification is used.
 - Headless tests cover CSRF rejection, fresh session after login with the old
   cookie rejected, escalating lockout per account and IP, traversal and symlink
   escapes across node RPCs, panel/node `413` responses, audit filters, export
-  contents and the 500-entry view limit against the full `audit.jsonl`.
+  contents and the 500-entry view limit against the full `audit.jsonl`, plus
+  forced password reset, disabled-account login/session/last-owner protection,
+  API key expiry/revoke/audit and TOTP correct/wrong/recovery-code-once paths.
 
 ## Step 10: Release and packaging
 

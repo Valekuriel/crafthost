@@ -23,6 +23,7 @@
     roles: {},
     apiKeys: [],
     totpSetup: null,
+    totpRecovery: [],
     auditEntries: [],
     auditUsers: [],
     auditActions: [],
@@ -154,6 +155,9 @@
     state.user = null;
     state.accounts = [];
     state.account = null;
+    state.totpSetup = null;
+    state.totpRecovery = [];
+    $('password-change-banner').hidden = true;
     $('app-view').hidden = true;
     $('login-view').hidden = false;
     $('login-password').value = '';
@@ -173,9 +177,12 @@
     $('mobile-accounts').hidden = !allowed;
     $('audit-button').hidden = !allowed;
     $('mobile-audit').hidden = !allowed;
+    const mustChange = !!state.user.must_change_password;
+    $('password-change-banner').hidden = !mustChange;
     const path = window.location.pathname;
     let view = 'dashboard';
-    if (path === '/accounts' && allowed) view = 'accounts';
+    if (mustChange) view = 'account';
+    else if (path === '/accounts' && allowed) view = 'accounts';
     else if (path === '/audit' && allowed) view = 'audit';
     else if (path === '/account') view = 'account';
     setMobileView(view);
@@ -189,6 +196,10 @@
       state.csrf = data.csrf_token || '';
       state.user = data.user;
       showApp();
+      if (state.user.must_change_password) {
+        await loadAccount();
+        return;
+      }
       await loadServers();
       await loadNodes();
     } catch (_) {
@@ -210,8 +221,12 @@
       state.csrf = data.csrf_token || '';
       state.user = data.user;
       showApp();
-      await loadServers();
-      await loadNodes();
+      if (state.user.must_change_password) {
+        await loadAccount();
+      } else {
+        await loadServers();
+        await loadNodes();
+      }
     } catch (error) {
       showLoginError(error.message);
     } finally {
@@ -378,6 +393,7 @@
 
   // Mobile navigation and Dashboard
   function setMobileView(view) {
+    if (state.user && state.user.must_change_password) view = 'account';
     if ((view === 'accounts' || view === 'audit') && !canSeeAccounts()) view = 'dashboard';
     if (!['dashboard', 'servers', 'nodes', 'create', 'accounts', 'audit', 'account'].includes(view)) view = 'dashboard';
     state.mobileView = view;
@@ -2571,6 +2587,10 @@
       const statusCell = el('td');
       statusCell.dataset.label = 'Status';
       statusCell.append(el('span', `badge ${account.enabled ? 'running' : 'error'}`, account.enabled ? 'Enabled' : 'Disabled'));
+      if (account.must_change_password) {
+        statusCell.append(document.createTextNode(' '));
+        statusCell.append(el('span', 'badge error', 'Must change password'));
+      }
       row.append(statusCell);
       const passwordCell = el('td', '', account.password_set ? 'Set' : 'Not set');
       passwordCell.dataset.label = 'Password';
@@ -2646,7 +2666,7 @@
               method: 'POST',
               body: { id: account.id, password },
             });
-            showNotice(`Password updated for ${account.username}.`);
+            showNotice(`Password updated for ${account.username}. They must change it at the next sign-in.`);
             await loadAccounts();
           } catch (error) {
             if (error.status !== 401) showNotice(error.message, true);
@@ -2694,13 +2714,22 @@
     $('account-username').value = account.username;
     $('account-summary').textContent = `${account.username} · ${account.role} · created ${formatTime(account.created_at)} · last seen ${account.last_seen_at ? formatTime(account.last_seen_at) : 'never'}`;
     renderRoleHelp($('account-role-help'), state.roles);
-    $('account-current-hint').textContent = account.password_set
-      ? 'Enter your current password to change it.'
-      : 'No password is set yet. Leave this empty and choose a new password.';
+    $('account-current-hint').textContent = account.must_change_password
+      ? 'An administrator reset your password. Enter that password and choose a new one.'
+      : account.password_set
+        ? 'Enter your current password to change it.'
+        : 'No password is set yet. Leave this empty and choose a new password.';
     const status = $('account-totp-status');
     $('account-totp-start').hidden = true;
     $('account-totp-setup').hidden = true;
     $('account-totp-enabled').hidden = true;
+    $('account-totp-recovery').hidden = true;
+    if (state.totpRecovery.length) {
+      const recoveryList = $('account-totp-recovery-list');
+      recoveryList.replaceChildren();
+      for (const code of state.totpRecovery) recoveryList.append(el('li', '', code));
+      $('account-totp-recovery').hidden = false;
+    }
     if (account.two_factor) {
       status.textContent = 'Two-factor sign-in is on. Sign-in requires a code from your authenticator app.';
       $('account-totp-enabled').hidden = false;
@@ -2733,7 +2762,7 @@
       const item = el('li');
       const info = el('div');
       info.append(el('strong', '', key.label));
-      info.append(el('div', 'muted', `Created ${formatTime(key.created_at)} · last used ${key.last_used_at ? formatTime(key.last_used_at) : 'never'}`));
+      info.append(el('div', 'muted', `Created ${formatTime(key.created_at)} · last used ${key.last_used_at ? formatTime(key.last_used_at) : 'never'} · expires ${key.expires_at ? formatTime(key.expires_at) : 'never'}`));
       item.append(info);
       const revoke = el('button', 'btn small', 'Revoke');
       revoke.type = 'button';
@@ -2920,6 +2949,7 @@
         body: { current_password: $('account-totp-password').value },
       });
       state.totpSetup = data.setup;
+      state.totpRecovery = [];
       $('account-totp-password').value = '';
       $('account-totp-code').value = '';
       renderAccount();
@@ -2931,6 +2961,7 @@
   });
   $('account-totp-cancel').addEventListener('click', () => {
     state.totpSetup = null;
+    state.totpRecovery = [];
     showAccountMessage('totp', '', false);
     renderAccount();
   });
@@ -2945,9 +2976,10 @@
       });
       state.account = data.account;
       state.totpSetup = null;
+      state.totpRecovery = data.recovery_codes || [];
       $('account-totp-code').value = '';
       renderAccount();
-      showAccountMessage('totp', 'Two-factor sign-in is on. Use a code next time you sign in.', false);
+      showAccountMessage('totp', 'Two-factor sign-in is on. Save the recovery codes shown above; each works once.', false);
     } catch (error) {
       if (error.status !== 401) showAccountMessage('totp', error.message, true);
     } finally {
@@ -2967,6 +2999,7 @@
         },
       });
       state.account = data.account;
+      state.totpRecovery = [];
       $('account-totp-disable-password').value = '';
       $('account-totp-disable-code').value = '';
       renderAccount();
@@ -2983,13 +3016,18 @@
     const button = $('account-key-submit');
     button.disabled = true;
     try {
+      const expiresValue = $('account-key-expires').value;
+      const expiresAt = expiresValue
+        ? Math.floor(new Date(`${expiresValue}T23:59:59Z`).getTime() / 1000)
+        : null;
       const data = await api('/api/keys', {
         method: 'POST',
-        body: { label: $('account-key-label').value.trim() },
+        body: { label: $('account-key-label').value.trim(), expires_at: expiresAt },
       });
       $('account-key-token').textContent = data.token;
       $('account-key-created').hidden = false;
       $('account-key-label').value = '';
+      $('account-key-expires').value = '';
       await loadApiKeys();
       showAccountMessage('key', 'API key created.', false);
     } catch (error) {
@@ -3042,12 +3080,18 @@
         body: { current_password: current, new_password: next },
       });
       state.account = data.account;
+      if (state.user) state.user.must_change_password = !!data.account.must_change_password;
       $('account-current-password').value = '';
       $('account-new-password').value = '';
       $('account-confirm-password').value = '';
+      $('password-change-banner').hidden = !state.account.must_change_password;
       updatePasswordHint();
       renderAccount();
       showAccountMessage('password', 'Password changed. Use it next time you sign in.', false);
+      if (state.user && !state.user.must_change_password) {
+        await loadServers();
+        await loadNodes();
+      }
     } catch (error) {
       if (error.status !== 401) showAccountMessage('password', error.message, true);
     } finally {

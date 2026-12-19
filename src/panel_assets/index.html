@@ -21,8 +21,8 @@
       <input id="login-user" name="username" type="text" autocomplete="username" maxlength="128" required>
       <label for="login-password">Password</label>
       <input id="login-password" name="password" type="password" autocomplete="current-password" maxlength="1024" required>
-      <label for="login-code">Authenticator code (only if two-factor is on)</label>
-      <input id="login-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="123456">
+      <label for="login-code">Authenticator or recovery code (only if two-factor is on)</label>
+      <input id="login-code" name="code" type="text" inputmode="text" autocomplete="one-time-code" maxlength="16" placeholder="123456">
       <button id="login-submit" class="btn primary wide" type="submit">Sign in</button>
       <p id="login-error" class="error" role="alert" hidden></p>
       <p class="muted small login-note">The panel listens on 127.0.0.1 only. It uses the accounts from the Crafthost panel store.</p>
@@ -50,6 +50,8 @@
         </div>
       </div>
     </header>
+
+    <p id="password-change-banner" class="notice error" role="alert" hidden>An administrator reset your password. Choose a new password in Your account before continuing.</p>
 
     <nav id="mobile-nav" class="mobile-nav" aria-label="Panel sections">
       <button class="mobile-nav-button active" data-view="dashboard" type="button">Servers</button>
@@ -258,6 +260,10 @@
                 <input id="account-totp-disable-password" type="password" maxlength="256" autocomplete="current-password">
                 <button id="account-totp-disable" class="btn small" type="button">Turn off two-factor</button>
               </div>
+              <div id="account-totp-recovery" hidden>
+                <p class="notice">Save these recovery codes now. Each code works once if your authenticator app is unavailable.</p>
+                <ul id="account-totp-recovery-list" class="key-list"></ul>
+              </div>
               <p id="account-totp-error" class="error" role="alert" hidden></p>
               <p id="account-totp-success" class="notice" role="status" hidden></p>
             </form>
@@ -266,6 +272,8 @@
               <p class="muted small">API keys can read this panel with <code>Authorization: Bearer</code> or <code>X-API-Key</code>. They cannot change anything.</p>
               <label for="account-key-label">Key label</label>
               <input id="account-key-label" type="text" maxlength="60" placeholder="Monitoring script">
+              <label for="account-key-expires">Expires on (optional)</label>
+              <input id="account-key-expires" type="date">
               <button id="account-key-submit" class="btn small primary" type="submit">Create key</button>
               <div id="account-key-created" hidden>
                 <p class="notice">Copy this key now. It is shown once and cannot be recovered.</p>

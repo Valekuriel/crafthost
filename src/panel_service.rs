@@ -220,6 +220,7 @@ pub struct AccountSummary {
     pub last_seen_at: Option<i64>,
     pub enabled: bool,
     pub password_set: bool,
+    pub must_change_password: bool,
     pub two_factor: bool,
 }
 
@@ -257,6 +258,7 @@ pub struct ApiKeySummary {
     pub label: String,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
+    pub expires_at: Option<i64>,
 }
 
 /// Secret and `otpauth://` URI for a pending two-factor setup. Returned once.
@@ -574,6 +576,7 @@ impl PanelService {
             last_seen_at,
             enabled: user.is_enabled(),
             password_set: user.has_password(),
+            must_change_password: user.needs_password_change(),
             two_factor: user.has_totp(),
         }
     }
@@ -954,7 +957,7 @@ impl PanelService {
                 ));
                 return Err("forbidden".to_string());
             }
-            if let Err(error) = accounts.set_password(target_id, password) {
+            if let Err(error) = accounts.reset_password(&actor.id, target_id, password) {
                 failure = Some(PanelError::BadRequest(error));
                 return Err("invalid password".to_string());
             }
@@ -1089,6 +1092,12 @@ impl PanelService {
                     .retain(|token| token.user_id != target_id);
                 data.totp_pending
                     .retain(|pending| pending.user_id != target_id);
+                if data.session.as_deref() == Some(target_id) {
+                    data.session = None;
+                }
+                if data.cli_session.as_deref() == Some(target_id) {
+                    data.cli_session = None;
+                }
             }
             data.audit.push(AuditEntry::new(
                 actor.username.clone(),
@@ -1469,8 +1478,9 @@ impl PanelService {
         actor_id: &str,
         code: &str,
         now: i64,
-    ) -> Result<AccountSummary, PanelError> {
+    ) -> Result<(AccountSummary, Vec<String>), PanelError> {
         let mut failure: Option<PanelError> = None;
+        let mut recovered_codes_from_update: Vec<String> = Vec::new();
         let updated = self.store.update(&mut |data| {
             let Some(user) = data
                 .users
@@ -1504,7 +1514,17 @@ impl PanelService {
                 failure = Some(PanelError::BadRequest(error));
                 return Err("invalid user".to_string());
             }
+            let recovery_codes = users::generate_recovery_codes();
+            let hashes: Vec<String> = recovery_codes
+                .iter()
+                .map(|code| users::hash_recovery_code(code))
+                .collect();
+            if let Err(error) = store.set_recovery_code_hashes(actor_id, &hashes) {
+                failure = Some(PanelError::BadRequest(error));
+                return Err("invalid user".to_string());
+            }
             data.users = store.users;
+            recovered_codes_from_update = recovery_codes;
             data.totp_pending
                 .retain(|pending| pending.user_id != actor_id);
             data.audit.push(AuditEntry::new(
@@ -1523,7 +1543,8 @@ impl PanelService {
             }
         };
         let user = self.user(&data, actor_id)?;
-        Ok(Self::account_summary(&data, &user))
+        let recovery_codes = recovered_codes_from_update;
+        Ok((Self::account_summary(&data, &user), recovery_codes))
     }
 
     /// Turns 2FA off after checking the password and a current code.
@@ -1582,19 +1603,29 @@ impl PanelService {
                 label: key.label.clone(),
                 created_at: key.created_at,
                 last_used_at: key.last_used_at,
+                expires_at: key.expires_at,
             })
             .collect())
     }
 
     /// Creates a read-only API key for the signed-in account. The raw key is
-    /// returned once and never stored in plain text.
+    /// returned once and never stored in plain text. An optional expiry must be
+    /// in the future.
     pub fn create_api_key(
         &self,
         actor_id: &str,
         label: &str,
+        expires_at: Option<i64>,
         now: i64,
     ) -> Result<(ApiKeySummary, String), PanelError> {
         let label = label.trim();
+        if let Some(expiry) = expires_at {
+            if expiry <= now {
+                return Err(PanelError::BadRequest(
+                    "The API key expiry must be in the future.".to_string(),
+                ));
+            }
+        }
         if label.is_empty() {
             return Err(PanelError::BadRequest(
                 "Give the key a short label so you can recognise it later.".to_string(),
@@ -1628,12 +1659,14 @@ impl PanelService {
             token_hash,
             created_at: now,
             last_used_at: None,
+            expires_at,
         };
         let summary = ApiKeySummary {
             id,
             label: key.label.clone(),
             created_at: now,
             last_used_at: None,
+            expires_at,
         };
         self.store
             .update(&mut |data| {
@@ -1650,7 +1683,10 @@ impl PanelService {
                     user.id.clone(),
                     audit::action::API_KEY_CREATE,
                     label.to_string(),
-                    "Read-only API key created",
+                    match expires_at {
+                        Some(expiry) => format!("Read-only API key created, expires at {expiry}"),
+                        None => "Read-only API key created, no expiry".to_string(),
+                    },
                 ));
                 Ok(())
             })
@@ -5222,6 +5258,8 @@ mod tests {
             created_at: 1,
             disabled: false,
             totp_secret: String::new(),
+            must_change_password: false,
+            recovery_code_hashes: Vec::new(),
         };
         let viewer = UserAccount {
             id: "u-viewer".to_string(),
@@ -5231,6 +5269,8 @@ mod tests {
             created_at: 1,
             disabled: false,
             totp_secret: String::new(),
+            must_change_password: false,
+            recovery_code_hashes: Vec::new(),
         };
         let mut server = ServerConfig::new("Survival", server_dir);
         server.id = "s1".to_string();
@@ -5361,6 +5401,8 @@ mod tests {
             created_at: 1,
             disabled: false,
             totp_secret: String::new(),
+            must_change_password: false,
+            recovery_code_hashes: Vec::new(),
         };
         let mut server = ServerConfig::new("Remote", server_dir.clone());
         server.id = "s1".to_string();
@@ -5741,6 +5783,8 @@ mod tests {
             created_at: 1,
             disabled: false,
             totp_secret: String::new(),
+            must_change_password: false,
+            recovery_code_hashes: Vec::new(),
         }
     }
 

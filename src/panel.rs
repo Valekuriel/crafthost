@@ -77,6 +77,9 @@ pub struct ApiKey {
     pub token_hash: String,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
+    /// Optional Unix-second expiry. `None` means the key does not expire.
+    #[serde(default)]
+    pub expires_at: Option<i64>,
 }
 
 /// A short-lived, single-use sign-in token issued by the desktop app. Only the
@@ -700,6 +703,8 @@ mod tests {
             created_at: 10,
             disabled: false,
             totp_secret: String::new(),
+            must_change_password: false,
+            recovery_code_hashes: Vec::new(),
         }
     }
 

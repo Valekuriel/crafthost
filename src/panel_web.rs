@@ -561,6 +561,12 @@ impl PanelWeb {
                 return Ok(HttpResponse::error(403, "Invalid CSRF token."));
             }
         }
+        if session.is_some() && user.needs_password_change() && request.path != "/api/account" {
+            return Ok(HttpResponse::error(
+                403,
+                "Change your password before using the rest of the panel.",
+            ));
+        }
         if request.path == "/api/accounts" {
             return match method {
                 "GET" => {
@@ -654,7 +660,9 @@ impl PanelWeb {
                 }
                 "POST" => {
                     let body: ApiKeyCreateBody = parse_json_body(request)?;
-                    let (key, token) = self.service.create_api_key(&user.id, &body.label, now)?;
+                    let (key, token) =
+                        self.service
+                            .create_api_key(&user.id, &body.label, body.expires_at, now)?;
                     Ok(HttpResponse::json(
                         201,
                         &json!({ "ok": true, "key": key, "token": token }),
@@ -689,10 +697,14 @@ impl PanelWeb {
                 return Ok(method_not_allowed("POST"));
             }
             let body: TotpCodeBody = parse_json_body(request)?;
-            let account = self.service.confirm_totp(&user.id, &body.code, now)?;
+            let (account, recovery_codes) = self.service.confirm_totp(&user.id, &body.code, now)?;
             return Ok(HttpResponse::json(
                 200,
-                &json!({ "ok": true, "account": account }),
+                &json!({
+                    "ok": true,
+                    "account": account,
+                    "recovery_codes": recovery_codes,
+                }),
             ));
         }
         if request.path == "/api/account/totp/disable" {
@@ -1288,14 +1300,16 @@ impl PanelWeb {
         let key = data
             .api_keys
             .iter()
-            .find(|key| hash_matches(&key.token_hash, raw))?
+            .find(|key| {
+                hash_matches(&key.token_hash, raw)
+                    && key.expires_at.is_none_or(|expiry| expiry > now)
+            })?
             .clone();
         let user = data
             .users
             .iter()
             .find(|user| user.id == key.user_id && user.is_enabled())?
             .clone();
-        let _ = now;
         Some((key, user))
     }
 
@@ -1341,17 +1355,28 @@ impl PanelWeb {
             self.record_login_failure(&keys, now);
             return HttpResponse::error(401, "Invalid user name or password.");
         }
+        let mut recovery_hash: Option<String> = None;
         if user.has_totp() {
-            if body.code.trim().is_empty() {
+            let code = body.code.trim();
+            if code.is_empty() {
                 self.record_login_failure(&keys, now);
                 return HttpResponse::error(
                     401,
                     "Enter the six-digit code from your authenticator app.",
                 );
             }
-            if !crate::totp::verify(&user.totp_secret, &body.code, now) {
-                self.record_login_failure(&keys, now);
-                return HttpResponse::error(401, "Invalid two-factor code.");
+            if !crate::totp::verify(&user.totp_secret, code, now) {
+                let matched = user
+                    .recovery_code_hashes
+                    .iter()
+                    .find(|stored| hash_matches(stored, &code.to_ascii_uppercase()))
+                    .cloned();
+                if let Some(stored) = matched {
+                    recovery_hash = Some(stored);
+                } else {
+                    self.record_login_failure(&keys, now);
+                    return HttpResponse::error(401, "Invalid two-factor code.");
+                }
             }
         }
 
@@ -1363,6 +1388,19 @@ impl PanelWeb {
         let user_id = user.id.clone();
         let csrf_for_session = csrf_token.clone();
         let update = self.store.update(&mut |data| {
+            if let Some(recovery) = recovery_hash.as_deref() {
+                let Some(current) = data.users.iter_mut().find(|user| user.id == user_id) else {
+                    return Err("That account no longer exists.".to_string());
+                };
+                let Some(index) = current
+                    .recovery_code_hashes
+                    .iter()
+                    .position(|stored| stored == recovery)
+                else {
+                    return Err("invalid recovery code".to_string());
+                };
+                current.recovery_code_hashes.remove(index);
+            }
             let Some(current) = data.users.iter().find(|user| user.id == user_id) else {
                 return Err("That account no longer exists.".to_string());
             };
@@ -1409,6 +1447,10 @@ impl PanelWeb {
             Ok(())
         });
         if let Err(error) = update {
+            if error == "invalid recovery code" {
+                self.record_login_failure(&keys, now);
+                return HttpResponse::error(401, "Invalid two-factor code.");
+            }
             return HttpResponse::error(500, error);
         }
         self.clear_login_failures(&keys);
@@ -1664,6 +1706,8 @@ struct OwnerBody {
 struct ApiKeyCreateBody {
     #[serde(default)]
     label: String,
+    #[serde(default)]
+    expires_at: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -2063,6 +2107,7 @@ fn user_json(user: &crate::users::UserAccount) -> Value {
         "id": user.id,
         "username": user.username,
         "role": user.role.label(),
+        "must_change_password": user.needs_password_change(),
     })
 }
 
@@ -2852,6 +2897,8 @@ mod parity_routes {
             created_at: 1,
             disabled: false,
             totp_secret: String::new(),
+            must_change_password: false,
+            recovery_code_hashes: Vec::new(),
         };
         let viewer = UserAccount {
             id: "u-viewer".to_string(),
@@ -2861,6 +2908,8 @@ mod parity_routes {
             created_at: 1,
             disabled: false,
             totp_secret: String::new(),
+            must_change_password: false,
+            recovery_code_hashes: Vec::new(),
         };
         let mut server = ServerConfig::new("Survival", server_dir);
         server.id = "s1".to_string();

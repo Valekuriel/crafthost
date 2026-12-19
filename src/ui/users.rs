@@ -256,7 +256,10 @@ impl App {
                     Ok(()) => {
                         self.users_ui.password_for = None;
                         self.users_ui.password_value.clear();
-                        self.users_ui.notice = Some("Password saved.".to_string());
+                        self.users_ui.notice = Some(
+                            "Password saved. The user must change it at the next sign-in."
+                                .to_string(),
+                        );
                     }
                     Err(error) => self.users_ui.error = Some(error),
                 }
@@ -706,6 +709,86 @@ impl App {
         }
     }
 
+    /// Blocking dialog after an administrator reset. The signed-in account
+    /// must choose a new password before the server workspace is available.
+    pub fn forced_password_change_dialog(&mut self, ctx: &egui::Context) {
+        let Some(user) = self.current_user().cloned() else {
+            return;
+        };
+        if !user.needs_password_change() {
+            return;
+        }
+        let mut save = false;
+        let mut sign_out = false;
+        let state = &mut self.users_ui;
+        egui::Window::new("Change your password")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(theme::dialog_width(ctx, 420.0))
+            .show(ctx, |ui| {
+                ui.set_width(theme::dialog_content_width(ui, 400.0));
+                ui.label(
+                    RichText::new(format!(
+                        "An administrator reset the password for {}. Choose a new password before continuing.",
+                        user.username
+                    ))
+                    .size(11.5)
+                    .color(theme::text()),
+                );
+                ui.add_space(6.0);
+                labelled_input(
+                    ui,
+                    "New password",
+                    &mut state.own_password,
+                    380.0,
+                    true,
+                );
+                let confirm = labelled_input(
+                    ui,
+                    "Confirm new password",
+                    &mut state.own_password_confirm,
+                    380.0,
+                    true,
+                );
+                let entered =
+                    confirm.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                if let Some(error) = &state.error {
+                    ui.label(RichText::new(error).size(11.0).color(theme::red()));
+                }
+                label_password_rule(ui);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if theme::primary_button(ui, "Save new password").clicked() || entered {
+                        save = true;
+                    }
+                    if theme::ghost_button(ui, "Sign out").clicked() {
+                        sign_out = true;
+                    }
+                });
+            });
+        if save {
+            let password = self.users_ui.own_password.clone();
+            let confirm = self.users_ui.own_password_confirm.clone();
+            if password != confirm {
+                self.users_ui.error = Some("The two passwords do not match.".to_string());
+            } else {
+                match self.change_own_password(&password) {
+                    Ok(()) => {
+                        self.users_ui.own_password.clear();
+                        self.users_ui.own_password_confirm.clear();
+                        self.users_ui.error = None;
+                        self.users_ui.notice = Some("Your password is saved.".to_string());
+                    }
+                    Err(error) => self.users_ui.error = Some(error),
+                }
+            }
+        }
+        if sign_out {
+            let _ = self.sign_out();
+        }
+    }
+
     /// The blocking local sign-in window shown after Sign out or when no valid
     /// local session exists. It draws only the title bar and this window.
     pub fn login_dialog(&mut self, ctx: &egui::Context) {
@@ -803,6 +886,9 @@ fn accounts_section(
                                 }
                                 if user.disabled {
                                     theme::chip(ui, "Disabled", theme::red());
+                                }
+                                if user.needs_password_change() {
+                                    theme::chip(ui, "Must change password", theme::accent());
                                 }
                             },
                         );

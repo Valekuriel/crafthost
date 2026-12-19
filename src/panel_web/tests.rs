@@ -288,6 +288,8 @@ fn test_data(server_dir: &Path) -> PanelData {
         created_at: 1,
         disabled: false,
         totp_secret: String::new(),
+        must_change_password: false,
+        recovery_code_hashes: Vec::new(),
     };
     let viewer = UserAccount {
         id: "u-viewer".to_string(),
@@ -297,6 +299,8 @@ fn test_data(server_dir: &Path) -> PanelData {
         created_at: 1,
         disabled: false,
         totp_secret: String::new(),
+        must_change_password: false,
+        recovery_code_hashes: Vec::new(),
     };
     let outsider = UserAccount {
         id: "u-outsider".to_string(),
@@ -306,6 +310,8 @@ fn test_data(server_dir: &Path) -> PanelData {
         created_at: 1,
         disabled: false,
         totp_secret: String::new(),
+        must_change_password: false,
+        recovery_code_hashes: Vec::new(),
     };
     let mut server = ServerConfig::new("Survival", server_dir.to_path_buf());
     server.id = "s1".to_string();
@@ -1146,6 +1152,8 @@ fn passwordless_account_cannot_sign_in_from_the_web_panel() {
         created_at: 1,
         disabled: false,
         totp_secret: String::new(),
+        must_change_password: false,
+        recovery_code_hashes: Vec::new(),
     });
     let store = Arc::new(MemoryPanelStore::new(data));
     let web = PanelWeb::new(
@@ -2575,7 +2583,18 @@ fn two_factor_sign_in_requires_a_valid_code_after_setup() {
         now,
     );
     assert_eq!(enable.status, 200, "{}", enable.body_text());
-    assert!(enable.json_value().unwrap()["account"]["two_factor"] == json!(true));
+    let enable_json = enable.json_value().unwrap();
+    assert!(enable_json["account"]["two_factor"] == json!(true));
+    let recovery_codes: Vec<String> = enable_json["recovery_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(recovery_codes.len(), 8);
+    let stored_text = serde_json::to_string(&fx.store.snapshot()).unwrap();
+    assert!(!stored_text.contains(&recovery_codes[0]));
+    assert_eq!(fx.store.snapshot().users[0].recovery_code_hashes.len(), 8);
 
     let without = fx
         .web
@@ -2597,6 +2616,41 @@ fn two_factor_sign_in_requires_a_valid_code_after_setup() {
         now + 3,
     );
     assert_eq!(with_code.status, 200, "{}", with_code.body_text());
+    let recovery_login = |code: &str, at: i64| {
+        fx.web.handle_at(
+            &HttpRequest::new("POST", "/api/login")
+                .with_remote_ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .with_json(
+                    &json!({ "username": "owner", "password": "secret-pass", "code": code }),
+                ),
+            at,
+        )
+    };
+    assert_eq!(recovery_login(&recovery_codes[0], now + 4).status, 200);
+    assert_eq!(recovery_login(&recovery_codes[0], now + 5).status, 401);
+    assert_eq!(recovery_login(&recovery_codes[1], now + 6).status, 200);
+    assert_eq!(fx.store.snapshot().users[0].recovery_code_hashes.len(), 6);
+
+    // Disabling two-factor requires the password and a valid code.
+    let disable_wrong = fx.web.handle_at(
+        &post(
+            "/api/account/totp/disable",
+            &session,
+            json!({ "current_password": "wrong-pass", "code": code }),
+        ),
+        now + 7,
+    );
+    assert_eq!(disable_wrong.status, 400);
+    let disable = fx.web.handle_at(
+        &post(
+            "/api/account/totp/disable",
+            &session,
+            json!({ "current_password": "secret-pass", "code": code }),
+        ),
+        now + 8,
+    );
+    assert_eq!(disable.status, 200, "{}", disable.body_text());
+    assert_eq!(fx.store.snapshot().users[0].recovery_code_hashes.len(), 0);
 }
 
 #[test]
@@ -2646,6 +2700,59 @@ fn api_keys_are_read_only_and_revocation_takes_effect() {
         now + 5,
     );
     assert_eq!(after.status, 401);
+    let actions = audit_actions(&fx.web);
+    assert!(actions.contains(&crate::audit::action::API_KEY_CREATE.to_string()));
+    assert!(actions.contains(&crate::audit::action::API_KEY_REVOKE.to_string()));
+}
+
+#[test]
+fn api_key_expiry_is_shown_and_checked_immediately() {
+    let fx = fixture("api-key-expiry");
+    let now = 65_000;
+    let session = login_at(&fx.web, "owner", now);
+    let expired_create = fx.web.handle_at(
+        &post(
+            "/api/keys",
+            &session,
+            json!({ "label": "Old", "expires_at": now }),
+        ),
+        now,
+    );
+    assert_eq!(expired_create.status, 400);
+    let expires_at = now + 60;
+    let created = fx.web.handle_at(
+        &post(
+            "/api/keys",
+            &session,
+            json!({ "label": "Short", "expires_at": expires_at }),
+        ),
+        now,
+    );
+    assert_eq!(created.status, 201, "{}", created.body_text());
+    let body = created.json_value().unwrap();
+    let token = body["token"].as_str().unwrap().to_string();
+    let key_id = body["key"]["id"].as_str().unwrap().to_string();
+    assert_eq!(body["key"]["expires_at"], json!(expires_at));
+    let list = fx.web.handle_at(&get("/api/keys", &session), now + 1);
+    assert_eq!(
+        list.json_value().unwrap()["keys"][0]["expires_at"],
+        json!(expires_at)
+    );
+    let key_get = |at: i64| {
+        fx.web.handle_at(
+            &HttpRequest::new("GET", "/api/servers")
+                .with_header("Authorization", &format!("Bearer {token}")),
+            at,
+        )
+    };
+    assert_eq!(key_get(now + 59).status, 200);
+    assert_eq!(key_get(expires_at).status, 401);
+    let revoked = fx.web.handle_at(
+        &post("/api/keys/revoke", &session, json!({ "id": key_id })),
+        now + 1,
+    );
+    assert_eq!(revoked.status, 200);
+    assert!(fx.store.snapshot().api_keys.is_empty());
 }
 
 #[test]
@@ -2697,6 +2804,65 @@ fn disabled_accounts_cannot_sign_in_or_keep_sessions() {
             .status,
         200
     );
+}
+
+#[test]
+fn password_reset_forces_a_web_password_change_before_other_routes() {
+    let fx = fixture("reset-forced");
+    let now = 75_000;
+    let owner = login_at(&fx.web, "owner", now);
+    let viewer = login_at(&fx.web, "viewer", now);
+    let reset = fx.web.handle_at(
+        &post(
+            "/api/accounts/password",
+            &owner,
+            json!({ "id": "u-viewer", "password": "reset-pass-1" }),
+        ),
+        now + 1,
+    );
+    assert_eq!(reset.status, 200, "{}", reset.body_text());
+    assert_eq!(
+        reset.json_value().unwrap()["account"]["must_change_password"],
+        json!(true)
+    );
+    let session = fx.web.handle_at(&get("/api/session", &viewer), now + 2);
+    assert_eq!(
+        session.json_value().unwrap()["user"]["must_change_password"],
+        json!(true)
+    );
+    let blocked = fx.web.handle_at(&get("/api/servers", &viewer), now + 3);
+    assert_eq!(blocked.status, 403);
+    let own = fx.web.handle_at(&get("/api/account", &viewer), now + 4);
+    assert_eq!(
+        own.json_value().unwrap()["account"]["must_change_password"],
+        json!(true)
+    );
+    let old_login = fx
+        .web
+        .handle_at(&login_post("viewer", "secret-pass"), now + 5);
+    assert_eq!(old_login.status, 401);
+    let reset_login = fx
+        .web
+        .handle_at(&login_post("viewer", "reset-pass-1"), now + 6);
+    assert_eq!(reset_login.status, 200, "{}", reset_login.body_text());
+    let new_session = login_with_password(&fx.web, "viewer", "reset-pass-1", now + 7);
+    let changed = fx.web.handle_at(
+        &post(
+            "/api/account",
+            &new_session,
+            json!({ "current_password": "reset-pass-1", "new_password": "chosen-pass-1" }),
+        ),
+        now + 8,
+    );
+    assert_eq!(changed.status, 200, "{}", changed.body_text());
+    assert_eq!(
+        changed.json_value().unwrap()["account"]["must_change_password"],
+        json!(false)
+    );
+    let allowed = fx
+        .web
+        .handle_at(&get("/api/servers", &new_session), now + 9);
+    assert_eq!(allowed.status, 200, "{}", allowed.body_text());
 }
 
 #[test]

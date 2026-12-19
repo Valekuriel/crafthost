@@ -2194,7 +2194,8 @@ impl App {
                 format!("First owner account created; {assigned} {noun} assigned."),
             );
         } else if self.identity_persisted {
-            self.session = users::load_session(&dir).filter(|id| self.users.find(id).is_some());
+            self.session = users::load_session(&dir)
+                .filter(|id| self.users.find(id).is_some_and(|user| user.is_enabled()));
             if self.session.is_none() {
                 // The auto-created local owner without a password keeps the
                 // single-user start working even if the saved session is missing.
@@ -2461,7 +2462,7 @@ impl App {
             return Err("You cannot change that account's password.".to_string());
         }
         let previous = self.users.clone();
-        self.users.set_password(user_id, password)?;
+        self.users.reset_password(&actor.id, user_id, password)?;
         if let Err(error) = self.save_users() {
             self.users = previous;
             return Err(error);
@@ -2469,7 +2470,7 @@ impl App {
         self.log_audit(
             audit::action::PASSWORD_SET,
             &target.username,
-            "Password reset by another user",
+            "Password reset by another user; change required at next sign-in",
         );
         Ok(())
     }
@@ -2489,6 +2490,9 @@ impl App {
         if let Err(error) = self.save_users() {
             self.users = previous;
             return Err(error);
+        }
+        if disabled && self.identity_persisted {
+            users::clear_account_sessions(&crate::model::data_dir(), user_id);
         }
         self.log_audit(
             if disabled {
@@ -14223,6 +14227,20 @@ impl App {
                 .frame(egui::Frame::new().fill(theme::bg()))
                 .show(ctx, |_| {});
             self.login_dialog(ctx);
+            return;
+        }
+
+        // An admin password reset requires a new password before any server
+        // data or actions are available.
+        if self
+            .current_user()
+            .is_some_and(|user| user.needs_password_change())
+        {
+            crate::ui::title_bar::show(ctx, |_| {});
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(theme::bg()))
+                .show(ctx, |_| {});
+            self.forced_password_change_dialog(ctx);
             return;
         }
 

@@ -125,6 +125,14 @@ pub struct UserAccount {
     /// Optional TOTP secret for web panel two-factor sign-in. Empty means off.
     #[serde(default)]
     pub totp_secret: String,
+    /// Set by an admin password reset. The user must change the password at
+    /// the next Desktop or web panel sign-in.
+    #[serde(default)]
+    pub must_change_password: bool,
+    /// SHA-256 hashes of unused TOTP recovery codes. The plaintext codes are
+    /// shown once when two-factor setup is confirmed.
+    #[serde(default)]
+    pub recovery_code_hashes: Vec<String>,
 }
 
 impl UserAccount {
@@ -138,6 +146,10 @@ impl UserAccount {
 
     pub fn has_totp(&self) -> bool {
         !self.totp_secret.trim().is_empty()
+    }
+
+    pub fn needs_password_change(&self) -> bool {
+        self.must_change_password
     }
 }
 
@@ -284,6 +296,8 @@ impl UserStore {
             created_at: unix_now(),
             disabled: false,
             totp_secret: String::new(),
+            must_change_password: false,
+            recovery_code_hashes: Vec::new(),
         };
         store.users.push(user);
         store
@@ -360,13 +374,16 @@ impl UserStore {
             created_at: unix_now(),
             disabled: false,
             totp_secret: String::new(),
+            must_change_password: false,
+            recovery_code_hashes: Vec::new(),
         };
         self.users.push(user.clone());
         Ok(user)
     }
 
-    /// Sets a new password for one account. Used for the owner's first
-    /// password and for admin password resets.
+    /// Sets a new password for the account itself, for the owner's first
+    /// password and for normal own password changes. This clears the forced
+    /// password change flag.
     pub fn set_password(&mut self, user_id: &str, password: &str) -> Result<(), String> {
         let hash = hash_password(password)?;
         let user = self
@@ -375,6 +392,40 @@ impl UserStore {
             .find(|user| user.id == user_id)
             .ok_or_else(|| "That account no longer exists.".to_string())?;
         user.password_hash = hash;
+        user.must_change_password = false;
+        Ok(())
+    }
+
+    /// Resets another account's password. The target must change the new
+    /// password at the next sign-in.
+    pub fn reset_password(
+        &mut self,
+        actor_id: &str,
+        target_id: &str,
+        password: &str,
+    ) -> Result<(), String> {
+        let actor = self
+            .find(actor_id)
+            .cloned()
+            .ok_or_else(|| "You are not signed in to a valid account.".to_string())?;
+        if !actor.is_enabled() {
+            return Err("Sign in first.".to_string());
+        }
+        let target = self
+            .find(target_id)
+            .cloned()
+            .ok_or_else(|| "That account no longer exists.".to_string())?;
+        if !can_manage_user(&actor, &target) {
+            return Err("You cannot change that account's password.".to_string());
+        }
+        let hash = hash_password(password)?;
+        let user = self
+            .users
+            .iter_mut()
+            .find(|user| user.id == target_id)
+            .ok_or_else(|| "That account no longer exists.".to_string())?;
+        user.password_hash = hash;
+        user.must_change_password = true;
         Ok(())
     }
 
@@ -433,6 +484,7 @@ impl UserStore {
     }
 
     /// Stores or clears the TOTP secret for one account. Callers check access.
+    /// Clearing the secret also removes any recovery codes.
     pub fn set_totp_secret(&mut self, user_id: &str, secret: &str) -> Result<(), String> {
         let user = self
             .users
@@ -440,6 +492,24 @@ impl UserStore {
             .find(|user| user.id == user_id)
             .ok_or_else(|| "That account no longer exists.".to_string())?;
         user.totp_secret = secret.trim().to_string();
+        if user.totp_secret.is_empty() {
+            user.recovery_code_hashes.clear();
+        }
+        Ok(())
+    }
+
+    /// Replaces the hashed one-time TOTP recovery codes for one account.
+    pub fn set_recovery_code_hashes(
+        &mut self,
+        user_id: &str,
+        hashes: &[String],
+    ) -> Result<(), String> {
+        let user = self
+            .users
+            .iter_mut()
+            .find(|user| user.id == user_id)
+            .ok_or_else(|| "That account no longer exists.".to_string())?;
+        user.recovery_code_hashes = hashes.to_vec();
         Ok(())
     }
 
@@ -637,6 +707,47 @@ pub fn prune_shares(shares: &mut Vec<ServerShare>, users: &UserStore, server_ids
     });
 }
 
+/// Generates eight fresh recovery codes for TOTP setup. The caller hashes
+/// them before storage and shows the plaintext codes once.
+pub fn generate_recovery_codes() -> Vec<String> {
+    use rand_core::{OsRng, RngCore};
+    let mut codes: Vec<String> = Vec::new();
+    while codes.len() < 8 {
+        let mut bytes = [0u8; 5];
+        OsRng.fill_bytes(&mut bytes);
+        let code: String = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+        if !codes.contains(&code) {
+            codes.push(code);
+        }
+    }
+    codes
+}
+
+/// Hashes one recovery code for storage. The code itself is never persisted.
+pub fn hash_recovery_code(code: &str) -> String {
+    let normalized = code.trim().to_ascii_uppercase();
+    crate::node::token::hash_token(&normalized)
+}
+
+/// Ends the Desktop, CLI, web and pending sign-in state for one account.
+pub fn clear_account_sessions(dir: &Path, user_id: &str) {
+    let _ = crate::panel::update(dir, |data| {
+        if data.session.as_deref() == Some(user_id) {
+            data.session = None;
+        }
+        if data.cli_session.as_deref() == Some(user_id) {
+            data.cli_session = None;
+        }
+        data.web_sessions
+            .retain(|session| session.user_id != user_id);
+        data.auto_login_tokens
+            .retain(|token| token.user_id != user_id);
+        data.totp_pending
+            .retain(|pending| pending.user_id != user_id);
+        Ok(())
+    });
+}
+
 /// Loads the local session user id. A missing session means no session.
 pub fn load_session(dir: &Path) -> Option<String> {
     crate::panel::load_session_from(dir)
@@ -692,6 +803,8 @@ mod tests {
             created_at: 1,
             disabled: false,
             totp_secret: String::new(),
+            must_change_password: false,
+            recovery_code_hashes: Vec::new(),
         }
     }
 
@@ -939,6 +1052,83 @@ mod tests {
         assert!(store.rename_user("missing", "u", "Viewer3").is_err());
         assert!(store.rename_user("u", "missing", "Viewer3").is_err());
         assert_eq!(store.find("u").unwrap().username, "Viewer2");
+    }
+
+    #[test]
+    fn admin_password_reset_requires_a_change_and_own_change_clears_it() {
+        let mut store = UserStore::default();
+        store.users.push(account("o", "Owner", Role::Owner));
+        store.users.push(account("u", "User", Role::User));
+        assert!(store.reset_password("o", "u", "reset-pass-1").is_ok());
+        let user = store.find("u").unwrap();
+        assert!(user.needs_password_change());
+        assert!(store.authenticate("User", "reset-pass-1").is_some());
+        assert!(store.reset_password("u", "o", "other-pass-1").is_err());
+        store.set_password("u", "chosen-pass-1").unwrap();
+        assert!(!store.find("u").unwrap().needs_password_change());
+        assert!(store.authenticate("User", "chosen-pass-1").is_some());
+        assert!(store.authenticate("User", "reset-pass-1").is_none());
+    }
+
+    #[test]
+    fn last_enabled_owner_cannot_be_disabled() {
+        let mut store = UserStore::default();
+        store.users.push(account("o", "Owner", Role::Owner));
+        store.users.push(account("o2", "Owner2", Role::Owner));
+        store.users.push(account("u", "User", Role::User));
+        let err = store.set_disabled("o", "o", true).unwrap_err();
+        assert!(err.contains("own account"));
+        assert!(store.set_disabled("o", "u", true).is_ok());
+        assert!(store.authenticate("User", "").is_none());
+        // With two owners, disabling one still leaves an enabled owner.
+        assert!(store.set_disabled("o2", "o", true).is_ok());
+        let err = store.set_disabled("o", "o2", true).unwrap_err();
+        assert!(err.contains("own account") || err.contains("enabled owner"));
+        assert_eq!(
+            store
+                .users
+                .iter()
+                .filter(|user| user.role == Role::Owner && user.is_enabled())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn disabling_clears_desktop_cli_web_and_pending_state() {
+        let dir = scratch("disable-sessions");
+        let data = crate::panel::PanelData {
+            session: Some("u".to_string()),
+            cli_session: Some("u".to_string()),
+            web_sessions: vec![crate::panel::WebSession {
+                token_hash: "hash".to_string(),
+                csrf_token: "csrf".to_string(),
+                user_id: "u".to_string(),
+                created_at: 1,
+                expires_at: 999,
+            }],
+            auto_login_tokens: vec![crate::panel::AutoLoginToken {
+                token_hash: "auto".to_string(),
+                user_id: "u".to_string(),
+                created_at: 1,
+                expires_at: 999,
+            }],
+            totp_pending: vec![crate::panel::PendingTotp {
+                user_id: "u".to_string(),
+                secret: "ABC".to_string(),
+                created_at: 1,
+            }],
+            ..Default::default()
+        };
+        crate::panel::save_to(&dir, &data).unwrap();
+        clear_account_sessions(&dir, "u");
+        let loaded = crate::panel::load_from(&dir).unwrap();
+        assert_eq!(loaded.session, None);
+        assert_eq!(loaded.cli_session, None);
+        assert!(loaded.web_sessions.is_empty());
+        assert!(loaded.auto_login_tokens.is_empty());
+        assert!(loaded.totp_pending.is_empty());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

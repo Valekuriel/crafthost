@@ -11,7 +11,10 @@ operations or two-factor sign-in change.
 - **Passwords:** stored as Argon2id PHC strings. Password checks use the same
   verifier in the desktop app, CLI and web panel. Password changes require the
   current password (except the auto-created local owner before its first
-  password).
+  password). An owner/admin password reset sets a per-account forced-change
+  flag: the Desktop app blocks the workspace with a change dialog and the web
+  panel allows only `/api/session`, `/api/logout` and `/api/account` until the
+  user chooses a new password. A normal own password change clears the flag.
 - **Sessions:** random 256-bit tokens, stored only as SHA-256 hashes. Cookies
   are `HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/`, and expire after
   12 hours. At most 16 sessions per account; oldest sessions are removed.
@@ -27,16 +30,24 @@ operations or two-factor sign-in change.
   Two-factor codes use the same limiter. Feedback has a separate hourly limit.
   Unknown users, passwordless accounts, disabled accounts and wrong passwords
   return the same generic sign-in error.
-- **Disabled accounts:** cannot sign in, cannot use existing sessions, auto
-  login tokens or API keys. Disabling ends sessions, removes pending desktop
-  sign-in links and removes pending two-factor setup.
+- **Disabled accounts:** cannot sign in (Desktop, CLI or web), cannot use
+  existing sessions, auto login tokens or API keys, and cannot act on running
+  servers. Disabling clears Desktop, CLI and web sessions, auto-login tokens
+  and pending two-factor setup while keeping servers and shares. The last
+  enabled owner cannot disable itself.
 - **Two-factor sign-in:** optional TOTP (SHA-1, six digits, 30 seconds, one
   step of clock skew). Secrets are stored in the panel document and never sent
-  back after setup. Enabling needs the password plus a valid code; turning it
-  off needs the password plus a valid code.
+  back after setup; setup shows the secret and `otpauth://` URI. Confirming
+  setup returns eight single-use recovery codes once; only their SHA-256 hashes
+  are stored, and a successful recovery-code login consumes that hash. Enabling
+  needs the password plus a valid code; turning it off needs the password plus
+  a valid code and clears all recovery codes.
 - **API keys:** read-only (`GET` only), random `ck_` tokens stored as SHA-256
-  hashes. Shown once on creation. `POST` with a key gets `403`. Keys belong to
-  one account, are limited to 20 per account and can be revoked at any time.
+  hashes. Shown once on creation; optional expiry is enforced on every request
+  and expired keys are rejected. `POST` with a key gets `403`. Keys follow the
+  account's role/shares, belong to one account, are limited to 20 per account
+  and can be revoked at any time with immediate effect. Creating and revoking
+  keys writes audit entries.
 - **Permissions:** account administration and audit access need Owner or
   Admin. Server actions reuse the same permission checks as the desktop app.
   The last enabled owner cannot be disabled.
@@ -55,8 +66,8 @@ operations or two-factor sign-in change.
   nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and a
   strict Content-Security-Policy (`default-src 'self'`, no inline script).
 - **Secrets in logs and audit:** passwords, password hashes, TOTP secrets,
-  session tokens, node tokens and raw API keys are never written to logs, error
-  responses or the audit log. Audit details record only the action and target
+  session tokens, node tokens, raw API keys and plaintext recovery codes are
+  never written to logs, error responses or the audit log. Audit details record only the action and target
   label. On Unix `node_token`, session files, `config.json` and `audit.jsonl`
   are written with mode `0600`.
 - **Error messages:** sign-in failures for unknown users, wrong passwords,

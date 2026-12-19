@@ -950,7 +950,8 @@ pub(crate) fn load_cli_identity(app: &mut App, dir: &Path) -> Result<(), Failure
         && store.users[0].role == Role::Owner
         && !store.users[0].has_password();
     let auto = single_passwordless_owner.then(|| store.users[0].id.clone());
-    let saved = users::load_cli_session(dir).filter(|id| store.find(id).is_some());
+    let saved = users::load_cli_session(dir)
+        .filter(|id| store.find(id).is_some_and(|user| user.is_enabled()));
     let session = auto.or(saved);
     app.users = store;
     app.identity_persisted = true;
