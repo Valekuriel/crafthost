@@ -12,8 +12,8 @@ android {
         // 28 keeps exec permission for the managed Java runtime in the app's
         // private folder (Android 10+ blocks exec there for targetSdk >= 29).
         targetSdk = 28
-        versionCode = 401
-        versionName = "0.4.1"
+        versionCode = 402
+        versionName = "0.4.2"
     }
 
     // Side-loaded app, not a Play Store upload: SDK 28 is intentional for the

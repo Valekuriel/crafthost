@@ -1,8 +1,8 @@
 # Android emulator test
 
 The latest Android test APK is kept at `dist\crafthost-latest-android.apk`.
-It is a copy of the newest fixed 0.4.1 test APK; the published release APK stays
-at `dist\crafthost-0.4.1-android.apk`.
+It is a copy of the newest fixed 0.4.2 test APK; the published release APK stays
+at `dist\crafthost-0.4.2-android.apk`.
 
 ## One-click start from the desktop
 
