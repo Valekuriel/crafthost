@@ -31,6 +31,10 @@
     players: null,
     mods: null,
     modsFolder: '',
+    modrinth: null,
+    modrinthOffset: 0,
+    modrinthSlug: '',
+    modrinthServer: '',
     worlds: null,
     schedules: null,
     join: null,
@@ -575,6 +579,15 @@
     state.players = null;
     state.mods = null;
     state.modsFolder = '';
+    state.modrinth = null;
+    state.modrinthOffset = 0;
+    state.modrinthSlug = '';
+    state.modrinthServer = '';
+    $('modrinth-rows').replaceChildren();
+    $('modrinth-versions').hidden = true;
+    $('modrinth-more').hidden = true;
+    $('modrinth-error').hidden = true;
+    $('modrinth-status').hidden = true;
     state.worlds = null;
     state.schedules = null;
     state.join = null;
@@ -1341,6 +1354,28 @@
     $('mods-note').hidden = data.folder_exists;
     $('mods-note').textContent = data.folder_exists ? '' : `The ${data.folder} folder does not exist yet. Uploading a file creates it.`;
     $('mods-upload-button').disabled = !data.can_control;
+    const kindSelect = $('modrinth-kind');
+    const kinds = data.content_kinds || [];
+    const previousKind = kindSelect.value;
+    const preferred = data.folder === 'mods' ? 'mods' : 'plugins';
+    kindSelect.replaceChildren();
+    for (const key of kinds) {
+      const label = { plugins: 'Plugins', mods: 'Mods', datapacks: 'Data packs', resourcepacks: 'Resource packs' }[key] || key;
+      const option = el('option', '', label);
+      option.value = key;
+      kindSelect.append(option);
+    }
+    if (kinds.includes(preferred)) kindSelect.value = preferred;
+    else if (kinds.includes(previousKind)) kindSelect.value = previousKind;
+    const noKinds = kinds.length === 0;
+    $('modrinth-search').disabled = noKinds;
+    $('modrinth-kind').disabled = noKinds;
+    $('modrinth-query').disabled = noKinds;
+    $('modrinth-sort').disabled = noKinds;
+    if (noKinds) {
+      $('modrinth-status').hidden = false;
+      $('modrinth-status').textContent = 'Modrinth browsing is not available for this server software.';
+    }
     const rows = $('mods-rows');
     rows.replaceChildren();
     for (const file of data.files || []) {
@@ -1405,13 +1440,21 @@
       state.mods = await api(`/api/servers/${encodeURIComponent(server.id)}/mods${selected ? `?folder=${encodeURIComponent(selected)}` : ''}`);
       state.modsFolder = state.mods.folder;
       renderMods();
+      if (state.modrinthServer !== server.id && (state.mods.content_kinds || []).length) {
+        state.modrinthServer = server.id;
+        loadModrinth(0);
+      }
     } catch (error) {
       if (error.status !== 401) showNotice(error.message, true);
     }
   }
 
   $('mods-refresh').addEventListener('click', () => loadMods());
-  $('mods-folder').addEventListener('change', (event) => { state.modsFolder = event.target.value; loadMods(event.target.value); });
+  $('mods-folder').addEventListener('change', async (event) => {
+    state.modsFolder = event.target.value;
+    await loadMods(event.target.value);
+    if ((state.mods?.content_kinds || []).length) loadModrinth(0);
+  });
   $('mods-upload-button').addEventListener('click', () => $('mods-upload').click());
   $('mods-upload').addEventListener('change', async () => {
     const input = $('mods-upload');
@@ -1435,6 +1478,180 @@
       if (error.status !== 401) showNotice(error.message, true);
     }
   });
+
+  // Modrinth browser
+  function setModrinthError(message) {
+    $('modrinth-error').textContent = message || '';
+    $('modrinth-error').hidden = !message;
+  }
+
+  function modrinthKindLabel(key) {
+    return { plugins: 'Plugins', mods: 'Mods', datapacks: 'Data packs', resourcepacks: 'Resource packs' }[key] || key;
+  }
+
+  async function loadModrinth(offset) {
+    const server = currentServer();
+    if (!server) return;
+    const kind = $('modrinth-kind').value;
+    if (!kind) return;
+    const button = $('modrinth-search');
+    button.disabled = true;
+    setModrinthError('');
+    $('modrinth-status').hidden = false;
+    $('modrinth-status').textContent = 'Searching Modrinth…';
+    try {
+      const params = new URLSearchParams({
+        kind,
+        query: $('modrinth-query').value.trim(),
+        sort: $('modrinth-sort').value,
+        offset: String(offset || 0),
+      });
+      const data = await api(`/api/servers/${encodeURIComponent(server.id)}/modrinth/search?${params.toString()}`);
+      state.modrinth = data;
+      state.modrinthOffset = data.offset || 0;
+      renderModrinth(data);
+    } catch (error) {
+      $('modrinth-status').hidden = true;
+      if (error.status !== 401) setModrinthError(error.message);
+    } finally {
+      const serverNow = currentServer();
+      button.disabled = !(serverNow && serverNow.id === server.id && (state.mods?.content_kinds || []).length);
+    }
+  }
+
+  function renderModrinth(data) {
+    const rows = $('modrinth-rows');
+    rows.replaceChildren();
+    for (const hit of data.hits || []) {
+      const row = el('tr');
+      const projectCell = el('td');
+      projectCell.dataset.label = 'Project';
+      projectCell.append(el('strong', '', hit.title));
+      const description = el('div', 'muted small', hit.description || '');
+      projectCell.append(description);
+      if ((hit.categories || []).length) {
+        projectCell.append(el('div', 'muted small', `${hit.categories.slice(0, 4).join(' · ')} · ${modrinthKindLabel(data.kind)}`));
+      }
+      row.append(projectCell);
+      const author = el('td', '', hit.author || '—');
+      author.dataset.label = 'Author';
+      row.append(author);
+      const downloads = el('td', '', Number(hit.downloads || 0).toLocaleString());
+      downloads.dataset.label = 'Downloads';
+      row.append(downloads);
+      const latest = el('td', '', hit.latest_version || '—');
+      latest.dataset.label = 'Latest';
+      row.append(latest);
+      const actions = el('td', 'row-actions');
+      const versions = el('button', 'btn small', 'Versions');
+      versions.type = 'button';
+      versions.addEventListener('click', () => loadModrinthVersions(data.kind, hit, versions));
+      actions.append(versions);
+      row.append(actions);
+      rows.append(row);
+    }
+    $('modrinth-status').hidden = (data.hits || []).length > 0;
+    $('modrinth-status').textContent = (data.hits || []).length > 0
+      ? ''
+      : `No projects found for Minecraft ${data.server_version || 'this server'}.`;
+    const shown = (data.offset || 0) + (data.hits || []).length;
+    $('modrinth-more').hidden = shown >= (data.total_hits || 0) || (data.hits || []).length === 0;
+  }
+
+  async function loadModrinthVersions(kind, hit, button) {
+    const server = currentServer();
+    if (!server) return;
+    button.disabled = true;
+    setModrinthError('');
+    try {
+      const params = new URLSearchParams({ kind, slug: hit.slug });
+      const data = await api(`/api/servers/${encodeURIComponent(server.id)}/modrinth/versions?${params.toString()}`);
+      state.modrinthSlug = hit.slug;
+      $('modrinth-versions-title').textContent = `${hit.title} for this server`;
+      renderModrinthVersions(kind, data);
+      $('modrinth-versions').hidden = false;
+      $('modrinth-versions').scrollIntoView({ block: 'nearest' });
+    } catch (error) {
+      if (error.status !== 401) setModrinthError(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function renderModrinthVersions(kind, data) {
+    const rows = $('modrinth-version-rows');
+    rows.replaceChildren();
+    const choices = data.choices || [];
+    for (const choice of choices) {
+      const row = el('tr');
+      const version = el('td', '', choice.version_number);
+      version.dataset.label = 'Version';
+      row.append(version);
+      const minecraft = el('td', '', choice.game_version);
+      minecraft.dataset.label = 'Minecraft';
+      row.append(minecraft);
+      const relation = el('td');
+      relation.dataset.label = 'Compatibility';
+      relation.append(el('span', `badge ${choice.exact ? 'running' : 'stopped'}`, choice.relation));
+      row.append(relation);
+      const file = el('td', '', `${choice.filename} · ${formatBytes(choice.size)}`);
+      file.dataset.label = 'File';
+      row.append(file);
+      const actions = el('td', 'row-actions');
+      const install = el('button', 'btn small primary', 'Install');
+      install.type = 'button';
+      install.addEventListener('click', () => installModrinth(kind, data.slug, choice, install));
+      actions.append(install);
+      row.append(actions);
+      rows.append(row);
+    }
+    $('modrinth-versions-empty').hidden = choices.length > 0;
+  }
+
+  async function installModrinth(kind, slug, choice, button) {
+    const server = currentServer();
+    if (!server) return;
+    if (!window.confirm(`Install ${slug} ${choice.version_number} (Minecraft ${choice.game_version}) into this server?`)) return;
+    button.disabled = true;
+    setModrinthError('');
+    const send = (overwrite) => api(`/api/servers/${encodeURIComponent(server.id)}/modrinth/install`, {
+      method: 'POST',
+      body: { kind, slug, version_id: choice.version_id, overwrite },
+    });
+    try {
+      let data;
+      try {
+        data = await send(false);
+      } catch (error) {
+        if (error.status === 400 && /already exists/i.test(error.message)) {
+          if (!window.confirm(`${choice.filename} already exists in the server folder. Replace it?`)) {
+            button.disabled = false;
+            return;
+          }
+          data = await send(true);
+        } else {
+          throw error;
+        }
+      }
+      showNotice(`Installed ${data.installed.installed} into ${data.installed.folder}/${data.installed.file_name}.`);
+      button.disabled = false;
+      await loadMods(state.modsFolder);
+    } catch (error) {
+      if (error.status !== 401) setModrinthError(error.message);
+      button.disabled = false;
+    }
+  }
+
+  $('modrinth-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    $('modrinth-versions').hidden = true;
+    loadModrinth(0);
+  });
+  $('modrinth-next').addEventListener('click', () => {
+    const data = state.modrinth;
+    if (data) loadModrinth((data.offset || 0) + (data.hits || []).length);
+  });
+  $('modrinth-versions-close').addEventListener('click', () => { $('modrinth-versions').hidden = true; });
 
   // Server properties
   function fillProperties(data) {

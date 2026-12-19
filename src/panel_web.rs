@@ -348,6 +348,13 @@ impl PanelWeb {
         self
     }
 
+    /// Points Modrinth search and downloads at another API base. Tests use a
+    /// loopback stub; production keeps the public Modrinth v2 API.
+    pub fn with_modrinth_base(mut self, base: impl Into<String>) -> Self {
+        self.service = self.service.clone().with_modrinth_base(base);
+        self
+    }
+
     pub fn store(&self) -> Arc<dyn PanelStore> {
         Arc::clone(&self.store)
     }
@@ -884,6 +891,51 @@ impl PanelWeb {
                         .delete_mod(&user.id, &server_id, &body.folder, &body.name)?;
                 HttpResponse::json(200, &view)
             }
+            ("GET", Some("modrinth"), Some("search")) => {
+                let kind = query_param(&request.query, "kind")?;
+                let query = query_param(&request.query, "query")?.unwrap_or_default();
+                let sort = query_param(&request.query, "sort")?.unwrap_or_default();
+                let offset = match query_param(&request.query, "offset")? {
+                    Some(value) if !value.is_empty() => value.parse::<usize>().map_err(|_| {
+                        PanelError::BadRequest("The search offset is not valid.".to_string())
+                    })?,
+                    _ => 0,
+                };
+                let view = self.service.search_modrinth(
+                    &user.id,
+                    &server_id,
+                    kind.as_deref(),
+                    &query,
+                    &sort,
+                    offset,
+                )?;
+                HttpResponse::json(200, &view)
+            }
+            ("GET", Some("modrinth"), Some("versions")) => {
+                let kind = query_param(&request.query, "kind")?;
+                let slug = query_param(&request.query, "slug")?.unwrap_or_default();
+                let view =
+                    self.service
+                        .modrinth_versions(&user.id, &server_id, kind.as_deref(), &slug)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("modrinth"), Some("install")) => {
+                let body: ModrinthInstallBody = parse_json_body(request)?;
+                let kind = if body.kind.trim().is_empty() {
+                    None
+                } else {
+                    Some(body.kind.as_str())
+                };
+                let view = self.service.install_modrinth(
+                    &user.id,
+                    &server_id,
+                    kind,
+                    &body.slug,
+                    &body.version_id,
+                    body.overwrite,
+                )?;
+                HttpResponse::json(200, &json!({ "ok": true, "installed": view }))
+            }
             ("GET", Some("worlds"), None) => {
                 let view = self.service.worlds(&user.id, &server_id)?;
                 HttpResponse::json(200, &view)
@@ -1082,7 +1134,10 @@ impl PanelWeb {
             ("GET", Some("delete"), None)
             | ("GET", Some("eula"), None)
             | ("GET", Some("sharing"), Some("remove"))
-            | ("GET", Some("owner"), None) => method_not_allowed("POST"),
+            | ("GET", Some("owner"), None)
+            | ("GET", Some("modrinth"), Some("install")) => method_not_allowed("POST"),
+            ("POST", Some("modrinth"), Some("search"))
+            | ("POST", Some("modrinth"), Some("versions")) => method_not_allowed("GET"),
             ("POST", Some("file"), Some("download")) => method_not_allowed("GET"),
             ("GET", Some("file"), Some("upload")) => method_not_allowed("POST"),
             ("POST", Some("console"), None)
@@ -1658,6 +1713,16 @@ struct ModToggleBody {
 struct ModDeleteBody {
     folder: String,
     name: String,
+}
+
+#[derive(Deserialize)]
+struct ModrinthInstallBody {
+    #[serde(default)]
+    kind: String,
+    slug: String,
+    version_id: String,
+    #[serde(default)]
+    overwrite: bool,
 }
 
 #[derive(Deserialize)]

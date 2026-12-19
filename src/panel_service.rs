@@ -18,9 +18,11 @@ use serde_json::{json, Value};
 
 use crate::audit::{self, AuditEntry};
 use crate::backup::{ArchiveContext, BackupInfo, Reason, Retention};
+use crate::content_install::{self, InstallContentKind};
+use crate::content_source::{self, ContentKind, SearchRequest, Sort};
 use crate::files::{self, EntryKind};
 use crate::loader::ServerFlavor;
-use crate::minecraft::Properties;
+use crate::minecraft::{self, Properties};
 use crate::model::ServerConfig;
 use crate::node::{
     BackupCreateRequest, BackupPruneRequest, BackupRestoreRequest, ConsoleLine, FileUploadRequest,
@@ -503,11 +505,23 @@ fn backup_view(info: &BackupInfo) -> BackupView {
 pub struct PanelService {
     store: Arc<dyn PanelStore>,
     nodes: Arc<dyn ServerNodes>,
+    modrinth_base: String,
 }
 
 impl PanelService {
     pub fn new(store: Arc<dyn PanelStore>, nodes: Arc<dyn ServerNodes>) -> Self {
-        Self { store, nodes }
+        Self {
+            store,
+            nodes,
+            modrinth_base: "https://api.modrinth.com/v2".to_string(),
+        }
+    }
+
+    /// Points Modrinth lookups and downloads at another API base. Tests use a
+    /// loopback stub; production keeps the public Modrinth v2 API.
+    pub fn with_modrinth_base(mut self, base: impl Into<String>) -> Self {
+        self.modrinth_base = base.into();
+        self
     }
 
     pub fn store(&self) -> Arc<dyn PanelStore> {
@@ -2905,7 +2919,66 @@ pub struct ModsView {
     pub folder: String,
     pub folder_exists: bool,
     pub can_control: bool,
+    pub content_kinds: Vec<String>,
     pub files: Vec<ModFileView>,
+}
+
+/// One Modrinth search hit as shown in the panel browser.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ModrinthHitView {
+    pub slug: String,
+    pub title: String,
+    pub description: String,
+    pub author: String,
+    pub downloads: u64,
+    pub icon_url: String,
+    pub latest_version: String,
+    pub categories: Vec<String>,
+}
+
+/// One page of Modrinth results for a server and content category.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ModrinthSearchView {
+    pub kind: String,
+    pub kinds: Vec<String>,
+    pub query: String,
+    pub sort: String,
+    pub offset: usize,
+    pub limit: usize,
+    pub total_hits: u64,
+    pub server_version: String,
+    pub can_control: bool,
+    pub hits: Vec<ModrinthHitView>,
+}
+
+/// One installable version of a Modrinth project.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ModrinthVersionView {
+    pub version_id: String,
+    pub version_number: String,
+    pub game_version: String,
+    pub filename: String,
+    pub size: u64,
+    pub relation: String,
+    pub exact: bool,
+}
+
+/// Version choices for one project relative to the server version.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ModrinthVersionsView {
+    pub slug: String,
+    pub kind: String,
+    pub server_version: String,
+    pub choices: Vec<ModrinthVersionView>,
+}
+
+/// Result of one Modrinth install into a local server folder.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ModrinthInstallView {
+    pub installed: String,
+    pub folder: String,
+    pub file_name: String,
+    pub version_number: String,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -3848,6 +3921,328 @@ impl PanelService {
         }
     }
 
+    fn parse_content_kind(raw: &str) -> Result<ContentKind, PanelError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mods" | "mod" => Ok(ContentKind::Mods),
+            "plugins" | "plugin" => Ok(ContentKind::Plugins),
+            "datapacks" | "data_packs" | "data-packs" => Ok(ContentKind::DataPacks),
+            "resourcepacks" | "resource_packs" | "resource-packs" => Ok(ContentKind::ResourcePacks),
+            _ => Err(PanelError::BadRequest(
+                "Choose mods, plugins, data packs or resource packs.".to_string(),
+            )),
+        }
+    }
+
+    fn parse_content_sort(raw: &str) -> Result<Sort, PanelError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "relevance" => Ok(Sort::Relevance),
+            "downloads" => Ok(Sort::Downloads),
+            "newest" => Ok(Sort::Newest),
+            "updated" => Ok(Sort::Updated),
+            _ => Err(PanelError::BadRequest(
+                "Choose relevance, downloads, newest or updated as the sort order.".to_string(),
+            )),
+        }
+    }
+
+    fn installable_kinds(software: &str) -> Vec<ContentKind> {
+        ContentKind::available_for(software)
+            .into_iter()
+            .filter(|kind| kind.server_installable())
+            .collect()
+    }
+
+    fn modrinth_kind(
+        server: &ServerConfig,
+        raw: Option<&str>,
+    ) -> Result<(ContentKind, Vec<ContentKind>), PanelError> {
+        let kinds = Self::installable_kinds(&server.software);
+        let requested = raw.map(str::trim).filter(|value| !value.is_empty());
+        let kind = match requested {
+            Some(value) => Self::parse_content_kind(value)?,
+            None => {
+                let default = ContentKind::default_for(&server.software);
+                if kinds.contains(&default) {
+                    default
+                } else {
+                    kinds.first().copied().unwrap_or(ContentKind::DataPacks)
+                }
+            }
+        };
+        if !kinds.contains(&kind) {
+            return Err(PanelError::BadRequest(format!(
+                "{} are not available for {} servers.",
+                kind.label(),
+                server.software
+            )));
+        }
+        Ok((kind, kinds))
+    }
+
+    fn modrinth_install_kind(kind: ContentKind) -> Result<InstallContentKind, PanelError> {
+        match kind {
+            ContentKind::Mods => Ok(InstallContentKind::Mods),
+            ContentKind::Plugins => Ok(InstallContentKind::Plugins),
+            ContentKind::DataPacks => Ok(InstallContentKind::DataPacks),
+            ContentKind::ResourcePacks => Ok(InstallContentKind::ResourcePacks),
+            ContentKind::Modpacks | ContentKind::Shaders => Err(PanelError::BadRequest(
+                "That content is client-side and cannot be installed on a server.".to_string(),
+            )),
+        }
+    }
+
+    fn modrinth_download_url(url: &str) -> bool {
+        let url = url.trim();
+        url.starts_with("https://")
+            || url.starts_with("http://127.0.0.1:")
+            || url.starts_with("http://localhost:")
+            || url.starts_with("http://[::1]:")
+    }
+
+    fn modrinth_error(context: &str, error: anyhow::Error) -> PanelError {
+        PanelError::Unavailable(format!("{context}: {error:#}"))
+    }
+
+    /// Searches Modrinth for content that fits the server software and version.
+    /// The available category keys are returned with the page so the browser
+    /// can show only folders this server can load.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_modrinth(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        kind_key: Option<&str>,
+        query: &str,
+        sort_key: &str,
+        offset: usize,
+    ) -> Result<ModrinthSearchView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, _user, access) = self.server_view(&data, user_id, server_id)?;
+        let (kind, kinds) = Self::modrinth_kind(&server, kind_key)?;
+        let sort = Self::parse_content_sort(sort_key)?;
+        let mut request = SearchRequest::new(kind);
+        request.query = query.trim().chars().take(120).collect();
+        request.sort = sort;
+        request.offset = offset.min(10_000);
+        request.limit = 20;
+        request.game_version = Some(server.version.trim())
+            .filter(|version| !version.is_empty())
+            .map(str::to_string);
+        request.loader = kind.default_loader(&server.software);
+        let page = content_source::search(&self.modrinth_base, &request)
+            .map_err(|error| Self::modrinth_error("Could not search Modrinth", error))?;
+        let hits = page
+            .hits
+            .into_iter()
+            .map(|hit| ModrinthHitView {
+                slug: hit.slug,
+                title: hit.title,
+                description: hit.description,
+                author: hit.author,
+                downloads: hit.downloads,
+                icon_url: hit.icon_url,
+                latest_version: hit.latest_version,
+                categories: hit.categories,
+            })
+            .collect();
+        Ok(ModrinthSearchView {
+            kind: kind.key().to_string(),
+            kinds: kinds.iter().map(|kind| kind.key().to_string()).collect(),
+            query: request.query,
+            sort: sort.index().to_string(),
+            offset: page.offset,
+            limit: page.limit,
+            total_hits: page.total_hits,
+            server_version: server.version,
+            can_control: access.can_control(),
+            hits,
+        })
+    }
+
+    /// Reads the Modrinth versions of one project and keeps the best exact,
+    /// older and newer choices for the server's Minecraft version.
+    pub fn modrinth_versions(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        kind_key: Option<&str>,
+        slug: &str,
+    ) -> Result<ModrinthVersionsView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, _user, _access) = self.server_view(&data, user_id, server_id)?;
+        let (kind, _kinds) = Self::modrinth_kind(&server, kind_key)?;
+        let slug = slug.trim();
+        if slug.is_empty() {
+            return Err(PanelError::BadRequest(
+                "Choose a Modrinth project first.".to_string(),
+            ));
+        }
+        let versions = content_source::project_versions(&self.modrinth_base, slug)
+            .map_err(|error| Self::modrinth_error("Could not read Modrinth versions", error))?;
+        let loader = kind.default_loader(&server.software).unwrap_or_default();
+        let nearest =
+            content_source::nearest_versions_for(kind, &versions, &loader, server.version.trim());
+        let mut choices = Vec::new();
+        for choice in [nearest.chosen, nearest.older, nearest.newer]
+            .into_iter()
+            .flatten()
+        {
+            if choices
+                .iter()
+                .any(|item: &ModrinthVersionView| item.version_id == choice.version.id)
+            {
+                continue;
+            }
+            choices.push(ModrinthVersionView {
+                version_id: choice.version.id,
+                version_number: choice.version.version_number,
+                game_version: choice.game_version,
+                filename: choice.file.filename,
+                size: choice.file.size,
+                relation: choice.relation.label().to_string(),
+                exact: choice.exact,
+            });
+        }
+        Ok(ModrinthVersionsView {
+            slug: slug.to_string(),
+            kind: kind.key().to_string(),
+            server_version: server.version,
+            choices,
+        })
+    }
+
+    /// Downloads one Modrinth version and installs it into the server folder.
+    /// The server must be stopped, the account needs control access and the
+    /// server must run on the local node because the archive is checked and
+    /// moved into place on this computer.
+    pub fn install_modrinth(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        kind_key: Option<&str>,
+        slug: &str,
+        version_id: &str,
+        overwrite: bool,
+    ) -> Result<ModrinthInstallView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, user, access) = self.server_view(&data, user_id, server_id)?;
+        Self::require_control(&server, access)?;
+        if !server.is_local_node(&self.nodes.local_node_id()) {
+            return Err(PanelError::Unavailable(
+                "Installing Modrinth content on a remote node is not available from the panel yet. Download the file and upload it in the Files tab instead."
+                    .to_string(),
+            ));
+        }
+        let (kind, _kinds) = Self::modrinth_kind(&server, kind_key)?;
+        let install_kind = Self::modrinth_install_kind(kind)?;
+        let slug = slug.trim();
+        let version_id = version_id.trim();
+        if slug.is_empty() || version_id.is_empty() {
+            return Err(PanelError::BadRequest(
+                "Choose a Modrinth project and version first.".to_string(),
+            ));
+        }
+        let node = self.node_for(&server)?;
+        if node.status(&server.id).is_active() {
+            return Err(PanelError::Conflict(
+                "Stop the server before installing content.".to_string(),
+            ));
+        }
+        let versions = content_source::project_versions(&self.modrinth_base, slug)
+            .map_err(|error| Self::modrinth_error("Could not read Modrinth versions", error))?;
+        let version = versions
+            .into_iter()
+            .find(|version| version.id == version_id)
+            .ok_or_else(|| {
+                PanelError::NotFound(
+                    "That version is no longer listed on Modrinth. Search again.".to_string(),
+                )
+            })?;
+        let file = version
+            .files
+            .iter()
+            .find(|file| file.primary)
+            .or_else(|| version.files.first())
+            .cloned()
+            .ok_or_else(|| {
+                PanelError::BadRequest(
+                    "That Modrinth version has no downloadable file.".to_string(),
+                )
+            })?;
+        if !Self::modrinth_download_url(&file.url) {
+            return Err(PanelError::BadRequest(
+                "Modrinth returned a download address that is not secure.".to_string(),
+            ));
+        }
+        let file_name = content_install::sanitize_install_name(&file.filename)
+            .map_err(PanelError::BadRequest)?;
+        let world = if install_kind == InstallContentKind::DataPacks {
+            Self::read_properties(node.as_ref(), &server)
+                .level_name()
+                .to_string()
+        } else {
+            String::new()
+        };
+        let temp = std::env::temp_dir().join(format!(
+            "crafthost-panel-content-{}-{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cancel = AtomicBool::new(false);
+        let downloaded = minecraft::download_to_limited_cancellable(
+            &file.url,
+            &temp,
+            Some(content_install::MAX_INSTALL_BYTES),
+            &cancel,
+            &mut |_fraction, _note| {},
+        );
+        if let Err(error) = downloaded {
+            let _ = fs::remove_file(&temp);
+            return Err(PanelError::Unavailable(format!(
+                "Could not download {file_name} from Modrinth: {error:#}"
+            )));
+        }
+        let installed = content_install::install_file(
+            &temp,
+            &server.dir,
+            install_kind,
+            &world,
+            &file_name,
+            overwrite,
+        );
+        let _ = fs::remove_file(&temp);
+        let target = installed.map_err(PanelError::BadRequest)?;
+        let folder = target
+            .parent()
+            .and_then(|parent| parent.strip_prefix(&server.dir).ok())
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        self.store
+            .update(&mut |data| {
+                data.audit.push(AuditEntry::new(
+                    user.username.clone(),
+                    user.id.clone(),
+                    audit::action::CONTENT_INSTALL,
+                    server.name.clone(),
+                    format!(
+                        "Installed {slug} {} into {folder}/{file_name}",
+                        version.version_number
+                    ),
+                ));
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        Ok(ModrinthInstallView {
+            installed: format!("{} {}", slug, version.version_number),
+            folder,
+            file_name,
+            version_number: version.version_number,
+        })
+    }
+
     /// Lists plugin or mod jar files with their enabled state.
     pub fn mods(
         &self,
@@ -3870,6 +4265,10 @@ impl PanelService {
                 folder,
                 folder_exists: false,
                 can_control: access.can_control(),
+                content_kinds: Self::installable_kinds(&server.software)
+                    .iter()
+                    .map(|kind| kind.key().to_string())
+                    .collect(),
                 files: Vec::new(),
             });
         }
@@ -3908,6 +4307,10 @@ impl PanelService {
             folder,
             folder_exists: true,
             can_control: access.can_control(),
+            content_kinds: Self::installable_kinds(&server.software)
+                .iter()
+                .map(|kind| kind.key().to_string())
+                .collect(),
             files,
         })
     }

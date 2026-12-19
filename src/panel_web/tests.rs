@@ -330,7 +330,19 @@ fn fixture_with_feedback(name: &str, endpoint: &str) -> Fixture {
     fixture_at(name, Some(endpoint))
 }
 
+fn fixture_with_modrinth(name: &str, base: &str) -> Fixture {
+    fixture_options(name, None, Some(base))
+}
+
 fn fixture_at(name: &str, feedback_endpoint: Option<&str>) -> Fixture {
+    fixture_options(name, feedback_endpoint, None)
+}
+
+fn fixture_options(
+    name: &str,
+    feedback_endpoint: Option<&str>,
+    modrinth_base: Option<&str>,
+) -> Fixture {
     let root = Scratch::new(name);
     let server_dir = root.path().join("server");
     fs::create_dir_all(server_dir.join("world")).unwrap();
@@ -353,6 +365,9 @@ fn fixture_at(name: &str, feedback_endpoint: Option<&str>) -> Fixture {
     let mut web = PanelWeb::new(store.clone(), Arc::new(LocalNodes::new(node.clone())));
     if let Some(endpoint) = feedback_endpoint {
         web = web.with_feedback_endpoint(endpoint);
+    }
+    if let Some(base) = modrinth_base {
+        web = web.with_modrinth_base(base);
     }
     let web = Arc::new(web);
     Fixture {
@@ -3032,6 +3047,162 @@ fn account_management_sharing_and_ownership_follow_desktop_rules() {
             "missing audit {expected}"
         );
     }
+}
+
+struct ModrinthStub {
+    base: String,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ModrinthStub {
+    fn start(requests: usize) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let search_body = r#"{"hits":[{"project_id":"p1","slug":"test-plugin","title":"Test Plugin","description":"A test plugin","author":"Builder","downloads":1234,"icon_url":"","latest_version":"1.0","versions":["1.21.4"],"categories":["paper"],"project_type":"plugin","server_side":"required"}],"offset":0,"limit":20,"total_hits":1}"#.to_string();
+        let jar = b"PK\x03\x04crafthost-test-plugin".to_vec();
+        let version_body = format!(
+            r#"[{{"id":"ver-1","name":"Release 1.0","version_number":"1.0","version_type":"release","game_versions":["1.21.4"],"loaders":["paper"],"date_published":"2026-01-01T00:00:00Z","environment":"server_only","files":[{{"url":"http://127.0.0.1:{port}/files/test-plugin-1.0.jar","filename":"test-plugin-1.0.jar","primary":true,"size":{}}}]}}]"#,
+            jar.len()
+        );
+        let handle = std::thread::spawn(move || {
+            for _ in 0..requests {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let read = stream.read(&mut buffer).unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&request);
+                let path = text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (status, content_type, body): (u16, &str, Vec<u8>) =
+                    if path.starts_with("/search") {
+                        (200, "application/json", search_body.as_bytes().to_vec())
+                    } else if path.starts_with("/project/test-plugin/version") {
+                        (200, "application/json", version_body.as_bytes().to_vec())
+                    } else if path == "/files/test-plugin-1.0.jar" {
+                        (200, "application/java-archive", jar.clone())
+                    } else {
+                        (404, "application/json", b"{}".to_vec())
+                    };
+                let head = format!(
+                    "HTTP/1.1 {status} Stub\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+        Self {
+            base: format!("http://127.0.0.1:{port}"),
+            handle: Some(handle),
+        }
+    }
+
+    fn finish(mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn modrinth_search_versions_and_install_work_for_a_local_server() {
+    let stub = ModrinthStub::start(4);
+    let fx = fixture_with_modrinth("modrinth", &stub.base);
+    let owner = login_at(&fx.web, "owner", 4_000);
+    let search = fx.web.handle_at(
+        &get(
+            "/api/servers/s1/modrinth/search?kind=plugins&query=test&sort=downloads&offset=0",
+            &owner,
+        ),
+        4_001,
+    );
+    assert_eq!(search.status, 200, "{}", search.body_text());
+    let body = search.json_value().unwrap();
+    assert_eq!(body["kind"], "plugins");
+    assert_eq!(body["hits"][0]["slug"], "test-plugin");
+    assert_eq!(body["hits"][0]["title"], "Test Plugin");
+    assert_eq!(body["can_control"], true);
+    let kinds: Vec<&str> = body["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"plugins"));
+    assert!(!kinds.contains(&"mods"));
+    let unavailable = fx.web.handle_at(
+        &get("/api/servers/s1/modrinth/search?kind=mods", &owner),
+        4_002,
+    );
+    assert_eq!(unavailable.status, 400);
+    assert!(unavailable.body_text().contains("not available"));
+    let versions = fx.web.handle_at(
+        &get(
+            "/api/servers/s1/modrinth/versions?kind=plugins&slug=test-plugin",
+            &owner,
+        ),
+        4_003,
+    );
+    assert_eq!(versions.status, 200, "{}", versions.body_text());
+    let versions_body = versions.json_value().unwrap();
+    assert_eq!(versions_body["choices"][0]["version_id"], "ver-1");
+    assert_eq!(versions_body["choices"][0]["exact"], true);
+    assert_eq!(versions_body["choices"][0]["game_version"], "1.21.4");
+    let viewer = login_at(&fx.web, "viewer", 4_004);
+    let denied = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/modrinth/install",
+            &viewer,
+            json!({ "kind": "plugins", "slug": "test-plugin", "version_id": "ver-1" }),
+        ),
+        4_005,
+    );
+    assert_eq!(denied.status, 403);
+    let installed = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/modrinth/install",
+            &owner,
+            json!({ "kind": "plugins", "slug": "test-plugin", "version_id": "ver-1" }),
+        ),
+        4_006,
+    );
+    assert_eq!(installed.status, 200, "{}", installed.body_text());
+    let installed_body = installed.json_value().unwrap();
+    assert_eq!(installed_body["installed"]["folder"], "plugins");
+    assert_eq!(
+        installed_body["installed"]["file_name"],
+        "test-plugin-1.0.jar"
+    );
+    let jar = fx.server_dir.join("plugins").join("test-plugin-1.0.jar");
+    assert!(jar.is_file());
+    assert_eq!(&fs::read(&jar).unwrap()[..2], b"PK");
+    let mods = fx
+        .web
+        .handle_at(&get("/api/servers/s1/mods", &owner), 4_007);
+    let mods_body = mods.json_value().unwrap();
+    assert!(mods_body["content_kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|kind| kind == "plugins"));
+    assert!(audit_actions(&fx.web).contains(&audit::action::CONTENT_INSTALL.to_string()));
+    stub.finish();
 }
 
 fn helper_own_role(web: &PanelWeb, session: &Session) -> String {

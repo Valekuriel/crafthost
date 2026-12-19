@@ -405,6 +405,46 @@
               <tbody id="mods-rows"></tbody>
             </table>
             <p id="mods-empty" class="muted small" hidden>No plugins or mods in this folder.</p>
+            <div class="panel-section modrinth-section">
+              <h3 class="panel-title">Modrinth</h3>
+              <p class="muted small">Search Modrinth and install a compatible version into the server folder. Stop the server before installing.</p>
+              <form id="modrinth-form" class="toolbar modrinth-search">
+                <select id="modrinth-kind" aria-label="Content category">
+                  <option value="plugins">Plugins</option>
+                  <option value="mods">Mods</option>
+                  <option value="datapacks">Data packs</option>
+                  <option value="resourcepacks">Resource packs</option>
+                </select>
+                <input id="modrinth-query" type="search" maxlength="120" placeholder="Search Modrinth" aria-label="Search Modrinth">
+                <select id="modrinth-sort" aria-label="Sort order">
+                  <option value="relevance">Relevance</option>
+                  <option value="downloads">Downloads</option>
+                  <option value="newest">Newest</option>
+                  <option value="updated">Updated</option>
+                </select>
+                <button id="modrinth-search" class="btn small primary" type="submit">Search</button>
+              </form>
+              <p id="modrinth-status" class="muted small" hidden></p>
+              <p id="modrinth-error" class="error" role="alert" hidden></p>
+              <table class="dense modrinth-table">
+                <thead><tr><th>Project</th><th>Author</th><th>Downloads</th><th>Latest</th><th></th></tr></thead>
+                <tbody id="modrinth-rows"></tbody>
+              </table>
+              <div id="modrinth-more" class="modrinth-more" hidden>
+                <button id="modrinth-next" class="btn small" type="button">Load more results</button>
+              </div>
+              <div id="modrinth-versions" class="modrinth-versions" hidden>
+                <div class="modrinth-versions-head">
+                  <strong id="modrinth-versions-title"></strong>
+                  <button id="modrinth-versions-close" class="btn small" type="button">Close versions</button>
+                </div>
+                <table class="dense">
+                  <thead><tr><th>Version</th><th>Minecraft</th><th>Compatibility</th><th>File</th><th></th></tr></thead>
+                  <tbody id="modrinth-version-rows"></tbody>
+                </table>
+                <p id="modrinth-versions-empty" class="muted small" hidden>No compatible version was found for this server.</p>
+              </div>
+            </div>
           </section>
 
           <section id="files-panel" class="panel" hidden>
