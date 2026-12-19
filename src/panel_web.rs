@@ -30,6 +30,7 @@ use crate::panel_service::{
     ServerNodes, StartupUpdate,
 };
 use crate::schedule::ServerSchedules;
+use crate::users::ShareLevel;
 
 pub const DEFAULT_PORT: u16 = 8443;
 pub const SESSION_COOKIE: &str = "crafthost_panel_session";
@@ -516,14 +517,76 @@ impl PanelWeb {
             }
         }
         if request.path == "/api/accounts" {
-            if method != "GET" {
-                return Ok(method_not_allowed("GET"));
+            return match method {
+                "GET" => {
+                    let accounts = self.service.list_accounts(&user.id)?;
+                    Ok(HttpResponse::json(
+                        200,
+                        &json!({ "accounts": accounts, "roles": role_help() }),
+                    ))
+                }
+                "POST" => {
+                    let body: CreateAccountBody = parse_json_body(request)?;
+                    let role = parse_role(&body.role)?;
+                    let account = self.service.create_account(
+                        &user.id,
+                        &body.username,
+                        role,
+                        &body.password,
+                    )?;
+                    Ok(HttpResponse::json(
+                        201,
+                        &json!({ "ok": true, "account": account }),
+                    ))
+                }
+                _ => Ok(method_not_allowed("GET, POST")),
+            };
+        }
+        if request.path == "/api/accounts/role" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
             }
-            let accounts = self.service.list_accounts(&user.id)?;
+            let body: AccountRoleBody = parse_json_body(request)?;
+            let role = parse_role(&body.role)?;
+            let account = self.service.set_account_role(&user.id, &body.id, role)?;
             return Ok(HttpResponse::json(
                 200,
-                &json!({ "accounts": accounts, "roles": role_help() }),
+                &json!({ "ok": true, "account": account }),
             ));
+        }
+        if request.path == "/api/accounts/rename" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: AccountRenameBody = parse_json_body(request)?;
+            let account = self
+                .service
+                .rename_account(&user.id, &body.id, &body.username)?;
+            return Ok(HttpResponse::json(
+                200,
+                &json!({ "ok": true, "account": account }),
+            ));
+        }
+        if request.path == "/api/accounts/password" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: AccountPasswordBody = parse_json_body(request)?;
+            let account =
+                self.service
+                    .reset_account_password(&user.id, &body.id, &body.password)?;
+            return Ok(HttpResponse::json(
+                200,
+                &json!({ "ok": true, "account": account }),
+            ));
+        }
+        if request.path == "/api/accounts/delete" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: AccountDeleteBody = parse_json_body(request)?;
+            self.service.delete_account(&user.id, &body.id)?;
+            return Ok(HttpResponse::json(200, &json!({ "ok": true })));
         }
         if request.path == "/api/accounts/disable" {
             if method != "POST" {
@@ -983,6 +1046,32 @@ impl PanelWeb {
                     .delete_server(&user.id, &server_id, body.keep_files)?;
                 HttpResponse::json(200, &json!({ "ok": true }))
             }
+            ("GET", Some("sharing"), None) => {
+                let view = self.service.server_sharing(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("sharing"), None) => {
+                let body: ShareBody = parse_json_body(request)?;
+                let access = parse_share_level(&body.access)?;
+                let view =
+                    self.service
+                        .set_server_share(&user.id, &server_id, &body.user_id, access)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("sharing"), Some("remove")) => {
+                let body: ShareRemoveBody = parse_json_body(request)?;
+                let view = self
+                    .service
+                    .remove_server_share(&user.id, &server_id, &body.user_id)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("owner"), None) => {
+                let body: OwnerBody = parse_json_body(request)?;
+                let view =
+                    self.service
+                        .transfer_server_ownership(&user.id, &server_id, &body.user_id)?;
+                HttpResponse::json(200, &view)
+            }
             ("GET", Some("start"), None) => method_not_allowed("POST"),
             ("GET", Some("stop"), None) => method_not_allowed("POST"),
             ("GET", Some("backups"), Some("delete")) => method_not_allowed("POST"),
@@ -990,9 +1079,10 @@ impl PanelWeb {
             ("GET", Some("backups"), Some("restore")) => method_not_allowed("POST"),
             ("GET", Some("backups"), Some("prune")) => method_not_allowed("POST"),
             ("POST", Some("backups"), Some("download")) => method_not_allowed("GET"),
-            ("GET", Some("delete"), None) | ("GET", Some("eula"), None) => {
-                method_not_allowed("POST")
-            }
+            ("GET", Some("delete"), None)
+            | ("GET", Some("eula"), None)
+            | ("GET", Some("sharing"), Some("remove"))
+            | ("GET", Some("owner"), None) => method_not_allowed("POST"),
             ("POST", Some("file"), Some("download")) => method_not_allowed("GET"),
             ("GET", Some("file"), Some("upload")) => method_not_allowed("POST"),
             ("POST", Some("console"), None)
@@ -1388,6 +1478,52 @@ struct AccountStateBody {
 }
 
 #[derive(Deserialize)]
+struct CreateAccountBody {
+    username: String,
+    role: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct AccountRoleBody {
+    id: String,
+    role: String,
+}
+
+#[derive(Deserialize)]
+struct AccountRenameBody {
+    id: String,
+    username: String,
+}
+
+#[derive(Deserialize)]
+struct AccountPasswordBody {
+    id: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct AccountDeleteBody {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct ShareBody {
+    user_id: String,
+    access: String,
+}
+
+#[derive(Deserialize)]
+struct ShareRemoveBody {
+    user_id: String,
+}
+
+#[derive(Deserialize)]
+struct OwnerBody {
+    user_id: String,
+}
+
+#[derive(Deserialize)]
 struct ApiKeyCreateBody {
     #[serde(default)]
     label: String,
@@ -1662,6 +1798,27 @@ pub fn issue_auto_login_token(
 ) -> Result<String, String> {
     let store = FsPanelStore::new(data_dir.to_path_buf());
     issue_auto_login_token_in(&store, user_id, now, ttl_secs)
+}
+
+fn parse_role(raw: &str) -> Result<crate::users::Role, PanelError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "owner" => Ok(crate::users::Role::Owner),
+        "admin" => Ok(crate::users::Role::Admin),
+        "user" => Ok(crate::users::Role::User),
+        _ => Err(PanelError::BadRequest(
+            "Choose Owner, Admin or User as the role.".to_string(),
+        )),
+    }
+}
+
+fn parse_share_level(raw: &str) -> Result<ShareLevel, PanelError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "view" => Ok(ShareLevel::View),
+        "control" => Ok(ShareLevel::Control),
+        _ => Err(PanelError::BadRequest(
+            "Choose View or Control as the access level.".to_string(),
+        )),
+    }
 }
 
 fn role_help() -> Value {

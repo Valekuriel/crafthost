@@ -27,6 +27,7 @@
     overview: null,
     properties: null,
     startup: null,
+    sharing: null,
     players: null,
     mods: null,
     modsFolder: '',
@@ -570,6 +571,7 @@
     state.overview = null;
     state.properties = null;
     state.startup = null;
+    state.sharing = null;
     state.players = null;
     state.mods = null;
     state.modsFolder = '';
@@ -746,7 +748,10 @@
     if (tab === 'mods') loadMods();
     if (tab === 'files') loadFiles(state.filesPath);
     if (tab === 'backups') loadBackups();
-    if (tab === 'settings') loadProperties();
+    if (tab === 'settings') {
+      loadProperties();
+      loadSharing();
+    }
     if (tab === 'startup') loadStartup();
     if (tab === 'worlds') loadWorlds();
     if (tab === 'schedules') loadSchedules();
@@ -1630,6 +1635,160 @@
     }
   });
 
+  // Sharing and ownership
+  function renderSharing() {
+    const sharing = state.sharing;
+    const server = currentServer();
+    if (!sharing || !server) return;
+    const section = $('sharing-section');
+    section.hidden = !server.can_manage;
+    if (!server.can_manage) return;
+    $('sharing-owner').textContent = `Owner: ${sharing.owner_name}. Shares give view-only or control access. Owner-role accounts can see every server.`;
+    const rows = $('sharing-rows');
+    rows.replaceChildren();
+    for (const share of sharing.shares) {
+      const row = el('tr');
+      const nameCell = el('td', '', share.username);
+      nameCell.dataset.label = 'Account';
+      row.append(nameCell);
+      const accessCell = el('td');
+      accessCell.dataset.label = 'Access';
+      accessCell.append(el('span', 'badge', share.access_label));
+      row.append(accessCell);
+      const actionCell = el('td');
+      actionCell.dataset.label = 'Action';
+      const actions = el('div', 'row-actions');
+      const change = el('button', 'btn small', share.access === 'view' ? 'Allow control' : 'Make view only');
+      change.type = 'button';
+      change.addEventListener('click', () => changeShare(share.user_id, share.access === 'view' ? 'control' : 'view', change));
+      const remove = el('button', 'btn small danger', 'Remove');
+      remove.type = 'button';
+      remove.addEventListener('click', async () => {
+        if (!window.confirm(`Remove ${share.username}'s access to ${server.name}?`)) return;
+        remove.disabled = true;
+        try {
+          state.sharing = await api(`/api/servers/${encodeURIComponent(server.id)}/sharing/remove`, {
+            method: 'POST',
+            body: { user_id: share.user_id },
+          });
+          renderSharing();
+          showNotice(`Removed ${share.username}'s access.`);
+          await loadServers();
+        } catch (error) {
+          if (error.status !== 401) showNotice(error.message, true);
+          remove.disabled = false;
+        }
+      });
+      actions.append(change, remove);
+      actionCell.append(actions);
+      row.append(actionCell);
+      rows.append(row);
+    }
+    $('sharing-empty').hidden = sharing.shares.length > 0;
+    const shared = new Set(sharing.shares.map((share) => share.user_id));
+    const candidates = sharing.users.filter((user) => !shared.has(user.id));
+    const userSelect = $('sharing-user');
+    userSelect.replaceChildren();
+    for (const user of candidates) {
+      const option = el('option', '', `${user.username} (${user.role})`);
+      option.value = user.id;
+      userSelect.append(option);
+    }
+    const canShare = candidates.length > 0;
+    userSelect.disabled = !canShare;
+    $('sharing-access').disabled = !canShare;
+    $('sharing-save').disabled = !canShare;
+    const ownerForm = $('sharing-owner-form');
+    ownerForm.hidden = state.user.role !== 'Owner';
+    const ownerSelect = $('sharing-owner-user');
+    ownerSelect.replaceChildren();
+    for (const user of sharing.users) {
+      const option = el('option', '', `${user.username} (${user.role})`);
+      option.value = user.id;
+      ownerSelect.append(option);
+    }
+    $('sharing-owner-save').disabled = sharing.users.length === 0;
+  }
+
+  async function changeShare(userId, access, button) {
+    const server = currentServer();
+    if (!server) return;
+    button.disabled = true;
+    try {
+      state.sharing = await api(`/api/servers/${encodeURIComponent(server.id)}/sharing`, {
+        method: 'POST',
+        body: { user_id: userId, access },
+      });
+      renderSharing();
+      showNotice('Sharing updated.');
+      await loadServers();
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+      button.disabled = false;
+    }
+  }
+
+  async function loadSharing() {
+    const server = currentServer();
+    if (!server) return;
+    if (!server.can_manage) {
+      state.sharing = null;
+      $('sharing-section').hidden = true;
+      return;
+    }
+    try {
+      state.sharing = await api(`/api/servers/${encodeURIComponent(server.id)}/sharing`);
+      renderSharing();
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    }
+  }
+
+  $('sharing-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const server = currentServer();
+    const userId = $('sharing-user').value;
+    if (!server || !userId) return;
+    const button = $('sharing-save');
+    button.disabled = true;
+    try {
+      state.sharing = await api(`/api/servers/${encodeURIComponent(server.id)}/sharing`, {
+        method: 'POST',
+        body: { user_id: userId, access: $('sharing-access').value },
+      });
+      renderSharing();
+      showNotice('Server shared.');
+      await loadServers();
+      await loadNodes();
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+      button.disabled = false;
+    }
+  });
+
+  $('sharing-owner-save').addEventListener('click', async () => {
+    const server = currentServer();
+    const userId = $('sharing-owner-user').value;
+    if (!server || !userId) return;
+    const username = $('sharing-owner-user').selectedOptions[0]?.textContent || 'this account';
+    if (!window.confirm(`Make ${username} the owner of ${server.name}? You can still manage it as an owner-role account.`)) return;
+    const button = $('sharing-owner-save');
+    button.disabled = true;
+    try {
+      state.sharing = await api(`/api/servers/${encodeURIComponent(server.id)}/owner`, {
+        method: 'POST',
+        body: { user_id: userId },
+      });
+      renderSharing();
+      showNotice(`Ownership of ${server.name} transferred to ${username}.`);
+      await loadServers();
+      await loadNodes();
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+      button.disabled = false;
+    }
+  });
+
   // Worlds
   function renderWorlds() {
     const data = state.worlds;
@@ -2067,22 +2226,96 @@
       const actionCell = el('td');
       actionCell.dataset.label = 'Action';
       if (state.user && account.id !== state.user.id) {
-        const toggle = el('button', 'btn small', account.enabled ? 'Disable' : 'Enable');
-        toggle.type = 'button';
-        toggle.addEventListener('click', async () => {
-          toggle.disabled = true;
+        const actions = el('div', 'row-actions');
+        const runAccountAction = (button, path, body, confirmText) => {
+          button.addEventListener('click', async () => {
+            if (confirmText && !window.confirm(confirmText)) return;
+            button.disabled = true;
+            try {
+              await api(path, { method: 'POST', body });
+              await loadAccounts();
+            } catch (error) {
+              if (error.status !== 401) showNotice(error.message, true);
+              button.disabled = false;
+            }
+          });
+        };
+        if (state.user.role === 'Owner') {
+          const roleSelect = el('select');
+          roleSelect.setAttribute('aria-label', `Role for ${account.username}`);
+          for (const role of ['User', 'Admin', 'Owner']) {
+            const option = el('option', '', role);
+            option.value = role;
+            option.selected = role === account.role;
+            roleSelect.append(option);
+          }
+          roleSelect.addEventListener('change', async () => {
+            roleSelect.disabled = true;
+            try {
+              await api('/api/accounts/role', {
+                method: 'POST',
+                body: { id: account.id, role: roleSelect.value },
+              });
+              await loadAccounts();
+            } catch (error) {
+              if (error.status !== 401) showNotice(error.message, true);
+              roleSelect.value = account.role;
+              roleSelect.disabled = false;
+            }
+          });
+          actions.append(roleSelect);
+        }
+        const rename = el('button', 'btn small', 'Rename');
+        rename.type = 'button';
+        rename.addEventListener('click', async () => {
+          const name = window.prompt(`New display name for ${account.username}:`, account.username);
+          if (name === null || name.trim() === account.username) return;
+          rename.disabled = true;
           try {
-            await api('/api/accounts/disable', {
+            await api('/api/accounts/rename', {
               method: 'POST',
-              body: { id: account.id, disabled: account.enabled },
+              body: { id: account.id, username: name.trim() },
             });
             await loadAccounts();
           } catch (error) {
             if (error.status !== 401) showNotice(error.message, true);
-            toggle.disabled = false;
+            rename.disabled = false;
           }
         });
-        actionCell.append(toggle);
+        actions.append(rename);
+        const reset = el('button', 'btn small', 'Reset password');
+        reset.type = 'button';
+        reset.addEventListener('click', async () => {
+          const password = window.prompt(`New password for ${account.username} (at least 8 characters):`);
+          if (password === null) return;
+          reset.disabled = true;
+          try {
+            await api('/api/accounts/password', {
+              method: 'POST',
+              body: { id: account.id, password },
+            });
+            showNotice(`Password updated for ${account.username}.`);
+            await loadAccounts();
+          } catch (error) {
+            if (error.status !== 401) showNotice(error.message, true);
+            reset.disabled = false;
+          }
+        });
+        actions.append(reset);
+        const toggle = el('button', 'btn small', account.enabled ? 'Disable' : 'Enable');
+        toggle.type = 'button';
+        runAccountAction(toggle, '/api/accounts/disable', { id: account.id, disabled: account.enabled });
+        actions.append(toggle);
+        const remove = el('button', 'btn small danger', 'Delete');
+        remove.type = 'button';
+        runAccountAction(
+          remove,
+          '/api/accounts/delete',
+          { id: account.id },
+          `Delete the account ${account.username}? Its shares, sessions and API keys are removed too.`,
+        );
+        actions.append(remove);
+        actionCell.append(actions);
       }
       row.append(actionCell);
       rows.append(row);
@@ -2236,6 +2469,37 @@
   $('accounts-button').addEventListener('click', () => setMobileView('accounts'));
   $('audit-button').addEventListener('click', () => setMobileView('audit'));
   $('account-button').addEventListener('click', () => setMobileView('account'));
+  function showAccountCreateMessage(message, isError) {
+    $('account-create-error').hidden = isError !== true || !message;
+    $('account-create-error').textContent = isError ? message : '';
+    $('account-create-success').hidden = isError === true || !message;
+    $('account-create-success').textContent = isError ? '' : message;
+  }
+
+  $('account-create-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    showAccountCreateMessage('', false);
+    const button = $('account-create-submit');
+    button.disabled = true;
+    try {
+      const data = await api('/api/accounts', {
+        method: 'POST',
+        body: {
+          username: $('account-new-username').value.trim(),
+          role: $('account-new-role').value,
+          password: $('account-new-password').value,
+        },
+      });
+      $('account-new-username').value = '';
+      $('account-new-password').value = '';
+      showAccountCreateMessage(`Account ${data.account.username} added.`, false);
+      await loadAccounts();
+    } catch (error) {
+      if (error.status !== 401) showAccountCreateMessage(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
   $('accounts-refresh').addEventListener('click', loadAccounts);
   $('audit-refresh').addEventListener('click', loadAudit);
   $('audit-export-csv').addEventListener('click', () => { window.location.href = '/api/audit/export?format=csv'; });

@@ -30,7 +30,7 @@ use crate::panel::{self, PanelData};
 use crate::presets;
 use crate::runtime::{Status, StopOutcome};
 use crate::schedule::{self, ServerSchedules};
-use crate::users::{self, Role, ServerAccess, UserAccount};
+use crate::users::{self, Role, ServerAccess, ShareLevel, UserAccount, UserStore};
 use crate::wizard;
 
 /// Failure from a panel operation, with the HTTP status the web layer uses.
@@ -210,6 +210,33 @@ pub struct AccountSummary {
     pub enabled: bool,
     pub password_set: bool,
     pub two_factor: bool,
+}
+
+/// One account with access to a server, for the sharing section.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ShareSummary {
+    pub user_id: String,
+    pub username: String,
+    pub access: ShareLevel,
+    pub access_label: String,
+}
+
+/// One account that can be given access to a server.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ShareCandidate {
+    pub id: String,
+    pub username: String,
+    pub role: String,
+}
+
+/// Sharing state of one server as shown to an owner or admin.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct SharingView {
+    pub server_id: String,
+    pub owner_id: String,
+    pub owner_name: String,
+    pub shares: Vec<ShareSummary>,
+    pub users: Vec<ShareCandidate>,
 }
 
 /// One read-only API key row. The hash and raw token never leave the server.
@@ -620,6 +647,307 @@ impl PanelService {
         Ok(Self::account_summary(&data, &user))
     }
 
+    fn active_account(
+        data: &PanelData,
+        actor_id: &str,
+    ) -> Result<(UserStore, UserAccount), PanelError> {
+        let store = data.user_store();
+        let actor = store
+            .find(actor_id)
+            .filter(|user| user.is_enabled())
+            .cloned()
+            .ok_or_else(|| PanelError::Forbidden("Sign in to continue.".to_string()))?;
+        Ok((store, actor))
+    }
+
+    /// Creates a new local account. The role rules match the desktop app:
+    /// only an owner can create owners and admins, an admin can create users,
+    /// and the actor needs a password of its own first.
+    pub fn create_account(
+        &self,
+        actor_id: &str,
+        username: &str,
+        role: Role,
+        password: &str,
+    ) -> Result<AccountSummary, PanelError> {
+        let mut failure: Option<PanelError> = None;
+        let mut created_id = String::new();
+        let updated = self.store.update(&mut |data| {
+            let (mut accounts, actor) = match Self::active_account(data, actor_id) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    failure = Some(error);
+                    return Err("sign in to continue".to_string());
+                }
+            };
+            if !users::can_create_role(&actor, role) {
+                failure = Some(PanelError::Forbidden(
+                    "Your role cannot create that account type.".to_string(),
+                ));
+                return Err("forbidden".to_string());
+            }
+            if !actor.has_password() {
+                failure = Some(PanelError::BadRequest(
+                    "Set your own password before adding another user.".to_string(),
+                ));
+                return Err("missing own password".to_string());
+            }
+            let created = match accounts.add_user(username, role, password) {
+                Ok(created) => created,
+                Err(error) => {
+                    failure = Some(PanelError::BadRequest(error));
+                    return Err("invalid account".to_string());
+                }
+            };
+            created_id = created.id.clone();
+            data.users = accounts.users;
+            data.audit.push(AuditEntry::new(
+                actor.username,
+                actor.id,
+                audit::action::USER_CREATE,
+                created.username,
+                format!("Role: {}", role.label()),
+            ));
+            Ok(())
+        });
+        let data = match updated {
+            Ok(data) => data,
+            Err(error) => return Err(failure.unwrap_or(PanelError::Internal(error))),
+        };
+        let account = data
+            .users
+            .iter()
+            .find(|user| user.id == created_id)
+            .ok_or_else(|| PanelError::NotFound("That account no longer exists.".to_string()))?;
+        Ok(Self::account_summary(&data, account))
+    }
+
+    /// Changes another account's role. Only an owner can do this and the last
+    /// owner cannot be demoted, matching [`UserStore::set_role`].
+    pub fn set_account_role(
+        &self,
+        actor_id: &str,
+        target_id: &str,
+        role: Role,
+    ) -> Result<AccountSummary, PanelError> {
+        let mut failure: Option<PanelError> = None;
+        let updated = self.store.update(&mut |data| {
+            let (mut accounts, actor) = match Self::active_account(data, actor_id) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    failure = Some(error);
+                    return Err("sign in to continue".to_string());
+                }
+            };
+            let target = match accounts.find(target_id).cloned() {
+                Some(target) => target,
+                None => {
+                    failure = Some(PanelError::NotFound(
+                        "That account no longer exists.".to_string(),
+                    ));
+                    return Err("account not found".to_string());
+                }
+            };
+            let previous = match accounts.set_role(actor_id, target_id, role) {
+                Ok(previous) => previous,
+                Err(error) => {
+                    failure = Some(PanelError::BadRequest(error));
+                    return Err("invalid role change".to_string());
+                }
+            };
+            if previous != role {
+                data.audit.push(AuditEntry::new(
+                    actor.username,
+                    actor.id,
+                    audit::action::ROLE_CHANGE,
+                    target.username,
+                    format!("{} -> {}", previous.label(), role.label()),
+                ));
+            }
+            data.users = accounts.users;
+            Ok(())
+        });
+        let data = match updated {
+            Ok(data) => data,
+            Err(error) => return Err(failure.unwrap_or(PanelError::Internal(error))),
+        };
+        let account = data
+            .users
+            .iter()
+            .find(|user| user.id == target_id)
+            .ok_or_else(|| PanelError::NotFound("That account no longer exists.".to_string()))?;
+        Ok(Self::account_summary(&data, account))
+    }
+
+    /// Renames another account under the same rules as the desktop app.
+    pub fn rename_account(
+        &self,
+        actor_id: &str,
+        target_id: &str,
+        username: &str,
+    ) -> Result<AccountSummary, PanelError> {
+        let mut failure: Option<PanelError> = None;
+        let updated = self.store.update(&mut |data| {
+            let (mut accounts, actor) = match Self::active_account(data, actor_id) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    failure = Some(error);
+                    return Err("sign in to continue".to_string());
+                }
+            };
+            let target = match accounts.find(target_id).cloned() {
+                Some(target) => target,
+                None => {
+                    failure = Some(PanelError::NotFound(
+                        "That account no longer exists.".to_string(),
+                    ));
+                    return Err("account not found".to_string());
+                }
+            };
+            let renamed = match accounts.rename_user(actor_id, target_id, username) {
+                Ok(renamed) => renamed,
+                Err(error) => {
+                    failure = Some(PanelError::BadRequest(error));
+                    return Err("invalid user name".to_string());
+                }
+            };
+            if renamed != target.username {
+                data.audit.push(AuditEntry::new(
+                    actor.username,
+                    actor.id,
+                    audit::action::USER_RENAME,
+                    renamed.clone(),
+                    format!("{} -> {renamed}", target.username),
+                ));
+            }
+            data.users = accounts.users;
+            Ok(())
+        });
+        let data = match updated {
+            Ok(data) => data,
+            Err(error) => return Err(failure.unwrap_or(PanelError::Internal(error))),
+        };
+        let account = data
+            .users
+            .iter()
+            .find(|user| user.id == target_id)
+            .ok_or_else(|| PanelError::NotFound("That account no longer exists.".to_string()))?;
+        Ok(Self::account_summary(&data, account))
+    }
+
+    /// Sets a new password for another account. The actor must be allowed to
+    /// manage that account; owners and admins follow [`users::can_manage_user`].
+    pub fn reset_account_password(
+        &self,
+        actor_id: &str,
+        target_id: &str,
+        password: &str,
+    ) -> Result<AccountSummary, PanelError> {
+        let mut failure: Option<PanelError> = None;
+        let updated = self.store.update(&mut |data| {
+            let (mut accounts, actor) = match Self::active_account(data, actor_id) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    failure = Some(error);
+                    return Err("sign in to continue".to_string());
+                }
+            };
+            let target = match accounts.find(target_id).cloned() {
+                Some(target) => target,
+                None => {
+                    failure = Some(PanelError::NotFound(
+                        "That account no longer exists.".to_string(),
+                    ));
+                    return Err("account not found".to_string());
+                }
+            };
+            if !users::can_manage_user(&actor, &target) {
+                failure = Some(PanelError::Forbidden(
+                    "You cannot change that account's password.".to_string(),
+                ));
+                return Err("forbidden".to_string());
+            }
+            if let Err(error) = accounts.set_password(target_id, password) {
+                failure = Some(PanelError::BadRequest(error));
+                return Err("invalid password".to_string());
+            }
+            data.users = accounts.users;
+            data.audit.push(AuditEntry::new(
+                actor.username,
+                actor.id,
+                audit::action::PASSWORD_SET,
+                target.username,
+                "Password reset from the web panel",
+            ));
+            Ok(())
+        });
+        let data = match updated {
+            Ok(data) => data,
+            Err(error) => return Err(failure.unwrap_or(PanelError::Internal(error))),
+        };
+        let account = data
+            .users
+            .iter()
+            .find(|user| user.id == target_id)
+            .ok_or_else(|| PanelError::NotFound("That account no longer exists.".to_string()))?;
+        Ok(Self::account_summary(&data, account))
+    }
+
+    /// Deletes another account and removes its shares, web sessions, sign-in
+    /// links, API keys and pending two-factor setup.
+    pub fn delete_account(&self, actor_id: &str, target_id: &str) -> Result<(), PanelError> {
+        let mut failure: Option<PanelError> = None;
+        let updated = self.store.update(&mut |data| {
+            let (mut accounts, actor) = match Self::active_account(data, actor_id) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    failure = Some(error);
+                    return Err("sign in to continue".to_string());
+                }
+            };
+            let removed = match accounts.remove_user(actor_id, target_id) {
+                Ok(removed) => removed,
+                Err(error) => {
+                    failure = Some(PanelError::BadRequest(error));
+                    return Err("invalid account removal".to_string());
+                }
+            };
+            let server_ids: Vec<String> = data
+                .config
+                .servers
+                .iter()
+                .map(|server| server.id.clone())
+                .collect();
+            users::prune_shares(&mut data.config.shares, &accounts, &server_ids);
+            data.users = accounts.users;
+            data.web_sessions
+                .retain(|session| session.user_id != target_id);
+            data.auto_login_tokens
+                .retain(|token| token.user_id != target_id);
+            data.api_keys.retain(|key| key.user_id != target_id);
+            data.totp_pending
+                .retain(|pending| pending.user_id != target_id);
+            if data.session.as_deref() == Some(target_id) {
+                data.session = None;
+            }
+            if data.cli_session.as_deref() == Some(target_id) {
+                data.cli_session = None;
+            }
+            data.audit.push(AuditEntry::new(
+                actor.username,
+                actor.id,
+                audit::action::USER_DELETE,
+                removed.username,
+                format!("Role: {}", removed.role.label()),
+            ));
+            Ok(())
+        });
+        match updated {
+            Ok(_) => Ok(()),
+            Err(error) => Err(failure.unwrap_or(PanelError::Internal(error))),
+        }
+    }
+
     fn user(&self, data: &PanelData, user_id: &str) -> Result<UserAccount, PanelError> {
         data.users
             .iter()
@@ -704,6 +1032,292 @@ impl PanelService {
             .find(|user| user.id == target_id)
             .ok_or_else(|| PanelError::NotFound("That account no longer exists.".to_string()))?;
         Ok(Self::account_summary(&data, target))
+    }
+
+    fn sharing_view(data: &PanelData, server_id: &str) -> Result<SharingView, PanelError> {
+        let server = data
+            .config
+            .find(server_id)
+            .ok_or_else(|| PanelError::NotFound("That server no longer exists.".to_string()))?;
+        let owner_name = data
+            .users
+            .iter()
+            .find(|user| user.id == server.owner)
+            .map(|user| user.username.clone())
+            .unwrap_or_else(|| "Unassigned".to_string());
+        let shares = data
+            .config
+            .shares
+            .iter()
+            .filter(|share| share.server_id == server_id)
+            .map(|share| ShareSummary {
+                user_id: share.user_id.clone(),
+                username: data
+                    .users
+                    .iter()
+                    .find(|user| user.id == share.user_id)
+                    .map(|user| user.username.clone())
+                    .unwrap_or_else(|| "Deleted user".to_string()),
+                access: share.access,
+                access_label: share.access.label().to_string(),
+            })
+            .collect();
+        let users = data
+            .users
+            .iter()
+            .filter(|user| user.is_enabled() && user.role != Role::Owner && user.id != server.owner)
+            .map(|user| ShareCandidate {
+                id: user.id.clone(),
+                username: user.username.clone(),
+                role: user.role.label().to_string(),
+            })
+            .collect();
+        Ok(SharingView {
+            server_id: server.id.clone(),
+            owner_id: server.owner.clone(),
+            owner_name,
+            shares,
+            users,
+        })
+    }
+
+    /// Returns the owner and share list of one server. Only the server owner
+    /// or an Owner-role account may see and change sharing.
+    pub fn server_sharing(
+        &self,
+        actor_id: &str,
+        server_id: &str,
+    ) -> Result<SharingView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        self.user(&data, actor_id)?;
+        if !data.server_access(actor_id, server_id).can_manage() {
+            return Err(PanelError::Forbidden(
+                "Only the server owner or an owner-role account can change sharing on this server."
+                    .to_string(),
+            ));
+        }
+        Self::sharing_view(&data, server_id)
+    }
+
+    /// Gives one account view or control access to a server. The same rules as
+    /// the desktop app apply: the actor manages the server, the target exists,
+    /// is not the actor, not the server owner and has no Owner role.
+    pub fn set_server_share(
+        &self,
+        actor_id: &str,
+        server_id: &str,
+        target_id: &str,
+        access: ShareLevel,
+    ) -> Result<SharingView, PanelError> {
+        let mut failure: Option<PanelError> = None;
+        let updated = self.store.update(&mut |data| {
+            let actor = match Self::active_account(data, actor_id) {
+                Ok((_, actor)) => actor,
+                Err(error) => {
+                    failure = Some(error);
+                    return Err("sign in to continue".to_string());
+                }
+            };
+            let server = match data.config.find(server_id).cloned() {
+                Some(server) => server,
+                None => {
+                    failure = Some(PanelError::NotFound(
+                        "That server no longer exists.".to_string(),
+                    ));
+                    return Err("server not found".to_string());
+                }
+            };
+            if !data.server_access(actor_id, server_id).can_manage() {
+                failure = Some(PanelError::Forbidden(
+                    "Only the server owner or an owner-role account can share this server."
+                        .to_string(),
+                ));
+                return Err("forbidden".to_string());
+            }
+            let target = match data.users.iter().find(|user| user.id == target_id) {
+                Some(target) => target.clone(),
+                None => {
+                    failure = Some(PanelError::NotFound(
+                        "That account no longer exists.".to_string(),
+                    ));
+                    return Err("account not found".to_string());
+                }
+            };
+            if target.id == actor.id {
+                failure = Some(PanelError::BadRequest(
+                    "You already have access to this server.".to_string(),
+                ));
+                return Err("self share".to_string());
+            }
+            if target.id == server.owner {
+                failure = Some(PanelError::BadRequest(
+                    "That account already owns this server.".to_string(),
+                ));
+                return Err("owner share".to_string());
+            }
+            if target.role == Role::Owner {
+                failure = Some(PanelError::BadRequest(
+                    "Accounts with the Owner role already have access to every server.".to_string(),
+                ));
+                return Err("role share".to_string());
+            }
+            if users::share_for(&data.config.shares, server_id, target_id)
+                .is_some_and(|share| share.access == access)
+            {
+                return Ok(());
+            }
+            let previous = users::set_share(&mut data.config.shares, server_id, target_id, access);
+            let detail = match previous {
+                Some(old) => format!("{}: {} -> {}", target.username, old.label(), access.label()),
+                None => format!("Shared with {}: {}", target.username, access.label()),
+            };
+            data.audit.push(AuditEntry::new(
+                actor.username,
+                actor.id,
+                audit::action::SHARE_CHANGE,
+                server.name,
+                detail,
+            ));
+            Ok(())
+        });
+        let data = match updated {
+            Ok(data) => data,
+            Err(error) => return Err(failure.unwrap_or(PanelError::Internal(error))),
+        };
+        Self::sharing_view(&data, server_id)
+    }
+
+    /// Removes one account's share from a server.
+    pub fn remove_server_share(
+        &self,
+        actor_id: &str,
+        server_id: &str,
+        target_id: &str,
+    ) -> Result<SharingView, PanelError> {
+        let mut failure: Option<PanelError> = None;
+        let updated = self.store.update(&mut |data| {
+            let actor = match Self::active_account(data, actor_id) {
+                Ok((_, actor)) => actor,
+                Err(error) => {
+                    failure = Some(error);
+                    return Err("sign in to continue".to_string());
+                }
+            };
+            let server = match data.config.find(server_id).cloned() {
+                Some(server) => server,
+                None => {
+                    failure = Some(PanelError::NotFound(
+                        "That server no longer exists.".to_string(),
+                    ));
+                    return Err("server not found".to_string());
+                }
+            };
+            if !data.server_access(actor_id, server_id).can_manage() {
+                failure = Some(PanelError::Forbidden(
+                    "Only the server owner or an owner-role account can change sharing on this server."
+                        .to_string(),
+                ));
+                return Err("forbidden".to_string());
+            }
+            let username = data
+                .users
+                .iter()
+                .find(|user| user.id == target_id)
+                .map(|user| user.username.clone())
+                .unwrap_or_else(|| "user".to_string());
+            if !users::remove_share(&mut data.config.shares, server_id, target_id) {
+                failure = Some(PanelError::NotFound(
+                    "That account has no share on this server.".to_string(),
+                ));
+                return Err("share not found".to_string());
+            }
+            data.audit.push(AuditEntry::new(
+                actor.username,
+                actor.id,
+                audit::action::SHARE_CHANGE,
+                server.name,
+                format!("Removed share for {username}"),
+            ));
+            Ok(())
+        });
+        let data = match updated {
+            Ok(data) => data,
+            Err(error) => return Err(failure.unwrap_or(PanelError::Internal(error))),
+        };
+        Self::sharing_view(&data, server_id)
+    }
+
+    /// Moves a server to another local account. Only an Owner-role account may
+    /// do this; the new owner's old share is dropped and both names are audited.
+    pub fn transfer_server_ownership(
+        &self,
+        actor_id: &str,
+        server_id: &str,
+        target_id: &str,
+    ) -> Result<SharingView, PanelError> {
+        let mut failure: Option<PanelError> = None;
+        let updated = self.store.update(&mut |data| {
+            let actor = match Self::active_account(data, actor_id) {
+                Ok((_, actor)) => actor,
+                Err(error) => {
+                    failure = Some(error);
+                    return Err("sign in to continue".to_string());
+                }
+            };
+            if actor.role != Role::Owner {
+                failure = Some(PanelError::Forbidden(
+                    "Only an owner-role account can transfer server ownership.".to_string(),
+                ));
+                return Err("forbidden".to_string());
+            }
+            let server = match data.config.find(server_id).cloned() {
+                Some(server) => server,
+                None => {
+                    failure = Some(PanelError::NotFound(
+                        "That server no longer exists.".to_string(),
+                    ));
+                    return Err("server not found".to_string());
+                }
+            };
+            let target = match data.users.iter().find(|user| user.id == target_id) {
+                Some(target) if target.is_enabled() => target.clone(),
+                _ => {
+                    failure = Some(PanelError::NotFound(
+                        "That account no longer exists.".to_string(),
+                    ));
+                    return Err("account not found".to_string());
+                }
+            };
+            if target.id == server.owner {
+                failure = Some(PanelError::BadRequest(
+                    "That account already owns this server.".to_string(),
+                ));
+                return Err("same owner".to_string());
+            }
+            let previous_owner = data
+                .users
+                .iter()
+                .find(|user| user.id == server.owner)
+                .map(|user| user.username.clone())
+                .unwrap_or_else(|| "Unassigned".to_string());
+            if let Some(config) = data.config.find_mut(server_id) {
+                config.owner = target.id.clone();
+            }
+            users::remove_share(&mut data.config.shares, server_id, &target.id);
+            data.audit.push(AuditEntry::new(
+                actor.username,
+                actor.id,
+                audit::action::OWNER_TRANSFER,
+                server.name,
+                format!("{} -> {}", previous_owner, target.username),
+            ));
+            Ok(())
+        });
+        let data = match updated {
+            Ok(data) => data,
+            Err(error) => return Err(failure.unwrap_or(PanelError::Internal(error))),
+        };
+        Self::sharing_view(&data, server_id)
     }
 
     fn verify_current_password(user: &UserAccount, password: &str) -> Result<(), PanelError> {

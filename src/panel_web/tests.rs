@@ -469,7 +469,11 @@ fn login_post(username: &str, password: &str) -> HttpRequest {
 }
 
 fn login_at(web: &PanelWeb, username: &str, now: i64) -> Session {
-    let response = web.handle_at(&login_post(username, "secret-pass"), now);
+    login_with_password(web, username, "secret-pass", now)
+}
+
+fn login_with_password(web: &PanelWeb, username: &str, password: &str, now: i64) -> Session {
+    let response = web.handle_at(&login_post(username, password), now);
     assert_eq!(response.status, 200, "{}", response.body_text());
     let body = response.json_value().unwrap();
     let csrf = body["csrf_token"].as_str().unwrap().to_string();
@@ -2818,4 +2822,223 @@ fn deleting_a_server_with_files_removes_only_its_local_folder() {
     assert!(!fx.server_dir.exists());
     assert!(fx.store.snapshot().config.find("s1").is_none());
     assert!(fx.root.path().join("secret.txt").is_file());
+}
+
+#[test]
+fn account_management_sharing_and_ownership_follow_desktop_rules() {
+    let fx = fixture("accounts-sharing");
+    let owner = login_at(&fx.web, "owner", 3_000);
+    let html = fx.web.handle(&HttpRequest::new("GET", "/")).body_text();
+    for marker in [
+        "id=\"account-create-form\"",
+        "id=\"sharing-section\"",
+        "id=\"sharing-owner-form\"",
+    ] {
+        assert!(html.contains(marker), "missing {marker}");
+    }
+    let created = fx.web.handle_at(
+        &post(
+            "/api/accounts",
+            &owner,
+            json!({ "username": "helper", "role": "User", "password": "helper-pass-1" }),
+        ),
+        3_001,
+    );
+    assert_eq!(created.status, 201, "{}", created.body_text());
+    let helper_id = created.json_value().unwrap()["account"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bad_role = fx.web.handle_at(
+        &post(
+            "/api/accounts",
+            &owner,
+            json!({ "username": "nobody", "role": "Root", "password": "nobody-pass-1" }),
+        ),
+        3_002,
+    );
+    assert_eq!(bad_role.status, 400);
+    assert!(bad_role.body_text().contains("Choose Owner, Admin or User"));
+    let weak = fx.web.handle_at(
+        &post(
+            "/api/accounts",
+            &owner,
+            json!({ "username": "weak", "role": "User", "password": "short" }),
+        ),
+        3_003,
+    );
+    assert_eq!(weak.status, 400);
+
+    let boss = fx.web.handle_at(
+        &post(
+            "/api/accounts",
+            &owner,
+            json!({ "username": "boss", "role": "Admin", "password": "boss-pass-123" }),
+        ),
+        3_004,
+    );
+    assert_eq!(boss.status, 201, "{}", boss.body_text());
+    let boss_session = login_with_password(&fx.web, "boss", "boss-pass-123", 3_005);
+    let boss_owner = fx.web.handle_at(
+        &post(
+            "/api/accounts",
+            &boss_session,
+            json!({ "username": "second-owner", "role": "Owner", "password": "second-owner-pass" }),
+        ),
+        3_006,
+    );
+    assert_eq!(boss_owner.status, 403);
+    let boss_role = fx.web.handle_at(
+        &post(
+            "/api/accounts/role",
+            &boss_session,
+            json!({ "id": helper_id, "role": "Admin" }),
+        ),
+        3_007,
+    );
+    assert_eq!(boss_role.status, 400);
+    assert!(boss_role.body_text().contains("Only an owner"));
+    let renamed = fx.web.handle_at(
+        &post(
+            "/api/accounts/rename",
+            &boss_session,
+            json!({ "id": helper_id, "username": "helper-two" }),
+        ),
+        3_008,
+    );
+    assert_eq!(renamed.status, 200, "{}", renamed.body_text());
+    assert_eq!(
+        renamed.json_value().unwrap()["account"]["username"],
+        "helper-two"
+    );
+    let reset = fx.web.handle_at(
+        &post(
+            "/api/accounts/password",
+            &boss_session,
+            json!({ "id": helper_id, "password": "reset-pass-99" }),
+        ),
+        3_009,
+    );
+    assert_eq!(reset.status, 200, "{}", reset.body_text());
+    let promoted = fx.web.handle_at(
+        &post(
+            "/api/accounts/role",
+            &owner,
+            json!({ "id": helper_id, "role": "Admin" }),
+        ),
+        3_010,
+    );
+    assert_eq!(promoted.status, 200, "{}", promoted.body_text());
+    let helper = login_with_password(&fx.web, "helper-two", "reset-pass-99", 3_011);
+    assert_eq!(helper_own_role(&fx.web, &helper), "Admin");
+
+    let no_manage = fx
+        .web
+        .handle_at(&get("/api/servers/s1/sharing", &helper), 3_012);
+    assert_eq!(no_manage.status, 403);
+    let shared = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/sharing",
+            &owner,
+            json!({ "user_id": "u-outsider", "access": "control" }),
+        ),
+        3_013,
+    );
+    assert_eq!(shared.status, 200, "{}", shared.body_text());
+    let shared_body = shared.json_value().unwrap();
+    assert_eq!(shared_body["owner_name"], "owner");
+    let shares = shared_body["shares"].as_array().unwrap();
+    assert!(shares
+        .iter()
+        .any(|share| share["user_id"] == "u-outsider" && share["access"] == "control"));
+    let bad_access = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/sharing",
+            &owner,
+            json!({ "user_id": "u-outsider", "access": "root" }),
+        ),
+        3_014,
+    );
+    assert_eq!(bad_access.status, 400);
+    let self_share = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/sharing",
+            &owner,
+            json!({ "user_id": "u-owner", "access": "view" }),
+        ),
+        3_015,
+    );
+    assert_eq!(self_share.status, 400);
+    let removed = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/sharing/remove",
+            &owner,
+            json!({ "user_id": "u-viewer" }),
+        ),
+        3_016,
+    );
+    assert_eq!(removed.status, 200, "{}", removed.body_text());
+    assert!(!removed.json_value().unwrap()["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|share| share["user_id"] == "u-viewer"));
+    let helper_transfer = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/owner",
+            &helper,
+            json!({ "user_id": "u-outsider" }),
+        ),
+        3_017,
+    );
+    assert_eq!(helper_transfer.status, 403);
+    let transferred = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/owner",
+            &owner,
+            json!({ "user_id": "u-outsider" }),
+        ),
+        3_018,
+    );
+    assert_eq!(transferred.status, 200, "{}", transferred.body_text());
+    let transferred_body = transferred.json_value().unwrap();
+    assert_eq!(transferred_body["owner_id"], "u-outsider");
+    assert_eq!(transferred_body["owner_name"], "outsider");
+    assert!(!transferred_body["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|share| share["user_id"] == "u-outsider"));
+
+    let deleted = fx.web.handle_at(
+        &post("/api/accounts/delete", &owner, json!({ "id": helper_id })),
+        3_019,
+    );
+    assert_eq!(deleted.status, 200, "{}", deleted.body_text());
+    let old_session = fx.web.handle_at(&get("/api/account", &helper), 3_020);
+    assert_eq!(old_session.status, 401);
+    let actions = audit_actions(&fx.web);
+    for expected in [
+        crate::audit::action::USER_CREATE,
+        crate::audit::action::USER_RENAME,
+        crate::audit::action::PASSWORD_SET,
+        crate::audit::action::ROLE_CHANGE,
+        crate::audit::action::SHARE_CHANGE,
+        crate::audit::action::OWNER_TRANSFER,
+        crate::audit::action::USER_DELETE,
+    ] {
+        assert!(
+            actions.contains(&expected.to_string()),
+            "missing audit {expected}"
+        );
+    }
+}
+
+fn helper_own_role(web: &PanelWeb, session: &Session) -> String {
+    let response = web.handle_at(&get("/api/account", session), 3_500);
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    response.json_value().unwrap()["account"]["role"]
+        .as_str()
+        .unwrap()
+        .to_string()
 }

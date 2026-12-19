@@ -376,8 +376,17 @@ body.modal-open { overflow: hidden; }
 .account-form { display: flex; flex-direction: column; gap: 6px; padding: 12px; background: var(--card); border: 1px solid var(--line); border-radius: 4px; min-width: 0; }
 .account-form h3 { margin: 0; color: var(--strong); font-size: 13.5px; }
 .account-form label { margin-top: 4px; color: var(--label); font-size: 11.5px; }
-.account-form input { width: 100%; padding: 7px 9px; background: var(--input); color: var(--text); border: 1px solid var(--line); border-radius: 4px; font: inherit; }
-.account-form input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.account-form input, .account-form select { width: 100%; padding: 7px 9px; background: var(--input); color: var(--text); border: 1px solid var(--line); border-radius: 4px; font: inherit; }
+.account-form input:focus, .account-form select:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.account-create { margin-bottom: 12px; }
+.account-create-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; align-items: end; }
+.account-create-grid > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.account-create-submit .btn { width: 100%; justify-content: center; }
+.row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.row-actions select { padding: 4px 6px; background: var(--input); color: var(--text); border: 1px solid var(--line); border-radius: 4px; font: inherit; font-size: 12px; }
+.sharing-form { margin-top: 10px; }
+.sharing-form select { min-width: 0; max-width: 220px; }
+.panel-section .sharing-form { padding: 0; background: none; border: 0; }
 .account-form .btn { align-self: flex-start; margin-top: 4px; }
 .account-form .error, .account-form .notice { margin-top: 2px; }
 .key-list { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
@@ -590,9 +599,14 @@ body.modal-open { overflow: hidden; }
     border-bottom: 1px solid var(--line);
   }
   .account-grid { grid-template-columns: 1fr; }
+  .account-create-grid { grid-template-columns: 1fr; }
   .account-head { flex-direction: column; align-items: stretch; gap: 8px; }
   .account-form .btn { width: 100%; min-height: 44px; }
-  .account-form input { min-height: 44px; font-size: 16px; }
+  .account-form input, .account-form select { min-height: 44px; font-size: 16px; }
+  .sharing-form { align-items: stretch; }
+  .sharing-form select { max-width: none; width: 100%; min-height: 44px; font-size: 16px; }
+  .row-actions select { min-height: 36px; font-size: 14px; }
+  .row-actions .btn { flex: 1 1 auto; min-height: 36px; }
   .mobile-nav-button {
     min-height: 44px;
     padding: 8px 4px;
