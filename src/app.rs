@@ -862,9 +862,92 @@ pub struct UsersUi {
     pub lock_error: Option<String>,
     pub audit_entries: Vec<AuditEntry>,
     pub audit_loaded: bool,
+    /// Bumped whenever the loaded entries change, so the audit view cache can
+    /// be reused across frames.
+    pub audit_revision: u64,
     pub audit_user: String,
     pub audit_action: String,
     pub audit_range: audit::TimeRange,
+    pub audit_cache: AuditViewCache,
+}
+
+/// One audit row with its display strings built once instead of once per frame.
+#[derive(Clone)]
+pub struct AuditRowView {
+    pub entry: AuditEntry,
+    pub time_label: String,
+    pub action_label: String,
+}
+
+/// Derived audit dialog data: the filter choices and the filtered, formatted
+/// rows. It is rebuilt only when the entries, a filter, the minute bucket or
+/// the log revision changes.
+#[derive(Default)]
+pub struct AuditViewCache {
+    pub revision: u64,
+    pub minute: i64,
+    pub filter_user: String,
+    pub filter_action: String,
+    pub range: audit::TimeRange,
+    pub users: Vec<String>,
+    pub actions: Vec<String>,
+    pub rows: Vec<AuditRowView>,
+    /// Counts cache builds; used by the cache test.
+    pub builds: u64,
+}
+
+impl AuditViewCache {
+    pub fn refresh(
+        &mut self,
+        entries: &[AuditEntry],
+        revision: u64,
+        filter_user: &str,
+        filter_action: &str,
+        range: audit::TimeRange,
+        now: i64,
+    ) {
+        let minute = now.div_euclid(60);
+        if self.builds > 0
+            && self.revision == revision
+            && self.minute == minute
+            && self.filter_user == filter_user
+            && self.filter_action == filter_action
+            && self.range == range
+        {
+            return;
+        }
+        self.revision = revision;
+        self.minute = minute;
+        self.filter_user = filter_user.to_string();
+        self.filter_action = filter_action.to_string();
+        self.range = range;
+        self.users = entries
+            .iter()
+            .map(|entry| entry.actor.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.actions = entries
+            .iter()
+            .map(|entry| entry.action.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.actions.sort_by(|left, right| {
+            audit::action_label(left)
+                .cmp(audit::action_label(right))
+                .then_with(|| left.cmp(right))
+        });
+        self.rows = audit::filter_entries(entries, filter_user, filter_action, range, now)
+            .into_iter()
+            .map(|entry| AuditRowView {
+                time_label: entry.time_label(),
+                action_label: audit::action_label(&entry.action).to_string(),
+                entry,
+            })
+            .collect();
+        self.builds = self.builds.saturating_add(1);
+    }
 }
 
 /// Session state for the updater. Persisted user intent (skip/last success)
@@ -2292,6 +2375,7 @@ impl App {
         self.users_ui.audit_entries.insert(0, entry);
         self.users_ui.audit_entries.truncate(audit::VIEW_LIMIT);
         self.users_ui.audit_loaded = true;
+        self.users_ui.audit_revision = self.users_ui.audit_revision.wrapping_add(1);
     }
 
     pub fn refresh_audit(&mut self) {
@@ -2300,6 +2384,7 @@ impl App {
                 audit::recent_in(&crate::model::data_dir(), audit::VIEW_LIMIT);
         }
         self.users_ui.audit_loaded = true;
+        self.users_ui.audit_revision = self.users_ui.audit_revision.wrapping_add(1);
     }
 
     pub fn open_users(&mut self) {
@@ -15296,6 +15381,75 @@ mod world_import_job_tests {
         assert_eq!(props.get("generator-settings"), Some(""));
         assert_eq!(props.get("level-seed"), Some(""));
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod audit_cache_tests {
+    use super::*;
+
+    fn entry(actor: &str, action: &str, at: i64) -> AuditEntry {
+        AuditEntry {
+            at,
+            actor: actor.to_string(),
+            actor_id: "id".to_string(),
+            action: action.to_string(),
+            target: "server".to_string(),
+            detail: "detail".to_string(),
+        }
+    }
+
+    #[test]
+    fn audit_view_cache_reuses_rows_until_inputs_change() {
+        let entries = vec![
+            entry("bob", audit::action::SERVER_START, 1_700_000_090),
+            entry("alice", audit::action::FILE_EDIT, 1_700_000_080),
+            entry("alice", audit::action::USER_CREATE, 1_700_000_070),
+        ];
+        let mut cache = AuditViewCache::default();
+        cache.refresh(&entries, 1, "", "", audit::TimeRange::All, 1_700_000_100);
+        assert_eq!(cache.builds, 1);
+        assert_eq!(cache.rows.len(), 3);
+        assert_eq!(cache.users, vec!["alice", "bob"]);
+        let time = cache.rows[0].time_label.clone();
+
+        cache.refresh(&entries, 1, "", "", audit::TimeRange::All, 1_700_000_101);
+        assert_eq!(
+            cache.builds, 1,
+            "same inputs in the same minute reuse the cache"
+        );
+        assert_eq!(cache.rows[0].time_label, time);
+
+        cache.refresh(
+            &entries,
+            1,
+            "alice",
+            "",
+            audit::TimeRange::All,
+            1_700_000_101,
+        );
+        assert_eq!(cache.builds, 2, "a filter change rebuilds the rows");
+        assert_eq!(cache.rows.len(), 2);
+
+        cache.refresh(
+            &entries,
+            2,
+            "alice",
+            "",
+            audit::TimeRange::All,
+            1_700_000_101,
+        );
+        assert_eq!(cache.builds, 3, "new log entries rebuild the rows");
+
+        cache.refresh(
+            &entries,
+            2,
+            "alice",
+            "",
+            audit::TimeRange::All,
+            1_700_000_161,
+        );
+        assert_eq!(cache.builds, 4, "a new minute rebuilds time-filtered rows");
     }
 }
 

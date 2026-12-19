@@ -125,7 +125,9 @@ impl App {
             ui.ctx().request_repaint_after(Duration::from_millis(80));
         }
 
-        let world = Properties::load(&cfg.dir).level_name();
+        // Use the already cached properties instead of parsing the file on
+        // every frame. The cache re-reads only when the file stamp changes.
+        let world = self.cached_properties(&cfg).level_name();
         let status = self.live_status_of(id);
         let busy = self.job_in_flight(id);
         let can_control = self.can_control_server(id);
@@ -834,10 +836,13 @@ fn middle(
             .auto_shrink([false, false])
             .max_height(scroll_height),
         |ui| {
-            let hits = browse.results.clone();
+            // Move the result list out for the loop instead of cloning every
+            // hit and its strings each frame. It is restored right after.
+            let hits = std::mem::take(&mut browse.results);
             for hit in &hits {
                 browse_row(ui, browse, icons, hit, server_version, root, world, actions);
             }
+            browse.results = hits;
         },
     );
     output.state.offset.y + output.inner_rect.height() >= output.content_size.y - 16.0

@@ -334,31 +334,24 @@ impl App {
         if !self.users_ui.audit_loaded {
             self.refresh_audit();
         }
-        let entries = self.users_ui.audit_entries.clone();
         let now = audit::unix_now();
         let mut filter_user = self.users_ui.audit_user.clone();
         let mut filter_action = self.users_ui.audit_action.clone();
         let mut filter_range = self.users_ui.audit_range;
         let mut filter_changed = false;
-        let users: Vec<String> = entries
-            .iter()
-            .map(|entry| entry.actor.clone())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let mut actions: Vec<String> = entries
-            .iter()
-            .map(|entry| entry.action.clone())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        actions.sort_by(|left, right| {
-            audit::action_label(left)
-                .cmp(audit::action_label(right))
-                .then_with(|| left.cmp(right))
-        });
-        let filtered =
-            audit::filter_entries(&entries, &filter_user, &filter_action, filter_range, now);
+        let entries_count = self.users_ui.audit_entries.len();
+        self.users_ui.audit_cache.refresh(
+            &self.users_ui.audit_entries,
+            self.users_ui.audit_revision,
+            &filter_user,
+            &filter_action,
+            filter_range,
+            now,
+        );
+        let cache = &self.users_ui.audit_cache;
+        let users = &cache.users;
+        let actions = &cache.actions;
+        let filtered = &cache.rows;
         let filtering = !filter_user.is_empty()
             || !filter_action.is_empty()
             || filter_range != audit::TimeRange::All;
@@ -380,9 +373,9 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Who did what").size(14.0).strong());
                     let count = if filtering {
-                        format!("{} of {} entries", filtered.len(), entries.len())
+                        format!("{} of {} entries", filtered.len(), entries_count)
                     } else {
-                        format!("{} entries", entries.len())
+                        format!("{} entries", entries_count)
                     };
                     theme::chip(ui, &count, theme::muted());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -427,7 +420,7 @@ impl App {
                             .width(130.0),
                         |ui| {
                             ui.selectable_value(&mut chosen_user, String::new(), "All users");
-                            for user in &users {
+                            for user in users {
                                 ui.selectable_value(&mut chosen_user, user.clone(), user);
                             }
                         },
@@ -459,7 +452,7 @@ impl App {
                                 String::new(),
                                 "All actions",
                             );
-                            for action in &actions {
+                            for action in actions {
                                 ui.selectable_value(
                                     &mut chosen_action,
                                     action.clone(),
@@ -553,7 +546,7 @@ impl App {
                             .max_height(460.0)
                             .auto_shrink([false, true]),
                         |ui| {
-                            if entries.is_empty() {
+                            if entries_count == 0 {
                                 ui.label(
                                     RichText::new("No actions logged yet.")
                                         .size(12.0)
@@ -566,7 +559,8 @@ impl App {
                                         .color(theme::muted()),
                                 );
                             }
-                            for entry in &filtered {
+                            for row in filtered {
+                                let entry = &row.entry;
                                 let color = if entry.action == audit::action::SERVER_STOP
                                     || entry.action == audit::action::SERVER_KILL
                                     || entry.action == audit::action::USER_DELETE
@@ -580,10 +574,10 @@ impl App {
                                     audit_cell(
                                         ui,
                                         widths[0],
-                                        &entry.time_label(),
+                                        &row.time_label,
                                         false,
                                         theme::muted(),
-                                        &entry.time_label(),
+                                        &row.time_label,
                                     );
                                     audit_cell(
                                         ui,
@@ -596,7 +590,7 @@ impl App {
                                     audit_cell(
                                         ui,
                                         widths[2],
-                                        audit::action_label(&entry.action),
+                                        &row.action_label,
                                         false,
                                         color,
                                         &entry.action,

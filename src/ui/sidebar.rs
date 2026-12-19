@@ -17,18 +17,17 @@ impl App {
             self.resources.watch(None, None);
         }
 
-        let visible_servers: Vec<crate::model::ServerConfig> = self
+        let visible_count = self
             .cfg
             .servers
             .iter()
             .filter(|server| self.can_view_server(&server.id))
-            .cloned()
-            .collect();
+            .count();
         let mut go_list = false;
         let all = nav_row(ui, "All servers", show_list, |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
-                    RichText::new(visible_servers.len().to_string())
+                    RichText::new(visible_count.to_string())
                         .size(10.5)
                         .color(theme::muted()),
                 );
@@ -51,7 +50,7 @@ impl App {
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
-                    RichText::new(visible_servers.len().to_string())
+                    RichText::new(visible_count.to_string())
                         .size(9.5)
                         .color(theme::muted()),
                 );
@@ -59,8 +58,11 @@ impl App {
         });
         ui.add_space(2.0);
 
-        let rows: Vec<(String, String, Status, String, Option<u32>)> = visible_servers
+        let rows: Vec<(String, String, Status, String, Option<u32>)> = self
+            .cfg
+            .servers
             .iter()
+            .filter(|server| self.can_view_server(&server.id))
             .map(|server| {
                 let status = self.status_of(&server.id);
                 let players = self.runtimes.get(&server.id).and_then(|runtime| {
