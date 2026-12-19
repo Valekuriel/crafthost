@@ -24816,6 +24816,7 @@ fn settings_screens_explain_options_with_short_help_lines() {
     }
 }
 
+#[cfg(windows)]
 fn open_defender_from_settings(harness: &mut Harness<'_, App>) {
     scroll(harness, egui::pos2(640.0, 480.0), -3000.0);
     harness.run_steps(2);
@@ -24823,6 +24824,7 @@ fn open_defender_from_settings(harness: &mut Harness<'_, App>) {
     harness.run_steps(2);
 }
 
+#[cfg(windows)]
 fn open_defender_from_hub(harness: &mut Harness<'_, App>) {
     harness.get_by_label("Hub").click();
     harness.run_steps(2);
@@ -24830,6 +24832,7 @@ fn open_defender_from_hub(harness: &mut Harness<'_, App>) {
     harness.run_steps(2);
 }
 
+#[cfg(windows)]
 #[test]
 fn defender_warning_explains_and_cancel_changes_nothing() {
     let _guard = serial();
@@ -24884,6 +24887,7 @@ fn defender_warning_explains_and_cancel_changes_nothing() {
     assert!(harness.query_by_label("Add exclusion").is_none());
 }
 
+#[cfg(windows)]
 #[test]
 fn defender_add_exclusion_runs_only_after_confirmation_and_confirms_success() {
     let _guard = serial();
@@ -24929,6 +24933,7 @@ fn defender_add_exclusion_runs_only_after_confirmation_and_confirms_success() {
         .any(|toast| toast.text.contains("Get-MpPreference confirmed it")));
 }
 
+#[cfg(windows)]
 #[test]
 fn defender_failure_shows_real_error_and_copyable_fallback_command() {
     let _guard = serial();
@@ -24985,6 +24990,7 @@ fn defender_failure_shows_real_error_and_copyable_fallback_command() {
     assert!(!harness.state().defender_confirm_open);
 }
 
+#[cfg(windows)]
 #[test]
 fn defender_hub_entry_opens_confirmation_without_changing_anything() {
     let _guard = serial();
