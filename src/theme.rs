@@ -414,6 +414,25 @@ pub fn scroll_area<R>(
     output
 }
 
+/// Virtualized scroll area for long uniform rows such as console lines. Only
+/// the rows inside the viewport are added to the layout.
+pub fn scroll_area_rows<R>(
+    ui: &mut egui::Ui,
+    area: egui::ScrollArea,
+    row_height: f32,
+    total_rows: usize,
+    add_contents: impl FnOnce(&mut egui::Ui, std::ops::Range<usize>) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let normal = (**ui.style()).clone();
+    apply_scroll_visuals(ui.style_mut());
+    let output = area.show_rows(ui, row_height, total_rows, |content, row_range| {
+        *content.style_mut() = normal.clone();
+        add_contents(content, row_range)
+    });
+    *ui.style_mut() = normal;
+    output
+}
+
 pub fn combo_box<R>(
     ui: &mut egui::Ui,
     combo: egui::ComboBox,

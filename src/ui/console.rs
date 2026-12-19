@@ -25,7 +25,7 @@ impl App {
             let runtime = self.runtime(&runtime_id);
             (
                 runtime.cache.status,
-                runtime.cache.logs.clone(),
+                std::mem::take(&mut runtime.cache.logs),
                 if runtime.cache.crashed {
                     runtime.cache.exit_note.clone()
                 } else {
@@ -173,30 +173,57 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.set_height(log_height);
                 ui.spacing_mut().item_spacing.y = 1.0;
-                theme::scroll_area(
-                    ui,
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(self.autoscroll),
-                    |ui| {
-                        if logs.is_empty() {
+                if logs.is_empty() {
+                    theme::scroll_area(
+                        ui,
+                        egui::ScrollArea::both()
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(self.autoscroll),
+                        |ui| {
                             ui.label(RichText::new(empty_text).size(12.5).color(theme::muted()));
-                        }
-                        for line in &logs {
-                            let color = line_color(line.kind);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&line.text)
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(color),
-                                )
-                                .wrap(),
-                            );
-                        }
-                    },
-                );
+                        },
+                    );
+                } else {
+                    // Render only the rows inside the viewport. Long lines stay
+                    // on one row and can be scrolled sideways, so a 1,200-line
+                    // console does not lay out every line on each frame.
+                    let label_height = ui.fonts(|fonts| {
+                        fonts
+                            .layout_no_wrap(
+                                "Ag".to_string(),
+                                egui::FontId::monospace(12.0),
+                                theme::text(),
+                            )
+                            .size()
+                            .y
+                    });
+                    theme::scroll_area_rows(
+                        ui,
+                        egui::ScrollArea::both()
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(self.autoscroll),
+                        label_height,
+                        logs.len(),
+                        |ui, row_range| {
+                            for line in &logs[row_range] {
+                                let color = line_color(line.kind);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&line.text)
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(color),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            }
+                        },
+                    );
+                }
             });
+
+        // Put the log cache back before any action uses the runtime again.
+        self.runtime(&runtime_id).cache.logs = logs;
 
         ui.add_space(8.0);
 

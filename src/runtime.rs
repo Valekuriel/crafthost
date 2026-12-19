@@ -800,6 +800,57 @@ fn buffer_line(inner: &mut Inner, line: LogLine) {
     }
 }
 
+/// Brings the visible log cache in line with the shared buffer. The common
+/// case is one or a few new lines at the end, so only those lines are cloned.
+/// A clear, replacement log or a changed sequence falls back to the tail copy.
+fn sync_cached_logs(cache: &mut Vec<LogLine>, shared: &VecDeque<LogLine>) {
+    let Some(old_tail) = cache.last().map(|line| line.seq) else {
+        let skip = shared.len().saturating_sub(VISIBLE_LOGS);
+        *cache = shared.iter().skip(skip).cloned().collect();
+        return;
+    };
+    let Some(new_tail) = shared.back().map(|line| line.seq) else {
+        cache.clear();
+        return;
+    };
+    if new_tail == old_tail {
+        return;
+    }
+    if new_tail > old_tail {
+        let mut suffix: Vec<&LogLine> = Vec::new();
+        let mut found_old_tail = false;
+        for line in shared.iter().rev() {
+            if line.seq == old_tail {
+                found_old_tail = true;
+                break;
+            }
+            if line.seq < old_tail {
+                break;
+            }
+            suffix.push(line);
+        }
+        if found_old_tail {
+            if suffix.len() >= VISIBLE_LOGS {
+                cache.clear();
+                for line in suffix.iter().take(VISIBLE_LOGS).rev() {
+                    cache.push((*line).clone());
+                }
+            } else {
+                for line in suffix.iter().rev() {
+                    cache.push((*line).clone());
+                }
+                if cache.len() > VISIBLE_LOGS {
+                    let excess = cache.len() - VISIBLE_LOGS;
+                    cache.drain(0..excess);
+                }
+            }
+            return;
+        }
+    }
+    let skip = shared.len().saturating_sub(VISIBLE_LOGS);
+    *cache = shared.iter().skip(skip).cloned().collect();
+}
+
 /// Follows a server's own log while the app only has the detached process.
 /// The tail already imported by `reattach` sets the starting offset, so old
 /// lines are never shown twice. A rotated (shorter) file restarts at zero.
@@ -1273,8 +1324,7 @@ impl Runtime {
         self.cache.started_unix_ms = g.started_unix_ms;
         self.cache.stopped_at = g.stopped_at;
         self.cache.external = g.external;
-        let skip = g.logs.len().saturating_sub(VISIBLE_LOGS);
-        self.cache.logs = g.logs.iter().skip(skip).cloned().collect();
+        sync_cached_logs(&mut self.cache.logs, &g.logs);
     }
 
     /// Forces the next Players frame to ask the server again instead of
