@@ -954,12 +954,45 @@ impl PanelWeb {
                     .prune_backups(&user.id, &server_id, body.keep, body.days)?;
                 HttpResponse::json(200, &view)
             }
+            ("GET", Some("backups"), Some("download")) => {
+                let name = query_param(&request.query, "name")?.unwrap_or_default();
+                let offset = match query_param(&request.query, "offset")? {
+                    Some(value) if !value.is_empty() => value.parse::<u64>().map_err(|_| {
+                        PanelError::BadRequest("The download offset is not valid.".to_string())
+                    })?,
+                    _ => 0,
+                };
+                let max = match query_param(&request.query, "max")? {
+                    Some(value) if !value.is_empty() => value.parse::<u32>().map_err(|_| {
+                        PanelError::BadRequest("The download chunk size is not valid.".to_string())
+                    })?,
+                    _ => 0,
+                };
+                let chunk = self
+                    .service
+                    .download_backup(&user.id, &server_id, &name, offset, max)?;
+                HttpResponse::json(200, &chunk)
+            }
+            ("POST", Some("eula"), None) => {
+                let view = self.service.accept_eula(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("delete"), None) => {
+                let body: DeleteServerBody = parse_json_body(request)?;
+                self.service
+                    .delete_server(&user.id, &server_id, body.keep_files)?;
+                HttpResponse::json(200, &json!({ "ok": true }))
+            }
             ("GET", Some("start"), None) => method_not_allowed("POST"),
             ("GET", Some("stop"), None) => method_not_allowed("POST"),
             ("GET", Some("backups"), Some("delete")) => method_not_allowed("POST"),
             ("GET", Some("backups"), Some("create")) => method_not_allowed("POST"),
             ("GET", Some("backups"), Some("restore")) => method_not_allowed("POST"),
             ("GET", Some("backups"), Some("prune")) => method_not_allowed("POST"),
+            ("POST", Some("backups"), Some("download")) => method_not_allowed("GET"),
+            ("GET", Some("delete"), None) | ("GET", Some("eula"), None) => {
+                method_not_allowed("POST")
+            }
             ("POST", Some("file"), Some("download")) => method_not_allowed("GET"),
             ("GET", Some("file"), Some("upload")) => method_not_allowed("POST"),
             ("POST", Some("console"), None)
@@ -1401,6 +1434,12 @@ struct DeleteBackupBody {
 #[derive(Deserialize)]
 struct RestoreBackupBody {
     name: String,
+}
+
+#[derive(Deserialize)]
+struct DeleteServerBody {
+    #[serde(default)]
+    keep_files: bool,
 }
 
 #[derive(Deserialize)]

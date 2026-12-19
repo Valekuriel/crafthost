@@ -473,8 +473,17 @@
                 <select id="startup-java"><option value="">Automatic (use the server folder runtime)</option></select>
                 <p id="startup-runtime" class="muted small"></p>
               </div>
+              <label class="check-field wide-field"><input id="startup-auto-restart" type="checkbox"> Restart automatically after a crash</label>
               <div class="form-actions"><button id="startup-save" class="btn small primary" type="submit">Save startup</button></div>
             </form>
+            <div class="panel-section">
+              <h3 class="panel-title">Minecraft EULA</h3>
+              <p class="muted small">The server cannot start until the Minecraft End User License Agreement is accepted in <code>eula.txt</code>. Read it at <a href="https://aka.ms/MinecraftEULA" target="_blank" rel="noopener">aka.ms/MinecraftEULA</a>.</p>
+              <div class="inline-form">
+                <strong id="startup-eula-status"></strong>
+                <button id="startup-eula-accept" class="btn small primary" type="button">Accept EULA</button>
+              </div>
+            </div>
             <div class="panel-section">
               <h3 class="panel-title">Install Java</h3>
               <p class="muted small">Installs a verified Java runtime into this server folder. This can download up to about 200 MiB on the node.</p>

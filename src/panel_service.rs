@@ -6,6 +6,7 @@
 //! panel document for audit and backup metadata.
 
 use std::fmt;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -1545,6 +1546,169 @@ impl PanelService {
         Ok(())
     }
 
+    /// Downloads one bounded chunk of a listed backup archive through the node.
+    pub fn download_backup(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        name: &str,
+        offset: u64,
+        max_bytes: u32,
+    ) -> Result<FileChunkView, PanelError> {
+        if !valid_backup_name(name) {
+            return Err(PanelError::BadRequest(
+                "That backup name is not valid.".to_string(),
+            ));
+        }
+        let max_bytes = if max_bytes == 0 {
+            files::TRANSFER_CHUNK_BYTES as u32
+        } else {
+            max_bytes.min(files::TRANSFER_CHUNK_BYTES as u32)
+        };
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, user, _access) = self.server_view(&data, user_id, server_id)?;
+        let node = self.node_for(&server)?;
+        let backups = node
+            .list_backups(&server.dir)
+            .map_err(PanelError::Unavailable)?;
+        let Some(backup) = backups.iter().find(|backup| backup.name == name) else {
+            return Err(PanelError::NotFound(format!(
+                "The backup {name} is no longer in the list."
+            )));
+        };
+        let relative = backup
+            .path
+            .strip_prefix(&server.dir)
+            .map_err(|_| {
+                PanelError::Unavailable(
+                    "This backup is stored outside the server folder and cannot be downloaded here."
+                        .to_string(),
+                )
+            })?
+            .to_path_buf();
+        let chunk = node
+            .download_file_chunk(&server.dir, &relative, offset, max_bytes)
+            .map_err(PanelError::Unavailable)?;
+        if offset == 0 {
+            self.record_audit(
+                &user,
+                audit::action::BACKUP_DOWNLOAD,
+                &server.name,
+                &format!("Downloaded {name} from the web panel"),
+            )?;
+        }
+        Ok(FileChunkView {
+            path: name.to_string(),
+            offset: chunk.offset,
+            total: chunk.total,
+            data: chunk.data,
+            eof: chunk.eof,
+        })
+    }
+
+    /// Accepts the Minecraft EULA in eula.txt for one server.
+    pub fn accept_eula(&self, user_id: &str, server_id: &str) -> Result<StartupView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, user, access) = self.server_view(&data, user_id, server_id)?;
+        Self::require_control(&server, access)?;
+        let node = self.node_for(&server)?;
+        let existing = node
+            .read_file(&server.dir, Path::new("eula.txt"))
+            .unwrap_or_default();
+        let updated = accept_eula_text(&existing);
+        let upload_id = format!("{:032x}", crate::audit::unix_now() as u128 ^ 0x5eed);
+        node.upload_file_chunk(FileUploadRequest {
+            root: server.dir.clone(),
+            relative: PathBuf::from("eula.txt"),
+            upload_id,
+            offset: 0,
+            total: updated.len() as u64,
+            data: base64::engine::general_purpose::STANDARD.encode(updated.as_bytes()),
+            last: true,
+        })
+        .map_err(map_file_error)?;
+        self.record_audit(
+            &user,
+            audit::action::CONFIG_CHANGE,
+            &server.name,
+            "Accepted the Minecraft EULA from the web panel",
+        )?;
+        let refreshed = self.store.load().map_err(PanelError::Internal)?;
+        let (server, _user, _access) = self.server_view(&refreshed, user_id, server_id)?;
+        Ok(self.startup_view(node.as_ref(), &server, &refreshed.config.servers))
+    }
+
+    /// Removes a server from the panel. With `keep_files` the folder stays on
+    /// disk; otherwise the local server folder and its backups are deleted.
+    pub fn delete_server(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        keep_files: bool,
+    ) -> Result<(), PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, user, access) = self.server_view(&data, user_id, server_id)?;
+        if !access.can_manage() {
+            return Err(PanelError::Forbidden(
+                "Only the server owner or an owner-role account can delete a server.".to_string(),
+            ));
+        }
+        let local = server.is_local_node(&self.nodes.local_node_id());
+        if !keep_files && !local {
+            return Err(PanelError::Unavailable(
+                "Deleting files on a remote node is not available from the panel yet. Remove the server and keep its files instead."
+                    .to_string(),
+            ));
+        }
+        if !keep_files {
+            validate_delete_target(&server.dir)?;
+            if data
+                .config
+                .servers
+                .iter()
+                .any(|other| other.id != server.id && same_folder(&other.dir, &server.dir))
+            {
+                return Err(PanelError::Conflict(format!(
+                    "Another Crafthost server entry uses {}. Remove that entry first so its files cannot be deleted by mistake.",
+                    server.dir.display()
+                )));
+            }
+        }
+        let node = self.node_for(&server)?;
+        if node.status(&server.id).is_active() {
+            let _ = node.kill(&server.id);
+        }
+        if !keep_files {
+            remove_path_if_present(&server.dir)?;
+            if let Some(external) = crate::backup::external_backups_dir(&server.id) {
+                remove_path_if_present(&external)?;
+            }
+        }
+        self.store
+            .update(&mut |data| {
+                data.config.servers.retain(|item| item.id != server.id);
+                data.config.schedules.remove(&server.id);
+                data.config
+                    .shares
+                    .retain(|share| share.server_id != server.id);
+                data.backups.remove(&server.id);
+                data.audit.push(AuditEntry::new(
+                    user.username.clone(),
+                    user.id.clone(),
+                    audit::action::SERVER_DELETE,
+                    server.name.clone(),
+                    if keep_files {
+                        "Removed from panel, files kept"
+                    } else {
+                        "Server, files and backups deleted from the web panel"
+                    },
+                ));
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        Ok(())
+    }
+
     /// Downloads one bounded chunk of a server file through the node. The node
     /// enforces path containment and the transfer size limit.
     pub fn download_file(
@@ -2086,6 +2250,8 @@ pub struct StartupView {
     pub runtime_java: Option<String>,
     pub runtime_major: Option<u32>,
     pub java_options: Vec<JavaOptionView>,
+    pub auto_restart: bool,
+    pub eula_accepted: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -2098,6 +2264,7 @@ pub struct StartupUpdate {
     pub launch_args: Option<String>,
     pub jar: Option<String>,
     pub java_path: Option<String>,
+    pub auto_restart: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -2698,6 +2865,11 @@ impl PanelService {
                 .server_java_runtime(server)
                 .map(|info| info.manifest.major),
             java_options,
+            auto_restart: server.auto_restart,
+            eula_accepted: node
+                .read_file(&server.dir, Path::new("eula.txt"))
+                .map(|text| eula_text_accepted(&text))
+                .unwrap_or(false),
         }
     }
 
@@ -2792,6 +2964,7 @@ impl PanelService {
             }
             jar = path_display(&relative);
         }
+        let auto_restart = update.auto_restart.unwrap_or(current.auto_restart);
         let mut java_path = current.java_path.clone();
         if let Some(value) = update.java_path {
             let value = value.trim().to_string();
@@ -2822,6 +2995,7 @@ impl PanelService {
                 target.launch_args = launch_args.clone();
                 target.jar = jar.clone();
                 target.java_path = java_path.clone();
+                target.auto_restart = auto_restart;
                 Ok(())
             })
             .map_err(PanelError::Internal)?;
@@ -3472,6 +3646,116 @@ fn valid_backup_name(name: &str) -> bool {
         && name != "."
         && name != ".."
         && name.ends_with(".zip")
+}
+
+fn eula_text_accepted(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("eula=") && line.ends_with("true")
+    })
+}
+
+fn accept_eula_text(existing: &str) -> String {
+    let mut found = false;
+    let mut out = String::new();
+    for line in existing.lines() {
+        if line.trim_start().starts_with("eula=") {
+            out.push_str("eula=true\n");
+            found = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !found {
+        if out.is_empty() {
+            out.push_str(
+                "# eula.txt - by setting eula=true you agree to https://aka.ms/MinecraftEULA\n",
+            );
+        }
+        out.push_str("eula=true\n");
+    }
+    out
+}
+
+fn canonical_dir(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn same_folder(one: &Path, other: &Path) -> bool {
+    canonical_dir(one) == canonical_dir(other)
+}
+
+/// Refuse a hard delete that would remove Crafthost's own data or a root.
+fn validate_delete_target(dir: &Path) -> Result<(), PanelError> {
+    if dir.as_os_str().is_empty() {
+        return Err(PanelError::BadRequest(
+            "The server has no folder configured, so nothing was deleted.".to_string(),
+        ));
+    }
+    if !dir.exists() {
+        return Ok(());
+    }
+    if !dir.is_dir() {
+        return Err(PanelError::BadRequest(format!(
+            "{} is not a folder, so it was not deleted.",
+            dir.display()
+        )));
+    }
+    let target = canonical_dir(dir);
+    let data = canonical_dir(&crate::model::data_dir());
+    if target.parent().is_none() {
+        return Err(PanelError::BadRequest(format!(
+            "Refusing to delete the filesystem root {}.",
+            dir.display()
+        )));
+    }
+    if target == data || data.starts_with(&target) {
+        return Err(PanelError::BadRequest(format!(
+            "Refusing to delete {} because it contains Crafthost's settings and runtime cache.",
+            dir.display()
+        )));
+    }
+    if std::env::current_dir()
+        .ok()
+        .is_some_and(|current| canonical_dir(&current) == target)
+    {
+        return Err(PanelError::BadRequest(format!(
+            "Refusing to delete the current working folder {}.",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+fn remove_path_if_present(path: &Path) -> Result<(), PanelError> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        PanelError::Unavailable(format!("Could not inspect {}: {error}", path.display()))
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(PanelError::BadRequest(format!(
+            "Refusing to follow the link at {} while deleting.",
+            path.display()
+        )));
+    }
+    let removed = if metadata.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
+    removed.map_err(|error| {
+        PanelError::Unavailable(format!("Could not delete {}: {error}", path.display()))
+    })?;
+    if path.exists() {
+        return Err(PanelError::Unavailable(format!(
+            "{} is still present after deletion.",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

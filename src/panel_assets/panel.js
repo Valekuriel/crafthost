@@ -604,6 +604,42 @@
     } else {
       actions.append(el('span', 'badge', 'View only'));
     }
+    if (server.can_manage) {
+      const remove = el('button', 'btn small danger', 'Delete server');
+      remove.type = 'button';
+      remove.addEventListener('click', () => deleteServer(server, remove));
+      actions.append(remove);
+    }
+  }
+
+  async function deleteServer(server, button) {
+    const choice = window.prompt(`Remove "${server.name}" from Crafthost?\nType "keep" to keep the server folder and backups, or "delete" to delete the server, its files and backups.`);
+    if (choice === null) return;
+    const mode = choice.trim().toLowerCase();
+    if (mode !== 'keep' && mode !== 'delete') {
+      showNotice('Type "keep" or "delete" to confirm.', true);
+      return;
+    }
+    const keepFiles = mode === 'keep';
+    if (!window.confirm(keepFiles
+      ? `Remove ${server.name} from the panel and keep its files?`
+      : `Delete ${server.name}, its server folder and its backups? This cannot be undone.`)) return;
+    button.disabled = true;
+    try {
+      await api(`/api/servers/${encodeURIComponent(server.id)}/delete`, {
+        method: 'POST',
+        body: { keep_files: keepFiles },
+      });
+      state.selectedId = null;
+      showNotice(keepFiles
+        ? `Removed ${server.name}. Its folder and backups were kept.`
+        : `Deleted ${server.name}, its files and its backups.`);
+      await loadServers();
+      await loadNodes();
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+      button.disabled = false;
+    }
   }
 
   async function serverAction(action, serverId) {
@@ -988,6 +1024,10 @@
       row.append(reasonCell);
       const actions = el('td', 'row-actions');
       const server = currentServer();
+      const download = el('button', 'btn small', 'Download');
+      download.type = 'button';
+      download.addEventListener('click', () => downloadBackup(backup.name, download));
+      actions.append(download);
       if (server && server.can_control) {
         const restore = el('button', 'btn small', 'Restore');
         restore.type = 'button';
@@ -1032,6 +1072,39 @@
       rows.append(row);
     }
     $('backups-empty').hidden = backups.length > 0;
+  }
+
+  async function downloadBackup(name, button) {
+    const server = currentServer();
+    if (!server) return;
+    if (button) button.disabled = true;
+    try {
+      const parts = [];
+      let offset = 0;
+      let total = 0;
+      for (;;) {
+        const chunk = await api(`/api/servers/${encodeURIComponent(server.id)}/backups/download?name=${encodeURIComponent(name)}&offset=${offset}`);
+        const bytes = base64ToBytes(chunk.data);
+        parts.push(bytes);
+        total = chunk.total;
+        offset = chunk.offset + bytes.length;
+        if (chunk.eof || bytes.length === 0) break;
+      }
+      const blob = new Blob(parts);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = name;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showNotice(`Downloaded ${name} (${formatBytes(total)}).`);
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    } finally {
+      if (button) button.disabled = false;
+    }
   }
 
   $('backup-refresh').addEventListener('click', loadBackups);
@@ -1430,6 +1503,10 @@
     $('startup-jvm-args').value = data.jvm_args || '';
     $('startup-server-args').value = data.server_args || '';
     $('startup-launch-args').value = data.launch_args || '';
+    $('startup-auto-restart').checked = !!data.auto_restart;
+    $('startup-eula-status').textContent = data.eula_accepted ? 'EULA accepted' : 'EULA not accepted';
+    const acceptEula = $('startup-eula-accept');
+    acceptEula.hidden = !!data.eula_accepted;
     const select = $('startup-java');
     select.replaceChildren();
     const auto = el('option', '', 'Automatic (use the server folder runtime)');
@@ -1461,6 +1538,7 @@
     const disabled = !(server && server.can_control);
     for (const field of $('startup-form').querySelectorAll('input, select, button')) field.disabled = disabled;
     $('java-install').disabled = disabled;
+    acceptEula.disabled = disabled;
   }
 
   async function loadStartup() {
@@ -1491,6 +1569,7 @@
           server_args: $('startup-server-args').value,
           launch_args: $('startup-launch-args').value,
           java_path: $('startup-java').value,
+          auto_restart: $('startup-auto-restart').checked,
         },
       });
       fillStartup(state.startup);
@@ -1504,6 +1583,25 @@
         const serverNow = currentServer();
         button.disabled = !(serverNow && serverNow.can_control);
       }
+    }
+  });
+
+  $('startup-eula-accept').addEventListener('click', async () => {
+    const server = currentServer();
+    if (!server) return;
+    if (!window.confirm('Accept the Minecraft EULA for this server?')) return;
+    const button = $('startup-eula-accept');
+    button.disabled = true;
+    try {
+      state.startup = await api(`/api/servers/${encodeURIComponent(server.id)}/eula`, {
+        method: 'POST',
+        body: {},
+      });
+      fillStartup(state.startup);
+      showNotice('Minecraft EULA accepted. The server can start now.');
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+      button.disabled = false;
     }
   });
 

@@ -2701,3 +2701,121 @@ fn desktop_panel_starts_on_a_free_loopback_port() {
     assert!(server.url().starts_with("https://127.0.0.1:"));
     drop(server);
 }
+
+#[test]
+fn eula_auto_restart_backup_download_and_server_delete_reach_the_panel() {
+    let fx = fixture("server-lifecycle");
+    let owner = login_at(&fx.web, "owner", 1_000);
+    let viewer = login_at(&fx.web, "viewer", 1_001);
+
+    let startup = fx
+        .web
+        .handle_at(&get("/api/servers/s1/startup", &owner), 1_002);
+    assert_eq!(startup.status, 200);
+    let startup_json = startup.json_value().unwrap();
+    assert_eq!(startup_json["eula_accepted"], false);
+    assert_eq!(startup_json["auto_restart"], false);
+
+    let denied = fx
+        .web
+        .handle_at(&post("/api/servers/s1/eula", &viewer, json!({})), 1_003);
+    assert_eq!(denied.status, 403);
+
+    let accepted = fx
+        .web
+        .handle_at(&post("/api/servers/s1/eula", &owner, json!({})), 1_004);
+    assert_eq!(accepted.status, 200, "{}", accepted.body_text());
+    assert_eq!(accepted.json_value().unwrap()["eula_accepted"], true);
+    assert!(fs::read_to_string(fx.server_dir.join("eula.txt"))
+        .unwrap()
+        .contains("eula=true"));
+
+    let saved = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/startup",
+            &owner,
+            json!({ "auto_restart": true }),
+        ),
+        1_005,
+    );
+    assert_eq!(saved.status, 200, "{}", saved.body_text());
+    assert_eq!(saved.json_value().unwrap()["auto_restart"], true);
+    assert!(fx.store.snapshot().config.find("s1").unwrap().auto_restart);
+
+    let created = fx
+        .web
+        .handle_at(&post("/api/servers/s1/backups", &owner, json!({})), 1_006);
+    assert_eq!(created.status, 200, "{}", created.body_text());
+    let backup_name = created.json_value().unwrap()["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let download = fx.web.handle_at(
+        &get(
+            &format!("/api/servers/s1/backups/download?name={backup_name}&offset=0"),
+            &viewer,
+        ),
+        1_007,
+    );
+    assert_eq!(download.status, 200, "{}", download.body_text());
+    let chunk = download.json_value().unwrap();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(chunk["data"].as_str().unwrap())
+        .unwrap();
+    assert!(bytes.starts_with(b"PK"));
+    assert_eq!(chunk["total"].as_u64().unwrap(), bytes.len() as u64);
+    assert!(chunk["eof"].as_bool().unwrap());
+    assert!(audit_actions(&fx.web).contains(&crate::audit::action::BACKUP_DOWNLOAD.to_string()));
+    let bad_download = fx.web.handle_at(
+        &get(
+            "/api/servers/s1/backups/download?name=../secret.zip",
+            &owner,
+        ),
+        1_008,
+    );
+    assert_eq!(bad_download.status, 400);
+
+    let delete_get = fx
+        .web
+        .handle_at(&get("/api/servers/s1/delete", &owner), 1_009);
+    assert_eq!(delete_get.status, 405);
+    let viewer_delete = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/delete",
+            &viewer,
+            json!({ "keep_files": true }),
+        ),
+        1_010,
+    );
+    assert_eq!(viewer_delete.status, 403);
+    let kept = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/delete",
+            &owner,
+            json!({ "keep_files": true }),
+        ),
+        1_011,
+    );
+    assert_eq!(kept.status, 200, "{}", kept.body_text());
+    assert!(fx.store.snapshot().config.find("s1").is_none());
+    assert!(fx.server_dir.join("server.properties").is_file());
+    assert!(audit_actions(&fx.web).contains(&crate::audit::action::SERVER_DELETE.to_string()));
+}
+
+#[test]
+fn deleting_a_server_with_files_removes_only_its_local_folder() {
+    let fx = fixture("server-hard-delete");
+    let owner = login_at(&fx.web, "owner", 2_000);
+    let removed = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/delete",
+            &owner,
+            json!({ "keep_files": false }),
+        ),
+        2_001,
+    );
+    assert_eq!(removed.status, 200, "{}", removed.body_text());
+    assert!(!fx.server_dir.exists());
+    assert!(fx.store.snapshot().config.find("s1").is_none());
+    assert!(fx.root.path().join("secret.txt").is_file());
+}
