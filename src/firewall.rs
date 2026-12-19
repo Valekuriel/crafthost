@@ -268,24 +268,51 @@ pub fn remove_java_rule(_java: &Path) -> Result<(), String> {
 /// Fixed PowerShell helper that asks for administrator approval once and adds
 /// one Windows Defender exclusion for the Crafthost app folder. The folder
 /// travels in an environment variable, so no path is interpolated into the
-/// script text.
+/// script source. The elevated child gets the escaped path in its own script;
+/// it writes only a real failure message to a temporary file for the app.
+///
+/// Exit codes: 0 added, 1 UAC cancelled or elevation refused, 2 missing input,
+/// 4 the elevated Add-MpPreference call failed (the message is in the file).
 pub const DEFENDER_ADD_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
 $path = $env:CRAFTHOST_DEFENDER_PATH
-if (-not $path) { exit 2 }
-$cmd = "Add-MpPreference -ExclusionPath `"$path`""
+$result = $env:CRAFTHOST_DEFENDER_RESULT
+if (-not $path -or -not $result) { exit 2 }
+$escapedPath = $path.Replace("'", "''")
+$escapedResult = $result.Replace("'", "''")
+$inner = @"
+`$ErrorActionPreference = 'Stop'
 try {
-    $p = Start-Process -FilePath powershell.exe -ArgumentList "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command `"$cmd`"" -Verb RunAs -WindowStyle Hidden -Wait -PassThru
-    exit $p.ExitCode
-} catch { exit 1 }
+    Add-MpPreference -ExclusionPath '$escapedPath' -ErrorAction Stop
+} catch {
+    try { [System.IO.File]::WriteAllText('$escapedResult', `$_.Exception.Message) } catch {}
+    exit 3
+}
+exit 0
+"@
+$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner))
+try {
+    $p = Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded) -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+} catch {
+    try { [System.IO.File]::WriteAllText('$escapedResult', $_.Exception.Message) } catch {}
+    exit 1
+}
+if ($p.ExitCode -ne 0) {
+    if (-not (Test-Path -LiteralPath $result)) {
+        try { [System.IO.File]::WriteAllText('$escapedResult', "Administrator PowerShell exited with code $($p.ExitCode).") } catch {}
+    }
+    exit 4
+}
+exit 0
 "#;
 
 /// Read-only check for an existing Defender exclusion that matches the app
 /// folder. It never changes Defender settings and never opens a UAC prompt.
+/// Exit codes: 0 found, 1 not found, 2 missing path, 3 Get-MpPreference failed.
 #[cfg(windows)]
 const DEFENDER_CHECK_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
 $path = $env:CRAFTHOST_DEFENDER_PATH
-if (-not $path) { exit 2 }
-try { $prefs = Get-MpPreference -ErrorAction Stop } catch { exit 3 }
+if (-not $path) { [Console]::Error.WriteLine('CRAFTHOST_DEFENDER_PATH is missing'); exit 2 }
+try { $prefs = Get-MpPreference -ErrorAction Stop } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 3 }
 $target = $path.TrimEnd('\')
 foreach ($item in @($prefs.ExclusionPath)) {
     if ($item -and ($item.TrimEnd('\') -ieq $target)) { exit 0 }
@@ -294,27 +321,41 @@ exit 1
 "#;
 
 /// Plain English explanation shown next to the Defender action. It names the
-/// exact folder and says why the exclusion exists and what it does not cover.
+/// exact folder, why the false alarm happens, and what stays unchanged.
 pub fn defender_explanation(path: &Path) -> String {
     format!(
-        "Some antivirus tools flag the unsigned Crafthost executable as a false positive and may block or remove it. This action adds one Windows Defender exclusion for the Crafthost folder: {}. It does not exclude other folders, your Minecraft servers or the whole PC. Windows asks for administrator approval first; Crafthost changes nothing if you cancel that prompt.",
+        "Windows Defender reports Crafthost as \"Trojan:Win32/Bearfoos.B!ml\". This is a false positive: Crafthost is a self-built app, and the exe has no digital signature from a known publisher. Antivirus tools often flag new, unsigned programs like this. Fixing the warning adds one Windows Defender exclusion for the Crafthost folder: {}. It does not turn off real-time protection. It does not exclude other folders, your Minecraft servers or a whole drive. It does not change firewall rules or open ports. Windows asks for administrator approval in a User Account Control (UAC) window first; Crafthost changes nothing if you cancel that prompt.",
         path.display()
     )
 }
 
-/// The folder that holds the running Crafthost executable.
+/// The exact command a user can copy when the automatic elevated helper fails.
+/// It changes only the given folder and never disables other protection.
+pub fn defender_fallback_command(path: &Path) -> String {
+    let escaped = path.to_string_lossy().replace('\'', "''");
+    format!("Add-MpPreference -ExclusionPath '{escaped}'")
+}
+
+/// The folder that holds the running Crafthost executable. A drive or filesystem
+/// root is rejected, so the fallback and the helper can never exclude a whole
+/// drive.
 pub fn app_folder() -> Option<std::path::PathBuf> {
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .filter(|folder| defender_target_is_safe(folder))
+}
+
+fn defender_target_is_safe(path: &Path) -> bool {
+    path.is_absolute() && path.parent().is_some()
 }
 
 #[cfg(windows)]
-pub fn defender_exclusion_installed(path: &Path) -> bool {
+pub fn defender_exclusion_status(path: &Path) -> Result<bool, String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    Command::new("powershell.exe")
+    let output = Command::new("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -329,8 +370,33 @@ pub fn defender_exclusion_installed(path: &Path) -> bool {
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+        .map_err(|error| format!("could not check Windows Defender: {error}"))?;
+    match output.status.code().unwrap_or(-1) {
+        0 => Ok(true),
+        1 => Ok(false),
+        2 => Err("the Defender check did not receive the folder path".to_string()),
+        3 => {
+            let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if detail.is_empty() {
+                Err("Get-MpPreference failed without a message".to_string())
+            } else {
+                Err(format!("Get-MpPreference failed: {detail}"))
+            }
+        }
+        code => Err(format!(
+            "the Defender check failed (PowerShell exit {code})"
+        )),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn defender_exclusion_status(_path: &Path) -> Result<bool, String> {
+    Err("Windows Defender exclusions are only available on Windows.".to_string())
+}
+
+#[cfg(windows)]
+pub fn defender_exclusion_installed(path: &Path) -> bool {
+    defender_exclusion_status(path).unwrap_or(false)
 }
 
 #[cfg(not(windows))]
@@ -338,11 +404,30 @@ pub fn defender_exclusion_installed(_path: &Path) -> bool {
     false
 }
 
-/// Adds one Defender exclusion for `path` through a UAC prompt and verifies it.
+/// Adds one Defender exclusion for `path` through a UAC prompt and verifies it
+/// with Get-MpPreference. A cancelled UAC prompt or a real Add-MpPreference
+/// error is returned as a clear message, never as success.
 #[cfg(windows)]
 pub fn add_defender_exclusion(path: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if !defender_target_is_safe(path) {
+        return Err(
+            "Refusing to exclude a whole drive or filesystem root. Only the Crafthost app folder can be excluded."
+                .to_string(),
+        );
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let result_file = std::env::temp_dir().join(format!(
+        "crafthost-defender-{}-{nanos}.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&result_file);
 
     let output = Command::new("powershell.exe")
         .args([
@@ -354,6 +439,7 @@ pub fn add_defender_exclusion(path: &Path) -> Result<(), String> {
             DEFENDER_ADD_SCRIPT,
         ])
         .env("CRAFTHOST_DEFENDER_PATH", path)
+        .env("CRAFTHOST_DEFENDER_RESULT", &result_file)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -361,18 +447,37 @@ pub fn add_defender_exclusion(path: &Path) -> Result<(), String> {
         .output()
         .map_err(|error| format!("could not ask Windows for approval: {error}"))?;
     let code = output.status.code().unwrap_or(-1);
+    let detail = std::fs::read_to_string(&result_file)
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    let _ = std::fs::remove_file(&result_file);
+    if code == 1 {
+        return Err(match detail {
+            Some(detail) => format!(
+                "Administrator approval was cancelled or not granted. Nothing was changed. Windows said: {detail}"
+            ),
+            None => "Administrator approval was cancelled or not granted. Nothing was changed.".to_string(),
+        });
+    }
     if code != 0 {
-        return Err(format!(
-            "Windows did not add the Defender exclusion (helper exit {code}). Administrator approval may have been cancelled."
-        ));
+        return Err(match detail {
+            Some(detail) => format!("Windows did not add the Defender exclusion: {detail}"),
+            None => format!(
+                "Windows did not add the Defender exclusion (helper exit {code}). Nothing was changed."
+            ),
+        });
     }
-    if !defender_exclusion_installed(path) {
-        return Err(
-            "The Defender exclusion was requested but Windows does not report it. Check Windows Security > Virus & threat protection > Exclusions."
+    match defender_exclusion_status(path) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(
+            "Windows reported success, but Get-MpPreference does not list this folder. The exclusion is not confirmed."
                 .to_string(),
-        );
+        ),
+        Err(error) => Err(format!(
+            "Windows reported success, but the Get-MpPreference check failed: {error}"
+        )),
     }
-    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -494,12 +599,105 @@ mod tests {
         assert!(DEFENDER_ADD_SCRIPT.contains("Add-MpPreference -ExclusionPath"));
         assert!(DEFENDER_ADD_SCRIPT.contains("CRAFTHOST_DEFENDER_PATH"));
         assert!(DEFENDER_ADD_SCRIPT.contains("-Verb RunAs"));
+        assert!(!DEFENDER_ADD_SCRIPT.contains("Get-MpPreference"));
         assert!(!DEFENDER_ADD_SCRIPT.contains(r"C:\Program Files"));
+        // Only one exclusion path is added. Realtime protection and all other
+        // Defender features stay untouched.
+        assert!(!DEFENDER_ADD_SCRIPT.contains("Set-MpPreference"));
+        assert!(!DEFENDER_ADD_SCRIPT.contains("DisableRealtimeMonitoring"));
+        assert!(!DEFENDER_ADD_SCRIPT.contains("ExclusionExtension"));
+        assert!(!DEFENDER_ADD_SCRIPT.contains("ExclusionProcess"));
+        assert!(!DEFENDER_ADD_SCRIPT.contains(r"C:\*"));
         let text = defender_explanation(Path::new(r"C:\Users\Test\Crafthost"));
         assert!(text.contains(r"C:\Users\Test\Crafthost"), "{text}");
+        assert!(text.contains("Trojan:Win32/Bearfoos.B!ml"), "{text}");
         assert!(text.contains("false positive"), "{text}");
+        assert!(text.contains("self-built"), "{text}");
+        assert!(text.contains("unsigned"), "{text}");
+        assert!(
+            text.contains("does not turn off real-time protection"),
+            "{text}"
+        );
         assert!(text.contains("administrator approval"), "{text}");
+        assert!(text.contains("User Account Control (UAC)"), "{text}");
         assert!(text.contains("does not exclude other folders"), "{text}");
+    }
+
+    #[test]
+    fn defender_fallback_command_targets_only_the_app_folder() {
+        let path = Path::new(r"C:\Users\Joris\AppData\Local\Programs\Crafthost");
+        let command = defender_fallback_command(path);
+        assert_eq!(
+            command,
+            r"Add-MpPreference -ExclusionPath 'C:\Users\Joris\AppData\Local\Programs\Crafthost'"
+        );
+        assert!(command.starts_with("Add-MpPreference -ExclusionPath '"));
+        assert!(!command.contains(r"C:\*"));
+        assert!(!command.contains("-ExclusionExtension"));
+        assert!(!command.contains("DisableRealtimeMonitoring"));
+        assert!(!command.contains("Set-MpPreference"));
+        let quote = defender_fallback_command(Path::new(r"C:\Users\O'Brien\Crafthost"));
+        assert_eq!(
+            quote,
+            r"Add-MpPreference -ExclusionPath 'C:\Users\O''Brien\Crafthost'"
+        );
+    }
+
+    #[test]
+    fn defender_refuses_whole_drives_and_filesystem_roots() {
+        assert!(!defender_target_is_safe(Path::new("/")));
+        assert!(!defender_target_is_safe(Path::new("crafthost")));
+        #[cfg(windows)]
+        {
+            assert!(!defender_target_is_safe(Path::new(r"C:\")));
+            assert!(defender_target_is_safe(Path::new(
+                r"C:\Users\Test\Crafthost"
+            )));
+        }
+        #[cfg(not(windows))]
+        assert!(defender_target_is_safe(Path::new("/opt/crafthost")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn defender_check_script_reads_the_exclusion_without_changing_anything() {
+        assert!(DEFENDER_CHECK_SCRIPT.contains("Get-MpPreference"));
+        assert!(DEFENDER_CHECK_SCRIPT.contains("ExclusionPath"));
+        assert!(DEFENDER_CHECK_SCRIPT.contains("CRAFTHOST_DEFENDER_PATH"));
+        assert!(!DEFENDER_CHECK_SCRIPT.contains("Add-MpPreference"));
+        assert!(!DEFENDER_CHECK_SCRIPT.contains("Set-MpPreference"));
+        assert!(!DEFENDER_CHECK_SCRIPT.contains("Remove-MpPreference"));
+        assert!(!DEFENDER_CHECK_SCRIPT.contains("Start-Process"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn defender_helper_rejects_missing_input_before_asking_for_elevation() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                DEFENDER_ADD_SCRIPT,
+            ])
+            .env_remove("CRAFTHOST_DEFENDER_PATH")
+            .env_remove("CRAFTHOST_DEFENDER_RESULT")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .expect("PowerShell should be available on Windows");
+        assert_eq!(
+            status.code(),
+            Some(2),
+            "the Defender helper must stop before UAC when its inputs are missing"
+        );
     }
 
     #[test]

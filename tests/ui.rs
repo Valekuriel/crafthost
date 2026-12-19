@@ -507,6 +507,9 @@ fn make_app(ctx: &egui::Context, servers: Vec<ServerConfig>) -> App {
     // Fast tests must never query or change the real Windows firewall.
     app.firewall_override = Some(true);
     app.firewall_remover = Arc::new(|_| Ok(()));
+    // Fast tests must never read or change real Windows Defender settings.
+    app.defender_checker = Arc::new(|_| Ok(false));
+    app.defender_adder = Arc::new(|_| Ok(()));
     // Player-head tests seed the disk cache or use initials; no fast test may
     // reach Mojang for a skin.
     app.player_faces.set_fetcher(Arc::new(|_| {
@@ -19307,6 +19310,8 @@ fn startup_app(ctx: &egui::Context, cfg: AppConfig) -> App {
     app.versions_attempted = true;
     app.firewall_override = Some(true);
     app.firewall_remover = Arc::new(|_| Ok(()));
+    app.defender_checker = Arc::new(|_| Ok(false));
+    app.defender_adder = Arc::new(|_| Ok(()));
     app
 }
 
@@ -24809,6 +24814,204 @@ fn settings_screens_explain_options_with_short_help_lines() {
         );
     }
     }
+}
+
+fn open_defender_from_settings(harness: &mut Harness<'_, App>) {
+    scroll(harness, egui::pos2(640.0, 480.0), -3000.0);
+    harness.run_steps(2);
+    harness.get_by_label("Fix Defender warning").click();
+    harness.run_steps(2);
+}
+
+fn open_defender_from_hub(harness: &mut Harness<'_, App>) {
+    harness.get_by_label("Hub").click();
+    harness.run_steps(2);
+    harness.get_by_label("Fix Defender warning").click();
+    harness.run_steps(2);
+}
+
+#[test]
+fn defender_warning_explains_and_cancel_changes_nothing() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, Vec::new());
+    app.update.settings_open = true;
+    app.defender_checked = true;
+    app.defender_exclusion = Some(false);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let add_calls = Arc::clone(&calls);
+    app.defender_adder = Arc::new(move |_| {
+        add_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    open_defender_from_settings(&mut harness);
+
+    assert!(harness.state().defender_confirm_open);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "opening the explanation must not change Windows"
+    );
+    let folder = crafthost::firewall::app_folder().expect("the test exe has a folder");
+    let explanation = crafthost::firewall::defender_explanation(&folder);
+    assert!(
+        harness.get_all_by_label(&explanation).count() >= 1,
+        "the confirmation must explain the false positive and the exact change"
+    );
+    harness.get_by_label("Stop the false Trojan warning");
+    harness.get_by_label("What happens when you click Add exclusion");
+    harness.get_by_label(
+        "Crafthost starts PowerShell with administrator rights and runs Add-MpPreference -ExclusionPath for this folder only. Windows will now show a User Account Control (UAC) confirmation window. Click Yes in that window to allow the change. If you click Cancel here, close the UAC window, or your account cannot approve it, nothing changes.",
+    );
+    harness.get_by_label("Add exclusion");
+    harness.get_by_label("Cancel");
+    harness.get_by_label("Manual fallback");
+    let command = crafthost::firewall::defender_fallback_command(&folder);
+    assert!(
+        harness.get_all_by_label(&command).count() >= 1,
+        "the fallback command must be visible before the automatic attempt too"
+    );
+
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+    assert!(!harness.state().defender_confirm_open);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(harness.state().defender_exclusion, Some(false));
+    assert!(harness.query_by_label("Add exclusion").is_none());
+}
+
+#[test]
+fn defender_add_exclusion_runs_only_after_confirmation_and_confirms_success() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, Vec::new());
+    app.update.settings_open = true;
+    app.defender_checked = true;
+    app.defender_exclusion = Some(false);
+    let folder = crafthost::firewall::app_folder().expect("the test exe has a folder");
+    let calls = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let added_paths = Arc::clone(&calls);
+    let expected_folder = folder.clone();
+    app.defender_adder = Arc::new(move |path| {
+        assert_eq!(path, expected_folder.as_path());
+        added_paths
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(path.to_path_buf());
+        Ok(())
+    });
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    open_defender_from_settings(&mut harness);
+    assert_eq!(
+        calls.lock().unwrap_or_else(|e| e.into_inner()).len(),
+        0,
+        "no helper may run before Add exclusion is clicked"
+    );
+    harness.get_by_label("Add exclusion").click();
+    wait_until(&mut harness, Duration::from_secs(3), |harness| {
+        harness.state().defender_exclusion == Some(true) && !harness.state().defender_confirm_open
+    });
+
+    let paths = calls.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(paths, vec![folder]);
+    harness.get_by_label("Exclusion active");
+    assert!(harness
+        .state()
+        .toasts
+        .iter()
+        .any(|toast| toast.text.contains("Get-MpPreference confirmed it")));
+}
+
+#[test]
+fn defender_failure_shows_real_error_and_copyable_fallback_command() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+    let message = "Administrator approval was cancelled or not granted. Nothing was changed. Windows said: The operation was canceled by the user.";
+    let mut app = make_app(&ctx, Vec::new());
+    app.update.settings_open = true;
+    app.defender_checked = true;
+    app.defender_exclusion = Some(false);
+    app.defender_adder = Arc::new(move |_| Err(message.to_string()));
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    open_defender_from_settings(&mut harness);
+    harness.get_by_label("Add exclusion").click();
+    wait_until(&mut harness, Duration::from_secs(3), |harness| {
+        harness.state().defender_error.is_some()
+    });
+
+    assert!(harness.state().defender_confirm_open);
+    assert_ne!(harness.state().defender_exclusion, Some(true));
+    harness.get_by_label(&format!("The Defender exclusion was not added: {message}"));
+    harness.get_by_label("Add exclusion");
+    let folder = crafthost::firewall::app_folder().expect("the test exe has a folder");
+    let command = crafthost::firewall::defender_fallback_command(&folder);
+    assert!(harness.get_all_by_label(&command).count() >= 1);
+    harness.get_by_label("Copy command").click();
+    harness.run_steps(1);
+    let copied =
+        harness
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            });
+    assert_eq!(copied.as_deref(), Some(command.as_str()));
+    assert!(!copied
+        .as_deref()
+        .unwrap_or_default()
+        .contains("DisableRealtimeProtection"));
+    harness.run_steps(1);
+    assert!(harness
+        .state()
+        .toasts
+        .iter()
+        .any(|toast| toast.text.contains("Copied the Defender fallback command")));
+
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+    assert!(!harness.state().defender_confirm_open);
+}
+
+#[test]
+fn defender_hub_entry_opens_confirmation_without_changing_anything() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, Vec::new());
+    app.update.settings_open = false;
+    app.defender_checked = true;
+    app.defender_exclusion = Some(false);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let add_calls = Arc::clone(&calls);
+    app.defender_adder = Arc::new(move |_| {
+        add_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    open_defender_from_hub(&mut harness);
+    assert!(harness.state().defender_confirm_open);
+    assert!(!harness.state().hub_open);
+    harness.get_by_label("Add exclusion");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+    assert!(!harness.state().defender_confirm_open);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]

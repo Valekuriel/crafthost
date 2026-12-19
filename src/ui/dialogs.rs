@@ -66,6 +66,7 @@ impl App {
         self.setup_dialogs(ctx);
         self.playit_setup_dialog(ctx);
         self.app_settings_dialog(ctx);
+        self.defender_confirm_dialog(ctx);
         self.users_dialog(ctx);
         self.nodes_dialog(ctx);
         self.audit_dialog(ctx);

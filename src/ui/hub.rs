@@ -189,7 +189,7 @@ impl App {
 
                 // Android has no local web panel or desktop terminal. Keep its
                 // Hub limited to the screens that exist in the Android app.
-                let entries: Vec<(&str, &str, &str)> = if android {
+                let mut entries: Vec<(&str, &str, &str)> = if android {
                     vec![
                         ("desktop", "Servers", "Open your Minecraft server list."),
                         (
@@ -232,6 +232,20 @@ impl App {
                         ),
                     ]
                 };
+                if cfg!(windows) && !android {
+                    let pos = entries
+                        .iter()
+                        .position(|(key, _, _)| *key == "accounts")
+                        .unwrap_or(entries.len());
+                    entries.insert(
+                        pos,
+                        (
+                            "defender",
+                            "Fix Defender warning",
+                            "Explain and add one Windows Defender exclusion for the Crafthost folder.",
+                        ),
+                    );
+                }
                 for (key, title, description) in entries {
                     ui.horizontal_wrapped(|ui| {
                         if theme::ghost_button(ui, title).clicked() {
@@ -323,6 +337,11 @@ impl App {
                 }
                 "settings" => {
                     self.update.settings_open = true;
+                }
+                "defender" => {
+                    self.update.settings_open = true;
+                    self.defender_confirm_open = true;
+                    self.defender_error = None;
                 }
                 "accounts" => {
                     if android {

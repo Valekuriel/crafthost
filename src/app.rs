@@ -48,6 +48,8 @@ use crate::world_import::{self, WorldSource};
 
 type JobWork = Box<dyn FnOnce(&mut dyn FnMut(f32, &str)) -> Result<(), String> + Send>;
 type FirewallRemover = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
+type DefenderChecker = Arc<dyn Fn(&Path) -> Result<bool, String> + Send + Sync>;
+type DefenderAdder = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
 type JoinOpener = Arc<dyn Fn(&join::LaunchPlan) -> Result<(), String> + Send + Sync>;
 type JoinChildOpener = Arc<
     dyn Fn(&join::LaunchPlan, &Path) -> Result<(std::process::Child, PathBuf), String>
@@ -1523,6 +1525,11 @@ pub struct App {
     pub defender_add: Async<Result<(), String>>,
     pub defender_checked: bool,
     pub defender_exclusion: Option<bool>,
+    pub defender_check_error: Option<String>,
+    pub defender_confirm_open: bool,
+    pub defender_error: Option<String>,
+    pub defender_checker: DefenderChecker,
+    pub defender_adder: DefenderAdder,
     pub firewall_prompt: Option<FirewallPrompt>,
     pub firewall_pending_start: Option<String>,
     /// Java path for the in-flight Allow Java request; persisted into the
@@ -2004,6 +2011,11 @@ impl App {
             defender_add: Async::new(),
             defender_checked: false,
             defender_exclusion: None,
+            defender_check_error: None,
+            defender_confirm_open: false,
+            defender_error: None,
+            defender_checker: Arc::new(firewall::defender_exclusion_status),
+            defender_adder: Arc::new(firewall::add_defender_exclusion),
             firewall_prompt: None,
             firewall_pending_start: None,
             firewall_pending_java: None,

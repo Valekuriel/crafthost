@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use egui::{Align2, RichText};
 
 use crate::app::App;
@@ -99,7 +101,7 @@ impl App {
                         self.anonymous_usage_card(ui);
                         gap(ui);
                         about_card(ui);
-                        if !android {
+                        if cfg!(windows) {
                             gap(ui);
                             self.defender_card(ui);
                         }
@@ -120,45 +122,74 @@ impl App {
         }
     }
 
-    /// Optional Windows Defender exclusion for the app folder. The card names
-    /// the exact folder, explains why a false positive can happen, and asks for
-    /// UAC approval through the fixed PowerShell helper.
+    /// Collects background Defender checks and add attempts. It never starts
+    /// an action; only the explicit Add exclusion button does that.
+    fn defender_poll(&mut self) {
+        if let Some(result) = self.defender_check.take() {
+            self.defender_checked = true;
+            match result {
+                Ok(found) => {
+                    self.defender_exclusion = Some(found);
+                    self.defender_check_error = None;
+                }
+                Err(error) => {
+                    self.defender_exclusion = None;
+                    self.defender_check_error = Some(error);
+                }
+            }
+        }
+        if let Some(result) = self.defender_add.take() {
+            match result {
+                Ok(Ok(())) => {
+                    self.defender_checked = true;
+                    self.defender_exclusion = Some(true);
+                    self.defender_check_error = None;
+                    self.defender_error = None;
+                    self.defender_confirm_open = false;
+                    self.toast(
+                        "Windows Defender exclusion added for the Crafthost folder. Get-MpPreference confirmed it.",
+                        false,
+                    );
+                }
+                Ok(Err(error)) => {
+                    self.defender_checked = true;
+                    self.defender_exclusion = Some(false);
+                    self.defender_error = Some(error);
+                }
+                Err(error) => {
+                    self.defender_error = Some(error);
+                }
+            }
+        }
+    }
+
+    /// Windows Defender false positive card. It only opens the confirmation
+    /// dialog; no Windows change happens until Add exclusion is clicked there.
     fn defender_card(&mut self, ui: &mut egui::Ui) {
+        self.defender_poll();
         let Some(folder) = crate::firewall::app_folder() else {
             return;
         };
         if !self.defender_checked && !self.defender_check.running() {
             let path = folder.clone();
-            self.defender_check
-                .spawn(move || Ok(crate::firewall::defender_exclusion_installed(&path)));
+            let checker = Arc::clone(&self.defender_checker);
+            self.defender_check.spawn(move || checker(&path));
         }
-        if let Some(result) = self.defender_check.take() {
-            self.defender_checked = true;
-            self.defender_exclusion = result.ok();
-        }
-        if let Some(result) = self.defender_add.take() {
-            match result {
-                Ok(Ok(())) => {
-                    self.defender_exclusion = Some(true);
-                    self.toast(
-                        "Windows Defender exclusion added for the Crafthost folder.",
-                        false,
-                    );
-                }
-                Ok(Err(error)) => self.toast(error, true),
-                Err(error) => self.toast(error, true),
-            }
-        }
-        let mut add = false;
+        let mut open = false;
         let mut recheck = false;
+        let status = self.defender_exclusion;
+        let check_error = self.defender_check_error.clone();
+        let last_error = self.defender_error.clone();
+        let running = self.defender_add.running();
+        let checking = self.defender_check.running() || running;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             card_header(
                 ui,
-                "Windows Defender exclusion",
-                "Optional: stop a false positive from blocking Crafthost",
+                "Windows Defender false positive",
+                "Fix a false Trojan warning with one folder exclusion",
                 |ui| {
-                    if theme::ghost_button(ui, "Check again").clicked() {
+                    if !checking && theme::ghost_button(ui, "Check again").clicked() {
                         recheck = true;
                     }
                 },
@@ -169,47 +200,188 @@ impl App {
                     .color(theme::muted()),
             );
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                match self.defender_exclusion {
-                    Some(true) => {
-                        theme::chip(ui, "Exclusion active", theme::accent());
-                    }
-                    Some(false) => {
-                        theme::chip(ui, "Not added", theme::muted());
-                        if self.defender_add.running() {
-                            ui.spinner();
-                            ui.label(
-                                RichText::new("Waiting for administrator approval...")
-                                    .size(10.5)
-                                    .color(theme::muted()),
-                            );
-                        } else if theme::primary_button(ui, "Add Defender exclusion").clicked() {
-                            add = true;
-                        }
-                    }
-                    None => {
+            ui.horizontal_wrapped(|ui| match status {
+                Some(true) => {
+                    theme::chip(ui, "Exclusion active", theme::accent());
+                }
+                Some(false) => {
+                    theme::chip(ui, "Not added", theme::muted());
+                    if running {
                         ui.spinner();
                         ui.label(
-                            RichText::new("Checking Defender...")
+                            RichText::new("Waiting for administrator approval...")
+                                .size(10.5)
+                                .color(theme::muted()),
+                        );
+                    } else if theme::primary_button(ui, "Fix Defender warning").clicked() {
+                        open = true;
+                    }
+                }
+                None => {
+                    if let Some(error) = &check_error {
+                        ui.label(
+                            RichText::new(format!("Could not check Windows Defender: {error}"))
+                                .size(10.5)
+                                .color(theme::red()),
+                        );
+                    } else {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Checking Windows Defender...")
                                 .size(10.5)
                                 .color(theme::muted()),
                         );
                     }
                 }
             });
+            if let Some(error) = &last_error {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!("The last Defender attempt failed: {error}"))
+                        .size(10.5)
+                        .color(theme::red()),
+                );
+            }
             help_text(
                 ui,
-                "Windows shows a UAC prompt for this change. Only this Crafthost folder is excluded; other folders and servers are not changed.",
+                "Fix Defender warning explains the change and asks you to confirm first. It adds only one exclusion for this Crafthost folder. Windows then shows a UAC prompt; nothing changes if you cancel.",
             );
         });
         if recheck {
             self.defender_checked = false;
             self.defender_exclusion = None;
+            self.defender_check_error = None;
+            self.defender_error = None;
         }
-        if add {
+        if open {
+            self.defender_confirm_open = true;
+            self.defender_error = None;
+        }
+    }
+
+    /// Confirmation window for the Defender exclusion. It explains the exact
+    /// change and the UAC prompt before the Add exclusion button can start
+    /// PowerShell. Cancel never calls the helper.
+    pub fn defender_confirm_dialog(&mut self, ctx: &egui::Context) {
+        self.defender_poll();
+        if !self.defender_confirm_open {
+            return;
+        }
+        let Some(folder) = crate::firewall::app_folder() else {
+            self.defender_confirm_open = false;
+            return;
+        };
+        let running = self.defender_add.running();
+        let error = self.defender_error.clone();
+        let command = crate::firewall::defender_fallback_command(&folder);
+        let mut confirm = false;
+        let mut cancel = false;
+        let mut copy = false;
+        egui::Window::new("Fix Windows Defender warning")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(theme::dialog_width(ctx, 600.0))
+            .show(ctx, |ui| {
+                ui.set_width(theme::dialog_content_width(ui, 580.0));
+                ui.label(
+                    RichText::new("Stop the false Trojan warning")
+                        .size(14.0)
+                        .strong()
+                        .color(theme::text_strong()),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(crate::firewall::defender_explanation(&folder))
+                        .size(11.0)
+                        .color(theme::muted()),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("What happens when you click Add exclusion")
+                        .size(11.5)
+                        .strong()
+                        .color(theme::text_strong()),
+                );
+                ui.label(
+                    RichText::new(
+                        "Crafthost starts PowerShell with administrator rights and runs Add-MpPreference -ExclusionPath for this folder only. Windows will now show a User Account Control (UAC) confirmation window. Click Yes in that window to allow the change. If you click Cancel here, close the UAC window, or your account cannot approve it, nothing changes.",
+                    )
+                    .size(11.0)
+                    .color(theme::muted()),
+                );
+                ui.add_space(8.0);
+                if running {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Waiting for administrator approval in the UAC window...")
+                                .size(11.0)
+                                .color(theme::muted()),
+                        );
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        if theme::primary_button(ui, "Add exclusion").clicked() {
+                            confirm = true;
+                        }
+                        if theme::ghost_button(ui, "Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                }
+                if let Some(error) = &error {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("The Defender exclusion was not added: {error}"))
+                            .size(11.0)
+                            .color(theme::red()),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Manual fallback")
+                        .size(11.5)
+                        .strong()
+                        .color(theme::text_strong()),
+                );
+                ui.label(
+                    RichText::new(
+                        "If the automatic way fails, open PowerShell as administrator (right-click Start, then Terminal (Admin) or Windows PowerShell (Admin)) and run this exact command:",
+                    )
+                    .size(10.5)
+                    .color(theme::muted()),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&command)
+                                .monospace()
+                                .size(10.0)
+                                .color(theme::text()),
+                        )
+                        .selectable(true),
+                    );
+                    if theme::ghost_button(ui, "Copy command").clicked() {
+                        copy = true;
+                    }
+                });
+            });
+        if copy {
+            self.ctx.copy_text(command);
+            self.toast("Copied the Defender fallback command.", false);
+        }
+        if confirm {
+            let adder = Arc::clone(&self.defender_adder);
             let path = folder.clone();
-            self.defender_add
-                .spawn(move || Ok(crate::firewall::add_defender_exclusion(&path)));
+            self.defender_add.spawn(move || Ok(adder(&path)));
+            self.defender_error = None;
+        }
+        if cancel {
+            self.defender_confirm_open = false;
+            self.defender_error = None;
         }
     }
 
