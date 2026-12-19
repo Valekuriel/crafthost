@@ -10,6 +10,7 @@ pub mod enroll;
 pub mod identity;
 pub mod local;
 pub mod nodes;
+pub mod pairing;
 pub mod protocol;
 pub mod provision;
 pub mod remote;
@@ -34,6 +35,12 @@ pub use enroll::{
 pub use identity::{load_or_create as ensure_identity, NodeIdentity};
 pub use local::LocalNode;
 pub use nodes::{NodeRecord, NodeRegistry, NodeStatus, LOCAL_NODE_ID, NODES_FILE};
+pub use pairing::{
+    accept_panel_pairing, enroll_panel_with_pairing, format_pairing_code, generate_pairing_code,
+    normalize_pairing_code, pairing_join_token, IssuedPairing, PairingInput, PairingLimiter,
+    PairingOffer, PairingOffers, PAIRING_FILE, PAIRING_LOCK_SECS, PAIRING_MAX_FAILURES,
+    PAIRING_TTL_SECS,
+};
 pub use protocol::{
     BackupCreateRequest, BackupPruneRequest, BackupRestoreRequest, CleanupJavaRequest, ConsoleLine,
     FileChunk, FileUploadRequest, InstallFileRequest, InstallJavaRequest, NodeReply, NodeRequest,

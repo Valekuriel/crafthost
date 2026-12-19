@@ -46,6 +46,10 @@ Commands:
   mode portable [--path <dir>]      Remove the program folder from the PATH
   node [--port <port>]              Run the headless local node agent on
                                     127.0.0.1 only
+  node pair [--address <url>] [--port <port>]
+                                    Pair this device: create a 10-minute,
+                                    one-time pairing code with address, port
+                                    and certificate fingerprint
   gui, open                         Open the desktop app
   completions <shell>               Install tab completion (bash, zsh, fish,
                                     powershell)
@@ -99,6 +103,7 @@ pub enum Command {
     ModeInstall,
     ModePortable { path: Option<PathBuf> },
     Node { port: u16 },
+    NodePair { address: String, port: u16 },
     Open,
     Completions(String),
     Tui,
@@ -517,6 +522,9 @@ fn parse_create(args: &[String]) -> Result<CreateOptions, Failure> {
 }
 
 fn parse_node(args: &[String]) -> Result<Command, Failure> {
+    if args.first().map(String::as_str) == Some("pair") {
+        return parse_node_pair(&args[1..]);
+    }
     let mut port = crate::node::DEFAULT_NODE_PORT;
     let mut index = 0;
     while index < args.len() {
@@ -545,6 +553,85 @@ fn parse_node(args: &[String]) -> Result<Command, Failure> {
         }
     }
     Ok(Command::Node { port })
+}
+
+fn parse_node_pair(args: &[String]) -> Result<Command, Failure> {
+    let mut port: Option<u16> = None;
+    let mut address: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--port" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(usage(
+                        "--port needs a port number.",
+                        "Use: crafthost node pair [--address <https://host:port>] [--port <port>]",
+                    ));
+                };
+                let parsed = value.parse::<u16>().map_err(|_| {
+                    usage(
+                        format!("invalid node port: {value}"),
+                        "Use a port from 1 to 65535.",
+                    )
+                })?;
+                if parsed == 0 {
+                    return Err(usage(
+                        "the node pairing port must not be 0.",
+                        "Use the HTTPS port other machines should connect to, for example 38412.",
+                    ));
+                }
+                port = Some(parsed);
+                index += 2;
+            }
+            "--address" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(usage(
+                        "--address needs an HTTPS address.",
+                        "Use: crafthost node pair --address https://host:38412",
+                    ));
+                };
+                if value.starts_with("--") {
+                    return Err(usage(
+                        "--address needs an HTTPS address.",
+                        "Use: crafthost node pair --address https://host:38412",
+                    ));
+                }
+                address = Some(value.clone());
+                index += 2;
+            }
+            other => {
+                return Err(usage(
+                    format!("unknown option for node pair: {other}"),
+                    "Use: crafthost node pair [--address <https://host:port>] [--port <port>]",
+                ))
+            }
+        }
+    }
+    let (address, port) = match (address, port) {
+        (Some(address), Some(port)) => (address, port),
+        (Some(address), None) => {
+            let endpoint =
+                crate::node::validate_endpoint(&address, &"00".repeat(32)).map_err(|error| {
+                    usage(
+                        error,
+                        "Use: crafthost node pair --address https://host:38412",
+                    )
+                })?;
+            if endpoint.scheme != "https" {
+                return Err(usage(
+                    "the pairing address must start with https://",
+                    "Use: crafthost node pair --address https://host:38412",
+                ));
+            }
+            (address, endpoint.port)
+        }
+        (None, Some(port)) => (format!("https://127.0.0.1:{port}"), port),
+        (None, None) => {
+            let port = crate::node::DEFAULT_NODE_PORT;
+            (format!("https://127.0.0.1:{port}"), port)
+        }
+    };
+    Ok(Command::NodePair { address, port })
 }
 
 fn parse_mode(args: &[String]) -> Result<Command, Failure> {
@@ -706,6 +793,7 @@ fn execute(
         Command::ModeInstall => mode_install(out),
         Command::ModePortable { path } => mode_portable(path.as_deref(), out),
         Command::Node { port } => run_node(port, identity_dir, out),
+        Command::NodePair { address, port } => run_node_pair(&address, port, identity_dir, out),
         Command::Open => open_desktop(out),
         Command::Completions(shell) => install_completions(&shell, out),
         Command::Tui => crate::tui::run(out, err),
@@ -737,6 +825,58 @@ fn run_node(port: u16, identity_dir: Option<&Path>, out: &mut dyn Write) -> Resu
     let _ = writeln!(out, "Press Ctrl+C to stop.");
     let _ = out.flush();
     server.wait_forever();
+}
+
+/// Prints a short-lived pairing code for this node. No socket is opened and
+/// the raw code is shown only in this output; the stored offer keeps hashes,
+/// the HTTPS address, the port and the TLS certificate fingerprint.
+fn run_node_pair(
+    address: &str,
+    port: u16,
+    identity_dir: Option<&Path>,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
+    let dir = identity_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::model::data_dir);
+    let identity = crate::node::ensure_identity(&dir)
+        .map_err(|error| Failure::new(format!("could not load the node identity: {error}")))?;
+    let tls_identity = crate::node::TlsIdentity::load_or_create(&dir, "node", "crafthost-node")
+        .map_err(|error| Failure::new(format!("could not load the node certificate: {error}")))?;
+    let mut offers = crate::node::PairingOffers::load(&dir)
+        .map_err(|error| Failure::new(format!("could not load pairing codes: {error}")))?;
+    let now = crate::schedule::unix_now();
+    let issued = offers
+        .issue(
+            &identity,
+            address,
+            port,
+            &tls_identity.fingerprint,
+            now,
+            crate::node::PAIRING_TTL_SECS,
+        )
+        .map_err(Failure::new)?;
+    offers
+        .save(&dir)
+        .map_err(|error| Failure::new(format!("could not save the pairing code: {error}")))?;
+    let link = issued.pairing_link().map_err(Failure::new)?;
+    let _ = writeln!(out, "Pair this device");
+    let _ = writeln!(out, "Pairing code: {}", issued.display_code());
+    let _ = writeln!(out, "Valid for 10 minutes, single use.");
+    let _ = writeln!(out, "Address: {}", issued.offer.address);
+    let _ = writeln!(out, "Port: {}", issued.offer.port);
+    let _ = writeln!(
+        out,
+        "Certificate fingerprint: {}",
+        issued.offer.certificate_fingerprint
+    );
+    let _ = writeln!(out, "Pairing link: {link}");
+    let _ = writeln!(
+        out,
+        "Enter the code under Nodes > Pairing code on this computer. On another computer, paste the pairing link there instead."
+    );
+    let _ = out.flush();
+    Ok(())
 }
 
 /// Builds a CLI app and applies the local login policy:
@@ -3146,6 +3286,38 @@ mod tests {
         assert!(parse(&["node", "--port"]).is_err());
         assert!(parse(&["node", "--port", "70000"]).is_err());
         assert!(parse(&["node", "--wat"]).is_err());
+        assert_eq!(
+            parse(&["node", "pair"]).unwrap(),
+            Command::NodePair {
+                address: format!("https://127.0.0.1:{}", crate::node::DEFAULT_NODE_PORT),
+                port: crate::node::DEFAULT_NODE_PORT,
+            }
+        );
+        assert_eq!(
+            parse(&["node", "pair", "--port", "38412"]).unwrap(),
+            Command::NodePair {
+                address: "https://127.0.0.1:38412".to_string(),
+                port: 38412,
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "node",
+                "pair",
+                "--address",
+                "https://node.example.test:38412"
+            ])
+            .unwrap(),
+            Command::NodePair {
+                address: "https://node.example.test:38412".to_string(),
+                port: 38412,
+            }
+        );
+        assert!(parse(&["node", "pair", "--port"]).is_err());
+        assert!(parse(&["node", "pair", "--port", "0"]).is_err());
+        assert!(parse(&["node", "pair", "--address"]).is_err());
+        assert!(parse(&["node", "pair", "--address", "http://127.0.0.1:38412"]).is_err());
+        assert!(parse(&["node", "pair", "--wat"]).is_err());
     }
 
     #[cfg(windows)]

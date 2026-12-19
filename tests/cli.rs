@@ -589,6 +589,10 @@ fn node_command_is_documented_and_rejects_bad_options_without_listening() {
     let (code, out, err) = run(&["--help"], AppConfig::default());
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("node [--port <port>]"), "{out}");
+    assert!(
+        out.contains("node pair [--address <url>] [--port <port>]"),
+        "{out}"
+    );
     assert!(out.contains("127.0.0.1 only"), "{out}");
 
     let (code, _, err) = run(&["node", "--port", "70000"], AppConfig::default());
@@ -602,4 +606,71 @@ fn node_command_is_documented_and_rejects_bad_options_without_listening() {
     let (code, _, err) = run(&["node", "--wat"], AppConfig::default());
     assert_eq!(code, 2);
     assert!(err.contains("unknown option for node: --wat"), "{err}");
+}
+
+#[test]
+fn node_pair_prints_a_one_time_code_with_address_port_and_fingerprint() {
+    let data = Scratch::new();
+    let (code, out, err) = run_identity(
+        &["node", "pair", "--port", "38412"],
+        AppConfig::default(),
+        &data.0,
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Pair this device"), "{out}");
+    assert!(out.contains("Pairing code: "), "{out}");
+    assert!(out.contains("Address: https://127.0.0.1:38412"), "{out}");
+    assert!(out.contains("Port: 38412"), "{out}");
+    assert!(out.contains("Certificate fingerprint: "), "{out}");
+    assert!(out.contains("Pairing link: crafthost-pair:"), "{out}");
+    assert!(out.contains("Valid for 10 minutes, single use."), "{out}");
+    let display = out
+        .lines()
+        .find_map(|line| line.strip_prefix("Pairing code: "))
+        .expect("pairing code line")
+        .trim()
+        .to_string();
+    assert_eq!(display.len(), 9, "code is printed as XXXX-XXXX: {display}");
+    assert!(!display.contains(['0', 'O', '1', 'I']), "{display}");
+    let offers = crafthost::node::PairingOffers::load(&data.0).unwrap();
+    assert_eq!(offers.offers.len(), 1);
+    let parsed = crafthost::node::normalize_pairing_code(&display).unwrap();
+    assert!(offers
+        .check_code(&parsed, crafthost::schedule::unix_now())
+        .is_ok());
+    let stored = fs::read_to_string(data.0.join(crafthost::node::PAIRING_FILE)).unwrap();
+    assert!(!stored.contains(&parsed), "raw code must not be stored");
+    assert!(offers.offers[0].address.starts_with("https://"));
+    assert_eq!(offers.offers[0].port, 38412);
+    assert_eq!(offers.offers[0].certificate_fingerprint.len(), 64);
+
+    // A pairing code is refused for plain HTTP addresses on the node side.
+    let (code, _, err) = run_identity(
+        &["node", "pair", "--address", "http://127.0.0.1:38412"],
+        AppConfig::default(),
+        &data.0,
+        "",
+    );
+    assert_eq!(code, 2);
+    assert!(err.contains("https://"), "{err}");
+
+    let data2 = Scratch::new();
+    let (code, out, err) = run_identity(
+        &[
+            "node",
+            "pair",
+            "--address",
+            "https://node.example.test:38412",
+        ],
+        AppConfig::default(),
+        &data2.0,
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("Address: https://node.example.test:38412"),
+        "{out}"
+    );
+    assert!(out.contains("Port: 38412"), "{out}");
 }

@@ -23794,13 +23794,129 @@ fn nodes_screen_shows_local_node_and_remote_actions() {
     assert!(harness.query_by_label("Test").is_some());
     assert!(harness.query_by_label("Disable").is_some());
     assert!(harness.query_by_label("Remove").is_some());
-    assert!(harness.query_by_label("Create join token").is_some());
+    // The simple pairing path is visible; the manual fields start collapsed.
+    assert!(harness
+        .query_by_label("A node is another machine that hosts Crafthost servers and that this app manages with it.")
+        .is_some());
+    assert!(harness.query_by_label("Pairing code").is_some());
     assert!(harness.query_by_label("Add node").is_some());
     assert!(harness.query_by_label("Add remote node").is_some());
+    assert!(harness.query_by_label("Advanced").is_some());
+    assert!(harness.query_by_label("Create join token").is_none());
+    assert!(harness.query_by_label("Certificate fingerprint").is_none());
+    harness.get_by_label("Advanced").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Manual setup").is_some());
+    assert!(harness.query_by_label("Create join token").is_some());
+    assert!(harness.query_by_label("Node name").is_some());
+    assert!(harness.query_by_label("HTTPS address").is_some());
+    assert!(harness.query_by_label("Certificate fingerprint").is_some());
+    assert!(harness.query_by_label("Join token").is_some());
     // Only the remote node has action buttons: one each, never the local row.
     assert_eq!(harness.query_all_by_label("Remove").count(), 1);
     assert_eq!(harness.query_all_by_label("Test").count(), 1);
     assert_eq!(harness.query_all_by_label("Disable").count(), 1);
+}
+
+struct PairingTransport {
+    calls: Mutex<usize>,
+    fingerprint: String,
+}
+
+impl crafthost::node::NodeTransport for PairingTransport {
+    fn enroll(
+        &self,
+        _target: &crafthost::node::NodeTarget,
+        request: &crafthost::node::EnrollmentRequest,
+    ) -> Result<crafthost::node::EnrollmentResponse, String> {
+        *self.calls.lock().unwrap() += 1;
+        assert_eq!(request.join_token.len(), 64);
+        Ok(crafthost::node::EnrollmentResponse {
+            protocol_version: crafthost::node::PROTOCOL_VERSION,
+            ok: true,
+            node: Some(crafthost::node::EnrolledNode {
+                id: "paired-node-1".to_string(),
+                name: "Paired machine".to_string(),
+                agent_version: "0.4.1".to_string(),
+                certificate_fingerprint: self.fingerprint.clone(),
+            }),
+            error: None,
+        })
+    }
+
+    fn call(
+        &self,
+        _target: &crafthost::node::NodeTarget,
+        _node_token_hash: &str,
+        _panel_token: &str,
+        _request: &crafthost::node::WireRequest,
+    ) -> Result<crafthost::node::WireResponse, String> {
+        Err("no rpc in pairing test".to_string())
+    }
+}
+
+#[test]
+fn pairing_code_adds_a_node_once_and_locks_after_wrong_codes() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.identity_persisted = false;
+    let fingerprint = "ab".repeat(32);
+    let now = crafthost::schedule::unix_now();
+    let dir = crafthost::model::data_dir();
+    let mut offers = crafthost::node::PairingOffers::default();
+    let issued = offers
+        .issue(
+            &app.node_identity,
+            "https://node.example.test:38412",
+            38412,
+            &fingerprint,
+            now,
+            crafthost::node::PAIRING_TTL_SECS,
+        )
+        .unwrap();
+    offers.save(&dir).unwrap();
+    let transport = Arc::new(PairingTransport {
+        calls: Mutex::new(0),
+        fingerprint,
+    });
+    app.node_transport = transport.clone();
+    app.nodes_ui.pairing_code = issued.display_code();
+    let record = app
+        .add_node_with_pairing_code(&app.nodes_ui.pairing_code.clone())
+        .expect("pairing code adds the node");
+    assert_eq!(record.name, "Paired machine");
+    assert_eq!(record.address, "https://node.example.test:38412");
+    assert_eq!(record.certificate_fingerprint, "ab".repeat(32));
+    assert!(app.nodes_ui.pairing_code.is_empty());
+    assert_eq!(*transport.calls.lock().unwrap(), 1);
+    let reuse = app
+        .add_node_with_pairing_code(&issued.display_code())
+        .unwrap_err();
+    assert!(reuse.contains("already used"), "{reuse}");
+    assert_eq!(*transport.calls.lock().unwrap(), 1);
+
+    // Five wrong codes lock the field for five minutes, even for a new code.
+    for _ in 0..crafthost::node::PAIRING_MAX_FAILURES {
+        assert!(app.add_node_with_pairing_code("ZZZZ-ZZZZ").is_err());
+    }
+    let mut fresh = crafthost::node::PairingOffers::default();
+    let valid = fresh
+        .issue(
+            &app.node_identity,
+            "https://node.example.test:38412",
+            38412,
+            &"ab".repeat(32),
+            now,
+            crafthost::node::PAIRING_TTL_SECS,
+        )
+        .unwrap();
+    let locked = app
+        .add_node_with_pairing_code(&valid.display_code())
+        .unwrap_err();
+    assert!(locked.contains("Too many pairing attempts"), "{locked}");
+    assert_eq!(*transport.calls.lock().unwrap(), 1);
 }
 
 /// Stateful in-memory node transport for the Step 5 remote-server tests.
@@ -24673,13 +24789,23 @@ fn settings_screens_explain_options_with_short_help_lines() {
         for help in [
         "Refresh capacity reads CPU, memory and disk from reachable nodes. Offline or disabled nodes show no numbers.",
         "Test checks the connection. Disable keeps the record but stops using the node. Reconnect retries an offline node. Remove forgets it on this computer.",
+        "Pairing code: 8 characters, valid for 10 minutes and single use. On another computer, paste the pairing link from the node here instead.",
+    ] {
+        assert!(
+            harness.query_by_label(help).is_some(),
+            "Nodes window must show the help line: {help}"
+        );
+    }
+        harness.get_by_label("Advanced").click();
+        harness.run_steps(2);
+        for help in [
         "Node name: a label to recognize this machine. HTTPS address: the remote node address; port 443 is used without one.",
         "Certificate fingerprint: SHA-256 hash of the node's TLS certificate. Join token: the one-time token from that node.",
         "Create join token makes a one-time token for another machine; it expires and is shown once.",
     ] {
         assert!(
             harness.query_by_label(help).is_some(),
-            "Nodes window must show the help line: {help}"
+            "Advanced must show the help line: {help}"
         );
     }
     }

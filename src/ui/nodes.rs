@@ -11,7 +11,7 @@ use crate::app::App;
 use crate::audit;
 use crate::node::{
     self, IssuedJoinToken, JoinTokens, NodeRecord, NodeRegistry, NodeStats, NodeStatus, NodeTarget,
-    NodeToken,
+    NodeToken, PairingLimiter,
 };
 use crate::schedule;
 use crate::theme;
@@ -22,6 +22,8 @@ pub struct NodesUi {
     pub open: bool,
     pub error: Option<String>,
     pub notice: Option<String>,
+    pub pairing_code: String,
+    pub pairing_limiter: PairingLimiter,
     pub new_name: String,
     pub new_address: String,
     pub new_fingerprint: String,
@@ -35,6 +37,7 @@ pub struct NodesUi {
 enum NodesAction {
     CreateToken,
     RefreshStats,
+    AddPairing,
     Add,
     Test(String),
     Reconnect(String),
@@ -271,6 +274,55 @@ impl App {
         Ok(record)
     }
 
+    /// Pairs a remote node with a short one-time code (or a pairing link). The
+    /// code resolves the node's HTTPS address, port and certificate
+    /// fingerprint from the node's pairing offer, then runs the regular
+    /// pinned-TLS enrollment. Wrong codes are rate-limited and the code is
+    /// consumed after one successful pairing.
+    pub fn add_node_with_pairing_code(&mut self, input: &str) -> Result<NodeRecord, String> {
+        self.require_node_manager()?;
+        let now = schedule::unix_now();
+        self.nodes_ui.pairing_limiter.ensure_allowed(now)?;
+        let previous_nodes = self.nodes.clone();
+        let previous_tokens = self.join_tokens.clone();
+        let panel_token = self.panel_token()?;
+        let panel_fingerprint = self.panel_certificate_fingerprint()?;
+        let dir = crate::model::data_dir();
+        let mut offers = node::PairingOffers::load(&dir)?;
+        let transport = std::sync::Arc::clone(&self.node_transport);
+        let record = match node::enroll_panel_with_pairing(
+            transport.as_ref(),
+            &mut self.nodes,
+            &mut offers,
+            &panel_token,
+            &panel_fingerprint,
+            input,
+            now,
+        ) {
+            Ok(record) => record,
+            Err(error) => {
+                self.nodes_ui.pairing_limiter.record_failure(now);
+                return Err(error);
+            }
+        };
+        if self.identity_persisted || std::env::var_os("CRAFTHOST_DATA_DIR").is_some() {
+            if let Err(error) = offers.save(&dir).and_then(|_| self.save_node_state()) {
+                self.nodes = previous_nodes;
+                self.join_tokens = previous_tokens;
+                return Err(error);
+            }
+        }
+        self.nodes_ui.pairing_limiter.record_success();
+        self.nodes_ui.pairing_code.clear();
+        self.nodes_ui.notice = Some(format!("Node {} added.", record.name));
+        self.log_audit(
+            audit::action::NODE_ADD,
+            record.name.clone(),
+            format!("{} at {} (paired by code)", record.id, record.address),
+        );
+        Ok(record)
+    }
+
     /// Accepts an enrollment request sent outbound by a node. The panel token
     /// and single-use join token are checked before the record is stored.
     pub fn accept_outbound_enrollment(
@@ -416,6 +468,12 @@ impl App {
                 }
             }
             NodesAction::RefreshStats => self.refresh_node_stats(),
+            NodesAction::AddPairing => {
+                let code = self.nodes_ui.pairing_code.clone();
+                if let Err(error) = self.add_node_with_pairing_code(&code) {
+                    self.nodes_ui.error = Some(error);
+                }
+            }
             NodesAction::Add => {
                 let name = self.nodes_ui.new_name.trim().to_string();
                 let address = self.nodes_ui.new_address.trim().to_string();
@@ -525,6 +583,7 @@ impl App {
         let stats = self.nodes_ui.stats.clone();
 
         let mut open = self.nodes_ui.open;
+        let mut pairing_code = self.nodes_ui.pairing_code.clone();
         let mut close_clicked = false;
         let mut error = self.nodes_ui.error.take();
         let mut notice = self.nodes_ui.notice.take();
@@ -542,6 +601,14 @@ impl App {
             .default_width(theme::dialog_width(ctx, 760.0))
             .show(ctx, |ui| {
                 ui.set_width(theme::dialog_content_width(ui, 730.0));
+                ui.label(
+                    RichText::new(
+                        "A node is another machine that hosts Crafthost servers and that this app manages with it.",
+                    )
+                    .size(11.5)
+                    .color(theme::text_strong()),
+                );
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Machines").size(14.0).strong());
                     let count = match records.len() {
@@ -772,80 +839,109 @@ impl App {
                         ui.label(RichText::new("Add remote node").size(13.0).strong());
                         ui.label(
                             RichText::new(
-                                "Create a one-time join token here. Configure the same token on the node, then enter the node's HTTPS address and certificate fingerprint. Plain HTTP is refused for a remote address.",
+                                "On the node machine, run `crafthost node pair` (Pair this device) to get an 8-character pairing code. Enter it here. The code brings the HTTPS address, port and certificate fingerprint; TLS and the fingerprint check stay on.",
                             )
                             .size(10.5)
                             .color(theme::muted()),
                         );
+                        ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.add_enabled_ui(can_manage, |ui| {
-                                if theme::primary_button(ui, "Create join token").clicked() {
-                                    action = Some(NodesAction::CreateToken);
+                                labelled_field(ui, "Pairing code", &mut pairing_code, 220.0);
+                            });
+                            let can_pair = can_manage && !pairing_code.trim().is_empty();
+                            ui.add_enabled_ui(can_pair, |ui| {
+                                if theme::primary_button(ui, "Add node").clicked() {
+                                    action = Some(NodesAction::AddPairing);
                                 }
                             });
-                            if let Some(issued) = &issued {
+                        });
+                        help_text(
+                            ui,
+                            "Pairing code: 8 characters, valid for 10 minutes and single use. On another computer, paste the pairing link from the node here instead.",
+                        );
+                        ui.add_space(6.0);
+                        egui::CollapsingHeader::new("Advanced")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Manual setup").size(12.5).strong());
                                 ui.label(
-                                    RichText::new(format!(
-                                        "Expires {}",
-                                        last_seen_label(issued.expires_at)
-                                    ))
+                                    RichText::new(
+                                        "Create a one-time join token here. Configure the same token on the node, then enter the node's HTTPS address and certificate fingerprint. Plain HTTP is refused for a remote address.",
+                                    )
                                     .size(10.5)
                                     .color(theme::muted()),
                                 );
-                            }
-                        });
-                        if let Some(issued) = &issued {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new("Join token (shown once):")
-                                        .size(10.5)
-                                        .color(theme::muted()),
+                                ui.horizontal(|ui| {
+                                    ui.add_enabled_ui(can_manage, |ui| {
+                                        if theme::primary_button(ui, "Create join token").clicked() {
+                                            action = Some(NodesAction::CreateToken);
+                                        }
+                                    });
+                                    if let Some(issued) = &issued {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Expires {}",
+                                                last_seen_label(issued.expires_at)
+                                            ))
+                                            .size(10.5)
+                                            .color(theme::muted()),
+                                        );
+                                    }
+                                });
+                                if let Some(issued) = &issued {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new("Join token (shown once):")
+                                                .size(10.5)
+                                                .color(theme::muted()),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&issued.token).monospace().size(10.5),
+                                            )
+                                            .selectable(true),
+                                        );
+                                    });
+                                }
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    labelled_field(ui, "Node name", &mut new_name, 180.0);
+                                    labelled_field(ui, "HTTPS address", &mut new_address, 220.0);
+                                });
+                                ui.horizontal(|ui| {
+                                    labelled_field(
+                                        ui,
+                                        "Certificate fingerprint",
+                                        &mut new_fingerprint,
+                                        280.0,
+                                    );
+                                    labelled_field(ui, "Join token", &mut join_token, 220.0);
+                                });
+                                help_text(
+                                    ui,
+                                    "Node name: a label to recognize this machine. HTTPS address: the remote node address; port 443 is used without one.",
                                 );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&issued.token).monospace().size(10.5),
-                                    )
-                                    .selectable(true),
+                                help_text(
+                                    ui,
+                                    "Certificate fingerprint: SHA-256 hash of the node's TLS certificate. Join token: the one-time token from that node.",
                                 );
+                                help_text(
+                                    ui,
+                                    "Create join token makes a one-time token for another machine; it expires and is shown once.",
+                                );
+                                ui.add_space(4.0);
+                                let can_add = can_manage
+                                    && !new_name.trim().is_empty()
+                                    && !new_address.trim().is_empty()
+                                    && !new_fingerprint.trim().is_empty()
+                                    && !join_token.trim().is_empty();
+                                ui.add_enabled_ui(can_add, |ui| {
+                                    if theme::primary_button(ui, "Add node").clicked() {
+                                        action = Some(NodesAction::Add);
+                                    }
+                                });
                             });
-                        }
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            labelled_field(ui, "Node name", &mut new_name, 180.0);
-                            labelled_field(ui, "HTTPS address", &mut new_address, 220.0);
-                        });
-                        ui.horizontal(|ui| {
-                            labelled_field(
-                                ui,
-                                "Certificate fingerprint",
-                                &mut new_fingerprint,
-                                280.0,
-                            );
-                            labelled_field(ui, "Join token", &mut join_token, 220.0);
-                        });
-                        help_text(
-                            ui,
-                            "Node name: a label to recognize this machine. HTTPS address: the remote node address; port 443 is used without one.",
-                        );
-                        help_text(
-                            ui,
-                            "Certificate fingerprint: SHA-256 hash of the node's TLS certificate. Join token: the one-time token from that node.",
-                        );
-                        help_text(
-                            ui,
-                            "Create join token makes a one-time token for another machine; it expires and is shown once.",
-                        );
-                        ui.add_space(4.0);
-                        let can_add = can_manage
-                            && !new_name.trim().is_empty()
-                            && !new_address.trim().is_empty()
-                            && !new_fingerprint.trim().is_empty()
-                            && !join_token.trim().is_empty();
-                        ui.add_enabled_ui(can_add, |ui| {
-                            if theme::primary_button(ui, "Add node").clicked() {
-                                action = Some(NodesAction::Add);
-                            }
-                        });
                     },
                 );
                 ui.add_space(6.0);
@@ -860,6 +956,7 @@ impl App {
         self.nodes_ui.open = open;
         self.nodes_ui.error = error.take();
         self.nodes_ui.notice = notice.take();
+        self.nodes_ui.pairing_code = pairing_code;
         self.nodes_ui.new_name = new_name;
         self.nodes_ui.new_address = new_address;
         self.nodes_ui.new_fingerprint = new_fingerprint;

@@ -227,7 +227,7 @@ pub struct NodeEnrollmentResult {
     pub node_token: NodeToken,
 }
 
-fn validate_request_common(request: &EnrollmentRequest) -> Result<(), String> {
+pub(crate) fn validate_request_common(request: &EnrollmentRequest) -> Result<(), String> {
     if request.protocol_version != PROTOCOL_VERSION {
         return Err(format!(
             "unsupported node protocol version {}; expected {PROTOCOL_VERSION}",
@@ -272,6 +272,28 @@ pub fn accept_panel_enrollment(
     {
         return Err("the join token does not match this node".to_string());
     }
+    finish_accept_panel_enrollment(request, identity)
+}
+
+/// Node side of a pairing-code enrollment. The pairing offer stores only the
+/// hash of the derived one-time join token, so the node never needs the raw
+/// short code after it was displayed.
+pub(crate) fn accept_panel_enrollment_with_hash(
+    request: &EnrollmentRequest,
+    identity: &NodeIdentity,
+    expected_join_token_hash: &str,
+) -> Result<NodeEnrollmentResult, String> {
+    validate_request_common(request)?;
+    if !hash_matches(expected_join_token_hash, &request.join_token) {
+        return Err("the pairing code does not match this node".to_string());
+    }
+    finish_accept_panel_enrollment(request, identity)
+}
+
+fn finish_accept_panel_enrollment(
+    request: &EnrollmentRequest,
+    identity: &NodeIdentity,
+) -> Result<NodeEnrollmentResult, String> {
     let fingerprint = tls::normalize_fingerprint(&request.certificate_fingerprint)?;
     let panel_fingerprint = tls::normalize_fingerprint(&request.panel_certificate_fingerprint)?;
     let access = NodeAccess {
