@@ -35,6 +35,9 @@ pub enum Status {
     StoppedUnexpectedly,
     Starting,
     Running,
+    /// A live process found on disk after a restart, without an attached
+    /// runtime handle. It counts as running so it is never started twice.
+    RunningUntracked,
     Stopping,
 }
 
@@ -45,6 +48,7 @@ impl Status {
             Status::StoppedUnexpectedly => "Stopped unexpectedly",
             Status::Starting => "Starting",
             Status::Running => "Online",
+            Status::RunningUntracked => "running (untracked)",
             Status::Stopping => "Stopping",
         }
     }
@@ -55,12 +59,16 @@ impl Status {
             Status::StoppedUnexpectedly => theme::red(),
             Status::Starting => theme::accent(),
             Status::Running => theme::accent(),
+            Status::RunningUntracked => theme::accent(),
             Status::Stopping => theme::accent(),
         }
     }
 
     pub fn is_active(&self) -> bool {
-        matches!(self, Status::Starting | Status::Running | Status::Stopping)
+        matches!(
+            self,
+            Status::Starting | Status::Running | Status::RunningUntracked | Status::Stopping
+        )
     }
 }
 

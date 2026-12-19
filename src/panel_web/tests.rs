@@ -122,6 +122,10 @@ impl Node for FakeNode {
 
     fn execute(&self, request: NodeRequest) -> Result<NodeReply, String> {
         match request {
+            NodeRequest::Health => Ok(NodeReply::Health(crate::node::NodeHealthInfo {
+                agent_version: crate::version::VERSION.to_string(),
+                protocol_version: crate::node::PROTOCOL_VERSION,
+            })),
             NodeRequest::Status { .. } => Ok(NodeReply::Status(self.status_value())),
             NodeRequest::Start(request) => {
                 self.started

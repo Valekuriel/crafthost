@@ -38,6 +38,7 @@ pub const MAX_HTTP_BODY: usize = 4 * 1024 * 1024;
 #[serde(tag = "type", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum WireOperation {
+    Health,
     Status {
         server_id: String,
     },
@@ -123,6 +124,7 @@ pub enum WireOperation {
 impl WireOperation {
     pub fn to_node_request(&self) -> NodeRequest {
         match self {
+            Self::Health => NodeRequest::Health,
             Self::Status { server_id } => NodeRequest::Status {
                 server_id: server_id.clone(),
             },
@@ -293,11 +295,13 @@ pub fn handle_wire_request(node: &dyn Node, request: &WireRequest) -> (u16, Wire
 /// a malformed or confused peer from passing an unrelated reply to the panel.
 pub fn reply_matches(operation: &WireOperation, reply: &NodeReply) -> bool {
     match operation {
+        WireOperation::Health => matches!(reply, NodeReply::Health(_)),
         WireOperation::Status { .. } => matches!(
             reply,
             NodeReply::Status(Status::Stopped)
                 | NodeReply::Status(Status::Starting)
                 | NodeReply::Status(Status::Running)
+                | NodeReply::Status(Status::RunningUntracked)
                 | NodeReply::Status(Status::Stopping)
                 | NodeReply::Status(Status::StoppedUnexpectedly)
         ),
@@ -727,6 +731,7 @@ mod tests {
             loader: "Paper".to_string(),
         };
         vec![
+            WireOperation::Health,
             WireOperation::Status {
                 server_id: "srv".to_string(),
             },
@@ -824,7 +829,7 @@ mod tests {
     fn protocol_round_trips_all_operations_over_http() {
         let root = scratch("roundtrip");
         let operations = all_operations(&root);
-        assert_eq!(operations.len(), 17);
+        assert_eq!(operations.len(), 18);
         for operation in operations {
             let wire = WireRequest::new(operation);
             let body = serde_json::to_vec(&wire).unwrap();

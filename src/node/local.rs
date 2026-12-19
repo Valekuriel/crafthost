@@ -54,6 +54,29 @@ impl LocalNode {
         let runtimes = self.runtimes.lock().unwrap_or_else(|e| e.into_inner());
         runtimes.get(id).map(use_runtime)
     }
+
+    /// Finds a saved server process that is still alive but has no runtime
+    /// handle in this node instance (for example after a panel restart). Stale
+    /// state files whose process is gone are removed so the server reads as
+    /// stopped.
+    fn untracked_process(
+        &self,
+        server_id: &str,
+    ) -> Option<crate::process_state::ServerProcessState> {
+        let state = crate::process_state::load_from(&self.state_root, server_id)
+            .ok()
+            .flatten()?;
+        if state.id != server_id {
+            return None;
+        }
+        match crate::process_state::check(&state) {
+            crate::process_state::ProcessCheck::Alive => Some(state),
+            _ => {
+                crate::process_state::remove_in(&self.state_root, server_id);
+                None
+            }
+        }
+    }
 }
 
 impl Node for LocalNode {
@@ -74,8 +97,21 @@ impl Node for LocalNode {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone(),
             )),
+            NodeRequest::Health => Ok(NodeReply::Health(crate::node::NodeHealthInfo {
+                agent_version: crate::version::VERSION.to_string(),
+                protocol_version: crate::node::PROTOCOL_VERSION,
+            })),
             NodeRequest::Start(request) => {
                 let mut runtimes = self.runtimes.lock().unwrap_or_else(|e| e.into_inner());
+                let active = runtimes
+                    .get(&request.config.id)
+                    .is_some_and(|runtime| runtime.live_status().is_active());
+                if !active && self.untracked_process(&request.config.id).is_some() {
+                    return Err(format!(
+                        "{} is already running (untracked). Stop the existing process before starting it again.",
+                        request.config.name
+                    ));
+                }
                 let runtime = runtimes
                     .entry(request.config.id.clone())
                     .or_insert_with(|| Runtime::with_state_dir(&self.ctx, self.state_root.clone()));
@@ -88,10 +124,20 @@ impl Node for LocalNode {
                 Ok(NodeReply::Unit)
             }
             NodeRequest::Stop { server_id } => {
-                let outcome = self
-                    .with_runtime(&server_id, Runtime::stop)
-                    .unwrap_or(crate::runtime::StopOutcome::NotRunning);
-                Ok(NodeReply::Stopped(outcome))
+                if let Some(outcome) = self.with_runtime(&server_id, Runtime::stop) {
+                    return Ok(NodeReply::Stopped(outcome));
+                }
+                if let Some(state) = self.untracked_process(&server_id) {
+                    let stopped = crate::process_state::terminate(&state);
+                    if stopped {
+                        crate::process_state::remove_in(&self.state_root, &server_id);
+                        return Ok(NodeReply::Stopped(crate::runtime::StopOutcome::Sent));
+                    }
+                    return Ok(NodeReply::Stopped(crate::runtime::StopOutcome::Failed(
+                        "could not stop the untracked server process".to_string(),
+                    )));
+                }
+                Ok(NodeReply::Stopped(crate::runtime::StopOutcome::NotRunning))
             }
             NodeRequest::Kill { server_id } => {
                 if let Some(runtime) = self
@@ -119,9 +165,13 @@ impl Node for LocalNode {
                 Ok(NodeReply::Confirmed(confirmed))
             }
             NodeRequest::Status { server_id } => {
-                let status = self
-                    .with_runtime(&server_id, Runtime::live_status)
-                    .unwrap_or(crate::runtime::Status::Stopped);
+                let status = match self.with_runtime(&server_id, Runtime::live_status) {
+                    Some(status) => status,
+                    None if self.untracked_process(&server_id).is_some() => {
+                        crate::runtime::Status::RunningUntracked
+                    }
+                    None => crate::runtime::Status::Stopped,
+                };
                 Ok(NodeReply::Status(status))
             }
             NodeRequest::Console {

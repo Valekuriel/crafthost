@@ -280,10 +280,17 @@
       row.lastElementChild.dataset.label = 'Node';
       row.append(el('td', '', node.status));
       row.lastElementChild.dataset.label = 'Status';
+      const lastSeen = node.last_seen
+        ? new Date(node.last_seen * 1000).toLocaleString()
+        : 'Never';
       const stats = node.stats || {};
       const cpu = stats.cpu_percent === null || stats.cpu_percent === undefined
         ? 'n/a'
         : `${Math.round(stats.cpu_percent)}%`;
+      row.append(el('td', '', lastSeen));
+      row.lastElementChild.dataset.label = 'Last response';
+      row.append(el('td', '', node.agent_version || 'unknown'));
+      row.lastElementChild.dataset.label = 'Agent';
       const memory = stats.memory_used_bytes === null || stats.memory_used_bytes === undefined
         ? `? / ${formatOptionalBytes(stats.memory_total_bytes)}`
         : `${formatBytes(stats.memory_used_bytes)} / ${formatOptionalBytes(stats.memory_total_bytes)}`;

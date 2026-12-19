@@ -10,8 +10,8 @@ use super::common::{card_header, help_text};
 use crate::app::App;
 use crate::audit;
 use crate::node::{
-    self, IssuedJoinToken, JoinTokens, NodeRecord, NodeRegistry, NodeStats, NodeStatus, NodeTarget,
-    NodeToken, PairingLimiter,
+    self, IssuedJoinToken, JoinTokens, NodeRecord, NodeRegistry, NodeStats, NodeStatus, NodeToken,
+    PairingLimiter,
 };
 use crate::schedule;
 use crate::theme;
@@ -368,51 +368,17 @@ impl App {
         if record.is_disabled() {
             return Err("This node is disabled.".to_string());
         }
-        let panel_token = self.panel_token()?;
-        let target = NodeTarget {
-            address: record.address.clone(),
-            certificate_fingerprint: record.certificate_fingerprint.clone(),
-        };
-        let result = self.node_transport.call(
-            &target,
-            &record.token_hash,
-            panel_token.as_str(),
-            &node::test_request(),
-        );
-        match result {
-            Ok(response) => match node::reply_from_wire(response) {
-                Ok(_) => {
-                    let now = schedule::unix_now();
-                    self.node_health.record_success(id, now);
-                    if let Some(saved) = self.nodes.find_mut(id) {
-                        saved.mark_seen(now);
-                    }
-                    let _ = self.save_node_state();
-                    self.nodes_ui.notice = Some(format!("Node {} is online.", record.name));
-                    self.log_audit(
-                        audit::action::NODE_TEST,
-                        record.name.clone(),
-                        "Connection test passed",
-                    );
-                    Ok(())
-                }
-                Err(error) => {
-                    self.node_health.record_failure(id, &error);
-                    if let Some(saved) = self.nodes.find_mut(id) {
-                        saved.status = NodeStatus::Offline;
-                    }
-                    let _ = self.save_node_state();
-                    Err(error)
-                }
-            },
-            Err(error) => {
-                self.node_health.record_failure(id, &error);
-                if let Some(saved) = self.nodes.find_mut(id) {
-                    saved.status = NodeStatus::Offline;
-                }
-                let _ = self.save_node_state();
-                Err(error)
+        match self.probe_node_internal(id) {
+            Ok(()) => {
+                self.nodes_ui.notice = Some(format!("Node {} is online.", record.name));
+                self.log_audit(
+                    audit::action::NODE_TEST,
+                    record.name.clone(),
+                    "Connection test passed",
+                );
+                Ok(())
             }
+            Err(error) => Err(error),
         }
     }
 
@@ -693,6 +659,14 @@ impl App {
                                     .color(theme::muted()),
                                 );
                                 ui.label(
+                                    RichText::new(format!(
+                                        "Agent {} | Local loopback service",
+                                        crate::version::VERSION
+                                    ))
+                                    .size(10.5)
+                                    .color(theme::muted()),
+                                );
+                                ui.label(
                                     RichText::new(stats_line(
                                         stats.get(node::LOCAL_NODE_ID),
                                     ))
@@ -752,7 +726,7 @@ impl App {
                                             );
                                             ui.label(
                                                 RichText::new(format!(
-                                                    "Agent {} | {} | id {}",
+                                                    "Agent {} | Last successful response: {} | id {}",
                                                     if record.agent_version.trim().is_empty() {
                                                         "unknown"
                                                     } else {

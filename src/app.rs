@@ -1406,6 +1406,7 @@ pub struct App {
     pub node_transport: Arc<dyn node::NodeTransport>,
     /// Last contact health for remote nodes, shared with every remote client.
     pub node_health: Arc<node::NodeHealth>,
+    pub node_health_job: Async<Vec<(String, Result<node::NodeHealthInfo, String>)>>,
     pub node_probe_at: HashMap<String, Instant>,
     pub remote_poll_at: Option<Instant>,
 
@@ -1667,6 +1668,20 @@ struct PendingPropertiesSave {
 /// The live command a running server needs for this save. The JVM can hold an
 /// old value even when the file already matches, in either direction, so every
 /// running save reconciles the whitelist instead of trusting the file.
+/// Local timestamp used in node health notices and the Nodes list.
+fn format_node_time(seconds: i64) -> String {
+    if seconds <= 0 {
+        return "an unknown time".to_string();
+    }
+    chrono::DateTime::from_timestamp(seconds, 0)
+        .map(|utc| {
+            utc.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| format!("{seconds}"))
+}
+
 fn whitelist_reconcile_command(status: Status, after: bool) -> Option<&'static str> {
     if status != Status::Running {
         return None;
@@ -1948,6 +1963,7 @@ impl App {
             nodes_ui: crate::ui::nodes::NodesUi::default(),
             node_transport: Arc::new(node::TlsNodeTransport),
             node_health: Arc::new(node::NodeHealth::default()),
+            node_health_job: Async::new(),
             node_probe_at: HashMap::new(),
             remote_poll_at: None,
             new: NewServerForm::default(),
@@ -3113,7 +3129,7 @@ impl App {
     fn sync_node_health(&mut self) {
         let snapshot = self.node_health.snapshot();
         let mut changed = false;
-        let mut went_offline: Vec<(String, String)> = Vec::new();
+        let mut went_offline: Vec<(String, i64, String)> = Vec::new();
         let mut came_online: Vec<String> = Vec::new();
         for record in &mut self.nodes.nodes {
             if record.is_disabled() {
@@ -3125,21 +3141,36 @@ impl App {
             match contact.online {
                 Some(true) => {
                     let status_changed = record.status != node::NodeStatus::Online;
-                    let seen_changed = record.last_seen != contact.last_contact;
                     if status_changed {
                         record.status = node::NodeStatus::Online;
                         came_online.push(record.name.clone());
                     }
-                    if seen_changed && contact.last_contact > record.last_seen {
+                    let seen_changed = contact.last_contact > record.last_seen;
+                    if seen_changed {
                         record.last_seen = contact.last_contact;
                     }
-                    changed |= status_changed || seen_changed;
+                    let version_changed = contact.agent_version != record.agent_version
+                        || (contact.protocol_version != 0
+                            && contact.protocol_version != record.protocol_version);
+                    if !contact.agent_version.is_empty() {
+                        record.agent_version = contact.agent_version.clone();
+                    }
+                    if contact.protocol_version != 0 {
+                        record.protocol_version = contact.protocol_version;
+                    }
+                    changed |= status_changed || seen_changed || version_changed;
                 }
                 Some(false) if record.status != node::NodeStatus::Offline => {
                     record.status = node::NodeStatus::Offline;
                     changed = true;
+                    let since = if contact.offline_since > 0 {
+                        contact.offline_since
+                    } else {
+                        contact.last_attempt
+                    };
                     went_offline.push((
                         record.name.clone(),
+                        since,
                         contact
                             .last_error
                             .clone()
@@ -3152,12 +3183,19 @@ impl App {
         if changed && self.identity_persisted {
             let _ = self.nodes.save(&crate::model::data_dir());
         }
-        for (name, error) in went_offline {
+        for (name, since, error) in went_offline {
+            let since = format_node_time(since);
             self.toast(
-                format!("Node {name} went offline: {error}. Its servers keep their last known state until the node returns."),
+                format!(
+                    "Node {name} is offline since {since}: {error}. Its servers keep their last known state until the node returns."
+                ),
                 true,
             );
-            self.log_audit(audit::action::NODE_OFFLINE, name, error);
+            self.log_audit(
+                audit::action::NODE_OFFLINE,
+                name,
+                format!("Offline since {since}: {error}"),
+            );
         }
         for name in came_online {
             self.log_audit(audit::action::NODE_ONLINE, name, "Node is online");
@@ -3237,7 +3275,7 @@ impl App {
         );
     }
 
-    fn probe_node_internal(&mut self, node_id: &str) -> Result<(), String> {
+    fn probe_node_transport(&self, node_id: &str) -> Result<(), String> {
         let Some(record) = self.nodes.find(node_id).cloned() else {
             return Err("That node is not enrolled.".to_string());
         };
@@ -3253,46 +3291,38 @@ impl App {
             &target,
             &record.token_hash,
             panel_token.as_str(),
-            &node::test_request(),
+            &node::health_request(),
         );
         match result {
             Ok(response) => match node::reply_from_wire(response) {
-                Ok(node::NodeReply::Status(_)) => {
+                Ok(node::NodeReply::Health(info)) => {
                     let now = schedule::unix_now();
-                    self.node_health.record_success(node_id, now);
-                    if let Some(saved) = self.nodes.find_mut(node_id) {
-                        saved.status = node::NodeStatus::Online;
-                        saved.last_seen = now;
-                    }
-                    if self.identity_persisted {
-                        let _ = self.nodes.save(&crate::model::data_dir());
-                    }
+                    self.node_health.record_health_success(node_id, now, &info);
                     Ok(())
                 }
                 Ok(_) => {
-                    let error = "the node returned an unexpected test reply".to_string();
+                    let error = "the node returned an unexpected health reply".to_string();
                     self.node_health.record_failure(node_id, &error);
                     Err(error)
                 }
                 Err(error) => {
                     self.node_health.record_failure(node_id, &error);
-                    if let Some(saved) = self.nodes.find_mut(node_id) {
-                        saved.status = node::NodeStatus::Offline;
-                    }
                     Err(error)
                 }
             },
             Err(error) => {
                 self.node_health.record_failure(node_id, &error);
-                if let Some(saved) = self.nodes.find_mut(node_id) {
-                    saved.status = node::NodeStatus::Offline;
-                }
-                if self.identity_persisted {
-                    let _ = self.nodes.save(&crate::model::data_dir());
-                }
                 Err(error)
             }
         }
+    }
+
+    pub(crate) fn probe_node_internal(&mut self, node_id: &str) -> Result<(), String> {
+        self.node_probe_at
+            .insert(node_id.to_string(), Instant::now());
+        let result = self.probe_node_transport(node_id);
+        self.sync_node_health();
+        result
     }
 
     /// Probes one remote node and brings it back online without a restart.
@@ -3377,44 +3407,102 @@ impl App {
         self.refresh_remote_server_internal(id);
     }
 
-    /// Polls enrolled nodes and every remote server. Called from the frame tick
-    /// and exposed for headless tests. Offline nodes are probed so a returning
-    /// node comes back without an app restart.
-    pub fn poll_remote_nodes(&mut self) {
-        let node_ids: Vec<String> = self
-            .nodes
-            .nodes
-            .iter()
-            .filter(|record| !record.is_disabled())
-            .map(|record| record.id.clone())
-            .collect();
-        let now = Instant::now();
-        for node_id in node_ids {
-            let offline = self
-                .node_health
-                .contact(&node_id)
-                .is_some_and(|c| c.online == Some(false))
-                || self.nodes.find(&node_id).is_some_and(|record| {
-                    matches!(
-                        record.status,
-                        node::NodeStatus::Offline | node::NodeStatus::Unknown
-                    )
-                });
-            let interval = if offline {
-                self.node_health.probe_backoff(&node_id)
-            } else {
-                Duration::from_secs(5)
-            };
-            let due = self
-                .node_probe_at
-                .get(&node_id)
-                .is_none_or(|at| now.duration_since(*at) >= interval);
-            if due {
-                self.node_probe_at.insert(node_id.clone(), now);
-                let _ = self.probe_node_internal(&node_id);
+    fn node_probe_interval(&self, node_id: &str, now: Instant) -> Duration {
+        let _ = now;
+        let offline = self
+            .node_health
+            .contact(node_id)
+            .is_some_and(|c| c.online == Some(false))
+            || self.nodes.find(node_id).is_some_and(|record| {
+                matches!(
+                    record.status,
+                    node::NodeStatus::Offline | node::NodeStatus::Unknown
+                )
+            });
+        if offline {
+            self.node_health.probe_backoff(node_id)
+        } else {
+            Duration::from_secs(5)
+        }
+    }
+
+    /// Applies completed background health probes. Runs once per frame and
+    /// never blocks the UI thread on a remote connection.
+    fn poll_node_health_results(&mut self) {
+        let Some(result) = self.node_health_job.take() else {
+            return;
+        };
+        let Ok(results) = result else {
+            return;
+        };
+        let now = schedule::unix_now();
+        for (node_id, outcome) in results {
+            match outcome {
+                Ok(info) => self.node_health.record_health_success(&node_id, now, &info),
+                Err(error) => self.node_health.record_failure_at(&node_id, &error, now),
             }
         }
         self.sync_node_health();
+    }
+
+    /// Starts one background probe for every node whose next check is due.
+    /// Healthy nodes are checked every five seconds, failed nodes use the
+    /// reconnect backoff.
+    fn schedule_node_health_probes(&mut self) {
+        if self.node_health_job.running() {
+            return;
+        }
+        let now = Instant::now();
+        let mut due_records = Vec::new();
+        for record in &self.nodes.nodes {
+            if record.is_disabled() {
+                continue;
+            }
+            let interval = self.node_probe_interval(&record.id, now);
+            let due = self
+                .node_probe_at
+                .get(&record.id)
+                .is_none_or(|at| now.duration_since(*at) >= interval);
+            if due {
+                due_records.push(record.clone());
+            }
+        }
+        if due_records.is_empty() {
+            return;
+        }
+        let Ok(panel_token) = self.panel_token() else {
+            return;
+        };
+        for record in &due_records {
+            self.node_probe_at.insert(record.id.clone(), now);
+        }
+        let transport = Arc::clone(&self.node_transport);
+        self.node_health_job.spawn(move || {
+            let mut results = Vec::with_capacity(due_records.len());
+            for record in due_records {
+                let target = node::NodeTarget {
+                    address: record.address.clone(),
+                    certificate_fingerprint: record.certificate_fingerprint.clone(),
+                };
+                let outcome = transport
+                    .call(
+                        &target,
+                        &record.token_hash,
+                        panel_token.as_str(),
+                        &node::health_request(),
+                    )
+                    .and_then(node::reply_from_wire)
+                    .and_then(|reply| match reply {
+                        node::NodeReply::Health(info) => Ok(info),
+                        _ => Err("the node returned an unexpected health reply".to_string()),
+                    });
+                results.push((record.id.clone(), outcome));
+            }
+            Ok(results)
+        });
+    }
+
+    fn refresh_remote_servers_only(&mut self) {
         let server_ids: Vec<String> = self
             .cfg
             .servers
@@ -3427,6 +3515,33 @@ impl App {
                 self.refresh_remote_server_internal(&id);
             }
         }
+    }
+
+    /// Polls enrolled nodes and every remote server synchronously. Kept for
+    /// manual reconnect actions and headless tests; the frame tick uses the
+    /// background health job instead so an unreachable node never blocks a
+    /// frame.
+    pub fn poll_remote_nodes(&mut self) {
+        let node_ids: Vec<String> = self
+            .nodes
+            .nodes
+            .iter()
+            .filter(|record| !record.is_disabled())
+            .map(|record| record.id.clone())
+            .collect();
+        let now = Instant::now();
+        for node_id in node_ids {
+            let interval = self.node_probe_interval(&node_id, now);
+            let due = self
+                .node_probe_at
+                .get(&node_id)
+                .is_none_or(|at| now.duration_since(*at) >= interval);
+            if due {
+                let _ = self.probe_node_internal(&node_id);
+            }
+        }
+        self.sync_node_health();
+        self.refresh_remote_servers_only();
     }
 
     pub fn status_of(&self, id: &str) -> Status {
@@ -8936,6 +9051,12 @@ impl App {
             Status::Stopping => {
                 self.join.error = Some("Wait for the server to finish stopping.".to_string());
             }
+            Status::RunningUntracked => {
+                self.join.error = Some(
+                    "The server is running (untracked). Stop or restart it from Crafthost first."
+                        .to_string(),
+                );
+            }
             Status::Stopped | Status::StoppedUnexpectedly => {
                 self.start_server(id);
                 let waiting_for_eula = self.eula_prompt.as_deref() == Some(id);
@@ -12252,19 +12373,28 @@ impl App {
             self.schedule_now = schedule::unix_now();
         }
 
+        self.poll_node_health_results();
+        let has_remote_nodes = self.nodes.nodes.iter().any(|record| !record.is_disabled());
         let has_remote_servers = self
             .cfg
             .servers
             .iter()
             .any(|cfg| !cfg.is_local_node(&self.node_identity.id));
-        if has_remote_servers {
+        if has_remote_nodes {
+            self.schedule_node_health_probes();
+        }
+        if has_remote_servers && !self.node_health_job.running() {
             let due = self
                 .remote_poll_at
                 .is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
             if due {
                 self.remote_poll_at = Some(Instant::now());
-                self.poll_remote_nodes();
+                self.refresh_remote_servers_only();
             }
+        }
+        if self.node_health_job.running() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        } else if has_remote_nodes || has_remote_servers {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
         for runtime in self.runtimes.values_mut() {
@@ -15133,5 +15263,86 @@ mod world_import_job_tests {
         assert_eq!(props.get("generator-settings"), Some(""));
         assert_eq!(props.get("level-seed"), Some(""));
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod node_health_notice_tests {
+    use super::*;
+
+    fn node_record() -> node::NodeRecord {
+        node::NodeRecord {
+            id: "node-1".to_string(),
+            name: "Build box".to_string(),
+            address: "https://node.example.test:38412".to_string(),
+            certificate_fingerprint: "ab".repeat(32),
+            agent_version: "old".to_string(),
+            protocol_version: 1,
+            last_seen: 500,
+            status: node::NodeStatus::Online,
+            token_hash: "cd".repeat(32),
+        }
+    }
+
+    #[test]
+    fn offline_notice_is_shown_once_per_transition_and_status_is_saved() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_config(&ctx, AppConfig::default());
+        app.identity_persisted = false;
+        app.nodes.nodes.push(node_record());
+
+        let health = node::NodeHealthInfo {
+            agent_version: "0.4.1".to_string(),
+            protocol_version: node::PROTOCOL_VERSION,
+        };
+        app.node_health
+            .record_health_success("node-1", 1_000, &health);
+        app.sync_node_health();
+        let record = app.nodes.find("node-1").unwrap();
+        assert_eq!(record.status, node::NodeStatus::Online);
+        assert_eq!(record.last_seen, 1_000);
+        assert_eq!(record.agent_version, "0.4.1");
+        assert!(app.toasts.is_empty());
+
+        app.node_health
+            .record_failure_at("node-1", "timeout", 1_010);
+        app.sync_node_health();
+        let record = app.nodes.find("node-1").unwrap();
+        assert_eq!(record.status, node::NodeStatus::Offline);
+        assert_eq!(
+            record.last_seen, 1_000,
+            "the last successful answer stays visible"
+        );
+        assert_eq!(app.toasts.len(), 1);
+        let notice = &app.toasts[0].text;
+        assert!(
+            notice.contains("Node Build box is offline since"),
+            "{notice}"
+        );
+        assert!(notice.contains(&format_node_time(1_000)), "{notice}");
+        assert!(notice.contains("timeout"), "{notice}");
+
+        app.node_health
+            .record_failure_at("node-1", "timeout", 1_011);
+        app.sync_node_health();
+        assert_eq!(app.toasts.len(), 1, "repeated failures must stay quiet");
+
+        app.node_health
+            .record_health_success("node-1", 1_020, &health);
+        app.sync_node_health();
+        assert_eq!(
+            app.nodes.find("node-1").unwrap().status,
+            node::NodeStatus::Online
+        );
+        assert_eq!(app.toasts.len(), 1);
+
+        app.node_health
+            .record_failure_at("node-1", "timeout", 1_030);
+        app.sync_node_health();
+        assert_eq!(
+            app.toasts.len(),
+            2,
+            "a new offline transition gets a new notice"
+        );
     }
 }

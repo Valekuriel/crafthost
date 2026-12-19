@@ -30,7 +30,7 @@ pub use agent::NodeAgentServer;
 pub use client::LoopbackClient;
 pub use enroll::{
     accept_node_offer, accept_panel_enrollment, enroll_node_to_panel, enroll_panel_to_node,
-    finish_node_outbound_enrollment, panel_enrollment_request, reply_from_wire,
+    finish_node_outbound_enrollment, health_request, panel_enrollment_request, reply_from_wire,
     save_node_enrollment, test_request, verify_node_response_token, EnrolledNode,
     EnrollmentRequest, EnrollmentResponse, IssuedJoinToken, JoinTokens, NodeAccess,
     NodeEnrollmentResult, NodeTarget, NodeTransport, TlsNodeTransport, DEFAULT_JOIN_TTL_SECS,
@@ -48,8 +48,8 @@ pub use pairing::{
 pub use protocol::{
     BackupCreateRequest, BackupPruneRequest, BackupRestoreRequest, CleanupJavaRequest, ConsoleLine,
     FileChunk, FileUploadRequest, InstallFileRequest, InstallJavaRequest, ModrinthInstallRequest,
-    ModrinthInstallResult, NodeReply, NodeRequest, NodeStats, ProvisionRequest, ProvisionResult,
-    StartRequest, CONSOLE_REPLAY_LINES,
+    ModrinthInstallResult, NodeHealthInfo, NodeReply, NodeRequest, NodeStats, ProvisionRequest,
+    ProvisionResult, StartRequest, CONSOLE_REPLAY_LINES,
 };
 pub use remote::{NodeContact, NodeHealth, RemoteNode};
 pub use server::{NodeServer, DEFAULT_NODE_PORT};
@@ -114,6 +114,15 @@ pub trait Node: Send + Sync {
             Ok(NodeReply::Identity(identity)) => identity,
             _ => NodeIdentity::local_default(),
         }
+    }
+
+    /// Cheap liveness and agent-version check. It does not touch server
+    /// runtimes, files, statistics or schedules.
+    fn health(&self) -> Result<NodeHealthInfo, String> {
+        expect(self.execute(NodeRequest::Health)?, |reply| match reply {
+            NodeReply::Health(info) => Some(info),
+            _ => None,
+        })
     }
 
     fn start(&self, request: StartRequest) -> Result<(), String> {

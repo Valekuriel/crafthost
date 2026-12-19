@@ -87,6 +87,11 @@ impl App {
                     "Following the server's latest.log...",
                     "Restart the server from Crafthost to type commands",
                 ),
+                Status::RunningUntracked => (
+                    "running (untracked) - input disabled; stop or restart it from Crafthost",
+                    "A server process is already running without an attached console.",
+                    "Stop or restart the server from Crafthost to type commands",
+                ),
                 Status::Running => (
                     "Online - commands go to the console",
                     "Waiting for output...",

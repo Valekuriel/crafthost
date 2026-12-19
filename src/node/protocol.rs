@@ -164,6 +164,14 @@ pub struct CleanupJavaRequest {
     pub automatic: bool,
 }
 
+/// Answer to the cheap health probe. It reports the running agent build and
+/// protocol version without touching servers, files or the scheduler.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeHealthInfo {
+    pub agent_version: String,
+    pub protocol_version: u32,
+}
+
 /// Lines kept on the node for a reconnecting panel. This is a short replay
 /// buffer, not the full server log.
 pub const CONSOLE_REPLAY_LINES: usize = 200;
@@ -179,6 +187,8 @@ pub struct ConsoleLine {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum NodeRequest {
     Identity,
+    /// Cheap liveness and version check with no filesystem or server work.
+    Health,
     Start(StartRequest),
     Stop {
         server_id: String,
@@ -331,6 +341,7 @@ pub enum NodeRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum NodeReply {
     Identity(NodeIdentity),
+    Health(NodeHealthInfo),
     Unit,
     Stopped(StopOutcome),
     Delivered(bool),

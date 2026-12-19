@@ -700,6 +700,12 @@ pub fn test_request() -> WireRequest {
     })
 }
 
+/// Cheap health request used by periodic node checks. It returns the agent
+/// version without reading server state or node capacity.
+pub fn health_request() -> WireRequest {
+    WireRequest::new(crate::node::wire::WireOperation::Health)
+}
+
 /// Extracts the node reply from a successful wire response.
 pub fn reply_from_wire(response: WireResponse) -> Result<NodeReply, String> {
     if !response.ok {

@@ -21,10 +21,19 @@ use crate::schedule;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NodeContact {
     pub online: Option<bool>,
+    /// Last successful answer (unix seconds).
     pub last_contact: i64,
+    /// Last check attempt, successful or not (unix seconds).
+    pub last_attempt: i64,
+    /// When the node was first observed offline. This is the last successful
+    /// contact when one exists, otherwise the first failed check.
+    pub offline_since: i64,
     pub last_error: Option<String>,
     /// Consecutive failed probes. A success resets this to zero.
     pub failures: u32,
+    /// Agent version reported by the last health reply.
+    pub agent_version: String,
+    pub protocol_version: u32,
 }
 
 /// Shared health tracker updated by remote node calls and node probes.
@@ -44,40 +53,86 @@ impl NodeHealth {
 
     pub fn record_success(&self, node_id: &str, at: i64) {
         let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = state.get(node_id).cloned().unwrap_or_default();
         state.insert(
             node_id.to_string(),
             NodeContact {
                 online: Some(true),
                 last_contact: at,
+                last_attempt: at,
+                offline_since: 0,
                 last_error: None,
                 failures: 0,
+                agent_version: previous.agent_version,
+                protocol_version: previous.protocol_version,
             },
         );
     }
 
+    /// Records a successful health reply and keeps the reported agent version.
+    pub fn record_health_success(
+        &self,
+        node_id: &str,
+        at: i64,
+        info: &crate::node::NodeHealthInfo,
+    ) {
+        self.record_success(node_id, at);
+        let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(entry) = state.get_mut(node_id) {
+            entry.agent_version = info.agent_version.clone();
+            entry.protocol_version = info.protocol_version;
+        }
+    }
+
     pub fn record_failure(&self, node_id: &str, error: &str) {
+        self.record_failure_at(node_id, error, schedule::unix_now());
+    }
+
+    pub fn record_failure_at(&self, node_id: &str, error: &str, at: i64) {
         let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         let entry = state.entry(node_id.to_string()).or_default();
+        if entry.online != Some(false) {
+            entry.offline_since = if entry.last_contact > 0 {
+                entry.last_contact
+            } else {
+                at
+            };
+        }
         entry.online = Some(false);
+        entry.last_attempt = at;
         entry.last_error = Some(error.to_string());
         entry.failures = entry.failures.saturating_add(1);
     }
 
-    /// Delay before the next automatic probe after failures. Healthy nodes
-    /// are still checked every five seconds; repeated failures back off up to
-    /// one minute so an offline node does not cause a request every second.
+    /// Delay before the next automatic probe after failures: 1s, 2s, 5s, 10s
+    /// and at most 30s. Healthy nodes are checked every five seconds.
     pub fn probe_backoff(&self, node_id: &str) -> Duration {
         let failures = self
             .contact(node_id)
             .map(|contact| contact.failures)
             .unwrap_or(0);
         let secs = match failures {
-            0 | 1 => 5,
-            2 => 10,
-            3 => 20,
-            _ => 60,
+            0 => 5,
+            1 => 1,
+            2 => 2,
+            3 => 5,
+            4 => 10,
+            _ => 30,
         };
         Duration::from_secs(secs)
+    }
+
+    /// True when the node is due for a periodic health check at `now` (unix
+    /// seconds). Failed nodes use the reconnect backoff; healthy nodes use the
+    /// normal five-second cadence.
+    pub fn is_probe_due(&self, node_id: &str, now: i64) -> bool {
+        let Some(contact) = self.contact(node_id) else {
+            return true;
+        };
+        if contact.last_attempt <= 0 {
+            return true;
+        }
+        now.saturating_sub(contact.last_attempt) >= self.probe_backoff(node_id).as_secs() as i64
     }
 
     pub fn snapshot(&self) -> HashMap<String, NodeContact> {
@@ -124,6 +179,7 @@ impl RemoteNode {
 
     fn operation(request: NodeRequest) -> Result<WireOperation, String> {
         match request {
+            NodeRequest::Health => Ok(WireOperation::Health),
             NodeRequest::Start(request) => Ok(WireOperation::Start(request)),
             NodeRequest::Stop { server_id } => Ok(WireOperation::Stop { server_id }),
             NodeRequest::Kill { server_id } => Ok(WireOperation::Kill { server_id }),
@@ -317,18 +373,54 @@ mod tests {
     fn node_health_backs_off_after_failures_and_resets_on_success() {
         let health = NodeHealth::default();
         assert_eq!(health.probe_backoff("node-1"), Duration::from_secs(5));
-        health.record_failure("node-1", "timeout");
+        health.record_failure_at("node-1", "timeout", 100);
+        assert_eq!(health.probe_backoff("node-1"), Duration::from_secs(1));
+        assert_eq!(health.contact("node-1").unwrap().offline_since, 100);
+        health.record_failure_at("node-1", "timeout", 101);
+        assert_eq!(health.probe_backoff("node-1"), Duration::from_secs(2));
+        assert_eq!(
+            health.contact("node-1").unwrap().offline_since,
+            100,
+            "repeated failures must keep the first offline time"
+        );
+        health.record_failure_at("node-1", "timeout", 103);
         assert_eq!(health.probe_backoff("node-1"), Duration::from_secs(5));
-        health.record_failure("node-1", "timeout");
+        health.record_failure_at("node-1", "timeout", 108);
         assert_eq!(health.probe_backoff("node-1"), Duration::from_secs(10));
-        health.record_failure("node-1", "timeout");
-        assert_eq!(health.probe_backoff("node-1"), Duration::from_secs(20));
-        health.record_failure("node-1", "timeout");
-        assert_eq!(health.probe_backoff("node-1"), Duration::from_secs(60));
-        assert_eq!(health.contact("node-1").unwrap().failures, 4);
-        health.record_success("node-1", 42);
-        assert_eq!(health.contact("node-1").unwrap().failures, 0);
+        health.record_failure_at("node-1", "timeout", 118);
+        assert_eq!(health.probe_backoff("node-1"), Duration::from_secs(30));
+        health.record_failure_at("node-1", "timeout", 148);
+        assert_eq!(health.probe_backoff("node-1"), Duration::from_secs(30));
+        assert_eq!(health.contact("node-1").unwrap().failures, 6);
+        health.record_health_success(
+            "node-1",
+            160,
+            &crate::node::NodeHealthInfo {
+                agent_version: "0.4.1".to_string(),
+                protocol_version: 1,
+            },
+        );
+        let contact = health.contact("node-1").unwrap();
+        assert_eq!(contact.failures, 0);
+        assert_eq!(contact.online, Some(true));
+        assert_eq!(contact.last_contact, 160);
+        assert_eq!(contact.offline_since, 0);
+        assert_eq!(contact.agent_version, "0.4.1");
         assert_eq!(health.probe_backoff("node-1"), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn node_health_keeps_the_last_success_as_offline_since() {
+        let health = NodeHealth::default();
+        health.record_success("node-1", 1_000);
+        health.record_failure_at("node-1", "timeout", 1_010);
+        let contact = health.contact("node-1").unwrap();
+        assert_eq!(contact.online, Some(false));
+        assert_eq!(contact.last_contact, 1_000);
+        assert_eq!(contact.offline_since, 1_000);
+        assert!(health.contact("node-1").unwrap().last_attempt >= 1_010);
+        assert!(!health.is_probe_due("node-1", 1_010));
+        assert!(health.is_probe_due("node-1", 1_011));
     }
 
     #[derive(Default)]

@@ -26,8 +26,8 @@ use crate::minecraft::{self, Properties};
 use crate::model::ServerConfig;
 use crate::node::{
     BackupCreateRequest, BackupPruneRequest, BackupRestoreRequest, ConsoleLine, FileUploadRequest,
-    InstallJavaRequest, ModrinthInstallRequest, Node, NodeReply, NodeRequest, NodeStats,
-    ProvisionRequest, StartRequest,
+    InstallJavaRequest, ModrinthInstallRequest, Node, NodeHealth, NodeHealthInfo, NodeReply,
+    NodeRequest, NodeStats, NodeStatus, ProvisionRequest, StartRequest,
 };
 use crate::panel::{self, PanelData};
 use crate::presets;
@@ -168,6 +168,11 @@ pub trait ServerNodes: Send + Sync {
     /// Resolves one node id for node capacity and provisioning. The local node
     /// id and an empty id both address the local node.
     fn node_for_id(&self, node_id: &str) -> Result<Arc<dyn Node>, String>;
+    /// Runs the cheap health probe even when the stored record is offline. The
+    /// default works for simple single-node setups.
+    fn probe_node(&self, node_id: &str) -> Result<NodeHealthInfo, String> {
+        self.node_for_id(node_id)?.health()
+    }
     fn local_node_id(&self) -> String;
 }
 
@@ -383,7 +388,9 @@ pub struct NodeView {
     pub local: bool,
     pub status: String,
     pub address: String,
+    /// Last successful health answer (unix seconds).
     pub last_seen: i64,
+    pub agent_version: String,
     pub stats: NodeStatsView,
 }
 
@@ -424,8 +431,13 @@ fn status_key(status: Status) -> &'static str {
         Status::StoppedUnexpectedly => "stopped_unexpectedly",
         Status::Starting => "starting",
         Status::Running => "running",
+        Status::RunningUntracked => "running_untracked",
         Status::Stopping => "stopping",
     }
+}
+
+fn status_is_running(status: Status) -> bool {
+    matches!(status, Status::Running | Status::RunningUntracked)
 }
 
 fn access_label(access: ServerAccess) -> &'static str {
@@ -510,6 +522,7 @@ fn backup_view(info: &BackupInfo) -> BackupView {
 pub struct PanelService {
     store: Arc<dyn PanelStore>,
     nodes: Arc<dyn ServerNodes>,
+    node_health: Arc<NodeHealth>,
     modrinth_base: String,
     update_manifest_url: String,
 }
@@ -519,6 +532,7 @@ impl PanelService {
         Self {
             store,
             nodes,
+            node_health: Arc::new(NodeHealth::default()),
             modrinth_base: "https://api.modrinth.com/v2".to_string(),
             update_manifest_url: crate::update::MANIFEST_URL.to_string(),
         }
@@ -1847,7 +1861,7 @@ impl PanelService {
                     (
                         status_key(status).to_string(),
                         status.label().to_string(),
-                        status == Status::Running,
+                        status_is_running(status),
                         status.is_active(),
                         None,
                     )
@@ -1947,7 +1961,7 @@ impl PanelService {
         Ok(ConsoleView {
             status: status_key(status).to_string(),
             status_label: status.label().to_string(),
-            running: status == Status::Running,
+            running: status_is_running(status),
             active: status.is_active(),
             lines,
             cursor,
@@ -1991,7 +2005,7 @@ impl PanelService {
             message: format!("Start requested for {}.", server.name),
             status: status_key(status).to_string(),
             status_label: status.label().to_string(),
-            running: status == Status::Running,
+            running: status_is_running(status),
             active: status.is_active(),
         })
     }
@@ -2635,6 +2649,77 @@ impl PanelService {
         })
     }
 
+    /// Probes every non-disabled remote node that is due. Healthy nodes are
+    /// checked every five seconds; failures use the reconnect backoff. Each
+    /// result stores the status, last successful answer and agent version in
+    /// the panel document.
+    pub fn refresh_node_health(&self) -> Result<(), PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let now = schedule::unix_now();
+        let mut outcomes: Vec<(String, Result<NodeHealthInfo, String>)> = Vec::new();
+        for record in &data.nodes {
+            if record.is_disabled() {
+                continue;
+            }
+            if !self.node_health.is_probe_due(&record.id, now) {
+                continue;
+            }
+            let result = self.nodes.probe_node(&record.id);
+            match &result {
+                Ok(info) => self
+                    .node_health
+                    .record_health_success(&record.id, now, info),
+                Err(error) => self.node_health.record_failure_at(&record.id, error, now),
+            }
+            let changed = match &result {
+                Ok(info) => {
+                    record.status != NodeStatus::Online
+                        || now > record.last_seen
+                        || (!info.agent_version.is_empty()
+                            && record.agent_version != info.agent_version)
+                        || (info.protocol_version != 0
+                            && record.protocol_version != info.protocol_version)
+                }
+                Err(_) => record.status != NodeStatus::Offline,
+            };
+            if changed {
+                outcomes.push((record.id.clone(), result));
+            }
+        }
+        if outcomes.is_empty() {
+            return Ok(());
+        }
+        self.store
+            .update(&mut |data| {
+                for (id, result) in &outcomes {
+                    let Some(record) = data.nodes.iter_mut().find(|record| record.id == *id) else {
+                        continue;
+                    };
+                    if record.is_disabled() {
+                        continue;
+                    }
+                    match result {
+                        Ok(info) => {
+                            record.status = NodeStatus::Online;
+                            record.last_seen = now;
+                            if !info.agent_version.trim().is_empty() {
+                                record.agent_version = info.agent_version.clone();
+                            }
+                            if info.protocol_version != 0 {
+                                record.protocol_version = info.protocol_version;
+                            }
+                        }
+                        Err(_) => {
+                            record.status = NodeStatus::Offline;
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .map(|_| ())
+            .map_err(PanelError::Internal)
+    }
+
     /// Lists every node with live disk, memory and CPU capacity. Only owners
     /// and admins may see node capacity and pick a node.
     pub fn list_nodes(&self, user_id: &str) -> Result<Vec<NodeView>, PanelError> {
@@ -2645,11 +2730,18 @@ impl PanelService {
                 "Only an owner or admin can view node capacity.".to_string(),
             ));
         }
+        // Health is refreshed by the panel's background thread so a web request
+        // never waits on an unreachable node.
+        let data = self.store.load().map_err(PanelError::Internal)?;
         let local_id = self.nodes.local_node_id();
         let mut out = Vec::new();
-        let (local_name, local_stats) = match self.nodes.node_for_id(&local_id) {
+        let (local_name, local_stats, local_agent) = match self.nodes.node_for_id(&local_id) {
             Ok(node) => {
                 let name = node.identity().name;
+                let agent = node
+                    .health()
+                    .map(|info| info.agent_version)
+                    .unwrap_or_default();
                 (
                     if name.trim().is_empty() {
                         "Local node".to_string()
@@ -2657,9 +2749,14 @@ impl PanelService {
                         name
                     },
                     node.node_stats(),
+                    agent,
                 )
             }
-            Err(_) => ("Local node".to_string(), NodeStats::default()),
+            Err(_) => (
+                "Local node".to_string(),
+                NodeStats::default(),
+                crate::version::VERSION.to_string(),
+            ),
         };
         out.push(NodeView {
             id: local_id.clone(),
@@ -2668,16 +2765,23 @@ impl PanelService {
             status: "online".to_string(),
             address: "127.0.0.1".to_string(),
             last_seen: schedule::unix_now(),
+            agent_version: if local_agent.trim().is_empty() {
+                crate::version::VERSION.to_string()
+            } else {
+                local_agent
+            },
             stats: local_stats.into(),
         });
         for record in &data.nodes {
             let (status, stats) = if record.is_disabled() {
                 ("disabled".to_string(), NodeStats::default())
-            } else {
+            } else if record.status == NodeStatus::Online {
                 match self.nodes.node_for_id(&record.id) {
                     Ok(node) => ("online".to_string(), node.node_stats()),
                     Err(_) => ("offline".to_string(), NodeStats::default()),
                 }
+            } else {
+                ("offline".to_string(), NodeStats::default())
             };
             out.push(NodeView {
                 id: record.id.clone(),
@@ -2686,6 +2790,7 @@ impl PanelService {
                 status,
                 address: record.address.clone(),
                 last_seen: record.last_seen,
+                agent_version: record.agent_version.clone(),
                 stats: stats.into(),
             });
         }
@@ -3294,7 +3399,7 @@ impl PanelService {
             jar: server.jar.clone(),
             status: status_key(status).to_string(),
             status_label: status.label().to_string(),
-            running: status == Status::Running,
+            running: status_is_running(status),
             active: status.is_active(),
             access: access_label(access).to_string(),
             can_control: access.can_control(),
@@ -3339,7 +3444,7 @@ impl PanelService {
             message: format!("Force stop requested for {}.", server.name),
             status: status_key(status).to_string(),
             status_label: status.label().to_string(),
-            running: status == Status::Running,
+            running: status_is_running(status),
             active: status.is_active(),
         })
     }
@@ -3419,7 +3524,7 @@ impl PanelService {
             message: format!("Command sent to {}.", server.name),
             status: status_key(status).to_string(),
             status_label: status.label().to_string(),
-            running: status == Status::Running,
+            running: status_is_running(status),
             active: status.is_active(),
         })
     }
@@ -5568,5 +5673,173 @@ mod tests {
         assert!(join.local);
         assert!(!join.reachable);
         assert!(join.error.unwrap_or_default().contains("not running"));
+    }
+
+    struct HealthProbeNodes {
+        local: Arc<dyn Node>,
+        replies: std::sync::Mutex<std::collections::VecDeque<Result<NodeHealthInfo, String>>>,
+        probes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ServerNodes for HealthProbeNodes {
+        fn node_for(&self, _server: &ServerConfig) -> Result<Arc<dyn Node>, String> {
+            Ok(Arc::clone(&self.local))
+        }
+
+        fn node_for_id(&self, _node_id: &str) -> Result<Arc<dyn Node>, String> {
+            Ok(Arc::clone(&self.local))
+        }
+
+        fn local_node_id(&self) -> String {
+            "local".to_string()
+        }
+
+        fn probe_node(&self, _node_id: &str) -> Result<NodeHealthInfo, String> {
+            self.probes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.replies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+                .unwrap_or_else(|| Err("no probe reply queued".to_string()))
+        }
+    }
+
+    fn panel_owner() -> UserAccount {
+        UserAccount {
+            id: "u-owner".to_string(),
+            username: "owner".to_string(),
+            role: Role::Owner,
+            password_hash: hash_password("secret-pass").unwrap(),
+            created_at: 1,
+            disabled: false,
+            totp_secret: String::new(),
+        }
+    }
+
+    #[test]
+    fn panel_health_saves_status_last_seen_and_agent_version_and_uses_backoff() {
+        use crate::node::NodeRecord;
+        let root = ParityScratch::new("panel-node-health");
+        let record = NodeRecord {
+            id: "node-1".to_string(),
+            name: "Build box".to_string(),
+            address: "https://node.example.test:38412".to_string(),
+            agent_version: "0.3.7".to_string(),
+            protocol_version: 1,
+            last_seen: 100,
+            status: NodeStatus::Offline,
+            ..Default::default()
+        };
+        let data = PanelData {
+            users: vec![panel_owner()],
+            nodes: vec![record],
+            ..Default::default()
+        };
+        let store = Arc::new(MemoryPanelStore::new(data));
+        let ctx = egui::Context::default();
+        let local: Arc<dyn Node> = Arc::new(crate::node::LocalNode::new(
+            &ctx,
+            crate::node::NodeIdentity::local_default(),
+            root.path().join("state"),
+        ));
+        let nodes = Arc::new(HealthProbeNodes {
+            local,
+            replies: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            probes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        nodes.replies.lock().unwrap().push_back(Ok(NodeHealthInfo {
+            agent_version: "0.4.1".to_string(),
+            protocol_version: crate::node::PROTOCOL_VERSION,
+        }));
+        let service = PanelService::new(store.clone(), nodes.clone());
+
+        service.refresh_node_health().unwrap();
+        let saved = store.load().unwrap().nodes[0].clone();
+        assert_eq!(saved.status, NodeStatus::Online);
+        assert!(saved.last_seen > 100);
+        assert_eq!(saved.agent_version, "0.4.1");
+        assert_eq!(nodes.probes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // An immediate follow-up is gated by the interval, not probed again.
+        let views = service.list_nodes("u-owner").unwrap();
+        let remote = views.iter().find(|view| view.id == "node-1").unwrap();
+        assert_eq!(remote.status, "online");
+        assert_eq!(remote.agent_version, "0.4.1");
+        assert_eq!(remote.last_seen, saved.last_seen);
+        assert_eq!(nodes.probes.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Make the node due again, then let the next probe fail.
+        service.node_health.record_failure_at("node-1", "reset", 1);
+        nodes
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(Err("timeout".to_string()));
+        service.refresh_node_health().unwrap();
+        let saved_after_failure = store.load().unwrap().nodes[0].clone();
+        assert_eq!(saved_after_failure.status, NodeStatus::Offline);
+        assert_eq!(
+            saved_after_failure.last_seen, saved.last_seen,
+            "the last successful timestamp is kept while offline"
+        );
+        assert_eq!(saved_after_failure.agent_version, "0.4.1");
+        assert_eq!(nodes.probes.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            service.node_health.probe_backoff("node-1"),
+            std::time::Duration::from_secs(2)
+        );
+    }
+
+    #[test]
+    fn panel_shows_untracked_live_process_and_refuses_a_duplicate_start() {
+        let root = ParityScratch::new("panel-untracked");
+        let server_dir = root.path().join("server");
+        std::fs::create_dir_all(&server_dir).unwrap();
+        let mut server = ServerConfig::new("Survival", server_dir.clone());
+        server.id = "s1".to_string();
+        server.owner = "u-owner".to_string();
+        let data = PanelData {
+            users: vec![panel_owner()],
+            config: AppConfig {
+                servers: vec![server],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let state_root = root.path().join("server-state");
+        let pid = std::process::id();
+        let start = crate::process_state::process_start_time(pid).unwrap();
+        let alive = crate::process_state::ServerProcessState::new(
+            "s1",
+            "Survival",
+            &server_dir,
+            &server_dir.join("server.jar"),
+            pid,
+            start,
+            25565,
+            1024,
+            2048,
+        );
+        crate::process_state::write_in(&state_root, &alive).unwrap();
+        let store = Arc::new(MemoryPanelStore::new(data));
+        let ctx = egui::Context::default();
+        let local = Arc::new(crate::node::LocalNode::new(
+            &ctx,
+            crate::node::NodeIdentity::local_default(),
+            state_root,
+        ));
+        let service = PanelService::new(store, Arc::new(LocalNodes::new(local)));
+        let servers = service.list_servers("u-owner").unwrap();
+        let summary = &servers[0];
+        assert_eq!(summary.status, "running_untracked");
+        assert_eq!(summary.status_label, "running (untracked)");
+        assert!(summary.running);
+        assert!(summary.active);
+        let conflict = service.start_server("u-owner", "s1").unwrap_err();
+        assert_eq!(conflict.status(), 409);
+        assert!(
+            conflict.message().contains("already running"),
+            "{conflict:?}"
+        );
     }
 }

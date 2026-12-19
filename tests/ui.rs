@@ -23640,9 +23640,16 @@ impl crafthost::node::NodeTransport for FakeNodeTransport {
         if self.fail_rpc.load(Ordering::SeqCst) {
             return Err("remote node did not answer".to_string());
         }
-        Ok(crafthost::node::WireResponse::ok(
-            crafthost::node::NodeReply::Status(Status::Stopped),
-        ))
+        let reply = match request.operation {
+            crafthost::node::WireOperation::Health => {
+                crafthost::node::NodeReply::Health(crafthost::node::NodeHealthInfo {
+                    agent_version: crafthost::version::VERSION.to_string(),
+                    protocol_version: crafthost::node::PROTOCOL_VERSION,
+                })
+            }
+            _ => crafthost::node::NodeReply::Status(Status::Stopped),
+        };
+        Ok(crafthost::node::WireResponse::ok(reply))
     }
 }
 
@@ -24006,6 +24013,10 @@ impl crafthost::node::NodeTransport for Step5Transport {
             return Err("remote node did not answer".to_string());
         }
         let reply = match op {
+            WireOperation::Health => NodeReply::Health(crafthost::node::NodeHealthInfo {
+                agent_version: crafthost::version::VERSION.to_string(),
+                protocol_version: crafthost::node::PROTOCOL_VERSION,
+            }),
             WireOperation::Status { .. } => {
                 NodeReply::Status(*self.status.lock().unwrap_or_else(|e| e.into_inner()))
             }

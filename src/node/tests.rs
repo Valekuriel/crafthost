@@ -302,6 +302,81 @@ fn protocol_requests_type_checks_the_server_config_payload() {
     }
 }
 
+#[test]
+fn node_health_reports_the_agent_version_without_touching_servers() {
+    let (local, dir) = local_node("health");
+    let node: &dyn Node = local.as_ref();
+    let health = node.health().unwrap();
+    assert_eq!(health.agent_version, crate::version::VERSION);
+    assert_eq!(health.protocol_version, crate::node::PROTOCOL_VERSION);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn local_node_reconciles_saved_processes_and_blocks_duplicate_starts() {
+    let root = scratch("reconcile");
+    let state_root = root.join("state");
+    let ctx = egui::Context::default();
+    let node: Arc<dyn Node> = Arc::new(LocalNode::new(
+        &ctx,
+        NodeIdentity::local_default(),
+        state_root.clone(),
+    ));
+    assert_eq!(node.status("untracked"), crate::runtime::Status::Stopped);
+
+    let pid = std::process::id();
+    let start = crate::process_state::process_start_time(pid).expect("test process start time");
+    let alive = crate::process_state::ServerProcessState::new(
+        "untracked",
+        "Untracked server",
+        &root.join("server"),
+        &root.join("server/server.jar"),
+        pid,
+        start,
+        25565,
+        1024,
+        2048,
+    );
+    crate::process_state::write_in(&state_root, &alive).unwrap();
+    assert_eq!(
+        node.status("untracked"),
+        crate::runtime::Status::RunningUntracked
+    );
+    let mut config = crate::model::ServerConfig::new("Untracked server", root.join("server"));
+    config.id = "untracked".to_string();
+    let error = node
+        .execute(NodeRequest::Start(crate::node::StartRequest {
+            config,
+            java: "java".to_string(),
+            java_major: Some(21),
+            port: 25565,
+        }))
+        .unwrap_err();
+    assert!(error.contains("running (untracked)"), "{error}");
+
+    let stale = crate::process_state::ServerProcessState::new(
+        "stale",
+        "Stale server",
+        &root.join("stale"),
+        &root.join("stale/server.jar"),
+        u32::MAX,
+        1,
+        25566,
+        1024,
+        2048,
+    );
+    crate::process_state::write_in(&state_root, &stale).unwrap();
+    assert_eq!(node.status("stale"), crate::runtime::Status::Stopped);
+    assert!(
+        crate::process_state::load_from(&state_root, "stale")
+            .unwrap()
+            .is_none(),
+        "a dead saved process must be removed so it cannot stick"
+    );
+    crate::process_state::remove_in(&state_root, "untracked");
+    let _ = fs::remove_dir_all(root);
+}
+
 trait IdentityTestExt {
     fn identity_err(&self) -> String;
 }

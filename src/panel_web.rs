@@ -23,7 +23,9 @@ use crate::audit::{self, AuditEntry};
 use crate::feedback::{self, Category};
 use crate::node::enroll::TlsNodeTransport;
 use crate::node::token::{generate, hash_matches, hash_token};
-use crate::node::{LocalNode, Node, NodeHealth, NodeToken, RemoteNode, TlsIdentity};
+use crate::node::{
+    LocalNode, Node, NodeHealth, NodeHealthInfo, NodeToken, RemoteNode, TlsIdentity,
+};
 use crate::panel::{self, AutoLoginToken, PanelData, WebSession};
 use crate::panel_service::{
     FsPanelStore, PanelError, PanelService, PanelStore, PropertiesUpdate, ProvisionInput,
@@ -2361,6 +2363,34 @@ impl PanelNodeRouter {
 }
 
 impl ServerNodes for PanelNodeRouter {
+    fn probe_node(&self, node_id: &str) -> Result<NodeHealthInfo, String> {
+        let node_id = node_id.trim();
+        if node_id.is_empty() || node_id == self.local_id || node_id == crate::node::LOCAL_NODE_ID {
+            return self.local.health();
+        }
+        let data = panel::load_from(&self.data_dir)?;
+        let registry = data.node_registry();
+        let record = registry
+            .find(node_id)
+            .ok_or_else(|| format!("The node {node_id} is not enrolled."))?;
+        if record.is_disabled() {
+            return Err(format!("The node {} is disabled.", record.name));
+        }
+        let target = crate::node::enroll::NodeTarget {
+            address: record.address.clone(),
+            certificate_fingerprint: record.certificate_fingerprint.clone(),
+        };
+        let remote = RemoteNode::new(
+            node_id.to_string(),
+            Arc::clone(&self.health),
+            Arc::clone(&self.transport),
+            target,
+            record.token_hash.clone(),
+            self.panel_token.as_str().to_string(),
+        );
+        remote.health()
+    }
+
     fn node_for(&self, server: &crate::model::ServerConfig) -> Result<Arc<dyn Node>, String> {
         if server.is_local_node(&self.local_id) {
             return Ok(Arc::clone(&self.local));
@@ -2473,6 +2503,7 @@ pub struct PanelServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    health_thread: Option<JoinHandle<()>>,
 }
 
 impl PanelServer {
@@ -2514,6 +2545,22 @@ impl PanelServer {
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let loop_stop = Arc::clone(&stop);
+        let health_web = Arc::clone(&web);
+        let health_stop = Arc::clone(&stop);
+        let health_thread = thread::Builder::new()
+            .name("crafthost-panel-health".to_string())
+            .spawn(move || {
+                while !health_stop.load(Ordering::SeqCst) {
+                    let _ = health_web.service().refresh_node_health();
+                    for _ in 0..10 {
+                        if health_stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            })
+            .map_err(|error| format!("could not start the panel health thread: {error}"))?;
         let thread = thread::Builder::new()
             .name("crafthost-panel".to_string())
             .spawn(move || accept_loop(listener, tls_config, web, loop_stop))
@@ -2522,6 +2569,7 @@ impl PanelServer {
             addr,
             stop,
             thread: Some(thread),
+            health_thread: Some(health_thread),
         })
     }
 }
@@ -2540,6 +2588,9 @@ impl Drop for PanelServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(thread) = self.health_thread.take() {
             let _ = thread.join();
         }
     }
@@ -2562,7 +2613,7 @@ fn start_panel_with_port(
     let local = Arc::new(LocalNode::new(
         &egui::Context::default(),
         identity.clone(),
-        data_dir.clone(),
+        data_dir.join("server-state"),
     ));
     let nodes = Arc::new(PanelNodeRouter::new(
         identity.id.clone(),

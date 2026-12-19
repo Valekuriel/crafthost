@@ -1188,7 +1188,7 @@ fn draw_main(app: &App, selected: usize, width: usize) -> Body {
     for (index, server) in servers.iter().enumerate() {
         let status = app.status_of(&server.id);
         let color = match status {
-            Status::Running => c_accent,
+            Status::Running | Status::RunningUntracked => c_accent,
             Status::Starting | Status::Stopping => c_accent,
             Status::StoppedUnexpectedly => c_red,
             Status::Stopped => c_muted,
