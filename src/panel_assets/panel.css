@@ -373,6 +373,16 @@ body.modal-open { overflow: hidden; }
 .feedback-success { display: flex; flex-direction: column; gap: 10px; }
 .feedback-success-title { color: var(--strong); font-size: 15px; font-weight: 650; }
 
+/* What's new and update check */
+.about-notes { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
+.about-release h3 { margin: 0 0 4px; color: var(--strong); font-size: 13.5px; }
+.about-release ul { margin: 0; padding-left: 18px; color: var(--text); font-size: 12.5px; line-height: 1.5; }
+.about-release li + li { margin-top: 3px; }
+.about-update { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line); margin-bottom: 12px; }
+.about-update-result { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; color: var(--muted); font-size: 12.5px; }
+.about-update-result.is-error { color: var(--red); }
+.about-dialog .error { margin-bottom: 10px; }
+
 /* Accounts and own-account views */
 .eyebrow { margin: 0 0 4px; color: var(--accent); font-size: 10px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; }
 .account-panel { min-height: 0; }

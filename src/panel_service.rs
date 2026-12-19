@@ -510,6 +510,7 @@ pub struct PanelService {
     store: Arc<dyn PanelStore>,
     nodes: Arc<dyn ServerNodes>,
     modrinth_base: String,
+    update_manifest_url: String,
 }
 
 impl PanelService {
@@ -518,6 +519,7 @@ impl PanelService {
             store,
             nodes,
             modrinth_base: "https://api.modrinth.com/v2".to_string(),
+            update_manifest_url: crate::update::MANIFEST_URL.to_string(),
         }
     }
 
@@ -525,6 +527,13 @@ impl PanelService {
     /// loopback stub; production keeps the public Modrinth v2 API.
     pub fn with_modrinth_base(mut self, base: impl Into<String>) -> Self {
         self.modrinth_base = base.into();
+        self
+    }
+
+    /// Points the update check at another release manifest. Tests use a
+    /// loopback stub; production keeps the public Crafthost manifest.
+    pub fn with_update_manifest(mut self, url: impl Into<String>) -> Self {
+        self.update_manifest_url = url.into();
         self
     }
 
@@ -572,6 +581,48 @@ impl PanelService {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let user = self.user(&data, actor_id)?;
         Ok(Self::account_summary(&data, &user))
+    }
+
+    /// Returns the panel version and the release notes compiled into this
+    /// build, so What's new works without a network connection.
+    pub fn about(&self, user_id: &str) -> Result<AboutView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        self.user(&data, user_id)?;
+        let notes = crate::changelog::RELEASES
+            .iter()
+            .map(|release| ReleaseNotesView {
+                version: release.version.to_string(),
+                items: release
+                    .items
+                    .iter()
+                    .map(|item| (*item).to_string())
+                    .collect(),
+            })
+            .collect();
+        Ok(AboutView {
+            version: crate::version::VERSION.to_string(),
+            notes,
+        })
+    }
+
+    /// Checks the release manifest for a newer Crafthost version. A network
+    /// failure is returned as an unavailable message, never as a fatal error.
+    pub fn check_update(&self, user_id: &str) -> Result<UpdateView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        self.user(&data, user_id)?;
+        let check =
+            crate::update::check(&self.update_manifest_url).map_err(PanelError::Unavailable)?;
+        Ok(UpdateView {
+            current_version: crate::update::CURRENT_VERSION.to_string(),
+            latest_version: check.manifest.version.clone(),
+            newer: check.newer,
+            download_url: if check.newer {
+                check.manifest.download_url
+            } else {
+                String::new()
+            },
+            page_url: crate::version::PROJECT_URL.to_string(),
+        })
     }
 
     /// Changes the signed-in user's display name and/or password. A password
@@ -3022,6 +3073,30 @@ pub struct ModrinthInstallView {
     pub folder: String,
     pub file_name: String,
     pub version_number: String,
+}
+
+/// Release notes for one version as shown in the panel's What's new dialog.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ReleaseNotesView {
+    pub version: String,
+    pub items: Vec<String>,
+}
+
+/// Panel version and the compiled release notes.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct AboutView {
+    pub version: String,
+    pub notes: Vec<ReleaseNotesView>,
+}
+
+/// Result of checking the public Crafthost release manifest.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct UpdateView {
+    pub current_version: String,
+    pub latest_version: String,
+    pub newer: bool,
+    pub download_url: String,
+    pub page_url: String,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]

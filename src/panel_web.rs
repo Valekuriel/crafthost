@@ -355,6 +355,13 @@ impl PanelWeb {
         self
     }
 
+    /// Points the update check at another release manifest. Tests use a
+    /// loopback stub; production keeps the public Crafthost manifest.
+    pub fn with_update_manifest(mut self, url: impl Into<String>) -> Self {
+        self.service = self.service.clone().with_update_manifest(url);
+        self
+    }
+
     pub fn store(&self) -> Arc<dyn PanelStore> {
         Arc::clone(&self.store)
     }
@@ -406,6 +413,12 @@ impl PanelWeb {
     fn route(&self, request: &HttpRequest, now: i64) -> HttpResponse {
         if request.body.len() > MAX_BODY_BYTES {
             return HttpResponse::error(413, "The request body is too large.");
+        }
+        if !request_host_allowed(request) {
+            return HttpResponse::error(403, "Invalid Host header.");
+        }
+        if !request_origin_allowed(request) {
+            return HttpResponse::error(403, "Cross-origin requests are not allowed.");
         }
         let path = request.path.as_str();
         let method = request.method.as_str();
@@ -724,6 +737,20 @@ impl PanelWeb {
                 }
                 _ => Ok(method_not_allowed("GET, POST")),
             };
+        }
+        if request.path == "/api/about" {
+            if method != "GET" {
+                return Ok(method_not_allowed("GET"));
+            }
+            let view = self.service.about(&user.id)?;
+            return Ok(HttpResponse::json(200, &view));
+        }
+        if request.path == "/api/update" {
+            if method != "GET" {
+                return Ok(method_not_allowed("GET"));
+            }
+            let view = self.service.check_update(&user.id)?;
+            return Ok(HttpResponse::json(200, &view));
         }
         if request.path == "/api/feedback" {
             if method != "POST" {
@@ -1869,6 +1896,61 @@ pub fn issue_auto_login_token(
 ) -> Result<String, String> {
     let store = FsPanelStore::new(data_dir.to_path_buf());
     issue_auto_login_token_in(&store, user_id, now, ttl_secs)
+}
+
+/// Browsers send only the loopback authority when they open the local panel.
+/// Any other Host header is rejected so a DNS-rebinding page cannot reach the
+/// panel through a name that resolves to 127.0.0.1.
+fn loopback_authority(authority: &str) -> bool {
+    let authority = authority.trim();
+    if authority.is_empty() {
+        return false;
+    }
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((host, _)) => format!("[{host}]"),
+            None => return false,
+        }
+    } else {
+        authority.split(':').next().unwrap_or("").to_string()
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]"
+    )
+}
+
+fn request_host_allowed(request: &HttpRequest) -> bool {
+    match request.header("host") {
+        None => true,
+        Some(host) => loopback_authority(host),
+    }
+}
+
+/// Rejects cross-origin browser requests in addition to the CSRF token. An
+/// Origin, when present, must be an http(s) loopback origin. Sec-Fetch-Site, when
+/// present, must say same-origin or none.
+fn request_origin_allowed(request: &HttpRequest) -> bool {
+    if let Some(origin) = request.header("origin") {
+        let lower = origin.trim().to_ascii_lowercase();
+        let rest = lower
+            .strip_prefix("https://")
+            .or_else(|| lower.strip_prefix("http://"));
+        let Some(rest) = rest else {
+            return false;
+        };
+        let authority = rest.split('/').next().unwrap_or("");
+        if !loopback_authority(authority) {
+            return false;
+        }
+    }
+    if let Some(site) = request.header("sec-fetch-site") {
+        let site = site.trim().to_ascii_lowercase();
+        if !matches!(site.as_str(), "same-origin" | "none") {
+            return false;
+        }
+    }
+    true
 }
 
 fn parse_role(raw: &str) -> Result<crate::users::Role, PanelError> {

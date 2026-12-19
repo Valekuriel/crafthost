@@ -2267,6 +2267,100 @@
 
   $('join-refresh').addEventListener('click', loadJoin);
 
+  // What's new and update check
+  function showAboutError(message) {
+    const box = $('about-error');
+    box.textContent = message || '';
+    box.hidden = !message;
+  }
+
+  function openAbout() {
+    if (!state.user) return;
+    showAboutError('');
+    $('about-notes').replaceChildren();
+    $('update-result').hidden = true;
+    $('update-result').replaceChildren();
+    $('about-version').textContent = 'Crafthost';
+    $('about-modal').hidden = false;
+    document.body.classList.add('modal-open');
+    $('app-view').inert = true;
+    $('about-close').focus();
+    loadAbout();
+  }
+
+  function closeAbout() {
+    $('about-modal').hidden = true;
+    document.body.classList.remove('modal-open');
+    $('app-view').inert = false;
+    if (state.user) $('about-button').focus();
+  }
+
+  async function loadAbout() {
+    try {
+      const data = await api('/api/about');
+      $('about-version').textContent = `Crafthost ${data.version}`;
+      const container = $('about-notes');
+      container.replaceChildren();
+      for (const release of data.notes || []) {
+        const section = el('section', 'about-release');
+        section.append(el('h3', '', `Version ${release.version}`));
+        const list = el('ul');
+        for (const item of release.items || []) list.append(el('li', '', item));
+        section.append(list);
+        container.append(section);
+      }
+      if (!container.children.length) {
+        container.append(el('p', 'muted small', 'No release notes are available for this build.'));
+      }
+    } catch (error) {
+      if (error.status !== 401) showAboutError(error.message || 'Could not load the release notes.');
+    }
+  }
+
+  $('about-button').addEventListener('click', openAbout);
+  $('about-close').addEventListener('click', closeAbout);
+  $('about-done').addEventListener('click', closeAbout);
+  $('about-modal').addEventListener('click', (event) => {
+    if (event.target === $('about-modal')) closeAbout();
+  });
+  document.addEventListener('keydown', (event) => {
+    if ($('about-modal').hidden) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeAbout();
+    }
+  });
+  $('update-check').addEventListener('click', async () => {
+    const button = $('update-check');
+    const result = $('update-result');
+    button.disabled = true;
+    result.hidden = true;
+    result.replaceChildren();
+    result.classList.remove('is-error');
+    try {
+      const data = await api('/api/update');
+      result.hidden = false;
+      if (data.newer) {
+        result.append(el('span', '', `Crafthost ${data.latest_version} is available. You have ${data.current_version}.`));
+        const link = el('a', 'btn small primary', 'Download update');
+        link.href = data.download_url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        result.append(link);
+      } else {
+        result.append(el('span', '', `Crafthost ${data.current_version} is up to date.`));
+      }
+    } catch (error) {
+      if (error.status !== 401) {
+        result.hidden = false;
+        result.classList.add('is-error');
+        result.append(el('span', '', error.message || 'Could not check for updates.'));
+      }
+    } finally {
+      button.disabled = false;
+    }
+  });
+
   // Feedback
   function feedbackMessageUnits(text) {
     // JavaScript string length counts UTF-16 code units, the same count the

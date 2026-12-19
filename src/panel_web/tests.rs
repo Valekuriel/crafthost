@@ -335,17 +335,22 @@ fn fixture_with_feedback(name: &str, endpoint: &str) -> Fixture {
 }
 
 fn fixture_with_modrinth(name: &str, base: &str) -> Fixture {
-    fixture_options(name, None, Some(base))
+    fixture_options(name, None, Some(base), None)
+}
+
+fn fixture_with_update(name: &str, manifest_url: &str) -> Fixture {
+    fixture_options(name, None, None, Some(manifest_url))
 }
 
 fn fixture_at(name: &str, feedback_endpoint: Option<&str>) -> Fixture {
-    fixture_options(name, feedback_endpoint, None)
+    fixture_options(name, feedback_endpoint, None, None)
 }
 
 fn fixture_options(
     name: &str,
     feedback_endpoint: Option<&str>,
     modrinth_base: Option<&str>,
+    update_manifest: Option<&str>,
 ) -> Fixture {
     let root = Scratch::new(name);
     let server_dir = root.path().join("server");
@@ -372,6 +377,9 @@ fn fixture_options(
     }
     if let Some(base) = modrinth_base {
         web = web.with_modrinth_base(base);
+    }
+    if let Some(url) = update_manifest {
+        web = web.with_update_manifest(url);
     }
     let web = Arc::new(web);
     Fixture {
@@ -3349,6 +3357,86 @@ fn full_properties_and_server_creation_options_are_saved() {
     assert_eq!(no_eula.json_value().unwrap()["started"], false);
     assert!(!fx.node.provisioned_requests()[1].accept_eula);
     assert_eq!(fx.node.start_count(), 1);
+}
+
+#[test]
+fn about_whats_new_update_check_and_origin_guards_work() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buffer = [0u8; 2048];
+        let _ = stream.read(&mut buffer);
+        let body = r#"{"version":"9.9.9","download_url":"https://example.test/Crafthost-9.9.9.exe","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","size":1024}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    });
+    let manifest_url = format!("http://127.0.0.1:{port}/updates.json");
+    let fx = fixture_with_update("about-update", &manifest_url);
+    let html = fx.web.handle(&HttpRequest::new("GET", "/")).body_text();
+    for marker in [
+        "id=\"about-button\"",
+        "id=\"about-modal\"",
+        "id=\"about-notes\"",
+        "id=\"update-check\"",
+        "What's new",
+        "Check for updates",
+    ] {
+        assert!(html.contains(marker), "missing {marker}");
+    }
+    let owner = login_at(&fx.web, "owner", 6_000);
+    let about = fx.web.handle_at(&get("/api/about", &owner), 6_001);
+    assert_eq!(about.status, 200, "{}", about.body_text());
+    let about_body = about.json_value().unwrap();
+    assert_eq!(about_body["version"], crate::version::VERSION);
+    let notes = about_body["notes"].as_array().unwrap();
+    assert!(!notes.is_empty());
+    assert!(notes[0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item.as_str().unwrap().contains("web panel")));
+    let about_post = fx
+        .web
+        .handle_at(&post("/api/about", &owner, json!({})), 6_002);
+    assert_eq!(about_post.status, 405);
+    let update = fx.web.handle_at(&get("/api/update", &owner), 6_003);
+    assert_eq!(update.status, 200, "{}", update.body_text());
+    let update_body = update.json_value().unwrap();
+    assert_eq!(update_body["newer"], true);
+    assert_eq!(update_body["latest_version"], "9.9.9");
+    assert_eq!(update_body["current_version"], crate::version::VERSION);
+    assert_eq!(
+        update_body["download_url"],
+        "https://example.test/Crafthost-9.9.9.exe"
+    );
+    handle.join().unwrap();
+
+    let evil_origin = get("/api/about", &owner).with_header("origin", "https://evil.example");
+    let rejected = fx.web.handle_at(&evil_origin, 6_004);
+    assert_eq!(rejected.status, 403);
+    assert!(rejected.body_text().contains("Cross-origin"));
+    let null_origin = get("/api/about", &owner).with_header("origin", "null");
+    assert_eq!(fx.web.handle_at(&null_origin, 6_005).status, 403);
+    let cross_site = get("/api/about", &owner).with_header("sec-fetch-site", "cross-site");
+    assert_eq!(fx.web.handle_at(&cross_site, 6_006).status, 403);
+    let evil_host = get("/api/about", &owner).with_header("host", "evil.example:8443");
+    let rejected_host = fx.web.handle_at(&evil_host, 6_007);
+    assert_eq!(rejected_host.status, 403);
+    assert!(rejected_host.body_text().contains("Host"));
+    let allowed = get("/api/about", &owner)
+        .with_header("host", "127.0.0.1:8443")
+        .with_header("origin", "https://127.0.0.1:8443")
+        .with_header("sec-fetch-site", "same-origin");
+    assert_eq!(fx.web.handle_at(&allowed, 6_008).status, 200);
+    let localhost = get("/api/about", &owner)
+        .with_header("host", "localhost:8443")
+        .with_header("origin", "http://localhost:8443");
+    assert_eq!(fx.web.handle_at(&localhost, 6_009).status, 200);
 }
 
 fn helper_own_role(web: &PanelWeb, session: &Session) -> String {
