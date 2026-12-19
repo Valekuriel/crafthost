@@ -33,14 +33,14 @@ pub const PANEL_FILE: &str = "config.json";
 pub const PANEL_TEMP_FILE: &str = "config.json.tmp";
 
 /// Legacy files imported by the one-time migration. They are removed after the
-/// versioned document has been written successfully.
-pub const LEGACY_FILES: [&str; 6] = [
+/// versioned document has been written successfully. `audit.jsonl` is not
+/// listed here: it stays as the full-history log next to the panel document.
+pub const LEGACY_FILES: [&str; 5] = [
     "users.json",
     "session.json",
     "cli_session.json",
     "nodes.json",
     "join_tokens.json",
-    "audit.jsonl",
 ];
 
 /// One server-side session for the web panel. The cookie carries the raw token;
@@ -335,6 +335,7 @@ fn load_text(dir: &Path, path: &Path, text: &str) -> Result<PanelData, String> {
 
 fn legacy_files_present(dir: &Path) -> bool {
     LEGACY_FILES.iter().any(|name| dir.join(name).exists())
+        || dir.join(crate::audit::FILE_NAME).exists()
 }
 
 /// Imports an existing install from the unversioned `config.json` and the old
@@ -496,6 +497,7 @@ pub fn save_to(dir: &Path, data: &PanelData) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
         return Err(format!("could not replace {}: {error}", path.display()));
     }
+    crate::audit::write_log_in(dir, &document.audit)?;
     Ok(())
 }
 
@@ -805,6 +807,10 @@ mod tests {
         assert_eq!(loaded.cli_session.as_deref(), Some("u-alice"));
         assert_eq!(loaded.audit.len(), 1);
         assert_eq!(loaded.audit[0].action, "server_create");
+        assert!(
+            dir.join("audit.jsonl").exists(),
+            "the full audit log stays on disk"
+        );
 
         // The central document has the version marker and every section, and
         // the old side files are gone.

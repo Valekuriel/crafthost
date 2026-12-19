@@ -25,8 +25,8 @@ use crate::node::pairing::{accept_panel_pairing, PairingOffers};
 use crate::node::tls::{self, TlsIdentity};
 use crate::node::token::{hash_matches, NodeToken};
 use crate::node::wire::{
-    encode_http_response, handle_authorized_http_request, parse_http_request, HttpResponse,
-    WireResponse, ENROLL_PATH, MAX_HTTP_BODY, PROTOCOL_VERSION, RPC_PATH,
+    encode_http_response, handle_authorized_http_request, parse_error_status, parse_http_request,
+    HttpResponse, WireResponse, ENROLL_PATH, MAX_HTTP_BODY, PROTOCOL_VERSION, RPC_PATH,
 };
 use crate::node::LocalNode;
 use crate::schedule;
@@ -215,7 +215,7 @@ fn handle_raw_request(state: &AgentState, raw: &[u8]) -> Vec<u8> {
         Ok(request) => request,
         Err(error) => {
             return encode_http_response(&json_error(
-                400,
+                parse_error_status(&error),
                 &format!("invalid HTTP request: {error}"),
             ));
         }

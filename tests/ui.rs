@@ -22670,10 +22670,14 @@ fn legacy_install_loads_once_into_the_central_panel_store() {
         "session.json",
         "cli_session.json",
         "nodes.json",
-        "audit.jsonl",
     ] {
         assert!(!data.join(name).exists(), "{name} must be migrated");
     }
+    let audit_file = fs::read_to_string(data.join("audit.jsonl")).unwrap();
+    assert!(
+        audit_file.contains("Legacy"),
+        "audit.jsonl keeps the full history after migration"
+    );
 
     // A legacy file that appears later is not imported a second time.
     fs::write(
@@ -23545,6 +23549,27 @@ fn audit_log_filters_by_user_action_and_time_range() {
         harness.query_by_label("Alice old stop").is_none(),
         "the time filter hides entries older than one hour"
     );
+
+    // Export uses the currently filtered entries, not the whole loaded log.
+    harness.state_mut().users_ui.audit_user = "alice".to_string();
+    harness.state_mut().users_ui.audit_action = audit::action::FILE_EDIT.to_string();
+    harness.state_mut().users_ui.audit_range = audit::TimeRange::LastHour;
+    harness.state_mut().export_audit(false);
+    let dir = crafthost::model::data_dir();
+    let exported = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("audit-export-") && name.ends_with(".csv"))
+        })
+        .expect("desktop audit export file");
+    let text = fs::read_to_string(&exported).unwrap();
+    assert!(text.contains("Alice file edit"), "{text}");
+    assert!(!text.contains("Bob server start"), "{text}");
+    assert!(!text.contains("Alice old stop"), "{text}");
 }
 
 #[test]

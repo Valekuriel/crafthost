@@ -285,9 +285,54 @@ pub fn handle_wire_request(node: &dyn Node, request: &WireRequest) -> (u16, Wire
             )),
         );
     }
+    if let Some(message) = wire_payload_too_large(&request.operation) {
+        return (413, WireResponse::error(message));
+    }
     match node.execute(request.operation.to_node_request()) {
         Ok(reply) => (200, WireResponse::ok(reply)),
         Err(error) => (200, WireResponse::error(error)),
+    }
+}
+
+fn wire_payload_too_large(operation: &WireOperation) -> Option<String> {
+    match operation {
+        WireOperation::FileUpload(upload) => {
+            if upload.total > crate::files::MAX_TRANSFER_BYTES {
+                return Some(format!(
+                    "That file is larger than the {} MiB transfer limit.",
+                    crate::files::MAX_TRANSFER_BYTES / (1024 * 1024)
+                ));
+            }
+            let max_base64 = crate::files::TRANSFER_CHUNK_BYTES.div_ceil(3) * 4 + 4;
+            if upload.data.len() > max_base64 {
+                return Some(format!(
+                    "The upload chunk is larger than the {} KiB limit.",
+                    crate::files::TRANSFER_CHUNK_BYTES / 1024
+                ));
+            }
+            None
+        }
+        WireOperation::FileWrite { original, text, .. } => {
+            if text.len() as u64 > crate::files::MAX_EDIT_BYTES
+                || original.len() as u64 > crate::files::MAX_EDIT_BYTES
+            {
+                return Some(format!(
+                    "The file is larger than the {} MiB editor limit.",
+                    crate::files::MAX_EDIT_BYTES / (1024 * 1024)
+                ));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Maps a parser error to HTTP 413 for oversized messages and 400 otherwise.
+pub fn parse_error_status(error: &str) -> u16 {
+    if error.contains("larger than") || error.contains("too large") {
+        413
+    } else {
+        400
     }
 }
 
@@ -423,16 +468,16 @@ pub fn parse_http_request(raw: &[u8]) -> Result<HttpRequest, String> {
     }
     let headers = parse_headers(lines)?;
     let length = content_length(&headers)?;
-    if body.len() != length {
-        return Err(format!(
-            "HTTP body length {} does not match Content-Length {length}",
-            body.len()
-        ));
-    }
     if length > MAX_HTTP_BODY {
         return Err(format!(
             "HTTP body is larger than the {} byte limit",
             MAX_HTTP_BODY
+        ));
+    }
+    if body.len() != length {
+        return Err(format!(
+            "HTTP body length {} does not match Content-Length {length}",
+            body.len()
         ));
     }
     Ok(HttpRequest {
@@ -593,7 +638,7 @@ fn json_string(value: &str) -> String {
 pub fn http_request_to_wire(raw: &[u8]) -> Result<(HttpRequest, WireRequest), HttpResponse> {
     let request = parse_http_request(raw).map_err(|error| {
         json_response(
-            400,
+            parse_error_status(&error),
             &WireResponse::error(format!("invalid HTTP request: {error}")),
         )
     })?;
@@ -642,7 +687,7 @@ pub fn handle_authorized_http_request(
         Ok(request) => request,
         Err(error) => {
             return encode_http_response(&json_response(
-                400,
+                parse_error_status(&error),
                 &WireResponse::error(format!("invalid HTTP request: {error}")),
             ));
         }
@@ -1100,5 +1145,168 @@ mod tests {
             "changed"
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn oversized_requests_get_413_and_file_rpcs_stay_inside_the_server_folder() {
+        let root = scratch("payload-root");
+        let outside = scratch("payload-outside");
+        fs::write(root.join("keep.txt"), "keep").unwrap();
+        fs::write(outside.join("secret.txt"), "top secret").unwrap();
+        let local = LocalNode::new(
+            &egui::Context::default(),
+            NodeIdentity::local_default(),
+            scratch("payload-state"),
+        );
+        let call = |operation: WireOperation| {
+            let request = WireRequest::new(operation);
+            let body = serde_json::to_vec(&request).unwrap();
+            let raw = encode_http_request("POST", RPC_PATH, &[], &body);
+            parse_http_response(&handle_http_request(&local, &raw)).unwrap()
+        };
+
+        let big_upload = call(WireOperation::FileUpload(FileUploadRequest {
+            root: root.clone(),
+            relative: PathBuf::from("big.bin"),
+            upload_id: "0123456789abcdef".to_string(),
+            offset: 0,
+            total: crate::files::MAX_TRANSFER_BYTES + 1,
+            data: "eA==".to_string(),
+            last: false,
+        }));
+        assert_eq!(big_upload.status, 413);
+        assert!(!parse_wire_response(&big_upload).unwrap().ok);
+
+        let big_write = call(WireOperation::FileWrite {
+            root: root.clone(),
+            relative: PathBuf::from("keep.txt"),
+            original: String::new(),
+            text: "a".repeat(crate::files::MAX_EDIT_BYTES as usize + 1),
+        });
+        assert_eq!(big_write.status, 413);
+        assert!(!parse_wire_response(&big_write).unwrap().ok);
+        assert_eq!(fs::read_to_string(root.join("keep.txt")).unwrap(), "keep");
+
+        let mut oversized_http = format!(
+            "POST {RPC_PATH} HTTP/1.1\r\nHost: crafthost\r\nContent-Length: {}\r\n\r\n",
+            MAX_HTTP_BODY + 1
+        )
+        .into_bytes();
+        oversized_http.extend_from_slice(b"{}");
+        let response = parse_http_response(&handle_http_request(&local, &oversized_http)).unwrap();
+        assert_eq!(response.status, 413);
+
+        let bad_operations = vec![
+            WireOperation::FileList {
+                root: root.clone(),
+                relative: PathBuf::from("../"),
+            },
+            WireOperation::FileRead {
+                root: root.clone(),
+                relative: PathBuf::from("../secret.txt"),
+            },
+            WireOperation::FileWrite {
+                root: root.clone(),
+                relative: PathBuf::from("../secret.txt"),
+                original: "top secret".to_string(),
+                text: "changed".to_string(),
+            },
+            WireOperation::CreateFolder {
+                root: root.clone(),
+                relative: PathBuf::from("../"),
+                name: "escaped".to_string(),
+            },
+            WireOperation::RenameEntry {
+                root: root.clone(),
+                relative: PathBuf::from("../secret.txt"),
+                new_name: "renamed.txt".to_string(),
+            },
+            WireOperation::DeleteFile {
+                root: root.clone(),
+                relative: PathBuf::from("../secret.txt"),
+            },
+            WireOperation::FileDownload {
+                root: root.clone(),
+                relative: PathBuf::from("../secret.txt"),
+                offset: 0,
+                max_bytes: 64,
+            },
+            WireOperation::FileUpload(FileUploadRequest {
+                root: root.clone(),
+                relative: PathBuf::from("../upload.bin"),
+                upload_id: "0123456789abcdef".to_string(),
+                offset: 0,
+                total: 1,
+                data: "eA==".to_string(),
+                last: true,
+            }),
+        ];
+        for operation in bad_operations {
+            let response = call(operation);
+            assert_eq!(response.status, 200);
+            let wire = parse_wire_response(&response).unwrap();
+            assert!(!wire.ok, "traversal must be refused");
+            assert!(wire
+                .error
+                .unwrap_or_default()
+                .contains("outside the server folder"));
+        }
+        assert_eq!(
+            fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "top secret"
+        );
+        assert!(!outside.join("escaped").exists());
+        assert!(!outside.join("upload.bin").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&outside, root.join("escape-link")).unwrap();
+            let linked_operations = vec![
+                WireOperation::FileList {
+                    root: root.clone(),
+                    relative: PathBuf::from("escape-link"),
+                },
+                WireOperation::FileRead {
+                    root: root.clone(),
+                    relative: PathBuf::from("escape-link/secret.txt"),
+                },
+                WireOperation::FileWrite {
+                    root: root.clone(),
+                    relative: PathBuf::from("escape-link/secret.txt"),
+                    original: "top secret".to_string(),
+                    text: "changed".to_string(),
+                },
+                WireOperation::DeleteFile {
+                    root: root.clone(),
+                    relative: PathBuf::from("escape-link/secret.txt"),
+                },
+                WireOperation::FileUpload(FileUploadRequest {
+                    root: root.clone(),
+                    relative: PathBuf::from("escape-link/upload.bin"),
+                    upload_id: "0123456789abcdef".to_string(),
+                    offset: 0,
+                    total: 1,
+                    data: "eA==".to_string(),
+                    last: true,
+                }),
+            ];
+            for operation in linked_operations {
+                let response = call(operation);
+                let wire = parse_wire_response(&response).unwrap();
+                assert!(!wire.ok, "symlink escape must be refused");
+                assert!(wire
+                    .error
+                    .unwrap_or_default()
+                    .contains("outside the server folder"));
+            }
+            assert_eq!(
+                fs::read_to_string(outside.join("secret.txt")).unwrap(),
+                "top secret"
+            );
+            assert!(!outside.join("upload.bin").exists());
+        }
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(outside);
     }
 }

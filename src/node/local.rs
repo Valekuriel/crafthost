@@ -470,6 +470,13 @@ impl Node for LocalNode {
         request: crate::node::BackupRestoreRequest,
         progress: &mut dyn FnMut(f32, &str),
     ) -> Result<RestoreOutcome, String> {
+        let backups = std::fs::canonicalize(backup::backups_dir(&request.server_dir))
+            .map_err(|error| format!("Could not open the backups folder: {error}"))?;
+        let archive = std::fs::canonicalize(&request.archive)
+            .map_err(|error| format!("Could not open the backup: {error}"))?;
+        if !archive.starts_with(&backups) {
+            return Err("That path is outside the server folder.".to_string());
+        }
         backup::restore_with_snapshot(
             &request.server_dir,
             &request.archive,

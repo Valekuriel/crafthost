@@ -1160,6 +1160,9 @@ fn passwordless_account_cannot_sign_in_from_the_web_panel() {
             1_000,
         );
         assert_eq!(response.status, 401, "{}", response.body_text());
+        let body = response.json_value().unwrap();
+        assert_eq!(body["error"], "Invalid user name or password.");
+        assert!(!body["error"].as_str().unwrap().contains("no password"));
     }
     assert!(store.snapshot().web_sessions.is_empty());
 }
@@ -1325,7 +1328,7 @@ fn request_size_limits_reject_large_bodies_headers_and_editor_text() {
         ),
         1_002,
     );
-    assert_eq!(editor.status, 400, "{}", editor.body_text());
+    assert_eq!(editor.status, 413, "{}", editor.body_text());
 
     let mut header = format!(
         "POST /api/servers/s1/file HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
@@ -1924,7 +1927,7 @@ fn chunked_file_transfer_checks_paths_limits_and_audit() {
         ),
         1_005,
     );
-    assert_eq!(too_big.status, 400, "{}", too_big.body_text());
+    assert_eq!(too_big.status, 413, "{}", too_big.body_text());
     let bad_id = fx.web.handle_at(
         &post(
             "/api/servers/s1/file/upload",
@@ -3453,4 +3456,197 @@ fn helper_own_role(web: &PanelWeb, session: &Session) -> String {
         .as_str()
         .unwrap()
         .to_string()
+}
+
+#[test]
+fn login_issues_a_fresh_session_and_discards_the_presented_one() {
+    let fx = fixture("session-fixation");
+    let now = 40_000;
+    let old = login_at(&fx.web, "owner", now);
+    assert_eq!(
+        fx.web.handle_at(&get("/api/session", &old), now + 1).status,
+        200
+    );
+
+    let relogin = fx.web.handle_at(
+        &login_post("owner", "secret-pass").with_header("cookie", &old.cookie),
+        now + 2,
+    );
+    assert_eq!(relogin.status, 200, "{}", relogin.body_text());
+    let body = relogin.json_value().unwrap();
+    let new_csrf = body["csrf_token"].as_str().unwrap();
+    let set_cookie = relogin.header("Set-Cookie").unwrap();
+    let new_cookie = set_cookie.split(';').next().unwrap().to_string();
+    assert_ne!(new_cookie, old.cookie, "a fresh session token is issued");
+    assert_ne!(new_csrf, old.csrf, "a fresh CSRF token is issued");
+
+    assert_eq!(
+        fx.web.handle_at(&get("/api/session", &old), now + 3).status,
+        401,
+        "the session presented during login is discarded"
+    );
+    let fresh = Session {
+        cookie: new_cookie,
+        csrf: new_csrf.to_string(),
+        token: String::new(),
+    };
+    assert_eq!(
+        fx.web
+            .handle_at(&get("/api/session", &fresh), now + 4)
+            .status,
+        200
+    );
+    assert_eq!(fx.store.snapshot().web_sessions.len(), 1);
+}
+
+#[test]
+fn login_lockout_doubles_per_account_and_per_ip_up_to_fifteen_minutes() {
+    let fx = fixture("progressive-lockout");
+    let now = 100_000;
+    for attempt in 0..LOGIN_MAX_FAILURES {
+        let response = fx
+            .web
+            .handle_at(&login_post("owner", "wrong"), now + i64::from(attempt));
+        assert_eq!(response.status, 401, "attempt {attempt}");
+    }
+    let first_unlock = now + i64::from(LOGIN_MAX_FAILURES - 1) + LOGIN_LOCK_BASE_SECS;
+    let first_block = fx.web.handle_at(&login_post("owner", "wrong"), now + 20);
+    assert_eq!(first_block.status, 429);
+    let retry: i64 = first_block.header("Retry-After").unwrap().parse().unwrap();
+    assert!(retry > 0 && retry <= LOGIN_LOCK_BASE_SECS, "{retry}");
+
+    // The same IP cannot try another account while its IP is locked.
+    let other_account = fx.web.handle_at(&login_post("viewer", "wrong"), now + 20);
+    assert_eq!(other_account.status, 429);
+    // Another IP cannot try the locked account either.
+    let other_ip =
+        login_post("owner", "wrong").with_remote_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
+    assert_eq!(fx.web.handle_at(&other_ip, now + 20).status, 429);
+
+    let mut unlock = first_unlock;
+    for level in 2..=7_u32 {
+        let failure = fx.web.handle_at(&login_post("owner", "wrong"), unlock);
+        assert_eq!(failure.status, 401, "level {level}");
+        let duration = LOGIN_LOCK_BASE_SECS
+            .saturating_mul(1_i64 << (level - 1))
+            .min(LOGIN_LOCK_MAX_SECS);
+        let blocked = fx.web.handle_at(&login_post("owner", "wrong"), unlock + 1);
+        assert_eq!(blocked.status, 429, "level {level}");
+        let retry: i64 = blocked.header("Retry-After").unwrap().parse().unwrap();
+        assert_eq!(retry, duration - 1, "level {level}");
+        unlock += duration;
+    }
+    assert_eq!(
+        duration_for_level(7),
+        LOGIN_LOCK_MAX_SECS,
+        "the delay stops at 15 minutes"
+    );
+}
+
+fn duration_for_level(level: u32) -> i64 {
+    LOGIN_LOCK_BASE_SECS
+        .saturating_mul(1_i64 << (level - 1))
+        .min(LOGIN_LOCK_MAX_SECS)
+}
+
+#[test]
+fn audit_api_filters_by_user_action_and_range_and_exports_the_same_subset() {
+    let fx = fixture("audit-filter-export");
+    let now = audit::unix_now();
+    let owner = login_at(&fx.web, "owner", now);
+    let mut recent_alice = audit::AuditEntry::new(
+        "alice",
+        "u-alice",
+        audit::action::SERVER_START,
+        "Alpha",
+        "Alice recent start",
+    );
+    recent_alice.at = now - 30;
+    let mut old_alice = recent_alice.clone();
+    old_alice.at = now - 30 * 60 * 60;
+    old_alice.detail = "Alice old start".to_string();
+    let mut bob_stop = audit::AuditEntry::new(
+        "bob",
+        "u-bob",
+        audit::action::SERVER_STOP,
+        "Beta",
+        "Bob recent stop",
+    );
+    bob_stop.at = now - 30;
+    let mut bob_old = audit::AuditEntry::new(
+        "bob",
+        "u-bob",
+        audit::action::SERVER_START,
+        "Beta",
+        "Bob old start",
+    );
+    bob_old.at = now - 8 * 24 * 60 * 60;
+    fx.store
+        .update(&mut |data| {
+            data.audit.push(bob_old.clone());
+            data.audit.push(old_alice.clone());
+            data.audit.push(bob_stop.clone());
+            data.audit.push(recent_alice.clone());
+            Ok(())
+        })
+        .unwrap();
+
+    let filtered = fx.web.handle_at(
+        &get(
+            "/api/audit?user=alice&action=server_start&range=24h",
+            &owner,
+        ),
+        now + 1,
+    );
+    assert_eq!(filtered.status, 200, "{}", filtered.body_text());
+    let entries = filtered.json_value().unwrap()["entries"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["detail"], "Alice recent start");
+
+    let csv = fx.web.handle_at(
+        &get(
+            "/api/audit/export?format=csv&user=alice&action=server_start&range=24h",
+            &owner,
+        ),
+        now + 2,
+    );
+    assert_eq!(csv.status, 200, "{}", csv.body_text());
+    let text = csv.body_text();
+    assert!(text.contains("Alice recent start"), "{text}");
+    assert!(!text.contains("Alice old start"), "{text}");
+    assert!(!text.contains("Bob recent stop"), "{text}");
+
+    let jsonl = fx.web.handle_at(
+        &get("/api/audit/export?format=jsonl&user=bob", &owner),
+        now + 3,
+    );
+    assert_eq!(jsonl.status, 200, "{}", jsonl.body_text());
+    assert!(jsonl
+        .header("Content-Disposition")
+        .unwrap()
+        .contains("crafthost-audit.jsonl"));
+    let lines: Vec<audit::AuditEntry> = jsonl
+        .body_text()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines.iter().all(|entry| entry.actor == "bob"));
+    assert_eq!(lines[0], bob_stop);
+    assert_eq!(lines[1], bob_old);
+
+    let invalid = fx
+        .web
+        .handle_at(&get("/api/audit?range=forever", &owner), now + 4);
+    assert_eq!(invalid.status, 400);
+    let viewer = login_at(&fx.web, "viewer", now + 5);
+    assert_eq!(
+        fx.web
+            .handle_at(&get("/api/audit/export?format=csv", &viewer), now + 6)
+            .status,
+        403
+    );
 }

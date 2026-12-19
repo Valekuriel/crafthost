@@ -43,6 +43,7 @@ pub enum PanelError {
     Forbidden(String),
     NotFound(String),
     Conflict(String),
+    PayloadTooLarge(String),
     Unavailable(String),
     Internal(String),
 }
@@ -54,6 +55,7 @@ impl PanelError {
             Self::Forbidden(_) => 403,
             Self::NotFound(_) => 404,
             Self::Conflict(_) => 409,
+            Self::PayloadTooLarge(_) => 413,
             Self::Unavailable(_) => 503,
             Self::Internal(_) => 500,
         }
@@ -65,6 +67,7 @@ impl PanelError {
             | Self::Forbidden(message)
             | Self::NotFound(message)
             | Self::Conflict(message)
+            | Self::PayloadTooLarge(message)
             | Self::Unavailable(message)
             | Self::Internal(message) => message,
         }
@@ -1693,8 +1696,32 @@ impl PanelService {
         Ok(())
     }
 
-    /// Returns the newest audit entries. Owners and admins only.
+    /// Returns the newest audit entries. Owners and admins only. The UI view
+    /// is capped at `audit::VIEW_LIMIT` (500); the log file keeps full history.
     pub fn list_audit(&self, actor_id: &str, limit: usize) -> Result<Vec<AuditEntry>, PanelError> {
+        self.list_audit_filtered(
+            actor_id,
+            limit,
+            "",
+            "",
+            audit::TimeRange::All,
+            audit::unix_now(),
+        )
+    }
+
+    /// Returns the newest audit entries filtered by user name, action type and
+    /// time range. The newest `audit::VIEW_LIMIT` entries are considered, so
+    /// the UI never loads the whole history. Owners and admins only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_audit_filtered(
+        &self,
+        actor_id: &str,
+        limit: usize,
+        user: &str,
+        action: &str,
+        range: audit::TimeRange,
+        now: i64,
+    ) -> Result<Vec<AuditEntry>, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let actor = self.user(&data, actor_id)?;
         if actor.role == Role::User {
@@ -1704,8 +1731,8 @@ impl PanelService {
         }
         let mut entries = data.audit;
         entries.reverse();
-        entries.truncate(limit.min(5000));
-        Ok(entries)
+        entries.truncate(limit.min(audit::VIEW_LIMIT));
+        Ok(audit::filter_entries(&entries, user, action, range, now))
     }
 
     /// Records that an owner or admin exported the audit log.
@@ -2115,13 +2142,13 @@ impl PanelService {
             return Err(PanelError::BadRequest("Choose a file.".to_string()));
         }
         if text.len() as u64 > files::MAX_EDIT_BYTES {
-            return Err(PanelError::BadRequest(format!(
+            return Err(PanelError::PayloadTooLarge(format!(
                 "The file is larger than the {} MiB editor limit.",
                 files::MAX_EDIT_BYTES / (1024 * 1024)
             )));
         }
         if expected.len() as u64 > files::MAX_EDIT_BYTES {
-            return Err(PanelError::BadRequest(
+            return Err(PanelError::PayloadTooLarge(
                 "The original file text is too large.".to_string(),
             ));
         }
@@ -2478,7 +2505,7 @@ impl PanelService {
             ));
         }
         if total > files::MAX_TRANSFER_BYTES {
-            return Err(PanelError::BadRequest(format!(
+            return Err(PanelError::PayloadTooLarge(format!(
                 "That file is larger than the {} MiB transfer limit.",
                 files::MAX_TRANSFER_BYTES / (1024 * 1024)
             )));
@@ -2490,7 +2517,7 @@ impl PanelService {
         }
         let max_base64 = files::TRANSFER_CHUNK_BYTES.div_ceil(3) * 4 + 4;
         if data.len() > max_base64 {
-            return Err(PanelError::BadRequest(format!(
+            return Err(PanelError::PayloadTooLarge(format!(
                 "The upload chunk is larger than the {} KiB limit.",
                 files::TRANSFER_CHUNK_BYTES / 1024
             )));

@@ -44,6 +44,11 @@ pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_TARGET_BYTES: usize = 4096;
 pub const LOGIN_MAX_FAILURES: u32 = 5;
 pub const LOGIN_WINDOW_SECS: i64 = 300;
+/// First sign-in lockout after `LOGIN_MAX_FAILURES` failures; every further
+/// failure doubles it up to `LOGIN_LOCK_MAX_SECS`.
+pub const LOGIN_LOCK_BASE_SECS: i64 = 30;
+pub const LOGIN_LOCK_MAX_SECS: i64 = 15 * 60;
+const LOGIN_FAILURE_RESET_SECS: i64 = 60 * 60;
 pub const FEEDBACK_MAX_PER_WINDOW: u32 = 5;
 pub const FEEDBACK_WINDOW_SECS: i64 = 3600;
 /// Lifetime of a one-time sign-in token issued by the desktop app.
@@ -205,8 +210,9 @@ fn method_not_allowed(allow: &str) -> HttpResponse {
 #[derive(Clone, Copy, Debug, Default)]
 struct LoginWindow {
     failures: u32,
-    started_at: i64,
+    last_failure: i64,
     blocked_until: i64,
+    lock_level: u32,
 }
 
 #[derive(Default)]
@@ -221,14 +227,6 @@ impl AuthLimiter {
         if window.blocked_until > now {
             return Some((window.blocked_until - now).max(1) as u64);
         }
-        if window.blocked_until > 0 && window.blocked_until <= now {
-            self.windows.remove(key);
-            return None;
-        }
-        if now.saturating_sub(window.started_at) >= LOGIN_WINDOW_SECS {
-            self.windows.remove(key);
-            return None;
-        }
         None
     }
 
@@ -236,19 +234,30 @@ impl AuthLimiter {
         self.cleanup(now);
         let window = self.windows.entry(key.to_string()).or_insert(LoginWindow {
             failures: 0,
-            started_at: now,
+            last_failure: now,
             blocked_until: 0,
+            lock_level: 0,
         });
-        if now.saturating_sub(window.started_at) >= LOGIN_WINDOW_SECS {
+        let idle = now.saturating_sub(window.last_failure);
+        if window.last_failure > 0 && idle >= LOGIN_FAILURE_RESET_SECS {
             *window = LoginWindow {
                 failures: 0,
-                started_at: now,
+                last_failure: now,
                 blocked_until: 0,
+                lock_level: 0,
             };
+        } else if window.lock_level == 0 && idle >= LOGIN_WINDOW_SECS {
+            window.failures = 0;
         }
         window.failures = window.failures.saturating_add(1);
+        window.last_failure = now;
         if window.failures >= LOGIN_MAX_FAILURES {
-            window.blocked_until = now.saturating_add(LOGIN_WINDOW_SECS);
+            window.lock_level = window.lock_level.saturating_add(1);
+            let shift = (window.lock_level - 1).min(10);
+            let seconds = LOGIN_LOCK_BASE_SECS
+                .saturating_mul(1_i64 << shift)
+                .min(LOGIN_LOCK_MAX_SECS);
+            window.blocked_until = now.saturating_add(seconds);
         }
     }
 
@@ -261,7 +270,8 @@ impl AuthLimiter {
             return;
         }
         self.windows.retain(|_, window| {
-            window.blocked_until > now || now.saturating_sub(window.started_at) < LOGIN_WINDOW_SECS
+            window.blocked_until > now
+                || now.saturating_sub(window.last_failure) < LOGIN_FAILURE_RESET_SECS
         });
     }
 }
@@ -372,25 +382,38 @@ impl PanelWeb {
         &self.service
     }
 
-    fn check_login_limit(&self, key: &str, now: i64) -> Option<u64> {
-        self.limiter
+    fn check_login_limit(&self, keys: &[String; 2], now: i64) -> Option<u64> {
+        let mut limiter = self
+            .limiter
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .retry_after(key, now)
+            .unwrap_or_else(|error| error.into_inner());
+        let mut longest = None;
+        for key in keys {
+            if let Some(retry) = limiter.retry_after(key, now) {
+                longest = Some(longest.map_or(retry, |current: u64| current.max(retry)));
+            }
+        }
+        longest
     }
 
-    fn record_login_failure(&self, key: &str, now: i64) {
-        self.limiter
+    fn record_login_failure(&self, keys: &[String; 2], now: i64) {
+        let mut limiter = self
+            .limiter
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .record_failure(key, now);
+            .unwrap_or_else(|error| error.into_inner());
+        for key in keys {
+            limiter.record_failure(key, now);
+        }
     }
 
-    fn clear_login_failures(&self, key: &str) {
-        self.limiter
+    fn clear_login_failures(&self, keys: &[String; 2]) {
+        let mut limiter = self
+            .limiter
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clear(key);
+            .unwrap_or_else(|error| error.into_inner());
+        for key in keys {
+            limiter.clear(key);
+        }
     }
 
     fn take_feedback_slot(&self, key: &str, now: i64) -> Result<(), u64> {
@@ -689,24 +712,50 @@ impl PanelWeb {
             if method != "GET" {
                 return Ok(method_not_allowed("GET"));
             }
-            let entries = self.service.list_audit(&user.id, 500)?;
+            let (filter_user, filter_action, range) = parse_audit_query(&request.query)?;
+            let entries = self.service.list_audit_filtered(
+                &user.id,
+                audit::VIEW_LIMIT,
+                &filter_user,
+                &filter_action,
+                range,
+                now,
+            )?;
             return Ok(HttpResponse::json(200, &json!({ "entries": entries })));
         }
         if request.path == "/api/audit/export" {
             if method != "GET" {
                 return Ok(method_not_allowed("GET"));
             }
-            let entries = self.service.list_audit(&user.id, 5000)?;
-            let json_format = request.query.split('&').any(|pair| pair == "format=json");
-            let (body, content_type, extension) = if json_format {
-                let text = audit::export_json(&entries).map_err(PanelError::Internal)?;
-                (text, "application/json; charset=utf-8", "json")
-            } else {
-                (
+            let (filter_user, filter_action, range) = parse_audit_query(&request.query)?;
+            let entries = self.service.list_audit_filtered(
+                &user.id,
+                audit::VIEW_LIMIT,
+                &filter_user,
+                &filter_action,
+                range,
+                now,
+            )?;
+            let format = query_param(&request.query, "format")?
+                .unwrap_or_else(|| "csv".to_string())
+                .trim()
+                .to_ascii_lowercase();
+            let (body, content_type, extension) = match format.as_str() {
+                "json" => (
+                    audit::export_json(&entries).map_err(PanelError::Internal)?,
+                    "application/json; charset=utf-8",
+                    "json",
+                ),
+                "jsonl" => (
+                    audit::export_jsonl(&entries).map_err(PanelError::Internal)?,
+                    "application/x-ndjson; charset=utf-8",
+                    "jsonl",
+                ),
+                _ => (
                     audit::export_csv(&entries),
                     "text/csv; charset=utf-8",
                     "csv",
-                )
+                ),
             };
             self.service
                 .log_audit_export(&user.id, extension, entries.len())?;
@@ -1259,20 +1308,13 @@ impl PanelWeb {
             Err(error) => return HttpResponse::error(error.status(), error.message()),
         };
         let username = body.username.trim();
-        let key = format!(
-            "{}|{}",
-            request
-                .remote_ip
-                .map(|ip| ip.to_string())
-                .unwrap_or_else(|| "loopback".to_string()),
-            username.to_ascii_lowercase()
-        );
-        if let Some(retry) = self.check_login_limit(&key, now) {
+        let keys = login_keys(request, username);
+        if let Some(retry) = self.check_login_limit(&keys, now) {
             return HttpResponse::error(429, "Too many sign-in attempts. Try again later.")
                 .with_header("Retry-After", retry.to_string());
         }
         if username.is_empty() || username.len() > 128 || body.password.len() > 1024 {
-            self.record_login_failure(&key, now);
+            self.record_login_failure(&keys, now);
             return HttpResponse::error(401, "Invalid user name or password.");
         }
         let data = match self.store.load() {
@@ -1284,38 +1326,36 @@ impl PanelWeb {
             .iter()
             .find(|user| user.username.eq_ignore_ascii_case(username))
         else {
-            self.record_login_failure(&key, now);
+            self.record_login_failure(&keys, now);
             return HttpResponse::error(401, "Invalid user name or password.");
         };
         if !user.has_password() {
-            self.record_login_failure(&key, now);
-            return HttpResponse::error(
-                401,
-                "This account has no password yet. Set one in Crafthost first.",
-            );
+            self.record_login_failure(&keys, now);
+            return HttpResponse::error(401, "Invalid user name or password.");
         }
         if !crate::users::verify_password(&user.password_hash, &body.password) {
-            self.record_login_failure(&key, now);
+            self.record_login_failure(&keys, now);
             return HttpResponse::error(401, "Invalid user name or password.");
         }
         if !user.is_enabled() {
-            self.record_login_failure(&key, now);
+            self.record_login_failure(&keys, now);
             return HttpResponse::error(401, "Invalid user name or password.");
         }
         if user.has_totp() {
             if body.code.trim().is_empty() {
-                self.record_login_failure(&key, now);
+                self.record_login_failure(&keys, now);
                 return HttpResponse::error(
                     401,
                     "Enter the six-digit code from your authenticator app.",
                 );
             }
             if !crate::totp::verify(&user.totp_secret, &body.code, now) {
-                self.record_login_failure(&key, now);
+                self.record_login_failure(&keys, now);
                 return HttpResponse::error(401, "Invalid two-factor code.");
             }
         }
 
+        let previous_session = cookie_value(request, SESSION_COOKIE).map(|raw| hash_token(&raw));
         let raw_token = generate();
         let csrf_token = generate();
         let token_hash = hash_token(&raw_token);
@@ -1327,6 +1367,12 @@ impl PanelWeb {
                 return Err("That account no longer exists.".to_string());
             };
             data.web_sessions.retain(|session| session.expires_at > now);
+            // Session fixation protection: discard any session presented with
+            // the login request before issuing the fresh token and CSRF token.
+            if let Some(previous) = previous_session.as_deref() {
+                data.web_sessions
+                    .retain(|session| session.token_hash != previous);
+            }
             let mut for_user: Vec<(String, i64)> = data
                 .web_sessions
                 .iter()
@@ -1365,7 +1411,7 @@ impl PanelWeb {
         if let Err(error) = update {
             return HttpResponse::error(500, error);
         }
-        self.clear_login_failures(&key);
+        self.clear_login_failures(&keys);
         HttpResponse::json(
             200,
             &json!({
@@ -1424,6 +1470,7 @@ impl PanelWeb {
         if consumed.is_err() {
             return invalid_auto_login();
         }
+        let previous_session = cookie_value(request, SESSION_COOKIE).map(|raw| hash_token(&raw));
         let raw_session = generate();
         let token_hash = hash_token(&raw_session);
         let csrf = generate();
@@ -1433,6 +1480,10 @@ impl PanelWeb {
                 return Err("That account no longer exists.".to_string());
             };
             data.web_sessions.retain(|session| session.expires_at > now);
+            if let Some(previous) = previous_session.as_deref() {
+                data.web_sessions
+                    .retain(|session| session.token_hash != previous);
+            }
             let mut for_user: Vec<(String, i64)> = data
                 .web_sessions
                 .iter()
@@ -2116,6 +2167,46 @@ fn query_param(query: &str, key: &str) -> Result<Option<String>, PanelError> {
         }
     }
     Ok(None)
+}
+
+fn login_keys(request: &HttpRequest, username: &str) -> [String; 2] {
+    let ip = request
+        .remote_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "loopback".to_string());
+    [
+        format!("ip|{ip}"),
+        format!("account|{}", username.trim().to_ascii_lowercase()),
+    ]
+}
+
+fn parse_audit_range(raw: &str) -> Result<audit::TimeRange, PanelError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "all" | "all_time" => Ok(audit::TimeRange::All),
+        "hour" | "1h" | "last_hour" | "last-hour" => Ok(audit::TimeRange::LastHour),
+        "24h" | "day" | "last_24_hours" | "last-24-hours" | "last24h" => {
+            Ok(audit::TimeRange::Last24Hours)
+        }
+        "7d" | "week" | "last_7_days" | "last-7-days" | "last7d" => Ok(audit::TimeRange::Last7Days),
+        "30d" | "month" | "last_30_days" | "last-30-days" | "last30d" => {
+            Ok(audit::TimeRange::Last30Days)
+        }
+        _ => Err(PanelError::BadRequest(
+            "Choose a valid audit time range.".to_string(),
+        )),
+    }
+}
+
+fn parse_audit_query(query: &str) -> Result<(String, String, audit::TimeRange), PanelError> {
+    let user = query_param(query, "user")?.unwrap_or_default();
+    let action = query_param(query, "action")?.unwrap_or_default();
+    let range = parse_audit_range(&query_param(query, "range")?.unwrap_or_default())?;
+    if user.len() > 128 || action.len() > 128 {
+        return Err(PanelError::BadRequest(
+            "The audit filter is too long.".to_string(),
+        ));
+    }
+    Ok((user.trim().to_string(), action.trim().to_string(), range))
 }
 
 // --------------------------------------------------------------- HTTP parser

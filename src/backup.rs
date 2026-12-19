@@ -823,8 +823,44 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Deletes one archive and the manifest written beside it.
+/// Deletes one archive and the manifest written beside it. Only a real `.zip`
+/// file directly inside a `backups` folder (or an external `backups/<id>`
+/// folder) is accepted, so a crafted RPC path cannot remove unrelated files.
 pub fn delete(path: &Path) -> Result<()> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow::anyhow!("that backup path has no file name"))?;
+    if !name.to_ascii_lowercase().ends_with(".zip") {
+        return Err(anyhow::anyhow!(
+            "{} is not a backup archive",
+            path.display()
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("that backup path has no folder"))?;
+    let canonical_parent = fs::canonicalize(parent)
+        .with_context(|| format!("could not resolve the backup folder {}", parent.display()))?;
+    let parent_name = canonical_parent
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let external_parent = canonical_parent
+        .parent()
+        .and_then(|grand| grand.file_name())
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("backups"));
+    if !parent_name.eq_ignore_ascii_case("backups") && !external_parent {
+        return Err(anyhow::anyhow!(
+            "That backup path is outside the backups folder."
+        ));
+    }
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("could not read the backup {}", path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(anyhow::anyhow!("{} is not a backup file", path.display()));
+    }
     fs::remove_file(path)?;
     let manifest = manifest_path(path);
     match fs::remove_file(&manifest) {

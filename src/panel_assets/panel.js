@@ -24,6 +24,8 @@
     apiKeys: [],
     totpSetup: null,
     auditEntries: [],
+    auditUsers: [],
+    auditActions: [],
     overview: null,
     properties: null,
     startup: null,
@@ -2751,16 +2753,55 @@
     }
   }
 
+  function auditFilterParams(format) {
+    const params = new URLSearchParams();
+    if (format) params.set('format', format);
+    const user = $('audit-filter-user').value;
+    const action = $('audit-filter-action').value;
+    const range = $('audit-filter-range').value;
+    if (user) params.set('user', user);
+    if (action) params.set('action', action);
+    if (range && range !== 'all') params.set('range', range);
+    return params;
+  }
+
+  function renderAuditFilters() {
+    const userSelect = $('audit-filter-user');
+    const actionSelect = $('audit-filter-action');
+    const chosenUser = userSelect.value;
+    const chosenAction = actionSelect.value;
+    userSelect.replaceChildren(new Option('All users', ''));
+    for (const user of state.auditUsers) userSelect.append(new Option(user, user));
+    userSelect.value = state.auditUsers.includes(chosenUser) ? chosenUser : '';
+    actionSelect.replaceChildren(new Option('All actions', ''));
+    for (const action of state.auditActions) {
+      actionSelect.append(new Option(humanAction(action), action));
+    }
+    actionSelect.value = state.auditActions.includes(chosenAction) ? chosenAction : '';
+  }
+
   async function loadAudit() {
+    const query = auditFilterParams().toString();
+    const path = query ? `/api/audit?${query}` : '/api/audit';
     try {
-      const data = await api('/api/audit');
+      const data = await api(path);
       state.auditEntries = data.entries || [];
+      if (!query) {
+        state.auditUsers = [...new Set(state.auditEntries.map((entry) => entry.actor))].sort();
+        state.auditActions = [...new Set(state.auditEntries.map((entry) => entry.action))].sort();
+        renderAuditFilters();
+      }
     } catch (error) {
       if (error.status === 401) return;
       showNotice(error.message, true);
       return;
     }
     renderAudit();
+  }
+
+  function exportAudit(format) {
+    const params = auditFilterParams(format);
+    window.location.href = `/api/audit/export?${params.toString()}`;
   }
 
   function humanAction(action) {
@@ -2771,6 +2812,12 @@
   function renderAudit() {
     const rows = $('audit-rows');
     rows.replaceChildren();
+    const filtering = $('audit-filter-user').value
+      || $('audit-filter-action').value
+      || $('audit-filter-range').value !== 'all';
+    $('audit-empty').textContent = filtering
+      ? 'No entries match these filters.'
+      : 'No audit entries yet.';
     for (const entry of state.auditEntries) {
       const row = el('tr');
       const cells = [
@@ -2852,8 +2899,17 @@
   });
   $('accounts-refresh').addEventListener('click', loadAccounts);
   $('audit-refresh').addEventListener('click', loadAudit);
-  $('audit-export-csv').addEventListener('click', () => { window.location.href = '/api/audit/export?format=csv'; });
-  $('audit-export-json').addEventListener('click', () => { window.location.href = '/api/audit/export?format=json'; });
+  $('audit-filter-user').addEventListener('change', loadAudit);
+  $('audit-filter-action').addEventListener('change', loadAudit);
+  $('audit-filter-range').addEventListener('change', loadAudit);
+  $('audit-clear-filters').addEventListener('click', () => {
+    $('audit-filter-user').value = '';
+    $('audit-filter-action').value = '';
+    $('audit-filter-range').value = 'all';
+    loadAudit();
+  });
+  $('audit-export-csv').addEventListener('click', () => exportAudit('csv'));
+  $('audit-export-json').addEventListener('click', () => exportAudit('jsonl'));
   $('account-totp-begin').addEventListener('click', async () => {
     showAccountMessage('totp', '', false);
     const button = $('account-totp-begin');

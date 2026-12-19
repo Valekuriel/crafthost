@@ -3202,11 +3202,22 @@ impl App {
         }
     }
 
-    /// Writes the visible audit entries to a CSV or JSON file in the app data
-    /// folder and keeps the reason in the audit log.
+    /// Writes the currently filtered audit entries to a CSV or JSON file in
+    /// the app data folder and keeps the reason in the audit log. Filters apply
+    /// to the newest 500 loaded entries; `audit.jsonl` keeps the full log.
     pub fn export_audit(&mut self, json: bool) {
-        let entries = self.users_ui.audit_entries.clone();
+        let now = audit::unix_now();
+        let entries = audit::filter_entries(
+            &self.users_ui.audit_entries,
+            &self.users_ui.audit_user,
+            &self.users_ui.audit_action,
+            self.users_ui.audit_range,
+            now,
+        );
         let extension = if json { "json" } else { "csv" };
+        let filtering = !self.users_ui.audit_user.is_empty()
+            || !self.users_ui.audit_action.is_empty()
+            || self.users_ui.audit_range != audit::TimeRange::All;
         let path = crate::model::data_dir()
             .join(format!("audit-export-{}.{extension}", audit::unix_now()));
         let text = if json {
@@ -3231,7 +3242,11 @@ impl App {
                 self.log_audit(
                     audit::action::AUDIT_EXPORT,
                     path.display().to_string(),
-                    format!("Exported {} entries as {extension}", entries.len()),
+                    format!(
+                        "Exported {} {}entries as {extension}",
+                        entries.len(),
+                        if filtering { "filtered " } else { "" }
+                    ),
                 );
                 self.toast(format!("Audit log exported to {}", path.display()), false);
             }

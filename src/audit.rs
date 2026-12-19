@@ -1,10 +1,9 @@
 //! Append-only audit log for actions that change a server, a user or access.
 //!
-//! The UI loads the newest 500 entries, and the central panel store keeps the
-//! full history for filters by user, action type and time range.
-//!
-//! Entries are stored as a list in the central panel document. Legacy
-//! `audit.jsonl` files are imported once; a broken legacy line is skipped.
+//! The UI loads the newest 500 entries. The central panel document and the
+//! append-only `audit.jsonl` file both keep the full history (unless an
+//! administrator sets an explicit retention window). Legacy `audit.jsonl`
+//! files are imported once; a broken legacy line is skipped.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -236,18 +235,64 @@ pub fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// Legacy audit file path kept for the one-time import and old tests.
+/// Full-history JSONL file path.
 pub fn path_in(dir: &Path) -> PathBuf {
     dir.join(FILE_NAME)
 }
 
-/// Appends one entry to the central panel store's audit section.
+/// Appends one entry to the central panel store's audit section. The panel
+/// store mirrors the full log to `audit.jsonl` on every save.
 pub fn append_in(dir: &Path, entry: &AuditEntry) -> Result<(), String> {
     crate::panel::append_audit_in(dir, entry)
 }
 
-/// Reads every valid entry, oldest first. Legacy `audit.jsonl` files are
-/// imported once by the panel store; a missing log is empty.
+/// Writes the complete audit history as JSON Lines with private file mode.
+/// The file is replaced atomically, so a crash never leaves a partial line.
+pub fn write_log_in(dir: &Path, entries: &[AuditEntry]) -> Result<(), String> {
+    use std::io::Write as _;
+    std::fs::create_dir_all(dir)
+        .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
+    let path = path_in(dir);
+    let tmp = dir.join(format!("{FILE_NAME}.tmp"));
+    let mut text = String::new();
+    for entry in entries {
+        let line = serde_json::to_string(entry)
+            .map_err(|error| format!("could not encode the audit log: {error}"))?;
+        text.push_str(&line);
+        text.push('\n');
+    }
+    let write = || -> Result<(), String> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|error| format!("could not write {}: {error}", tmp.display()))?;
+        file.write_all(text.as_bytes())
+            .map_err(|error| format!("could not write {}: {error}", tmp.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("could not flush {}: {error}", tmp.display()))?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    };
+    if let Err(error) = write() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("could not replace {}: {error}", path.display()));
+    }
+    Ok(())
+}
+
+/// Reads every valid entry, oldest first. The central panel store keeps the
+/// full history and mirrors it to `audit.jsonl`; a missing log is empty.
 pub fn read_all_in(dir: &Path) -> Vec<AuditEntry> {
     crate::panel::read_audit_in(dir)
 }
@@ -297,6 +342,19 @@ pub fn export_csv(entries: &[AuditEntry]) -> String {
 pub fn export_json(entries: &[AuditEntry]) -> Result<String, String> {
     serde_json::to_string_pretty(entries)
         .map_err(|error| format!("could not encode the audit log: {error}"))
+}
+
+/// JSON Lines export: one complete entry per line.
+pub fn export_jsonl(entries: &[AuditEntry]) -> Result<String, String> {
+    let mut out = String::new();
+    for entry in entries {
+        out.push_str(
+            &serde_json::to_string(entry)
+                .map_err(|error| format!("could not encode the audit log: {error}"))?,
+        );
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 /// Drops entries older than `retention_days`. Zero keeps everything.
@@ -354,6 +412,47 @@ mod tests {
         assert_eq!(recent[1], first);
         assert_eq!(recent_in(&dir, 1).len(), 1);
         assert_eq!(recent_in(&dir, 1)[0].actor, "Alex");
+        let log = fs::read_to_string(path_in(&dir)).unwrap();
+        assert_eq!(log.lines().count(), 2, "audit.jsonl keeps every entry");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(path_in(&dir)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ui_loads_newest_500_while_audit_jsonl_keeps_the_full_history() {
+        let dir = scratch("retention-limit");
+        let total = VIEW_LIMIT + 25;
+        for index in 0..total {
+            let mut entry = AuditEntry::new(
+                "Owner",
+                "u1",
+                action::SERVER_START,
+                "Survival",
+                format!("entry {index}"),
+            );
+            entry.at = 1_000 + index as i64;
+            append_in(&dir, &entry).unwrap();
+        }
+        let recent = recent_in(&dir, VIEW_LIMIT);
+        assert_eq!(recent.len(), VIEW_LIMIT);
+        assert_eq!(recent[0].detail, format!("entry {}", total - 1));
+        assert_eq!(
+            recent[VIEW_LIMIT - 1].detail,
+            format!("entry {}", total - VIEW_LIMIT)
+        );
+        let log = fs::read_to_string(path_in(&dir)).unwrap();
+        let lines: Vec<AuditEntry> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), total, "the full history stays in audit.jsonl");
+        assert_eq!(lines.first().unwrap().detail, "entry 0");
+        assert_eq!(lines.last().unwrap().detail, format!("entry {}", total - 1));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -413,7 +512,11 @@ mod tests {
         assert!(csv.contains("\"Survival, main\",\"detail with \"\"quotes\"\"\""));
         let json = export_json(std::slice::from_ref(&entry)).unwrap();
         let parsed: Vec<AuditEntry> = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, vec![entry]);
+        assert_eq!(parsed, vec![entry.clone()]);
+        let jsonl = export_jsonl(std::slice::from_ref(&entry)).unwrap();
+        assert_eq!(jsonl.lines().count(), 1);
+        let parsed: AuditEntry = serde_json::from_str(jsonl.lines().next().unwrap()).unwrap();
+        assert_eq!(parsed, entry);
     }
 
     #[test]

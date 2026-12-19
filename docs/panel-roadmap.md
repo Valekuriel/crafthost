@@ -218,7 +218,8 @@ Implementation notes:
   `config.json` plus `users.json`, `session.json`, `cli_session.json`,
   `nodes.json`, `join_tokens.json`, `audit.jsonl` and local backup folders are
   merged and normalised, written atomically with the version marker, and the
-  old side files are removed only after that swap succeeds. A failed migration
+  old side files are removed only after that swap succeeds. `audit.jsonl` is
+  kept and mirrored with the full history on every save; a failed migration
   leaves every old file untouched so the next start retries.
 - Ownership rules are shared by local and remote servers through
   `PanelData::server_access` (`users::server_access`) and
@@ -380,6 +381,33 @@ Implementation notes:
   optional two-factor sign-in for the web panel.
 - Add a security checklist: CSRF, session fixation, brute-force limits, path
   traversal, request size limits, TLS checks and secret storage.
+
+### Step 9 implementation notes
+
+- Node health polling, reconnect backoff, offline notices and process
+  reconciliation are implemented and covered by headless tests; the loopback
+  panel and node tests never bind public interfaces or open firewall rules.
+- Security hardening: all writing panel routes require the session CSRF token
+  and the static bundle sends it on every non-GET fetch/form; sign-in revokes
+  any presented session token and issues fresh session and CSRF tokens;
+  cookies stay `HttpOnly; Secure; SameSite=Strict`. Sign-in failures are
+  limited per IP and per account, with 30 seconds after 5 failures doubling
+  up to 15 minutes and generic errors for unknown, passwordless, disabled and
+  wrong-password cases. Panel and node return `413` for oversized bodies,
+  uploads and editor writes. File paths are canonicalised and symlink escapes
+  are refused across all panel and node RPC operations. TLS pinning remains
+  mandatory for remote nodes with no release opt-out. Tokens and password
+  hashes never appear in logs, errors or responses; token/session/audit files
+  stay private (`0600` on Unix).
+- Audit: desktop and web filters cover user, action type and time range, and
+  export the filtered subset as CSV/JSON (web also JSONL). Both views load the
+  newest 500 entries, while `audit.jsonl` keeps the full history; legacy
+  `audit.jsonl` is preserved during migration. Explicit retention pruning
+  remains the only automatic shrinking of the log.
+- Headless tests cover CSRF rejection, fresh session after login with the old
+  cookie rejected, escalating lockout per account and IP, traversal and symlink
+  escapes across node RPCs, panel/node `413` responses, audit filters, export
+  contents and the 500-entry view limit against the full `audit.jsonl`.
 
 ## Step 10: Release and packaging
 

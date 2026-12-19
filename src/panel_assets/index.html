@@ -283,13 +283,31 @@
             <div>
               <p class="eyebrow">LOCAL HISTORY</p>
               <h2>Audit log</h2>
-              <p class="muted small">Newest events first. Owners and admins see this list. Exports use the newest 5,000 entries.</p>
+              <p class="muted small">Newest events first. The view loads the newest 500 entries; the full history stays in audit.jsonl on the server. Filters and exports use these entries.</p>
             </div>
             <div class="actions">
               <button id="audit-refresh" class="btn small" type="button">Refresh</button>
               <button id="audit-export-csv" class="btn small" type="button">Export CSV</button>
-              <button id="audit-export-json" class="btn small" type="button">Export JSON</button>
+              <button id="audit-export-json" class="btn small" type="button">Export JSONL</button>
             </div>
+          </div>
+          <div class="audit-filters">
+            <label>User
+              <select id="audit-filter-user"><option value="">All users</option></select>
+            </label>
+            <label>Action
+              <select id="audit-filter-action"><option value="">All actions</option></select>
+            </label>
+            <label>Time
+              <select id="audit-filter-range">
+                <option value="all">All time</option>
+                <option value="hour">Last hour</option>
+                <option value="24h">Last 24 hours</option>
+                <option value="7d">Last 7 days</option>
+                <option value="30d">Last 30 days</option>
+              </select>
+            </label>
+            <button id="audit-clear-filters" class="btn small" type="button">Clear filters</button>
           </div>
           <div class="account-table-wrap">
             <table class="dense accounts-table">
