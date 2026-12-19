@@ -273,3 +273,65 @@ pub mod version;
 pub mod window;
 pub mod wizard;
 pub mod world_import;
+
+#[cfg(test)]
+mod linux_service_tests {
+    use std::fs;
+    use std::path::Path;
+
+    fn project(path: &str) -> String {
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
+            .unwrap_or_else(|error| panic!("{path}: {error}"))
+    }
+
+    #[test]
+    fn systemd_unit_templates_keep_loopback_defaults_and_restart_policy() {
+        let panel = project("packaging/systemd/crafthost-panel.service");
+        let node = project("packaging/systemd/crafthost-node.service");
+        for (name, unit) in [("panel", &panel), ("node", &node)] {
+            assert!(
+                unit.contains("Restart=on-failure"),
+                "{name} unit must restart on failure"
+            );
+            assert!(
+                unit.contains("RestartSec=5"),
+                "{name} unit needs a restart delay"
+            );
+            assert!(
+                unit.contains("User=crafthost"),
+                "{name} unit must use its own system user"
+            );
+            assert!(
+                unit.contains("NoNewPrivileges=yes"),
+                "{name} unit must disable privilege escalation"
+            );
+            assert!(
+                unit.contains("ProtectSystem=strict"),
+                "{name} unit must keep the system read-only"
+            );
+            assert!(
+                unit.contains("ReadWritePaths="),
+                "{name} unit must limit writable paths"
+            );
+            assert!(
+                unit.contains("127.0.0.1"),
+                "{name} unit must keep the loopback default"
+            );
+            assert!(
+                !unit.contains("0.0.0.0") && !unit.contains("::"),
+                "{name} unit must not bind all interfaces"
+            );
+        }
+        assert!(panel.contains("Environment=CRAFTHOST_PANEL_PORT=8443"));
+        assert!(panel.contains(
+            "ExecStart=/usr/local/bin/crafthost-panel --port ${CRAFTHOST_PANEL_PORT} --data-dir ${CRAFTHOST_DATA_DIR}"
+        ));
+        assert!(panel.contains("ReadWritePaths=/var/lib/crafthost"));
+        assert!(node.contains("Environment=CRAFTHOST_NODE_BIND=127.0.0.1"));
+        assert!(node.contains("Environment=CRAFTHOST_NODE_PORT=38412"));
+        assert!(node.contains(
+            "ExecStart=/usr/local/bin/crafthost node --bind ${CRAFTHOST_NODE_BIND} --port ${CRAFTHOST_NODE_PORT}"
+        ));
+        assert!(node.contains("ReadWritePaths=/var/lib/crafthost -/srv/crafthost"));
+    }
+}

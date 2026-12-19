@@ -1,0 +1,46 @@
+# Crafthost node service template.
+# Install to /etc/systemd/system/crafthost-node.service on a node host and
+# adjust paths if needed. The node listens on 127.0.0.1 by default. Change the
+# bind address, port or data folder only through the Environment lines below
+# or with a systemd drop-in override; never expose it without a firewall plan.
+#
+# The node service uses the crafthost binary with the "node" subcommand.
+# Keep this binary and crafthost-panel from the same Crafthost version.
+
+[Unit]
+Description=Crafthost node agent
+Documentation=https://github.com/Valekuriel/crafthost
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=crafthost
+Group=crafthost
+StateDirectory=crafthost
+StateDirectoryMode=0700
+UMask=0077
+Environment=CRAFTHOST_DATA_DIR=/var/lib/crafthost
+Environment=CRAFTHOST_NODE_BIND=127.0.0.1
+Environment=CRAFTHOST_NODE_PORT=38412
+ExecStart=/usr/local/bin/crafthost node --bind ${CRAFTHOST_NODE_BIND} --port ${CRAFTHOST_NODE_PORT}
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+# The node needs its data folder and the folders that hold Minecraft servers.
+# Add only the server roots you actually use after ReadWritePaths=.
+ReadWritePaths=/var/lib/crafthost -/srv/crafthost
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

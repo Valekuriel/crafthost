@@ -103,6 +103,36 @@ Linux differences:
 - Crafthost keeps its own title bar on both systems. Test the window controls
   under the owner's X11 or Wayland desktop.
 
+Panel and node as Linux services
+--------------------------------
+
+The repository contains systemd templates in `packaging/systemd/`:
+`crafthost-panel.service` and `crafthost-node.service`. Install them as
+`/etc/systemd/system/` units and enable them with `systemctl`. The panel binary
+is `crafthost-panel`; the node service runs the `crafthost` binary with the
+`node` subcommand. Use binaries from the same Crafthost version.
+
+By default the panel listens on `127.0.0.1:8443` and the node on
+`127.0.0.1:38412`. Change ports or the node bind address only through the
+unit environment/arguments or a systemd drop-in. The template data folder is
+`/var/lib/crafthost/config.json`, owned by the `crafthost` system user; server
+folders such as `/srv/crafthost` stay writable for the node.
+
+After editing a unit, run `sudo systemctl daemon-reload` and
+`sudo systemctl restart crafthost-panel.service` (or
+`crafthost-node.service`). Read logs with:
+
+    journalctl -u crafthost-panel.service -f
+    journalctl -u crafthost-node.service -f
+
+Publish the panel only behind a TLS reverse proxy such as Caddy or nginx. The
+panel has no publicly trusted TLS certificate; it serves loopback HTTPS with a
+self-signed certificate. The proxy must rewrite the upstream `Host` and
+`Origin` headers to the loopback address.
+
+See [docs/linux-operations.md](docs/linux-operations.md) for the full service
+setup, Caddy and nginx examples, and the upgrade and rollback steps.
+
 The GitHub Linux workflow builds and tests on `ubuntu-latest`. It runs the same
 format, clippy, library-test and headless UI-test commands, smoke-starts the
 release binary under Xvfb, then builds and uploads exactly three packages as a

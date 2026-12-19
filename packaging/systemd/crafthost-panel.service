@@ -1,0 +1,40 @@
+# Crafthost web panel service template.
+# Install to /etc/systemd/system/crafthost-panel.service and adjust paths if needed.
+# The panel binary binds 127.0.0.1 only. Change the port or data folder through
+# the Environment lines below or with a systemd drop-in override.
+
+[Unit]
+Description=Crafthost web panel
+Documentation=https://github.com/Valekuriel/crafthost
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=crafthost
+Group=crafthost
+StateDirectory=crafthost
+StateDirectoryMode=0700
+UMask=0077
+Environment=CRAFTHOST_PANEL_PORT=8443
+Environment=CRAFTHOST_DATA_DIR=/var/lib/crafthost
+# Loopback default: 127.0.0.1:8443. Public access belongs behind the reverse proxy.
+ExecStart=/usr/local/bin/crafthost-panel --port ${CRAFTHOST_PANEL_PORT} --data-dir ${CRAFTHOST_DATA_DIR}
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ReadWritePaths=/var/lib/crafthost
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
