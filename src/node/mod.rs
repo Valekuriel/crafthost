@@ -5,7 +5,10 @@
 //! token over `127.0.0.1` only. Remote transports can implement the same trait
 //! later without touching the panel.
 
+pub mod agent;
+pub mod cleanup;
 pub mod client;
+pub mod content;
 pub mod enroll;
 pub mod identity;
 pub mod local;
@@ -23,6 +26,7 @@ pub mod wire;
 #[cfg(test)]
 mod tests;
 
+pub use agent::NodeAgentServer;
 pub use client::LoopbackClient;
 pub use enroll::{
     accept_node_offer, accept_panel_enrollment, enroll_node_to_panel, enroll_panel_to_node,
@@ -43,8 +47,9 @@ pub use pairing::{
 };
 pub use protocol::{
     BackupCreateRequest, BackupPruneRequest, BackupRestoreRequest, CleanupJavaRequest, ConsoleLine,
-    FileChunk, FileUploadRequest, InstallFileRequest, InstallJavaRequest, NodeReply, NodeRequest,
-    NodeStats, ProvisionRequest, ProvisionResult, StartRequest, CONSOLE_REPLAY_LINES,
+    FileChunk, FileUploadRequest, InstallFileRequest, InstallJavaRequest, ModrinthInstallRequest,
+    ModrinthInstallResult, NodeReply, NodeRequest, NodeStats, ProvisionRequest, ProvisionResult,
+    StartRequest, CONSOLE_REPLAY_LINES,
 };
 pub use remote::{NodeContact, NodeHealth, RemoteNode};
 pub use server::{NodeServer, DEFAULT_NODE_PORT};
@@ -270,6 +275,32 @@ pub trait Node: Send + Sync {
         expect(self.execute(NodeRequest::InstallFile(request))?, |reply| {
             matches!(reply, NodeReply::Unit).then_some(())
         })
+    }
+
+    /// Downloads and installs one Modrinth version on the node. Only
+    /// identifiers and options cross the node boundary.
+    fn install_modrinth(
+        &self,
+        request: ModrinthInstallRequest,
+    ) -> Result<ModrinthInstallResult, String> {
+        expect(
+            self.execute(NodeRequest::InstallModrinth(request))?,
+            |reply| match reply {
+                NodeReply::ModrinthInstalled(result) => Some(result),
+                _ => None,
+            },
+        )
+    }
+
+    /// Deletes one server folder on the node after checking it is inside the
+    /// node's own data folder.
+    fn delete_server_folder(&self, server_dir: &Path) -> Result<(), String> {
+        expect(
+            self.execute(NodeRequest::DeleteServerFolder {
+                server_dir: server_dir.to_path_buf(),
+            })?,
+            |reply| matches!(reply, NodeReply::Unit).then_some(()),
+        )
     }
 
     /// Reads one bounded chunk of a file through the node. Path checks and

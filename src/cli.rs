@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -44,8 +45,10 @@ Commands:
   logout                            Forget the command-line sign-in
   mode install                      Add the program folder to the Windows PATH
   mode portable [--path <dir>]      Remove the program folder from the PATH
-  node [--port <port>]              Run the headless local node agent on
-                                    127.0.0.1 only
+  node [--port <port>] [--bind <ip>]
+                                    Run the headless node agent with its
+                                    HTTPS enrollment endpoint (127.0.0.1 only
+                                    unless --bind is set)
   node pair [--address <url>] [--port <port>]
                                     Pair this device: create a 10-minute,
                                     one-time pairing code with address, port
@@ -102,7 +105,7 @@ pub enum Command {
     Logout,
     ModeInstall,
     ModePortable { path: Option<PathBuf> },
-    Node { port: u16 },
+    Node { port: u16, bind: IpAddr },
     NodePair { address: String, port: u16 },
     Open,
     Completions(String),
@@ -526,6 +529,7 @@ fn parse_node(args: &[String]) -> Result<Command, Failure> {
         return parse_node_pair(&args[1..]);
     }
     let mut port = crate::node::DEFAULT_NODE_PORT;
+    let mut bind: IpAddr = IpAddr::from([127, 0, 0, 1]);
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -533,7 +537,7 @@ fn parse_node(args: &[String]) -> Result<Command, Failure> {
                 let Some(value) = args.get(index + 1) else {
                     return Err(usage(
                         "--port needs a port number.",
-                        "Use: crafthost node [--port <port>]",
+                        "Use: crafthost node [--port <port>] [--bind <ip>]",
                     ));
                 };
                 port = value.parse::<u16>().map_err(|_| {
@@ -544,15 +548,30 @@ fn parse_node(args: &[String]) -> Result<Command, Failure> {
                 })?;
                 index += 2;
             }
+            "--bind" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(usage(
+                        "--bind needs an IP address.",
+                        "Use: crafthost node [--port <port>] [--bind <ip>]",
+                    ));
+                };
+                bind = value.parse::<IpAddr>().map_err(|_| {
+                    usage(
+                        format!("invalid node bind address: {value}"),
+                        "Use a local or LAN address such as 127.0.0.1, ::1 or 0.0.0.0.",
+                    )
+                })?;
+                index += 2;
+            }
             other => {
                 return Err(usage(
                     format!("unknown option for node: {other}"),
-                    "Use: crafthost node [--port <port>]",
+                    "Use: crafthost node [--port <port>] [--bind <ip>]",
                 ))
             }
         }
     }
-    Ok(Command::Node { port })
+    Ok(Command::Node { port, bind })
 }
 
 fn parse_node_pair(args: &[String]) -> Result<Command, Failure> {
@@ -792,7 +811,7 @@ fn execute(
         }
         Command::ModeInstall => mode_install(out),
         Command::ModePortable { path } => mode_portable(path.as_deref(), out),
-        Command::Node { port } => run_node(port, identity_dir, out),
+        Command::Node { port, bind } => run_node(bind, port, identity_dir, out),
         Command::NodePair { address, port } => run_node_pair(&address, port, identity_dir, out),
         Command::Open => open_desktop(out),
         Command::Completions(shell) => install_completions(&shell, out),
@@ -804,24 +823,43 @@ fn headless_app(config: AppConfig) -> App {
     App::with_config(&egui::Context::default(), config)
 }
 
-/// Runs the headless node agent on loopback only. The token is loaded or
-/// generated on first start and never written to output or logs.
-fn run_node(port: u16, identity_dir: Option<&Path>, out: &mut dyn Write) -> Result<(), Failure> {
+/// Runs the HTTPS node agent with the enrollment and RPC endpoints. It binds
+/// loopback only unless the operator passes an explicit `--bind` address. The
+/// token is loaded or generated on first start and never written to output or
+/// logs.
+fn run_node(
+    bind: IpAddr,
+    port: u16,
+    identity_dir: Option<&Path>,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
     let dir = identity_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(crate::model::data_dir);
     let identity = crate::node::ensure_identity(&dir)
         .map_err(|error| Failure::new(format!("could not load the node identity: {error}")))?;
-    let token = crate::node::NodeToken::load_or_create(&dir)
-        .map_err(|error| Failure::new(format!("could not load the node token: {error}")))?;
-    let local = Arc::new(crate::node::LocalNode::new(
+    let tls_identity = crate::node::TlsIdentity::load_or_create(&dir, "node", "crafthost-node")
+        .map_err(|error| Failure::new(format!("could not load the node certificate: {error}")))?;
+    let local = Arc::new(crate::node::LocalNode::with_data_root(
         &egui::Context::default(),
         identity.clone(),
         crate::process_state::state_dir(),
+        dir.clone(),
     ));
-    let server = crate::node::NodeServer::start(local, token, port).map_err(Failure::new)?;
+    let server =
+        crate::node::NodeAgentServer::start(local, dir, identity.clone(), tls_identity, bind, port)
+            .map_err(Failure::new)?;
+    let display_host = if bind.is_ipv6() {
+        format!("[{bind}]")
+    } else {
+        bind.to_string()
+    };
     let _ = writeln!(out, "Crafthost node {} ({})", identity.name, identity.id);
-    let _ = writeln!(out, "Listening on {}", server.local_addr());
+    let _ = writeln!(
+        out,
+        "Listening on https://{display_host}:{}",
+        server.local_addr().port()
+    );
     let _ = writeln!(out, "Press Ctrl+C to stop.");
     let _ = out.flush();
     server.wait_forever();
@@ -3276,15 +3314,28 @@ mod tests {
         assert_eq!(
             parse(&["node"]).unwrap(),
             Command::Node {
-                port: crate::node::DEFAULT_NODE_PORT
+                port: crate::node::DEFAULT_NODE_PORT,
+                bind: "127.0.0.1".parse().unwrap(),
             }
         );
         assert_eq!(
             parse(&["node", "--port", "0"]).unwrap(),
-            Command::Node { port: 0 }
+            Command::Node {
+                port: 0,
+                bind: "127.0.0.1".parse().unwrap(),
+            }
+        );
+        assert_eq!(
+            parse(&["node", "--bind", "::1", "--port", "0"]).unwrap(),
+            Command::Node {
+                port: 0,
+                bind: "::1".parse().unwrap(),
+            }
         );
         assert!(parse(&["node", "--port"]).is_err());
         assert!(parse(&["node", "--port", "70000"]).is_err());
+        assert!(parse(&["node", "--bind"]).is_err());
+        assert!(parse(&["node", "--bind", "not-an-ip"]).is_err());
         assert!(parse(&["node", "--wat"]).is_err());
         assert_eq!(
             parse(&["node", "pair"]).unwrap(),

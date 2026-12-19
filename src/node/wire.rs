@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::backup::RestoreOutcome;
 use crate::files::FileEntry;
 use crate::node::protocol::{
-    BackupCreateRequest, BackupRestoreRequest, FileUploadRequest, NodeReply, NodeRequest,
-    ProvisionRequest, StartRequest,
+    BackupCreateRequest, BackupRestoreRequest, FileUploadRequest, ModrinthInstallRequest,
+    NodeReply, NodeRequest, ProvisionRequest, StartRequest,
 };
 use crate::node::token::{hash_matches, NodeToken};
 use crate::node::Node;
@@ -92,6 +92,7 @@ pub enum WireOperation {
         relative: PathBuf,
     },
     InstallFile(crate::node::protocol::InstallFileRequest),
+    InstallModrinth(ModrinthInstallRequest),
     FileDownload {
         root: PathBuf,
         relative: PathBuf,
@@ -100,6 +101,9 @@ pub enum WireOperation {
     },
     FileUpload(FileUploadRequest),
     Provision(ProvisionRequest),
+    DeleteServerFolder {
+        server_dir: PathBuf,
+    },
     NodeStats,
     WriteProperties {
         dir: PathBuf,
@@ -189,6 +193,7 @@ impl WireOperation {
                 relative: relative.clone(),
             },
             Self::InstallFile(request) => NodeRequest::InstallFile(request.clone()),
+            Self::InstallModrinth(request) => NodeRequest::InstallModrinth(request.clone()),
             Self::FileDownload {
                 root,
                 relative,
@@ -202,6 +207,9 @@ impl WireOperation {
             },
             Self::FileUpload(request) => NodeRequest::FileUpload(request.clone()),
             Self::Provision(request) => NodeRequest::Provision(request.clone()),
+            Self::DeleteServerFolder { server_dir } => NodeRequest::DeleteServerFolder {
+                server_dir: server_dir.clone(),
+            },
             Self::NodeStats => NodeRequest::NodeStats,
             Self::WriteProperties { dir, properties } => NodeRequest::WriteProperties {
                 dir: dir.clone(),
@@ -306,6 +314,8 @@ pub fn reply_matches(operation: &WireOperation, reply: &NodeReply) -> bool {
         WireOperation::FileDownload { .. } => matches!(reply, NodeReply::FileChunk(_)),
         WireOperation::FileUpload(_) => matches!(reply, NodeReply::FileWritten(_)),
         WireOperation::Provision(_) => matches!(reply, NodeReply::Provisioned(_)),
+        WireOperation::InstallModrinth(_) => matches!(reply, NodeReply::ModrinthInstalled(_)),
+        WireOperation::DeleteServerFolder { .. } => matches!(reply, NodeReply::Unit),
         WireOperation::NodeStats => matches!(reply, NodeReply::Stats(_)),
         WireOperation::FileWrite { .. }
         | WireOperation::CreateFolder { .. }
@@ -790,6 +800,17 @@ mod tests {
                 motd: "A Minecraft server".to_string(),
                 accept_eula: true,
             }),
+            WireOperation::InstallModrinth(ModrinthInstallRequest {
+                server_dir: root.to_path_buf(),
+                kind: crate::content_install::InstallContentKind::Plugins,
+                slug: "test-plugin".to_string(),
+                version_id: "ver-1".to_string(),
+                overwrite: false,
+                api_base: "https://api.modrinth.com/v2".to_string(),
+            }),
+            WireOperation::DeleteServerFolder {
+                server_dir: root.join("server"),
+            },
             WireOperation::NodeStats,
             WireOperation::PruneBackups(crate::node::protocol::BackupPruneRequest {
                 server_dir: root.to_path_buf(),
@@ -803,7 +824,7 @@ mod tests {
     fn protocol_round_trips_all_operations_over_http() {
         let root = scratch("roundtrip");
         let operations = all_operations(&root);
-        assert_eq!(operations.len(), 15);
+        assert_eq!(operations.len(), 17);
         for operation in operations {
             let wire = WireRequest::new(operation);
             let body = serde_json::to_vec(&wire).unwrap();

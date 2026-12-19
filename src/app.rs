@@ -6619,12 +6619,37 @@ impl App {
         let target_kind = plan.kind;
         let world = plan.world;
         let overwrite = plan.overwrite;
+        let remote_node = if self.server_is_remote(server_id) {
+            match self.node_for_server(server_id) {
+                Ok(node) => Some(node),
+                Err(error) => {
+                    self.toast(error, true);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let remote_request = remote_node.as_ref().map(|_| node::ModrinthInstallRequest {
+            server_dir: cfg.dir.clone(),
+            kind: target_kind,
+            slug: record.slug.clone(),
+            version_id: record.version_id.clone(),
+            overwrite,
+            api_base: self.catalog_base.clone(),
+        });
         self.spawn_job(
             label,
             Some(server_id.to_string()),
             Some(cfg.dir.clone()),
             kind,
             Box::new(move |progress| {
+                if let (Some(node), Some(request)) = (remote_node, remote_request) {
+                    progress(0.0, &format!("Downloading on the node: {}", request.slug));
+                    let result = node.install_modrinth(request)?;
+                    progress(1.0, &format!("Installed {}", result.file_name));
+                    return Ok(());
+                }
                 let temp_root = std::env::temp_dir().join(format!(
                     "crafthost-content-{}-{}",
                     std::process::id(),
@@ -6919,9 +6944,12 @@ impl App {
             .cloned()
             .ok_or_else(|| "that server is no longer configured".to_string())?;
         let dir = cfg.dir.clone();
+        let remote = self.server_is_remote(id);
 
         if !keep_files {
-            validate_delete_target(&dir)?;
+            if !remote {
+                validate_delete_target(&dir)?;
+            }
             if self
                 .cfg
                 .servers
@@ -6949,6 +6977,22 @@ impl App {
         self.tunnel_errors.remove(id);
         self.stop_runtime_for_delete(id)?;
         self.cancel_and_wait_jobs_for(id, &dir);
+
+        if !keep_files && remote {
+            let node = self.node_for_server(id)?;
+            node.delete_server_folder(&dir)?;
+            self.remove_server_config(id)?;
+            self.forget_deleted_ui(id, &cfg, &dir);
+            if let Some(external) = backup::external_backups_dir(id) {
+                remove_path_if_present(&external, "external backup folder")?;
+            }
+            self.log_audit(
+                audit::action::SERVER_DELETE,
+                &cfg.name,
+                "Server, files and backups deleted on the remote node",
+            );
+            return Ok(DeleteOutcome::default());
+        }
 
         if !keep_files {
             let mut warnings = Vec::new();
@@ -7071,8 +7115,13 @@ impl App {
         if !live.is_active() {
             return Ok(());
         }
-        self.sync_node_runtime(id);
-        let outcome = self.node.stop(id);
+        let node = if self.server_is_remote(id) {
+            self.node_for_server(id)?
+        } else {
+            self.sync_node_runtime(id);
+            Arc::clone(&self.node)
+        };
+        let outcome = node.stop(id);
         if matches!(outcome, StopOutcome::Sent) {
             let deadline = Instant::now() + self.delete_grace;
             while self
@@ -7089,7 +7138,7 @@ impl App {
             .get(id)
             .is_some_and(|runtime| runtime.live_status().is_active())
         {
-            let _ = self.node.kill(id);
+            let _ = node.kill(id);
         }
         if self
             .runtimes

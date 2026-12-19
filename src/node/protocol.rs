@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::backup::{
     ArchiveContext, BackupInfo, BackupRunOutcome, Created, Reason, RestoreOutcome, Retention,
 };
+use crate::content_install::InstallContentKind;
 use crate::files::{FileEntry, InstallDestination};
 use crate::java_cleanup::CleanupReport;
 use crate::java_runtime::{RuntimeEntry, RuntimeInfo};
@@ -82,6 +83,33 @@ pub struct ProvisionResult {
     pub jar: String,
     pub port: u16,
     pub memory_mb: u32,
+}
+
+/// One Modrinth install handled by the node: the node resolves the project
+/// version, downloads the file and places it in the server folder. The panel
+/// sends only identifiers and options, never file bytes or a download URL.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModrinthInstallRequest {
+    pub server_dir: PathBuf,
+    pub kind: InstallContentKind,
+    pub slug: String,
+    pub version_id: String,
+    pub overwrite: bool,
+    #[serde(default = "default_modrinth_base")]
+    pub api_base: String,
+}
+
+fn default_modrinth_base() -> String {
+    "https://api.modrinth.com/v2".to_string()
+}
+
+/// Result of one node-side Modrinth install.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModrinthInstallResult {
+    pub installed: String,
+    pub folder: String,
+    pub file_name: String,
+    pub version_number: String,
 }
 
 /// Live capacity of one node, used by admins to pick a machine with free
@@ -210,6 +238,7 @@ pub enum NodeRequest {
         relative: PathBuf,
     },
     InstallFile(InstallFileRequest),
+    InstallModrinth(ModrinthInstallRequest),
     FileDownload {
         root: PathBuf,
         relative: PathBuf,
@@ -218,6 +247,9 @@ pub enum NodeRequest {
     },
     FileUpload(FileUploadRequest),
     Provision(ProvisionRequest),
+    DeleteServerFolder {
+        server_dir: PathBuf,
+    },
     NodeStats,
     ListBackups {
         server_dir: PathBuf,
@@ -319,6 +351,7 @@ pub enum NodeReply {
     FileChunk(FileChunk),
     FileWritten(u64),
     Provisioned(ProvisionResult),
+    ModrinthInstalled(ModrinthInstallResult),
     Stats(NodeStats),
     Backups(Vec<BackupInfo>),
     BackupCreated(Created),

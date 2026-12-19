@@ -24,15 +24,28 @@ pub struct LocalNode {
     identity: RwLock<NodeIdentity>,
     ctx: egui::Context,
     state_root: PathBuf,
+    data_root: PathBuf,
     runtimes: Mutex<HashMap<String, Runtime>>,
 }
 
 impl LocalNode {
     pub fn new(ctx: &egui::Context, identity: NodeIdentity, state_root: PathBuf) -> Self {
+        Self::with_data_root(ctx, identity, state_root.clone(), state_root)
+    }
+
+    /// Builds a node whose destructive node operations are limited to
+    /// `data_root`. A standalone agent sets this to its own data folder.
+    pub fn with_data_root(
+        ctx: &egui::Context,
+        identity: NodeIdentity,
+        state_root: PathBuf,
+        data_root: PathBuf,
+    ) -> Self {
         Self {
             identity: RwLock::new(identity),
             ctx: egui::Context::clone(ctx),
             state_root,
+            data_root,
             runtimes: Mutex::new(HashMap::new()),
         }
     }
@@ -213,6 +226,14 @@ impl Node for LocalNode {
                 files::copy_install(&plan, &mut |_, _| {}).map_err(|error| error.to_string())?;
                 Ok(NodeReply::Unit)
             }
+            NodeRequest::InstallModrinth(request) => {
+                let result = crate::node::content::install_modrinth(
+                    &request,
+                    &AtomicBool::new(false),
+                    &mut |_, _| {},
+                )?;
+                Ok(NodeReply::ModrinthInstalled(result))
+            }
             NodeRequest::FileDownload {
                 root,
                 relative,
@@ -245,6 +266,10 @@ impl Node for LocalNode {
             NodeRequest::Provision(request) => {
                 let result = self.provision(request, &AtomicBool::new(false), &mut |_, _| {})?;
                 Ok(NodeReply::Provisioned(result))
+            }
+            NodeRequest::DeleteServerFolder { server_dir } => {
+                crate::node::cleanup::delete_server_folder(&self.data_root, &server_dir)?;
+                Ok(NodeReply::Unit)
             }
             NodeRequest::NodeStats => Ok(NodeReply::Stats(crate::node::stats::collect(
                 &self.state_root,

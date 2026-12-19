@@ -184,6 +184,7 @@ impl RemoteNode {
                 Ok(WireOperation::DeleteFile { root, relative })
             }
             NodeRequest::InstallFile(request) => Ok(WireOperation::InstallFile(request)),
+            NodeRequest::InstallModrinth(request) => Ok(WireOperation::InstallModrinth(request)),
             NodeRequest::FileDownload {
                 root,
                 relative,
@@ -197,6 +198,9 @@ impl RemoteNode {
             }),
             NodeRequest::FileUpload(request) => Ok(WireOperation::FileUpload(request)),
             NodeRequest::Provision(request) => Ok(WireOperation::Provision(request)),
+            NodeRequest::DeleteServerFolder { server_dir } => {
+                Ok(WireOperation::DeleteServerFolder { server_dir })
+            }
             NodeRequest::NodeStats => Ok(WireOperation::NodeStats),
             NodeRequest::ListBackups { server_dir } => Ok(WireOperation::BackupList { server_dir }),
             NodeRequest::CreateBackup(request) => Ok(WireOperation::BackupCreate(request)),

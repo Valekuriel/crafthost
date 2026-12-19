@@ -26,7 +26,8 @@ use crate::minecraft::{self, Properties};
 use crate::model::ServerConfig;
 use crate::node::{
     BackupCreateRequest, BackupPruneRequest, BackupRestoreRequest, ConsoleLine, FileUploadRequest,
-    InstallJavaRequest, Node, NodeReply, NodeRequest, NodeStats, ProvisionRequest, StartRequest,
+    InstallJavaRequest, ModrinthInstallRequest, Node, NodeReply, NodeRequest, NodeStats,
+    ProvisionRequest, StartRequest,
 };
 use crate::panel::{self, PanelData};
 use crate::presets;
@@ -2337,14 +2338,10 @@ impl PanelService {
             ));
         }
         let local = server.is_local_node(&self.nodes.local_node_id());
-        if !keep_files && !local {
-            return Err(PanelError::Unavailable(
-                "Deleting files on a remote node is not available from the panel yet. Remove the server and keep its files instead."
-                    .to_string(),
-            ));
-        }
         if !keep_files {
-            validate_delete_target(&server.dir)?;
+            if local {
+                validate_delete_target(&server.dir)?;
+            }
             if data
                 .config
                 .servers
@@ -2362,7 +2359,12 @@ impl PanelService {
             let _ = node.kill(&server.id);
         }
         if !keep_files {
-            remove_path_if_present(&server.dir)?;
+            if local {
+                remove_path_if_present(&server.dir)?;
+            } else {
+                node.delete_server_folder(&server.dir)
+                    .map_err(map_remote_delete_error)?;
+            }
             if let Some(external) = crate::backup::external_backups_dir(&server.id) {
                 remove_path_if_present(&external)?;
             }
@@ -4302,12 +4304,6 @@ impl PanelService {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
         Self::require_control(&server, access)?;
-        if !server.is_local_node(&self.nodes.local_node_id()) {
-            return Err(PanelError::Unavailable(
-                "Installing Modrinth content on a remote node is not available from the panel yet. Download the file and upload it in the Files tab instead."
-                    .to_string(),
-            ));
-        }
         let (kind, _kinds) = Self::modrinth_kind(&server, kind_key)?;
         let install_kind = Self::modrinth_install_kind(kind)?;
         let slug = slug.trim();
@@ -4322,6 +4318,33 @@ impl PanelService {
             return Err(PanelError::Conflict(
                 "Stop the server before installing content.".to_string(),
             ));
+        }
+        if !server.is_local_node(&self.nodes.local_node_id()) {
+            let result = node
+                .install_modrinth(ModrinthInstallRequest {
+                    server_dir: server.dir.clone(),
+                    kind: install_kind,
+                    slug: slug.to_string(),
+                    version_id: version_id.to_string(),
+                    overwrite,
+                    api_base: self.modrinth_base.clone(),
+                })
+                .map_err(map_remote_install_error)?;
+            self.record_audit(
+                &user,
+                audit::action::CONTENT_INSTALL,
+                &server.name,
+                &format!(
+                    "Installed {slug} {} into {}/{}",
+                    result.version_number, result.folder, result.file_name
+                ),
+            )?;
+            return Ok(ModrinthInstallView {
+                installed: result.installed,
+                folder: result.folder,
+                file_name: result.file_name,
+                version_number: result.version_number,
+            });
         }
         let versions = content_source::project_versions(&self.modrinth_base, slug)
             .map_err(|error| Self::modrinth_error("Could not read Modrinth versions", error))?;
@@ -4878,6 +4901,31 @@ fn same_folder(one: &Path, other: &Path) -> bool {
     canonical_dir(one) == canonical_dir(other)
 }
 
+fn map_remote_delete_error(error: String) -> PanelError {
+    if error.contains("refusing") || error.contains("not a folder") || error.contains("no folder") {
+        PanelError::BadRequest(error)
+    } else {
+        PanelError::Unavailable(error)
+    }
+}
+
+fn map_remote_install_error(error: String) -> PanelError {
+    if error.contains("Choose a Modrinth")
+        || error.contains("no longer listed")
+        || error.contains("no downloadable file")
+        || error.contains("client-side")
+        || error.contains("already exists")
+        || error.contains("not the right archive")
+        || error.contains("larger than")
+        || error.contains("not a valid JAR")
+        || error.contains("not a file")
+    {
+        PanelError::BadRequest(error)
+    } else {
+        PanelError::Unavailable(error)
+    }
+}
+
 /// Refuse a hard delete that would remove Crafthost's own data or a root.
 fn validate_delete_target(dir: &Path) -> Result<(), PanelError> {
     if dir.as_os_str().is_empty() {
@@ -5080,6 +5128,157 @@ mod tests {
         ));
         let service = PanelService::new(store.clone(), Arc::new(LocalNodes::new(node)));
         (root, service, store)
+    }
+
+    struct RemoteTestNodes {
+        node: Arc<dyn Node>,
+    }
+
+    impl ServerNodes for RemoteTestNodes {
+        fn node_for(&self, _server: &ServerConfig) -> Result<Arc<dyn Node>, String> {
+            Ok(Arc::clone(&self.node))
+        }
+
+        fn node_for_id(&self, _node_id: &str) -> Result<Arc<dyn Node>, String> {
+            Ok(Arc::clone(&self.node))
+        }
+
+        fn local_node_id(&self) -> String {
+            "local".to_string()
+        }
+    }
+
+    struct RemoteModrinthStub {
+        base: String,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl RemoteModrinthStub {
+        fn start() -> Self {
+            use std::io::{Read, Write};
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let jar = b"PK\x03\x04panel-remote-plugin".to_vec();
+            let version_body = format!(
+                r#"[{{"id":"ver-1","name":"Release 1.0","version_number":"1.0","version_type":"release","game_versions":["1.21.4"],"loaders":["paper"],"date_published":"2026-01-01T00:00:00Z","environment":"server_only","files":[{{"url":"http://127.0.0.1:{port}/files/remote-plugin.jar","filename":"remote-plugin.jar","primary":true,"size":{}}}]}}]"#,
+                jar.len()
+            );
+            let handle = std::thread::spawn(move || {
+                for index in 0..2 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                        .unwrap();
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    loop {
+                        let read = stream.read(&mut buffer).unwrap_or(0);
+                        if read == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buffer[..read]);
+                        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let path = String::from_utf8_lossy(&request)
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    let (content, content_type) =
+                        if path.starts_with("/project/test-plugin/version") {
+                            (version_body.as_bytes().to_vec(), "application/json")
+                        } else if path == "/files/remote-plugin.jar" && index == 1 {
+                            (jar.clone(), "application/java-archive")
+                        } else {
+                            (b"{}".to_vec(), "application/json")
+                        };
+                    let head = format!(
+                        "HTTP/1.1 200 Stub\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        content.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&content);
+                    let _ = stream.flush();
+                }
+            });
+            Self {
+                base: format!("http://127.0.0.1:{port}"),
+                handle: Some(handle),
+            }
+        }
+    }
+
+    #[test]
+    fn remote_modrinth_install_and_hard_delete_run_on_the_node() {
+        use crate::node::LocalNode;
+        let root = ParityScratch::new("remote-node");
+        let node_dir = root.path().join("node");
+        let server_dir = node_dir.join("servers").join("remote");
+        std::fs::create_dir_all(&server_dir).unwrap();
+        std::fs::write(server_dir.join("server.properties"), "level-name=world\n").unwrap();
+        std::fs::write(server_dir.join("server.jar"), b"jar").unwrap();
+        let hash = hash_password("secret-pass").unwrap();
+        let owner = UserAccount {
+            id: "u-owner".to_string(),
+            username: "owner".to_string(),
+            role: Role::Owner,
+            password_hash: hash,
+            created_at: 1,
+            disabled: false,
+            totp_secret: String::new(),
+        };
+        let mut server = ServerConfig::new("Remote", server_dir.clone());
+        server.id = "s1".to_string();
+        server.owner = owner.id.clone();
+        server.node_id = "node-1".to_string();
+        server.software = "Paper".to_string();
+        server.version = "1.21.4".to_string();
+        let data = PanelData {
+            users: vec![owner],
+            config: AppConfig {
+                servers: vec![server],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let store = Arc::new(MemoryPanelStore::new(data));
+        let local = Arc::new(LocalNode::with_data_root(
+            &egui::Context::default(),
+            crate::node::NodeIdentity::local_default(),
+            node_dir.clone(),
+            node_dir.clone(),
+        ));
+        let mut stub = RemoteModrinthStub::start();
+        let service = PanelService::new(store.clone(), Arc::new(RemoteTestNodes { node: local }))
+            .with_modrinth_base(stub.base.clone());
+        let installed = service
+            .install_modrinth(
+                "u-owner",
+                "s1",
+                Some("plugins"),
+                "test-plugin",
+                "ver-1",
+                false,
+            )
+            .unwrap();
+        assert_eq!(installed.folder, "plugins");
+        assert_eq!(installed.file_name, "remote-plugin.jar");
+        assert!(server_dir
+            .join("plugins")
+            .join("remote-plugin.jar")
+            .is_file());
+        stub.handle.take().unwrap().join().unwrap();
+        service.delete_server("u-owner", "s1", false).unwrap();
+        assert!(!server_dir.exists());
+        assert!(store.snapshot().config.find("s1").is_none());
+        assert!(store
+            .snapshot()
+            .audit
+            .iter()
+            .any(|entry| entry.action == audit::action::SERVER_DELETE));
     }
 
     #[test]
