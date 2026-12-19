@@ -13,8 +13,11 @@ On later runs it only starts the emulator, waits for boot and starts the app.
 It never reinstalls the APK, so in-app updates can be tested. Use -ForceInstall
 to install the APK again on purpose.
 
-The emulator window starts minimized, so it does not take focus while Joris
-works. Use -Headless to run without a window, for example on a build machine.
+The starter never waits for window focus, key presses or a visible window. It
+prints timestamped progress lines, writes the same lines to launcher.log in the
+marker folder, and uses a timeout for every step. If an emulator for this AVD
+is left over from an earlier run and does not answer on adb, the script stops
+only that AVD's emulator and qemu processes and starts fresh.
 
 .PARAMETER ForceInstall
 Install the APK again even when the marker file exists.
@@ -32,7 +35,10 @@ param(
     [string]$ApkPath = "",
     [switch]$ForceInstall,
     [switch]$Headless,
-    [int]$BootTimeoutSeconds = 240
+    [int]$BootTimeoutSeconds = 300,
+    [int]$AdbTimeoutSeconds = 10,
+    [int]$InstallTimeoutSeconds = 240,
+    [int]$LaunchTimeoutSeconds = 60
 )
 
 $ErrorActionPreference = "Stop"
@@ -43,25 +49,78 @@ if ([string]::IsNullOrWhiteSpace($ApkPath)) {
     $ApkPath = Join-Path $repoRoot "dist\crafthost-latest-android.apk"
 }
 
+$markerDir = Join-Path $env:LOCALAPPDATA "Crafthost\android-emulator-test"
+$markerFile = Join-Path $markerDir "installed.marker"
+$logFile = Join-Path $markerDir "launcher.log"
+$emulatorOutLog = Join-Path $markerDir "emulator.out.log"
+$emulatorErrLog = Join-Path $markerDir "emulator.err.log"
+
+if (-not (Test-Path -LiteralPath $markerDir)) {
+    New-Item -ItemType Directory -Force -Path $markerDir | Out-Null
+}
+
+function Write-Log([string]$message) {
+    $line = "[{0}] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $message
+    Write-Host $line
+    try {
+        Add-Content -LiteralPath $logFile -Value $line -Encoding UTF8
+    } catch {
+        Write-Host "[WARN] Could not write log file $logFile : $($_.Exception.Message)"
+    }
+}
+
 function Fail([string]$message) {
     throw $message
 }
 
-# Runs a console tool and captures stdout and stderr without letting Windows
-# PowerShell 5.1 treat a harmless stderr warning (for example "Activity not
-# started" on a second app start) as a fatal NativeCommandError.
-function Invoke-Native([string]$exe, [string[]]$arguments) {
-    $previous = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        $output = @(& $exe @arguments 2>&1 | ForEach-Object { "$_" })
-        $code = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $previous
+function Quote-Arg([string]$value) {
+    if ($value -match '[\s"]') {
+        return '"' + ($value -replace '"', '\"') + '"'
     }
+    return $value
+}
+
+# Runs a console tool with a timeout and captures stdout and stderr without
+# letting Windows PowerShell 5.1 treat a harmless stderr line as fatal.
+function Invoke-Native {
+    param(
+        [Parameter(Mandatory = $true)][string]$Exe,
+        [string[]]$Arguments = @(),
+        [int]$TimeoutSeconds = 30
+    )
+    $stamp = [Guid]::NewGuid().ToString("N")
+    $outFile = Join-Path $env:TEMP "crafthost-cmd-$stamp.out"
+    $errFile = Join-Path $env:TEMP "crafthost-cmd-$stamp.err"
+    $argLine = ($Arguments | ForEach-Object { Quote-Arg $_ }) -join " "
+    $timedOut = $false
+    $exitCode = -1
+    try {
+        $proc = Start-Process -FilePath $Exe -ArgumentList $argLine -PassThru -WindowStyle Hidden `
+            -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        $null = $proc.Handle
+        if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
+            $timedOut = $true
+            try { $proc.Kill() } catch { }
+            try { $proc.WaitForExit(5000) | Out-Null } catch { }
+        } else {
+            $proc.WaitForExit() | Out-Null
+            $exitCode = $proc.ExitCode
+        }
+    } catch {
+        return [pscustomobject]@{ Output = @($_.Exception.Message); ExitCode = -1; TimedOut = $false }
+    }
+    $output = @()
+    foreach ($file in @($outFile, $errFile)) {
+        if (Test-Path -LiteralPath $file) {
+            $lines = @(Get-Content -LiteralPath $file -ErrorAction SilentlyContinue)
+            if ($lines.Count -gt 0) { $output += $lines }
+        }
+    }
+    Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
     [pscustomobject]@{
         Output = $output
-        ExitCode = $code
+        ExitCode = $exitCode
+        TimedOut = $timedOut
     }
 }
 
@@ -77,299 +136,326 @@ if (-not (Test-Path -LiteralPath $ApkPath)) {
     Fail "APK not found at $ApkPath. Put the newest Android APK at dist\crafthost-latest-android.apk (or pass -ApkPath) and try again."
 }
 
-$avdList = Invoke-Native $emulator @("-list-avds")
-if ($avdList.ExitCode -ne 0) {
-    Fail "Could not read the Android virtual devices from $emulator."
-}
-$avds = @($avdList.Output | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-if ($avds -notcontains $Avd) {
-    $known = if ($avds.Count -gt 0) { $avds -join ", " } else { "none" }
-    Fail "The AVD '$Avd' does not exist. Known AVDs: $known."
-}
-
-$accel = Invoke-Native $emulator @("-accel-check")
-if ($accel.ExitCode -ne 0) {
-    $detail = ($accel.Output -join " ").Trim()
-    Fail ("The Android emulator cannot start: hardware acceleration is not available. " +
-        "Enable Windows Hypervisor Platform or install AEHD in Android Studio Device Manager. " +
-        "Emulator check: $detail")
+function Get-AvdProcessIds {
+    $pattern = '-avd\s+"?' + [regex]::Escape($Avd) + '"?(\s|$)'
+    $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -match '^(emulator|qemu-system-x86_64)\.exe$' -and
+        $_.CommandLine -and ($_.CommandLine -match $pattern)
+    })
+    return @($procs | ForEach-Object { [int]$_.ProcessId })
 }
 
-Write-Host "Android test setup"
-Write-Host "AVD: $Avd"
-Write-Host "APK: $ApkPath"
-Write-Host ""
-
-$markerDir = Join-Path $env:LOCALAPPDATA "Crafthost\android-emulator-test"
-$markerFile = Join-Path $markerDir "installed.marker"
-
-$adbOutLog = Join-Path $env:TEMP "crafthost-adb-start.out.log"
-$adbErrLog = Join-Path $env:TEMP "crafthost-adb-start.err.log"
-Remove-Item -LiteralPath $adbOutLog, $adbErrLog -Force -ErrorAction SilentlyContinue
-$adbStart = Start-Process -FilePath $adb -ArgumentList "start-server" -WindowStyle Hidden -PassThru -RedirectStandardOutput $adbOutLog -RedirectStandardError $adbErrLog
-$null = $adbStart.Handle
-$adbStart.WaitForExit()
-if ($adbStart.ExitCode -ne 0) {
-    $adbError = @()
-    foreach ($log in @($adbErrLog, $adbOutLog)) {
-        if (Test-Path -LiteralPath $log) {
-            $adbError += @(Get-Content -LiteralPath $log -ErrorAction SilentlyContinue)
-        }
-    }
-    Fail ("adb start-server failed with exit code $($adbStart.ExitCode). " + ($adbError -join " ").Trim())
-}
-
-function Get-EmulatorSerial {
-    $result = Invoke-Native $adb @("devices")
-    foreach ($line in $result.Output) {
-        if ($line -match '^(emulator-\d+)\s+') {
-            if ($line -match '^(emulator-\d+)\s+device$') {
-                return $Matches[1]
-            }
-        }
-    }
-    return $null
-}
-
-function Has-EmulatorProcess {
-    $result = Invoke-Native $adb @("devices")
-    return [bool]($result.Output | Where-Object { $_ -match '^emulator-\d+\s+' })
-}
-
-function Initialize-WindowHelper {
-    if ("CrafthostWindow" -as [type]) {
+function Stop-AvdProcesses([string]$reason) {
+    $ids = @(Get-AvdProcessIds)
+    if ($ids.Count -eq 0) {
         return
     }
-    Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-public static class CrafthostWindow {
-    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
-    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int command);
-    public static IntPtr Find(string titlePrefix) {
-        IntPtr found = IntPtr.Zero;
-        EnumWindows((window, state) => {
-            var text = new StringBuilder(256);
-            GetWindowText(window, text, text.Capacity);
-            if (text.ToString().StartsWith(titlePrefix, StringComparison.Ordinal)) {
-                found = window;
-                return false;
-            }
-            return true;
-        }, IntPtr.Zero);
-        return found;
+    Write-Log "Stopping emulator processes for AVD $Avd ($reason): $($ids -join ', ')"
+    foreach ($id in $ids) {
+        try {
+            Stop-Process -Id $id -Force -ErrorAction Stop
+        } catch {
+            Write-Log "Could not stop process $id : $($_.Exception.Message)"
+        }
     }
-    public static bool Hide(IntPtr window) {
-        return ShowWindow(window, 0);
-    }
-    public static bool ShowNoActivate(IntPtr window) {
-        return ShowWindow(window, 4);
-    }
-}
-"@
-}
-
-function Show-EmulatorWindowNoFocus {
-    $deadline = (Get-Date).AddSeconds(15)
+    $until = (Get-Date).AddSeconds(10)
     do {
-        $handle = [CrafthostWindow]::Find("Android Emulator")
-        if ($handle -ne [IntPtr]::Zero) {
-            [CrafthostWindow]::ShowNoActivate($handle) | Out-Null
-            return $true
-        }
         Start-Sleep -Milliseconds 500
-    } while ((Get-Date) -lt $deadline)
-    return $false
+        $left = @(Get-AvdProcessIds)
+    } while ($left.Count -gt 0 -and (Get-Date) -lt $until)
+    if ($left.Count -gt 0) {
+        Write-Log "Warning: emulator processes are still running: $($left -join ', ')"
+    }
 }
 
-$startedEmulator = $false
-$serial = Get-EmulatorSerial
-if ($serial) {
-    Write-Host "An Android emulator is already running."
-    $emulatorProcess = $null
-} elseif (Has-EmulatorProcess) {
-    Write-Host "An Android emulator is already starting. Waiting for it..."
-    $emulatorProcess = $null
-} else {
-    Write-Host "Starting emulator..."
-    $emulatorArgs = @("-avd", $Avd, "-no-boot-anim", "-no-audio")
-    if ($Headless) {
-        $emulatorArgs += @("-no-window", "-no-snapshot-save")
+function Get-AdbDevices([int]$timeoutSeconds = 10) {
+    $result = Invoke-Native -Exe $adb -Arguments @("devices") -TimeoutSeconds $timeoutSeconds
+    if ($result.TimedOut) {
+        return [pscustomobject]@{ TimedOut = $true; ReadySerials = @(); AnySerials = @(); Text = "" }
     }
-    $startedEmulator = $true
-    $logOut = Join-Path $env:TEMP "crafthost-android-emulator.out.log"
-    $logErr = Join-Path $env:TEMP "crafthost-android-emulator.err.log"
-    Remove-Item -LiteralPath $logOut, $logErr -Force -ErrorAction SilentlyContinue
-    $startParams = @{
-        FilePath = $emulator
-        ArgumentList = $emulatorArgs
-        PassThru = $true
-        RedirectStandardOutput = $logOut
-        RedirectStandardError = $logErr
-    }
-    if (-not $Headless) {
-        # Hide the launcher console; the Qt window is hidden by the boot loop
-        # below as soon as it appears, then shown again without activation.
-        $startParams.WindowStyle = "Hidden"
-    }
-    $emulatorProcess = Start-Process @startParams
-}
-
-Write-Host "Waiting for Android to finish booting..."
-$windowHidden = $Headless -or -not $startedEmulator
-if ($startedEmulator -and -not $Headless) {
-    Initialize-WindowHelper
-}
-$deadline = (Get-Date).AddSeconds($BootTimeoutSeconds)
-$nextAdbCheck = Get-Date
-$booted = $false
-while ((Get-Date) -lt $deadline) {
-    # Hide the emulator window as soon as it appears so it cannot take focus.
-    # The window is shown again without activation after the app has started.
-    if (-not $windowHidden) {
-        $handle = [CrafthostWindow]::Find("Android Emulator")
-        if ($handle -ne [IntPtr]::Zero) {
-            [CrafthostWindow]::Hide($handle) | Out-Null
-            $windowHidden = $true
-            continue
+    $ready = @()
+    $any = @()
+    foreach ($line in $result.Output) {
+        if ($line -match '^(emulator-\d+)\s+(\S+)') {
+            $any += $Matches[1]
+            if ($Matches[2] -eq "device") {
+                $ready += $Matches[1]
+            }
         }
     }
-    if ($emulatorProcess -and $emulatorProcess.HasExited) {
-        $detail = @()
-        foreach ($log in @($logErr, $logOut)) {
-            if ($log -and (Test-Path -LiteralPath $log)) {
-                $tail = @(Get-Content -LiteralPath $log -Tail 12 -ErrorAction SilentlyContinue)
-                if ($tail.Count -gt 0) {
-                    $detail += $tail
+    [pscustomobject]@{
+        TimedOut = $false
+        ReadySerials = $ready
+        AnySerials = $any
+        Text = ($result.Output -join " ")
+    }
+}
+
+function Start-AdbServer {
+    Write-Log "Starting adb server..."
+    $null = Invoke-Native -Exe $adb -Arguments @("start-server") -TimeoutSeconds $AdbTimeoutSeconds
+    # A stale adb server can block. Stop all adb processes once and retry.
+    $check = Invoke-Native -Exe $adb -Arguments @("version") -TimeoutSeconds $AdbTimeoutSeconds
+    if ($check.TimedOut -or $check.ExitCode -ne 0) {
+        Write-Log "adb did not answer; restarting adb server..."
+        $null = Invoke-Native -Exe $adb -Arguments @("kill-server") -TimeoutSeconds 10
+        Get-Process -Name "adb" -ErrorAction SilentlyContinue | ForEach-Object {
+            try { Stop-Process -Id $_.Id -Force -ErrorAction Stop } catch { }
+        }
+        Start-Sleep -Seconds 1
+        $retry = Invoke-Native -Exe $adb -Arguments @("start-server") -TimeoutSeconds $AdbTimeoutSeconds
+        if ($retry.TimedOut) {
+            Fail "adb start-server did not answer within $AdbTimeoutSeconds seconds. Close other Android tools and try again."
+        }
+        $check = Invoke-Native -Exe $adb -Arguments @("version") -TimeoutSeconds $AdbTimeoutSeconds
+        if ($check.TimedOut -or $check.ExitCode -ne 0) {
+            Fail ("adb still does not answer after a restart. " + (($retry.Output + $check.Output) -join " ").Trim())
+        }
+    }
+    Write-Log "adb server is ready."
+}
+
+function Test-DeviceBooted([string]$serial) {
+    $prop = Invoke-Native -Exe $adb -Arguments @("-s", $serial, "shell", "getprop", "sys.boot_completed") -TimeoutSeconds $AdbTimeoutSeconds
+    if ($prop.TimedOut) {
+        return $false
+    }
+    return (($prop.Output -join "").Trim() -eq "1")
+}
+
+function Write-EmulatorLogTail {
+    foreach ($file in @($emulatorErrLog, $emulatorOutLog)) {
+        if (Test-Path -LiteralPath $file) {
+            $tail = @(Get-Content -LiteralPath $file -Tail 15 -ErrorAction SilentlyContinue)
+            foreach ($line in $tail) {
+                Write-Log "  emulator: $line"
+            }
+        }
+    }
+}
+
+try {
+    $avdList = Invoke-Native -Exe $emulator -Arguments @("-list-avds") -TimeoutSeconds 20
+    if ($avdList.TimedOut -or $avdList.ExitCode -ne 0) {
+        Fail "Could not read the Android virtual devices from $emulator."
+    }
+    $avds = @($avdList.Output | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($avds -notcontains $Avd) {
+        $known = if ($avds.Count -gt 0) { $avds -join ", " } else { "none" }
+        Fail "The AVD '$Avd' does not exist. Known AVDs: $known."
+    }
+
+    $accel = Invoke-Native -Exe $emulator -Arguments @("-accel-check") -TimeoutSeconds 30
+    if ($accel.TimedOut -or $accel.ExitCode -ne 0) {
+        $detail = ($accel.Output -join " ").Trim()
+        Fail ("The Android emulator cannot start: hardware acceleration is not available. " +
+            "Enable Windows Hypervisor Platform or install AEHD in Android Studio Device Manager. " +
+            "Emulator check: $detail")
+    }
+
+    Write-Log "Android test setup"
+    Write-Log "AVD: $Avd"
+    Write-Log "APK: $ApkPath"
+    Write-Log "Log: $logFile"
+
+    Start-AdbServer
+
+    # Reuse a healthy emulator for this AVD, clean up a stuck one.
+    $serial = $null
+    $startedEmulator = $false
+    $existingIds = @(Get-AvdProcessIds)
+    if ($existingIds.Count -gt 0) {
+        Write-Log "Emulator processes for AVD $Avd already exist: $($existingIds -join ', '). Checking if they answer..."
+        $graceUntil = (Get-Date).AddSeconds(15)
+        do {
+            $state = Get-AdbDevices 8
+            if (-not $state.TimedOut) {
+                foreach ($candidate in $state.ReadySerials) {
+                    if (Test-DeviceBooted $candidate) {
+                        $serial = $candidate
+                        break
+                    }
                 }
             }
+            if ($serial) { break }
+            Start-Sleep -Seconds 1
+        } while ((Get-Date) -lt $graceUntil)
+        if ($serial) {
+            Write-Log "Existing emulator $serial is booted. Reusing it."
+        } else {
+            Write-Log "Existing emulator is not responding on adb (stuck or crashed). Cleaning it up..."
+            Stop-AvdProcesses "stale emulator from an earlier run"
+            Start-AdbServer
         }
-        $detailText = ($detail -join [Environment]::NewLine).Trim()
-        $message = "The emulator exited before Android finished booting (exit code $($emulatorProcess.ExitCode)). " +
-            "Check the AVD, the Android SDK and the hypervisor."
-        if ($detailText) {
-            $message += [Environment]::NewLine + $detailText
+    }
+
+    if (-not $serial) {
+        Write-Log "Starting emulator for AVD $Avd ..."
+        $emulatorArgs = @("-avd", $Avd, "-no-boot-anim", "-no-audio", "-gpu", "swiftshader", "-crash-report-mode", "disabled")
+        if ($Headless) {
+            $emulatorArgs += @("-no-window", "-no-snapshot-save")
         }
-        Fail $message
+        Remove-Item -LiteralPath $emulatorOutLog, $emulatorErrLog -Force -ErrorAction SilentlyContinue
+        $emulatorProcess = Start-Process -FilePath $emulator -ArgumentList (($emulatorArgs | ForEach-Object { Quote-Arg $_ }) -join " ") `
+            -PassThru -RedirectStandardOutput $emulatorOutLog -RedirectStandardError $emulatorErrLog `
+            -WindowStyle $(if ($Headless) { "Hidden" } else { "Minimized" })
+        $startedEmulator = $true
+        Write-Log "Emulator process started (PID $($emulatorProcess.Id)). The starter does not depend on window focus."
     }
-    if ((Get-Date) -lt $nextAdbCheck) {
-        Start-Sleep -Milliseconds 50
-        continue
+
+    if (-not $serial) {
+        Write-Log "Waiting for Android to finish booting (timeout $BootTimeoutSeconds s)..."
+        $bootDeadline = (Get-Date).AddSeconds($BootTimeoutSeconds)
+        $lastStatusLog = Get-Date
+        $lastState = "no device yet"
+        while (-not $serial -and (Get-Date) -lt $bootDeadline) {
+            if ($startedEmulator) {
+                if ($emulatorProcess.HasExited) {
+                    Write-Log "Emulator process exited with code $($emulatorProcess.ExitCode) before boot finished."
+                    Write-EmulatorLogTail
+                    Fail "The emulator exited before Android finished booting (exit code $($emulatorProcess.ExitCode)). Check the AVD, the Android SDK and the hypervisor. See $emulatorOutLog."
+                }
+                if (@(Get-AvdProcessIds).Count -eq 0) {
+                    Write-Log "Emulator processes are gone before boot finished."
+                    Write-EmulatorLogTail
+                    Fail "The emulator stopped before Android finished booting. See $emulatorOutLog."
+                }
+            }
+            $state = Get-AdbDevices 8
+            if ($state.TimedOut) {
+                $lastState = "adb devices timed out"
+                $null = Invoke-Native -Exe $adb -Arguments @("start-server") -TimeoutSeconds $AdbTimeoutSeconds
+            } elseif ($state.AnySerials.Count -eq 0) {
+                $lastState = "no device yet"
+            } else {
+                foreach ($candidate in $state.ReadySerials) {
+                    if (Test-DeviceBooted $candidate) {
+                        $serial = $candidate
+                        break
+                    }
+                }
+                if (-not $serial) {
+                    $lastState = "device $($state.AnySerials -join ', ') online, boot not complete"
+                }
+            }
+            if ($serial) { break }
+            if (((Get-Date) - $lastStatusLog).TotalSeconds -ge 10) {
+                $elapsed = [int]([TimeSpan]((Get-Date) - $bootDeadline.AddSeconds(-$BootTimeoutSeconds))).TotalSeconds
+                Write-Log "Still booting... ${elapsed}s elapsed, $lastState"
+                $lastStatusLog = Get-Date
+            }
+            Start-Sleep -Milliseconds 1000
+        }
+        if (-not $serial) {
+            if ($startedEmulator) {
+                Write-EmulatorLogTail
+                Stop-AvdProcesses "boot timeout after $BootTimeoutSeconds s"
+            }
+            $hint = if ($Headless) {
+                "Try without -Headless to see the emulator window."
+            } else {
+                "Check the emulator window and the emulator logs in $markerDir."
+            }
+            Fail "The emulator did not finish booting within $BootTimeoutSeconds seconds ($lastState). $hint"
+        }
+        Write-Log "Android boot finished on $serial."
     }
-    $nextAdbCheck = (Get-Date).AddMilliseconds(700)
-    $devices = Invoke-Native $adb @("devices")
-    foreach ($line in $devices.Output) {
-        if ($line -match '^(emulator-\d+)\s+device$') {
-            $candidate = $Matches[1]
-            $prop = Invoke-Native $adb @("-s", $candidate, "shell", "getprop", "sys.boot_completed")
-            if (($prop.Output -join "").Trim() -eq "1") {
-                $serial = $candidate
-                $booted = $true
+
+    $installed = Invoke-Native -Exe $adb -Arguments @("-s", $serial, "shell", "pm", "path", $packageName) -TimeoutSeconds 20
+    $appInstalled = (-not $installed.TimedOut) -and [bool](($installed.Output -join "`n") -match '(?m)^package:')
+    $markerPresent = Test-Path -LiteralPath $markerFile
+    $install = $ForceInstall.IsPresent -or -not $markerPresent -or -not $appInstalled
+    if ($install) {
+        if ($ForceInstall.IsPresent) {
+            Write-Log "Installing app (requested with -ForceInstall, timeout $InstallTimeoutSeconds s)..."
+        } elseif (-not $appInstalled) {
+            Write-Log "Installing app (app is not installed on this AVD, timeout $InstallTimeoutSeconds s)..."
+        } else {
+            Write-Log "Installing app (first time only, timeout $InstallTimeoutSeconds s)..."
+        }
+        $installResult = Invoke-Native -Exe $adb -Arguments @("-s", $serial, "install", "-r", $ApkPath) -TimeoutSeconds $InstallTimeoutSeconds
+        if ($installResult.TimedOut) {
+            Fail "adb install did not finish within $InstallTimeoutSeconds seconds. Check the emulator and try again."
+        }
+        $installText = ($installResult.Output -join [Environment]::NewLine)
+        if ($installResult.ExitCode -ne 0 -or $installText -match '(?i)Failure') {
+            Fail ("adb install failed with exit code $($installResult.ExitCode)." + [Environment]::NewLine + $installText)
+        }
+        $stamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+        @(
+            "installed=$stamp"
+            "avd=$Avd"
+            "device=$serial"
+            "apk=$ApkPath"
+        ) | Set-Content -LiteralPath $markerFile -Encoding ASCII
+        Write-Log "Installed. Marker written to $markerFile"
+    } else {
+        Write-Log "App already installed; skipping install (marker found). Use -ForceInstall to install the APK again."
+    }
+
+    # Only the resumed activity is checked. The window focus is never required,
+    # because the emulator window may stay in the background.
+    function Test-AppResumed {
+        $activity = Invoke-Native -Exe $adb -Arguments @("-s", $serial, "shell", "dumpsys", "activity", "activities") -TimeoutSeconds 15
+        if ($activity.TimedOut) {
+            return $false
+        }
+        $activityText = $activity.Output -join "`n"
+        return [bool]($activityText -match '(?m)topResumedActivity=.*com\.crafthost\.android/\.MainActivity')
+    }
+
+    function Wait-AppResumed([int]$seconds) {
+        $until = (Get-Date).AddSeconds($seconds)
+        while ((Get-Date) -lt $until) {
+            if (Test-AppResumed) {
+                return $true
+            }
+            Start-Sleep -Milliseconds 500
+        }
+        return $false
+    }
+
+    Write-Log "Starting app..."
+    $launchOutput = @()
+    if (-not (Test-AppResumed)) {
+        $attempts = 2
+        $perAttempt = [Math]::Max(10, [int]($LaunchTimeoutSeconds / $attempts))
+        for ($attempt = 0; $attempt -lt $attempts; $attempt++) {
+            if ($attempt -gt 0) {
+                # A stale task from an earlier boot can block the first launch.
+                Write-Log "App not resumed yet; retrying after force-stop..."
+                $null = Invoke-Native -Exe $adb -Arguments @("-s", $serial, "shell", "am", "force-stop", $packageName) -TimeoutSeconds 15
+                Start-Sleep -Seconds 1
+            }
+            $launch = Invoke-Native -Exe $adb -Arguments @("-s", $serial, "shell", "am", "start", "-n", $activityName) -TimeoutSeconds 20
+            $launchOutput = $launch.Output
+            if ($launch.TimedOut) {
+                Write-Log "am start timed out; trying again..."
+                continue
+            }
+            $launchText = ($launch.Output -join "`n")
+            if ($launch.ExitCode -ne 0 -or $launchText -match '(?i)Error|does not exist') {
+                Fail ("Could not start $packageName." + [Environment]::NewLine + ($launch.Output -join [Environment]::NewLine))
+            }
+            if (Wait-AppResumed $perAttempt) {
                 break
             }
         }
     }
-    if ($booted) {
-        break
+    if (-not (Test-AppResumed)) {
+        Fail ("Crafthost did not come to the front screen within $LaunchTimeoutSeconds seconds after launch." +
+            [Environment]::NewLine + ($launchOutput -join [Environment]::NewLine))
     }
-}
-if (-not $booted -or -not $serial) {
-    $hint = if ($Headless) {
-        "Try without -Headless to see the emulator window."
+
+    Write-Log "App started."
+    Write-Log "Emulator $serial is ready."
+    if ($Headless) {
+        Write-Log "Running headless (-no-window)."
     } else {
-        "Look at the emulator window for an error message."
+        Write-Log "The emulator window may be behind other windows. Click it to test the app; the starter does not need focus."
     }
-    Fail "The emulator did not finish booting within $BootTimeoutSeconds seconds. $hint"
+} catch {
+    Write-Log "ERROR: $($_.Exception.Message)"
+    exit 1
 }
-
-$installed = Invoke-Native $adb @("-s", $serial, "shell", "pm", "path", $packageName)
-$appInstalled = [bool](($installed.Output -join "`n") -match '(?m)^package:')
-$markerPresent = Test-Path -LiteralPath $markerFile
-$install = $ForceInstall.IsPresent -or -not $markerPresent -or -not $appInstalled
-if ($install) {
-    if ($ForceInstall.IsPresent) {
-        Write-Host "Installing app (requested with -ForceInstall)..."
-    } else {
-        Write-Host "Installing app (first time only)..."
-    }
-    $installResult = Invoke-Native $adb @("-s", $serial, "install", "-r", $ApkPath)
-    $installText = ($installResult.Output -join [Environment]::NewLine)
-    if ($installResult.ExitCode -ne 0 -or $installText -match '(?i)Failure') {
-        Fail ("adb install failed with exit code $($installResult.ExitCode)." + [Environment]::NewLine + $installText)
-    }
-    New-Item -ItemType Directory -Force -Path $markerDir | Out-Null
-    $stamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-    @(
-        "installed=$stamp"
-        "avd=$Avd"
-        "device=$serial"
-        "apk=$ApkPath"
-    ) | Set-Content -LiteralPath $markerFile -Encoding ASCII
-    Write-Host "Installed. Marker written to $markerFile"
-} else {
-    Write-Host "App already installed; skipping install (marker found)."
-    Write-Host "Use -ForceInstall to install the APK again."
-}
-
-function Test-AppResumed {
-    $activity = Invoke-Native $adb @("-s", $serial, "shell", "dumpsys", "activity", "activities")
-    $activityText = $activity.Output -join "`n"
-    if ($activityText -notmatch '(?m)topResumedActivity=.*com\.crafthost\.android/\.MainActivity') {
-        return $false
-    }
-    $window = Invoke-Native $adb @("-s", $serial, "shell", "dumpsys", "window")
-    $windowText = $window.Output -join "`n"
-    return [bool]($windowText -match '(?m)mCurrentFocus=Window\{.*com\.crafthost\.android')
-}
-
-function Wait-AppResumed([int]$seconds) {
-    $until = (Get-Date).AddSeconds($seconds)
-    while ((Get-Date) -lt $until) {
-        if (Test-AppResumed) {
-            return $true
-        }
-        Start-Sleep -Milliseconds 400
-    }
-    return $false
-}
-
-Write-Host "Starting app..."
-$launchOutput = @()
-if (-not (Test-AppResumed)) {
-    for ($attempt = 0; $attempt -lt 2; $attempt++) {
-        if ($attempt -gt 0) {
-            # A stale task from an earlier boot can block the first launch.
-            Invoke-Native $adb @("-s", $serial, "shell", "am", "force-stop", $packageName) | Out-Null
-            Start-Sleep -Seconds 1
-        }
-        $launch = Invoke-Native $adb @("-s", $serial, "shell", "am", "start", "-n", $activityName)
-        $launchOutput = $launch.Output
-        $launchText = ($launch.Output -join "`n")
-        if ($launch.ExitCode -ne 0 -or $launchText -match '(?i)Error|does not exist') {
-            Fail ("Could not start $packageName." + [Environment]::NewLine + ($launch.Output -join [Environment]::NewLine))
-        }
-        if (Wait-AppResumed 10) {
-            break
-        }
-    }
-}
-if (-not (Test-AppResumed)) {
-    Fail ("Crafthost did not come to the front screen after launch." + [Environment]::NewLine + ($launchOutput -join [Environment]::NewLine))
-}
-
-Write-Host "App started."
-Write-Host "Emulator $serial is ready."
-if ($Headless) {
-    Write-Host "Running headless (-no-window)."
-} elseif ($startedEmulator) {
-    if (Show-EmulatorWindowNoFocus) {
-        Write-Host "The emulator window is ready. It did not take focus; click it to test the app."
-    } else {
-        Write-Host "The emulator is running, but its window could not be shown automatically. Open it from the taskbar."
-    }
-} else {
-    Write-Host "Use the running emulator window to test the app."
-}
+exit 0
