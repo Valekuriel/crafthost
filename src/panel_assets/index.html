@@ -245,7 +245,8 @@
                 <button id="account-totp-begin" class="btn small primary" type="button">Start setup</button>
               </div>
               <div id="account-totp-setup" hidden>
-                <p class="muted small">Add this key to your authenticator app, or use the setup link. Then enter the six-digit code to finish.</p>
+                <p class="muted small">Scan this QR code with your authenticator app, or add the key or setup link below. Then enter the six-digit code to finish.</p>
+                <div id="account-totp-qr" class="totp-qr" role="img" aria-label="QR code for authenticator setup"></div>
                 <p class="muted small">Key: <code id="account-totp-secret"></code></p>
                 <p class="muted small">Setup link: <code id="account-totp-uri"></code></p>
                 <label for="account-totp-code">Six-digit code</label>

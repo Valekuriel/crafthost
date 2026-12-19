@@ -418,6 +418,8 @@ body.modal-open { overflow: hidden; }
 .key-list .muted { font-size: 11px; }
 .key-list .btn { margin-top: 0; }
 .account-form code { overflow-wrap: anywhere; font-size: 11.5px; }
+.totp-qr { width: 208px; max-width: 100%; aspect-ratio: 1; padding: 8px; background: #fff; border: 1px solid var(--line); border-radius: 4px; }
+.totp-qr svg { display: block; width: 100%; height: 100%; }
 
 #app-view[data-mobile-view="accounts"] .layout,
 #app-view[data-mobile-view="audit"] .layout,

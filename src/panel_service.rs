@@ -261,11 +261,13 @@ pub struct ApiKeySummary {
     pub expires_at: Option<i64>,
 }
 
-/// Secret and `otpauth://` URI for a pending two-factor setup. Returned once.
+/// Secret, `otpauth://` URI and inline QR SVG for a pending two-factor setup.
+/// Returned once.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct TotpSetup {
     pub secret: String,
     pub uri: String,
+    pub qr_svg: String,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -1450,6 +1452,7 @@ impl PanelService {
         Self::verify_current_password(&user, current_password)?;
         let secret = crate::totp::generate_secret();
         let uri = crate::totp::otpauth_uri("Crafthost", &user.username, &secret);
+        let qr_svg = crate::qr::svg_for_uri(&uri).map_err(PanelError::Internal)?;
         self.store
             .update(&mut |data| {
                 if !data
@@ -1469,7 +1472,11 @@ impl PanelService {
                 Ok(())
             })
             .map_err(PanelError::Internal)?;
-        Ok(TotpSetup { secret, uri })
+        Ok(TotpSetup {
+            secret,
+            uri,
+            qr_svg,
+        })
     }
 
     /// Confirms the pending secret with a six-digit code and turns 2FA on.

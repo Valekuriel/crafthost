@@ -2730,11 +2730,13 @@
       for (const code of state.totpRecovery) recoveryList.append(el('li', '', code));
       $('account-totp-recovery').hidden = false;
     }
+    $('account-totp-qr').replaceChildren();
     if (account.two_factor) {
       status.textContent = 'Two-factor sign-in is on. Sign-in requires a code from your authenticator app.';
       $('account-totp-enabled').hidden = false;
     } else if (state.totpSetup) {
       status.textContent = 'Two-factor sign-in is off. Finish setup below to turn it on.';
+      $('account-totp-qr').innerHTML = state.totpSetup.qr_svg || '';
       $('account-totp-secret').textContent = state.totpSetup.secret;
       $('account-totp-uri').textContent = state.totpSetup.uri;
       $('account-totp-setup').hidden = false;

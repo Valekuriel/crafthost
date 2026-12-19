@@ -412,7 +412,8 @@ Implementation notes:
   still protects the last enabled owner. Web API keys accept an optional
   expiry, keep showing the raw key only once, store only the SHA-256 hash,
   reject expired or revoked keys immediately and audit create/revoke. TOTP
-  setup returns the secret and `otpauth://` URI, confirms with a code, and
+  setup returns a locally rendered inline SVG QR code for the exact
+  `otpauth://` URI plus the secret and link as text, confirms with a code, and
   stores eight hashed single-use recovery codes; login accepts a valid TOTP
   code or an unused recovery code, which is consumed atomically. No cloud or
   SMS service, extra port or Windows notification is used.

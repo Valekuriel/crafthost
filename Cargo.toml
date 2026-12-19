@@ -35,6 +35,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 semver = "1"
 ureq = { version = "3", features = ["json"] }
 zip = "2"
+qrcode = { version = "0.15.0", default-features = false, features = ["svg", "std"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 rfd = "0.15"
@@ -83,6 +84,7 @@ strip = true
 
 [dev-dependencies]
 egui_kittest = { version = "=0.31.1", features = ["wgpu", "snapshot"] }
+rqrr = "0.11.0"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

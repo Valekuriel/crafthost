@@ -37,7 +37,8 @@ operations or two-factor sign-in change.
   enabled owner cannot disable itself.
 - **Two-factor sign-in:** optional TOTP (SHA-1, six digits, 30 seconds, one
   step of clock skew). Secrets are stored in the panel document and never sent
-  back after setup; setup shows the secret and `otpauth://` URI. Confirming
+  back after setup; setup shows a locally generated inline SVG QR code plus
+  the secret and `otpauth://` URI as text. Confirming
   setup returns eight single-use recovery codes once; only their SHA-256 hashes
   are stored, and a successful recovery-code login consumes that hash. Enabling
   needs the password plus a valid code; turning it off needs the password plus

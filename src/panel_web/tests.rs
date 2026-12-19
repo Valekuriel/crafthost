@@ -2569,10 +2569,11 @@ fn two_factor_sign_in_requires_a_valid_code_after_setup() {
     assert_eq!(begin.status, 200, "{}", begin.body_text());
     let setup = &begin.json_value().unwrap()["setup"];
     let secret = setup["secret"].as_str().unwrap().to_string();
-    assert!(setup["uri"]
-        .as_str()
-        .unwrap()
-        .starts_with("otpauth://totp/"));
+    let uri = setup["uri"].as_str().unwrap().to_string();
+    assert!(uri.starts_with("otpauth://totp/"));
+    let qr_svg = setup["qr_svg"].as_str().unwrap();
+    assert!(qr_svg.starts_with("<svg "));
+    assert_eq!(qr_svg, crate::qr::svg_for_uri(&uri).unwrap());
     let code = crate::totp::code_at(&secret, now).unwrap();
     let enable = fx.web.handle_at(
         &post(
