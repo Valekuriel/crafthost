@@ -68,7 +68,7 @@ mod tests {
             "--bind",
             "Node health polling",
             "agent version and last response",
-            "reconnect uses backoff",
+            "Reconnect uses backoff",
             "offline notice appears once",
             "running (untracked)",
             "without a double start",
