@@ -398,6 +398,8 @@ pub struct ProvisionInput {
     pub folder: String,
     pub players: Option<u32>,
     pub motd: Option<String>,
+    pub accept_eula: Option<bool>,
+    pub start_after: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -411,6 +413,8 @@ pub struct ProvisionView {
     pub port: u16,
     pub memory_mb: u32,
     pub progress: Vec<String>,
+    pub started: bool,
+    pub start_error: Option<String>,
 }
 
 fn status_key(status: Status) -> &'static str {
@@ -2677,6 +2681,13 @@ impl PanelService {
                 wizard::MAX_RAM_MB
             )));
         }
+        let accept_eula = input.accept_eula.unwrap_or(true);
+        let start_after = input.start_after.unwrap_or(false);
+        if start_after && !accept_eula {
+            return Err(PanelError::BadRequest(
+                "Accept the Minecraft EULA to start the server after creation.".to_string(),
+            ));
+        }
         let software = ServerFlavor::from_software(&input.software).ok_or_else(|| {
             PanelError::BadRequest(format!("Unknown server software: {}.", input.software))
         })?;
@@ -2716,7 +2727,7 @@ impl PanelService {
             memory_mb: input.memory_mb,
             players,
             motd,
-            accept_eula: true,
+            accept_eula,
         };
         let mut progress = Vec::new();
         let result = node
@@ -2764,6 +2775,14 @@ impl PanelService {
                 }
             ),
         )?;
+        let mut started = false;
+        let mut start_error = None;
+        if start_after {
+            match self.start_server(user_id, &server_id) {
+                Ok(_) => started = true,
+                Err(error) => start_error = Some(error.message().to_string()),
+            }
+        }
         Ok(ProvisionView {
             id: server_id,
             name,
@@ -2778,6 +2797,8 @@ impl PanelService {
             port: result.port,
             memory_mb: result.memory_mb,
             progress,
+            started,
+            start_error,
         })
     }
 }
@@ -2839,6 +2860,17 @@ pub struct PropertiesView {
     pub allow_flight: bool,
     pub view_distance: u32,
     pub simulation_distance: u32,
+    pub spawn_protection: u32,
+    pub player_idle_timeout: u32,
+    pub enforce_whitelist: bool,
+    pub hardcore: bool,
+    pub allow_nether: bool,
+    pub enable_command_block: bool,
+    pub force_gamemode: bool,
+    pub spawn_monsters: bool,
+    pub generate_structures: bool,
+    pub level_seed: String,
+    pub level_type: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -2856,6 +2888,17 @@ pub struct PropertiesUpdate {
     pub allow_flight: Option<bool>,
     pub view_distance: Option<u32>,
     pub simulation_distance: Option<u32>,
+    pub spawn_protection: Option<u32>,
+    pub player_idle_timeout: Option<u32>,
+    pub enforce_whitelist: Option<bool>,
+    pub hardcore: Option<bool>,
+    pub allow_nether: Option<bool>,
+    pub enable_command_block: Option<bool>,
+    pub force_gamemode: Option<bool>,
+    pub spawn_monsters: Option<bool>,
+    pub generate_structures: Option<bool>,
+    pub level_seed: Option<String>,
+    pub level_type: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -3412,6 +3455,17 @@ impl PanelService {
             allow_flight: properties.get_bool("allow-flight", false),
             view_distance: properties.get_u32("view-distance", 10),
             simulation_distance: properties.get_u32("simulation-distance", 10),
+            spawn_protection: properties.get_u32("spawn-protection", 16),
+            player_idle_timeout: properties.get_u32("player-idle-timeout", 0),
+            enforce_whitelist: properties.get_bool("enforce-whitelist", false),
+            hardcore: properties.get_bool("hardcore", false),
+            allow_nether: properties.get_bool("allow-nether", true),
+            enable_command_block: properties.get_bool("enable-command-block", false),
+            force_gamemode: properties.get_bool("force-gamemode", false),
+            spawn_monsters: properties.get_bool("spawn-monsters", true),
+            generate_structures: properties.get_bool("generate-structures", true),
+            level_seed: properties.get_or("level-seed", ""),
+            level_type: properties.get_or("level-type", "minecraft:normal"),
         }
     }
 
@@ -3488,10 +3542,56 @@ impl PanelService {
             ("pvp", update.pvp),
             ("white-list", update.white_list),
             ("allow-flight", update.allow_flight),
+            ("enforce-whitelist", update.enforce_whitelist),
+            ("hardcore", update.hardcore),
+            ("allow-nether", update.allow_nether),
+            ("enable-command-block", update.enable_command_block),
+            ("force-gamemode", update.force_gamemode),
+            ("spawn-monsters", update.spawn_monsters),
+            ("generate-structures", update.generate_structures),
         ] {
             if let Some(value) = value {
                 properties.set_bool(key, value);
             }
+        }
+        if let Some(protection) = update.spawn_protection {
+            if protection > 64 {
+                return Err(PanelError::BadRequest(
+                    "Spawn protection must be between 0 and 64.".to_string(),
+                ));
+            }
+            properties.set("spawn-protection", protection.to_string());
+        }
+        if let Some(timeout) = update.player_idle_timeout {
+            if timeout > 1440 {
+                return Err(PanelError::BadRequest(
+                    "Idle kick must be between 0 and 1440 minutes.".to_string(),
+                ));
+            }
+            properties.set("player-idle-timeout", timeout.to_string());
+        }
+        if let Some(seed) = update.level_seed {
+            let seed = seed.trim();
+            if seed.len() > 256 || seed.chars().any(char::is_control) {
+                return Err(PanelError::BadRequest(
+                    "The level seed is too long or has a line break.".to_string(),
+                ));
+            }
+            properties.set("level-seed", seed.to_string());
+        }
+        if let Some(level_type) = update.level_type {
+            let level_type = level_type.trim();
+            if level_type.is_empty()
+                || level_type.len() > 64
+                || !level_type
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ':' | '_' | '-' | '.'))
+            {
+                return Err(PanelError::BadRequest(
+                    "Choose a level type such as minecraft:normal, flat or amplified.".to_string(),
+                ));
+            }
+            properties.set("level-type", level_type.to_string());
         }
         if let Some(distance) = update.view_distance {
             if !(3..=32).contains(&distance) {

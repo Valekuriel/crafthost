@@ -339,12 +339,22 @@
           version: $('create-version').value,
           port: Number($('create-port').value),
           memory_mb: Number($('create-memory').value),
+          players: Number($('create-players').value) || 20,
+          motd: $('create-motd').value,
+          accept_eula: $('create-eula').checked,
+          start_after: $('create-start').checked,
           folder: $('create-folder').value,
         },
       });
       const steps = (result.progress || []).join(' · ');
-      progress.textContent = steps || 'Server created.';
-      showNotice(`Created ${result.name} on its node.`);
+      progress.textContent = result.started
+        ? `${steps || 'Server created.'} · Server started.`
+        : (steps || 'Server created.');
+      if (result.start_error) {
+        showNotice(`Created ${result.name}, but it did not start: ${result.start_error}`, true);
+      } else {
+        showNotice(`Created ${result.name} on its node.`);
+      }
       $('create-name').value = '';
       $('create-folder').value = '';
       await loadServers();
@@ -1667,6 +1677,17 @@
     $('prop-pvp').checked = !!data.pvp;
     $('prop-white-list').checked = !!data.white_list;
     $('prop-allow-flight').checked = !!data.allow_flight;
+    $('prop-spawn-protection').value = data.spawn_protection;
+    $('prop-idle-timeout').value = data.player_idle_timeout;
+    $('prop-enforce-whitelist').checked = !!data.enforce_whitelist;
+    $('prop-hardcore').checked = !!data.hardcore;
+    $('prop-allow-nether').checked = !!data.allow_nether;
+    $('prop-command-blocks').checked = !!data.enable_command_block;
+    $('prop-force-gamemode').checked = !!data.force_gamemode;
+    $('prop-spawn-monsters').checked = !!data.spawn_monsters;
+    $('prop-generate-structures').checked = !!data.generate_structures;
+    $('prop-level-seed').value = data.level_seed || '';
+    $('prop-level-type').value = data.level_type || 'minecraft:normal';
     const server = currentServer();
     const disabled = !(server && server.can_control);
     for (const field of $('properties-form').querySelectorAll('input, select, button')) field.disabled = disabled;
@@ -1705,6 +1726,17 @@
           pvp: $('prop-pvp').checked,
           white_list: $('prop-white-list').checked,
           allow_flight: $('prop-allow-flight').checked,
+          spawn_protection: Number($('prop-spawn-protection').value),
+          player_idle_timeout: Number($('prop-idle-timeout').value),
+          enforce_whitelist: $('prop-enforce-whitelist').checked,
+          hardcore: $('prop-hardcore').checked,
+          allow_nether: $('prop-allow-nether').checked,
+          enable_command_block: $('prop-command-blocks').checked,
+          force_gamemode: $('prop-force-gamemode').checked,
+          spawn_monsters: $('prop-spawn-monsters').checked,
+          generate_structures: $('prop-generate-structures').checked,
+          level_seed: $('prop-level-seed').value,
+          level_type: $('prop-level-type').value,
         },
       });
       fillProperties(state.properties);

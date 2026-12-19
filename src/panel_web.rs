@@ -761,6 +761,8 @@ impl PanelWeb {
                             folder: body.folder,
                             players: body.players,
                             motd: body.motd,
+                            accept_eula: body.accept_eula,
+                            start_after: body.start_after,
                         },
                     )?;
                     Ok(HttpResponse::json(200, &view))
@@ -1744,6 +1746,10 @@ struct ProvisionBody {
     players: Option<u32>,
     #[serde(default)]
     motd: Option<String>,
+    #[serde(default)]
+    accept_eula: Option<bool>,
+    #[serde(default)]
+    start_after: Option<bool>,
 }
 
 fn parse_json_body<T: DeserializeOwned>(request: &HttpRequest) -> Result<T, PanelError> {

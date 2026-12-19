@@ -169,6 +169,10 @@ impl Node for FakeNode {
                 text,
             } => files::write_text_checked(&root, &relative, &original, &text)
                 .map(|_| NodeReply::Unit),
+            NodeRequest::WriteProperties { dir, properties } => properties
+                .save(&dir)
+                .map(|_| NodeReply::Unit)
+                .map_err(|error| format!("{error:#}")),
             NodeRequest::ListBackups { server_dir } => {
                 Ok(NodeReply::Backups(crate::backup::list(&server_dir)))
             }
@@ -3203,6 +3207,148 @@ fn modrinth_search_versions_and_install_work_for_a_local_server() {
         .any(|kind| kind == "plugins"));
     assert!(audit_actions(&fx.web).contains(&audit::action::CONTENT_INSTALL.to_string()));
     stub.finish();
+}
+
+#[test]
+fn full_properties_and_server_creation_options_are_saved() {
+    let fx = fixture("full-properties");
+    let owner = login_at(&fx.web, "owner", 5_000);
+    let updated = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/properties",
+            &owner,
+            json!({
+                "spawn_protection": 8,
+                "player_idle_timeout": 15,
+                "enforce_whitelist": true,
+                "hardcore": true,
+                "allow_nether": false,
+                "enable_command_block": true,
+                "force_gamemode": true,
+                "spawn_monsters": false,
+                "generate_structures": false,
+                "level_seed": "12345",
+                "level_type": "minecraft:flat"
+            }),
+        ),
+        5_001,
+    );
+    assert_eq!(updated.status, 200, "{}", updated.body_text());
+    let body = updated.json_value().unwrap();
+    assert_eq!(body["spawn_protection"], 8);
+    assert_eq!(body["player_idle_timeout"], 15);
+    assert_eq!(body["enforce_whitelist"], true);
+    assert_eq!(body["hardcore"], true);
+    assert_eq!(body["allow_nether"], false);
+    assert_eq!(body["enable_command_block"], true);
+    assert_eq!(body["force_gamemode"], true);
+    assert_eq!(body["spawn_monsters"], false);
+    assert_eq!(body["generate_structures"], false);
+    assert_eq!(body["level_seed"], "12345");
+    assert_eq!(body["level_type"], "minecraft:flat");
+    let file = fs::read_to_string(fx.server_dir.join("server.properties")).unwrap();
+    for line in [
+        "spawn-protection=8",
+        "player-idle-timeout=15",
+        "enforce-whitelist=true",
+        "hardcore=true",
+        "allow-nether=false",
+        "enable-command-block=true",
+        "force-gamemode=true",
+        "spawn-monsters=false",
+        "generate-structures=false",
+        "level-seed=12345",
+        "level-type=minecraft:flat",
+    ] {
+        assert!(file.contains(line), "missing {line} in {file}");
+    }
+    for (label, payload) in [
+        ("spawn protection", json!({ "spawn_protection": 65 })),
+        ("idle kick", json!({ "player_idle_timeout": 1441 })),
+        ("level type", json!({ "level_type": "bad type" })),
+        ("level seed", json!({ "level_seed": "line\nbreak" })),
+    ] {
+        let response = fx
+            .web
+            .handle_at(&post("/api/servers/s1/properties", &owner, payload), 5_002);
+        assert_eq!(response.status, 400, "{label}: {}", response.body_text());
+    }
+
+    let folder = fx.root.path().join("option-server");
+    let created = fx.web.handle_at(
+        &post(
+            "/api/servers",
+            &owner,
+            json!({
+                "node_id": "",
+                "name": "Option Server",
+                "software": "Purpur",
+                "version": "1.21.4",
+                "port": 25582,
+                "memory_mb": 2048,
+                "folder": folder.to_string_lossy(),
+                "players": 12,
+                "motd": "Custom MOTD",
+                "accept_eula": true,
+                "start_after": true
+            }),
+        ),
+        5_003,
+    );
+    assert_eq!(created.status, 200, "{}", created.body_text());
+    let created_body = created.json_value().unwrap();
+    assert_eq!(created_body["started"], true);
+    assert!(created_body["start_error"].is_null());
+    let requests = fx.node.provisioned_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].players, 12);
+    assert_eq!(requests[0].motd, "Custom MOTD");
+    assert!(requests[0].accept_eula);
+    assert_eq!(fx.node.start_count(), 1);
+
+    let eula_needed = fx.web.handle_at(
+        &post(
+            "/api/servers",
+            &owner,
+            json!({
+                "node_id": "",
+                "name": "No EULA Server",
+                "software": "Paper",
+                "version": "1.21.4",
+                "port": 25583,
+                "memory_mb": 2048,
+                "folder": fx.root.path().join("no-eula-server").to_string_lossy(),
+                "accept_eula": false,
+                "start_after": true
+            }),
+        ),
+        5_004,
+    );
+    assert_eq!(eula_needed.status, 400);
+    assert!(eula_needed.body_text().contains("EULA"));
+    assert_eq!(fx.node.provisioned_requests().len(), 1);
+    let no_eula = fx.web.handle_at(
+        &post(
+            "/api/servers",
+            &owner,
+            json!({
+                "node_id": "",
+                "name": "No EULA Server",
+                "software": "Paper",
+                "version": "1.21.4",
+                "port": 25583,
+                "memory_mb": 2048,
+                "folder": fx.root.path().join("no-eula-server").to_string_lossy(),
+                "accept_eula": false,
+                "start_after": false
+            }),
+        ),
+        5_005,
+    );
+    assert_eq!(no_eula.status, 200, "{}", no_eula.body_text());
+    assert_eq!(no_eula.json_value().unwrap()["started"], false);
+    assert!(!fx.node.provisioned_requests()[1].accept_eula);
+    assert_eq!(fx.node.start_count(), 1);
 }
 
 fn helper_own_role(web: &PanelWeb, session: &Session) -> String {

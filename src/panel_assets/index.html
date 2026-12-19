@@ -117,8 +117,20 @@
                 <input id="create-memory" type="number" min="1024" max="262144" value="2048" required>
               </div>
             </div>
+            <div class="create-row">
+              <div>
+                <label for="create-players">Max players</label>
+                <input id="create-players" type="number" min="1" max="200" value="20">
+              </div>
+              <div>
+                <label for="create-motd">MOTD</label>
+                <input id="create-motd" type="text" maxlength="2000" placeholder="Optional">
+              </div>
+            </div>
             <label for="create-folder">Folder on the node</label>
             <input id="create-folder" type="text" placeholder="/srv/minecraft or C:\\servers\\minecraft" required>
+            <label class="check-field"><input id="create-eula" type="checkbox" checked> Accept the Minecraft EULA</label>
+            <label class="check-field"><input id="create-start" type="checkbox"> Start the server after creation</label>
             <button id="create-submit" class="btn small primary" type="submit">Create server</button>
             <p id="create-progress" class="muted small" hidden></p>
           </form>
@@ -503,10 +515,21 @@
               <div class="form-field"><label for="prop-gamemode">Game mode</label><select id="prop-gamemode"><option value="survival">Survival</option><option value="creative">Creative</option><option value="adventure">Adventure</option><option value="spectator">Spectator</option></select></div>
               <div class="form-field"><label for="prop-view-distance">View distance</label><input id="prop-view-distance" type="number" min="3" max="32" required></div>
               <div class="form-field"><label for="prop-simulation-distance">Simulation distance</label><input id="prop-simulation-distance" type="number" min="3" max="32" required></div>
+              <div class="form-field"><label for="prop-spawn-protection">Spawn protection</label><input id="prop-spawn-protection" type="number" min="0" max="64" required></div>
+              <div class="form-field"><label for="prop-idle-timeout">Idle kick (minutes)</label><input id="prop-idle-timeout" type="number" min="0" max="1440" required></div>
+              <div class="form-field"><label for="prop-level-seed">Level seed</label><input id="prop-level-seed" type="text" maxlength="256" placeholder="Empty for a random seed"></div>
+              <div class="form-field"><label for="prop-level-type">Level type</label><input id="prop-level-type" type="text" maxlength="64" placeholder="minecraft:normal"></div>
               <label class="check-field"><input id="prop-online-mode" type="checkbox"> Online mode</label>
               <label class="check-field"><input id="prop-pvp" type="checkbox"> PvP</label>
               <label class="check-field"><input id="prop-white-list" type="checkbox"> Whitelist</label>
+              <label class="check-field"><input id="prop-enforce-whitelist" type="checkbox"> Enforce whitelist</label>
               <label class="check-field"><input id="prop-allow-flight" type="checkbox"> Allow flight</label>
+              <label class="check-field"><input id="prop-hardcore" type="checkbox"> Hardcore</label>
+              <label class="check-field"><input id="prop-allow-nether" type="checkbox"> Allow Nether</label>
+              <label class="check-field"><input id="prop-command-blocks" type="checkbox"> Command blocks</label>
+              <label class="check-field"><input id="prop-force-gamemode" type="checkbox"> Force game mode</label>
+              <label class="check-field"><input id="prop-spawn-monsters" type="checkbox"> Spawn monsters</label>
+              <label class="check-field"><input id="prop-generate-structures" type="checkbox"> Generate structures</label>
               <div class="form-actions"><button id="properties-save" class="btn small primary" type="submit">Save settings</button></div>
             </form>
             <div id="sharing-section" class="panel-section" hidden>
