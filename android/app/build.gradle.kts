@@ -16,8 +16,9 @@ val versionParts = cargoVersion.split(".").map {
     it.toIntOrNull() ?: error("Invalid version in ../Cargo.toml: $cargoVersion")
 }
 require(versionParts.size == 3) { "Expected major.minor.patch in ../Cargo.toml: $cargoVersion" }
-// Keep the existing Android versionCode scheme: major * 10000 + minor * 100 + patch.
-val androidVersionCode = versionParts[0] * 10000 + versionParts[1] * 100 + versionParts[2]
+// Android versionCode scheme: minor * 100 + major * 10 + patch, so 0.4.3
+// becomes 403 (4 * 100 + 0 * 10 + 3). It follows 0.4.2 (402) without a jump.
+val androidVersionCode = versionParts[1] * 100 + versionParts[0] * 10 + versionParts[2]
 
 android {
     namespace = "com.crafthost.android"

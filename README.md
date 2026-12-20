@@ -167,16 +167,16 @@ It does not publish a release. Each package installs the same single binary at
 `/usr/bin/crafthost`, a desktop entry and a 256 px icon. The AppImage also adds
 its menu entry and icon to `$XDG_DATA_HOME` on first run.
 
-What's new in 0.4.2
+What's new in 0.4.3
 -------------------
 
-- Windows: the Defender exclusion fix works again.
-- Remote nodes: HTTPS node agent with enrollment and pairing, remote Modrinth install, remote server delete with files, and `--bind` for reachable addresses. The node list shows status, agent version and last response; reconnect uses backoff, and a restart keeps running servers as running (untracked) without a double start.
-- Web panel security: CSRF protection, a new session id after login, brute-force limits, path traversal and symlink checks, request and upload size limits, certificate pinning and private secret files.
-- Audit log: filters by user, action and time range plus CSV and JSON export in the desktop app and web panel. The newest 500 entries load, and `audit.jsonl` keeps the full log.
-- Admin controls: password reset with forced change, deactivate and reactivate accounts, API keys with expiry and revoke, and optional two-factor login with a QR code and recovery codes.
-- Linux: systemd unit templates for the panel and node, reverse proxy examples, and upgrade and rollback docs.
-- Performance: server cards, audit rows and the Installed list lay out only what is visible or changed. The Installed list reads its folders once and refreshes after actions or a refresh click, and Settings and Nodes read cached disk and node values prepared in the frame tick.
+- Secrets are masked in logs, audit entries and exports, CLI errors, desktop dialogs and toasts, the web panel, node messages and startup errors on stderr. Home folder names are masked too.
+- `crafthost.log` rotates at 512 KiB and keeps one previous file as `crafthost.log.1`.
+- CI verifies the systemd unit templates in a dedicated `systemd-units` job with `packaging/systemd/verify-units.sh`, and `docs/linux-operations.md` explains how to run the same check locally.
+- The Modrinth browser marks client-only modpacks and shaders clearly: they are not installed on the server, and every player must install them in their own client. Modpacks with a server part are recognized separately, and client-only items show no install button.
+- Desktop dialogs support Escape to close, Enter to confirm and return focus to the previous control. Web panel rows show a visible focus outline.
+- CLI: `--help` works after commands, and busy ports and missing arguments give clearer error messages.
+- Hardened parsing and error paths: bounds-checked reads in archive, HTTP, URL and status parsing, no panic on long Unicode mod file names, and risky production index accesses now return errors.
 
 Java runtime
 ------------

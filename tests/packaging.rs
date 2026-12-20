@@ -36,7 +36,7 @@ fn android_and_panel_version_metadata_use_the_cargo_version() {
         gradle.contains("versionCode = androidVersionCode"),
         "{gradle}"
     );
-    assert!(gradle.contains("versionParts[0] * 10000 + versionParts[1] * 100 + versionParts[2]"));
+    assert!(gradle.contains("versionParts[1] * 100 + versionParts[0] * 10 + versionParts[2]"));
 
     // The panel binary prints the shared Rust constant too.
     let panel = project("src/bin/crafthost-panel.rs");
