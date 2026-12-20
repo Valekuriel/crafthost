@@ -25065,6 +25065,118 @@ fn defender_hub_entry_opens_confirmation_without_changing_anything() {
 }
 
 #[test]
+fn themed_buttons_show_hover_and_focus_feedback_inside_their_whole_rect() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let id = "button-states";
+    let dir = server_dir(id);
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config(id, "Button States", &dir)],
+    );
+    app.show_server_list = true;
+    let mut view = harness(app);
+    view.run_steps(2);
+    let rect = bounds(&view, "Server Assistant");
+    let (x0, y0, x1, y1) = rect;
+    let center = egui::pos2((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+
+    // Rest: pointer away from the button.
+    view.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(2.0, 2.0)));
+    view.run_steps(2);
+    let rest = render(&mut view);
+
+    // Hover: the state layer covers the entire button rectangle, including
+    // points a few pixels inside every edge.
+    view.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(center));
+    view.run_steps(2);
+    let hovered = render(&mut view);
+    let changed = differing_pixels_in_rect(&rest, &hovered, rect);
+    assert!(
+        changed > 200,
+        "hover must visibly change the button: only {changed} pixels changed"
+    );
+    for (name, x, y) in [
+        ("left", x0 + 3.0, center.y),
+        ("right", x1 - 3.0, center.y),
+        ("top", center.x, y0 + 3.0),
+        ("bottom", center.x, y1 - 3.0),
+    ] {
+        let px = x.round() as u32;
+        let py = y.round() as u32;
+        assert_ne!(
+            rest.get_pixel(px, py),
+            hovered.get_pixel(px, py),
+            "hover feedback must reach the {name} edge of the button, not stop at a dead margin"
+        );
+    }
+
+    // Focus: keyboard focus draws an accent ring over the same rectangle.
+    view.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(2.0, 2.0)));
+    view.get_by_label("Server Assistant").focus();
+    view.run_steps(2);
+    let focused = render(&mut view);
+    assert!(
+        differing_pixels_in_rect(&rest, &focused, rect) > 100,
+        "focus must visibly change the button"
+    );
+    assert!(
+        colour_count_in_rect(&focused, theme::accent(), rect) >= 50,
+        "a focused button must show its accent focus ring"
+    );
+    view.press_key(egui::Key::Enter);
+    view.run_steps(2);
+    assert!(
+        view.state().wizard.open,
+        "a focused button must activate from the keyboard"
+    );
+
+    // A click two pixels inside the bottom-right corner must still activate the
+    // button: the whole visible rectangle is one target.
+    let mut app = make_app(
+        &egui::Context::default(),
+        vec![server_config(id, "Button States", &dir)],
+    );
+    app.show_server_list = true;
+    let mut edge = harness(app);
+    edge.run_steps(2);
+    let rect = bounds(&edge, "Server Assistant");
+    let corner = egui::pos2(rect.2 - 2.0, rect.3 - 2.0);
+    pointer_click(&mut edge, corner, egui::PointerButton::Primary);
+    edge.run_steps(2);
+    assert!(
+        edge.state().wizard.open,
+        "the bottom-right edge of the button must be clickable"
+    );
+}
+
+fn differing_pixels_in_rect(
+    before: &image::RgbaImage,
+    after: &image::RgbaImage,
+    rect: Bounds,
+) -> usize {
+    let x0 = rect.0.floor().max(0.0) as u32;
+    let y0 = rect.1.floor().max(0.0) as u32;
+    let x1 = rect.2.ceil().min(before.width() as f32) as u32;
+    let y1 = rect.3.ceil().min(before.height() as f32) as u32;
+    let mut count = 0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if before.get_pixel(x, y) != after.get_pixel(x, y) {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+#[test]
 fn heartbeat_reports_only_servers_in_the_running_state() {
     let _guard = serial();
     let _scratch = scratch();

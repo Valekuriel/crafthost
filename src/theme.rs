@@ -578,26 +578,46 @@ pub fn chip_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     response
 }
 
-/// Explicit fill/stroke values bypass egui's hover and active widget colours.
-/// Paint a translucent state layer over the finished button instead, so the
-/// whole visible rectangle gives the same hover and pressed feedback.
+/// Explicit fill/stroke values bypass egui's hover, focus and active widget
+/// colours. Paint a translucent state layer over the finished button instead,
+/// so the whole visible rectangle gives the same hover, focus and pressed
+/// feedback.
 fn button_feedback(ui: &egui::Ui, response: &egui::Response) {
-    let (color, alpha, width): (Color32, u8, f32) = if response.is_pointer_button_down_on() {
-        (accent(), 70, 2.0)
-    } else if response.hovered() {
-        (text_strong(), 18, 1.0)
+    let pressed = response.is_pointer_button_down_on();
+    let hovered = response.hovered();
+    let focused = response.has_focus();
+    let (color, alpha) = if pressed {
+        (accent(), 70)
+    } else if hovered {
+        (text_strong(), 18)
+    } else if focused {
+        (accent(), 28)
     } else {
-        return;
+        (Color32::TRANSPARENT, 0)
     };
-    let overlay = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
+    let (stroke_color, width) = if pressed || focused {
+        (accent(), 2.0_f32)
+    } else if hovered {
+        (accent(), 1.0)
+    } else {
+        (Color32::TRANSPARENT, 0.0_f32)
+    };
+    if alpha == 0 && width == 0.0 {
+        return;
+    }
     let painter = ui.painter();
-    painter.rect_filled(response.rect, egui::CornerRadius::ZERO, overlay);
-    painter.rect_stroke(
-        response.rect,
-        egui::CornerRadius::ZERO,
-        Stroke::new(width, accent()),
-        egui::StrokeKind::Inside,
-    );
+    if alpha > 0 {
+        let overlay = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
+        painter.rect_filled(response.rect, egui::CornerRadius::ZERO, overlay);
+    }
+    if width > 0.0 {
+        painter.rect_stroke(
+            response.rect,
+            egui::CornerRadius::ZERO,
+            Stroke::new(width, stroke_color),
+            egui::StrokeKind::Inside,
+        );
+    }
 }
 
 /// Slider rail and handle in the active accent. The generic egui style uses
