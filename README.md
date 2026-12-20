@@ -255,8 +255,7 @@ Vanilla/Paper server gets the same version minimum before its jar is read.
 In-app updates
 --------------
 
-The app version comes from `Cargo.toml`; there is no hard-coded
-"newest version" in the UI. One check runs after startup, and **Crafthost
+The app version comes from `Cargo.toml`; the CLI, web panel, About window and Android build read the same version, and the Android Gradle build derives `versionCode` from it. There is no hard-coded "newest version" in the UI. One check runs after startup, and **Crafthost
 settings → Updates → Check for updates** always performs a manual check. The **Crafthost settings** button in the top bar opens it, with or without a
 server selected. The same card is used on Windows, AppImage, .deb and .rpm
 installs. It shows the new version, download progress and a plain error message.

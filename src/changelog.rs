@@ -12,7 +12,7 @@ pub struct ReleaseNote {
 /// What changed in each release that ships these notes. One constant owns the
 /// short list; the notes panel, the About link and tests read it from here.
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
-    version: env!("CARGO_PKG_VERSION"),
+    version: crate::version::VERSION,
     items: &[
         "This is a normal update, not a mandatory one.",
         "Windows: the Defender exclusion fix works again.",

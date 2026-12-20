@@ -15,6 +15,36 @@ fn project(path: &str) -> String {
 }
 
 #[test]
+fn android_and_panel_version_metadata_use_the_cargo_version() {
+    let version = env!("CARGO_PKG_VERSION");
+    let cargo = project("Cargo.toml");
+    assert!(
+        cargo.contains(&format!("version = \"{version}\"")),
+        "Cargo.toml must declare the running version once"
+    );
+
+    // The Android crate inherits the workspace version instead of keeping a
+    // second copy.
+    let native = project("android/native/Cargo.toml");
+    assert!(native.contains("version.workspace = true"), "{native}");
+
+    // Gradle reads the same root Cargo.toml and derives the versionCode.
+    let gradle = project("android/app/build.gradle.kts");
+    assert!(gradle.contains("File(rootProject.projectDir, \"../Cargo.toml\")"));
+    assert!(gradle.contains("versionName = cargoVersion"), "{gradle}");
+    assert!(
+        gradle.contains("versionCode = androidVersionCode"),
+        "{gradle}"
+    );
+    assert!(gradle.contains("versionParts[0] * 10000 + versionParts[1] * 100 + versionParts[2]"));
+
+    // The panel binary prints the shared Rust constant too.
+    let panel = project("src/bin/crafthost-panel.rs");
+    assert!(panel.contains("crafthost::version::VERSION"), "{panel}");
+    assert!(!panel.contains("CARGO_PKG_VERSION"), "{panel}");
+}
+
+#[test]
 fn every_icon_size_has_a_square_png() {
     for size in ICON_SIZES {
         let path =

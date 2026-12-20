@@ -249,7 +249,7 @@ impl Provisioned {
         args.push("-Dminecraft.launcher.brand=Crafthost".to_string());
         args.push(format!(
             "-Dminecraft.launcher.version={}",
-            env!("CARGO_PKG_VERSION")
+            crate::version::VERSION
         ));
         args.push("-cp".to_string());
         args.push(join_classpath(&self.classpath_files(dir))?);

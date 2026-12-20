@@ -37,7 +37,7 @@ fn main() {
                 return;
             }
             "--version" | "-V" => {
-                println!("Crafthost panel {}", env!("CARGO_PKG_VERSION"));
+                println!("Crafthost panel {}", crafthost::version::VERSION);
                 return;
             }
             "--port" => {
@@ -73,7 +73,7 @@ fn main() {
         Ok(server) => {
             println!(
                 "Crafthost panel {} is listening on {} (loopback only).",
-                env!("CARGO_PKG_VERSION"),
+                crafthost::version::VERSION,
                 server.url()
             );
             println!("Press Ctrl+C to stop.");
