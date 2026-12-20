@@ -50,6 +50,10 @@ done
 
 panel_missing='(^|.*/)crafthost-panel\.service: Command /usr/local/bin/crafthost-panel is not executable: No such file or directory$'
 node_missing='(^|.*/)crafthost-node\.service: Command /usr/local/bin/crafthost is not executable: No such file or directory$'
+# Dependencies such as network-online.target pull in units shipped by the host
+# OS. Their diagnostics are outside this repository and must not hide problems
+# in our own templates.
+host_unit='^(/usr/lib/systemd/system/|/lib/systemd/system/)[^:]+\.(service|socket|target|slice|timer|mount|path|scope|device|swap|automount):'
 
 set +e
 output=$(systemd-analyze verify "${units[@]}" 2>&1)
@@ -57,11 +61,20 @@ status=$?
 set -e
 
 unexpected=""
+filtered_lines=""
+host_lines=""
 filtered=0
+ignored_host=0
 while IFS= read -r line; do
   [ -z "$line" ] && continue
   if [[ "$line" =~ $panel_missing ]] || [[ "$line" =~ $node_missing ]]; then
     filtered=$((filtered + 1))
+    filtered_lines+="${line}"$'\n'
+    continue
+  fi
+  if [[ "$line" =~ $host_unit ]]; then
+    ignored_host=$((ignored_host + 1))
+    host_lines+="${line}"$'\n'
     continue
   fi
   unexpected+="${line}"$'\n'
@@ -72,6 +85,9 @@ if [ -n "$unexpected" ]; then
   printf '%s' "$unexpected" >&2
   if [ "$filtered" -gt 0 ]; then
     echo "Filtered $filtered expected missing-binary warning(s)." >&2
+  fi
+  if [ "$ignored_host" -gt 0 ]; then
+    echo "Ignored $ignored_host diagnostic(s) from host system units." >&2
   fi
   exit 1
 fi
@@ -84,6 +100,10 @@ fi
 
 if [ "$filtered" -gt 0 ]; then
   echo "Filtered $filtered expected missing-binary warning(s):"
-  printf '%s\n' "$output"
+  printf '%s' "$filtered_lines"
+fi
+if [ "$ignored_host" -gt 0 ]; then
+  echo "Ignored $ignored_host diagnostic(s) from host system units:"
+  printf '%s' "$host_lines"
 fi
 echo "systemd unit templates verified."

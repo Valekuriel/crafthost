@@ -95,9 +95,11 @@ machine.
 
 The script accepts only the two expected `Command /usr/local/bin/... is not
 executable: No such file or directory` lines when the binaries are not
-installed at the template paths. Any other output fails the check, including
-unknown directives, wrong section names, missing dependencies and invalid
-values.
+installed at the template paths. It also ignores diagnostics for units that the
+host OS installs under `/usr/lib/systemd/system/` or `/lib/systemd/system/`,
+because dependencies can pull those units into the check. Any other output for
+the Crafthost templates fails the check, including unknown directives, wrong
+section names, missing dependencies and invalid values.
 
 The `systemd-units` job in `.github/workflows/linux.yml` runs the same script on
 `ubuntu-latest`. It creates the `crafthost` group and user on the disposable
