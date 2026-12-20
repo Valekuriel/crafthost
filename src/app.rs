@@ -4433,7 +4433,7 @@ impl App {
     }
 
     pub fn toast(&mut self, text: impl Into<String>, error: bool) {
-        let text = text.into();
+        let text = crate::redact::text(&text.into());
         if error {
             // Keep the full text; the top-bar toast is shortened to a single
             // line, which used to cut off the actionable part of the message.

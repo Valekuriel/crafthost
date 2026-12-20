@@ -43,6 +43,7 @@ pub mod presets;
 pub mod pro;
 pub mod process_state;
 pub mod qr;
+pub mod redact;
 pub mod resources;
 // Desktop uses the native rfd picker. Android has no rfd backend, so the
 // shared UI starts the Android Storage Access Framework instead and polls the

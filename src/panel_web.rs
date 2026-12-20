@@ -151,7 +151,7 @@ impl HttpResponse {
     }
 
     pub fn error(status: u16, message: impl Into<String>) -> Self {
-        let message: String = message.into();
+        let message = crate::redact::text(&message.into());
         Self::json(status, &json!({ "error": message }))
     }
 

@@ -142,16 +142,19 @@ pub struct Failure {
 
 impl Failure {
     pub fn new(message: impl Into<String>) -> Self {
+        let message: String = message.into();
         Self {
-            message: message.into(),
+            message: crate::redact::text(&message),
             hint: None,
         }
     }
 
     pub fn hint(message: impl Into<String>, hint: impl Into<String>) -> Self {
+        let message: String = message.into();
+        let hint: String = hint.into();
         Self {
-            message: message.into(),
-            hint: Some(hint.into()),
+            message: crate::redact::text(&message),
+            hint: Some(crate::redact::text(&hint)),
         }
     }
 }

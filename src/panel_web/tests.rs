@@ -3817,3 +3817,27 @@ fn audit_api_filters_by_user_action_and_range_and_exports_the_same_subset() {
         403
     );
 }
+
+#[test]
+fn web_error_responses_never_return_tokens_passwords_or_home_user_names() {
+    let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let response = HttpResponse::error(
+        400,
+        format!(
+            "C:\\Users\\Joris\\AppData\\Crafthost\\config.json token={token} password=hunter2 Cookie: crafthost_panel_session=rawcookie Authorization: Bearer bearer-secret api_key=ck_abcdef1234567890"
+        ),
+    );
+    let body = response.body_text();
+    for secret in [
+        token,
+        "hunter2",
+        "rawcookie",
+        "bearer-secret",
+        "ck_abcdef1234567890",
+        "Joris",
+    ] {
+        assert!(!body.contains(secret), "{secret:?} leaked in {body:?}");
+    }
+    assert!(body.contains("[redacted]"), "{body:?}");
+    assert!(body.contains("[home]"), "{body:?}");
+}

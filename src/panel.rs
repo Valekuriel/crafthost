@@ -331,6 +331,9 @@ fn load_text(dir: &Path, path: &Path, text: &str) -> Result<PanelData, String> {
         }
         // Future document upgrades belong here, keyed by schema_version.
         data.schema_version = SCHEMA_VERSION;
+        for entry in &mut data.audit {
+            entry.sanitize();
+        }
         return Ok(data);
     }
     migrate_legacy(dir, Some(text.to_string()))
@@ -475,6 +478,9 @@ pub fn save_to(dir: &Path, data: &PanelData) -> Result<(), String> {
     let tmp = PanelData::temp_path_in(dir);
     let mut document = data.clone();
     document.schema_version = SCHEMA_VERSION;
+    for entry in &mut document.audit {
+        entry.sanitize();
+    }
     let text = serde_json::to_string_pretty(&document)
         .map_err(|error| format!("could not serialize panel data: {error}"))?;
     let write = || -> Result<(), String> {
@@ -637,7 +643,8 @@ pub fn save_web_sessions_to(dir: &Path, sessions: &[WebSession]) -> Result<(), S
 }
 
 pub fn append_audit_in(dir: &Path, entry: &AuditEntry) -> Result<(), String> {
-    let entry = entry.clone();
+    let mut entry = entry.clone();
+    entry.sanitize();
     update(dir, |data| {
         data.audit.push(entry);
         Ok(())

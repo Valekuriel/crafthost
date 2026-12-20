@@ -206,14 +206,22 @@ impl AuditEntry {
         target: impl Into<String>,
         detail: impl Into<String>,
     ) -> Self {
-        Self {
+        let mut entry = Self {
             at: unix_now(),
             actor: actor.into(),
             actor_id: actor_id.into(),
             action: action.into(),
             target: target.into(),
             detail: detail.into(),
-        }
+        };
+        entry.sanitize();
+        entry
+    }
+
+    /// Removes secrets and home folder user names from free-text fields.
+    pub fn sanitize(&mut self) {
+        self.target = crate::redact::text(&self.target);
+        self.detail = crate::redact::text(&self.detail);
     }
 
     /// Local date and time for the table, or the raw value if it is invalid.
@@ -256,7 +264,9 @@ pub fn write_log_in(dir: &Path, entries: &[AuditEntry]) -> Result<(), String> {
     let tmp = dir.join(format!("{FILE_NAME}.tmp"));
     let mut text = String::new();
     for entry in entries {
-        let line = serde_json::to_string(entry)
+        let mut entry = entry.clone();
+        entry.sanitize();
+        let line = serde_json::to_string(&entry)
             .map_err(|error| format!("could not encode the audit log: {error}"))?;
         text.push_str(&line);
         text.push('\n');
@@ -309,7 +319,10 @@ pub fn recent_in(dir: &Path, limit: usize) -> Vec<AuditEntry> {
 /// quoted when needed, so commas and newlines in a detail stay in one cell.
 pub fn export_csv(entries: &[AuditEntry]) -> String {
     let mut out = String::from("time_utc,actor,actor_id,action,target,detail\n");
-    for entry in entries {
+    for source in entries {
+        let mut entry = source.clone();
+        entry.sanitize();
+        let entry = &entry;
         let time = chrono::DateTime::from_timestamp(entry.at, 0)
             .map(|utc| utc.format("%Y-%m-%dT%H:%M:%SZ").to_string())
             .unwrap_or_else(|| entry.at.to_string());
@@ -339,17 +352,28 @@ pub fn export_csv(entries: &[AuditEntry]) -> String {
 }
 
 /// JSON export for the audit page.
+fn sanitized_entries(entries: &[AuditEntry]) -> Vec<AuditEntry> {
+    entries
+        .iter()
+        .cloned()
+        .map(|mut entry| {
+            entry.sanitize();
+            entry
+        })
+        .collect()
+}
+
 pub fn export_json(entries: &[AuditEntry]) -> Result<String, String> {
-    serde_json::to_string_pretty(entries)
+    serde_json::to_string_pretty(&sanitized_entries(entries))
         .map_err(|error| format!("could not encode the audit log: {error}"))
 }
 
 /// JSON Lines export: one complete entry per line.
 pub fn export_jsonl(entries: &[AuditEntry]) -> Result<String, String> {
     let mut out = String::new();
-    for entry in entries {
+    for entry in sanitized_entries(entries) {
         out.push_str(
-            &serde_json::to_string(entry)
+            &serde_json::to_string(&entry)
                 .map_err(|error| format!("could not encode the audit log: {error}"))?,
         );
         out.push('\n');
@@ -584,5 +608,44 @@ mod tests {
             filter_entries(&entries, "", "", TimeRange::Last7Days, now),
             vec![newest, other_action, bob]
         );
+    }
+
+    #[test]
+    fn audit_entries_exports_and_storage_redact_secrets_and_home_paths() {
+        let dir = scratch("redact");
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let raw = format!(
+            "password=hunter2 token={token} node_token={token} C:\\Users\\Joris\\AppData\\Crafthost\\config.json"
+        );
+        let created = AuditEntry::new(
+            "Owner",
+            "u1",
+            action::CONFIG_CHANGE,
+            format!("token={token}"),
+            raw.clone(),
+        );
+        append_in(&dir, &created).unwrap();
+
+        // A directly changed field must also be cleaned on the write path.
+        let mut mutated = AuditEntry::new("Owner", "u1", action::SERVER_START, "Survival", "ok");
+        mutated.detail = raw.clone();
+        append_in(&dir, &mutated).unwrap();
+
+        let stored = fs::read_to_string(crate::panel::PanelData::path_in(&dir)).unwrap();
+        let audit_file = fs::read_to_string(path_in(&dir)).unwrap();
+        let recent = recent_in(&dir, 10);
+        let csv = export_csv(&recent);
+        let json = export_json(&recent).unwrap();
+        let jsonl = export_jsonl(&recent).unwrap();
+        for output in [stored, audit_file, csv, json, jsonl] {
+            for secret in ["hunter2", token, "Joris"] {
+                assert!(!output.contains(secret), "{secret:?} leaked in {output:?}");
+            }
+            assert!(output.contains("[redacted]"), "{output:?}");
+            assert!(output.contains("[home]"), "{output:?}");
+        }
+        assert_eq!(recent.len(), 2);
+        assert!(recent.iter().all(|entry| !entry.detail.contains(token)));
+        let _ = fs::remove_dir_all(dir);
     }
 }

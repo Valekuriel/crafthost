@@ -206,7 +206,8 @@ fn read_http_request(stream: &mut impl Read) -> Result<Vec<u8>, Vec<u8>> {
 }
 
 fn json_error(status: u16, message: &str) -> HttpResponse {
-    let body = serde_json::to_vec(&WireResponse::error(message))
+    let message = crate::redact::text(message);
+    let body = serde_json::to_vec(&WireResponse::error(&message))
         .unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
     HttpResponse {
         status,
