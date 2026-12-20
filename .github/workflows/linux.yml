@@ -13,6 +13,33 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  systemd-units:
+    name: Verify systemd unit templates
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Prepare systemd-analyze and the service account
+        run: |
+          if ! command -v systemd-analyze >/dev/null 2>&1; then
+            sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \( \
+              -iname '*microsoft*' -o -iname '*azure*' \) -delete
+            sudo apt-get update
+            sudo apt-get install -y systemd
+          fi
+          # The templates run as the crafthost system user. Create the same
+          # group and user on the disposable runner so User= and Group= resolve.
+          # The verify script fails if a unit names any other missing account.
+          getent group crafthost >/dev/null || sudo groupadd --system crafthost
+          id -u crafthost >/dev/null 2>&1 || \
+            sudo useradd --system --gid crafthost --no-create-home \
+              --home-dir /var/lib/crafthost --shell /usr/sbin/nologin crafthost
+
+      - name: Verify the systemd unit templates
+        run: bash packaging/systemd/verify-units.sh
+
   build-and-test:
     name: Build and test on Ubuntu
     runs-on: ubuntu-latest

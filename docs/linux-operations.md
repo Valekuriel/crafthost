@@ -78,6 +78,34 @@ sudo systemctl enable --now crafthost-node.service
 sudo systemctl enable --now crafthost-panel.service
 ```
 
+## Check the unit templates locally
+
+From the repository root, run:
+
+```sh
+bash packaging/systemd/verify-units.sh
+```
+
+The script runs `systemd-analyze verify` on both templates. It works without
+systemd as PID 1; `verify` reads the unit files offline. The script also checks
+that every `User=` and `Group=` target exists on the host, because
+`systemd-analyze verify` does not fail when an account is missing. Use the
+`crafthost` service account from the setup above, or create it on the test
+machine.
+
+The script accepts only the two expected `Command /usr/local/bin/... is not
+executable: No such file or directory` lines when the binaries are not
+installed at the template paths. Any other output fails the check, including
+unknown directives, wrong section names, missing dependencies and invalid
+values.
+
+The `systemd-units` job in `.github/workflows/linux.yml` runs the same script on
+`ubuntu-latest`. It creates the `crafthost` group and user on the disposable
+runner and filters only the missing-binary lines for `/usr/local/bin/crafthost`
+and `/usr/local/bin/crafthost-panel`. The job does not start the services, test
+the firewall, check file permissions or run the binaries. Use the
+`systemctl status` and `journalctl` steps below on the real host for that.
+
 Then check the state and logs:
 
 ```sh
