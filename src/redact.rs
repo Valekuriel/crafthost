@@ -59,12 +59,24 @@ fn redact_home_paths(input: &str) -> String {
         let mut end = marker_end;
         while end < bytes.len() {
             let ch = input[end..].chars().next().unwrap_or(' ');
-            if ch.is_whitespace()
-                || matches!(
-                    ch,
-                    '\\' | '/' | '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '<' | '>'
-                )
-            {
+            // Windows account folders can contain spaces (`C:\\Users\\John Doe`),
+            // so only a path separator or punctuation ends the user name.
+            if matches!(
+                ch,
+                '\\' | '/'
+                    | '"'
+                    | '\''
+                    | ','
+                    | ';'
+                    | ':'
+                    | ')'
+                    | ']'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | '\n'
+                    | '\r'
+            ) {
                 break;
             }
             end += ch.len_utf8();
@@ -383,6 +395,14 @@ mod tests {
         assert!(masked.contains("[home]"), "{masked:?}");
         assert!(masked.contains("config.json"), "{masked:?}");
         assert_eq!(text(&masked), masked, "redaction must be idempotent");
+        let spaced = text(
+            "could not write C:\\Users\\John Doe\\AppData\\file or /Users/Jane Roe/Library/file or C:\\Users\\Max Mustermann",
+        );
+        for name in ["John", "Doe", "Jane", "Roe", "Max", "Mustermann"] {
+            assert!(!spaced.contains(name), "{name:?} leaked in {spaced:?}");
+        }
+        assert!(spaced.contains("[home]\\AppData\\file"), "{spaced:?}");
+        assert!(spaced.ends_with("[home]"), "{spaced:?}");
         assert_eq!(
             text("update check: feed 0.4.2, newer=true"),
             "update check: feed 0.4.2, newer=true"
