@@ -1020,8 +1020,12 @@ Files
   and the difference, offers that build for install, and links to Settings for
   a server-version change. Install writes only to `plugins/`, `mods/`,
   `<world>/datapacks/` (shown as `datapacks/<world>/datapacks/`) or
-  `resourcepacks/`; modpacks and shaders are browse-only. Downloads use the
-  same 250 MiB limit, archive check and atomic copy as *Install file*.
+  `resourcepacks/`. Modpacks and shaders are client-side and are not installed
+  on this server: selecting one shows a clear notice that every player must
+  install it in their own client. A modpack that has a server part is named
+  separately; download its server pack from Modrinth and install it by hand.
+  Downloads use the same 250 MiB limit, archive check and atomic copy as
+  *Install file*.
 - Installed state comes from the real server folder plus a per-server source
   record under the app data folder, so a restart still shows the installed
   build and whether Modrinth reports a newer version. A resource pack row has

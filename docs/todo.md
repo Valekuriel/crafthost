@@ -13,3 +13,9 @@ and the reason.
   missing-binary lines for `/usr/local/bin/crafthost` and
   `/usr/local/bin/crafthost-panel` are filtered. Documented in
   `docs/linux-operations.md`.
+- [x] Client-side modpacks and shaders are clearly marked in the Modrinth
+  browser. Selecting one shows that it is not installed on this server and
+  that every player must install it in their own client. Modpacks with a
+  server part are recognized separately. Server-side modpack extraction
+  (downloading and unpacking a whole `.mrpack` server pack) is still not
+  available; the browser only installs single files.

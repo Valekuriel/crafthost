@@ -6184,26 +6184,46 @@ fn browse_http() -> BrowseHttpServer {
                             .and_then(|value| value.split('&').next())
                             .and_then(|value| value.parse::<usize>().ok())
                             .unwrap_or(0);
+                        let client_only = path.contains("client-pack");
                         let mut hits = Vec::new();
-                        let total = 25;
+                        let total = if client_only { 1 } else { 25 };
                         for index in offset..(offset + 20).min(total) {
-                            let (slug, title, versions) = if index == 0 {
+                            let (slug, title, versions, project_type, server_side) = if client_only
+                            {
+                                (
+                                    "client-pack".to_string(),
+                                    "Client Pack".to_string(),
+                                    "26.4",
+                                    "modpack",
+                                    "unsupported",
+                                )
+                            } else if index == 0 {
                                 (
                                     "multiverse-core".to_string(),
                                     "Multiverse-Core".to_string(),
                                     "26.4",
+                                    "plugin",
+                                    "required",
                                 )
                             } else if index == 24 {
-                                ("legacy-pack".to_string(), "Legacy Pack".to_string(), "26.3")
+                                (
+                                    "legacy-pack".to_string(),
+                                    "Legacy Pack".to_string(),
+                                    "26.3",
+                                    "plugin",
+                                    "required",
+                                )
                             } else {
                                 (
                                     format!("project-{index}"),
                                     format!("Test Project {index}"),
                                     "26.4",
+                                    "plugin",
+                                    "required",
                                 )
                             };
                             hits.push(format!(
-                                r#"{{"project_id":"id-{index}","slug":"{slug}","title":"{title}","description":"A small plugin that adds useful commands and a friendly admin menu.","author":"PlayerOne","downloads":12345,"icon_url":"","latest_version":"v1","versions":["{versions}"],"categories":["paper","adventure"],"project_type":"plugin","server_side":"required"}}"#
+                                r#"{{"project_id":"id-{index}","slug":"{slug}","title":"{title}","description":"A small plugin that adds useful commands and a friendly admin menu.","author":"PlayerOne","downloads":12345,"icon_url":"","latest_version":"v1","versions":["{versions}"],"categories":["paper","fabric","adventure"],"project_type":"{project_type}","server_side":"{server_side}"}}"#
                             ));
                         }
                         let body = format!(
@@ -6413,6 +6433,143 @@ fn mods_browse_tab_shows_a_dense_list_and_offers_the_nearest_build() {
             .any(|path| path.starts_with("/project/multiverse-core/version")),
         "the detail view must ask the source for live versions"
     );
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+}
+
+#[test]
+fn client_only_modpack_and_shader_show_a_clear_notice_before_install() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let (port, requests, stop, server) = browse_http();
+    let dir = server_dir("mods-browse-client");
+    let mut cfg = server_config("mods-browse-client", "Client Browse", &dir);
+    cfg.software = "Fabric".to_string();
+    cfg.version = "26.4".to_string();
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    app.catalog_base = format!("http://127.0.0.1:{port}");
+    let mut harness = harness(app);
+
+    harness.get_by_label("Mods & Plugins").click();
+    harness.run_steps(2);
+    wait_until(&mut harness, Duration::from_secs(8), |harness| {
+        harness
+            .state()
+            .server_ui
+            .get("mods-browse-client")
+            .is_some_and(|state| !state.catalog.browse.results.is_empty())
+    });
+
+    harness.get_by_label("Modpacks").click();
+    harness.run_steps(2);
+    wait_until(&mut harness, Duration::from_secs(8), |harness| {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path.contains("modpack"))
+            && harness
+                .state()
+                .server_ui
+                .get("mods-browse-client")
+                .is_some_and(|state| {
+                    state.catalog.browse.kind == crafthost::content_source::ContentKind::Modpacks
+                        && !state.catalog.browse.page.running()
+                })
+    });
+    render(&mut harness);
+    harness.get_by_label("Multiverse-Core").click();
+    wait_until(&mut harness, Duration::from_secs(8), |harness| {
+        harness
+            .state()
+            .server_ui
+            .get("mods-browse-client")
+            .and_then(|state| state.catalog.browse.detail.as_ref())
+            .is_some_and(|detail| detail.loaded && detail.error.is_none())
+    });
+    render(&mut harness);
+    assert!(harness
+        .query_by_label("Modpack server install is not available")
+        .is_some());
+    assert!(harness
+        .query_by_label("Install Multiverse-Core-5.4.1.jar")
+        .is_none());
+
+    harness.get_by_label("Back to results").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "Search Modrinth", "client-pack");
+    wait_until(&mut harness, Duration::from_secs(8), |harness| {
+        harness
+            .state()
+            .server_ui
+            .get("mods-browse-client")
+            .is_some_and(|state| {
+                !state.catalog.browse.page.running()
+                    && state
+                        .catalog
+                        .browse
+                        .results
+                        .iter()
+                        .any(|hit| hit.slug == "client-pack")
+            })
+    });
+    render(&mut harness);
+    harness.get_by_label("Client Pack").click();
+    wait_until(&mut harness, Duration::from_secs(8), |harness| {
+        harness
+            .state()
+            .server_ui
+            .get("mods-browse-client")
+            .and_then(|state| state.catalog.browse.detail.as_ref())
+            .is_some_and(|detail| detail.loaded && detail.error.is_none())
+    });
+    render(&mut harness);
+    assert!(harness
+        .query_by_label("Client-side modpack - not installed on this server")
+        .is_some());
+    assert!(harness
+        .query_by_label("This modpack only runs in the game client. Crafthost does not install it on this server. Every player must install it in their own client.")
+        .is_some());
+    assert!(harness
+        .query_by_label("Install Multiverse-Core-5.4.1.jar")
+        .is_none());
+
+    harness.get_by_label("Back to results").click();
+    harness.run_steps(2);
+    harness.get_by_label("Shaders").click();
+    harness.run_steps(2);
+    wait_until(&mut harness, Duration::from_secs(8), |harness| {
+        harness
+            .state()
+            .server_ui
+            .get("mods-browse-client")
+            .is_some_and(|state| {
+                state.catalog.browse.kind == crafthost::content_source::ContentKind::Shaders
+                    && !state.catalog.browse.page.running()
+                    && !state.catalog.browse.results.is_empty()
+            })
+    });
+    render(&mut harness);
+    harness.get_by_label("Client Pack").click();
+    wait_until(&mut harness, Duration::from_secs(8), |harness| {
+        harness
+            .state()
+            .server_ui
+            .get("mods-browse-client")
+            .and_then(|state| state.catalog.browse.detail.as_ref())
+            .is_some_and(|detail| detail.loaded && detail.error.is_none())
+    });
+    render(&mut harness);
+    assert!(harness
+        .query_by_label("Client-side shader - not installed on this server")
+        .is_some());
+    assert!(harness
+        .query_by_label("Shaders only run in the game client. Crafthost does not install this shader on this server. Every player must install it in their own client.")
+        .is_some());
+    assert!(harness
+        .query_by_label("Install Multiverse-Core-5.4.1.jar")
+        .is_none());
+
     stop.store(true, Ordering::Relaxed);
     server.join().unwrap();
 }

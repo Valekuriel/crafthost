@@ -255,6 +255,47 @@ impl ProjectHit {
     }
 }
 
+/// Whether a selected project has content the server can load, or only a
+/// client-side part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerPart {
+    ClientOnly,
+    HasServerPart,
+}
+
+/// Classifies a selected project once its versions are loaded. Shaders are
+/// always client-side. A modpack needs an explicit server-side project flag
+/// and at least one server-capable version; otherwise it is client-side.
+pub fn server_part(
+    kind: ContentKind,
+    project: &ProjectHit,
+    versions: &[ProjectVersion],
+) -> ServerPart {
+    match kind {
+        ContentKind::Shaders => ServerPart::ClientOnly,
+        ContentKind::Modpacks => {
+            if project.is_client_only() {
+                return ServerPart::ClientOnly;
+            }
+            let declared = project
+                .server_side
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let declared_server = matches!(declared.as_str(), "required" | "optional");
+            if declared_server
+                && (versions.is_empty() || versions.iter().any(version_server_capable))
+            {
+                ServerPart::HasServerPart
+            } else {
+                ServerPart::ClientOnly
+            }
+        }
+        _ => ServerPart::HasServerPart,
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 pub struct SearchPage {
     #[serde(default)]
@@ -871,6 +912,72 @@ mod tests {
         assert_eq!(page.hits.len(), 1);
         assert_eq!(page.hits[0].title, "Test Project");
         assert_eq!(page.hits[0].downloads_label(), "12.3k");
+    }
+
+    #[test]
+    fn client_only_shader_and_modpack_are_recognized() {
+        let mut shader = ProjectHit::default();
+        shader.server_side = Some("required".to_string());
+        assert_eq!(
+            server_part(ContentKind::Shaders, &shader, &[]),
+            ServerPart::ClientOnly
+        );
+
+        let mut modpack = ProjectHit::default();
+        modpack.server_side = Some("unsupported".to_string());
+        assert_eq!(
+            server_part(
+                ContentKind::Modpacks,
+                &modpack,
+                &[version("1", &["26.4"], &["fabric"], "Pack.mrpack")]
+            ),
+            ServerPart::ClientOnly
+        );
+
+        let mut unknown = ProjectHit::default();
+        unknown.server_side = None;
+        assert_eq!(
+            server_part(ContentKind::Modpacks, &unknown, &[]),
+            ServerPart::ClientOnly
+        );
+
+        let mut client_only_version = version("1", &["26.4"], &["fabric"], "Pack.mrpack");
+        client_only_version.environment = "client_only".to_string();
+        modpack.server_side = Some("required".to_string());
+        assert_eq!(
+            server_part(ContentKind::Modpacks, &modpack, &[client_only_version]),
+            ServerPart::ClientOnly
+        );
+    }
+
+    #[test]
+    fn modpack_with_a_server_part_and_normal_server_content_are_not_client_only() {
+        let mut modpack = ProjectHit::default();
+        modpack.server_side = Some("required".to_string());
+        let server_version = version("1", &["26.4"], &["fabric"], "Pack.mrpack");
+        assert_eq!(
+            server_part(ContentKind::Modpacks, &modpack, &[server_version]),
+            ServerPart::HasServerPart
+        );
+
+        modpack.server_side = Some("optional".to_string());
+        assert_eq!(
+            server_part(ContentKind::Modpacks, &modpack, &[]),
+            ServerPart::HasServerPart
+        );
+
+        let mut normal_mod = ProjectHit::default();
+        normal_mod.server_side = Some("required".to_string());
+        assert_eq!(
+            server_part(ContentKind::Mods, &normal_mod, &[]),
+            ServerPart::HasServerPart
+        );
+        let mut resource_pack = ProjectHit::default();
+        resource_pack.server_side = Some("unsupported".to_string());
+        assert_eq!(
+            server_part(ContentKind::ResourcePacks, &resource_pack, &[]),
+            ServerPart::HasServerPart
+        );
     }
 
     #[test]

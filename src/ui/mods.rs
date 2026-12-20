@@ -1041,13 +1041,29 @@ fn detail(
     );
     ui.add_space(5.0);
     if !kind.server_installable() {
-        ui.label(
-            RichText::new(
-                "This is client-side content. Crafthost can show it, but it does not install it into a server folder.",
-            )
-            .size(11.0)
-            .color(theme::accent()),
-        );
+        let part = content_source::server_part(kind, &detail.project, &detail.versions_data);
+        let (title, body) = selection_notice(kind, part).unwrap_or((
+            "Not installed on this server",
+            "Crafthost does not install this content into a server folder.",
+        ));
+        egui::Frame::new()
+            .fill(theme::accent().gamma_multiply(0.10))
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                theme::accent().gamma_multiply(0.55),
+            ))
+            .corner_radius(egui::CornerRadius::ZERO)
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(title)
+                        .size(11.5)
+                        .strong()
+                        .color(theme::accent()),
+                );
+                ui.label(RichText::new(body).size(11.0).color(theme::text()));
+            });
         version_list(ui, &detail.versions_data);
         return;
     }
@@ -1802,6 +1818,35 @@ fn install_kind(kind: ContentKind) -> InstallContentKind {
     }
 }
 
+/// Clear notice shown before an install could start. Client-side selections
+/// explain that nothing is installed on the server and every player needs it
+/// in their own client. A modpack with a server part is named separately so it
+/// is not called client-side.
+fn selection_notice(
+    kind: ContentKind,
+    server_part: content_source::ServerPart,
+) -> Option<(&'static str, &'static str)> {
+    if kind == ContentKind::Shaders {
+        return Some((
+            "Client-side shader - not installed on this server",
+            "Shaders only run in the game client. Crafthost does not install this shader on this server. Every player must install it in their own client.",
+        ));
+    }
+    if kind == ContentKind::Modpacks {
+        if server_part == content_source::ServerPart::ClientOnly {
+            return Some((
+                "Client-side modpack - not installed on this server",
+                "This modpack only runs in the game client. Crafthost does not install it on this server. Every player must install it in their own client.",
+            ));
+        }
+        return Some((
+            "Modpack server install is not available",
+            "This modpack has a server part, but Crafthost does not install modpacks into a server folder yet. Download the server pack from Modrinth and install its files yourself.",
+        ));
+    }
+    None
+}
+
 fn loader_label(software: &str) -> &'static str {
     match software.trim().to_ascii_lowercase().as_str() {
         "paper" => "Paper",
@@ -1912,5 +1957,32 @@ mod tests {
         assert_eq!(ContentKind::default_for("Paper"), ContentKind::Plugins);
         assert_eq!(ContentKind::default_for("Fabric"), ContentKind::Mods);
         assert_eq!(ContentKind::default_for("Vanilla"), ContentKind::DataPacks);
+    }
+
+    #[test]
+    fn client_only_notices_say_nothing_is_installed_and_every_player_needs_it() {
+        for kind in [ContentKind::Modpacks, ContentKind::Shaders] {
+            let (title, body) = selection_notice(kind, content_source::ServerPart::ClientOnly)
+                .expect("client-only notice");
+            assert!(title.contains("not installed on this server"), "{title}");
+            assert!(!body.contains("modpack has a server part"));
+            assert!(
+                body.contains("does not install")
+                    && body.contains("Every player must install it in their own client."),
+                "{body}"
+            );
+        }
+        let (title, body) = selection_notice(
+            ContentKind::Modpacks,
+            content_source::ServerPart::HasServerPart,
+        )
+        .expect("server-part notice");
+        assert!(title.contains("server install"), "{title}");
+        assert!(!title.contains("Client-side"), "{title}");
+        assert!(body.contains("server part"), "{body}");
+        assert!(
+            selection_notice(ContentKind::Mods, content_source::ServerPart::HasServerPart)
+                .is_none()
+        );
     }
 }
