@@ -47,12 +47,15 @@ Commands:
   mode portable [--path <dir>]      Remove the program folder from the PATH
   node [--port <port>] [--bind <ip>]
                                     Run the headless node agent with its
-                                    HTTPS enrollment endpoint (127.0.0.1 only
-                                    unless --bind is set)
+                                    HTTPS enrollment endpoint (127.0.0.1 and
+                                    port 38412 by default; --bind accepts
+                                    another address and --port 0 picks a free
+                                    loopback port)
   node pair [--address <url>] [--port <port>]
                                     Pair this device: create a 10-minute,
                                     one-time pairing code with address, port
-                                    and certificate fingerprint
+                                    and certificate fingerprint (default
+                                    address https://127.0.0.1:38412)
   gui, open                         Open the desktop app
   completions <shell>               Install tab completion (bash, zsh, fish,
                                     powershell)
@@ -84,7 +87,7 @@ Create options:
   --accept-eula                     Accept the Minecraft EULA now
 
 Options:
-  --help                            Show this help
+  --help                            Show this help (also after a command)
   --version                         Show the Crafthost version
 
 Server names are not case-sensitive.
@@ -275,6 +278,12 @@ pub fn parse_args(args: &[String]) -> Result<Command, Failure> {
     let Some(first) = args.first() else {
         return Ok(Command::Help);
     };
+    if args
+        .get(1..)
+        .is_some_and(|rest| rest.iter().any(|arg| arg == "--help" || arg == "-h"))
+    {
+        return Ok(Command::Help);
+    }
     match first.as_str() {
         "--help" | "-h" | "help" => Ok(Command::Help),
         "--version" | "-V" | "version" => Ok(Command::Version),
@@ -3312,6 +3321,17 @@ mod tests {
         assert!(parse(&["create", "--software", "paper"]).is_err());
         assert!(parse(&["logs", "x", "--wat"]).is_err());
         assert_eq!(parse(&["--version"]).unwrap(), Command::Version);
+        for command in [
+            &["create", "--help"][..],
+            &["login", "--help"],
+            &["logout", "--help"],
+            &["node", "--help"],
+            &["node", "pair", "--help"],
+            &["gui", "--help"],
+            &["cli", "--help"],
+        ] {
+            assert_eq!(parse(command).unwrap(), Command::Help, "{command:?}");
+        }
         assert_eq!(
             parse(&["node"]).unwrap(),
             Command::Node {

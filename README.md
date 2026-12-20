@@ -42,11 +42,13 @@ See [docs/android-emulator-test.md](docs/android-emulator-test.md).
 Command line and SSH
 --------------------
 
-The same executable has a headless command line. No arguments opens the
-desktop app; any argument runs a command, and a terminal without a display
-starts the interactive terminal UI instead. On Windows the release executable
-keeps the GUI subsystem and attaches to the parent cmd or PowerShell console
-when arguments are present, so a double click still opens the window.
+The same executable has a headless command line. A double click without
+arguments opens the desktop app; in a terminal, no arguments print the help.
+Any argument runs a command. `crafthost cli` (or `crafthost tui`) opens the
+interactive terminal UI, and `crafthost gui` (or `crafthost open`) opens the
+desktop app. On Windows the release executable keeps the GUI subsystem and
+attaches to the parent cmd or PowerShell console when arguments are present, so
+a double click still opens the window.
 
     crafthost list
     crafthost status <server>
@@ -63,23 +65,29 @@ when arguments are present, so a double click still opens the window.
     crafthost mode install
     crafthost mode portable [--path <dir>]
     crafthost gui
+    crafthost open
     crafthost completions <bash|zsh|fish|powershell>
     crafthost cli
     crafthost tui
+    crafthost --help
     crafthost --version
 
 Server names are case-insensitive. Every command calls the same `App` and
 `Runtime` methods as the desktop UI; the CLI only formats output and pumps the
 same background jobs. `create` uses `<data folder>/servers/<name>` unless
-`--dir` is given. Its other options are `--world <new|path>`, `--pro-mode` and
-`--accept-eula`; run `crafthost` without arguments for the full help. Exit codes
-are 0 for success, 1 for an operation error and 2 for invalid arguments. Errors
-are one line and include a one-line hint.
+`--dir` is given. `--name <name>` or the first plain argument sets the name;
+the other options are `--software`, `--version`, `--port`, `--ram`, `--dir`,
+`--world <new|path>`, `--pro-mode` and `--accept-eula`. Run `crafthost --help`
+or `crafthost create --help` for the full help and options. Every command
+accepts `--help` to print that help. Exit codes are 0 for success, 1 for an
+operation error and 2 for invalid arguments. Errors are one line and include a
+one-line hint.
 
 `login` and `logout` manage only the command-line session in the central panel
 store and never sign the desktop app in or out. `node` runs the headless HTTPS
-node agent, and `node pair` prints a short-lived pairing code without opening a
-socket. On a shared machine, sign out with `crafthost logout`.
+node agent on `127.0.0.1:38412` by default. `node pair` prints a short-lived
+pairing code without opening a socket and uses `https://127.0.0.1:38412` by
+default. On a shared machine, sign out with `crafthost logout`.
 
 `crafthost tui` opens the arrow-key menu with the server list, start/stop, live
 logs, backups and the entry `Open desktop`. The desktop title bar has the
