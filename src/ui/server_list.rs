@@ -635,20 +635,35 @@ impl App {
         }
 
         let mut action: Option<(String, ListAction)> = None;
-        theme::scroll_area(
+        theme::scroll_area_viewport(
             ui,
             egui::ScrollArea::vertical().auto_shrink([false, false]),
-            |ui| {
+            |ui, viewport| {
                 let available = ui.available_width();
                 let gap = if mobile { 8.0 } else { CARD_GAP };
                 let two_column_min = if mobile { 640.0 } else { TWO_COLUMN_MIN_WIDTH };
                 let columns = if available >= two_column_min { 2 } else { 1 };
                 let card_width =
                     ((available - gap * (columns - 1) as f32) / columns as f32).max(260.0);
-                for row in servers.chunks(columns) {
+                // Cards have a stable height per layout (fixed hero plus one
+                // content block). Use it to skip rows outside the viewport and
+                // reserve their space instead of building every card.
+                let row_height = if mobile { 290.0 } else { 350.0 };
+                let row_count = servers.len().div_ceil(columns);
+                let first = ((viewport.min.y.max(0.0) / row_height).floor() as usize)
+                    .saturating_sub(1)
+                    .min(row_count);
+                let last =
+                    ((viewport.max.y.max(0.0) / row_height).ceil() as usize + 1).min(row_count);
+                if first > 0 {
+                    ui.add_space(row_height * first as f32);
+                }
+                for row_index in first..last {
+                    let start = row_index * columns;
+                    let end = (start + columns).min(servers.len());
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
-                        for cfg in row {
+                        for cfg in &servers[start..end] {
                             ui.allocate_ui_with_layout(
                                 Vec2::new(card_width, 0.0),
                                 Layout::top_down(Align::Min),
@@ -660,6 +675,9 @@ impl App {
                         }
                     });
                     ui.add_space(gap);
+                }
+                if last < row_count {
+                    ui.add_space(row_height * (row_count - last) as f32);
                 }
                 if new_server_tile(ui) {
                     open_new = true;

@@ -538,28 +538,33 @@ impl App {
                     }
                 });
                 ui.add_space(2.0);
+                const AUDIT_ROW_HEIGHT: f32 = 25.0;
                 theme::inset().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    theme::scroll_area(
-                        ui,
-                        egui::ScrollArea::vertical()
-                            .max_height(460.0)
-                            .auto_shrink([false, true]),
-                        |ui| {
-                            if entries_count == 0 {
-                                ui.label(
-                                    RichText::new("No actions logged yet.")
-                                        .size(12.0)
-                                        .color(theme::muted()),
-                                );
-                            } else if filtered.is_empty() {
-                                ui.label(
-                                    RichText::new("No entries match these filters.")
-                                        .size(12.0)
-                                        .color(theme::muted()),
-                                );
-                            }
-                            for row in filtered {
+                    if entries_count == 0 {
+                        ui.label(
+                            RichText::new("No actions logged yet.")
+                                .size(12.0)
+                                .color(theme::muted()),
+                        );
+                    } else if filtered.is_empty() {
+                        ui.label(
+                            RichText::new("No entries match these filters.")
+                                .size(12.0)
+                                .color(theme::muted()),
+                        );
+                    } else {
+                        // Only the rows inside the viewport are laid out, so a
+                        // full 500-entry log does not build every row per frame.
+                        theme::scroll_area_rows(
+                            ui,
+                            egui::ScrollArea::vertical()
+                                .max_height(460.0)
+                                .auto_shrink([false, true]),
+                            AUDIT_ROW_HEIGHT,
+                            filtered.len(),
+                            |ui, row_range| {
+                            for row in &filtered[row_range] {
                                 let entry = &row.entry;
                                 let color = if entry.action == audit::action::SERVER_STOP
                                     || entry.action == audit::action::SERVER_KILL
@@ -614,8 +619,9 @@ impl App {
                                 });
                                 ui.separator();
                             }
-                        },
-                    );
+                            },
+                        );
+                    }
                 });
             });
         if filter_changed {

@@ -106,6 +106,17 @@ fn short_hash(hash: &str) -> String {
     format!("{}...", &trimmed[..12])
 }
 
+/// Values shown by the Nodes dialog, collected before the window is drawn so
+/// the draw closure never queries the node registry or samples capacity.
+pub struct NodesDialogData {
+    pub can_manage: bool,
+    pub local_name: String,
+    pub local_id: String,
+    pub records: Vec<NodeRecord>,
+    pub issued: Option<IssuedJoinToken>,
+    pub stats: HashMap<String, NodeStats>,
+}
+
 fn labelled_field(
     ui: &mut egui::Ui,
     label: &str,
@@ -526,12 +537,10 @@ impl App {
         }
     }
 
-    pub fn nodes_dialog(&mut self, ctx: &egui::Context) {
-        if !self.nodes_ui.open {
-            return;
-        }
-        if self.current_user().is_none() {
-            self.nodes_ui.open = false;
+    /// Refreshes the capacity sample while the Nodes dialog is open, outside
+    /// the dialog draw path.
+    pub fn poll_nodes_dialog(&mut self) {
+        if !self.nodes_ui.open || self.current_user().is_none() {
             return;
         }
         if self
@@ -541,12 +550,36 @@ impl App {
         {
             self.refresh_node_stats();
         }
-        let can_manage = self.can_manage_nodes();
-        let local_name = self.node_identity.name.clone();
-        let local_id = self.node_identity.id.clone();
-        let records = self.nodes.nodes.clone();
-        let issued = self.nodes_ui.issued_join_token.clone();
-        let stats = self.nodes_ui.stats.clone();
+    }
+
+    /// Collects the values the Nodes dialog shows before the window is drawn.
+    pub fn nodes_dialog_data(&self) -> NodesDialogData {
+        NodesDialogData {
+            can_manage: self.can_manage_nodes(),
+            local_name: self.node_identity.name.clone(),
+            local_id: self.node_identity.id.clone(),
+            records: self.nodes.nodes.clone(),
+            issued: self.nodes_ui.issued_join_token.clone(),
+            stats: self.nodes_ui.stats.clone(),
+        }
+    }
+
+    pub fn nodes_dialog(&mut self, ctx: &egui::Context, data: NodesDialogData) {
+        if !self.nodes_ui.open {
+            return;
+        }
+        if self.current_user().is_none() {
+            self.nodes_ui.open = false;
+            return;
+        }
+        let NodesDialogData {
+            can_manage,
+            local_name,
+            local_id,
+            records,
+            issued,
+            stats,
+        } = data;
 
         let mut open = self.nodes_ui.open;
         let mut pairing_code = self.nodes_ui.pairing_code.clone();

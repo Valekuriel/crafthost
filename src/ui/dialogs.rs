@@ -68,7 +68,8 @@ impl App {
         self.app_settings_dialog(ctx);
         self.defender_confirm_dialog(ctx);
         self.users_dialog(ctx);
-        self.nodes_dialog(ctx);
+        let nodes = self.nodes_dialog_data();
+        self.nodes_dialog(ctx, nodes);
         self.audit_dialog(ctx);
         self.feedback_dialog(ctx);
         self.import_menu_dialog(ctx);

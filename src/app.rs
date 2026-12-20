@@ -186,6 +186,27 @@ pub struct ServerUi {
     /// Modrinth discovery state for this server. Kept per server so switching
     /// tabs or servers does not throw away a search or a chosen file.
     pub catalog: CatalogUi,
+    /// Disk and node values shown by the Settings tab. Refreshed outside the
+    /// draw path, so the tab does not scan folders or query the node per frame.
+    pub settings_cache: SettingsCache,
+}
+
+/// Snapshot of the Settings tab inputs that need disk or node access.
+#[derive(Default)]
+pub struct SettingsCache {
+    pub dir: Option<PathBuf>,
+    pub jar: String,
+    pub java_path: String,
+    pub version: String,
+    pub software: String,
+    pub java_auto_download: Option<bool>,
+    pub refreshed_at: Option<Instant>,
+    pub runtime_info: Option<java_runtime::RuntimeInfo>,
+    pub eula_ok: bool,
+    pub pro_configs: Vec<(String, String)>,
+    pub all_runtimes: Vec<(String, java_runtime::RuntimeInfo)>,
+    pub shared_runtimes: Vec<java_runtime::RuntimeInfo>,
+    pub unverified_cache: Vec<java_runtime::UnverifiedCache>,
 }
 
 impl Default for ServerUi {
@@ -211,6 +232,7 @@ impl Default for ServerUi {
             remote_console_cursor: 0,
             files: FilesState::default(),
             catalog: CatalogUi::default(),
+            settings_cache: SettingsCache::default(),
         }
     }
 }
@@ -319,6 +341,24 @@ pub struct BrowseUi {
     /// file name. Filled when the Installed list loads so bad packs are marked
     /// before the user clicks Serve.
     pub pack_checks: HashMap<String, Result<(), String>>,
+    /// Installed-view rows, read from the content folders once and reused
+    /// until an install, toggle, refresh or server change invalidates them.
+    pub installed_rows: Vec<InstalledRow>,
+    pub installed_rows_loaded: bool,
+}
+
+/// One row of the Mods-tab Installed view.
+pub struct InstalledRow {
+    pub title: String,
+    pub file_name: String,
+    /// The real server-relative folder the file was read from.
+    pub folder: String,
+    /// The category that owns the folder. It is shown on every row.
+    pub kind: ContentKind,
+    pub size: u64,
+    pub disabled: bool,
+    pub jar: bool,
+    pub record: Option<InstallRecord>,
 }
 
 pub struct BrowseDetail {
@@ -370,6 +410,8 @@ impl Default for BrowseUi {
             records: Vec::new(),
             records_loaded: false,
             records_error: None,
+            installed_rows: Vec::new(),
+            installed_rows_loaded: false,
             show_installed: false,
             serve: None,
             pack_lan: false,
@@ -418,6 +460,15 @@ impl BrowseUi {
         self.packs_loaded = false;
         self.pack_checks.clear();
         self.records_loaded = false;
+        self.installed_rows.clear();
+        self.installed_rows_loaded = false;
+    }
+
+    /// Drops the cached Installed-view rows after the content folders or the
+    /// source records changed. The next Installed view reads the folders once.
+    pub fn invalidate_installed_rows(&mut self) {
+        self.installed_rows.clear();
+        self.installed_rows_loaded = false;
     }
 
     /// Starts a new content category on the server's own version and loader.
@@ -11815,6 +11866,7 @@ impl App {
                             state.files.reload_requested = true;
                             state.catalog.browse.records_loaded = false;
                             state.catalog.browse.packs_loaded = false;
+                            state.catalog.browse.invalidate_installed_rows();
                         }
                     }
                     JobKind::CatalogInstall {
@@ -12466,6 +12518,8 @@ impl App {
         self.poll_feedback();
         self.poll_join_versions();
         self.poll_installed_clients();
+        self.poll_nodes_dialog();
+        self.poll_settings_cache();
         if self.join.installed_scan.running() {
             // A background scan has no event handle. Keep frames coming until
             // its result is taken, without blocking or spinning every frame.
@@ -13592,6 +13646,7 @@ impl App {
                     if let Some(selected) = &self.selected {
                         if let Some(ui) = self.server_ui.get_mut(selected) {
                             ui.catalog.installed_scanned = false;
+                            ui.catalog.browse.invalidate_installed_rows();
                         }
                     }
                 }

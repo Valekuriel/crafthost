@@ -433,6 +433,24 @@ pub fn scroll_area_rows<R>(
     output
 }
 
+/// Virtualized scroll area with variable-height content. Only the part of the
+/// content that intersects the viewport is drawn; the content closure receives
+/// the visible viewport in scroll coordinates and reserves the full height.
+pub fn scroll_area_viewport<R>(
+    ui: &mut egui::Ui,
+    area: egui::ScrollArea,
+    add_contents: impl FnOnce(&mut egui::Ui, egui::Rect) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let normal = (**ui.style()).clone();
+    apply_scroll_visuals(ui.style_mut());
+    let output = area.show_viewport(ui, |content, viewport| {
+        *content.style_mut() = normal.clone();
+        add_contents(content, viewport)
+    });
+    *ui.style_mut() = normal;
+    output
+}
+
 pub fn combo_box<R>(
     ui: &mut egui::Ui,
     combo: egui::ComboBox,

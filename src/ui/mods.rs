@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use egui::{Align, Color32, Layout, RichText, Sense, Stroke};
 
-use crate::app::{App, Async, BrowseDetail, BrowseUi, ContentInstallPlan, ServePack, Tab};
+use crate::app::{
+    App, Async, BrowseDetail, BrowseUi, ContentInstallPlan, InstalledRow, ServePack, Tab,
+};
 use crate::content_install::{self, InstallContentKind, InstallRecord};
 use crate::content_source::{
     self, ContentKind, ProjectHit, SearchRequest, Sort, VersionChoice, VersionRelation,
@@ -52,19 +54,6 @@ enum Action {
     SetPackLan(bool),
     RefreshInstalled,
     RetryTags,
-}
-
-struct InstalledRow {
-    title: String,
-    file_name: String,
-    /// The real server-relative folder the file was read from.
-    folder: String,
-    /// The category that owns the folder. It is shown on every row.
-    kind: ContentKind,
-    size: u64,
-    disabled: bool,
-    jar: bool,
-    record: Option<InstallRecord>,
 }
 
 impl App {
@@ -223,6 +212,7 @@ impl App {
                     };
                     self.start_content_install(id, plan);
                     cat.browse.records_loaded = false;
+                    cat.browse.invalidate_installed_rows();
                     if kind == InstallContentKind::ResourcePacks {
                         cat.browse.packs_loaded = false;
                     }
@@ -253,6 +243,7 @@ impl App {
                             Err(error) => self.toast(error, true),
                         }
                         cat.browse.records_loaded = false;
+                        cat.browse.invalidate_installed_rows();
                     }
                 }
                 Action::Serve(file_name) => {
@@ -374,6 +365,7 @@ impl App {
                 Action::RefreshInstalled => {
                     cat.browse.records_loaded = false;
                     cat.browse.packs_loaded = false;
+                    cat.browse.invalidate_installed_rows();
                     cat.browse.serve = None;
                 }
                 Action::RetryTags => {
@@ -1432,8 +1424,11 @@ fn installed(
             );
         });
     }
-    let rows = installed_rows(root, available, world, &browse.records);
-    if rows.is_empty() {
+    if !browse.installed_rows_loaded {
+        browse.installed_rows = installed_rows(root, available, world, &browse.records);
+        browse.installed_rows_loaded = true;
+    }
+    if browse.installed_rows.is_empty() {
         ui.label(
             RichText::new("Nothing installed in this server's content folders yet.")
                 .size(11.0)
@@ -1448,7 +1443,7 @@ fn installed(
             .auto_shrink([false, false])
             .max_height(height),
         |ui| {
-            for row in rows {
+            for row in &browse.installed_rows {
                 egui::Frame::new()
                     .fill(egui::Color32::TRANSPARENT)
                     .inner_margin(egui::Margin::symmetric(4, 5))

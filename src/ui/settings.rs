@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use egui::RichText;
 
@@ -36,6 +37,85 @@ fn command_mode_label(mode: &CommandMode) -> String {
 use super::common::{card_header, help_text};
 
 impl App {
+    /// Reads the disk and node values the Settings tab needs. Called from the
+    /// frame tick, never from the draw path.
+    pub fn refresh_settings_cache(&mut self, id: &str) {
+        let Some(stored) = self.cfg.find(id).cloned() else {
+            return;
+        };
+        let cfg = self
+            .server_ui
+            .get(id)
+            .and_then(|ui| ui.draft.clone())
+            .unwrap_or_else(|| stored.clone());
+        let remote = self.server_is_remote(id);
+        let runtime_info = self.node.server_java_runtime(&cfg);
+        let all_runtimes = self.node.all_server_java_runtimes(&self.cfg.servers);
+        let shared_runtimes = self.node.shared_java_runtimes();
+        let unverified_cache = self.node.shared_unverified_java();
+        let eula_ok = !remote && minecraft::eula_accepted(&cfg.dir);
+        let pro_configs = pro::config_files(&cfg.dir);
+        let java_auto_download = self.java_auto_download;
+        let state = self.server_ui.entry(id.to_string()).or_default();
+        state.settings_cache = crate::app::SettingsCache {
+            dir: Some(cfg.dir.clone()),
+            jar: cfg.jar.clone(),
+            java_path: cfg.java_path.clone(),
+            version: cfg.version.clone(),
+            software: cfg.software.clone(),
+            java_auto_download: Some(java_auto_download),
+            refreshed_at: Some(Instant::now()),
+            runtime_info,
+            eula_ok,
+            pro_configs,
+            all_runtimes,
+            shared_runtimes,
+            unverified_cache,
+        };
+    }
+
+    /// Refreshes the Settings cache when it is missing, belongs to another
+    /// draft or is older than the refresh interval.
+    pub fn poll_settings_cache(&mut self) {
+        if self.tab != Tab::Settings {
+            return;
+        }
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let Some(stored) = self.cfg.find(&id) else {
+            return;
+        };
+        let cfg = self
+            .server_ui
+            .get(&id)
+            .and_then(|ui| ui.draft.clone())
+            .unwrap_or_else(|| stored.clone());
+        let java_auto_download = self.java_auto_download;
+        let stale = self.server_ui.get(&id).is_none_or(|ui| {
+            let cache = &ui.settings_cache;
+            cache.dir.as_deref() != Some(cfg.dir.as_path())
+                || cache.jar != cfg.jar
+                || cache.java_path != cfg.java_path
+                || cache.version != cfg.version
+                || cache.software != cfg.software
+                || cache.java_auto_download != Some(java_auto_download)
+                || cache
+                    .refreshed_at
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
+        });
+        if stale {
+            self.refresh_settings_cache(&id);
+        }
+    }
+
+    /// Drops the Settings cache after an action changed its inputs.
+    fn invalidate_settings_cache(&mut self, id: &str) {
+        if let Some(ui) = self.server_ui.get_mut(id) {
+            ui.settings_cache.refreshed_at = None;
+        }
+    }
+
     /// The restart policy is stored outside the Settings draft. These controls
     /// therefore call the same schedule setter as the Backups tab instead of
     /// being merged back into a later runtime save.
@@ -492,8 +572,25 @@ impl App {
             self.java_list.clone()
         };
         let releases: Vec<String> = self.releases.clone();
-        let remote_server = self.server_is_remote(id);
-        let eula_ok = !remote_server && minecraft::eula_accepted(&cfg.dir);
+        let (runtime_info, eula_ok, all_runtimes, shared_runtimes, unverified_cache, pro_configs) = {
+            let cache = self.server_ui.get(id).map(|ui| &ui.settings_cache);
+            (
+                cache.and_then(|cache| cache.runtime_info.clone()),
+                cache.is_some_and(|cache| cache.eula_ok),
+                cache
+                    .map(|cache| cache.all_runtimes.clone())
+                    .unwrap_or_default(),
+                cache
+                    .map(|cache| cache.shared_runtimes.clone())
+                    .unwrap_or_default(),
+                cache
+                    .map(|cache| cache.unverified_cache.clone())
+                    .unwrap_or_default(),
+                cache
+                    .map(|cache| cache.pro_configs.clone())
+                    .unwrap_or_default(),
+            )
+        };
         let required_java = self.required_java_for(id, &cfg.jar_path());
         // A job that started before a Pro toggle may already be replacing files.
         // Do not let the visible Pro state change underneath it.
@@ -502,7 +599,6 @@ impl App {
             .jobs
             .iter()
             .any(|job| matches!(&job.kind, crate::app::JobKind::Java { .. }) && !job.finished);
-        let runtime_info = self.node.server_java_runtime(&cfg);
         let selected_java_major = if cfg.java_path.is_empty() {
             runtime_info
                 .as_ref()
@@ -515,13 +611,10 @@ impl App {
                 .and_then(JavaInstall::major)
         };
         let custom_java = !cfg.java_path.is_empty() && selected_java_major.is_none();
-        let all_runtimes = self.node.all_server_java_runtimes(&self.cfg.servers);
         let runtime_total: u64 = all_runtimes
             .iter()
             .map(|(_, info)| info.manifest.disk_bytes)
             .sum();
-        let shared_runtimes = self.node.shared_java_runtimes();
-        let unverified_cache = self.node.shared_unverified_java();
         let shared_total: u64 = shared_runtimes
             .iter()
             .map(|info| info.manifest.disk_bytes)
@@ -560,7 +653,6 @@ impl App {
         let mut pro_pick_jar = false;
         let mut pro_reset = false;
         let mut pro_open_config: Option<String> = None;
-        let pro_configs = pro::config_files(&cfg.dir);
 
         theme::scroll_area(
             ui,
@@ -1631,7 +1723,10 @@ impl App {
                 );
             } else {
                 match minecraft::accept_eula(&cfg.dir) {
-                    Ok(()) => self.toast("EULA accepted - the server can start now.", false),
+                    Ok(()) => {
+                        self.invalidate_settings_cache(id);
+                        self.toast("EULA accepted - the server can start now.", false)
+                    }
                     Err(err) => self.toast(format!("Could not write eula.txt: {err}"), true),
                 }
             }
@@ -1669,6 +1764,7 @@ impl App {
         }
         if reload_props {
             self.load_server(id);
+            self.invalidate_settings_cache(id);
             self.toast("Properties reloaded from disk.", false);
         }
         if open_folder {
