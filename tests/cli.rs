@@ -61,6 +61,10 @@ fn run(args: &[&str], config: AppConfig) -> (i32, String, String) {
     )
 }
 
+fn normalized(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn run_identity(
     args: &[&str],
     config: AppConfig,
@@ -600,14 +604,22 @@ fn empty_configs_list_an_actionable_hint_instead_of_failing() {
 fn node_command_is_documented_and_rejects_bad_options_without_listening() {
     let (code, out, err) = run(&["--help"], AppConfig::default());
     assert_eq!(code, 0, "{err}");
-    assert!(out.contains("node [--port <port>]"), "{out}");
+    // Compare against whitespace-normalized help so line wrapping changes do
+    // not break the test while the documented options stay the same.
+    let help = normalized(&out);
+    assert!(help.contains("node [--port <port>] [--bind <ip>]"), "{out}");
     assert!(
-        out.contains("node pair [--address <url>] [--port <port>]"),
+        help.contains("node pair [--address <url>] [--port <port>]"),
         "{out}"
     );
-    assert!(out.contains("127.0.0.1 and"), "{out}");
-    assert!(out.contains("port 38412 by default"), "{out}");
-    assert!(out.contains("--port 0 picks a free"), "{out}");
+    assert!(
+        help.contains("127.0.0.1 and port 38412 by default"),
+        "{out}"
+    );
+    assert!(
+        help.contains("--port 0 picks a free loopback port"),
+        "{out}"
+    );
 
     let (code, _, err) = run(&["node", "--port", "70000"], AppConfig::default());
     assert_eq!(code, 2);
