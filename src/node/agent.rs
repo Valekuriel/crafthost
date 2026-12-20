@@ -71,8 +71,13 @@ impl NodeAgentServer {
         let access = NodeAccess::load(&data_dir)?;
         let node_token = NodeToken::load_or_create(&data_dir)?;
         let addr = SocketAddr::new(bind, port);
-        let listener = TcpListener::bind(addr)
-            .map_err(|error| format!("could not bind the node agent on {addr}: {error}"))?;
+        let listener = TcpListener::bind(addr).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AddrInUse {
+                format!("port {} on {} is already in use", addr.port(), addr.ip())
+            } else {
+                format!("could not bind the node agent on {addr}: {error}")
+            }
+        })?;
         let bound = listener
             .local_addr()
             .map_err(|error| format!("could not read the node agent address: {error}"))?;

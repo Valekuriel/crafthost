@@ -857,7 +857,16 @@ fn run_node(
     ));
     let server =
         crate::node::NodeAgentServer::start(local, dir, identity.clone(), tls_identity, bind, port)
-            .map_err(Failure::new)?;
+            .map_err(|error| {
+                if error.contains("already in use") {
+                    Failure::hint(
+                        error,
+                        "Choose another port with --port, or stop the process that uses it.",
+                    )
+                } else {
+                    Failure::new(error)
+                }
+            })?;
     let display_host = if bind.is_ipv6() {
         format!("[{bind}]")
     } else {

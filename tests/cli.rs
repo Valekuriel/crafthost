@@ -571,9 +571,21 @@ fn exit_codes_are_zero_for_success_one_for_operation_errors_and_two_for_usage() 
     assert!(err.contains("error: unknown command: unknown"), "{err}");
     assert!(err.contains("hint: Run crafthost --help"), "{err}");
 
-    let (code, _, err) = run(&["status"], config);
+    let (code, _, err) = run(&["status"], config.clone());
     assert_eq!(code, 2);
     assert!(err.contains("status needs a server name."), "{err}");
+    assert!(
+        err.contains("hint: Use: crafthost status <server>"),
+        "{err}"
+    );
+
+    let (code, _, err) = run(&["start"], config.clone());
+    assert_eq!(code, 2);
+    assert!(err.contains("start needs a server name."), "{err}");
+
+    let (code, _, err) = run(&["create", "--name"], config);
+    assert_eq!(code, 2);
+    assert!(err.contains("--name needs a value."), "{err}");
 }
 
 #[test]
@@ -593,7 +605,9 @@ fn node_command_is_documented_and_rejects_bad_options_without_listening() {
         out.contains("node pair [--address <url>] [--port <port>]"),
         "{out}"
     );
-    assert!(out.contains("127.0.0.1 only"), "{out}");
+    assert!(out.contains("127.0.0.1 and"), "{out}");
+    assert!(out.contains("port 38412 by default"), "{out}");
+    assert!(out.contains("--port 0 picks a free"), "{out}");
 
     let (code, _, err) = run(&["node", "--port", "70000"], AppConfig::default());
     assert_eq!(code, 2);
@@ -606,6 +620,31 @@ fn node_command_is_documented_and_rejects_bad_options_without_listening() {
     let (code, _, err) = run(&["node", "--wat"], AppConfig::default());
     assert_eq!(code, 2);
     assert!(err.contains("unknown option for node: --wat"), "{err}");
+}
+
+#[test]
+fn a_busy_node_port_is_reported_with_an_actionable_hint() {
+    use std::net::TcpListener;
+
+    let data = Scratch::new();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (code, _, err) = run_identity(
+        &["node", "--port", &port.to_string(), "--bind", "127.0.0.1"],
+        AppConfig::default(),
+        &data.0,
+        "",
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains(&format!("port {port} on 127.0.0.1 is already in use")),
+        "{err}"
+    );
+    assert!(
+        err.contains("hint: Choose another port with --port"),
+        "{err}"
+    );
+    drop(listener);
 }
 
 #[test]
