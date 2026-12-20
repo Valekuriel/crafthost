@@ -1277,7 +1277,15 @@ fn copy_install_inner(
         };
         let source: &mut dyn Read = match injected_reader {
             Some(reader) => reader,
-            None => source_file.as_mut().expect("source was opened above"),
+            None => match source_file.as_mut() {
+                Some(file) => file,
+                None => {
+                    return Err(InstallError::Source {
+                        path: plan.source.clone(),
+                        detail: "the source file was not opened".to_string(),
+                    });
+                }
+            },
         };
         let mut target = fs::File::create(&temp).map_err(|error| {
             InstallError::Io(format!(

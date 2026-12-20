@@ -1670,9 +1670,12 @@ pub fn start_server_tunnels_with_bedrock(
             if allowed > 0 {
                 let available = allowed.saturating_sub(claimed);
                 if available == 0 {
-                    return Err(
-                        plan_refusal("AccountPortLimitReached", Some((claimed, allowed))).unwrap(),
-                    );
+                    return Err(plan_refusal("AccountPortLimitReached", Some((claimed, allowed)))
+                        .unwrap_or_else(|| {
+                            "playit.gg refused the tunnel: AccountPortLimitReached. Delete an unused \
+                             tunnel at playit.gg or increase the port allocation, then retry."
+                                .to_string()
+                        }));
                 }
                 let fallback_exists = existing.iter().any(|tunnel| tunnel.name == fallback_name);
                 if fallback && !fallback_exists && available < 2 {

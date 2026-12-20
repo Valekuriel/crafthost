@@ -55,7 +55,10 @@ impl Face {
 
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
         let offset = ((y * FACE_SIZE + x) * 4) as usize;
-        self.rgba[offset..offset + 4].try_into().unwrap()
+        self.rgba
+            .get(offset..offset + 4)
+            .and_then(|pixel| pixel.try_into().ok())
+            .unwrap_or([0, 0, 0, 0])
     }
 
     pub fn rgba(&self) -> &[u8; FACE_BYTES] {

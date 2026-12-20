@@ -1202,11 +1202,18 @@ fn sharing_section(
             .share_server
             .clone()
             .filter(|id| manageable.iter().any(|server| &server.id == id))
-            .unwrap_or_else(|| manageable[0].id.clone());
-        let selected = manageable
+            .unwrap_or_else(|| {
+                manageable
+                    .first()
+                    .map(|server| server.id.clone())
+                    .unwrap_or_default()
+            });
+        let Some(selected) = manageable
             .iter()
             .find(|server| server.id == selected_id)
-            .expect("selected server is in the manageable list");
+        else {
+            return;
+        };
         ui.horizontal_wrapped(|ui| {
             let label = ui.label(RichText::new("Server to share").size(10.5).color(theme::muted()));
             let mut picked = selected_id.clone();

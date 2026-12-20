@@ -57,15 +57,19 @@ pub fn icon() -> IconData {
 
 fn decode_png(bytes: &[u8]) -> IconData {
     let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    let mut reader = decoder
-        .read_info()
-        .expect("embedded Crafthost icon is a valid PNG");
-    let mut rgba = vec![0; reader.output_buffer_size().expect("bounded PNG size")];
-    let info = reader
-        .next_frame(&mut rgba)
-        .expect("embedded Crafthost icon decodes");
-    assert_eq!(info.color_type, png::ColorType::Rgba);
-    assert_eq!(info.bit_depth, png::BitDepth::Eight);
+    let Ok(mut reader) = decoder.read_info() else {
+        return IconData::default();
+    };
+    let Some(size) = reader.output_buffer_size() else {
+        return IconData::default();
+    };
+    let mut rgba = vec![0; size];
+    let Ok(info) = reader.next_frame(&mut rgba) else {
+        return IconData::default();
+    };
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return IconData::default();
+    }
     rgba.truncate(info.buffer_size());
     IconData {
         rgba,

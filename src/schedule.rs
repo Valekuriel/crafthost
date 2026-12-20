@@ -659,9 +659,14 @@ pub fn tick_restart(policy: &mut RestartPolicy, now: i64, running: bool) -> Vec<
             policy.warned.clear();
             return vec![RestartAction::Stop];
         }
-        TimerState::Waiting => policy
-            .next_run
-            .expect("a waiting timer always has an instant"),
+        TimerState::Waiting => match policy.next_run {
+            Some(next) => next,
+            None => {
+                policy.next_run = Some(next_restart_time(&policy.mode, now));
+                policy.warned.clear();
+                return Vec::new();
+            }
+        },
     };
 
     let mut actions = Vec::new();

@@ -275,7 +275,10 @@ fn fill_catalog(base: &str, project: &str, experimental: bool) -> Result<SourceC
             || (experimental
                 && fill_version_has_download(base, project, &version).unwrap_or(false));
         (version, stable, any)
-    });
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     Ok(catalog_from_checks(checks))
 }
 
@@ -311,7 +314,7 @@ fn fill_version_has_download(base: &str, project: &str, version: &str) -> Result
 /// Fetch independent metadata with a small fixed worker pool. Fill has no
 /// batch channel filter, so a catalog check costs one small request per
 /// version; serializing 68 of them would make the software picker feel hung.
-fn concurrent_map<T, R>(items: Vec<T>, task: impl Fn(T) -> R + Sync) -> Vec<R>
+fn concurrent_map<T, R>(items: Vec<T>, task: impl Fn(T) -> R + Sync) -> Vec<Option<R>>
 where
     T: Send,
     R: Send,
@@ -340,14 +343,15 @@ where
             .collect();
         let mut results: Vec<Option<R>> = (0..count).map(|_| None).collect();
         for handle in handles {
-            for (index, result) in handle.join().expect("version catalog worker panicked") {
-                results[index] = Some(result);
+            if let Ok(produced) = handle.join() {
+                for (index, result) in produced {
+                    if let Some(slot) = results.get_mut(index) {
+                        *slot = Some(result);
+                    }
+                }
             }
         }
         results
-            .into_iter()
-            .map(|result| result.expect("version catalog worker returned no result"))
-            .collect()
     })
 }
 
@@ -526,6 +530,9 @@ fn pufferfish_artifact(game: &str, sources: &Sources) -> Result<Artifact> {
 }
 
 fn select_pufferfish(history: &JenkinsHistory, game: &str, sources: &Sources) -> Result<Artifact> {
+    let Some(suffix) = pufferfish_job_suffix(game) else {
+        bail!("Pufferfish has no build line for Minecraft {game}.");
+    };
     let mut newest = None;
     for build in &history.builds {
         if build.result != "SUCCESS" {
@@ -542,7 +549,7 @@ fn select_pufferfish(history: &JenkinsHistory, game: &str, sources: &Sources) ->
                     &format!(
                         "{}/job/Pufferfish-{}/{}/",
                         sources.pufferfish.trim_end_matches('/'),
-                        pufferfish_job_suffix(game).expect("checked above"),
+                        suffix,
                         build.number
                     ),
                     artifact,
@@ -1224,7 +1231,9 @@ pub fn install_geyser(
         .ok_or_else(|| anyhow!("Geyser destination has no parent folder."))?;
     fs::create_dir_all(content)?;
     fs::copy(&downloaded, &destination)?;
-    let platform_dir = config_path.parent().expect("platform config has a parent");
+    let platform_dir = config_path
+        .parent()
+        .ok_or_else(|| anyhow!("Geyser platform config has no parent folder."))?;
     fs::create_dir_all(platform_dir)?;
     fs::write(&config_path, format!("bedrock:\n  port: {bedrock_port}\n"))?;
     let _ = fs::remove_dir_all(&temp);

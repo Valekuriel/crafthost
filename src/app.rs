@@ -8010,10 +8010,10 @@ impl App {
             self.multiworld_server = Some(id.to_string());
             self.multiworld.name.clear();
             self.multiworld.environment = WorldEnvironment::Normal;
-            self.multiworld.worlds = vec![
-                WorldSpec::new("pvp", WorldEnvironment::Normal).unwrap(),
-                WorldSpec::new("creative", WorldEnvironment::Normal).unwrap(),
-            ];
+            self.multiworld.worlds = ["pvp", "creative"]
+                .into_iter()
+                .filter_map(|name| WorldSpec::new(name, WorldEnvironment::Normal))
+                .collect();
         }
     }
 

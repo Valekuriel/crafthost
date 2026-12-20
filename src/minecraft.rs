@@ -1322,7 +1322,7 @@ pub fn download_paper_server_cancellable(
     let file = build
         .downloads
         .get("server:default")
-        .expect("checked above");
+        .ok_or_else(|| anyhow!("Paper build has no server download."))?;
 
     if cancel
         .map(|cancel| cancel.load(Ordering::SeqCst))
@@ -1782,10 +1782,10 @@ impl Sha256 {
         let blocks = self.buffer.len() / 64;
         for index in 0..blocks {
             let start = index * 64;
-            let block: [u8; 64] = self.buffer[start..start + 64]
-                .try_into()
-                .expect("a 64-byte slice");
-            compress(&mut self.state, &block);
+            let block: Result<[u8; 64], _> = self.buffer[start..start + 64].try_into();
+            if let Ok(block) = block {
+                compress(&mut self.state, &block);
+            }
         }
         self.buffer.drain(..blocks * 64);
     }
