@@ -8,7 +8,7 @@ use crate::presets::ServerPreset;
 use crate::theme;
 use crate::world_import;
 
-use super::common::help_text;
+use super::common::{dialog_auto_focus, help_text};
 
 impl App {
     /// Entry point at the top of Settings. The detailed flows live in dialogs
@@ -455,31 +455,35 @@ impl App {
                                     crate::app::JobKind::Migration { .. }
                                 )
                         });
-                    if ui
-                        .add_enabled(
-                            ready,
-                            egui::Button::new(
-                                RichText::new("Switch server")
-                                    .color(if ready {
-                                        theme::on_accent()
-                                    } else {
-                                        theme::muted()
-                                    })
-                                    .strong(),
-                            )
-                            .fill(if ready {
-                                theme::accent()
-                            } else {
-                                theme::accent_dim()
-                            })
-                            .corner_radius(egui::CornerRadius::ZERO)
-                            .min_size(egui::vec2(0.0, 30.0)),
+                    let response = ui.add_enabled(
+                        ready,
+                        egui::Button::new(
+                            RichText::new("Switch server")
+                                .color(if ready {
+                                    theme::on_accent()
+                                } else {
+                                    theme::muted()
+                                })
+                                .strong(),
                         )
-                        .clicked()
-                    {
+                        .fill(if ready {
+                            theme::accent()
+                        } else {
+                            theme::accent_dim()
+                        })
+                        .corner_radius(egui::CornerRadius::ZERO)
+                        .min_size(egui::vec2(0.0, 30.0)),
+                    );
+                    let cancel_response = theme::ghost_button(ui, "Cancel");
+                    if ready {
+                        dialog_auto_focus(ctx, "migration-switch", &response);
+                    } else {
+                        dialog_auto_focus(ctx, "migration-cancel", &cancel_response);
+                    }
+                    if response.clicked() {
                         migrate = true;
                     }
-                    if theme::ghost_button(ui, "Cancel").clicked() {
+                    if cancel_response.clicked() {
                         cancel = true;
                     }
                 });
@@ -583,7 +587,9 @@ impl App {
                     ui.add_space(5.0);
                 }
                 ui.horizontal(|ui| {
-                    if theme::ghost_button(ui, "Close").clicked() {
+                    let response = theme::ghost_button(ui, "Close");
+                    dialog_auto_focus(ctx, "presets-close", &response);
+                    if response.clicked() {
                         cancel = true;
                     }
                     ui.label(
@@ -769,23 +775,27 @@ impl App {
                 ui.separator();
                 ui.horizontal(|ui| {
                     let ready = paper && !running && !busy && !self.multiworld.worlds.is_empty();
-                    if ui
-                        .add_enabled(
-                            ready,
-                            egui::Button::new(RichText::new("Set up worlds").strong())
-                                .fill(if ready {
-                                    theme::accent()
-                                } else {
-                                    theme::accent_dim()
-                                })
-                                .corner_radius(egui::CornerRadius::ZERO)
-                                .min_size(egui::vec2(0.0, 30.0)),
-                        )
-                        .clicked()
-                    {
+                    let response = ui.add_enabled(
+                        ready,
+                        egui::Button::new(RichText::new("Set up worlds").strong())
+                            .fill(if ready {
+                                theme::accent()
+                            } else {
+                                theme::accent_dim()
+                            })
+                            .corner_radius(egui::CornerRadius::ZERO)
+                            .min_size(egui::vec2(0.0, 30.0)),
+                    );
+                    let cancel_response = theme::ghost_button(ui, "Cancel");
+                    if ready {
+                        dialog_auto_focus(ctx, "multiworld-setup", &response);
+                    } else {
+                        dialog_auto_focus(ctx, "multiworld-cancel", &cancel_response);
+                    }
+                    if response.clicked() {
                         setup = true;
                     }
-                    if theme::ghost_button(ui, "Cancel").clicked() {
+                    if cancel_response.clicked() {
                         cancel = true;
                     }
                     if running {

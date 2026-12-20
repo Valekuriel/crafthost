@@ -11,6 +11,7 @@ use crate::app::App;
 use crate::changelog;
 use crate::legal;
 use crate::theme;
+use crate::ui::common::dialog_auto_focus;
 use crate::version::VERSION;
 
 impl App {
@@ -30,8 +31,12 @@ impl App {
     /// Draws the release notes when this run owes them and no update download
     /// or server start is running. The frame calls this after the normal UI, so
     /// the panel sits inside the same window, above the page.
+    pub(crate) fn whats_new_panel_shown(&self) -> bool {
+        self.startup.whats_new_open && !self.startup.terms_open && self.startup_panel_ready()
+    }
+
     pub fn whats_new_panel(&mut self, ctx: &egui::Context) {
-        if !self.startup.whats_new_open || self.startup.terms_open || !self.startup_panel_ready() {
+        if !self.whats_new_panel_shown() {
             return;
         }
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -110,7 +115,9 @@ impl App {
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if theme::primary_button(ui, "Accept").clicked() {
+                    let response = theme::primary_button(ui, "Accept");
+                    dialog_auto_focus(ctx, "terms-accept", &response);
+                    if response.clicked() {
                         accept = true;
                     }
                     if theme::ghost_button(ui, "Not now").clicked() {
@@ -119,6 +126,11 @@ impl App {
                 });
             });
 
+        if accept || not_now || escape {
+            if let Some(id) = ctx.memory(|memory| memory.focused()) {
+                ctx.memory_mut(|memory| memory.surrender_focus(id));
+            }
+        }
         if accept {
             self.accept_terms();
         } else if not_now || escape {
@@ -173,12 +185,17 @@ impl App {
                 );
 
                 ui.add_space(12.0);
-                if theme::primary_button(ui, "Close").clicked() {
+                let response = theme::primary_button(ui, "Close");
+                dialog_auto_focus(ctx, "whats-new-close", &response);
+                if response.clicked() {
                     close = true;
                 }
             });
 
         if close || escape {
+            if let Some(id) = ctx.memory(|memory| memory.focused()) {
+                ctx.memory_mut(|memory| memory.surrender_focus(id));
+            }
             self.close_whats_new();
         }
     }

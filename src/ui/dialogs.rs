@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use egui::{Align2, RichText};
 
-use super::common::{card_header, help_text};
+use super::common::{card_header, dialog_auto_focus, help_text};
 
 use crate::app::{suggested_dir, App, DirectCreateRequest, JoinSource};
 use crate::client_provision;
@@ -51,6 +51,292 @@ fn fallback_buttons(
 }
 
 impl App {
+    /// Closable windows and overlays in the order they are drawn. Used to
+    /// remember where focus came from and to close the topmost one with Escape.
+    fn overlay_ids(&self) -> Vec<&'static str> {
+        let mut ids = Vec::new();
+        if self.wizard.open {
+            ids.push("wizard");
+        }
+        if self.new.open {
+            ids.push("new-server");
+        }
+        if self.java_setup.open {
+            ids.push("java-setup");
+        }
+        if self.eula_prompt.is_some() {
+            ids.push("eula");
+        }
+        if self.show_remove.is_some() {
+            ids.push("remove");
+        }
+        if self
+            .selected
+            .as_ref()
+            .and_then(|id| self.server_ui.get(id))
+            .is_some_and(|state| state.confirm_restore.is_some())
+        {
+            ids.push("restore");
+        }
+        if !self.restore_failures.is_empty() {
+            ids.push("restore-failure");
+        }
+        if self.firewall_prompt.is_some() {
+            ids.push("firewall");
+        }
+        if self
+            .selected
+            .as_ref()
+            .and_then(|id| self.server_ui.get(id))
+            .is_some_and(|state| state.confirm_backup_delete.is_some())
+        {
+            ids.push("delete-backup");
+        }
+        if self.show_migration {
+            ids.push("migration");
+        }
+        if self.show_switch_report {
+            ids.push("switch-report");
+        }
+        if self.show_presets {
+            ids.push("presets");
+        }
+        if self.show_multiworld {
+            ids.push("multiworld");
+        }
+        if self.playit.setup.open {
+            ids.push("playit-setup");
+        }
+        if self.update.settings_open {
+            ids.push("app-settings");
+        }
+        if self.defender_confirm_open {
+            ids.push("defender-confirm");
+        }
+        if self.users_ui.open {
+            ids.push("users");
+        }
+        if self.nodes_ui.open {
+            ids.push("nodes");
+        }
+        if self.users_ui.audit_open {
+            ids.push("audit");
+        }
+        if self.feedback.open {
+            ids.push("feedback");
+        }
+        if self.import_menu {
+            ids.push("import-menu");
+        }
+        if self.import_pick.is_some() {
+            ids.push("world-pick");
+        }
+        if self.java_runtimes_open {
+            ids.push("java-runtimes");
+        }
+        if self.hub_open {
+            ids.push("hub");
+        }
+        if self.whats_new_panel_shown() {
+            ids.push("whats-new");
+        }
+        ids
+    }
+
+    /// Tracks the focus that opened each overlay. When the topmost overlay
+    /// closes, focus returns to the control that opened it.
+    pub(crate) fn sync_overlay_focus(&mut self, ctx: &egui::Context) {
+        let list_key = egui::Id::new("crafthost-overlay-list");
+        let stack_key = egui::Id::new("crafthost-overlay-focus-stack");
+        let current = self.overlay_ids();
+        let previous = ctx
+            .data(|data| data.get_temp::<Vec<&'static str>>(list_key))
+            .unwrap_or_default();
+        if current == previous {
+            return;
+        }
+        let common = previous
+            .iter()
+            .zip(current.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut stack = ctx
+            .data(|data| data.get_temp::<Vec<egui::Id>>(stack_key))
+            .unwrap_or_default();
+        if common < previous.len() {
+            let mut restore = None;
+            for _ in common..previous.len() {
+                restore = stack.pop();
+            }
+            if let Some(current) = ctx.memory(|memory| memory.focused()) {
+                ctx.memory_mut(|memory| memory.surrender_focus(current));
+            }
+            if let Some(id) = restore {
+                if id != egui::Id::NULL {
+                    ctx.memory_mut(|memory| memory.request_focus(id));
+                }
+            }
+        }
+        for _ in common..current.len() {
+            let focused = ctx
+                .memory(|memory| memory.focused())
+                .unwrap_or(egui::Id::NULL);
+            stack.push(focused);
+        }
+        ctx.data_mut(|data| {
+            data.insert_temp(list_key, current);
+            data.insert_temp(stack_key, stack);
+        });
+    }
+
+    /// Escape closes the topmost dialog or overlay. Returns true when one was
+    /// open. Blocking sign-in, lock and password-change screens stay open.
+    pub fn close_top_overlay(&mut self) -> bool {
+        if self.whats_new_panel_shown() {
+            self.close_whats_new();
+            return true;
+        }
+        if self.startup.terms_open {
+            self.dismiss_terms();
+            return true;
+        }
+        if self.hub_open {
+            self.hub_open = false;
+            return true;
+        }
+        if self.java_runtimes_open {
+            self.java_runtimes_open = false;
+            self.java_runtimes_remove_confirm = None;
+            return true;
+        }
+        if self.import_pick.take().is_some() {
+            return true;
+        }
+        if self.import_menu {
+            self.import_menu = false;
+            return true;
+        }
+        if self.feedback.open {
+            self.feedback.open = false;
+            return true;
+        }
+        if self.users_ui.audit_open {
+            self.users_ui.audit_open = false;
+            return true;
+        }
+        if self.nodes_ui.open {
+            self.nodes_ui.open = false;
+            return true;
+        }
+        if self.users_ui.open {
+            let users = &mut self.users_ui;
+            if users.confirm_delete.take().is_some()
+                || users.password_for.take().is_some()
+                || users.rename_for.take().is_some()
+                || users.confirm_transfer.take().is_some()
+                || users.share_user.take().is_some()
+            {
+                return true;
+            }
+            self.users_ui.open = false;
+            return true;
+        }
+        if self.defender_confirm_open {
+            self.defender_confirm_open = false;
+            self.defender_error = None;
+            return true;
+        }
+        if self.update.settings_open {
+            self.update.settings_open = false;
+            return true;
+        }
+        if self.playit.setup.open {
+            if self.playit.setup.active {
+                self.playit.cancel_setup();
+            } else {
+                self.playit.setup.open = false;
+            }
+            return true;
+        }
+        if self.show_multiworld {
+            self.show_multiworld = false;
+            return true;
+        }
+        if self.show_presets {
+            self.show_presets = false;
+            return true;
+        }
+        if self.show_switch_report {
+            self.show_switch_report = false;
+            return true;
+        }
+        if self.show_migration {
+            self.show_migration = false;
+            return true;
+        }
+        if let Some(id) = self.selected.clone() {
+            if let Some(state) = self.server_ui.get_mut(&id) {
+                if state.confirm_backup_delete.take().is_some() {
+                    return true;
+                }
+            }
+        }
+        if self.firewall_prompt.take().is_some() {
+            return true;
+        }
+        if !self.restore_failures.is_empty() {
+            self.restore_failures.remove(0);
+            return true;
+        }
+        if let Some(id) = self.selected.clone() {
+            if let Some(state) = self.server_ui.get_mut(&id) {
+                if state.confirm_restore.take().is_some() {
+                    return true;
+                }
+            }
+        }
+        if self.show_remove.take().is_some() {
+            return true;
+        }
+        if self.eula_prompt.take().is_some() {
+            return true;
+        }
+        if self.new.open {
+            if self.new.pending.is_some() {
+                if let Some(pending) = self.new.pending.as_ref() {
+                    pending
+                        .cancel
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    if let Ok(mut progress) = pending.progress.lock() {
+                        progress.message = "Cancelling after the current step...".to_string();
+                    }
+                }
+            } else {
+                self.new.open = false;
+            }
+            return true;
+        }
+        if self.java_setup.open {
+            let running = self
+                .jobs
+                .iter()
+                .any(|job| matches!(&job.kind, crate::app::JobKind::Java { .. }) && !job.finished);
+            if running {
+                self.java_setup
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.java_setup.open = false;
+            return true;
+        }
+        if self.wizard.open {
+            self.wizard.open = false;
+            self.open_settings_after_create = false;
+            return true;
+        }
+        false
+    }
+
     pub fn dialogs(&mut self, ctx: &egui::Context) {
         self.wizard_dialog(ctx);
         self.new_server_dialog(ctx);
@@ -208,7 +494,9 @@ impl App {
                     }
                 });
                 ui.add_space(4.0);
-                if theme::ghost_button(ui, "Close").clicked() {
+                let response = theme::ghost_button(ui, "Close");
+                dialog_auto_focus(ctx, "java-runtimes-close", &response);
+                if response.clicked() {
                     close = true;
                 }
             });
@@ -340,14 +628,22 @@ impl App {
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if active && theme::ghost_button(ui, "Cancel setup").clicked() {
-                        cancel = true;
-                    } else if !active {
-                        if progress.phase == crate::playit::ClaimPhase::Error
-                            && theme::primary_button(ui, "Retry").clicked()
-                        {
+                    if active {
+                        let response = theme::ghost_button(ui, "Cancel setup");
+                        dialog_auto_focus(ctx, "playit-cancel", &response);
+                        if response.clicked() {
+                            cancel = true;
+                        }
+                    } else if progress.phase == crate::playit::ClaimPhase::Error {
+                        let response = theme::primary_button(ui, "Retry");
+                        dialog_auto_focus(ctx, "playit-retry", &response);
+                        if response.clicked() {
                             retry = true;
-                        } else if theme::ghost_button(ui, "Close").clicked() {
+                        }
+                    } else {
+                        let response = theme::ghost_button(ui, "Close");
+                        dialog_auto_focus(ctx, "playit-close", &response);
+                        if response.clicked() {
                             close = true;
                         }
                     }
@@ -468,7 +764,9 @@ impl App {
                             .size(10.5)
                             .color(theme::muted()),
                     );
-                    if theme::ghost_button(ui, "Cancel download").clicked() {
+                    let response = theme::ghost_button(ui, "Cancel download");
+                    dialog_auto_focus(ctx, "java-setup-cancel", &response);
+                    if response.clicked() {
                         cancel = true;
                     }
                 } else if done {
@@ -489,7 +787,9 @@ impl App {
                         );
                     }
                     ui.add_space(6.0);
-                    if theme::primary_button(ui, "Close").clicked() {
+                    let response = theme::primary_button(ui, "Close");
+                    dialog_auto_focus(ctx, "java-setup-close", &response);
+                    if response.clicked() {
                         close = true;
                     }
                 } else {
@@ -505,7 +805,9 @@ impl App {
                     }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if theme::primary_button(ui, "Retry download").clicked() {
+                        let response = theme::primary_button(ui, "Retry download");
+                        dialog_auto_focus(ctx, "java-setup-retry", &response);
+                        if response.clicked() {
                             retry = true;
                         }
                         if theme::ghost_button(ui, "Close").clicked() {
@@ -2269,9 +2571,16 @@ impl App {
                                 .color(theme::muted()),
                         );
                     });
+                    let response = theme::ghost_button(ui, "Cancel");
+                    dialog_auto_focus(ctx, "firewall-running-cancel", &response);
+                    if response.clicked() {
+                        cancel = true;
+                    }
                 } else {
                     ui.horizontal(|ui| {
-                        if theme::primary_button(ui, "Allow Java").clicked() {
+                        let response = theme::primary_button(ui, "Allow Java");
+                        dialog_auto_focus(ctx, "firewall-allow", &response);
+                        if response.clicked() {
                             allow = true;
                         }
                         if theme::ghost_button(ui, "Start without rule").clicked() {
@@ -2346,7 +2655,9 @@ impl App {
                     );
                 }
                 ui.add_space(10.0);
-                if theme::ghost_button(ui, "Close").clicked() {
+                let response = theme::ghost_button(ui, "Close");
+                dialog_auto_focus(ctx, "restore-failure-close", &response);
+                if response.clicked() {
                     close = true;
                 }
             });
@@ -2486,7 +2797,9 @@ impl App {
                     if theme::ghost_button(ui, "Minecraft server folder").clicked() {
                         server = true;
                     }
-                    if theme::ghost_button(ui, "Cancel").clicked() {
+                    let response = theme::ghost_button(ui, "Cancel");
+                    dialog_auto_focus(ctx, "import-menu-cancel", &response);
+                    if response.clicked() {
                         cancel = true;
                     }
                 });
@@ -2550,7 +2863,9 @@ impl App {
                         });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if theme::primary_button(ui, "Import selected world").clicked() {
+                        let response = theme::primary_button(ui, "Import selected world");
+                        dialog_auto_focus(ctx, "world-pick-import", &response);
+                        if response.clicked() {
                             chosen = pick.worlds.get(pick.selected).cloned();
                         }
                         if theme::ghost_button(ui, "Cancel").clicked() {
@@ -2637,7 +2952,9 @@ impl App {
                             .size(10.5)
                             .color(theme::muted()),
                         );
-                        if theme::ghost_button(ui, "Cancel install").clicked() {
+                        let response = theme::ghost_button(ui, "Cancel install");
+                        dialog_auto_focus(ctx, "new-server-cancel-install", &response);
+                        if response.clicked() {
                             cancel = true;
                         }
                     });
@@ -3993,14 +4310,21 @@ impl App {
                             theme::primary_button(ui, "Create server")
                         })
                         .inner;
+                    if can_create {
+                        dialog_auto_focus(ctx, "new-server-create", &response);
+                    }
                     if response.clicked() {
                         create = true;
                     }
+                    let cancel_response = theme::ghost_button(ui, "Cancel");
+                    if !can_create {
+                        dialog_auto_focus(ctx, "new-server-cancel", &cancel_response);
+                    }
+                    if cancel_response.clicked() {
+                        cancel = true;
+                    }
                     if let Some(reason) = disabled_reason {
                         response.on_disabled_hover_text(reason);
-                    }
-                    if theme::ghost_button(ui, "Cancel").clicked() {
-                        cancel = true;
                     }
                 });
                 if let Some(reason) = disabled_reason {
@@ -4310,35 +4634,39 @@ impl App {
                     "https://aka.ms/MinecraftEULA",
                 );
                 ui.add_space(8.0);
-                ui.checkbox(
+                let agree = ui.checkbox(
                     &mut self.eula_agree,
                     "I have read and accept the Minecraft End User License Agreement",
                 );
+                if !self.eula_agree {
+                    dialog_auto_focus(ctx, "eula-agree", &agree);
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let ready = self.eula_agree;
-                    if ui
-                        .add_enabled(
-                            ready,
-                            egui::Button::new(
-                                RichText::new("Accept and start")
-                                    .color(if ready {
-                                        theme::on_accent()
-                                    } else {
-                                        theme::muted()
-                                    })
-                                    .strong(),
-                            )
-                            .fill(if ready {
-                                theme::accent()
-                            } else {
-                                theme::accent_dim()
-                            })
-                            .corner_radius(egui::CornerRadius::ZERO)
-                            .min_size(egui::vec2(0.0, 30.0)),
+                    let response = ui.add_enabled(
+                        ready,
+                        egui::Button::new(
+                            RichText::new("Accept and start")
+                                .color(if ready {
+                                    theme::on_accent()
+                                } else {
+                                    theme::muted()
+                                })
+                                .strong(),
                         )
-                        .clicked()
-                    {
+                        .fill(if ready {
+                            theme::accent()
+                        } else {
+                            theme::accent_dim()
+                        })
+                        .corner_radius(egui::CornerRadius::ZERO)
+                        .min_size(egui::vec2(0.0, 30.0)),
+                    );
+                    if ready {
+                        dialog_auto_focus(ctx, "eula-accept", &response);
+                    }
+                    if response.clicked() {
                         accept = true;
                     }
                     if theme::ghost_button(ui, "Cancel").clicked() {
@@ -4427,7 +4755,9 @@ impl App {
                 );
                 ui.add_space(7.0);
                 ui.horizontal_wrapped(|ui| {
-                    if theme::danger_button(ui, "Delete server and files").clicked() {
+                    let response = theme::danger_button(ui, "Delete server and files");
+                    dialog_auto_focus(ctx, "remove-delete", &response);
+                    if response.clicked() {
                         delete_files = true;
                     }
                     if theme::ghost_button(ui, "Remove from app, keep files").clicked() {
@@ -4524,7 +4854,9 @@ impl App {
                 );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if theme::primary_button(ui, "Restore now").clicked() {
+                    let response = theme::primary_button(ui, "Restore now");
+                    dialog_auto_focus(ctx, "restore-now", &response);
+                    if response.clicked() {
                         restore = true;
                     }
                     if theme::ghost_button(ui, "Cancel").clicked() {
@@ -4578,7 +4910,9 @@ impl App {
                 );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if theme::danger_button(ui, "Delete").clicked() {
+                    let response = theme::danger_button(ui, "Delete");
+                    dialog_auto_focus(ctx, "delete-backup-delete", &response);
+                    if response.clicked() {
                         delete = true;
                     }
                     if theme::ghost_button(ui, "Cancel").clicked() {

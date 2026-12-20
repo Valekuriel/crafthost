@@ -25228,3 +25228,387 @@ fn heartbeat_reports_only_servers_in_the_running_state() {
         "an open app with no running server reports zero"
     );
 }
+
+fn dialog_focus(harness: &Harness<'_, App>) -> Option<egui::Id> {
+    harness.ctx.memory(|memory| memory.focused())
+}
+
+fn focus_main_opener(harness: &mut Harness<'_, App>) -> egui::Id {
+    harness.run_steps(2);
+    harness.get_by_label("Crafthost settings").focus();
+    harness.run_steps(2);
+    dialog_focus(harness).expect("the main opener must be focused")
+}
+
+fn expect_dialog_keyboard(
+    harness: &mut Harness<'_, App>,
+    opener: egui::Id,
+    label: &str,
+    is_open: impl Fn(&App) -> bool,
+    close_with_enter: bool,
+) {
+    harness.run_steps(2);
+    assert!(is_open(harness.state()), "{label} should be open");
+    let inside = dialog_focus(harness)
+        .unwrap_or_else(|| panic!("{label} opened without a focusable element"));
+    assert_ne!(
+        inside, opener,
+        "{label} must move focus from the opener into the dialog"
+    );
+    if close_with_enter {
+        harness.press_key(egui::Key::Enter);
+    } else {
+        harness.press_key(egui::Key::Tab);
+        harness.run_steps(2);
+        assert_ne!(
+            dialog_focus(harness),
+            Some(inside),
+            "{label} must let Tab move focus instead of trapping it"
+        );
+        harness.press_key(egui::Key::Escape);
+    }
+    harness.run_steps(3);
+    assert!(
+        !is_open(harness.state()),
+        "{label} should close on {}",
+        if close_with_enter { "Enter" } else { "Escape" }
+    );
+    assert_eq!(
+        dialog_focus(harness),
+        Some(opener),
+        "{label} should return focus to the control that opened it"
+    );
+}
+
+#[test]
+fn every_dialog_kind_closes_by_keyboard_and_returns_focus() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+    let id = "dialog-keyboard";
+    let dir = server_dir(id);
+    let mut app = make_app(&ctx, vec![server_config(id, "Dialog Keyboard", &dir)]);
+    app.selected = Some(id.to_string());
+    app.show_server_list = false;
+    let mut harness = harness(app);
+    let opener = focus_main_opener(&mut harness);
+
+    // Overlays opened from Settings and the title bar.
+    harness.state_mut().update.settings_open = true;
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "Crafthost settings",
+        |app| app.update.settings_open,
+        true,
+    );
+
+    harness.state_mut().feedback.open = true;
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "Feedback",
+        |app| app.feedback.open,
+        true,
+    );
+
+    harness.state_mut().startup.whats_new_open = true;
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "What's new",
+        |app| app.startup.whats_new_open,
+        true,
+    );
+
+    harness.state_mut().hub_open = true;
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "Crafthost Hub",
+        |app| app.hub_open,
+        true,
+    );
+
+    harness.state_mut().java_runtimes_open = true;
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "Java runtimes",
+        |app| app.java_runtimes_open,
+        true,
+    );
+
+    harness.state_mut().nodes_ui.open = true;
+    expect_dialog_keyboard(&mut harness, opener, "Nodes", |app| app.nodes_ui.open, true);
+
+    harness.state_mut().users_ui.open = true;
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "Users & access",
+        |app| app.users_ui.open,
+        false,
+    );
+
+    harness.state_mut().users_ui.audit_open = true;
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "Audit log",
+        |app| app.users_ui.open || app.users_ui.audit_open,
+        false,
+    );
+
+    // Server creation and setup dialogs.
+    harness.state_mut().wizard.open = true;
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "Server Assistant",
+        |app| app.wizard.open,
+        false,
+    );
+
+    harness.state_mut().new.open = true;
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "New Minecraft server",
+        |app| app.new.open,
+        false,
+    );
+
+    harness.state_mut().java_setup.open = true;
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "Install Java runtime",
+        |app| app.java_setup.open,
+        false,
+    );
+
+    harness.state_mut().playit.setup.open = true;
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "playit.gg setup",
+        |app| app.playit.setup.open,
+        true,
+    );
+
+    harness.state_mut().import_menu = true;
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "Import Minecraft world",
+        |app| app.import_menu,
+        true,
+    );
+
+    harness.state_mut().import_pick = Some(crafthost::app::ImportPickUi {
+        path: dir.clone(),
+        worlds: vec![crafthost::world_import::WorldSource {
+            picked: dir.clone(),
+            kind: crafthost::world_import::WorldKind::Folder(dir.clone()),
+            folder_name: "world".to_string(),
+            level_name: "World".to_string(),
+            version: Some("1.21.4".to_string()),
+            size_bytes: 42,
+            modified: None,
+            origin: "test".to_string(),
+        }],
+        selected: 0,
+    });
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "Choose a world",
+        |app| app.import_pick.is_some(),
+        false,
+    );
+
+    harness.state_mut().show_migration = true;
+    harness.state_mut().migration_server = Some(id.to_string());
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "Switch server software",
+        |app| app.show_migration,
+        true,
+    );
+
+    harness.state_mut().show_switch_report = true;
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "Switch report",
+        |app| app.show_switch_report,
+        true,
+    );
+
+    harness.state_mut().show_presets = true;
+    harness.state_mut().preset_server = Some(id.to_string());
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "Server presets",
+        |app| app.show_presets,
+        true,
+    );
+
+    harness.state_mut().show_multiworld = true;
+    harness.state_mut().multiworld_server = Some(id.to_string());
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "Multiworld setup",
+        |app| app.show_multiworld,
+        true,
+    );
+
+    // Confirmations and delete/restore dialogs.
+    harness.state_mut().eula_prompt = Some(id.to_string());
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "Minecraft EULA",
+        |app| app.eula_prompt.is_some(),
+        false,
+    );
+
+    harness.state_mut().show_remove = Some(id.to_string());
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "Delete server",
+        |app| app.show_remove.is_some(),
+        false,
+    );
+
+    harness
+        .state_mut()
+        .server_ui
+        .entry(id.to_string())
+        .or_default()
+        .confirm_restore = Some(dir.join("backups/backup.zip"));
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "Restore backup",
+        |app| {
+            app.server_ui
+                .get("dialog-keyboard")
+                .is_some_and(|state| state.confirm_restore.is_some())
+        },
+        false,
+    );
+
+    harness
+        .state_mut()
+        .server_ui
+        .entry(id.to_string())
+        .or_default()
+        .confirm_backup_delete = Some(dir.join("backups/old.zip"));
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "Delete backup",
+        |app| {
+            app.server_ui
+                .get("dialog-keyboard")
+                .is_some_and(|state| state.confirm_backup_delete.is_some())
+        },
+        false,
+    );
+
+    harness
+        .state_mut()
+        .restore_failures
+        .push(crafthost::app::RestoreFailure {
+            archive: "broken.zip".to_string(),
+            detail: "The archive could not be read.".to_string(),
+        });
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "Restore failed",
+        |app| !app.restore_failures.is_empty(),
+        true,
+    );
+
+    harness.state_mut().firewall_prompt = Some(crafthost::app::FirewallPrompt {
+        server_id: id.to_string(),
+        java: "java".to_string(),
+    });
+    expect_dialog_keyboard(
+        &mut harness,
+        opener,
+        "Windows Firewall",
+        |app| app.firewall_prompt.is_some(),
+        false,
+    );
+
+    #[cfg(windows)]
+    {
+        harness.state_mut().defender_confirm_open = true;
+        expect_dialog_keyboard(
+            &mut harness,
+            opener,
+            "Fix Windows Defender warning",
+            |app| app.defender_confirm_open,
+            false,
+        );
+    }
+
+    // The server still exists after only closing its confirmation dialogs.
+    assert!(harness.state().cfg.find(id).is_some());
+}
+
+#[test]
+fn enter_accepts_terms_and_nested_notes_return_focus_to_settings() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = settled_ctx();
+
+    let mut cfg = startup_config(crafthost::version::VERSION);
+    cfg.accepted_terms_version.clear();
+    cfg.accepted_terms_hash.clear();
+    cfg.accepted_privacy_hash.clear();
+    let mut terms = harness(startup_app(&ctx, cfg));
+    terms.run_steps(2);
+    assert!(terms.state().startup.terms_open);
+    let focused = dialog_focus(&terms).expect("Terms must open with Accept focused");
+    assert_ne!(focused, egui::Id::NULL);
+    terms.press_key(egui::Key::Enter);
+    terms.run_steps(3);
+    assert!(!terms.state().startup.terms_open);
+    assert_eq!(
+        AppConfig::load().accepted_terms_version,
+        crafthost::version::VERSION
+    );
+    drop(terms);
+
+    let id = "nested-notes-focus";
+    let dir = server_dir(id);
+    let mut app = make_app(&ctx, vec![server_config(id, "Nested Notes", &dir)]);
+    app.update.settings_open = true;
+    let mut view = harness(app);
+    view.run_steps(2);
+    view.get_by_label("What's new").focus();
+    view.run_steps(2);
+    let chip = dialog_focus(&view).expect("settings chip focused");
+    view.state_mut().open_whats_new();
+    view.run_steps(2);
+    assert!(view.state().startup.whats_new_open);
+    assert_ne!(dialog_focus(&view), Some(chip));
+    view.press_key(egui::Key::Escape);
+    view.run_steps(3);
+    assert!(!view.state().startup.whats_new_open);
+    assert!(view.state().update.settings_open, "settings stay open");
+    assert_eq!(
+        dialog_focus(&view),
+        Some(chip),
+        "closing the notes returns focus to the settings chip"
+    );
+}

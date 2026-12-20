@@ -9,6 +9,8 @@ use egui::{Align, Align2, Layout, RichText, Vec2};
 use crate::app::App;
 use crate::theme;
 
+use super::common::dialog_auto_focus;
+
 fn start_mode_label(mode: &str) -> &'static str {
     match mode {
         "panel" => "Web panel",
@@ -248,7 +250,11 @@ impl App {
                 }
                 for (key, title, description) in entries {
                     ui.horizontal_wrapped(|ui| {
-                        if theme::ghost_button(ui, title).clicked() {
+                        let response = theme::ghost_button(ui, title);
+                        if key == "desktop" {
+                            dialog_auto_focus(ctx, "hub-desktop", &response);
+                        }
+                        if response.clicked() {
                             action = Some(key);
                         }
                         if !android && key == last_mode && key != "settings" && key != "accounts" {

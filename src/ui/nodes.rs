@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Align2, RichText};
 
-use super::common::{card_header, help_text};
+use super::common::{card_header, dialog_auto_focus, help_text};
 use crate::app::App;
 use crate::audit;
 use crate::node::{
@@ -952,7 +952,9 @@ impl App {
                     },
                 );
                 ui.add_space(6.0);
-                if theme::ghost_button(ui, "Close").clicked() {
+                let response = theme::ghost_button(ui, "Close");
+                dialog_auto_focus(ctx, "nodes-close", &response);
+                if response.clicked() {
                     close_clicked = true;
                 }
             });

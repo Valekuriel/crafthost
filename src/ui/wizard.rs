@@ -13,6 +13,8 @@ use crate::theme;
 use crate::ui::nodes::stats_line;
 use crate::wizard::{self, Purpose, Step, WorldChoice};
 
+use super::common::dialog_auto_focus;
+
 enum Action {
     Close,
     Manual,
@@ -212,7 +214,9 @@ impl App {
                         }
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            if theme::primary_button(ui, "Quick setup").clicked() {
+                            let response = theme::primary_button(ui, "Quick setup");
+                            dialog_auto_focus(ctx, "wizard-quick", &response);
+                            if response.clicked() {
                                 action = Some(Action::Quick);
                             }
                             if theme::ghost_button(ui, "Guided setup").clicked() {
@@ -668,7 +672,11 @@ impl App {
                             && port_ok
                             && loader_ready
                             && remote_software_ok;
-                        if theme::primary_button_enabled(ui, "Create server", can_create).clicked() {
+                        let response = theme::primary_button_enabled(ui, "Create server", can_create);
+                        if can_create {
+                            dialog_auto_focus(ctx, "wizard-create", &response);
+                        }
+                        if response.clicked() {
                             action = Some(Action::Create);
                         }
                         if !loader_ready {
@@ -690,13 +698,33 @@ impl App {
                         if theme::ghost_button(ui, "Back").clicked() {
                             action = Some(Action::Back);
                         }
-                        if w.step != Step::Review
-                            && theme::primary_button(ui, "Next").clicked()
-                        {
-                            action = Some(Action::Next);
+                        if w.step != Step::Review {
+                            let response = theme::primary_button(ui, "Next");
+                            dialog_auto_focus(
+                                ctx,
+                                match w.step {
+                                    Step::Purpose => "wizard-next-purpose",
+                                    Step::Software => "wizard-next-software",
+                                    Step::Identity => "wizard-next-identity",
+                                    Step::World => "wizard-next-world",
+                                    Step::Memory => "wizard-next-memory",
+                                    Step::Port => "wizard-next-port",
+                                    Step::Access => "wizard-next-access",
+                                    Step::Pro => "wizard-next-pro",
+                                    _ => "wizard-next-other",
+                                },
+                                &response,
+                            );
+                            if response.clicked() {
+                                action = Some(Action::Next);
+                            }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if theme::ghost_button(ui, "Cancel").clicked() {
+                            let response = theme::ghost_button(ui, "Cancel");
+                            if w.step == Step::Review {
+                                dialog_auto_focus(ctx, "wizard-cancel-review", &response);
+                            }
+                            if response.clicked() {
                                 action = Some(Action::Close);
                             }
                         });

@@ -3,7 +3,7 @@
 
 use egui::{Align, Align2, Layout, RichText};
 
-use super::common::{card_header, help_text};
+use super::common::{card_header, dialog_auto_focus, help_text};
 use crate::app::App;
 use crate::audit;
 use crate::theme;
@@ -121,6 +121,7 @@ impl App {
                     theme::chip(ui, actor.role.label(), role_color(actor.role));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let sign_out = theme::ghost_button(ui, "Sign out");
+                        dialog_auto_focus(ctx, "users-sign-out", &sign_out);
                         if sign_out.clicked() {
                             action = Some(UserAction::SignOut);
                         }
@@ -379,7 +380,9 @@ impl App {
                     };
                     theme::chip(ui, &count, theme::muted());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if theme::ghost_button(ui, "Close").clicked() {
+                        let response = theme::ghost_button(ui, "Close");
+                        dialog_auto_focus(ctx, "audit-close", &response);
+                        if response.clicked() {
                             close = true;
                         }
                         if theme::ghost_button(ui, "Refresh").clicked() {
@@ -682,7 +685,7 @@ impl App {
                 ui.add_space(6.0);
                 let password =
                     labelled_input(ui, "Password", &mut state.lock_password, 360.0, true);
-                password.request_focus();
+                dialog_auto_focus(ctx, "lock-password", &password);
                 let entered =
                     password.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                 if let Some(error) = &state.lock_error {
@@ -737,13 +740,14 @@ impl App {
                     .color(theme::text()),
                 );
                 ui.add_space(6.0);
-                labelled_input(
+                let new_password = labelled_input(
                     ui,
                     "New password",
                     &mut state.own_password,
                     380.0,
                     true,
                 );
+                dialog_auto_focus(ctx, "forced-password", &new_password);
                 let confirm = labelled_input(
                     ui,
                     "Confirm new password",
@@ -808,7 +812,7 @@ impl App {
                 );
                 ui.add_space(6.0);
                 let user = labelled_input(ui, "User name", &mut state.login_username, 360.0, false);
-                user.request_focus();
+                dialog_auto_focus(ctx, "login-user", &user);
                 let password =
                     labelled_input(ui, "Password", &mut state.login_password, 360.0, true);
                 let entered =

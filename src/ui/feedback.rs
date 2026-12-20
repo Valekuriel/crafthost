@@ -4,6 +4,8 @@ use crate::app::App;
 use crate::feedback::{self, Category};
 use crate::theme;
 
+use super::common::dialog_auto_focus;
+
 impl App {
     /// Poll the background send once per frame. Kept with the panel so the
     /// dialog and the state transitions that follow it stay in one place.
@@ -180,10 +182,19 @@ impl App {
                     ui.add_space(8.0);
 
                     ui.horizontal(|ui| {
-                        if theme::primary_button_enabled(ui, "Send feedback", can_send).clicked() {
+                        let send_response =
+                            theme::primary_button_enabled(ui, "Send feedback", can_send);
+                        if can_send {
+                            dialog_auto_focus(ctx, "feedback-send", &send_response);
+                        }
+                        if send_response.clicked() {
                             send = true;
                         }
-                        if theme::ghost_button(ui, "Close").clicked() {
+                        let close_response = theme::ghost_button(ui, "Close");
+                        if !can_send {
+                            dialog_auto_focus(ctx, "feedback-close", &close_response);
+                        }
+                        if close_response.clicked() {
                             close = true;
                         }
                     });

@@ -35,3 +35,16 @@ pub(super) fn card_header(
 pub(super) fn help_text(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(10.0).color(theme::muted()));
 }
+
+/// Puts keyboard focus on a dialog's default action on the frame the dialog
+/// (or a new step of it) appears. The frame number is stored per key, so a
+/// dialog that stays open does not steal focus back from the user.
+pub(super) fn dialog_auto_focus(ctx: &egui::Context, key: &'static str, response: &egui::Response) {
+    let id = egui::Id::new(("crafthost-dialog-autofocus", key));
+    let frame = ctx.cumulative_pass_nr();
+    let last = ctx.data(|data| data.get_temp::<u64>(id));
+    if last.is_none_or(|last| frame > last.saturating_add(1)) {
+        response.request_focus();
+    }
+    ctx.data_mut(|data| data.insert_temp(id, frame));
+}

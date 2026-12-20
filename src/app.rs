@@ -14263,6 +14263,13 @@ impl App {
         self.tick(ctx);
         self.sync_dashboard();
 
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) && self.close_top_overlay() {
+            ctx.input_mut(|input| {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            });
+            ctx.request_repaint();
+        }
+
         if self.maybe_update_on_exit(ctx) {
             return;
         }
@@ -14576,8 +14583,11 @@ impl App {
                 .show(ctx, |ui| self.main_panel(ui));
         }
 
+        self.sync_overlay_focus(ctx);
         self.dialogs(ctx);
+        self.sync_overlay_focus(ctx);
         self.whats_new_panel(ctx);
+        self.sync_overlay_focus(ctx);
     }
 }
 

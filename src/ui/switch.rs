@@ -4,6 +4,8 @@ use crate::app::App;
 use crate::migration::{ContentAction, Report};
 use crate::theme;
 
+use super::common::dialog_auto_focus;
+
 impl App {
     /// The saved switch report. It is opened after a switch and from the Setup
     /// card later, so the owner can read what happened after the moment passes.
@@ -37,7 +39,9 @@ impl App {
                 }
                 ui.add_space(8.0);
                 ui.separator();
-                if theme::ghost_button(ui, "Close").clicked() {
+                let response = theme::ghost_button(ui, "Close");
+                dialog_auto_focus(ctx, "switch-report-close", &response);
+                if response.clicked() {
                     close = true;
                 }
             });

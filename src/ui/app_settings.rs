@@ -5,7 +5,7 @@ use egui::{Align2, RichText};
 use crate::app::App;
 use crate::theme;
 
-use super::common::{card_header, help_text};
+use super::common::{card_header, dialog_auto_focus, help_text};
 
 fn shorten_update_notes(notes: &str) -> String {
     let cleaned = notes.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -110,7 +110,9 @@ impl App {
                     },
                 );
                 ui.add_space(8.0);
-                if theme::ghost_button(ui, "Close").clicked() {
+                let response = theme::ghost_button(ui, "Close");
+                dialog_auto_focus(ctx, "app-settings-close", &response);
+                if response.clicked() {
                     close = true;
                 }
             });
@@ -322,7 +324,9 @@ impl App {
                     });
                 } else {
                     ui.horizontal(|ui| {
-                        if theme::primary_button(ui, "Add exclusion").clicked() {
+                        let response = theme::primary_button(ui, "Add exclusion");
+                        dialog_auto_focus(ctx, "defender-add", &response);
+                        if response.clicked() {
                             confirm = true;
                         }
                         if theme::ghost_button(ui, "Cancel").clicked() {
