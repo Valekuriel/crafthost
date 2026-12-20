@@ -914,17 +914,22 @@ mod tests {
         assert_eq!(page.hits[0].downloads_label(), "12.3k");
     }
 
+    fn project(server_side: Option<&str>) -> ProjectHit {
+        ProjectHit {
+            server_side: server_side.map(str::to_string),
+            ..ProjectHit::default()
+        }
+    }
+
     #[test]
     fn client_only_shader_and_modpack_are_recognized() {
-        let mut shader = ProjectHit::default();
-        shader.server_side = Some("required".to_string());
+        let shader = project(Some("required"));
         assert_eq!(
             server_part(ContentKind::Shaders, &shader, &[]),
             ServerPart::ClientOnly
         );
 
-        let mut modpack = ProjectHit::default();
-        modpack.server_side = Some("unsupported".to_string());
+        let modpack = project(Some("unsupported"));
         assert_eq!(
             server_part(
                 ContentKind::Modpacks,
@@ -934,46 +939,41 @@ mod tests {
             ServerPart::ClientOnly
         );
 
-        let mut unknown = ProjectHit::default();
-        unknown.server_side = None;
         assert_eq!(
-            server_part(ContentKind::Modpacks, &unknown, &[]),
+            server_part(ContentKind::Modpacks, &ProjectHit::default(), &[]),
             ServerPart::ClientOnly
         );
 
         let mut client_only_version = version("1", &["26.4"], &["fabric"], "Pack.mrpack");
         client_only_version.environment = "client_only".to_string();
-        modpack.server_side = Some("required".to_string());
+        let declared = project(Some("required"));
         assert_eq!(
-            server_part(ContentKind::Modpacks, &modpack, &[client_only_version]),
+            server_part(ContentKind::Modpacks, &declared, &[client_only_version]),
             ServerPart::ClientOnly
         );
     }
 
     #[test]
     fn modpack_with_a_server_part_and_normal_server_content_are_not_client_only() {
-        let mut modpack = ProjectHit::default();
-        modpack.server_side = Some("required".to_string());
+        let modpack = project(Some("required"));
         let server_version = version("1", &["26.4"], &["fabric"], "Pack.mrpack");
         assert_eq!(
             server_part(ContentKind::Modpacks, &modpack, &[server_version]),
             ServerPart::HasServerPart
         );
 
-        modpack.server_side = Some("optional".to_string());
+        let optional = project(Some("optional"));
         assert_eq!(
-            server_part(ContentKind::Modpacks, &modpack, &[]),
+            server_part(ContentKind::Modpacks, &optional, &[]),
             ServerPart::HasServerPart
         );
 
-        let mut normal_mod = ProjectHit::default();
-        normal_mod.server_side = Some("required".to_string());
+        let normal_mod = project(Some("required"));
         assert_eq!(
             server_part(ContentKind::Mods, &normal_mod, &[]),
             ServerPart::HasServerPart
         );
-        let mut resource_pack = ProjectHit::default();
-        resource_pack.server_side = Some("unsupported".to_string());
+        let resource_pack = project(Some("unsupported"));
         assert_eq!(
             server_part(ContentKind::ResourcePacks, &resource_pack, &[]),
             ServerPart::HasServerPart
