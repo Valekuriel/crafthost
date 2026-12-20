@@ -202,7 +202,12 @@ fn parse_status_body(body: &[u8]) -> Result<String, StatusError> {
         ));
     }
     let start = cursor.position() as usize;
-    let text = std::str::from_utf8(&body[start..start + length]).map_err(|err| {
+    let json = body
+        .get(start..start.saturating_add(length))
+        .ok_or_else(|| {
+            StatusError::malformed("The status response ended before its JSON was complete.")
+        })?;
+    let text = std::str::from_utf8(json).map_err(|err| {
         StatusError::malformed(format!("The status response was not valid UTF-8: {err}"))
     })?;
     Ok(text.to_string())

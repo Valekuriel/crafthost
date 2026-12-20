@@ -409,17 +409,20 @@ fn modified_unix(path: &Path) -> i64 {
 fn archive_key(name: &str) -> (String, u32) {
     let stem = name.strip_suffix(".zip").unwrap_or(name);
     let parts: Vec<&str> = stem.split('-').collect();
-    for index in 0..parts.len().saturating_sub(1) {
-        if parts[index].len() == 8
-            && parts[index].chars().all(|ch| ch.is_ascii_digit())
-            && parts[index + 1].len() == 6
-            && parts[index + 1].chars().all(|ch| ch.is_ascii_digit())
+    for (index, pair) in parts.windows(2).enumerate() {
+        let [date, time] = pair else {
+            continue;
+        };
+        if date.len() == 8
+            && date.chars().all(|ch| ch.is_ascii_digit())
+            && time.len() == 6
+            && time.chars().all(|ch| ch.is_ascii_digit())
         {
             let serial = parts
                 .get(index + 2)
                 .and_then(|part| part.parse().ok())
                 .unwrap_or(1);
-            return (format!("{}-{}", parts[index], parts[index + 1]), serial);
+            return (format!("{date}-{time}"), serial);
         }
     }
     (stem.to_string(), 0)

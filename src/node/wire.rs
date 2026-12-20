@@ -606,7 +606,10 @@ fn content_length(headers: &[(String, String)]) -> Result<usize, String> {
     if values.len() > 1 {
         return Err("duplicate Content-Length header".to_string());
     }
-    values[0]
+    values
+        .first()
+        .copied()
+        .ok_or_else(|| "invalid Content-Length header".to_string())?
         .parse::<usize>()
         .map_err(|_| "invalid Content-Length header".to_string())
 }

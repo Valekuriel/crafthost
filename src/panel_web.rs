@@ -2161,16 +2161,14 @@ fn percent_decode(input: &str, plus_as_space: bool) -> Result<String, PanelError
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        match bytes[index] {
-            b'%' => {
-                if index + 2 >= bytes.len() {
+        match bytes.get(index).copied() {
+            Some(b'%') => {
+                let Some(high) = bytes.get(index + 1).copied().and_then(hex_value) else {
                     return Err(PanelError::BadRequest(
                         "The request address contains invalid encoding.".to_string(),
                     ));
-                }
-                let high = hex_value(bytes[index + 1]);
-                let low = hex_value(bytes[index + 2]);
-                let (Some(high), Some(low)) = (high, low) else {
+                };
+                let Some(low) = bytes.get(index + 2).copied().and_then(hex_value) else {
                     return Err(PanelError::BadRequest(
                         "The request address contains invalid encoding.".to_string(),
                     ));
@@ -2178,14 +2176,15 @@ fn percent_decode(input: &str, plus_as_space: bool) -> Result<String, PanelError
                 out.push((high << 4) | low);
                 index += 3;
             }
-            b'+' if plus_as_space => {
+            Some(b'+') if plus_as_space => {
                 out.push(b' ');
                 index += 1;
             }
-            byte => {
+            Some(byte) => {
                 out.push(byte);
                 index += 1;
             }
+            None => break,
         }
     }
     String::from_utf8(out)
