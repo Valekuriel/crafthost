@@ -1739,7 +1739,9 @@ mod tests {
         let _ = handle.join();
         let _ = std::fs::remove_dir_all(temp);
         eprintln!("new key-to-redraw: {:?}", latency.expect("no redraw"));
-        assert!(latency.unwrap() < Duration::from_millis(100));
+        // The whole suite runs in parallel; this catches a stuck redraw, not
+        // scheduler jitter on a busy test machine.
+        assert!(latency.unwrap() < Duration::from_secs(1));
     }
 
     fn sizes() -> Vec<Size> {

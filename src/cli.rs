@@ -3256,6 +3256,9 @@ const POWERSHELL_COMPLETION: &str = r#"Register-ArgumentCompleter -Native -Comma
 mod tests {
     use super::*;
 
+    /// The two guided-create default tests probe the same real loopback port.
+    static GUIDED_DEFAULTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn parses_the_documented_commands() {
         let parse = |args: &[&str]| {
@@ -3520,6 +3523,9 @@ mod tests {
     fn guided_create_accepts_enter_for_every_default() {
         use std::io::Cursor;
 
+        let _defaults = GUIDED_DEFAULTS_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let config = AppConfig::default();
         let base = std::env::temp_dir().join(format!("crafthost-guided-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -3560,6 +3566,9 @@ mod tests {
     fn guided_create_repeats_an_invalid_answer_then_uses_the_defaults() {
         use std::io::Cursor;
 
+        let _defaults = GUIDED_DEFAULTS_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let config = AppConfig::default();
         let base =
             std::env::temp_dir().join(format!("crafthost-guided-bad-{}", std::process::id()));
