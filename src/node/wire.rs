@@ -264,11 +264,12 @@ impl WireResponse {
     }
 
     pub fn error(message: impl Into<String>) -> Self {
+        let message: String = message.into();
         Self {
             version: PROTOCOL_VERSION,
             ok: false,
             reply: None,
-            error: Some(message.into()),
+            error: Some(crate::redact::text(&message)),
         }
     }
 }
@@ -627,7 +628,7 @@ fn json_response(status: u16, response: &WireResponse) -> HttpResponse {
 fn bridge_error_body(message: &str) -> Vec<u8> {
     format!(
         r#"{{"version":{PROTOCOL_VERSION},"ok":false,"error":{}}}"#,
-        json_string(message)
+        json_string(&crate::redact::text(message))
     )
     .into_bytes()
 }
@@ -721,7 +722,7 @@ pub fn handle_authorized_http_request(
 /// status and the protocol version are checked.
 pub fn parse_wire_response(response: &HttpResponse) -> Result<WireResponse, String> {
     let wire: WireResponse = serde_json::from_slice(&response.body)
-        .map_err(|error| format!("invalid node protocol reply: {error}"))?;
+        .map_err(|error| crate::redact::text(&format!("invalid node protocol reply: {error}")))?;
     if wire.version != PROTOCOL_VERSION {
         return Err(format!(
             "unsupported node protocol version {}; expected {PROTOCOL_VERSION}",
@@ -1311,5 +1312,31 @@ mod tests {
         }
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn wire_errors_mask_tokens_passwords_and_home_user_names() {
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let response = WireResponse::error(format!(
+            "node failed at C:\\Users\\Joris\\node token={token} password=hunter2 node_token=abc123secret"
+        ));
+        let error = response.error.unwrap_or_default();
+        for secret in [token, "hunter2", "abc123secret", "Joris"] {
+            assert!(!error.contains(secret), "{secret:?} leaked in {error:?}");
+        }
+        assert!(error.contains("[redacted]"), "{error:?}");
+        assert!(error.contains("[home]"), "{error:?}");
+
+        let fallback = String::from_utf8(bridge_error_body(
+            "bridge token=abc123secret at C:\\Users\\Joris\\bridge",
+        ))
+        .unwrap();
+        for secret in ["abc123secret", "Joris"] {
+            assert!(
+                !fallback.contains(secret),
+                "{secret:?} leaked in {fallback:?}"
+            );
+        }
+        assert!(fallback.contains("[redacted]") && fallback.contains("[home]"));
     }
 }
