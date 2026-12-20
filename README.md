@@ -56,17 +56,30 @@ when arguments are present, so a double click still opens the window.
     crafthost logs <server> [--follow]
     crafthost create <name> --software <paper|vanilla|fabric|quilt|forge|neoforge> --version <v> --port <p> --ram <size>
     crafthost backup <server>
+    crafthost login [user]
+    crafthost logout
+    crafthost node [--port <port>] [--bind <ip>]
+    crafthost node pair [--address <url>] [--port <port>]
     crafthost mode install
     crafthost mode portable [--path <dir>]
-    crafthost open
+    crafthost gui
     crafthost completions <bash|zsh|fish|powershell>
+    crafthost cli
     crafthost tui
+    crafthost --version
 
 Server names are case-insensitive. Every command calls the same `App` and
 `Runtime` methods as the desktop UI; the CLI only formats output and pumps the
 same background jobs. `create` uses `<data folder>/servers/<name>` unless
-`--dir` is given. Exit codes are 0 for success, 1 for an operation error and 2
-for invalid arguments. Errors are one line and include a one-line hint.
+`--dir` is given. Its other options are `--world <new|path>`, `--pro-mode` and
+`--accept-eula`; run `crafthost` without arguments for the full help. Exit codes
+are 0 for success, 1 for an operation error and 2 for invalid arguments. Errors
+are one line and include a one-line hint.
+
+`login` and `logout` manage only the command-line session in the central panel
+store and never sign the desktop app in or out. `node` runs the headless HTTPS
+node agent, and `node pair` prints a short-lived pairing code without opening a
+socket. On a shared machine, sign out with `crafthost logout`.
 
 `crafthost tui` opens the arrow-key menu with the server list, start/stop, live
 logs, backups and the entry `Open desktop`. The desktop title bar has the
@@ -146,13 +159,16 @@ It does not publish a release. Each package installs the same single binary at
 `/usr/bin/crafthost`, a desktop entry and a 256 px icon. The AppImage also adds
 its menu entry and icon to `$XDG_DATA_HOME` on first run.
 
-What's new in 0.2.8
+What's new in 0.4.2
 -------------------
 
-- The flat warm-grey redesign now covers every screen. The palette, sharp edges, quiet borders and amber accent are the same in the title bar, sidebar, server view, tabs and dialogs.
-- The server list is a dense table. Status, players, uptime, memory and actions are in one row for each server.
-- Mods and plugins results use a single-column list instead of a grid of cards.
-- Long Players and Settings pages scroll, so every control stays reachable at the minimum window size.
+- Windows: the Defender exclusion fix works again.
+- Remote nodes: HTTPS node agent with enrollment and pairing, remote Modrinth install, remote server delete with files, and `--bind` for reachable addresses. The node list shows status, agent version and last response; reconnect uses backoff, and a restart keeps running servers as running (untracked) without a double start.
+- Web panel security: CSRF protection, a new session id after login, brute-force limits, path traversal and symlink checks, request and upload size limits, certificate pinning and private secret files.
+- Audit log: filters by user, action and time range plus CSV and JSON export in the desktop app and web panel. The newest 500 entries load, and `audit.jsonl` keeps the full log.
+- Admin controls: password reset with forced change, deactivate and reactivate accounts, API keys with expiry and revoke, and optional two-factor login with a QR code and recovery codes.
+- Linux: systemd unit templates for the panel and node, reverse proxy examples, and upgrade and rollback docs.
+- Performance: server cards, audit rows and the Installed list lay out only what is visible or changed. The Installed list reads its folders once and refreshes after actions or a refresh click, and Settings and Nodes read cached disk and node values prepared in the frame tick.
 
 Java runtime
 ------------

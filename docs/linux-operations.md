@@ -87,6 +87,19 @@ journalctl -u crafthost-panel.service -f
 journalctl -u crafthost-node.service -f
 ```
 
+To pair a remote node with the desktop app, run this on the node machine after
+the node service is running:
+
+```sh
+crafthost node pair --address https://node.example.invalid:38412
+```
+
+`crafthost node pair` prints an 8-character code, the address, the port and the
+certificate fingerprint. It opens no socket. Enter the code under
+**Nodes > Pairing code** in the desktop app. The pairing code is valid for 10
+minutes and works once. Replace `node.example.invalid` with the address the
+desktop uses to reach the node; the default port is `38412`.
+
 The shared panel data folder is `/var/lib/crafthost` in the template. It
 contains `config.json` (accounts, servers, shares, nodes, sessions, keys and
 audit metadata), generated TLS identities and tokens, and process state.
