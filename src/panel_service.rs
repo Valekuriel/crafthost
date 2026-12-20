@@ -4654,10 +4654,21 @@ impl PanelService {
                 continue;
             }
             let lower = entry.name.to_ascii_lowercase();
-            let (base_name, disabled) = if let Some(base) = lower.strip_suffix(".disabled") {
-                (entry.name[..base.len()].to_string(), true)
-            } else {
-                (entry.name.clone(), false)
+            let (base_name, disabled) = {
+                let bytes = entry.name.as_bytes();
+                let strip = bytes.len().saturating_sub(".disabled".len());
+                let has_suffix = lower.ends_with(".disabled")
+                    && bytes
+                        .get(strip..)
+                        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".disabled"));
+                if has_suffix {
+                    match entry.name.get(..strip) {
+                        Some(base) => (base.to_string(), true),
+                        None => (entry.name.clone(), false),
+                    }
+                } else {
+                    (entry.name.clone(), false)
+                }
             };
             let lower_base = base_name.to_ascii_lowercase();
             if !(lower_base.ends_with(".jar") || lower_base.ends_with(".zip")) {
@@ -5645,6 +5656,17 @@ mod tests {
             .set_mod_enabled("u-owner", "s1", "plugins", "sample.jar.disabled", true)
             .unwrap();
         assert!(!enabled.files[0].disabled);
+
+        let unicode_name = format!("{}.jar.disabled", "İ".repeat(10));
+        fs::write(server_dir.join("plugins").join(&unicode_name), b"jar").unwrap();
+        let unicode_mods = service.mods("u-viewer", "s1", None).unwrap();
+        let unicode_mod = unicode_mods
+            .files
+            .iter()
+            .find(|file| file.name == unicode_name)
+            .expect("the unicode mod is listed");
+        assert!(unicode_mod.disabled);
+        assert_eq!(unicode_mod.base_name, format!("{}.jar", "İ".repeat(10)));
 
         let worlds = service.worlds("u-viewer", "s1").unwrap();
         assert_eq!(worlds.active, "world");
