@@ -154,6 +154,7 @@ table.dense td {
 table.dense tbody tr:hover { background: var(--card); }
 table.dense tbody tr.selected { background: var(--selected); }
 table.dense tbody tr.clickable { cursor: pointer; }
+table.dense tbody tr.clickable:focus-visible { background: var(--selected); outline: 2px solid var(--accent); outline-offset: -2px; }
 .server-table td:first-child { width: 100%; }
 .sidebar-section { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
 .node-table td { font-size: 11.5px; }

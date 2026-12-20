@@ -52,6 +52,19 @@
     return node;
   }
 
+  // Clickable table rows must also work from the keyboard. Inner buttons keep
+  // their own Enter and Space handling.
+  function makeRowKeyboardClickable(row) {
+    row.tabIndex = 0;
+    row.addEventListener('keydown', (event) => {
+      if (event.target !== row) return;
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        row.click();
+      }
+    });
+  }
+
   function formatBytes(bytes) {
     const value = Number(bytes) || 0;
     if (value < 1024) return `${value} B`;
@@ -834,6 +847,7 @@
           openFile(entry.path);
         }
       });
+      makeRowKeyboardClickable(row);
       const name = entry.is_dir ? `${entry.name}/` : entry.name;
       const nameCell = el('td', entry.is_dir ? 'folder' : '', name);
       nameCell.dataset.label = 'Name';
