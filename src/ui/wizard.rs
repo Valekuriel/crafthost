@@ -122,11 +122,18 @@ impl App {
         let java_ready = java_majors.iter().any(|major| *major >= required)
             || crate::java_runtime::shared_runtime_root(required).is_dir();
         let java_busy = self.java_setup.open && self.java_setup.major == required;
-        let java_error = self.java_setup.error.clone();
+        let java_error = self
+            .java_setup
+            .error
+            .clone()
+            .map(|error| crate::redact::text(&error));
         let loader_ready =
             !self.wizard.software.needs_loader() || !self.loader_catalog.versions.is_empty();
         let loader_loading = self.loader_async.running();
-        let loader_error = self.loader_error.clone();
+        let loader_error = self
+            .loader_error
+            .clone()
+            .map(|error| crate::redact::text(&error));
         let can_pick_node = self.can_manage_nodes();
         let node_stats = self.nodes_ui.stats.clone();
         let node_options: Vec<(String, String, Option<node::NodeStats>)> = {
@@ -730,7 +737,8 @@ impl App {
                         });
                     });
                 }
-                if let Some(error) = &w.error {
+                if let Some(error) = w.error.as_deref().map(crate::redact::text) {
+                    let error = &error;
                     ui.add_space(4.0);
                     warning(ui, error);
                 }

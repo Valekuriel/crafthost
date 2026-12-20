@@ -20689,6 +20689,41 @@ fn persistent_error_banner_shows_the_full_message_and_dismisses() {
 }
 
 #[test]
+fn error_banner_and_toast_mask_secrets_and_home_paths() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, Vec::new());
+    let mut harness = harness(app);
+    let raw =
+        "Could not read C:\\Users\\Joris\\AppData\\config.json: password=hunter2 token=abc123";
+    let masked = crafthost::redact::text(raw);
+    assert!(masked.contains("[home]") && masked.contains("[redacted]"));
+
+    harness.state_mut().action_error = Some(raw.to_string());
+    harness.state_mut().toast(raw, true);
+    harness.run_steps(2);
+
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .all(|toast| toast.text == masked),
+        "the stored toast text is masked"
+    );
+    assert_eq!(
+        harness.get_all_by_label(&masked).count(),
+        1,
+        "the banner shows the masked message"
+    );
+    assert!(
+        harness.query_by_label(raw).is_none(),
+        "the raw message with user name and secrets is never shown"
+    );
+}
+
+#[test]
 fn create_error_fits_the_minimum_window() {
     let _guard = serial();
     let _scratch = scratch();

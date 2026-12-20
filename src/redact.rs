@@ -166,6 +166,16 @@ fn pair_at(input: &str, index: usize) -> Option<(usize, String)> {
         cursor += 1;
     }
     let value_start = cursor;
+    if input
+        .get(value_start..)
+        .is_some_and(|rest| rest.starts_with("[redacted]"))
+    {
+        let end = value_start + "[redacted]".len();
+        let mut replacement = String::with_capacity(input.len());
+        replacement.push_str(&input[index..value_start]);
+        replacement.push_str("[redacted]");
+        return Some((end, replacement));
+    }
     let lower_key = key.trim().to_ascii_lowercase();
     if matches!(
         lower_key.as_str(),
@@ -349,6 +359,7 @@ mod tests {
             assert!(!masked.contains(secret), "{secret:?} leaked in {masked:?}");
         }
         assert!(masked.contains("[redacted]"));
+        assert_eq!(text(&masked), masked, "redaction must be idempotent");
     }
 
     #[test]
@@ -371,6 +382,7 @@ mod tests {
         assert!(!masked.contains("alice"), "{masked:?}");
         assert!(masked.contains("[home]"), "{masked:?}");
         assert!(masked.contains("config.json"), "{masked:?}");
+        assert_eq!(text(&masked), masked, "redaction must be idempotent");
         assert_eq!(
             text("update check: feed 0.4.2, newer=true"),
             "update check: feed 0.4.2, newer=true"

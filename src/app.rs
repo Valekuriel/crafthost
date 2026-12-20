@@ -14435,7 +14435,11 @@ impl App {
         // lost.
         let banner_hidden_by_dialog = (self.new.open && self.new.error.is_some())
             || (self.java_setup.open && self.java_setup.error.is_some());
-        if let Some(error) = self.action_error.clone() {
+        if let Some(error) = self
+            .action_error
+            .clone()
+            .map(|error| crate::redact::text(&error))
+        {
             if !banner_hidden_by_dialog {
                 egui::TopBottomPanel::top("action-error")
                     .frame(

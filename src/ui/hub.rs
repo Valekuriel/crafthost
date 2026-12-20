@@ -310,7 +310,11 @@ impl App {
                 }
                 if let Some(error) = &self.panel_error {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(error).size(11.0).color(theme::red()));
+                    ui.label(
+                        RichText::new(crate::redact::text(error))
+                            .size(11.0)
+                            .color(theme::red()),
+                    );
                 }
             });
 

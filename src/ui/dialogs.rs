@@ -694,7 +694,11 @@ impl App {
             })
             .unwrap_or((if self.java_setup.done { 1.0 } else { 0.0 }, String::new()));
         let running = running_job.is_some();
-        let error = self.java_setup.error.clone();
+        let error = self
+            .java_setup
+            .error
+            .clone()
+            .map(|error| crate::redact::text(&error));
         let done = self.java_setup.done;
         let installed = self.java_setup.installed.clone();
         let major = self.java_setup.major;
@@ -898,20 +902,31 @@ impl App {
         let mut client_changed = false;
         let official = self.join.detection.official.clone();
         let installed = self.join.installed.clone();
-        let installed_error = self.join.installed_error.clone();
+        let installed_error = self
+            .join
+            .installed_error
+            .clone()
+            .map(|error| crate::redact::text(&error));
         let installed_scanning = self.join.installed_scan.running();
         let mut disabled_keys = self.cfg.join_disabled_clients.clone();
         let mut selected_installed = self.join.selected_installed.clone();
         let mut installed_toggle: Option<(String, bool)> = None;
         let mut refresh_clients = false;
         let pending = self.join.pending;
-        let error = self.join.error.clone();
+        let error = self
+            .join
+            .error
+            .clone()
+            .map(|error| crate::redact::text(&error));
         let check = self.join.check.result().cloned();
         let checking = self.join.check.is_running();
         let mut source = self.join.source;
         let mut version = self.join.version.clone();
         let versions = self.join.versions.clone();
-        let versions_error = self.join_versions_error.clone();
+        let versions_error = self
+            .join_versions_error
+            .clone()
+            .map(|error| crate::redact::text(&error));
         let versions_loading = self.join_versions.running();
         let job_running = self.join.job.running;
         let job_step = self.join.job.step.clone();
@@ -3058,7 +3073,10 @@ impl App {
                     || (!self.source_versions.running()
                         && self.source_versions_request.is_none())));
         let source_loading = source_filter_needed && self.source_versions.running();
-        let source_error = self.source_versions_error.clone();
+        let source_error = self
+            .source_versions_error
+            .clone()
+            .map(|error| crate::redact::text(&error));
 
         egui::Window::new("New Minecraft server")
             .open(&mut open)
@@ -3256,7 +3274,7 @@ impl App {
                         });
                         // Name the real reason instead of leaving a dead
                         // picker: offline, blocked or timed out.
-                        if let Some(error) = &self.versions_error {
+                        if let Some(error) = self.versions_error.as_deref().map(crate::redact::text) {
                             ui.label(
                                 RichText::new(format!(
                                     "Mojang's version list could not be loaded: {error}"
@@ -3489,7 +3507,8 @@ impl App {
                                 .color(theme::muted()),
                             );
                         });
-                    } else if let Some(error) = &self.loader_error {
+                    } else if let Some(error) = self.loader_error.as_deref().map(crate::redact::text) {
+                        let error = &error;
                         ui.label(
                             RichText::new(format!(
                                 "Could not load {} builds: {error}",
@@ -4233,7 +4252,12 @@ impl App {
                 ui.separator();
                 // Persistent failure/refusal. This sits outside the scroll area
                 // and above the buttons so it cannot be missed or scrolled away.
-                if let Some(error) = self.new.error.clone() {
+                if let Some(error) = self
+                    .new
+                    .error
+                    .clone()
+                    .map(|error| crate::redact::text(&error))
+                {
                     ui.add_space(4.0);
                     egui::Frame::new()
                         .fill(theme::red().gamma_multiply(0.12))
