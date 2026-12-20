@@ -35,7 +35,7 @@ fn main() {
     // swaps the executable, and relaunches it with the updated-version flag.
     if let Some(result) = crafthost::update::run_helper_from_args(args.iter().cloned()) {
         if let Err(error) = result {
-            eprintln!("Crafthost update helper failed: {error}");
+            eprintln!("{}", update_helper_failure(&error.to_string()));
             #[cfg(windows)]
             restore_console_cp(console_cp);
             std::process::exit(1);
@@ -83,9 +83,23 @@ fn main() {
         options,
         Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))),
     ) {
-        eprintln!("Crafthost could not open its window: {error:?}");
+        eprintln!("{}", window_failure(&format!("{error:?}")));
         std::process::exit(1);
     }
+}
+
+fn update_helper_failure(error: &str) -> String {
+    format!(
+        "Crafthost update helper failed: {}",
+        crafthost::redact::text(error)
+    )
+}
+
+fn window_failure(error: &str) -> String {
+    format!(
+        "Crafthost could not open its window: {}",
+        crafthost::redact::text(error)
+    )
 }
 
 /// A GUI-subsystem executable has no console of its own. When it was started
@@ -132,6 +146,24 @@ fn restore_console_cp(old: Option<u32>) {
     if let Some(old) = old {
         unsafe {
             let _ = windows_sys::Win32::System::Console::SetConsoleOutputCP(old);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn startup_errors_mask_secrets_and_home_user_names() {
+        let raw =
+            "could not open C:\\Users\\Joris\\AppData\\window: token=abc123secret password=hunter2";
+        for line in [
+            super::update_helper_failure(raw),
+            super::window_failure(raw),
+        ] {
+            for secret in ["Joris", "abc123secret", "hunter2"] {
+                assert!(!line.contains(secret), "{secret:?} leaked in {line:?}");
+            }
+            assert!(line.contains("[home]") && line.contains("[redacted]"));
         }
     }
 }

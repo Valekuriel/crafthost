@@ -80,8 +80,29 @@ fn main() {
             server.wait_forever();
         }
         Err(error) => {
-            eprintln!("Crafthost panel could not start: {error}");
+            eprintln!("{}", start_error(&error));
             std::process::exit(1);
         }
+    }
+}
+
+fn start_error(error: &str) -> String {
+    format!(
+        "Crafthost panel could not start: {}",
+        crafthost::redact::text(error)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn startup_errors_mask_secrets_and_home_user_names() {
+        let line = super::start_error(
+            "could not read C:\\Users\\Joris\\AppData\\cert.pem: token=abc123secret password=hunter2",
+        );
+        for secret in ["Joris", "abc123secret", "hunter2"] {
+            assert!(!line.contains(secret), "{secret:?} leaked in {line:?}");
+        }
+        assert!(line.contains("[home]") && line.contains("[redacted]"));
     }
 }
