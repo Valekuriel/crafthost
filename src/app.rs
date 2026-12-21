@@ -15684,6 +15684,7 @@ mod node_health_notice_tests {
             last_seen: 500,
             status: node::NodeStatus::Online,
             token_hash: "cd".repeat(32),
+            ..Default::default()
         }
     }
 

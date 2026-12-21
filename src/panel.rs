@@ -28,7 +28,7 @@ use crate::users::{self, Role, ServerAccess, UserAccount, UserStore};
 
 /// Current version of the panel document. An unversioned `config.json` is
 /// schema version 0 and is migrated by [`load_from`].
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 pub const PANEL_FILE: &str = "config.json";
 pub const PANEL_TEMP_FILE: &str = "config.json.tmp";
 
@@ -328,6 +328,14 @@ fn load_text(dir: &Path, path: &Path, text: &str) -> Result<PanelData, String> {
         }
         if data.schema_version == 0 {
             return migrate_legacy(dir, Some(text.to_string()));
+        }
+        // Version 1 -> 2: node records gained heartbeat fields. Deserialization
+        // fills the defaults; normalize the stored values once.
+        if data.schema_version < 2 {
+            for node in &mut data.nodes {
+                node.normalize_heartbeat();
+            }
+            data.schema_version = 2;
         }
         // Future document upgrades belong here, keyed by schema_version.
         data.schema_version = SCHEMA_VERSION;
@@ -772,6 +780,7 @@ mod tests {
                 last_seen: 1000,
                 status: NodeStatus::Online,
                 token_hash: "cd".repeat(32),
+                ..Default::default()
             })
             .unwrap();
         fs::write(
@@ -1017,6 +1026,57 @@ mod tests {
         assert_eq!(after_users.config.idle_lock_minutes, 99);
         assert_eq!(after_users.users.len(), 2);
         assert_eq!(after_users.nodes, data.nodes);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn version_one_nodes_migrate_to_heartbeat_fields() {
+        let dir = scratch("node-v1");
+        let path = PanelData::path_in(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let v1 = serde_json::json!({
+            "schema_version": 1,
+            "nodes": [{
+                "id": "node-1",
+                "name": "Phone",
+                "address": "https://phone.example.test:38412",
+                "certificate_fingerprint": "ab".repeat(32),
+                "agent_version": "0.4.2",
+                "protocol_version": 1,
+                "last_seen": 500,
+                "status": "online",
+                "token_hash": "cd".repeat(32)
+            }]
+        });
+        fs::write(&path, serde_json::to_string_pretty(&v1).unwrap()).unwrap();
+        let loaded = load_from(&dir).expect("version 1 store loads");
+        assert_eq!(loaded.schema_version, SCHEMA_VERSION);
+        assert_eq!(loaded.schema_version, 2);
+        let node = &loaded.nodes[0];
+        assert_eq!(node.name, "Phone");
+        assert_eq!(node.server_count, 0);
+        assert!(node.servers.is_empty());
+        assert_eq!(node.cpu_percent, None);
+        assert_eq!(node.memory_used_bytes, None);
+        assert_eq!(node.memory_total_bytes, None);
+        assert_eq!(node.last_seen, 500);
+
+        let mut migrated = loaded.clone();
+        migrated.nodes[0].apply_heartbeat(
+            1_000,
+            2,
+            vec!["Survival".to_string(), "Creative".to_string()],
+            Some(42.0),
+            Some(700),
+            Some(2_000),
+        );
+        save_to(&dir, &migrated).unwrap();
+        let reloaded = load_from(&dir).unwrap();
+        assert_eq!(reloaded.schema_version, 2);
+        assert_eq!(reloaded.nodes[0], migrated.nodes[0]);
+        assert_eq!(reloaded.nodes[0].server_count, 2);
+        assert_eq!(reloaded.nodes[0].servers, vec!["Survival", "Creative"]);
+        assert_eq!(reloaded.nodes[0].cpu_percent, Some(42.0));
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -359,6 +359,7 @@ pub fn accept_node_offer(
         last_seen: now,
         status: NodeStatus::Online,
         token_hash: hash_token(&request.join_token),
+        ..Default::default()
     };
     registry.add(record.clone())?;
     Ok(record)
@@ -600,6 +601,7 @@ pub fn enroll_panel_to_node(
         last_seen: now,
         status: NodeStatus::Online,
         token_hash: hash_token(join_token),
+        ..Default::default()
     };
     registry.add(record.clone())?;
     Ok(record)

@@ -4006,3 +4006,128 @@ fn web_error_responses_never_return_tokens_passwords_or_home_user_names() {
     assert!(body.contains("[redacted]"), "{body:?}");
     assert!(body.contains("[home]"), "{body:?}");
 }
+
+#[test]
+fn node_token_endpoints_register_report_and_time_out_without_a_session() {
+    let fx = fixture("node-heartbeat");
+    let (record, token) =
+        crate::node::NodeRecord::new_token_node("node-phone", "Phone", "https://phone.test:38412");
+    fx.store
+        .update(&mut |data| {
+            data.nodes.push(record.clone());
+            Ok(())
+        })
+        .unwrap();
+    let post_token = |path: &str, body: Value| {
+        HttpRequest::new("POST", path)
+            .with_remote_ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .with_json(&body)
+    };
+    let register = post_token(
+        "/api/nodes/register",
+        json!({
+            "token": token,
+            "name": "Phone",
+            "agent_version": "0.4.3"
+        }),
+    );
+    let now = crate::schedule::unix_now();
+    let response = fx.web.handle_at(&register, now);
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let body = response.json_value().unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["node_id"], "node-phone");
+    assert_eq!(body["name"], "Phone");
+    assert_eq!(
+        body["heartbeat_seconds"],
+        crate::node::NODE_HEARTBEAT_SECONDS
+    );
+    assert_eq!(
+        body["timeout_seconds"],
+        crate::node::NODE_HEARTBEAT_TIMEOUT_SECONDS
+    );
+
+    // A wrong token is refused, and only POST is accepted.
+    let wrong = post_token("/api/nodes/register", json!({ "token": "ff".repeat(32) }));
+    assert_eq!(fx.web.handle_at(&wrong, 1_000).status, 401);
+    assert_eq!(
+        fx.web
+            .handle_at(&HttpRequest::new("GET", "/api/nodes/register"), 1_000)
+            .status,
+        405
+    );
+
+    let heartbeat = post_token(
+        "/api/nodes/heartbeat",
+        json!({
+            "token": token,
+            "server_count": 2,
+            "servers": ["Survival", "Creative"],
+            "cpu_percent": 12.5,
+            "memory_used_bytes": 512,
+            "memory_total_bytes": 2048
+        }),
+    );
+    let response = fx.web.handle_at(&heartbeat, now);
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let body = response.json_value().unwrap();
+    assert!(body["ok"].as_bool().unwrap());
+    assert_eq!(body["node_id"], "node-phone");
+    let stored = fx.store.snapshot().nodes[0].clone();
+    assert_eq!(stored.status, crate::node::NodeStatus::Online);
+    assert_eq!(stored.last_seen, now);
+    assert_eq!(stored.server_count, 2);
+    assert_eq!(stored.servers, vec!["Survival", "Creative"]);
+    assert_eq!(stored.cpu_percent, Some(12.5));
+    assert_eq!(stored.memory_used_bytes, Some(512));
+    assert_eq!(stored.memory_total_bytes, Some(2_048));
+    assert!(stored.verify_token(&token));
+    assert!(!serde_json::to_string(&stored).unwrap().contains(&token));
+
+    // The web panel lists the node online with its reported load while the
+    // heartbeat is fresh, and offline once the timeout has passed.
+    let session = login_at(&fx.web, "owner", now);
+    let listed = fx.web.handle_at(&get("/api/nodes", &session), now);
+    assert_eq!(listed.status, 200, "{}", listed.body_text());
+    let nodes = listed.json_value().unwrap();
+    let remote = nodes["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["id"] == "node-phone")
+        .cloned()
+        .unwrap();
+    assert_eq!(remote["status"], "online");
+    assert_eq!(remote["server_count"], 2);
+    assert_eq!(remote["stats"]["cpu_percent"], 12.5);
+    assert_eq!(remote["stats"]["memory_used_bytes"], 512);
+    assert!(stored.effective_status(now + 91) == crate::node::NodeStatus::Offline);
+    assert!(
+        stored.effective_status(now + crate::node::NODE_HEARTBEAT_TIMEOUT_SECONDS)
+            == crate::node::NodeStatus::Online
+    );
+}
+
+#[test]
+fn disabled_node_token_is_forbidden_for_register_and_heartbeat() {
+    let fx = fixture("node-disabled");
+    let (mut record, token) =
+        crate::node::NodeRecord::new_token_node("node-phone", "Phone", "https://phone.test:38412");
+    record.mark_disabled();
+    fx.store
+        .update(&mut |data| {
+            data.nodes.push(record.clone());
+            Ok(())
+        })
+        .unwrap();
+    for path in ["/api/nodes/register", "/api/nodes/heartbeat"] {
+        let request = HttpRequest::new("POST", path)
+            .with_remote_ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .with_json(&json!({ "token": token }));
+        let response = fx.web.handle_at(&request, 1_000);
+        assert_eq!(response.status, 403, "{path}: {}", response.body_text());
+        let data = fx.store.snapshot();
+        assert_eq!(data.nodes[0].status, crate::node::NodeStatus::Disabled);
+        assert_eq!(data.nodes[0].last_seen, 0);
+    }
+}

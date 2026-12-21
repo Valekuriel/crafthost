@@ -8,12 +8,16 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::node::token::hash_matches;
+use crate::node::token::{generate, hash_matches, hash_token};
 
 pub const NODES_FILE: &str = "nodes.json";
 /// Stable id reserved for the local embedded node. It is never stored and
 /// cannot be removed or disabled.
 pub const LOCAL_NODE_ID: &str = "local";
+/// What a node tells the panel to use as its heartbeat interval.
+pub const NODE_HEARTBEAT_SECONDS: u32 = 30;
+/// A node that has not sent a heartbeat for this many seconds is offline.
+pub const NODE_HEARTBEAT_TIMEOUT_SECONDS: i64 = 90;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,8 +41,10 @@ impl NodeStatus {
 }
 
 /// One enrolled machine. `token_hash` is SHA-256 of the node's long-lived
-/// token; the raw value stays only on the node.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// token; the raw value stays only on the node and is shown once when the
+/// panel creates the record. The heartbeat fields are the last load report
+/// from the node; an old `last_seen` makes `effective_status` return offline.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NodeRecord {
     pub id: String,
@@ -50,9 +56,32 @@ pub struct NodeRecord {
     pub last_seen: i64,
     pub status: NodeStatus,
     pub token_hash: String,
+    /// Number of servers this node reported in its last heartbeat.
+    pub server_count: u32,
+    /// Server names or ids from the last heartbeat.
+    pub servers: Vec<String>,
+    /// Last reported CPU load in percent.
+    pub cpu_percent: Option<f32>,
+    pub memory_used_bytes: Option<u64>,
+    pub memory_total_bytes: Option<u64>,
 }
 
 impl NodeRecord {
+    /// Creates a new token node record and returns the raw token once. Only
+    /// the token hash is kept in the record.
+    pub fn new_token_node(id: &str, name: &str, address: &str) -> (Self, String) {
+        let token = generate();
+        let record = Self {
+            id: id.trim().to_string(),
+            name: name.trim().to_string(),
+            address: address.trim().to_string(),
+            status: NodeStatus::Unknown,
+            token_hash: hash_token(&token),
+            ..Self::default()
+        };
+        (record, token)
+    }
+
     pub fn is_disabled(&self) -> bool {
         self.status == NodeStatus::Disabled
     }
@@ -72,9 +101,60 @@ impl NodeRecord {
             self.last_seen = now;
         }
     }
+
+    /// The status shown to the owner. A node whose last heartbeat is older
+    /// than the timeout is offline even when the stored status says online.
+    pub fn effective_status(&self, now: i64) -> NodeStatus {
+        if self.status == NodeStatus::Online
+            && self.last_seen > 0
+            && now.saturating_sub(self.last_seen) > NODE_HEARTBEAT_TIMEOUT_SECONDS
+        {
+            NodeStatus::Offline
+        } else {
+            self.status
+        }
+    }
+
+    /// Keeps stored heartbeat values inside the ranges the panel displays.
+    pub fn normalize_heartbeat(&mut self) {
+        self.servers.truncate(500);
+        self.server_count = self.server_count.max(self.servers.len() as u32);
+        self.cpu_percent = self
+            .cpu_percent
+            .and_then(|cpu| cpu.is_finite().then(|| cpu.clamp(0.0, 100.0)));
+        if let (Some(used), Some(total)) = (self.memory_used_bytes, self.memory_total_bytes) {
+            if total > 0 && used > total {
+                self.memory_used_bytes = Some(total);
+            }
+        }
+    }
+
+    /// Applies one heartbeat: marks the node online, updates the last seen
+    /// time and stores the reported server list and load values.
+    pub fn apply_heartbeat(
+        &mut self,
+        now: i64,
+        server_count: u32,
+        servers: Vec<String>,
+        cpu_percent: Option<f32>,
+        memory_used_bytes: Option<u64>,
+        memory_total_bytes: Option<u64>,
+    ) {
+        if self.is_disabled() {
+            return;
+        }
+        self.status = NodeStatus::Online;
+        self.last_seen = now;
+        self.server_count = server_count.max(servers.len() as u32);
+        self.servers = servers;
+        self.cpu_percent = cpu_percent;
+        self.memory_used_bytes = memory_used_bytes;
+        self.memory_total_bytes = memory_total_bytes;
+        self.normalize_heartbeat();
+    }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NodeRegistry {
     pub nodes: Vec<NodeRecord>,
@@ -97,16 +177,25 @@ impl NodeRegistry {
         self.nodes.iter_mut().find(|record| record.id == id)
     }
 
+    /// Finds the node whose stored token hash matches. The comparison is
+    /// constant-time and an empty token never matches.
+    pub fn find_by_token(&self, token: &str) -> Option<&NodeRecord> {
+        self.nodes.iter().find(|record| record.verify_token(token))
+    }
+
+    pub fn find_by_token_mut(&mut self, token: &str) -> Option<&mut NodeRecord> {
+        self.nodes
+            .iter_mut()
+            .find(|record| record.verify_token(token))
+    }
+
     pub fn add(&mut self, record: NodeRecord) -> Result<(), String> {
         if record.id.trim().is_empty()
             || record.name.trim().is_empty()
             || record.address.trim().is_empty()
             || record.token_hash.trim().is_empty()
-            || record.certificate_fingerprint.trim().is_empty()
         {
-            return Err(
-                "a node record needs an id, name, address, fingerprint and token hash".to_string(),
-            );
+            return Err("a node record needs an id, name, address and token hash".to_string());
         }
         if record.id == LOCAL_NODE_ID {
             return Err("the local node cannot be replaced".to_string());
@@ -175,6 +264,7 @@ mod tests {
             last_seen: 1000,
             status: NodeStatus::Online,
             token_hash: hash_token(token),
+            ..NodeRecord::default()
         }
     }
 
@@ -223,5 +313,66 @@ mod tests {
         assert_eq!(record.last_seen, 1000);
         assert_eq!(record.status, NodeStatus::Online);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn token_node_returns_the_raw_token_once_and_stores_only_its_hash() {
+        let (record, token) =
+            NodeRecord::new_token_node("node-phone", "Phone", "http://192.168.1.20:38412");
+        assert_eq!(token.len(), 64);
+        assert!(!record.token_hash.contains(&token));
+        assert!(record.verify_token(&token));
+        assert!(!record.verify_token(&format!("{token}0")));
+        assert_eq!(record.status, NodeStatus::Unknown);
+        assert_eq!(record.server_count, 0);
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(!json.contains(&token));
+    }
+
+    #[test]
+    fn heartbeat_updates_load_and_server_list() {
+        let (mut record, token) =
+            NodeRecord::new_token_node("node-phone", "Phone", "https://phone.example.test:38412");
+        record.apply_heartbeat(
+            1_000,
+            2,
+            vec!["Survival".to_string(), "Creative".to_string()],
+            Some(37.5),
+            Some(1_500),
+            Some(4_000),
+        );
+        assert_eq!(record.status, NodeStatus::Online);
+        assert_eq!(record.last_seen, 1_000);
+        assert_eq!(record.server_count, 2);
+        assert_eq!(record.servers, vec!["Survival", "Creative"]);
+        assert_eq!(record.cpu_percent, Some(37.5));
+        assert_eq!(record.memory_used_bytes, Some(1_500));
+        assert_eq!(record.memory_total_bytes, Some(4_000));
+        assert!(record.verify_token(&token));
+        let mut registry = NodeRegistry::default();
+        registry.add(record).unwrap();
+        assert!(registry.find_by_token(&token).is_some());
+        assert!(registry.find_by_token("wrong").is_none());
+    }
+
+    #[test]
+    fn a_missing_heartbeat_turns_online_into_offline() {
+        let (mut record, _) =
+            NodeRecord::new_token_node("node-phone", "Phone", "https://phone.example.test:38412");
+        record.apply_heartbeat(1_000, 1, vec!["Survival".to_string()], None, None, None);
+        assert_eq!(record.effective_status(1_000), NodeStatus::Online);
+        assert_eq!(
+            record.effective_status(1_000 + NODE_HEARTBEAT_TIMEOUT_SECONDS),
+            NodeStatus::Online
+        );
+        assert_eq!(
+            record.effective_status(1_000 + NODE_HEARTBEAT_TIMEOUT_SECONDS + 1),
+            NodeStatus::Offline
+        );
+        record.mark_disabled();
+        assert_eq!(record.effective_status(9_999), NodeStatus::Disabled);
+        record.apply_heartbeat(10_000, 3, Vec::new(), Some(1.0), Some(2), Some(4));
+        assert_eq!(record.status, NodeStatus::Disabled);
+        assert_eq!(record.last_seen, 1_000);
     }
 }

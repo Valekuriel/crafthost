@@ -504,6 +504,22 @@ impl PanelWeb {
     fn route_api(&self, request: &HttpRequest, now: i64) -> Result<HttpResponse, PanelError> {
         let method = request.method.as_str();
         match request.path.as_str() {
+            crate::node::NODE_REGISTER_PATH => {
+                if method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let body: crate::node::NodeRegisterRequest = parse_json_body(request)?;
+                let response = self.service.register_node(&body, now)?;
+                return Ok(HttpResponse::json(200, &response));
+            }
+            crate::node::NODE_HEARTBEAT_PATH => {
+                if method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let body: crate::node::NodeHeartbeatRequest = parse_json_body(request)?;
+                let response = self.service.node_heartbeat(&body, now)?;
+                return Ok(HttpResponse::json(200, &response));
+            }
             "/api/login" => {
                 if method != "POST" {
                     return Ok(method_not_allowed("POST"));

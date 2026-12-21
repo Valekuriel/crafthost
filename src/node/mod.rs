@@ -10,6 +10,7 @@ pub mod cleanup;
 pub mod client;
 pub mod content;
 pub mod enroll;
+pub mod heartbeat;
 pub mod identity;
 pub mod local;
 pub mod nodes;
@@ -36,9 +37,16 @@ pub use enroll::{
     NodeEnrollmentResult, NodeTarget, NodeTransport, TlsNodeTransport, DEFAULT_JOIN_TTL_SECS,
     JOIN_TOKENS_FILE, NODE_ACCESS_FILE,
 };
+pub use heartbeat::{
+    NodeHeartbeatRequest, NodeHeartbeatResponse, NodeRegisterRequest, NodeRegisterResponse,
+    NODE_HEARTBEAT_PATH, NODE_REGISTER_PATH,
+};
 pub use identity::{load_or_create as ensure_identity, NodeIdentity};
 pub use local::LocalNode;
-pub use nodes::{NodeRecord, NodeRegistry, NodeStatus, LOCAL_NODE_ID, NODES_FILE};
+pub use nodes::{
+    NodeRecord, NodeRegistry, NodeStatus, LOCAL_NODE_ID, NODES_FILE, NODE_HEARTBEAT_SECONDS,
+    NODE_HEARTBEAT_TIMEOUT_SECONDS,
+};
 pub use pairing::{
     accept_panel_pairing, enroll_panel_with_pairing, format_pairing_code, generate_pairing_code,
     normalize_pairing_code, pairing_join_token, IssuedPairing, PairingInput, PairingLimiter,

@@ -26,8 +26,10 @@ use crate::minecraft::{self, Properties};
 use crate::model::ServerConfig;
 use crate::node::{
     BackupCreateRequest, BackupPruneRequest, BackupRestoreRequest, ConsoleLine, FileUploadRequest,
-    InstallJavaRequest, ModrinthInstallRequest, Node, NodeHealth, NodeHealthInfo, NodeReply,
-    NodeRequest, NodeStats, NodeStatus, ProvisionRequest, StartRequest,
+    InstallJavaRequest, ModrinthInstallRequest, Node, NodeHealth, NodeHealthInfo,
+    NodeHeartbeatRequest, NodeHeartbeatResponse, NodeRegisterRequest, NodeRegisterResponse,
+    NodeReply, NodeRequest, NodeStats, NodeStatus, ProvisionRequest, StartRequest,
+    NODE_HEARTBEAT_SECONDS, NODE_HEARTBEAT_TIMEOUT_SECONDS,
 };
 use crate::panel::{self, PanelData};
 use crate::presets;
@@ -40,6 +42,7 @@ use crate::wizard;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PanelError {
     BadRequest(String),
+    Unauthorized(String),
     Forbidden(String),
     NotFound(String),
     Conflict(String),
@@ -52,6 +55,7 @@ impl PanelError {
     pub fn status(&self) -> u16 {
         match self {
             Self::BadRequest(_) => 400,
+            Self::Unauthorized(_) => 401,
             Self::Forbidden(_) => 403,
             Self::NotFound(_) => 404,
             Self::Conflict(_) => 409,
@@ -64,6 +68,7 @@ impl PanelError {
     pub fn message(&self) -> &str {
         match self {
             Self::BadRequest(message)
+            | Self::Unauthorized(message)
             | Self::Forbidden(message)
             | Self::NotFound(message)
             | Self::Conflict(message)
@@ -399,6 +404,10 @@ pub struct NodeView {
     pub last_seen: i64,
     pub agent_version: String,
     pub stats: NodeStatsView,
+    /// Number of servers reported by the node heartbeat.
+    pub server_count: u32,
+    /// Server names from the last heartbeat.
+    pub servers: Vec<String>,
 }
 
 /// Input for creating a server on a chosen node through the web panel.
@@ -2728,7 +2737,8 @@ impl PanelService {
         let now = schedule::unix_now();
         let mut outcomes: Vec<(String, Result<NodeHealthInfo, String>)> = Vec::new();
         for record in &data.nodes {
-            if record.is_disabled() {
+            if record.is_disabled() || record.certificate_fingerprint.trim().is_empty() {
+                // Token-only nodes report health through their heartbeat.
                 continue;
             }
             if !self.node_health.is_probe_due(&record.id, now) {
@@ -2790,6 +2800,109 @@ impl PanelService {
             .map_err(PanelError::Internal)
     }
 
+    /// Token-only node registration. The node sends its long-lived token; the
+    /// panel finds the matching record by token hash and marks it online. No
+    /// session or cookie is involved, so the node needs only the panel URL.
+    pub fn register_node(
+        &self,
+        request: &NodeRegisterRequest,
+        now: i64,
+    ) -> Result<NodeRegisterResponse, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let record = data
+            .nodes
+            .iter()
+            .find(|record| record.verify_token(&request.token))
+            .ok_or_else(|| PanelError::Unauthorized("The node token is not valid.".to_string()))?;
+        if record.is_disabled() {
+            return Err(PanelError::Forbidden("This node is disabled.".to_string()));
+        }
+        let node_id = record.id.clone();
+        let agent_version = request.agent_version.trim().to_string();
+        let requested_name = request.name.trim().to_string();
+        self.store
+            .update(&mut |data| {
+                if let Some(record) = data.nodes.iter_mut().find(|record| record.id == node_id) {
+                    if !record.is_disabled() {
+                        record.mark_seen(now);
+                        if !agent_version.is_empty() {
+                            record.agent_version = agent_version.clone();
+                        }
+                        if record.name.trim().is_empty() && !requested_name.is_empty() {
+                            record.name = requested_name.clone();
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        let name = self
+            .store
+            .load()
+            .ok()
+            .and_then(|data| data.nodes.into_iter().find(|record| record.id == node_id))
+            .map(|record| record.name)
+            .unwrap_or_default();
+        Ok(NodeRegisterResponse {
+            ok: true,
+            node_id,
+            name,
+            heartbeat_seconds: NODE_HEARTBEAT_SECONDS,
+            timeout_seconds: NODE_HEARTBEAT_TIMEOUT_SECONDS,
+        })
+    }
+
+    /// Token-only heartbeat: updates status, last seen time, server list and
+    /// load. A missing heartbeat makes `effective_status` report offline.
+    pub fn node_heartbeat(
+        &self,
+        request: &NodeHeartbeatRequest,
+        now: i64,
+    ) -> Result<NodeHeartbeatResponse, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let record = data
+            .nodes
+            .iter()
+            .find(|record| record.verify_token(&request.token))
+            .ok_or_else(|| PanelError::Unauthorized("The node token is not valid.".to_string()))?;
+        if record.is_disabled() {
+            return Err(PanelError::Forbidden("This node is disabled.".to_string()));
+        }
+        let node_id = record.id.clone();
+        let servers: Vec<String> = request
+            .servers
+            .iter()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+            .take(500)
+            .map(|name| name.chars().take(120).collect())
+            .collect();
+        let server_count = request.server_count.max(servers.len() as u32);
+        let cpu_percent = request.cpu_percent;
+        let memory_used_bytes = request.memory_used_bytes;
+        let memory_total_bytes = request.memory_total_bytes;
+        self.store
+            .update(&mut |data| {
+                if let Some(record) = data.nodes.iter_mut().find(|record| record.id == node_id) {
+                    record.apply_heartbeat(
+                        now,
+                        server_count,
+                        servers.clone(),
+                        cpu_percent,
+                        memory_used_bytes,
+                        memory_total_bytes,
+                    );
+                }
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        Ok(NodeHeartbeatResponse {
+            ok: true,
+            node_id,
+            heartbeat_seconds: NODE_HEARTBEAT_SECONDS,
+        })
+    }
+
     /// Lists every node with live disk, memory and CPU capacity. Only owners
     /// and admins may see node capacity and pick a node.
     pub fn list_nodes(&self, user_id: &str) -> Result<Vec<NodeView>, PanelError> {
@@ -2804,6 +2917,18 @@ impl PanelService {
         // never waits on an unreachable node.
         let data = self.store.load().map_err(PanelError::Internal)?;
         let local_id = self.nodes.local_node_id();
+        let now = schedule::unix_now();
+        let server_names = |node_id: &str| -> Vec<String> {
+            data.config
+                .servers
+                .iter()
+                .filter(|server| {
+                    let assigned = server.node_id.trim();
+                    assigned == node_id || (node_id == local_id && assigned.is_empty())
+                })
+                .map(|server| server.name.clone())
+                .collect()
+        };
         let mut out = Vec::new();
         let (local_name, local_stats, local_agent) = match self.nodes.node_for_id(&local_id) {
             Ok(node) => {
@@ -2828,31 +2953,52 @@ impl PanelService {
                 crate::version::VERSION.to_string(),
             ),
         };
+        let local_servers = server_names(&local_id);
         out.push(NodeView {
             id: local_id.clone(),
             name: local_name,
             local: true,
             status: "online".to_string(),
             address: "127.0.0.1".to_string(),
-            last_seen: schedule::unix_now(),
+            last_seen: now,
             agent_version: if local_agent.trim().is_empty() {
                 crate::version::VERSION.to_string()
             } else {
                 local_agent
             },
             stats: local_stats.into(),
+            server_count: local_servers.len() as u32,
+            servers: local_servers,
         });
         for record in &data.nodes {
             let (status, stats) = if record.is_disabled() {
                 ("disabled".to_string(), NodeStats::default())
-            } else if record.status == NodeStatus::Online {
-                match self.nodes.node_for_id(&record.id) {
+            } else if record.effective_status(now) == NodeStatus::Online {
+                let live = if record.certificate_fingerprint.trim().is_empty() {
+                    Err("token-only node".to_string())
+                } else {
+                    self.nodes.node_for_id(&record.id)
+                };
+                match live {
                     Ok(node) => ("online".to_string(), node.node_stats()),
-                    Err(_) => ("offline".to_string(), NodeStats::default()),
+                    Err(_) => (
+                        "online".to_string(),
+                        NodeStats {
+                            cpu_percent: record.cpu_percent,
+                            memory_used_bytes: record.memory_used_bytes,
+                            memory_total_bytes: record.memory_total_bytes,
+                            disk_free_bytes: None,
+                        },
+                    ),
                 }
             } else {
                 ("offline".to_string(), NodeStats::default())
             };
+            let mut servers = record.servers.clone();
+            if servers.is_empty() && status == "online" {
+                servers = server_names(&record.id);
+            }
+            let server_count = record.server_count.max(servers.len() as u32);
             out.push(NodeView {
                 id: record.id.clone(),
                 name: record.name.clone(),
@@ -2862,6 +3008,8 @@ impl PanelService {
                 last_seen: record.last_seen,
                 agent_version: record.agent_version.clone(),
                 stats: stats.into(),
+                server_count,
+                servers,
             });
         }
         self.record_audit(
@@ -5905,6 +6053,7 @@ mod tests {
             id: "node-1".to_string(),
             name: "Build box".to_string(),
             address: "https://node.example.test:38412".to_string(),
+            certificate_fingerprint: "ab".repeat(32),
             agent_version: "0.3.7".to_string(),
             protocol_version: 1,
             last_seen: 100,

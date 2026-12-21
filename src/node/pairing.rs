@@ -538,6 +538,7 @@ pub fn enroll_panel_with_pairing(
         last_seen: now,
         status: NodeStatus::Online,
         token_hash: hash_token(&join_token),
+        ..Default::default()
     };
     registry.add(record.clone())?;
     Ok(record)
