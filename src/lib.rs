@@ -28,6 +28,7 @@ pub mod minecraft;
 pub mod model;
 pub mod mods;
 pub mod motd;
+pub mod mrpack;
 pub mod multiworld;
 pub mod node;
 pub mod pack_host;

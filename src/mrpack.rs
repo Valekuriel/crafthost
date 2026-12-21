@@ -1,0 +1,763 @@
+//! Server-side installation of Modrinth modpacks (`.mrpack`).
+//!
+//! A modpack is a ZIP archive with `modrinth.index.json`, downloads for list
+//! files and optional `overrides/`, `client-overrides/` and `server-overrides/`
+//! folders. This module reads the index, selects the files the server needs
+//! (client-only entries are skipped and counted), downloads and checks every
+//! file in a temporary folder and moves the result into the server folder only
+//! when everything succeeded.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+
+use crate::content_install::{self, MAX_INSTALL_BYTES};
+
+const INDEX_NAME: &str = "modrinth.index.json";
+const MAX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct MrpackIndex {
+    #[serde(rename = "formatVersion", default)]
+    pub format_version: u32,
+    #[serde(default)]
+    pub game: String,
+    #[serde(rename = "versionId", default)]
+    pub version_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub files: Vec<IndexFile>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct IndexFile {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub hashes: Hashes,
+    #[serde(default)]
+    pub env: Environment,
+    #[serde(default)]
+    pub downloads: Vec<String>,
+    #[serde(rename = "fileSize", default)]
+    pub file_size: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct Hashes {
+    #[serde(default)]
+    pub sha1: String,
+    #[serde(default)]
+    pub sha512: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct Environment {
+    #[serde(default)]
+    pub client: String,
+    #[serde(default)]
+    pub server: String,
+}
+
+/// One file that must be downloaded into the server folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerFile {
+    /// Relative path inside the server folder, with `/` separators.
+    pub path: String,
+    pub url: String,
+    pub sha1: String,
+    pub file_size: u64,
+}
+
+/// The server plan for one pack: the files to download and the override
+/// folders to copy. Client-only list files are not part of the plan; their
+/// count and names are kept so the UI and the log can report what was skipped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerPlan {
+    pub name: String,
+    pub version_id: String,
+    pub files: Vec<ServerFile>,
+    pub skipped_client_only: Vec<String>,
+    pub common_overrides: Vec<String>,
+    pub server_overrides: Vec<String>,
+}
+
+/// Result of a successful server install.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledModpack {
+    pub name: String,
+    pub version_id: String,
+    pub installed_files: usize,
+    pub installed_overrides: usize,
+    pub skipped_client_only: usize,
+}
+
+/// Reads and parses `modrinth.index.json` from text.
+pub fn parse_index(text: &str) -> Result<MrpackIndex, String> {
+    let index: MrpackIndex = serde_json::from_str(text)
+        .map_err(|error| format!("The modpack index is not valid JSON: {error}"))?;
+    if index.format_version != 1 {
+        return Err(format!(
+            "This modpack uses unsupported format version {}. Crafthost expects format version 1.",
+            index.format_version
+        ));
+    }
+    if !index.game.trim().is_empty() && !index.game.eq_ignore_ascii_case("minecraft") {
+        return Err(format!(
+            "This modpack is for {}; Crafthost only installs Minecraft modpacks.",
+            index.game
+        ));
+    }
+    if index.files.is_empty() {
+        return Err("The modpack index has no files.".to_string());
+    }
+    Ok(index)
+}
+
+/// True when the index file is meant for a server. A missing server value
+/// follows the Modrinth specification and counts as required.
+pub fn file_is_server_wanted(file: &IndexFile) -> bool {
+    let server = file.env.server.trim();
+    server.is_empty() || !server.eq_ignore_ascii_case("unsupported")
+}
+
+/// Builds the server plan: only files that the server should get, with a
+/// validated path, a secure download address and a SHA-1 hash.
+pub fn server_plan(index: &MrpackIndex) -> Result<ServerPlan, String> {
+    let mut files = Vec::new();
+    let mut skipped = Vec::new();
+    let mut seen = BTreeMap::new();
+    for file in &index.files {
+        let path = validate_relative_path(&file.path)?;
+        let key = path.to_ascii_lowercase();
+        if seen.insert(key, path.clone()).is_some() {
+            return Err(format!("The modpack lists {path} more than once."));
+        }
+        if !file_is_server_wanted(file) {
+            skipped.push(path);
+            continue;
+        }
+        let url = file
+            .downloads
+            .iter()
+            .map(|url| url.trim())
+            .find(|url| !url.is_empty())
+            .ok_or_else(|| format!("{path} has no download address."))?;
+        if !is_allowed_download_url(url) {
+            return Err(format!(
+                "{path} has a download address that is not secure: {url}"
+            ));
+        }
+        let sha1 = file.hashes.sha1.trim().to_ascii_lowercase();
+        if sha1.len() != 40 || !sha1.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!(
+                "{path} has no valid SHA-1 hash in the modpack index."
+            ));
+        }
+        if file.file_size > MAX_INSTALL_BYTES {
+            return Err(format!(
+                "{path} is larger than the {} MiB install limit.",
+                MAX_INSTALL_BYTES / (1024 * 1024)
+            ));
+        }
+        files.push(ServerFile {
+            path,
+            url: url.to_string(),
+            sha1,
+            file_size: file.file_size,
+        });
+    }
+    if files.is_empty() {
+        return Err(
+            "This modpack has no files for a server. Only client files are listed.".to_string(),
+        );
+    }
+    Ok(ServerPlan {
+        name: index.name.trim().to_string(),
+        version_id: index.version_id.trim().to_string(),
+        files,
+        skipped_client_only: skipped,
+        common_overrides: Vec::new(),
+        server_overrides: Vec::new(),
+    })
+}
+
+/// Reads the index and collects the override file names from an archive.
+pub fn read_plan(archive_path: &Path) -> Result<ServerPlan, String> {
+    let mut archive = open_archive(archive_path)?;
+    let index_text = read_index(&mut archive)?;
+    let index = parse_index(&index_text)?;
+    let mut plan = server_plan(&index)?;
+    for name in archive.file_names() {
+        if let Some(relative) = override_relative(name)? {
+            if name.starts_with("overrides/") {
+                plan.common_overrides.push(relative);
+            } else if name.starts_with("server-overrides/") {
+                plan.server_overrides.push(relative);
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// Downloads the archive's server part into a temporary folder, checks every
+/// hash and only then moves the files into `server_dir`. A failed download,
+/// wrong hash or unexpected layout leaves the server folder untouched.
+pub fn install_mrpack(
+    archive_path: &Path,
+    server_dir: &Path,
+    overwrite: bool,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32, &str),
+    download: &mut dyn FnMut(&str, &Path) -> Result<(), String>,
+) -> Result<InstalledModpack, String> {
+    progress(0.02, "Reading modpack index");
+    let mut archive = open_archive(archive_path)?;
+    let index_text = read_index(&mut archive)?;
+    let index = parse_index(&index_text)?;
+    let plan = server_plan(&index)?;
+
+    let staging = std::env::temp_dir().join(format!(
+        "crafthost-mrpack-{}-{}.tmp",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    fs::create_dir_all(staging.join("files"))
+        .map_err(|error| format!("Could not prepare the modpack download: {error}"))?;
+    let result = (|| {
+        // Stage the override folders first. Client overrides are never read.
+        let mut staged: BTreeMap<String, String> = BTreeMap::new();
+        let mut override_count = 0usize;
+        let mut staged_bytes = 0u64;
+        for (prefix, label) in [
+            ("overrides/", "overrides"),
+            ("server-overrides/", "server-overrides"),
+        ] {
+            for index_entry in 0..archive.len() {
+                let mut entry = archive
+                    .by_index(index_entry)
+                    .map_err(|error| format!("Could not read the modpack archive: {error}"))?;
+                let name = entry.name().to_string();
+                if !name.starts_with(prefix) || entry.is_dir() {
+                    continue;
+                }
+                let relative =
+                    override_relative(&name)?.ok_or_else(|| format!("{name} has no file name."))?;
+                let key = relative.to_ascii_lowercase();
+                let already = staged.contains_key(&key);
+                if already && prefix == "overrides/" {
+                    continue;
+                }
+                let target = staging.join("files").join(&relative);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).map_err(|error| {
+                        format!("Could not prepare {label} file {relative}: {error}")
+                    })?;
+                }
+                copy_limited(&mut entry, &target, &mut staged_bytes, &name)?;
+                if !already {
+                    staged.insert(key, relative);
+                    override_count += 1;
+                }
+            }
+        }
+
+        let total = plan.files.len().max(1);
+        for (position, file) in plan.files.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Install cancelled.".to_string());
+            }
+            let key = file.path.to_ascii_lowercase();
+            if staged.contains_key(&key) {
+                return Err(format!(
+                    "The modpack lists {} both as a download and as an override.",
+                    file.path
+                ));
+            }
+            let target = staging.join("files").join(&file.path);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|error| format!("Could not prepare {}: {error}", file.path))?;
+            }
+            let base = 0.05 + 0.8 * (position as f32 / total as f32);
+            let span = 0.8 / total as f32;
+            progress(
+                base,
+                &format!("Downloading {} ({}/{})", file.path, position + 1, total),
+            );
+            download(&file.url, &target)
+                .map_err(|error| format!("Download failed for {}: {error}", file.path))?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Install cancelled.".to_string());
+            }
+            let metadata = fs::metadata(&target)
+                .map_err(|error| format!("Could not read {}: {error}", file.path))?;
+            if metadata.len() > MAX_INSTALL_BYTES {
+                return Err(format!(
+                    "{} is larger than the {} MiB install limit.",
+                    file.path,
+                    MAX_INSTALL_BYTES / (1024 * 1024)
+                ));
+            }
+            let actual = content_install::sha1_file(&target)?;
+            if !actual.eq_ignore_ascii_case(&file.sha1) {
+                return Err(format!(
+                    "Hash mismatch for {}: the download does not match the modpack index.",
+                    file.path
+                ));
+            }
+            staged.insert(key, file.path.clone());
+            staged_bytes += metadata.len();
+            progress(base + span, &format!("Checked {}", file.path));
+        }
+        if staged_bytes > MAX_INSTALL_BYTES {
+            return Err(format!(
+                "The modpack server part is larger than the {} MiB install limit.",
+                MAX_INSTALL_BYTES / (1024 * 1024)
+            ));
+        }
+
+        // Preflight every target before the first move, so a conflict cannot
+        // leave half of the pack installed.
+        for relative in staged.values() {
+            let target = join_relative(server_dir, relative)?;
+            if target.is_dir() {
+                return Err(format!(
+                    "{} is a folder in the server folder. The modpack cannot replace it.",
+                    target.display()
+                ));
+            }
+            if target.exists() && !overwrite {
+                return Err(format!(
+                    "{} already exists. Choose Replace to overwrite it.",
+                    relative
+                ));
+            }
+        }
+
+        progress(0.92, "Installing modpack files");
+        for relative in staged.values() {
+            let source = staging.join("files").join(relative);
+            let target = join_relative(server_dir, relative)?;
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
+            }
+            if target.exists() {
+                content_install::replace_file(&source, &target)?;
+            } else {
+                fs::rename(&source, &target)
+                    .map_err(|error| format!("Could not place {}: {error}", target.display()))?;
+            }
+        }
+        Ok(InstalledModpack {
+            name: plan.name.clone(),
+            version_id: plan.version_id.clone(),
+            installed_files: plan.files.len(),
+            installed_overrides: override_count,
+            skipped_client_only: plan.skipped_client_only.len(),
+        })
+    })();
+    let _ = fs::remove_dir_all(&staging);
+    if result.is_ok() {
+        progress(1.0, "Installed modpack server part");
+    }
+    result
+}
+
+fn open_archive(path: &Path) -> Result<zip::ZipArchive<fs::File>, String> {
+    let file = fs::File::open(path)
+        .map_err(|error| format!("Could not open the modpack archive: {error}"))?;
+    zip::ZipArchive::new(file)
+        .map_err(|error| format!("The modpack is not a valid .mrpack archive: {error}"))
+}
+
+fn read_index(archive: &mut zip::ZipArchive<fs::File>) -> Result<String, String> {
+    let mut entry = archive
+        .by_name(INDEX_NAME)
+        .map_err(|_| "The modpack archive has no modrinth.index.json at its root.".to_string())?;
+    if entry.size() > MAX_INDEX_BYTES {
+        return Err("The modpack index is too large.".to_string());
+    }
+    let mut text = String::new();
+    entry
+        .by_ref()
+        .take(MAX_INDEX_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|error| format!("Could not read the modpack index: {error}"))?;
+    if text.len() as u64 > MAX_INDEX_BYTES {
+        return Err("The modpack index is too large.".to_string());
+    }
+    Ok(text)
+}
+
+fn copy_limited(
+    entry: &mut impl Read,
+    target: &Path,
+    staged_bytes: &mut u64,
+    name: &str,
+) -> Result<(), String> {
+    let mut out =
+        fs::File::create(target).map_err(|error| format!("Could not write {name}: {error}"))?;
+    let remaining = MAX_INSTALL_BYTES.saturating_sub(*staged_bytes);
+    let copied = std::io::copy(&mut entry.take(remaining + 1), &mut out)
+        .map_err(|error| format!("Could not extract {name}: {error}"))?;
+    if copied > remaining {
+        return Err(format!(
+            "The modpack is larger than the {} MiB install limit.",
+            MAX_INSTALL_BYTES / (1024 * 1024)
+        ));
+    }
+    out.flush()
+        .map_err(|error| format!("Could not write {name}: {error}"))?;
+    *staged_bytes += copied;
+    Ok(())
+}
+
+/// Returns the safe relative path of an override entry, or `None` for entries
+/// outside the override folders (including client-only overrides).
+fn override_relative(name: &str) -> Result<Option<String>, String> {
+    if name.ends_with('/') {
+        return Ok(None);
+    }
+    let rest = if let Some(rest) = name.strip_prefix("overrides/") {
+        rest
+    } else if let Some(rest) = name.strip_prefix("server-overrides/") {
+        rest
+    } else {
+        return Ok(None);
+    };
+    if rest.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(validate_relative_path(rest)?))
+}
+
+/// Accepts only a relative path with normal components. Parent links, absolute
+/// paths, backslashes, drive letters and control characters are refused.
+pub fn validate_relative_path(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("The modpack has a file with an empty path.".to_string());
+    }
+    if raw.contains(['\\', ':', '\0']) || raw.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "The modpack path {raw} contains an unsafe character."
+        ));
+    }
+    if raw.starts_with('/') {
+        return Err(format!("The modpack path {raw} is an absolute path."));
+    }
+    let path = Path::new(raw);
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => {
+                let part = part
+                    .to_str()
+                    .ok_or_else(|| format!("The modpack path {raw} is not valid text."))?;
+                if part.is_empty() || part == "." || part == ".." {
+                    return Err(format!(
+                        "The modpack path {raw} is not a safe relative path."
+                    ));
+                }
+                if is_reserved_name(part) {
+                    return Err(format!(
+                        "The modpack path {raw} uses a reserved Windows name."
+                    ));
+                }
+                parts.push(part.to_string());
+            }
+            _ => {
+                return Err(format!(
+                    "The modpack path {raw} is not a safe relative path."
+                ))
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(format!("The modpack path {raw} is empty."));
+    }
+    Ok(parts.join("/"))
+}
+
+fn is_reserved_name(part: &str) -> bool {
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit())
+}
+
+fn join_relative(root: &Path, relative: &str) -> Result<PathBuf, String> {
+    let safe = validate_relative_path(relative)?;
+    let mut path = root.to_path_buf();
+    for part in safe.split('/') {
+        path.push(part);
+    }
+    Ok(path)
+}
+
+/// True for an HTTPS URL or a loopback address used by local tests.
+pub fn is_allowed_download_url(url: &str) -> bool {
+    let url = url.trim();
+    url.starts_with("https://")
+        || url.starts_with("http://127.0.0.1:")
+        || url.starts_with("http://localhost:")
+        || url.starts_with("http://[::1]:")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/server-pack.mrpack")
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crafthost-mrpack-test-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fixture_downloads() -> impl FnMut(&str, &Path) -> Result<(), String> {
+        move |url: &str, target: &Path| {
+            let data: &[u8] = match url {
+                "https://cdn.example.test/fixture/server-mod.jar" => b"fixture server mod payload",
+                "https://cdn.example.test/fixture/server-only-mod.jar" => {
+                    b"fixture server only mod payload"
+                }
+                "https://cdn.example.test/fixture/shared-config.toml" => b"enabled = true\n",
+                other => return Err(format!("unexpected download {other}")),
+            };
+            fs::write(target, data).map_err(|error| error.to_string())
+        }
+    }
+
+    #[test]
+    fn fixture_plan_selects_server_files_and_skips_client_only_ones() {
+        let plan = read_plan(&fixture()).unwrap();
+        assert_eq!(plan.name, "Fixture Server Pack");
+        assert_eq!(plan.version_id, "fixture-1.0");
+        let paths: Vec<&str> = plan.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "mods/server-mod.jar",
+                "mods/server-only-mod.jar",
+                "config/shared.toml",
+            ]
+        );
+        assert_eq!(
+            plan.skipped_client_only,
+            ["mods/client-only.jar", "resourcepacks/client-pack.zip"]
+        );
+        assert_eq!(
+            plan.common_overrides,
+            ["config/common.cfg", "config/server.cfg"]
+        );
+        assert_eq!(plan.server_overrides, ["config/server.cfg"]);
+    }
+
+    #[test]
+    fn fixture_installs_only_the_server_part_and_applies_server_overrides() {
+        let root = scratch("install");
+        let server = root.join("server");
+        fs::create_dir_all(&server).unwrap();
+        let mut download = fixture_downloads();
+        let mut stages = Vec::new();
+        let cancel = AtomicBool::new(false);
+        let result = install_mrpack(
+            &fixture(),
+            &server,
+            false,
+            &cancel,
+            &mut |fraction, note| stages.push((fraction, note.to_string())),
+            &mut download,
+        )
+        .unwrap();
+        assert_eq!(result.installed_files, 3);
+        assert_eq!(result.skipped_client_only, 2);
+        assert_eq!(result.installed_overrides, 2);
+        assert_eq!(
+            fs::read(server.join("mods/server-mod.jar")).unwrap(),
+            b"fixture server mod payload"
+        );
+        assert_eq!(
+            fs::read(server.join("mods/server-only-mod.jar")).unwrap(),
+            b"fixture server only mod payload"
+        );
+        assert_eq!(
+            fs::read(server.join("config/shared.toml")).unwrap(),
+            b"enabled = true\n"
+        );
+        assert_eq!(
+            fs::read(server.join("config/common.cfg")).unwrap(),
+            b"common = true\n"
+        );
+        // server-overrides replaces the same file from overrides.
+        assert_eq!(
+            fs::read(server.join("config/server.cfg")).unwrap(),
+            b"from-server = true\n"
+        );
+        assert!(!server.join("mods/client-only.jar").exists());
+        assert!(!server.join("resourcepacks/client-pack.zip").exists());
+        assert!(!server.join("config/client-only.cfg").exists());
+        assert_eq!(stages.last().unwrap().0, 1.0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn wrong_hash_fails_without_touching_the_server_folder() {
+        let root = scratch("hash");
+        let server = root.join("server");
+        fs::create_dir_all(&server).unwrap();
+        let mut download = |_url: &str, target: &Path| {
+            fs::write(target, b"tampered payload").map_err(|error| error.to_string())
+        };
+        let cancel = AtomicBool::new(false);
+        let error = install_mrpack(
+            &fixture(),
+            &server,
+            false,
+            &cancel,
+            &mut |_, _| {},
+            &mut download,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("Hash mismatch for mods/server-mod.jar"),
+            "{error}"
+        );
+        assert_eq!(fs::read_dir(&server).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_download_leaves_no_partial_install() {
+        let root = scratch("download");
+        let server = root.join("server");
+        fs::create_dir_all(&server).unwrap();
+        let mut download = |url: &str, target: &Path| {
+            if url.ends_with("server-mod.jar") {
+                fs::write(target, b"fixture server mod payload").map_err(|error| error.to_string())
+            } else {
+                Err("network went away".to_string())
+            }
+        };
+        let cancel = AtomicBool::new(false);
+        let error = install_mrpack(
+            &fixture(),
+            &server,
+            false,
+            &cancel,
+            &mut |_, _| {},
+            &mut download,
+        )
+        .unwrap_err();
+        assert!(error.contains("Download failed"), "{error}");
+        assert_eq!(fs::read_dir(&server).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn existing_file_needs_overwrite_and_conflict_installs_nothing() {
+        let root = scratch("conflict");
+        let server = root.join("server");
+        fs::create_dir_all(server.join("config")).unwrap();
+        fs::write(server.join("config/common.cfg"), b"keep me").unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut download = fixture_downloads();
+        let error = install_mrpack(
+            &fixture(),
+            &server,
+            false,
+            &cancel,
+            &mut |_, _| {},
+            &mut download,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("config/common.cfg already exists"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read(server.join("config/common.cfg")).unwrap(),
+            b"keep me"
+        );
+        assert!(!server.join("mods").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unexpected_archives_and_indexes_are_refused_with_clear_errors() {
+        let root = scratch("layout");
+        let not_zip = root.join("not-zip.mrpack");
+        fs::write(&not_zip, b"plain text").unwrap();
+        let error = read_plan(&not_zip).unwrap_err();
+        assert!(error.contains("not a valid .mrpack archive"), "{error}");
+
+        let no_index = root.join("no-index.mrpack");
+        {
+            let mut zip = zip::ZipWriter::new(fs::File::create(&no_index).unwrap());
+            zip.start_file("mods/a.jar", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"x").unwrap();
+            zip.finish().unwrap();
+        }
+        let error = read_plan(&no_index).unwrap_err();
+        assert!(error.contains("no modrinth.index.json"), "{error}");
+
+        let traversal = r#"{"formatVersion":1,"game":"minecraft","files":[{"path":"../evil.jar","hashes":{"sha1":"093309ecd183c1ee1e0687a34a01afa3aada6243"},"env":{"server":"required"},"downloads":["https://cdn.example.test/x.jar"],"fileSize":1}]}"#;
+        let error = parse_index(traversal)
+            .and_then(|index| server_plan(&index))
+            .unwrap_err();
+        assert!(error.contains("../evil.jar"), "{error}");
+
+        let bad_hash = r#"{"formatVersion":1,"game":"minecraft","files":[{"path":"mods/a.jar","hashes":{"sha1":"xyz"},"env":{"server":"required"},"downloads":["https://cdn.example.test/x.jar"],"fileSize":1}]}"#;
+        let error = parse_index(bad_hash)
+            .and_then(|index| server_plan(&index))
+            .unwrap_err();
+        assert!(error.contains("no valid SHA-1"), "{error}");
+
+        let percent = r#"{"formatVersion":1,"game":"minecraft","files":[{"path":"mods/%2e%2e/evil.jar","hashes":{"sha1":"093309ecd183c1ee1e0687a34a01afa3aada6243"},"env":{"server":"required"},"downloads":["http://evil.example/x.jar"],"fileSize":1}]}"#;
+        let error = parse_index(percent)
+            .and_then(|index| server_plan(&index))
+            .unwrap_err();
+        assert!(error.contains("not secure"), "{error}");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn client_only_index_has_no_server_plan() {
+        let text = r#"{"formatVersion":1,"game":"minecraft","files":[{"path":"mods/a.jar","hashes":{"sha1":"093309ecd183c1ee1e0687a34a01afa3aada6243"},"env":{"client":"required","server":"unsupported"},"downloads":["https://cdn.example.test/a.jar"],"fileSize":1}]}"#;
+        let error = parse_index(text)
+            .and_then(|index| server_plan(&index))
+            .unwrap_err();
+        assert!(error.contains("no files for a server"), "{error}");
+    }
+}

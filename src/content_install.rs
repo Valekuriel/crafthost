@@ -274,7 +274,7 @@ fn check_archive(path: &Path) -> Result<(), String> {
 
 /// Windows does not let `rename` replace an existing file. Move the old file
 /// aside, put the new one in place, and restore the old one if that fails.
-fn replace_file(temp: &Path, target: &Path) -> Result<(), String> {
+pub(crate) fn replace_file(temp: &Path, target: &Path) -> Result<(), String> {
     let backup = target.with_extension(format!(
         "crafthost-old-{}",
         SystemTime::now()
