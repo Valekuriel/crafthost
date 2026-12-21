@@ -410,7 +410,19 @@ pub fn post_http(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> Result<HttpResponse, String> {
-    let raw = encode_http_request_with_host("POST", &endpoint.authority(), path, headers, body);
+    request_http(endpoint, "POST", path, headers, body)
+}
+
+/// Sends one HTTP request with the pinned certificate or loopback plain HTTP.
+/// The panel web tests use this to exercise the real TLS listener headless.
+pub fn request_http(
+    endpoint: &Endpoint,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<HttpResponse, String> {
+    let raw = encode_http_request_with_host(method, &endpoint.authority(), path, headers, body);
     let stream = TcpStream::connect(endpoint.authority())
         .map_err(|error| format!("could not connect to {}: {error}", endpoint.address()))?;
     let _ = stream.set_read_timeout(Some(TLS_IO_TIMEOUT));

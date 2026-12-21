@@ -182,6 +182,23 @@ pub trait ServerNodes: Send + Sync {
         self.node_for_id(node_id)?.health()
     }
     fn local_node_id(&self) -> String;
+
+    /// Name of the node shown in the web server list.
+    fn node_label(&self, server: &ServerConfig) -> String {
+        let node_id = server.node_id.trim();
+        if server.is_local_node(&self.local_node_id()) || node_id.is_empty() {
+            "This computer".to_string()
+        } else {
+            node_id.to_string()
+        }
+    }
+
+    /// A plain reason when server actions cannot run on this server's node
+    /// yet. `None` means the node can receive actions.
+    fn action_unavailable_reason(&self, server: &ServerConfig) -> Option<String> {
+        let _ = server;
+        None
+    }
 }
 
 /// Local-only node directory, used by tests and single-machine setups.
@@ -280,6 +297,8 @@ pub struct ServerSummary {
     pub id: String,
     pub name: String,
     pub node_id: String,
+    pub node_name: String,
+    pub node_local: bool,
     pub version: String,
     pub software: String,
     pub folder: String,
@@ -296,6 +315,9 @@ pub struct ServerSummary {
     pub can_control: bool,
     pub can_manage: bool,
     pub error: Option<String>,
+    /// Set when start, stop, restart, kill or console actions cannot run on
+    /// the server's node. The web UI disables those controls with this text.
+    pub action_unavailable_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -314,6 +336,9 @@ pub struct ConsoleView {
     pub status_label: String,
     pub running: bool,
     pub active: bool,
+    /// True only when the account has control and the server is online and
+    /// ready for console commands.
+    pub can_send: bool,
     pub lines: Vec<ConsoleLine>,
     pub cursor: u64,
     pub reset: bool,
@@ -551,6 +576,22 @@ pub struct PanelService {
     node_health: Arc<NodeHealth>,
     modrinth_base: String,
     update_manifest_url: String,
+    /// One in-flight server action per server id, shared by request threads.
+    busy_servers: Arc<Mutex<std::collections::HashSet<String>>>,
+}
+
+/// Removes the server id from the in-flight set even when the action fails.
+struct ActionLock<'a> {
+    busy: &'a Mutex<std::collections::HashSet<String>>,
+    server_id: String,
+}
+
+impl Drop for ActionLock<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut busy) = self.busy.lock() {
+            busy.remove(&self.server_id);
+        }
+    }
 }
 
 impl PanelService {
@@ -561,7 +602,72 @@ impl PanelService {
             node_health: Arc::new(NodeHealth::default()),
             modrinth_base: "https://api.modrinth.com/v2".to_string(),
             update_manifest_url: crate::update::MANIFEST_URL.to_string(),
+            busy_servers: Arc::new(Mutex::new(std::collections::HashSet::new())),
         }
+    }
+
+    fn lock_action(&self, server_id: &str) -> Result<ActionLock<'_>, PanelError> {
+        let mut busy = self
+            .busy_servers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !busy.insert(server_id.to_string()) {
+            return Err(PanelError::Conflict(
+                "An action is already in progress for this server. Wait for it to finish."
+                    .to_string(),
+            ));
+        }
+        Ok(ActionLock {
+            busy: &self.busy_servers,
+            server_id: server_id.to_string(),
+        })
+    }
+
+    fn ensure_actions_available(&self, server: &ServerConfig) -> Result<(), PanelError> {
+        if let Some(reason) = self.nodes.action_unavailable_reason(server) {
+            return Err(PanelError::Conflict(reason));
+        }
+        Ok(())
+    }
+
+    /// Starts a server that already passed the control and node checks.
+    fn start_on_node(
+        &self,
+        server: &ServerConfig,
+        user: &UserAccount,
+        node: &dyn Node,
+    ) -> Result<ActionView, PanelError> {
+        let current = node.status(&server.id);
+        if current.is_active() {
+            return Err(PanelError::Conflict(format!(
+                "{} is already running.",
+                server.name
+            )));
+        }
+        let properties = Self::read_properties(node, server);
+        let (java, java_major) = Self::resolve_java(node, server).map_err(PanelError::Conflict)?;
+        let request = StartRequest {
+            config: server.clone(),
+            java,
+            java_major,
+            port: properties.port(),
+        };
+        node.start(request).map_err(PanelError::Unavailable)?;
+        self.record_audit(
+            user,
+            audit::action::SERVER_START,
+            &server.name,
+            "Start requested from the web panel",
+        )?;
+        let status = node.status(&server.id);
+        Ok(ActionView {
+            ok: true,
+            message: format!("Start requested for {}.", server.name),
+            status: status_key(status).to_string(),
+            status_label: status.label().to_string(),
+            running: status_is_running(status),
+            active: status.is_active(),
+        })
     }
 
     /// Points Modrinth lookups and downloads at another API base. Tests use a
@@ -1943,6 +2049,9 @@ impl PanelService {
             if !access.can_view() {
                 continue;
             }
+            let node_name = self.nodes.node_label(server);
+            let node_local = server.is_local_node(&self.nodes.local_node_id());
+            let action_unavailable_reason = self.nodes.action_unavailable_reason(server);
             let node = self.nodes.node_for(server);
             let (status, status_label, running, active, error) = match &node {
                 Ok(node) => {
@@ -1957,7 +2066,7 @@ impl PanelService {
                 }
                 Err(error) => (
                     "offline".to_string(),
-                    "Offline".to_string(),
+                    "Node offline".to_string(),
                     false,
                     false,
                     Some(error.clone()),
@@ -1997,6 +2106,8 @@ impl PanelService {
                 id: server.id.clone(),
                 name: server.name.clone(),
                 node_id: server.node_id.clone(),
+                node_name,
+                node_local,
                 version: server.version.clone(),
                 software: server.software.clone(),
                 folder: path_display(&server.dir),
@@ -2013,6 +2124,7 @@ impl PanelService {
                 can_control: access.can_control(),
                 can_manage: access.can_manage(),
                 error,
+                action_unavailable_reason,
             });
         }
         Ok(out)
@@ -2026,7 +2138,7 @@ impl PanelService {
         after_seq: u64,
     ) -> Result<ConsoleView, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
-        let (server, _user, _access) = self.server_view(&data, user_id, server_id)?;
+        let (server, _user, access) = self.server_view(&data, user_id, server_id)?;
         let node = self.node_for(&server)?;
         let reply = node
             .execute(NodeRequest::Console {
@@ -2052,6 +2164,9 @@ impl PanelService {
             status_label: status.label().to_string(),
             running: status_is_running(status),
             active: status.is_active(),
+            can_send: status == Status::Running
+                && access.can_control()
+                && self.nodes.action_unavailable_reason(&server).is_none(),
             lines,
             cursor,
             reset,
@@ -2064,39 +2179,10 @@ impl PanelService {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
         Self::require_control(&server, access)?;
+        self.ensure_actions_available(&server)?;
+        let _lock = self.lock_action(&server.id)?;
         let node = self.node_for(&server)?;
-        let current = node.status(&server.id);
-        if current.is_active() {
-            return Err(PanelError::Conflict(format!(
-                "{} is already running.",
-                server.name
-            )));
-        }
-        let properties = Self::read_properties(node.as_ref(), &server);
-        let (java, java_major) =
-            Self::resolve_java(node.as_ref(), &server).map_err(PanelError::Conflict)?;
-        let request = StartRequest {
-            config: server.clone(),
-            java,
-            java_major,
-            port: properties.port(),
-        };
-        node.start(request).map_err(PanelError::Unavailable)?;
-        self.record_audit(
-            &user,
-            audit::action::SERVER_START,
-            &server.name,
-            "Start requested from the web panel",
-        )?;
-        let status = node.status(&server.id);
-        Ok(ActionView {
-            ok: true,
-            message: format!("Start requested for {}.", server.name),
-            status: status_key(status).to_string(),
-            status_label: status.label().to_string(),
-            running: status_is_running(status),
-            active: status.is_active(),
-        })
+        self.start_on_node(&server, &user, node.as_ref())
     }
 
     /// Requests a graceful stop for one server after checking control access.
@@ -2104,6 +2190,8 @@ impl PanelService {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
         Self::require_control(&server, access)?;
+        self.ensure_actions_available(&server)?;
+        let _lock = self.lock_action(&server.id)?;
         let node = self.node_for(&server)?;
         match node.stop(&server.id) {
             StopOutcome::Sent => {
@@ -3741,6 +3829,8 @@ impl PanelService {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
         Self::require_control(&server, access)?;
+        self.ensure_actions_available(&server)?;
+        let _lock = self.lock_action(&server.id)?;
         let node = self.node_for(&server)?;
         if !node.status(&server.id).is_active() {
             return Err(PanelError::Conflict(format!(
@@ -3771,9 +3861,11 @@ impl PanelService {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
         Self::require_control(&server, access)?;
+        self.ensure_actions_available(&server)?;
+        let _lock = self.lock_action(&server.id)?;
         let node = self.node_for(&server)?;
         if !node.status(&server.id).is_active() {
-            return self.start_server(user_id, server_id);
+            return self.start_on_node(&server, &user, node.as_ref());
         }
         self.record_audit(
             &user,
@@ -3781,12 +3873,14 @@ impl PanelService {
             &server.name,
             "Restart requested from the web panel",
         )?;
-        if let StopOutcome::Failed(error) = node.stop(&server.id) {
-            return Err(PanelError::Unavailable(error));
+        match node.stop(&server.id) {
+            StopOutcome::Sent => {}
+            StopOutcome::NotRunning => {}
+            StopOutcome::Failed(error) => return Err(PanelError::Unavailable(error)),
         }
         for _ in 0..80 {
             if !node.status(&server.id).is_active() {
-                return self.start_server(user_id, server_id);
+                return self.start_on_node(&server, &user, node.as_ref());
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
@@ -3817,11 +3911,12 @@ impl PanelService {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
         Self::require_control(&server, access)?;
+        self.ensure_actions_available(&server)?;
         let node = self.node_for(&server)?;
         let status = node.status(&server.id);
-        if !status.is_active() {
+        if status != Status::Running {
             return Err(PanelError::Conflict(format!(
-                "{} is not running.",
+                "{} is not online and ready for console commands.",
                 server.name
             )));
         }

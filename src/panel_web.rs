@@ -1248,8 +1248,10 @@ impl PanelWeb {
                         .transfer_server_ownership(&user.id, &server_id, &body.user_id)?;
                 HttpResponse::json(200, &view)
             }
-            ("GET", Some("start"), None) => method_not_allowed("POST"),
-            ("GET", Some("stop"), None) => method_not_allowed("POST"),
+            ("GET", Some("start"), None)
+            | ("GET", Some("stop"), None)
+            | ("GET", Some("restart"), None)
+            | ("GET", Some("kill"), None) => method_not_allowed("POST"),
             ("GET", Some("backups"), Some("delete")) => method_not_allowed("POST"),
             ("GET", Some("backups"), Some("create")) => method_not_allowed("POST"),
             ("GET", Some("backups"), Some("restore")) => method_not_allowed("POST"),
@@ -2548,6 +2550,9 @@ impl ServerNodes for PanelNodeRouter {
         if record.is_disabled() {
             return Err(format!("The node {} is disabled.", record.name));
         }
+        if record.certificate_fingerprint.trim().is_empty() {
+            return Err(format!("The node {} only sends heartbeats.", record.name));
+        }
         let target = crate::node::enroll::NodeTarget {
             address: record.address.clone(),
             certificate_fingerprint: record.certificate_fingerprint.clone(),
@@ -2579,9 +2584,17 @@ impl ServerNodes for PanelNodeRouter {
                 server.name
             ));
         }
-        if record.status == crate::node::NodeStatus::Offline {
+        let online =
+            record.effective_status(crate::schedule::unix_now()) == crate::node::NodeStatus::Online;
+        if !online {
             return Err(format!(
                 "The node for {} is offline ({}).",
+                server.name, record.name
+            ));
+        }
+        if record.certificate_fingerprint.trim().is_empty() {
+            return Err(format!(
+                "The node for {} only sends heartbeats. Starting, stopping and console actions on this node are not available yet ({}).",
                 server.name, record.name
             ));
         }
@@ -2623,8 +2636,14 @@ impl ServerNodes for PanelNodeRouter {
         if record.is_disabled() {
             return Err(format!("The node {} is disabled.", record.name));
         }
-        if record.status == crate::node::NodeStatus::Offline {
+        if record.effective_status(crate::schedule::unix_now()) != crate::node::NodeStatus::Online {
             return Err(format!("The node {} is offline.", record.name));
+        }
+        if record.certificate_fingerprint.trim().is_empty() {
+            return Err(format!(
+                "The node {} only sends heartbeats and cannot run server actions yet.",
+                record.name
+            ));
         }
         if let Some(contact) = self.health.contact(node_id) {
             if contact.online == Some(false) {
@@ -2653,6 +2672,70 @@ impl ServerNodes for PanelNodeRouter {
 
     fn local_node_id(&self) -> String {
         self.local_id.clone()
+    }
+
+    fn node_label(&self, server: &crate::model::ServerConfig) -> String {
+        if server.is_local_node(&self.local_id) {
+            return "This computer".to_string();
+        }
+        let node_id = server.node_id.trim();
+        panel::load_from(&self.data_dir)
+            .ok()
+            .and_then(|data| data.nodes.into_iter().find(|record| record.id == node_id))
+            .map(|record| {
+                if record.name.trim().is_empty() {
+                    node_id.to_string()
+                } else {
+                    record.name
+                }
+            })
+            .unwrap_or_else(|| node_id.to_string())
+    }
+
+    fn action_unavailable_reason(&self, server: &crate::model::ServerConfig) -> Option<String> {
+        if server.is_local_node(&self.local_id) {
+            return None;
+        }
+        let node_id = server.node_id.trim();
+        if node_id.is_empty() {
+            return Some("This server has no node assigned.".to_string());
+        }
+        let Ok(data) = panel::load_from(&self.data_dir) else {
+            return Some("The panel data for this server's node could not be read.".to_string());
+        };
+        let Some(record) = data.nodes.iter().find(|record| record.id == node_id) else {
+            return Some(format!(
+                "The node for {} is not enrolled in this panel.",
+                server.name
+            ));
+        };
+        if record.is_disabled() {
+            return Some(format!(
+                "Node {} is disabled. Enable it in the panel to control this server.",
+                record.name
+            ));
+        }
+        if record.effective_status(crate::schedule::unix_now()) != crate::node::NodeStatus::Online {
+            return Some(format!(
+                "Node {} is offline. Server actions are unavailable until it reconnects.",
+                record.name
+            ));
+        }
+        if record.certificate_fingerprint.trim().is_empty() {
+            return Some(format!(
+                "Node {} only sends heartbeats. Server actions on this node are not available yet.",
+                record.name
+            ));
+        }
+        if let Some(contact) = self.health.contact(node_id) {
+            if contact.online == Some(false) {
+                let detail = contact
+                    .last_error
+                    .unwrap_or_else(|| "it did not answer".to_string());
+                return Some(format!("Node {} is offline: {detail}", record.name));
+            }
+        }
+        None
     }
 }
 

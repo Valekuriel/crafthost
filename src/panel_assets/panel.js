@@ -41,7 +41,45 @@
     worlds: null,
     schedules: null,
     join: null,
+    actionPending: {},
+    consoleStatus: '',
+    consoleCanSend: false,
   };
+
+  const SERVER_STATUS_ORDER = {
+    running: 0,
+    starting: 1,
+    stopping: 2,
+    running_untracked: 3,
+    stopped_unexpectedly: 4,
+    offline: 5,
+    stopped: 6,
+  };
+
+  function sortedServers() {
+    return state.servers.slice().sort((left, right) => {
+      const leftRank = SERVER_STATUS_ORDER[left.status] ?? 7;
+      const rightRank = SERVER_STATUS_ORDER[right.status] ?? 7;
+      if (leftRank !== rightRank) return leftRank - rightRank;
+      return String(left.name).localeCompare(String(right.name), undefined, { sensitivity: 'base' });
+    });
+  }
+
+  function pendingActionLabel(id) {
+    return state.actionPending[id] || '';
+  }
+
+  function serverBadgeClass(server, pending) {
+    if (pending) return 'starting';
+    if (server.error) return 'error';
+    if (server.status === 'stopped_unexpectedly') return 'error';
+    if (server.status === 'running_untracked' || server.status === 'running' || server.status === 'starting' || server.status === 'stopping') return server.status;
+    return 'stopped';
+  }
+
+  function serverStatusText(server, pending) {
+    return pending || server.status_label || server.status || 'Unknown';
+  }
 
   const $ = (id) => document.getElementById(id);
 
@@ -482,9 +520,11 @@
         summary.textContent = `${count} server${count === 1 ? '' : 's'} available. ${states}. Open a server to see its console, players, files and backups.`;
       }
     }
-    for (const server of state.servers) {
-      const online = server.status === 'running';
-      const pending = server.status === 'starting' || server.status === 'stopping';
+    for (const server of sortedServers()) {
+      const pendingLabel = pendingActionLabel(server.id);
+      const online = server.status === 'running' || server.status === 'running_untracked';
+      const pending = !!pendingLabel || server.status === 'starting' || server.status === 'stopping';
+      const blocked = server.action_unavailable_reason || '';
       const card = el('article', `library-card ${online ? 'is-online' : 'is-offline'}`);
       const thumb = el('div', 'library-thumb');
       const image = el('img');
@@ -492,9 +532,10 @@
       image.alt = '';
       image.loading = 'lazy';
       thumb.append(image);
-      const pill = el('span', `library-status ${online ? 'online' : pending ? 'pending' : 'offline'}`);
+      const pillClass = server.error ? 'error' : online ? 'online' : pending ? 'pending' : 'offline';
+      const pill = el('span', `library-status ${pillClass}`);
       pill.append(el('i'));
-      pill.append(document.createTextNode(server.status_label || server.status || 'Unknown'));
+      pill.append(document.createTextNode(serverStatusText(server, pendingLabel)));
       thumb.append(pill);
       card.append(thumb);
       const body = el('div', 'library-body');
@@ -502,6 +543,7 @@
       if (server.software) badges.append(el('span', 'chip chip-blue', server.software));
       if (server.version) badges.append(el('span', 'chip', `Minecraft ${server.version}`));
       if (server.port) badges.append(el('span', 'chip chip-muted', `port ${server.port}`));
+      if (server.node_name) badges.append(el('span', 'chip chip-muted', server.node_name));
       if (!server.can_control) {
         badges.append(el('span', 'chip chip-muted', server.access ? `access ${server.access}` : 'view only'));
       }
@@ -529,12 +571,14 @@
       }
       body.append(stats);
       const actions = el('div', 'library-actions');
+      const actionBlocked = !!pendingLabel || !!blocked;
       if (server.can_control) {
         if (server.active) {
           actions.append(playButton('Play', () => openServerConsole(server.id)));
         } else {
-          const start = playButton('Start', () => serverAction('start', server.id));
-          start.disabled = pending;
+          const start = playButton(pendingLabel || 'Start', () => serverAction('start', server.id));
+          start.disabled = actionBlocked || server.active || server.status === 'starting' || server.status === 'stopping';
+          if (blocked) start.title = blocked;
           actions.append(start);
         }
       }
@@ -543,13 +587,15 @@
       open.addEventListener('click', () => openServerConsole(server.id));
       actions.append(open);
       if (server.can_control) {
-        const stop = el('button', 'btn', 'Stop');
+        const stop = el('button', 'btn', pendingLabel || 'Stop');
         stop.type = 'button';
-        stop.disabled = !server.active;
+        stop.disabled = actionBlocked || !server.active;
+        if (blocked) stop.title = blocked;
         stop.addEventListener('click', () => serverAction('stop', server.id));
         actions.append(stop);
       }
-      actions.append(el('span', server.error ? 'library-state error' : 'library-state muted small', server.error || serverStatusLine(server)));
+      const stateText = server.error || blocked || serverStatusLine(server);
+      actions.append(el('span', server.error || blocked ? 'library-state error' : 'library-state muted small', stateText));
       body.append(actions);
       card.append(body);
       cards.append(card);
@@ -584,7 +630,8 @@
   function renderServers() {
     const rows = $('server-rows');
     rows.replaceChildren();
-    for (const server of state.servers) {
+    for (const server of sortedServers()) {
+      const pendingLabel = pendingActionLabel(server.id);
       const row = el('tr', 'clickable');
       if (server.id === state.selectedId) row.classList.add('selected');
       row.addEventListener('click', () => selectServer(server.id));
@@ -594,19 +641,35 @@
       nameCell.append(el('button', 'link-button', server.name));
       row.append(nameCell);
 
+      const versionCell = el('td', '', server.version || '—');
+      versionCell.dataset.label = 'Version';
+      versionCell.title = server.software || '';
+      row.append(versionCell);
+
       const statusCell = el('td');
       statusCell.dataset.label = 'Status';
-      const status = server.error ? 'error' : server.status;
-      statusCell.append(el('span', `badge ${status}`, server.status_label || server.status));
+      const statusBadge = el('span', `badge ${serverBadgeClass(server, pendingLabel)}`, serverStatusText(server, pendingLabel));
+      if (server.error) statusBadge.title = server.error;
+      statusCell.append(statusBadge);
       row.append(statusCell);
 
-      const software = [server.software, server.version].filter(Boolean).join(' ');
-      const softwareCell = el('td', '', software || '—');
-      softwareCell.dataset.label = 'Software';
-      row.append(softwareCell);
-      const accessCell = el('td', '', server.access);
-      accessCell.dataset.label = 'Access';
-      row.append(accessCell);
+      const portCell = el('td', '', server.port || '—');
+      portCell.dataset.label = 'Port';
+      row.append(portCell);
+
+      const nodeCell = el('td', '', server.node_name || server.node_id || 'This computer');
+      nodeCell.dataset.label = 'Node';
+      row.append(nodeCell);
+
+      let players = '—';
+      if (server.players_online !== null && server.players_online !== undefined) {
+        players = server.players_max !== null && server.players_max !== undefined
+          ? `${server.players_online} / ${server.players_max}`
+          : String(server.players_online);
+      }
+      const playersCell = el('td', '', players);
+      playersCell.dataset.label = 'Players';
+      row.append(playersCell);
       rows.append(row);
     }
     $('server-empty').hidden = state.servers.length > 0;
@@ -648,6 +711,12 @@
     state.worlds = null;
     state.schedules = null;
     state.join = null;
+    state.consoleStatus = '';
+    state.consoleCanSend = false;
+    $('console-error').hidden = true;
+    $('players-error').hidden = true;
+    $('backup-error').hidden = true;
+    $('backup-note').hidden = true;
     switchTab('console');
   }
 
@@ -658,27 +727,52 @@
   function renderServerHeader() {
     const server = currentServer();
     if (!server) return;
+    const pendingLabel = pendingActionLabel(server.id);
+    const blocked = server.action_unavailable_reason || '';
     $('server-title').textContent = server.name;
-    const meta = [server.software, server.version, server.status_label].filter(Boolean).join(' · ');
-    $('server-meta').textContent = server.error ? `${meta} · ${server.error}` : meta;
+    const meta = [
+      server.software,
+      server.version,
+      serverStatusText(server, pendingLabel),
+      server.node_name || server.node_id,
+      server.access ? `access ${server.access}` : '',
+    ].filter(Boolean).join(' · ');
+    $('server-meta').textContent = meta;
+    const reasonBox = $('server-action-reason');
+    let reason = '';
+    if (!server.can_control) {
+      reason = 'View only: ask the server owner for control to start, stop, restart or kill this server.';
+    } else if (blocked) {
+      reason = blocked;
+    } else if (server.error) {
+      reason = server.error;
+    }
+    reasonBox.textContent = reason;
+    reasonBox.hidden = !reason;
     const actions = $('server-actions');
     actions.replaceChildren();
+    actions.setAttribute('aria-busy', pendingLabel ? 'true' : 'false');
     if (server.can_control) {
-      const start = el('button', 'btn small primary', 'Start');
-      start.type = 'button';
-      start.disabled = !!(server.active || server.status === 'starting' || server.status === 'stopping');
-      start.addEventListener('click', () => serverAction('start'));
-      const stop = el('button', 'btn small', 'Stop');
-      stop.type = 'button';
-      stop.disabled = !server.active;
-      stop.addEventListener('click', () => serverAction('stop'));
-      actions.append(start, stop);
+      const disabledBase = !!pendingLabel || !!blocked;
+      const addAction = (label, action, disabled, title) => {
+        const button = el('button', action === 'start' ? 'btn small primary' : action === 'kill' ? 'btn small danger' : 'btn small', label);
+        button.type = 'button';
+        button.disabled = disabled;
+        if (title) button.title = title;
+        button.addEventListener('click', () => serverAction(action));
+        actions.append(button);
+      };
+      addAction(pendingLabel || 'Start', 'start', disabledBase || server.active || server.status === 'starting' || server.status === 'stopping', blocked || (server.active ? 'The server is already running.' : ''));
+      addAction(pendingLabel || 'Stop', 'stop', disabledBase || !server.active, blocked || (!server.active ? 'The server is not running.' : ''));
+      addAction(pendingLabel || 'Restart', 'restart', disabledBase, blocked || '');
+      addAction(pendingLabel || 'Kill', 'kill', disabledBase || !server.active, blocked || (!server.active ? 'The server is not running.' : ''));
     } else {
       actions.append(el('span', 'badge', 'View only'));
     }
     if (server.can_manage) {
       const remove = el('button', 'btn small danger', 'Delete server');
       remove.type = 'button';
+      remove.disabled = !!pendingLabel;
       remove.addEventListener('click', () => deleteServer(server, remove));
       actions.append(remove);
     }
@@ -715,16 +809,51 @@
   }
 
   async function serverAction(action, serverId) {
-    const server = currentServer();
-    const id = serverId || (server && server.id);
-    if (!id) return;
+    const id = serverId || state.selectedId;
+    const server = state.servers.find((item) => item.id === id);
+    if (!server) return;
+    if (state.actionPending[id]) return;
+    if (!server.can_control) {
+      showNotice('View only: ask the server owner for control.', true);
+      return;
+    }
+    if (server.action_unavailable_reason) {
+      showNotice(server.action_unavailable_reason, true);
+      return;
+    }
+    const labels = { start: 'Starting...', stop: 'Stopping...', restart: 'Restarting...', kill: 'Killing...' };
+    state.actionPending[id] = labels[action] || 'Working...';
+    renderServers();
+    renderServerHeader();
+    renderMobileDashboard();
+    populateMobileServerSelect();
     try {
       const result = await api(`/api/servers/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: {} });
+      if (result.status) {
+        server.status = result.status;
+        server.status_label = result.status_label;
+        server.running = result.running;
+        server.active = result.active;
+      }
       showNotice(result.message || 'Request sent.');
     } catch (error) {
       if (error.status !== 401) showNotice(error.message, true);
     }
     await loadServers();
+    delete state.actionPending[id];
+    renderServers();
+    renderServerHeader();
+    renderMobileDashboard();
+    populateMobileServerSelect();
+    refreshActiveTab();
+  }
+
+  function refreshActiveTab() {
+    if (!state.selectedId) return;
+    if (state.tab === 'players') loadPlayers();
+    else if (state.tab === 'backups') loadBackups();
+    else if (state.tab === 'overview') loadOverview();
+    else if (state.tab === 'console') renderConsoleControls();
   }
 
   // Console
@@ -739,10 +868,69 @@
   function startConsole() {
     stopConsole();
     $('console').replaceChildren();
+    $('console-error').hidden = true;
     state.consoleCursor = 0;
     state.consoleLastSeq = 0;
+    state.consoleStatus = '';
+    state.consoleCanSend = false;
+    renderConsoleControls();
     const token = state.consoleToken;
     pollConsole(token);
+  }
+
+  function setConsoleError(message) {
+    const box = $('console-error');
+    box.textContent = message || '';
+    box.hidden = !message;
+  }
+
+  function renderConsoleControls() {
+    const server = currentServer();
+    const status = state.consoleStatus || (server ? server.status : '');
+    let message = '';
+    let hint = 'Commands need control access and a running server.';
+    if (!server) {
+      message = 'Select a server.';
+    } else if (!server.can_control) {
+      message = 'View only - commands are disabled.';
+      hint = 'Ask the server owner for control to send commands.';
+    } else if (server.action_unavailable_reason) {
+      message = server.action_unavailable_reason;
+      hint = message;
+    } else {
+      switch (status) {
+        case 'running':
+          message = 'Online - commands go to the console';
+          hint = 'Press Enter or Send to run the command.';
+          break;
+        case 'starting':
+          message = 'Starting - input disabled until ready';
+          hint = 'Wait for the server to become online.';
+          break;
+        case 'stopping':
+          message = 'Stopping - input disabled';
+          hint = 'The server is stopping.';
+          break;
+        case 'running_untracked':
+          message = 'Online (untracked) - commands are disabled until a restart';
+          hint = 'Restart the server from the panel to type commands.';
+          break;
+        case 'stopped_unexpectedly':
+          message = 'Stopped unexpectedly - check the last lines';
+          hint = 'Start the server to send a command.';
+          break;
+        default:
+          message = 'Stopped - start the server to send commands';
+          hint = 'Start the server to send a command.';
+      }
+    }
+    const canSend = !!(server && server.can_control && !server.action_unavailable_reason && state.consoleCanSend && status === 'running');
+    $('console-status').textContent = message;
+    $('console-hint').textContent = hint;
+    const input = $('console-input');
+    input.disabled = !canSend;
+    input.placeholder = canSend ? 'Console command, e.g. say Hello or whitelist add Alex' : message;
+    $('console-send').disabled = !canSend;
   }
 
   function appendConsoleLine(line) {
@@ -773,10 +961,16 @@
         }
       }
       if (data.cursor > state.consoleCursor) state.consoleCursor = data.cursor;
+      state.consoleStatus = data.status || '';
+      state.consoleCanSend = !!data.can_send;
+      setConsoleError('');
       updateStatusFromConsole(id, data);
+      if (state.selectedId === id) renderConsoleControls();
     } catch (error) {
       if (error.status === 401) return;
-      showNotice(error.message, true);
+      state.consoleCanSend = false;
+      setConsoleError(error.message || 'The console could not be loaded.');
+      if (state.selectedId === id) renderConsoleControls();
     }
     if (token === state.consoleToken && state.selectedId === id && state.tab === 'console') {
       state.consoleTimer = setTimeout(() => pollConsole(token), 1500);
@@ -794,7 +988,10 @@
       renderServers();
       renderMobileDashboard();
       populateMobileServerSelect();
-      if (state.selectedId === id) renderServerHeader();
+      if (state.selectedId === id) {
+        renderServerHeader();
+        renderConsoleControls();
+      }
     }
   }
 
@@ -1070,20 +1267,63 @@
   });
 
   // Backups
+  function setBackupError(message) {
+    const box = $('backup-error');
+    box.textContent = message || '';
+    box.hidden = !message;
+  }
+
+  function backupWriteBlock(server) {
+    if (!server) return 'Select a server.';
+    if (!server.can_control) return 'View only: ask the server owner for control to create, restore or delete backups.';
+    if (server.action_unavailable_reason) return server.action_unavailable_reason;
+    return '';
+  }
+
+  function renderBackupControls() {
+    const server = currentServer();
+    const blockReason = backupWriteBlock(server);
+    const create = $('backup-create');
+    const prune = $('backup-prune');
+    create.disabled = !!blockReason;
+    prune.disabled = !!blockReason;
+    if (blockReason) {
+      create.title = blockReason;
+      prune.title = blockReason;
+    } else {
+      create.removeAttribute('title');
+      prune.removeAttribute('title');
+    }
+    let note = blockReason;
+    if (!note && server && server.active) {
+      note = 'Stop the server before restoring a backup.';
+    }
+    $('backup-note').textContent = note;
+    $('backup-note').hidden = !note;
+  }
+
   async function loadBackups() {
     const server = currentServer();
     if (!server) return;
     try {
       const data = await api(`/api/servers/${encodeURIComponent(server.id)}/backups`);
+      setBackupError('');
       renderBackups(data.backups || []);
     } catch (error) {
-      if (error.status !== 401) showNotice(error.message, true);
+      if (error.status !== 401) {
+        setBackupError(error.message);
+        showNotice(error.message, true);
+      }
     }
   }
 
   function renderBackups(backups) {
+    renderBackupControls();
     const rows = $('backup-rows');
     rows.replaceChildren();
+    const server = currentServer();
+    const blockReason = backupWriteBlock(server);
+    const restoreBlock = blockReason || (server && server.active ? 'Stop the server before restoring a backup.' : '');
     for (const backup of backups) {
       const row = el('tr');
       const nameCell = el('td', '', backup.name);
@@ -1099,7 +1339,6 @@
       reasonCell.dataset.label = 'Reason';
       row.append(reasonCell);
       const actions = el('td', 'row-actions');
-      const server = currentServer();
       const download = el('button', 'btn small', 'Download');
       download.type = 'button';
       download.addEventListener('click', () => downloadBackup(backup.name, download));
@@ -1107,9 +1346,13 @@
       if (server && server.can_control) {
         const restore = el('button', 'btn small', 'Restore');
         restore.type = 'button';
+        restore.disabled = !!restoreBlock;
+        if (restoreBlock) restore.title = restoreBlock;
         restore.addEventListener('click', async () => {
+          if (restoreBlock) return;
           if (!window.confirm(`Restore backup ${backup.name}? The server must be stopped. A before-restore copy is kept on the node.`)) return;
           restore.disabled = true;
+          setBackupError('');
           try {
             const result = await api(`/api/servers/${encodeURIComponent(server.id)}/backups/restore`, {
               method: 'POST',
@@ -1121,15 +1364,22 @@
             showNotice(`Restored ${backup.name}${worlds ? ` (${worlds})` : ''}.${before}${steps ? ` ${steps}` : ''}`);
             await loadBackups();
           } catch (error) {
-            if (error.status !== 401) showNotice(error.message, true);
+            if (error.status !== 401) {
+              setBackupError(error.message);
+              showNotice(error.message, true);
+            }
             restore.disabled = false;
           }
         });
         const remove = el('button', 'btn small danger', 'Delete');
         remove.type = 'button';
+        remove.disabled = !!blockReason;
+        if (blockReason) remove.title = blockReason;
         remove.addEventListener('click', async () => {
+          if (blockReason) return;
           if (!window.confirm(`Delete backup ${backup.name}?`)) return;
           remove.disabled = true;
+          setBackupError('');
           try {
             await api(`/api/servers/${encodeURIComponent(server.id)}/backups/delete`, {
               method: 'POST',
@@ -1138,7 +1388,10 @@
             showNotice(`Deleted ${backup.name}.`);
             await loadBackups();
           } catch (error) {
-            if (error.status !== 401) showNotice(error.message, true);
+            if (error.status !== 401) {
+              setBackupError(error.message);
+              showNotice(error.message, true);
+            }
             remove.disabled = false;
           }
         });
@@ -1187,11 +1440,17 @@
   $('backup-prune').addEventListener('click', async () => {
     const server = currentServer();
     if (!server) return;
+    const blockReason = backupWriteBlock(server);
+    if (blockReason) {
+      setBackupError(blockReason);
+      return;
+    }
     const keep = Number($('backup-keep').value);
     const days = Number($('backup-days').value);
     if (!window.confirm(`Remove automatic backups beyond ${keep} kept and ${days} days? Manual and before-restore backups are kept.`)) return;
     const button = $('backup-prune');
     button.disabled = true;
+    setBackupError('');
     try {
       const result = await api(`/api/servers/${encodeURIComponent(server.id)}/backups/prune`, {
         method: 'POST',
@@ -1201,24 +1460,36 @@
       showNotice(`Retention removed ${result.removed} automatic backup(s).${cleanup}`);
       await loadBackups();
     } catch (error) {
-      if (error.status !== 401) showNotice(error.message, true);
+      if (error.status !== 401) {
+        setBackupError(error.message);
+        showNotice(error.message, true);
+      }
     } finally {
-      button.disabled = false;
+      renderBackupControls();
     }
   });
   $('backup-create').addEventListener('click', async () => {
     const server = currentServer();
     if (!server) return;
+    const blockReason = backupWriteBlock(server);
+    if (blockReason) {
+      setBackupError(blockReason);
+      return;
+    }
     const button = $('backup-create');
     button.disabled = true;
+    setBackupError('');
     try {
       const backup = await api(`/api/servers/${encodeURIComponent(server.id)}/backups`, { method: 'POST', body: {} });
       showNotice(`Created ${backup.name}.`);
       await loadBackups();
     } catch (error) {
-      if (error.status !== 401) showNotice(error.message, true);
+      if (error.status !== 401) {
+        setBackupError(error.message);
+        showNotice(error.message, true);
+      }
     } finally {
-      button.disabled = false;
+      renderBackupControls();
     }
   });
 
@@ -1280,8 +1551,13 @@
     const input = $('console-input');
     const command = input.value.trim();
     if (!command) return;
+    if (!state.consoleCanSend) {
+      setConsoleError($('console-status').textContent || 'The console is not ready for commands.');
+      return;
+    }
     const button = $('console-send');
     button.disabled = true;
+    setConsoleError('');
     try {
       const result = await api(`/api/servers/${encodeURIComponent(server.id)}/command`, {
         method: 'POST',
@@ -1290,17 +1566,34 @@
       input.value = '';
       showNotice(result.message || 'Command sent.');
     } catch (error) {
-      if (error.status !== 401) showNotice(error.message, true);
+      if (error.status !== 401) {
+        setConsoleError(error.message);
+        showNotice(error.message, true);
+      }
     } finally {
-      button.disabled = false;
+      button.disabled = !state.consoleCanSend;
     }
   });
 
   // Players
+  function setPlayersError(message) {
+    const box = $('players-error');
+    box.textContent = message || '';
+    box.hidden = !message;
+  }
+
+  function playerEditBlock(server) {
+    if (!server) return 'Select a server.';
+    if (!server.can_control) return 'View only: ask the server owner for control to change player lists.';
+    if (server.action_unavailable_reason) return server.action_unavailable_reason;
+    return '';
+  }
+
   function renderPlayerEntries(tbodyId, emptyId, items, list, keyField) {
     const body = $(tbodyId);
     body.replaceChildren();
     const server = currentServer();
+    const blockReason = playerEditBlock(server);
     for (const item of items || []) {
       const target = item[keyField] || '';
       const row = el('tr');
@@ -1318,7 +1611,10 @@
       if (server && server.can_control && target) {
         const remove = el('button', 'btn small danger', 'Remove');
         remove.type = 'button';
+        remove.disabled = !!blockReason;
+        if (blockReason) remove.title = blockReason;
         remove.addEventListener('click', async () => {
+          if (blockReason) return;
           if (!window.confirm(`Remove ${target} from ${list}?`)) return;
           remove.disabled = true;
           try {
@@ -1326,10 +1622,14 @@
               method: 'POST',
               body: { list, action: 'remove', name: target },
             });
+            setPlayersError('');
             renderPlayers();
             showNotice(`Removed ${target}.`);
           } catch (error) {
-            if (error.status !== 401) showNotice(error.message, true);
+            if (error.status !== 401) {
+              setPlayersError(error.message);
+              showNotice(error.message, true);
+            }
             remove.disabled = false;
           }
         });
@@ -1344,24 +1644,56 @@
   function renderPlayers() {
     const data = state.players;
     if (!data) return;
+    const online = data.online || [];
+    const known = [];
+    const seen = new Set();
+    for (const player of online) {
+      const key = String(player.name || '').toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      known.push({ name: player.name, online: true, joined: player.joined || '—' });
+    }
+    for (const list of [data.whitelist || [], data.ops || []]) {
+      for (const entry of list) {
+        const name = entry.name || '';
+        const key = String(name).toLowerCase();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        known.push({ name, online: false, joined: '—' });
+      }
+    }
     const onlineBody = $('players-online-rows');
     onlineBody.replaceChildren();
-    for (const player of data.online || []) {
+    for (const player of known) {
       const row = el('tr');
       const name = el('td', '', player.name);
       name.dataset.label = 'Player';
-      const joined = el('td', '', player.joined || '—');
+      const status = el('td');
+      status.dataset.label = 'Status';
+      status.append(el('span', `badge ${player.online ? 'running' : 'stopped'}`, player.online ? 'Online' : 'Offline'));
+      const joined = el('td', '', player.joined);
       joined.dataset.label = 'Joined';
-      row.append(name, joined);
+      row.append(name, status, joined);
       onlineBody.append(row);
     }
-    $('players-online-empty').hidden = (data.online || []).length > 0;
+    $('players-online-empty').hidden = known.length > 0;
+    $('players-summary').textContent = `${online.length} online · ${known.length} known`;
     renderPlayerEntries('whitelist-rows', 'whitelist-empty', data.whitelist, 'whitelist', 'name');
     renderPlayerEntries('ops-rows', 'ops-empty', data.ops, 'ops', 'name');
     renderPlayerEntries('banned-players-rows', 'banned-players-empty', data.banned_players, 'banned-players', 'name');
     renderPlayerEntries('banned-ips-rows', 'banned-ips-empty', data.banned_ips, 'banned-ips', 'ip');
     const server = currentServer();
-    $('player-add-wrap').hidden = !(server && server.can_control);
+    const blockReason = playerEditBlock(server);
+    const canEdit = !!server && !blockReason;
+    $('player-add-wrap').hidden = false;
+    $('player-control-note').textContent = blockReason;
+    $('player-control-note').hidden = !blockReason;
+    for (const id of ['player-list', 'player-name', 'player-level', 'player-reason', 'player-add']) {
+      const control = $(id);
+      control.disabled = !canEdit;
+      if (blockReason) control.title = blockReason;
+      else control.removeAttribute('title');
+    }
   }
 
   async function loadPlayers() {
@@ -1369,9 +1701,13 @@
     if (!server) return;
     try {
       state.players = await api(`/api/servers/${encodeURIComponent(server.id)}/players`);
+      setPlayersError('');
       renderPlayers();
     } catch (error) {
-      if (error.status !== 401) showNotice(error.message, true);
+      if (error.status !== 401) {
+        setPlayersError(error.message);
+        showNotice(error.message, true);
+      }
     }
   }
 
@@ -1380,6 +1716,11 @@
     event.preventDefault();
     const server = currentServer();
     if (!server) return;
+    const blockReason = playerEditBlock(server);
+    if (blockReason) {
+      setPlayersError(blockReason);
+      return;
+    }
     const button = $('player-add');
     button.disabled = true;
     try {
@@ -1393,14 +1734,18 @@
           level: Number($('player-level').value),
         },
       });
+      setPlayersError('');
       renderPlayers();
       $('player-name').value = '';
       $('player-reason').value = '';
       showNotice('Player list updated.');
     } catch (error) {
-      if (error.status !== 401) showNotice(error.message, true);
+      if (error.status !== 401) {
+        setPlayersError(error.message);
+        showNotice(error.message, true);
+      }
     } finally {
-      button.disabled = false;
+      renderPlayers();
     }
   });
 

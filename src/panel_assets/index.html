@@ -72,7 +72,7 @@
         </div>
         <table class="dense server-table">
           <thead>
-            <tr><th>Name</th><th>Status</th><th>Software</th><th>Access</th></tr>
+            <tr><th>Name</th><th>Version</th><th>Status</th><th>Port</th><th>Node</th><th>Players</th></tr>
           </thead>
           <tbody id="server-rows"></tbody>
         </table>
@@ -335,6 +335,7 @@
             <div>
               <h2 id="server-title"></h2>
               <p id="server-meta" class="muted small"></p>
+              <p id="server-action-reason" class="action-reason" role="status" hidden></p>
             </div>
             <div id="server-actions" class="actions"></div>
           </div>
@@ -363,26 +364,34 @@
           </section>
 
           <section id="console-panel" class="panel">
+            <div class="console-head">
+              <strong>Live console</strong>
+              <span id="console-status" class="muted small"></span>
+            </div>
             <div id="console" class="console" aria-live="polite"></div>
+            <p id="console-error" class="error" role="alert" hidden></p>
             <form id="console-form" class="command-row">
               <input id="console-input" type="text" maxlength="1000" autocomplete="off" placeholder="Console command, e.g. say Hello or whitelist add Alex" aria-label="Console command">
               <button id="console-send" class="btn small primary" type="submit">Send command</button>
             </form>
-            <p class="muted small">Commands need control access and a running server.</p>
+            <p id="console-hint" class="muted small">Commands need control access and a running server.</p>
           </section>
 
           <section id="players-panel" class="panel" hidden>
             <div class="toolbar">
-              <strong>Online players</strong>
+              <strong>Players</strong>
+              <span id="players-summary" class="muted small"></span>
               <button id="players-refresh" class="btn small" type="button">Refresh</button>
             </div>
+            <p id="players-error" class="error" role="alert" hidden></p>
             <table class="dense">
-              <thead><tr><th>Player</th><th>Joined</th></tr></thead>
+              <thead><tr><th>Player</th><th>Status</th><th>Joined</th></tr></thead>
               <tbody id="players-online-rows"></tbody>
             </table>
-            <p id="players-online-empty" class="muted small" hidden>No players are online.</p>
+            <p id="players-online-empty" class="muted small" hidden>No players are known for this server yet.</p>
             <div id="player-add-wrap" class="panel-section">
               <h3 class="panel-title">Manage player lists</h3>
+              <p id="player-control-note" class="muted small" hidden></p>
               <p class="muted small">Changes are written to Minecraft's JSON files in the server folder. Run <code>/whitelist reload</code> in the console if the server is running.</p>
               <form id="player-add-form" class="inline-form">
                 <label for="player-list">List</label>
@@ -530,6 +539,8 @@
                 <button id="backup-prune" class="btn small" type="button">Apply retention</button>
               </span>
             </div>
+            <p id="backup-note" class="muted small" role="status" hidden></p>
+            <p id="backup-error" class="error" role="alert" hidden></p>
             <table class="dense">
               <thead><tr><th>Backup</th><th>Created</th><th>Size</th><th>Reason</th><th></th></tr></thead>
               <tbody id="backup-rows"></tbody>

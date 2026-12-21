@@ -6,6 +6,20 @@ and the reason.
 
 ## Done
 
+- [x] Web panel server operations reach desktop parity. The server table shows
+  name, version, status, port, node and player count with desktop status colors
+  and state sorting. Start, stop, restart and kill are routed to the node that
+  owns the server, keep a visible pending state and reject double clicks with a
+  server-side lock. Remote token-only nodes and unavailable nodes disable the
+  actions with a visible reason. The console reloads live output, sends commands
+  only while the server is running and shows errors inline. The player list
+  combines online players and the whitelist with clear online/offline badges
+  and disables edits with a reason when view-only or blocked. Backups support
+  list, manual create, restore, delete and retention with the desktop rules,
+  including restore only while stopped. Headless tests cover panel HTTP against
+  a real HTTPS instance, the start/stop/restart/kill flow with a test node, the
+  double-click lock, console commands, player listing, backup rounds and a
+  token-only node block.
 - [x] `systemd-analyze verify` on real Linux. Covered by the `systemd-units`
   job in `.github/workflows/linux.yml` and
   `packaging/systemd/verify-units.sh`. Both templates are verified, missing

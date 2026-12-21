@@ -16,7 +16,7 @@ use crate::node::{
     BackupRestoreRequest, ConsoleLine, FileChunk, NodeReply, NodeRequest, NodeStats,
     ProvisionRequest, ProvisionResult, StartRequest,
 };
-use crate::panel_service::{LocalNodes, MemoryPanelStore};
+use crate::panel_service::{FsPanelStore, LocalNodes, MemoryPanelStore};
 use crate::runtime::{LogKind, Status, StopOutcome};
 use crate::users::{hash_password, Role, ServerShare, ShareLevel, UserAccount};
 
@@ -48,11 +48,17 @@ impl Drop for Scratch {
     }
 }
 
+type StartGate = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
 struct FakeNode {
     status: Mutex<Status>,
     started: Mutex<Vec<StartRequest>>,
     stops: Mutex<u32>,
+    kills: Mutex<u32>,
+    commands: Mutex<Vec<String>>,
     provisioned: Mutex<Vec<ProvisionRequest>>,
+    start_gate: Mutex<Option<StartGate>>,
+    start_entered: AtomicBool,
 }
 
 impl FakeNode {
@@ -61,8 +67,44 @@ impl FakeNode {
             status: Mutex::new(Status::Stopped),
             started: Mutex::new(Vec::new()),
             stops: Mutex::new(0),
+            kills: Mutex::new(0),
+            commands: Mutex::new(Vec::new()),
             provisioned: Mutex::new(Vec::new()),
+            start_gate: Mutex::new(None),
+            start_entered: AtomicBool::new(false),
         }
+    }
+
+    fn hold_start(&self) -> StartGate {
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        *self
+            .start_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Arc::clone(&gate));
+        self.start_entered
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        gate
+    }
+
+    fn wait_start_entered(&self) {
+        for _ in 0..400 {
+            if self.start_entered.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the start request did not reach the node");
+    }
+
+    fn commands(&self) -> Vec<String> {
+        self.commands
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn kill_count(&self) -> u32 {
+        *self.kills.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     fn provisioned_requests(&self) -> Vec<ProvisionRequest> {
@@ -128,6 +170,22 @@ impl Node for FakeNode {
             })),
             NodeRequest::Status { .. } => Ok(NodeReply::Status(self.status_value())),
             NodeRequest::Start(request) => {
+                let gate = self
+                    .start_gate
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take();
+                if let Some(gate) = gate {
+                    self.start_entered
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    let (lock, wake) = &*gate;
+                    let mut released = lock.lock().unwrap_or_else(|error| error.into_inner());
+                    while !*released {
+                        released = wake
+                            .wait(released)
+                            .unwrap_or_else(|error| error.into_inner());
+                    }
+                }
                 self.started
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
@@ -137,6 +195,51 @@ impl Node for FakeNode {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner()) = Status::Running;
                 Ok(NodeReply::Unit)
+            }
+            NodeRequest::Kill { .. } => {
+                let mut status = self
+                    .status
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if status.is_active() {
+                    *status = Status::Stopped;
+                    *self.kills.lock().unwrap_or_else(|error| error.into_inner()) += 1;
+                }
+                Ok(NodeReply::Unit)
+            }
+            NodeRequest::Command { command, .. } => {
+                let running = *self
+                    .status
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    == Status::Running;
+                if running {
+                    self.commands
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(command);
+                }
+                Ok(NodeReply::Delivered(running))
+            }
+            NodeRequest::Players { .. } => {
+                let running = *self
+                    .status
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    == Status::Running;
+                let players = if running {
+                    vec![crate::runtime::Player {
+                        name: "Alex".to_string(),
+                        joined: "2026-01-01 12:00:00".to_string(),
+                    }]
+                } else {
+                    Vec::new()
+                };
+                let online_count = if running { Some(1) } else { Some(0) };
+                Ok(NodeReply::Players {
+                    players,
+                    online_count,
+                })
             }
             NodeRequest::Stop { .. } => {
                 let mut status = self
@@ -1140,6 +1243,9 @@ fn server_summary_exposes_overview_card_fields() {
     assert!(server["java_major"].is_null());
     assert_eq!(server["software"], "Paper");
     assert_eq!(server["version"], "1.21.4");
+    assert_eq!(server["node_name"], "This computer");
+    assert_eq!(server["node_local"], true);
+    assert!(server["action_unavailable_reason"].is_null());
 
     let start = fx
         .web
@@ -4269,4 +4375,466 @@ fn disabled_node_token_is_forbidden_for_register_and_heartbeat() {
         assert_eq!(data.nodes[0].status, crate::node::NodeStatus::Disabled);
         assert_eq!(data.nodes[0].last_seen, 0);
     }
+}
+
+#[test]
+fn server_actions_are_locked_against_double_click_and_restart_kill_follow_desktop_rules() {
+    let fx = fixture("action-lock");
+    let session = login_at(&fx.web, "owner", 1_000);
+    let gate = fx.node.hold_start();
+    let web = Arc::clone(&fx.web);
+    let cookie = session.cookie.clone();
+    let csrf = session.csrf.clone();
+    let first = std::thread::spawn(move || {
+        let request = HttpRequest::new("POST", "/api/servers/s1/start")
+            .with_header("cookie", &cookie)
+            .with_header("x-csrf-token", &csrf)
+            .with_remote_ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .with_json(&json!({}));
+        web.handle_at(&request, 1_001)
+    });
+    fx.node.wait_start_entered();
+    let second = fx
+        .web
+        .handle_at(&post("/api/servers/s1/start", &session, json!({})), 1_002);
+    assert_eq!(second.status, 409, "{}", second.body_text());
+    assert!(
+        second.body_text().contains("already in progress"),
+        "{}",
+        second.body_text()
+    );
+    assert_eq!(fx.node.start_count(), 0);
+    {
+        let (lock, wake) = &*gate;
+        *lock.lock().unwrap_or_else(|error| error.into_inner()) = true;
+        wake.notify_all();
+    }
+    let first = first.join().unwrap();
+    assert_eq!(first.status, 200, "{}", first.body_text());
+    assert_eq!(first.json_value().unwrap()["status"], "running");
+    assert_eq!(fx.node.start_count(), 1);
+    assert_eq!(fx.node.status_value(), Status::Running);
+
+    let restarted = fx
+        .web
+        .handle_at(&post("/api/servers/s1/restart", &session, json!({})), 1_003);
+    assert_eq!(restarted.status, 200, "{}", restarted.body_text());
+    assert_eq!(restarted.json_value().unwrap()["status"], "running");
+    assert_eq!(fx.node.start_count(), 2);
+    assert_eq!(fx.node.status_value(), Status::Running);
+
+    let command = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/command",
+            &session,
+            json!({ "command": "say hello" }),
+        ),
+        1_004,
+    );
+    assert_eq!(command.status, 200, "{}", command.body_text());
+    assert_eq!(fx.node.commands(), vec!["say hello".to_string()]);
+
+    let killed = fx
+        .web
+        .handle_at(&post("/api/servers/s1/kill", &session, json!({})), 1_005);
+    assert_eq!(killed.status, 200, "{}", killed.body_text());
+    assert_eq!(killed.json_value().unwrap()["status"], "stopped");
+    assert_eq!(fx.node.kill_count(), 1);
+    assert_eq!(fx.node.status_value(), Status::Stopped);
+
+    let again = fx
+        .web
+        .handle_at(&post("/api/servers/s1/kill", &session, json!({})), 1_006);
+    assert_eq!(again.status, 409, "{}", again.body_text());
+    let stopped_command = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/command",
+            &session,
+            json!({ "command": "list" }),
+        ),
+        1_007,
+    );
+    assert_eq!(
+        stopped_command.status,
+        409,
+        "{}",
+        stopped_command.body_text()
+    );
+    assert!(
+        stopped_command.body_text().contains("not online"),
+        "{}",
+        stopped_command.body_text()
+    );
+    assert_eq!(fx.node.commands(), vec!["say hello".to_string()]);
+
+    let started = fx
+        .web
+        .handle_at(&post("/api/servers/s1/start", &session, json!({})), 1_008);
+    assert_eq!(started.status, 200, "{}", started.body_text());
+    let stopped = fx
+        .web
+        .handle_at(&post("/api/servers/s1/stop", &session, json!({})), 1_009);
+    assert_eq!(stopped.status, 200, "{}", stopped.body_text());
+    assert_eq!(stopped.json_value().unwrap()["status"], "stopped");
+    assert_eq!(fx.node.status_value(), Status::Stopped);
+    let audit = audit_actions(&fx.web);
+    for action in [
+        audit::action::SERVER_START,
+        audit::action::SERVER_STOP,
+        audit::action::SERVER_RESTART,
+        audit::action::SERVER_KILL,
+    ] {
+        assert!(
+            audit.contains(&action.to_string()),
+            "missing audit {action}"
+        );
+    }
+}
+
+#[test]
+fn token_only_node_blocks_server_actions_with_a_visible_reason() {
+    let root = Scratch::new("node-blocked");
+    let server_dir = root.path().join("server");
+    fs::create_dir_all(server_dir.join("world")).unwrap();
+    fs::write(server_dir.join("world").join("level.dat"), b"world").unwrap();
+    fs::write(
+        server_dir.join("server.properties"),
+        "server-port=25570\nlevel-name=world\n",
+    )
+    .unwrap();
+    let mut data = test_data(&server_dir);
+    data.config.servers[0].node_id = "node-phone".to_string();
+    let (mut record, _token) =
+        crate::node::NodeRecord::new_token_node("node-phone", "Phone", "https://phone.test:38412");
+    record.status = crate::node::NodeStatus::Online;
+    record.last_seen = crate::schedule::unix_now();
+    data.nodes.push(record);
+    crate::panel::save_to(root.path(), &data).unwrap();
+    let fake = Arc::new(FakeNode::new());
+    let token = crate::node::NodeToken::load_or_create_panel(root.path()).unwrap();
+    let router = Arc::new(super::PanelNodeRouter::new(
+        "local",
+        fake.clone(),
+        root.path().to_path_buf(),
+        token,
+    ));
+    let web = Arc::new(PanelWeb::new(
+        Arc::new(FsPanelStore::new(root.path().to_path_buf())),
+        router,
+    ));
+    let session = login_at(&web, "owner", crate::schedule::unix_now());
+    let listed = web
+        .handle_at(&get("/api/servers", &session), crate::schedule::unix_now())
+        .json_value()
+        .unwrap();
+    let server = &listed["servers"][0];
+    assert_eq!(server["node_name"], "Phone");
+    assert_eq!(server["node_id"], "node-phone");
+    assert_eq!(server["status"], "offline");
+    assert_eq!(server["status_label"], "Node offline");
+    let reason = server["action_unavailable_reason"].as_str().unwrap();
+    assert!(reason.contains("only sends heartbeats"), "{reason}");
+    assert!(
+        server["error"]
+            .as_str()
+            .unwrap()
+            .contains("only sends heartbeats"),
+        "{}",
+        server["error"]
+    );
+
+    for action in ["start", "stop", "restart", "kill"] {
+        let response = web.handle_at(
+            &post(&format!("/api/servers/s1/{action}"), &session, json!({})),
+            crate::schedule::unix_now(),
+        );
+        assert_eq!(response.status, 409, "{action}: {}", response.body_text());
+        assert!(
+            response.body_text().contains("only sends heartbeats"),
+            "{action}: {}",
+            response.body_text()
+        );
+    }
+    let console = web.handle_at(
+        &get("/api/servers/s1/console?after=0", &session),
+        crate::schedule::unix_now(),
+    );
+    assert_eq!(console.status, 503, "{}", console.body_text());
+    assert!(
+        console.body_text().contains("only sends heartbeats"),
+        "{}",
+        console.body_text()
+    );
+    assert_eq!(fake.start_count(), 0);
+}
+
+#[test]
+fn real_https_panel_round_trip_covers_start_stop_console_players_and_backups() {
+    let root = Scratch::new("real-http-panel");
+    let server_dir = root.path().join("server");
+    fs::create_dir_all(server_dir.join("world")).unwrap();
+    fs::write(server_dir.join("world").join("level.dat"), b"world").unwrap();
+    fs::write(
+        server_dir.join("server.properties"),
+        "server-port=25570\nlevel-name=world\nmax-players=20\n",
+    )
+    .unwrap();
+    let data = test_data(&server_dir);
+    let store = Arc::new(MemoryPanelStore::new(data));
+    let fake = Arc::new(FakeNode::new());
+    let web = Arc::new(PanelWeb::new(
+        store.clone(),
+        Arc::new(LocalNodes::new(fake.clone())),
+    ));
+    let tls_dir = root.path().join("tls");
+    fs::create_dir_all(&tls_dir).unwrap();
+    let identity =
+        crate::node::TlsIdentity::load_or_create(&tls_dir, "panel", "crafthost-panel").unwrap();
+    let tls_config = crate::node::server_config(&identity).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = super::PanelServer::start_on(listener, tls_config, web, addr).unwrap();
+    server
+        .wait_ready(std::time::Duration::from_secs(3))
+        .unwrap();
+    let url = server.url();
+    let endpoint = crate::node::tls::validate_endpoint(&url, &identity.fingerprint).unwrap();
+    let send = |method: &str, path: &str, body: &str, cookie: Option<&str>, csrf: Option<&str>| {
+        let mut headers = Vec::new();
+        if let Some(cookie) = cookie {
+            headers.push(("Cookie", cookie));
+        }
+        if let Some(csrf) = csrf {
+            headers.push(("X-CSRF-Token", csrf));
+        }
+        crate::node::tls::request_http(&endpoint, method, path, &headers, body.as_bytes()).unwrap()
+    };
+    let json_of = |response: &crate::node::wire::HttpResponse| -> Value {
+        serde_json::from_slice(&response.body).unwrap_or_else(|_| {
+            panic!(
+                "expected JSON, got {}: {}",
+                response.status,
+                String::from_utf8_lossy(&response.body)
+            )
+        })
+    };
+
+    let login = send(
+        "POST",
+        "/api/login",
+        &json!({ "username": "owner", "password": "secret-pass" }).to_string(),
+        None,
+        None,
+    );
+    assert_eq!(
+        login.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&login.body)
+    );
+    let login_body = json_of(&login);
+    let csrf = login_body["csrf_token"].as_str().unwrap().to_string();
+    let cookie = login
+        .header("Set-Cookie")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let listed = send("GET", "/api/servers", "", Some(&cookie), None);
+    assert_eq!(listed.status, 200);
+    let listed = json_of(&listed);
+    let summary = &listed["servers"][0];
+    assert_eq!(summary["name"], "Survival");
+    assert_eq!(summary["version"], "1.21.4");
+    assert_eq!(summary["status"], "stopped");
+    assert_eq!(summary["port"], 25570);
+    assert_eq!(summary["node_name"], "This computer");
+    assert_eq!(summary["players_online"], 0);
+    assert!(summary["action_unavailable_reason"].is_null());
+
+    let created_backup = send(
+        "POST",
+        "/api/servers/s1/backups",
+        "{}",
+        Some(&cookie),
+        Some(&csrf),
+    );
+    assert_eq!(
+        created_backup.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&created_backup.body)
+    );
+    let backup_name = json_of(&created_backup)["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let started = send(
+        "POST",
+        "/api/servers/s1/start",
+        "{}",
+        Some(&cookie),
+        Some(&csrf),
+    );
+    assert_eq!(
+        started.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&started.body)
+    );
+    assert_eq!(json_of(&started)["status"], "running");
+    assert_eq!(fake.status_value(), Status::Running);
+
+    let console = send(
+        "GET",
+        "/api/servers/s1/console?after=0",
+        "",
+        Some(&cookie),
+        None,
+    );
+    assert_eq!(console.status, 200);
+    let console = json_of(&console);
+    assert_eq!(console["status"], "running");
+    assert_eq!(console["can_send"], true);
+    assert_eq!(console["lines"][0]["text"], "Server ready");
+
+    let command = send(
+        "POST",
+        "/api/servers/s1/command",
+        &json!({ "command": "say hello" }).to_string(),
+        Some(&cookie),
+        Some(&csrf),
+    );
+    assert_eq!(
+        command.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&command.body)
+    );
+    assert_eq!(fake.commands(), vec!["say hello".to_string()]);
+
+    let players = send("GET", "/api/servers/s1/players", "", Some(&cookie), None);
+    assert_eq!(players.status, 200);
+    let players = json_of(&players);
+    assert_eq!(players["online_count"], 1);
+    assert_eq!(players["online"][0]["name"], "Alex");
+
+    let backups = send("GET", "/api/servers/s1/backups", "", Some(&cookie), None);
+    assert_eq!(backups.status, 200);
+    let backups = json_of(&backups);
+    assert_eq!(backups["backups"].as_array().unwrap().len(), 1);
+
+    let restarted = send(
+        "POST",
+        "/api/servers/s1/restart",
+        "{}",
+        Some(&cookie),
+        Some(&csrf),
+    );
+    assert_eq!(
+        restarted.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&restarted.body)
+    );
+    assert_eq!(json_of(&restarted)["status"], "running");
+    assert_eq!(fake.start_count(), 2);
+
+    let killed = send(
+        "POST",
+        "/api/servers/s1/kill",
+        "{}",
+        Some(&cookie),
+        Some(&csrf),
+    );
+    assert_eq!(
+        killed.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&killed.body)
+    );
+    assert_eq!(json_of(&killed)["status"], "stopped");
+    assert_eq!(fake.kill_count(), 1);
+
+    let rejected = send(
+        "POST",
+        "/api/servers/s1/command",
+        &json!({ "command": "list" }).to_string(),
+        Some(&cookie),
+        Some(&csrf),
+    );
+    assert_eq!(rejected.status, 409);
+    assert!(
+        String::from_utf8_lossy(&rejected.body).contains("not online"),
+        "{}",
+        String::from_utf8_lossy(&rejected.body)
+    );
+
+    let restored = send(
+        "POST",
+        "/api/servers/s1/backups/restore",
+        &json!({ "name": backup_name }).to_string(),
+        Some(&cookie),
+        Some(&csrf),
+    );
+    assert_eq!(
+        restored.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&restored.body)
+    );
+    assert_eq!(json_of(&restored)["worlds"][0], "world");
+
+    let deleted = send(
+        "POST",
+        "/api/servers/s1/backups/delete",
+        &json!({ "name": backup_name }).to_string(),
+        Some(&cookie),
+        Some(&csrf),
+    );
+    assert_eq!(
+        deleted.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&deleted.body)
+    );
+    let after_delete = send("GET", "/api/servers/s1/backups", "", Some(&cookie), None);
+    let after_delete = json_of(&after_delete);
+    assert!(
+        !after_delete["backups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|backup| backup["name"] == backup_name),
+        "{after_delete}"
+    );
+
+    let started = send(
+        "POST",
+        "/api/servers/s1/start",
+        "{}",
+        Some(&cookie),
+        Some(&csrf),
+    );
+    assert_eq!(started.status, 200);
+    let stopped = send(
+        "POST",
+        "/api/servers/s1/stop",
+        "{}",
+        Some(&cookie),
+        Some(&csrf),
+    );
+    assert_eq!(
+        stopped.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&stopped.body)
+    );
+    assert_eq!(json_of(&stopped)["status"], "stopped");
+    assert_eq!(fake.status_value(), Status::Stopped);
+    drop(server);
 }
