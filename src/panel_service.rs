@@ -3240,6 +3240,9 @@ pub struct ModrinthVersionsView {
     pub slug: String,
     pub kind: String,
     pub server_version: String,
+    /// `client_only` or `has_server_part`, the same classification the desktop
+    /// browser uses for modpacks and shaders.
+    pub server_part: String,
     pub choices: Vec<ModrinthVersionView>,
 }
 
@@ -4279,8 +4282,11 @@ impl PanelService {
             "plugins" | "plugin" => Ok(ContentKind::Plugins),
             "datapacks" | "data_packs" | "data-packs" => Ok(ContentKind::DataPacks),
             "resourcepacks" | "resource_packs" | "resource-packs" => Ok(ContentKind::ResourcePacks),
+            "modpacks" | "modpack" => Ok(ContentKind::Modpacks),
+            "shaders" | "shader" => Ok(ContentKind::Shaders),
             _ => Err(PanelError::BadRequest(
-                "Choose mods, plugins, data packs or resource packs.".to_string(),
+                "Choose mods, plugins, data packs, resource packs, modpacks or shaders."
+                    .to_string(),
             )),
         }
     }
@@ -4304,11 +4310,17 @@ impl PanelService {
             .collect()
     }
 
+    /// Categories the browser shows, including client-side modpacks and shaders
+    /// so the panel can explain them the same way the desktop app does.
+    fn browse_kinds(software: &str) -> Vec<ContentKind> {
+        ContentKind::available_for(software)
+    }
+
     fn modrinth_kind(
         server: &ServerConfig,
         raw: Option<&str>,
     ) -> Result<(ContentKind, Vec<ContentKind>), PanelError> {
-        let kinds = Self::installable_kinds(&server.software);
+        let kinds = Self::browse_kinds(&server.software);
         let requested = raw.map(str::trim).filter(|value| !value.is_empty());
         let kind = match requested {
             Some(value) => Self::parse_content_kind(value)?,
@@ -4432,34 +4444,45 @@ impl PanelService {
         }
         let versions = content_source::project_versions(&self.modrinth_base, slug)
             .map_err(|error| Self::modrinth_error("Could not read Modrinth versions", error))?;
+        let project = content_source::project_info(&self.modrinth_base, slug)
+            .map_err(|error| Self::modrinth_error("Could not read Modrinth project", error))?;
+        let part = content_source::server_part(kind, &project, &versions);
+        let server_part = match part {
+            content_source::ServerPart::ClientOnly => "client_only",
+            content_source::ServerPart::HasServerPart => "has_server_part",
+        }
+        .to_string();
         let loader = kind.default_loader(&server.software).unwrap_or_default();
         let nearest =
             content_source::nearest_versions_for(kind, &versions, &loader, server.version.trim());
         let mut choices = Vec::new();
-        for choice in [nearest.chosen, nearest.older, nearest.newer]
-            .into_iter()
-            .flatten()
-        {
-            if choices
-                .iter()
-                .any(|item: &ModrinthVersionView| item.version_id == choice.version.id)
+        if part == content_source::ServerPart::HasServerPart {
+            for choice in [nearest.chosen, nearest.older, nearest.newer]
+                .into_iter()
+                .flatten()
             {
-                continue;
+                if choices
+                    .iter()
+                    .any(|item: &ModrinthVersionView| item.version_id == choice.version.id)
+                {
+                    continue;
+                }
+                choices.push(ModrinthVersionView {
+                    version_id: choice.version.id,
+                    version_number: choice.version.version_number,
+                    game_version: choice.game_version,
+                    filename: choice.file.filename,
+                    size: choice.file.size,
+                    relation: choice.relation.label().to_string(),
+                    exact: choice.exact,
+                });
             }
-            choices.push(ModrinthVersionView {
-                version_id: choice.version.id,
-                version_number: choice.version.version_number,
-                game_version: choice.game_version,
-                filename: choice.file.filename,
-                size: choice.file.size,
-                relation: choice.relation.label().to_string(),
-                exact: choice.exact,
-            });
         }
         Ok(ModrinthVersionsView {
             slug: slug.to_string(),
             kind: kind.key().to_string(),
             server_version: server.version,
+            server_part,
             choices,
         })
     }
@@ -4488,6 +4511,17 @@ impl PanelService {
             return Err(PanelError::BadRequest(
                 "Choose a Modrinth project and version first.".to_string(),
             ));
+        }
+        if kind == ContentKind::Modpacks {
+            let project = content_source::project_info(&self.modrinth_base, slug)
+                .map_err(|error| Self::modrinth_error("Could not read Modrinth project", error))?;
+            if content_source::server_part(kind, &project, &[])
+                == content_source::ServerPart::ClientOnly
+            {
+                return Err(PanelError::BadRequest(
+                    "This modpack is client-side and has no server part to install.".to_string(),
+                ));
+            }
         }
         let node = self.node_for(&server)?;
         if node.status(&server.id).is_active() {
@@ -4684,7 +4718,7 @@ impl PanelService {
                 folder,
                 folder_exists: false,
                 can_control: access.can_control(),
-                content_kinds: Self::installable_kinds(&server.software)
+                content_kinds: Self::browse_kinds(&server.software)
                     .iter()
                     .map(|kind| kind.key().to_string())
                     .collect(),

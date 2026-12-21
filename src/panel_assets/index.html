@@ -454,6 +454,8 @@
                   <option value="mods">Mods</option>
                   <option value="datapacks">Data packs</option>
                   <option value="resourcepacks">Resource packs</option>
+                  <option value="modpacks">Modpacks</option>
+                  <option value="shaders">Shaders</option>
                 </select>
                 <input id="modrinth-query" type="search" maxlength="120" placeholder="Search Modrinth" aria-label="Search Modrinth">
                 <select id="modrinth-sort" aria-label="Sort order">
@@ -477,6 +479,10 @@
                 <div class="modrinth-versions-head">
                   <strong id="modrinth-versions-title"></strong>
                   <button id="modrinth-versions-close" class="btn small" type="button">Close versions</button>
+                </div>
+                <div id="modrinth-versions-notice" class="notice modrinth-notice" role="status" hidden>
+                  <strong id="modrinth-versions-notice-title"></strong>
+                  <p id="modrinth-versions-notice-body" class="muted small"></p>
                 </div>
                 <table class="dense">
                   <thead><tr><th>Version</th><th>Minecraft</th><th>Compatibility</th><th>File</th><th></th></tr></thead>

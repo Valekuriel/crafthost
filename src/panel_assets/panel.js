@@ -1409,7 +1409,7 @@
     const preferred = data.folder === 'mods' ? 'mods' : 'plugins';
     kindSelect.replaceChildren();
     for (const key of kinds) {
-      const label = { plugins: 'Plugins', mods: 'Mods', datapacks: 'Data packs', resourcepacks: 'Resource packs' }[key] || key;
+      const label = { plugins: 'Plugins', mods: 'Mods', datapacks: 'Data packs', resourcepacks: 'Resource packs', modpacks: 'Modpacks', shaders: 'Shaders' }[key] || key;
       const option = el('option', '', label);
       option.value = key;
       kindSelect.append(option);
@@ -1535,7 +1535,32 @@
   }
 
   function modrinthKindLabel(key) {
-    return { plugins: 'Plugins', mods: 'Mods', datapacks: 'Data packs', resourcepacks: 'Resource packs' }[key] || key;
+    return { plugins: 'Plugins', mods: 'Mods', datapacks: 'Data packs', resourcepacks: 'Resource packs', modpacks: 'Modpacks', shaders: 'Shaders' }[key] || key;
+  }
+
+  // The same notices the desktop browser shows. Client-side content explains
+  // that every player needs it in their own client. A modpack with a server
+  // part keeps the install button for its server files.
+  function modrinthSelectionNotice(kind, serverPart) {
+    if (kind === 'shaders') {
+      return {
+        title: 'Client-side shader - not installed on this server',
+        body: 'Shaders only run in the game client. Crafthost does not install this shader on this server. Every player must install it in their own client.',
+      };
+    }
+    if (kind === 'modpacks') {
+      if (serverPart === 'client_only') {
+        return {
+          title: 'Client-side modpack - not installed on this server',
+          body: 'This modpack only runs in the game client. Crafthost does not install it on this server. Every player must install it in their own client.',
+        };
+      }
+      return {
+        title: 'Modpack with a server part',
+        body: 'Crafthost downloads the files the server needs and checks every hash. Client-only files are skipped and are not installed on this server; every player gets them from the modpack in their own client.',
+      };
+    }
+    return null;
   }
 
   async function loadModrinth(offset) {
@@ -1630,7 +1655,13 @@
   function renderModrinthVersions(kind, data) {
     const rows = $('modrinth-version-rows');
     rows.replaceChildren();
-    const choices = data.choices || [];
+    const part = data.server_part || 'has_server_part';
+    const notice = modrinthSelectionNotice(kind, part);
+    $('modrinth-versions-notice').hidden = !notice;
+    $('modrinth-versions-notice-title').textContent = notice ? notice.title : '';
+    $('modrinth-versions-notice-body').textContent = notice ? notice.body : '';
+    const clientOnly = kind === 'shaders' || part === 'client_only';
+    const choices = clientOnly ? [] : (data.choices || []);
     for (const choice of choices) {
       const row = el('tr');
       const version = el('td', '', choice.version_number);
@@ -1647,20 +1678,28 @@
       file.dataset.label = 'File';
       row.append(file);
       const actions = el('td', 'row-actions');
-      const install = el('button', 'btn small primary', 'Install');
+      const installLabel = kind === 'modpacks' ? 'Install server part' : 'Install';
+      const install = el('button', 'btn small primary', installLabel);
       install.type = 'button';
       install.addEventListener('click', () => installModrinth(kind, data.slug, choice, install));
       actions.append(install);
       row.append(actions);
       rows.append(row);
     }
-    $('modrinth-versions-empty').hidden = choices.length > 0;
+    const empty = $('modrinth-versions-empty');
+    empty.hidden = choices.length > 0;
+    empty.textContent = clientOnly
+      ? 'Nothing is installed on this server.'
+      : 'No compatible version was found for this server.';
   }
 
   async function installModrinth(kind, slug, choice, button) {
     const server = currentServer();
     if (!server) return;
-    if (!window.confirm(`Install ${slug} ${choice.version_number} (Minecraft ${choice.game_version}) into this server?`)) return;
+    const question = kind === 'modpacks'
+      ? `Install the server part of ${slug} ${choice.version_number} (Minecraft ${choice.game_version})? Client-only files are skipped.`
+      : `Install ${slug} ${choice.version_number} (Minecraft ${choice.game_version}) into this server?`;
+    if (!window.confirm(question)) return;
     button.disabled = true;
     setModrinthError('');
     const send = (overwrite) => api(`/api/servers/${encodeURIComponent(server.id)}/modrinth/install`, {
@@ -1682,7 +1721,11 @@
           throw error;
         }
       }
-      showNotice(`Installed ${data.installed.installed} into ${data.installed.folder}/${data.installed.file_name}.`);
+      if (kind === 'modpacks') {
+        showNotice(`Installed the server part of ${data.installed.installed}. Client-only files were skipped.`);
+      } else {
+        showNotice(`Installed ${data.installed.installed} into ${data.installed.folder}/${data.installed.file_name}.`);
+      }
       button.disabled = false;
       await loadMods(state.modsFolder);
     } catch (error) {

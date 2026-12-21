@@ -1020,12 +1020,15 @@ Files
   and the difference, offers that build for install, and links to Settings for
   a server-version change. Install writes only to `plugins/`, `mods/`,
   `<world>/datapacks/` (shown as `datapacks/<world>/datapacks/`) or
-  `resourcepacks/`. Modpacks and shaders are client-side and are not installed
-  on this server: selecting one shows a clear notice that every player must
-  install it in their own client. A modpack that has a server part is named
-  separately; download its server pack from Modrinth and install it by hand.
-  Downloads use the same 250 MiB limit, archive check and atomic copy as
-  *Install file*.
+  `resourcepacks/`. Client-only modpacks and shaders show a clear notice that
+  they are not installed on this server and every player must install them in
+  their own client. A modpack with a server part shows *Install server part*:
+  Crafthost reads `modrinth.index.json`, downloads the server files with a
+  SHA-1 check, applies `overrides/` and `server-overrides/` (never
+  `client-overrides/`), skips client-only files and stages everything before
+  moving it into the server folder. The web panel shows the same notices and
+  button. Downloads use the same 250 MiB limit, archive check and atomic copy
+  as *Install file*.
 - Installed state comes from the real server folder plus a per-server source
   record under the app data folder, so a restart still shows the installed
   build and whether Modrinth reports a newer version. A resource pack row has

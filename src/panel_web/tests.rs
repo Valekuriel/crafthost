@@ -622,6 +622,11 @@ fn static_bundle_has_phone_navigation_and_no_overflow_rules() {
         "value=\"5\"",
         "id=\"feedback-message\"",
         "Thanks! Your feedback was sent.",
+        "id=\"modrinth-versions-notice\"",
+        "id=\"modrinth-versions-notice-title\"",
+        "id=\"modrinth-versions-notice-body\"",
+        "value=\"modpacks\"",
+        "value=\"shaders\"",
     ] {
         assert!(html.contains(marker), "HTML missing {marker}");
     }
@@ -691,6 +696,15 @@ fn static_bundle_has_phone_navigation_and_no_overflow_rules() {
         "java_major",
         "Open console",
         "Stopped · no Java process is running.",
+        "modrinthSelectionNotice",
+        "server_part",
+        "Install server part",
+        "Modpack with a server part",
+        "Client-side modpack - not installed on this server",
+        "Client-side shader - not installed on this server",
+        "Crafthost downloads the files the server needs and checks every hash. Client-only files are skipped and are not installed on this server; every player gets them from the modpack in their own client.",
+        "This modpack only runs in the game client. Crafthost does not install it on this server. Every player must install it in their own client.",
+        "Shaders only run in the game client. Crafthost does not install this shader on this server. Every player must install it in their own client.",
     ] {
         assert!(js.contains(marker), "JS missing {marker}");
     }
@@ -3240,22 +3254,65 @@ fn account_management_sharing_and_ownership_follow_desktop_rules() {
 
 struct ModrinthStub {
     base: String,
+    requests: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl ModrinthStub {
-    fn start(requests: usize) -> Self {
+    fn start() -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let stop = Arc::new(AtomicBool::new(false));
+        let running = Arc::clone(&stop);
         let search_body = r#"{"hits":[{"project_id":"p1","slug":"test-plugin","title":"Test Plugin","description":"A test plugin","author":"Builder","downloads":1234,"icon_url":"","latest_version":"1.0","versions":["1.21.4"],"categories":["paper"],"project_type":"plugin","server_side":"required"}],"offset":0,"limit":20,"total_hits":1}"#.to_string();
+        let pack_search_body = r#"{"hits":[{"project_id":"p2","slug":"server-pack","title":"Server Pack","description":"A small modpack with a server part","author":"Builder","downloads":4321,"icon_url":"","latest_version":"1.0","versions":["1.21.4"],"categories":["fabric"],"project_type":"modpack","server_side":"required"}],"offset":0,"limit":20,"total_hits":1}"#.to_string();
         let jar = b"PK\x03\x04crafthost-test-plugin".to_vec();
         let version_body = format!(
             r#"[{{"id":"ver-1","name":"Release 1.0","version_number":"1.0","version_type":"release","game_versions":["1.21.4"],"loaders":["paper"],"date_published":"2026-01-01T00:00:00Z","environment":"server_only","files":[{{"url":"http://127.0.0.1:{port}/files/test-plugin-1.0.jar","filename":"test-plugin-1.0.jar","primary":true,"size":{}}}]}}]"#,
             jar.len()
         );
+        let mod_bytes = b"PK\x03\x04crafthost-test-mod".to_vec();
+        let mod_sha1 = crate::content_install::sha1_hex_bytes(&mod_bytes);
+        let index = format!(
+            r#"{{"game":"minecraft","formatVersion":1,"versionId":"pack-ver-1","name":"Server Pack","files":[{{"path":"mods/mod-a.jar","hashes":{{"sha1":"{mod_sha1}"}},"env":{{"client":"required","server":"required"}},"downloads":["http://127.0.0.1:{port}/files/mod-a.jar"],"fileSize":{}}},{{"path":"mods/client-b.jar","hashes":{{"sha1":"{mod_sha1}"}},"env":{{"client":"required","server":"unsupported"}},"downloads":["http://127.0.0.1:{port}/files/client-b.jar"],"fileSize":{}}}]}}"#,
+            mod_bytes.len(),
+            mod_bytes.len()
+        );
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            for (name, data) in [
+                ("modrinth.index.json", index.as_bytes()),
+                ("overrides/config/shared.cfg", b"shared"),
+                ("server-overrides/config/shared.cfg", b"server-wins"),
+                ("client-overrides/config/client.cfg", b"client"),
+            ] {
+                zip.start_file(name, options).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let mrpack = cursor.into_inner();
+        let pack_version_body = format!(
+            r#"[{{"id":"pack-ver-1","name":"Release 1.0","version_number":"1.0","version_type":"release","game_versions":["1.21.4"],"loaders":["fabric"],"date_published":"2026-01-01T00:00:00Z","environment":"server","files":[{{"url":"http://127.0.0.1:{port}/files/server-pack.mrpack","filename":"server-pack.mrpack","primary":true,"size":{}}}]}}]"#,
+            mrpack.len()
+        );
         let handle = std::thread::spawn(move || {
-            for _ in 0..requests {
-                let (mut stream, _) = listener.accept().unwrap();
+            while !running.load(Ordering::Relaxed) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(accepted) => accepted,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                     .unwrap();
@@ -3276,17 +3333,50 @@ impl ModrinthStub {
                     .lines()
                     .next()
                     .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("");
-                let (status, content_type, body): (u16, &str, Vec<u8>) =
-                    if path.starts_with("/search") {
-                        (200, "application/json", search_body.as_bytes().to_vec())
-                    } else if path.starts_with("/project/test-plugin/version") {
-                        (200, "application/json", version_body.as_bytes().to_vec())
-                    } else if path == "/files/test-plugin-1.0.jar" {
-                        (200, "application/java-archive", jar.clone())
+                    .unwrap_or("")
+                    .to_string();
+                seen.lock().unwrap().push(path.clone());
+                let (status, content_type, body): (u16, &str, Vec<u8>) = if path
+                    .starts_with("/search")
+                {
+                    if path.contains("server-pack") {
+                        (
+                            200,
+                            "application/json",
+                            pack_search_body.as_bytes().to_vec(),
+                        )
                     } else {
-                        (404, "application/json", b"{}".to_vec())
-                    };
+                        (200, "application/json", search_body.as_bytes().to_vec())
+                    }
+                } else if path.starts_with("/project/test-plugin/version") {
+                    (200, "application/json", version_body.as_bytes().to_vec())
+                } else if path.starts_with("/project/test-plugin") {
+                    (
+                            200,
+                            "application/json",
+                            br#"{"id":"p1","slug":"test-plugin","title":"Test Plugin","server_side":"required","project_type":"plugin"}"#.to_vec(),
+                        )
+                } else if path.starts_with("/project/server-pack/version") {
+                    (
+                        200,
+                        "application/json",
+                        pack_version_body.as_bytes().to_vec(),
+                    )
+                } else if path.starts_with("/project/server-pack") {
+                    (
+                            200,
+                            "application/json",
+                            br#"{"id":"p2","slug":"server-pack","title":"Server Pack","server_side":"required","project_type":"modpack"}"#.to_vec(),
+                        )
+                } else if path == "/files/test-plugin-1.0.jar" {
+                    (200, "application/java-archive", jar.clone())
+                } else if path == "/files/server-pack.mrpack" {
+                    (200, "application/zip", mrpack.clone())
+                } else if path == "/files/mod-a.jar" {
+                    (200, "application/java-archive", mod_bytes.clone())
+                } else {
+                    (404, "application/json", b"{}".to_vec())
+                };
                 let head = format!(
                     "HTTP/1.1 {status} Stub\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -3298,11 +3388,14 @@ impl ModrinthStub {
         });
         Self {
             base: format!("http://127.0.0.1:{port}"),
+            requests,
+            stop,
             handle: Some(handle),
         }
     }
 
     fn finish(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.handle.take() {
             handle.join().unwrap();
         }
@@ -3311,7 +3404,7 @@ impl ModrinthStub {
 
 #[test]
 fn modrinth_search_versions_and_install_work_for_a_local_server() {
-    let stub = ModrinthStub::start(4);
+    let stub = ModrinthStub::start();
     let fx = fixture_with_modrinth("modrinth", &stub.base);
     let owner = login_at(&fx.web, "owner", 4_000);
     let search = fx.web.handle_at(
@@ -3391,6 +3484,78 @@ fn modrinth_search_versions_and_install_work_for_a_local_server() {
         .iter()
         .any(|kind| kind == "plugins"));
     assert!(audit_actions(&fx.web).contains(&audit::action::CONTENT_INSTALL.to_string()));
+
+    // The same stub now serves a Fabric modpack with a server part. The panel
+    // classifies it, lists the install button data and installs only the server
+    // files with their overrides while skipping client-only entries.
+    fx.store
+        .update(&mut |data| {
+            data.config.servers[0].software = "Fabric".to_string();
+            Ok(())
+        })
+        .unwrap();
+    let pack_search = fx.web.handle_at(
+        &get(
+            "/api/servers/s1/modrinth/search?kind=modpacks&query=server-pack",
+            &owner,
+        ),
+        4_008,
+    );
+    assert_eq!(pack_search.status, 200, "{}", pack_search.body_text());
+    let pack_search_body = pack_search.json_value().unwrap();
+    assert_eq!(pack_search_body["kind"], "modpacks");
+    let pack_kinds: Vec<&str> = pack_search_body["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    assert!(pack_kinds.contains(&"modpacks"));
+    assert!(pack_kinds.contains(&"shaders"));
+    assert_eq!(pack_search_body["hits"][0]["slug"], "server-pack");
+    let pack_versions = fx.web.handle_at(
+        &get(
+            "/api/servers/s1/modrinth/versions?kind=modpacks&slug=server-pack",
+            &owner,
+        ),
+        4_009,
+    );
+    assert_eq!(pack_versions.status, 200, "{}", pack_versions.body_text());
+    let pack_versions_body = pack_versions.json_value().unwrap();
+    assert_eq!(pack_versions_body["server_part"], "has_server_part");
+    assert_eq!(pack_versions_body["choices"][0]["version_id"], "pack-ver-1");
+    assert_eq!(
+        pack_versions_body["choices"][0]["filename"],
+        "server-pack.mrpack"
+    );
+    let pack_installed = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/modrinth/install",
+            &owner,
+            json!({ "kind": "modpacks", "slug": "server-pack", "version_id": "pack-ver-1" }),
+        ),
+        4_010,
+    );
+    assert_eq!(pack_installed.status, 200, "{}", pack_installed.body_text());
+    let pack_installed_body = pack_installed.json_value().unwrap();
+    assert_eq!(
+        pack_installed_body["installed"]["file_name"],
+        "server-pack.mrpack"
+    );
+    assert_eq!(
+        fs::read(fx.server_dir.join("mods/mod-a.jar")).unwrap(),
+        b"PK\x03\x04crafthost-test-mod"
+    );
+    assert_eq!(
+        fs::read(fx.server_dir.join("config/shared.cfg")).unwrap(),
+        b"server-wins"
+    );
+    assert!(!fx.server_dir.join("mods/client-b.jar").exists());
+    assert!(!fx.server_dir.join("client-overrides").exists());
+    let seen = stub.requests.lock().unwrap().clone();
+    assert!(seen.iter().any(|path| path == "/files/server-pack.mrpack"));
+    assert!(seen.iter().any(|path| path == "/files/mod-a.jar"));
+    assert!(!seen.iter().any(|path| path.contains("client-b.jar")));
     stub.finish();
 }
 

@@ -486,6 +486,16 @@ pub fn load_tags(base: &str) -> Result<TagData> {
     parse_tags(&game_versions, &loaders, &categories)
 }
 
+/// Reads the project metadata, including Modrinth's `server_side` value. The
+/// version list does not carry that flag, so the panel asks for it once when it
+/// classifies a modpack or shader for the browser.
+pub fn project_info(base: &str, slug: &str) -> Result<ProjectHit> {
+    let base = api_base(base)?;
+    let slug = safe_slug(slug)?;
+    let url = format!("{base}/project/{slug}");
+    get_json(&url, &format!("reading project {slug}"))
+}
+
 /// Reads every version of a project. The caller chooses exact or nearest after
 /// loading, so this endpoint must not be filtered by game version or loader.
 pub fn project_versions(base: &str, slug: &str) -> Result<Vec<ProjectVersion>> {
