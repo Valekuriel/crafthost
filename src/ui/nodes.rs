@@ -455,37 +455,26 @@ impl App {
         Ok((record, token))
     }
 
-    /// Pairs a remote node with a short one-time code (or a pairing link). The
-    /// code resolves the node's HTTPS address, port and certificate
-    /// fingerprint from the node's pairing offer, then runs the regular
-    /// pinned-TLS enrollment. Wrong codes are rate-limited and the code is
-    /// consumed after one successful pairing.
+    /// Pairs a node with a short one-time code (or a pairing link). The code
+    /// creates a token node record without contacting the node, so no port has
+    /// to be open. The node agent later registers outbound with the derived
+    /// token. Wrong codes are rate-limited and the code is consumed once.
     pub fn add_node_with_pairing_code(&mut self, input: &str) -> Result<NodeRecord, String> {
         self.require_node_manager()?;
         let now = schedule::unix_now();
         self.nodes_ui.pairing_limiter.ensure_allowed(now)?;
         let previous_nodes = self.nodes.clone();
         let previous_tokens = self.join_tokens.clone();
-        let panel_token = self.panel_token()?;
-        let panel_fingerprint = self.panel_certificate_fingerprint()?;
         let dir = crate::model::data_dir();
         let mut offers = node::PairingOffers::load(&dir)?;
-        let transport = std::sync::Arc::clone(&self.node_transport);
-        let record = match node::enroll_panel_with_pairing(
-            transport.as_ref(),
-            &mut self.nodes,
-            &mut offers,
-            &panel_token,
-            &panel_fingerprint,
-            input,
-            now,
-        ) {
-            Ok(record) => record,
-            Err(error) => {
-                self.nodes_ui.pairing_limiter.record_failure(now);
-                return Err(error);
-            }
-        };
+        let record =
+            match node::register_pairing_token_node(&mut self.nodes, &mut offers, input, now) {
+                Ok(record) => record,
+                Err(error) => {
+                    self.nodes_ui.pairing_limiter.record_failure(now);
+                    return Err(error);
+                }
+            };
         if self.identity_persisted || std::env::var_os("CRAFTHOST_DATA_DIR").is_some() {
             if let Err(error) = offers.save(&dir).and_then(|_| self.save_node_state()) {
                 self.nodes = previous_nodes;
@@ -495,7 +484,15 @@ impl App {
         }
         self.nodes_ui.pairing_limiter.record_success();
         self.nodes_ui.pairing_code.clear();
-        self.nodes_ui.notice = Some(format!("Node {} added.", record.name));
+        let panel_url = self
+            .panel_server
+            .as_ref()
+            .map(|server| server.url())
+            .unwrap_or_else(|| node::DEFAULT_PANEL_URL.to_string());
+        self.nodes_ui.notice = Some(format!(
+            "Node {} added. Start `crafthost node --panel {panel_url}` on that machine to connect it outbound; no node port needs to be open.",
+            record.name
+        ));
         self.log_audit(
             audit::action::NODE_ADD,
             record.name.clone(),
@@ -1127,7 +1124,7 @@ impl App {
                         ui.label(RichText::new("Add remote node").size(13.0).strong());
                         ui.label(
                             RichText::new(
-                                "On the node machine, run `crafthost node pair` (Pair this device) to get an 8-character pairing code. Enter it here. The code brings the HTTPS address, port and certificate fingerprint; TLS and the fingerprint check stay on.",
+                                "On the node machine, run `crafthost node pair` (Pair this device) to get an 8-character pairing code. Enter it here. The code adds the node and its one-time token without opening a port. Then start `crafthost node --panel <panel URL>` on that machine so it registers outbound.",
                             )
                             .size(10.5)
                             .color(theme::muted()),
@@ -1146,7 +1143,7 @@ impl App {
                         });
                         help_text(
                             ui,
-                            "Pairing code: 8 characters, valid for 10 minutes and single use. On another computer, paste the pairing link from the node here instead.",
+                            "Pairing code: 8 characters, valid for 10 minutes and single use. The node connects outbound to the panel; no port needs to be open. On another computer, paste the pairing link from the node here instead.",
                         );
                         ui.add_space(6.0);
                         egui::CollapsingHeader::new("Advanced")

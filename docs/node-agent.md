@@ -196,17 +196,27 @@ sudo systemctl enable --now crafthost-node.service
 journalctl -u crafthost-node.service -f
 ```
 
-## Legacy pairing and listener mode
+## Pairing code without an open port
 
-The old pairing/TLS flow still exists for existing setups. It is the only
-mode that opens a port on the node:
+`crafthost node pair` creates a one-time 8-character code (or pairing link)
+that adds this node under **Nodes > Pairing code** in the desktop app. The
+derived node token is stored in `node_token` in the data folder; no port is
+opened and no listener has to run on the node. After entering the code, start
+the outbound agent on the node:
 
 ```sh
-crafthost node pair --address https://node.example.invalid:38412
-crafthost node serve --bind 127.0.0.1 --port 38412
+crafthost node pair
+crafthost node --panel https://panel.example.org
 ```
 
-`node pair` prints a one-time 8-character code for **Nodes > Pairing code** in
-the desktop app. `node serve` is the old HTTPS enrollment and remote-control
-listener. It may trigger a firewall prompt on Windows and is not needed for the
-token heartbeat agent described on this page.
+The code is valid for 10 minutes and works once. On the same computer use the
+panel URL shown by the desktop app, or `https://127.0.0.1:8443` when the panel
+service runs there. If no panel service is listening, the agent prints a clear
+message and keeps retrying instead of showing a raw socket error.
+
+## Legacy listener mode
+
+`crafthost node serve` is the old HTTPS enrollment and remote-control listener.
+It is the only mode that opens a node port and may trigger a firewall prompt on
+Windows. The pairing-code workflow and the heartbeat agent described on this
+page do not need it.

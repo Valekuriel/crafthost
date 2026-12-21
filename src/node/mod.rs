@@ -56,9 +56,9 @@ pub use nodes::{
 };
 pub use pairing::{
     accept_panel_pairing, enroll_panel_with_pairing, format_pairing_code, generate_pairing_code,
-    normalize_pairing_code, pairing_join_token, IssuedPairing, PairingInput, PairingLimiter,
-    PairingOffer, PairingOffers, PAIRING_FILE, PAIRING_LOCK_SECS, PAIRING_MAX_FAILURES,
-    PAIRING_TTL_SECS,
+    normalize_pairing_code, pairing_join_token, register_pairing_token_node, IssuedPairing,
+    PairingInput, PairingLimiter, PairingOffer, PairingOffers, PAIRING_FILE, PAIRING_LOCK_SECS,
+    PAIRING_MAX_FAILURES, PAIRING_TTL_SECS,
 };
 pub use protocol::{
     BackupCreateRequest, BackupPruneRequest, BackupRestoreRequest, CleanupJavaRequest, ConsoleLine,

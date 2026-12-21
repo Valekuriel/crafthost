@@ -63,9 +63,11 @@ Commands:
                                     port and may trigger a firewall prompt
   node pair [--address <url>] [--port <port>]
                                     Pair this device: create a 10-minute,
-                                    one-time pairing code with address, port
-                                    and certificate fingerprint (default
-                                    address https://127.0.0.1:38412)
+                                    one-time pairing code and store the
+                                    derived node token in node_token. No
+                                    port is opened; the agent connects
+                                    outbound to the panel (default address
+                                    https://127.0.0.1:38412)
   gui, open                         Open the desktop app
   completions <shell>               Install tab completion (bash, zsh, fish,
                                     powershell)
@@ -1078,6 +1080,9 @@ fn run_node_pair(
     offers
         .save(&dir)
         .map_err(|error| Failure::new(format!("could not save the pairing code: {error}")))?;
+    let join_token = crate::node::pairing_join_token(&issued.code).map_err(Failure::new)?;
+    crate::node::NodeToken::store(&dir, &join_token)
+        .map_err(|error| Failure::new(format!("could not store the node token: {error}")))?;
     let link = issued.pairing_link().map_err(Failure::new)?;
     let _ = writeln!(out, "Pair this device");
     let _ = writeln!(out, "Pairing code: {}", issued.display_code());
@@ -1092,7 +1097,11 @@ fn run_node_pair(
     let _ = writeln!(out, "Pairing link: {link}");
     let _ = writeln!(
         out,
-        "Enter the code under Nodes > Pairing code on this computer. On another computer, paste the pairing link there instead."
+        "No port is opened. Enter the code under Nodes > Pairing code in Crafthost; on another computer, paste the pairing link there instead."
+    );
+    let _ = writeln!(
+        out,
+        "Then start the outbound agent on this device: crafthost node --panel https://127.0.0.1:8443"
     );
     let _ = out.flush();
     Ok(())

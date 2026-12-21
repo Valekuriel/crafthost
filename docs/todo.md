@@ -105,6 +105,17 @@ and the reason.
   No single small Modrinth Fabric 1.21.4 pack with both common overrides and
   `client-overrides` was found in the first ~180 hits; precedence is covered by
   the fixture tests and the two real packs cover both folders separately.
+- [x] Pairing code works without an open node port. `crafthost node pair` stores
+  the derived token in `node_token`; the Nodes dialog adds a token node from the
+  code or pairing link without contacting a listener, and the outbound agent
+  registers with that token. The same-device path is covered headless over
+  loopback by `tests/cli.rs::same_device_pairing_connects_through_the_outbound_agent_without_a_listener`
+  and `tests/ui.rs::pairing_code_adds_a_node_without_a_listener_and_locks_after_wrong_codes`.
+  A missing panel service now prints a clear message instead of a raw OS error.
+- [x] The server header no longer enlarges `server-icon.png` from the server
+  folder into a backdrop (the image came from a user/modpack override file in
+  the server folder, not from bundled assets). A neutral Crafthost motif is
+  painted instead, covered by `tests/ui.rs::server_header_never_draws_the_raw_server_icon_as_banner`.
 - [x] Loopback-bound servers skip the Windows Firewall prompt. `server-ip`
   values `127.x.x.x`, `::1` and `localhost` cannot be reached from another
   computer, so `src/app.rs::server_binds_loopback` skips the firewall question

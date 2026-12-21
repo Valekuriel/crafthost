@@ -13895,41 +13895,23 @@ impl App {
         let mut action: Option<&str> = None;
         let mut open_list = false;
         let mobile = theme::is_mobile(ui.ctx());
-        let banner_icon = self
-            .icons
-            .local_texture(ui.ctx(), &crate::server_icon::icon_path(&cfg.dir));
+        let has_server_icon = crate::server_icon::icon_path(&cfg.dir).is_file();
         egui::Frame::new()
             .fill(theme::bg())
             .inner_margin(egui::Margin::symmetric(0, if mobile { 2 } else { 6 }))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                // A large, low-opacity server icon sits behind the title as a
-                // soft banner. It is painted before the widgets so the text
-                // stays readable, and it fades into the page background.
+                // Server icons are user or modpack files. Never enlarge them to
+                // a header backdrop; draw a neutral Crafthost motif instead.
                 let header_rect = ui.available_rect_before_wrap();
                 let banner_height = if mobile { 84.0 } else { 118.0 };
                 let banner_rect = egui::Rect::from_min_size(
                     header_rect.min,
                     egui::vec2(header_rect.width(), banner_height),
                 );
-                if let Some(texture) = &banner_icon {
-                    let size = if mobile { 64.0 } else { 156.0 };
-                    let icon_top = if mobile { -4.0 } else { -14.0 };
-                    let icon_rect = egui::Rect::from_min_size(
-                        egui::pos2(
-                            header_rect.right() - size - 6.0,
-                            header_rect.top() + icon_top,
-                        ),
-                        egui::vec2(size, size),
-                    );
+                if has_server_icon {
                     let painter = ui.painter().with_clip_rect(banner_rect);
-                    painter.image(
-                        texture.id(),
-                        icon_rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::from_white_alpha(44),
-                    );
-                    paint_banner_fade(&painter, banner_rect, theme::bg());
+                    paint_crafthost_header_motif(&painter, banner_rect, mobile);
                 }
                 ui.horizontal(|ui| {
                     if ui
@@ -14155,38 +14137,32 @@ impl App {
     }
 }
 
-/// Fades the banner icon into the page background from left to right, so the
-/// large icon reads as a soft backdrop instead of a hard square.
-fn paint_banner_fade(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+/// Neutral Crafthost header motif used in place of a raw server icon. It is
+/// built from a few accent-colored bars so no external image enters the header.
+fn paint_crafthost_header_motif(painter: &egui::Painter, rect: egui::Rect, mobile: bool) {
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
-    let mut mesh = egui::epaint::Mesh::default();
-    let left = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 235);
-    let right = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 0);
-    mesh.vertices.push(egui::epaint::Vertex {
-        pos: rect.left_top(),
-        uv: egui::epaint::WHITE_UV,
-        color: left,
-    });
-    mesh.vertices.push(egui::epaint::Vertex {
-        pos: rect.right_top(),
-        uv: egui::epaint::WHITE_UV,
-        color: right,
-    });
-    mesh.vertices.push(egui::epaint::Vertex {
-        pos: rect.left_bottom(),
-        uv: egui::epaint::WHITE_UV,
-        color: left,
-    });
-    mesh.vertices.push(egui::epaint::Vertex {
-        pos: rect.right_bottom(),
-        uv: egui::epaint::WHITE_UV,
-        color: right,
-    });
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(2, 1, 3);
-    painter.add(egui::Shape::mesh(mesh));
+    let accent = theme::accent();
+    let width = if mobile { 64.0 } else { 96.0 };
+    let bar_height = if mobile { 4.0 } else { 5.0 };
+    let gap = if mobile { 4.0 } else { 5.0 };
+    let right = rect.right() - if mobile { 10.0 } else { 18.0 };
+    let top = rect.top() + 3.0;
+    for (index, factor) in [1.0_f32, 0.72, 0.46].into_iter().enumerate() {
+        let bar_width = width * factor;
+        let bar_rect = egui::Rect::from_min_size(
+            egui::pos2(right - bar_width, top + index as f32 * (bar_height + gap)),
+            egui::vec2(bar_width, bar_height),
+        );
+        let color = egui::Color32::from_rgba_unmultiplied(
+            accent.r(),
+            accent.g(),
+            accent.b(),
+            38 - index as u8 * 9,
+        );
+        painter.rect_filled(bar_rect, egui::CornerRadius::same(2), color);
+    }
 }
 
 fn small_stat(ui: &mut egui::Ui, label: &str, value: &str) {

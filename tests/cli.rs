@@ -691,6 +691,11 @@ fn node_pair_prints_a_one_time_code_with_address_port_and_fingerprint() {
     assert!(out.contains("Certificate fingerprint: "), "{out}");
     assert!(out.contains("Pairing link: crafthost-pair:"), "{out}");
     assert!(out.contains("Valid for 10 minutes, single use."), "{out}");
+    assert!(out.contains("No port is opened."), "{out}");
+    assert!(
+        out.contains("crafthost node --panel https://127.0.0.1:8443"),
+        "{out}"
+    );
     let display = out
         .lines()
         .find_map(|line| line.strip_prefix("Pairing code: "))
@@ -707,6 +712,14 @@ fn node_pair_prints_a_one_time_code_with_address_port_and_fingerprint() {
         .is_ok());
     let stored = fs::read_to_string(data.0.join(crafthost::node::PAIRING_FILE)).unwrap();
     assert!(!stored.contains(&parsed), "raw code must not be stored");
+    let stored_token = fs::read_to_string(data.0.join("node_token")).unwrap();
+    let stored_token = stored_token.trim();
+    let derived = crafthost::node::pairing_join_token(&parsed).unwrap();
+    assert_eq!(
+        stored_token, derived,
+        "node pair must store the derived token"
+    );
+    assert!(!out.contains(stored_token), "the token must not be printed");
     assert!(offers.offers[0].address.starts_with("https://"));
     assert_eq!(offers.offers[0].port, 38412);
     assert_eq!(offers.offers[0].certificate_fingerprint.len(), 64);
@@ -739,4 +752,66 @@ fn node_pair_prints_a_one_time_code_with_address_port_and_fingerprint() {
         "{out}"
     );
     assert!(out.contains("Port: 38412"), "{out}");
+}
+
+#[test]
+fn same_device_pairing_connects_through_the_outbound_agent_without_a_listener() {
+    let data = Scratch::new();
+    let (code, out, err) = run_identity(
+        &["node", "pair", "--port", "38412"],
+        AppConfig::default(),
+        &data.0,
+        "",
+    );
+    assert_eq!(code, 0, "{err}");
+    let display = out
+        .lines()
+        .find_map(|line| line.strip_prefix("Pairing code: "))
+        .expect("pairing code line")
+        .trim()
+        .to_string();
+    let parsed = crafthost::node::normalize_pairing_code(&display).unwrap();
+    let node_token = fs::read_to_string(data.0.join("node_token")).unwrap();
+    let node_token = node_token.trim().to_string();
+    assert_eq!(
+        node_token,
+        crafthost::node::pairing_join_token(&parsed).unwrap()
+    );
+    let mut offers = crafthost::node::PairingOffers::load(&data.0).unwrap();
+    let mut registry = crafthost::node::NodeRegistry::default();
+    let record = crafthost::node::register_pairing_token_node(
+        &mut registry,
+        &mut offers,
+        &display,
+        crafthost::schedule::unix_now(),
+    )
+    .unwrap();
+    assert!(record.verify_token(&node_token));
+    offers.save(&data.0).unwrap();
+    registry.save(&data.0).unwrap();
+
+    let panel = crafthost::panel_web::start_panel_auto(data.0.clone()).expect("panel starts");
+    let panel_url = panel.url();
+    let pin = crafthost::node::loopback_panel_fingerprint(&panel_url, &data.0).unwrap();
+    let transport = crafthost::node::HttpAgentTransport::with_panel_fingerprint(pin);
+    let request = crafthost::node::NodeRegisterRequest::new(
+        &node_token,
+        "Build machine",
+        crafthost::version::VERSION,
+    );
+    let registered = crafthost::node::AgentTransport::register(&transport, &panel_url, &request)
+        .expect("outbound node registers without any node listener");
+    assert_eq!(registered.node_id, record.id);
+    let heartbeat = crafthost::node::AgentTransport::heartbeat(
+        &transport,
+        &panel_url,
+        &crafthost::node::NodeHeartbeatRequest::new(&node_token),
+    )
+    .expect("outbound heartbeat succeeds");
+    assert!(heartbeat.ok);
+    let loaded = crafthost::panel::load_nodes_from(&data.0).unwrap();
+    let online = loaded.find(&record.id).expect("paired node is stored");
+    assert_eq!(online.status, crafthost::node::NodeStatus::Online);
+    assert!(online.certificate_fingerprint.is_empty());
+    drop(panel);
 }

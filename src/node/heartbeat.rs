@@ -135,6 +135,28 @@ impl std::error::Error for HeartbeatError {}
 /// Accepts only HTTPS panel addresses and loopback HTTP for local panels.
 /// The panel already listens on loopback; remote access must use TLS through
 /// the operator's HTTPS endpoint.
+/// Turns a socket-level connection failure into a clear message. A missing
+/// panel service must not surface as a bare OS error number in the agent log.
+fn reach_failure(action: &str, panel_base: &str, detail: &dyn fmt::Display) -> HeartbeatError {
+    let raw = detail.to_string();
+    let lower = raw.to_ascii_lowercase();
+    let no_listener = lower.contains("10061")
+        || lower.contains("10054")
+        || lower.contains("os error 111")
+        || lower.contains("connection refused")
+        || lower.contains("actively refused")
+        || lower.contains("verweigerte");
+    if no_listener {
+        HeartbeatError::Network(format!(
+            "Could not reach the panel to {action} at {panel_base}: no panel service is listening there. Start the Crafthost panel (crafthost-panel) on the panel computer or use the panel URL shown in Crafthost; the node keeps retrying."
+        ))
+    } else {
+        HeartbeatError::Network(format!(
+            "Could not reach the panel to {action} at {panel_base}: {raw}"
+        ))
+    }
+}
+
 pub fn validate_panel_url(panel_base: &str) -> Result<String, String> {
     let base = panel_base.trim().trim_end_matches('/');
     if base.is_empty() {
@@ -264,9 +286,7 @@ fn post_json<B: Serialize, T: DeserializeOwned>(
             ],
             payload.as_bytes(),
         )
-        .map_err(|error| {
-            HeartbeatError::Network(format!("Could not reach the panel to {action}: {error}"))
-        })?;
+        .map_err(|error| reach_failure(action, &base, &error))?;
         (
             response.status,
             String::from_utf8_lossy(&response.body).into_owned(),
@@ -283,9 +303,7 @@ fn post_json<B: Serialize, T: DeserializeOwned>(
             .header("User-Agent", crate::version::USER_AGENT)
             .header("Content-Type", "application/json")
             .send(payload)
-            .map_err(|error| {
-                HeartbeatError::Network(format!("Could not reach the panel to {action}: {error}"))
-            })?;
+            .map_err(|error| reach_failure(action, &base, &error))?;
         let status = response.status().as_u16();
         let text = response.body_mut().read_to_string().map_err(|error| {
             HeartbeatError::Network(format!(
@@ -438,6 +456,20 @@ mod tests {
         assert!(matches!(server, HeartbeatError::Server { status: 500, .. }));
         let seen = handle.join().unwrap();
         assert_eq!(seen.len(), 3);
+    }
+
+    #[test]
+    fn missing_panel_listener_is_reported_without_an_os_error_number() {
+        let error = reach_failure(
+            "register the node",
+            "https://127.0.0.1:8443",
+            &"could not connect to https://127.0.0.1:8443: connection refused (os error 10061)",
+        );
+        let text = error.to_string();
+        assert!(!text.contains("10061"), "{text}");
+        assert!(!text.contains("os error"), "{text}");
+        assert!(text.contains("no panel service is listening"), "{text}");
+        assert!(text.contains("https://127.0.0.1:8443"), "{text}");
     }
 
     #[test]

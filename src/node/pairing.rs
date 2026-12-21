@@ -1,10 +1,10 @@
 //! Short one-time pairing codes for nodes.
 //!
 //! A node creates an 8-character code that is easy to read aloud and valid
-//! for 10 minutes. The pairing offer also carries the HTTPS address, port and
-//! certificate fingerprint, so the desktop user never types those details.
-//! Only hashes of the code and the derived one-time join token are stored.
-//! TLS and fingerprint checks stay mandatory and run on every enrollment.
+//! for 10 minutes. The code adds the node to the panel as a token node; the
+//! node then connects outbound to the panel without opening a port. Only hashes
+//! of the code and the derived one-time join token are stored. The legacy
+//! pinned-TLS enrollment remains for `crafthost node serve` setups.
 
 use std::fmt;
 use std::fs;
@@ -472,9 +472,56 @@ impl PairingLimiter {
     }
 }
 
-/// Panel-side pairing enrollment. The entered short code (or pairing link)
-/// resolves the node's HTTPS address, port and certificate fingerprint, then
-/// runs the regular pinned-TLS enrollment. The code is consumed once.
+/// Panel-side pairing without a listener. The entered short code (or pairing
+/// link) resolves the node offer, derives the one-time join token and stores a
+/// token-only node record. The outbound node agent registers with that token
+/// later; no connection to the node is made and no node port must be open.
+/// The code is consumed once and a derived token can only exist once.
+pub fn register_pairing_token_node(
+    registry: &mut NodeRegistry,
+    offers: &mut PairingOffers,
+    input: &str,
+    now: i64,
+) -> Result<NodeRecord, String> {
+    let (code, offer, index) = offers.resolve(input, now)?;
+    let join_token = pairing_join_token(&code)?;
+    if !hash_matches(&offer.join_token_hash, &join_token) {
+        return Err(INVALID_CODE.to_string());
+    }
+    if registry
+        .nodes
+        .iter()
+        .any(|record| record.verify_token(&join_token))
+    {
+        return Err(USED_CODE.to_string());
+    }
+    let id = loop {
+        let candidate = format!("node-{}", &crate::node::token::generate()[..12]);
+        if registry.find(&candidate).is_none() && candidate != crate::node::LOCAL_NODE_ID {
+            break candidate;
+        }
+    };
+    let record = NodeRecord {
+        id,
+        name: offer.node_name.clone(),
+        address: offer.address.clone(),
+        certificate_fingerprint: String::new(),
+        agent_version: String::new(),
+        protocol_version: PROTOCOL_VERSION,
+        last_seen: 0,
+        status: NodeStatus::Unknown,
+        token_hash: hash_token(&join_token),
+        ..Default::default()
+    };
+    registry.add(record.clone())?;
+    offers.mark_used(&offer, index, now);
+    Ok(record)
+}
+
+/// Panel-side pairing enrollment over the legacy node listener. The entered
+/// short code (or pairing link) resolves the node's HTTPS address, port and
+/// certificate fingerprint, then runs the regular pinned-TLS enrollment. The
+/// code is consumed once.
 #[allow(clippy::too_many_arguments)]
 pub fn enroll_panel_with_pairing(
     transport: &dyn NodeTransport,
@@ -1025,6 +1072,58 @@ mod tests {
         limiter.record_success();
         assert!(!limiter.is_locked(NOW + 999));
         assert_eq!(limiter.failures, 0);
+    }
+
+    #[test]
+    fn token_pairing_adds_a_node_without_contacting_a_listener() {
+        let mut offers = PairingOffers::default();
+        let issued = offers
+            .issue(
+                &identity(),
+                ADDRESS,
+                38412,
+                FINGERPRINT,
+                NOW,
+                PAIRING_TTL_SECS,
+            )
+            .unwrap();
+        let mut registry = NodeRegistry::default();
+        let record =
+            register_pairing_token_node(&mut registry, &mut offers, &issued.code, NOW + 1).unwrap();
+        assert_eq!(record.name, "Build machine");
+        assert_eq!(record.address, ADDRESS);
+        assert!(record.certificate_fingerprint.is_empty());
+        assert_eq!(record.status, NodeStatus::Unknown);
+        let join_token = pairing_join_token(&issued.code).unwrap();
+        assert!(record.verify_token(&join_token));
+        assert!(!record.token_hash.contains(&join_token));
+        let reuse = register_pairing_token_node(&mut registry, &mut offers, &issued.code, NOW + 2)
+            .unwrap_err();
+        assert_eq!(reuse, USED_CODE);
+
+        // A pairing link resolves without a local offer and cannot be replayed
+        // in a clean panel store either because its token already exists.
+        let link_issued = PairingOffers::default()
+            .issue(
+                &identity(),
+                ADDRESS,
+                38412,
+                FINGERPRINT,
+                NOW,
+                PAIRING_TTL_SECS,
+            )
+            .unwrap();
+        let link = link_issued.pairing_link().unwrap();
+        let mut fresh_offers = PairingOffers::default();
+        let mut fresh_registry = NodeRegistry::default();
+        let from_link =
+            register_pairing_token_node(&mut fresh_registry, &mut fresh_offers, &link, NOW + 3)
+                .unwrap();
+        assert_eq!(from_link.name, "Build machine");
+        let replay =
+            register_pairing_token_node(&mut fresh_registry, &mut fresh_offers, &link, NOW + 4)
+                .unwrap_err();
+        assert_eq!(replay, USED_CODE);
     }
 
     #[test]

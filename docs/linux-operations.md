@@ -137,21 +137,28 @@ the token, and put it in `/var/lib/crafthost/node_token` as shown above. Start
 heartbeat every 30 seconds and reports offline on a clean stop. It opens no
 local port. Full steps and console messages: [node-agent.md](node-agent.md).
 
-### Legacy pairing and listener
+### Pairing code without an open port
 
-The old pairing/TLS flow needs the legacy HTTPS listener on the node machine:
+Run `crafthost node pair` on the node machine, enter the printed code under
+**Nodes > Pairing code** in the desktop app, then start the outbound agent:
 
 ```sh
-crafthost node serve --bind 127.0.0.1 --port 38412
-crafthost node pair --address https://node.example.invalid:38412
+crafthost node pair
+crafthost node --panel https://panel.example.invalid:8443
 ```
 
-`crafthost node pair` prints an 8-character code, the address, the port and the
-certificate fingerprint. It opens no socket. Enter the code under
-**Nodes > Pairing code** in the desktop app. The pairing code is valid for 10
-minutes and works once. Replace `node.example.invalid` with the address the
-desktop uses to reach the node; the default port is `38412`. `node serve` opens
-a port and may trigger a firewall prompt; the token agent does not need it.
+`crafthost node pair` stores the derived token in `node_token`, prints an
+8-character code and a pairing link, and opens no socket. The code is valid for
+10 minutes and works once. The node connects outbound to the panel; no port has
+to be open on the node and no `node serve` listener is needed. On the same
+computer use the panel URL from the desktop app, or `https://127.0.0.1:8443`
+when the panel service runs there.
+
+### Legacy listener
+
+`crafthost node serve --bind 127.0.0.1 --port 38412` is the old HTTPS enrollment
+and remote-control listener. It opens a port and may trigger a firewall prompt;
+the token agent and pairing-code flow do not need it.
 
 The shared panel data folder is `/var/lib/crafthost` in the template. It
 contains `config.json` (accounts, servers, shares, nodes, sessions, keys and

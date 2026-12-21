@@ -22739,6 +22739,34 @@ fn the_motd_editor_warns_about_the_line_limit_and_saves_two_lines() {
 }
 
 #[test]
+fn server_header_never_draws_the_raw_server_icon_as_banner() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("header-icon");
+    let mut icon = image::RgbaImage::new(64, 64);
+    for (_, _, pixel) in icon.enumerate_pixels_mut() {
+        *pixel = image::Rgba([255, 0, 255, 255]);
+    }
+    image::DynamicImage::ImageRgba8(icon)
+        .save_with_format(dir.join("server-icon.png"), image::ImageFormat::Png)
+        .unwrap();
+    let mut harness = harness(make_app(
+        &egui::Context::default(),
+        vec![server_config("header-icon", "Header Icon", &dir)],
+    ));
+    harness.run_steps(2);
+    let image = render(&mut harness);
+    let magenta = image
+        .pixels()
+        .filter(|pixel| pixel.0[0] > 200 && pixel.0[1] < 60 && pixel.0[2] > 200)
+        .count();
+    assert_eq!(
+        magenta, 0,
+        "a server-icon.png must not be enlarged into the header banner"
+    );
+}
+
+#[test]
 fn the_server_icon_card_previews_saves_and_removes_it() {
     let _guard = serial();
     let _scratch = scratch();
@@ -24327,7 +24355,7 @@ impl crafthost::node::NodeTransport for PairingTransport {
 }
 
 #[test]
-fn pairing_code_adds_a_node_once_and_locks_after_wrong_codes() {
+fn pairing_code_adds_a_node_without_a_listener_and_locks_after_wrong_codes() {
     let _guard = serial();
     let _scratch = scratch();
     let ctx = egui::Context::default();
@@ -24357,16 +24385,27 @@ fn pairing_code_adds_a_node_once_and_locks_after_wrong_codes() {
     let record = app
         .add_node_with_pairing_code(&app.nodes_ui.pairing_code.clone())
         .expect("pairing code adds the node");
-    assert_eq!(record.name, "Paired machine");
+    assert_eq!(record.name, app.node_identity.name);
     assert_eq!(record.address, "https://node.example.test:38412");
-    assert_eq!(record.certificate_fingerprint, "ab".repeat(32));
+    assert!(record.certificate_fingerprint.is_empty());
+    assert_eq!(record.status, crafthost::node::NodeStatus::Unknown);
+    let join_token = crafthost::node::pairing_join_token(&issued.code).unwrap();
+    assert!(record.verify_token(&join_token));
+    assert!(!record.token_hash.contains(&join_token));
     assert!(app.nodes_ui.pairing_code.is_empty());
-    assert_eq!(*transport.calls.lock().unwrap(), 1);
+    assert_eq!(
+        *transport.calls.lock().unwrap(),
+        0,
+        "pairing must not contact a node listener"
+    );
+    let notice = app.nodes_ui.notice.clone().unwrap_or_default();
+    assert!(notice.contains("crafthost node --panel"), "{notice}");
+    assert!(notice.contains("no node port"), "{notice}");
     let reuse = app
         .add_node_with_pairing_code(&issued.display_code())
         .unwrap_err();
     assert!(reuse.contains("already used"), "{reuse}");
-    assert_eq!(*transport.calls.lock().unwrap(), 1);
+    assert_eq!(*transport.calls.lock().unwrap(), 0);
 
     // Five wrong codes lock the field for five minutes, even for a new code.
     for _ in 0..crafthost::node::PAIRING_MAX_FAILURES {
@@ -24387,7 +24426,7 @@ fn pairing_code_adds_a_node_once_and_locks_after_wrong_codes() {
         .add_node_with_pairing_code(&valid.display_code())
         .unwrap_err();
     assert!(locked.contains("Too many pairing attempts"), "{locked}");
-    assert_eq!(*transport.calls.lock().unwrap(), 1);
+    assert_eq!(*transport.calls.lock().unwrap(), 0);
 }
 
 /// Stateful in-memory node transport for the Step 5 remote-server tests.
@@ -25271,7 +25310,7 @@ fn settings_screens_explain_options_with_short_help_lines() {
         for help in [
         "Refresh capacity reads CPU, memory and disk from reachable nodes. Offline or disabled nodes show no numbers.",
         "Test checks the connection. Disable keeps the record but stops using the node. Reconnect retries an offline node. Remove forgets it on this computer.",
-        "Pairing code: 8 characters, valid for 10 minutes and single use. On another computer, paste the pairing link from the node here instead.",
+        "Pairing code: 8 characters, valid for 10 minutes and single use. The node connects outbound to the panel; no port needs to be open. On another computer, paste the pairing link from the node here instead.",
     ] {
         assert!(
             harness.query_by_label(help).is_some(),
