@@ -85,10 +85,18 @@
           </div>
           <table class="dense node-table">
             <thead>
-              <tr><th>Node</th><th>Status</th><th>Last response</th><th>Servers</th><th>Agent</th><th>CPU</th><th>Memory</th><th>Disk free</th></tr>
+              <tr><th>Node</th><th>Status</th><th>Last heartbeat</th><th>Servers</th><th>Agent</th><th>CPU</th><th>Memory</th><th>Disk free</th><th>Actions</th></tr>
             </thead>
             <tbody id="node-rows"></tbody>
           </table>
+          <p id="node-error" class="error" role="alert" hidden></p>
+          <div id="node-token-box" class="notice node-token-box" hidden>
+            <strong id="node-token-title"></strong>
+            <p id="node-token-note" class="muted small"></p>
+            <code id="node-token-value" class="token-value"></code>
+            <button id="node-token-copy" class="btn small primary" type="button">Copy token</button>
+            <button id="node-token-close" class="btn small" type="button">Hide token</button>
+          </div>
         </div>
 
         <details id="create-server-box" class="sidebar-section create-box" hidden>
@@ -449,8 +457,10 @@
               <input id="mods-upload" type="file" accept=".jar,.zip,.disabled" hidden>
             </div>
             <p id="mods-note" class="muted small" hidden></p>
+            <p id="mods-action-note" class="muted small" role="status" hidden></p>
+            <p id="mods-error" class="error" role="alert" hidden></p>
             <table class="dense">
-              <thead><tr><th>File</th><th>Status</th><th>Size</th><th>Modified</th><th></th></tr></thead>
+              <thead><tr><th>Name</th><th>Version</th><th>Source</th><th>Update</th><th>Status</th><th>Size</th><th>Modified</th><th></th></tr></thead>
               <tbody id="mods-rows"></tbody>
             </table>
             <p id="mods-empty" class="muted small" hidden>No plugins or mods in this folder.</p>
@@ -549,8 +559,17 @@
           </section>
 
           <section id="settings-panel" class="panel" hidden>
+            <h3 class="panel-title">Server name</h3>
+            <p class="muted small">This name is shown in the server list and on the dashboard. It does not rename the server folder.</p>
+            <p id="settings-note" class="muted small" role="status" hidden></p>
+            <form id="server-name-form" class="toolbar settings-name-form">
+              <label for="server-name">Name</label>
+              <input id="server-name" type="text" maxlength="48" autocomplete="off" required>
+              <button id="server-name-save" class="btn small primary" type="submit">Save name</button>
+            </form>
+            <p id="server-name-error" class="error" role="alert" hidden></p>
             <h3 class="panel-title">Server properties</h3>
-            <p class="muted small">These fields edit <code>server.properties</code>. Other keys remain unchanged. Restart the server to apply changes.</p>
+            <p class="muted small">These fields edit <code>server.properties</code>. Other keys remain unchanged. Restart the server to apply changes. RAM, Java and arguments are in Startup; backup times are in Schedules.</p>
             <form id="properties-form" class="grid-form">
               <div class="form-field"><label for="prop-motd">MOTD</label><input id="prop-motd" type="text" maxlength="2000"></div>
               <div class="form-field"><label for="prop-port">Port</label><input id="prop-port" type="number" min="1" max="65535" required></div>
@@ -575,6 +594,7 @@
               <label class="check-field"><input id="prop-force-gamemode" type="checkbox"> Force game mode</label>
               <label class="check-field"><input id="prop-spawn-monsters" type="checkbox"> Spawn monsters</label>
               <label class="check-field"><input id="prop-generate-structures" type="checkbox"> Generate structures</label>
+              <p id="properties-error" class="error" role="alert" hidden></p>
               <div class="form-actions"><button id="properties-save" class="btn small primary" type="submit">Save settings</button></div>
             </form>
             <div id="sharing-section" class="panel-section" hidden>
@@ -598,6 +618,7 @@
 
           <section id="startup-panel" class="panel" hidden>
             <h3 class="panel-title">Memory and arguments</h3>
+            <p id="startup-note" class="muted small" role="status" hidden></p>
             <form id="startup-form" class="grid-form">
               <div class="form-field"><label for="startup-min-memory">Min memory (MB)</label><input id="startup-min-memory" type="number" min="128" max="1048576" required></div>
               <div class="form-field"><label for="startup-max-memory">Max memory (MB)</label><input id="startup-max-memory" type="number" min="128" max="1048576" required></div>
@@ -611,6 +632,7 @@
                 <p id="startup-runtime" class="muted small"></p>
               </div>
               <label class="check-field wide-field"><input id="startup-auto-restart" type="checkbox"> Restart automatically after a crash</label>
+              <p id="startup-error" class="error" role="alert" hidden></p>
               <div class="form-actions"><button id="startup-save" class="btn small primary" type="submit">Save startup</button></div>
             </form>
             <div class="panel-section">
@@ -653,6 +675,7 @@
               <button id="schedules-refresh" class="btn small" type="button">Refresh</button>
             </div>
             <p class="muted small">These are the same schedules the desktop app runs. Use 0 minutes to turn off an interval.</p>
+            <p id="schedules-note" class="muted small" role="status" hidden></p>
             <form id="schedules-form" class="schedule-form">
               <div class="panel-section">
                 <h3 class="panel-title">Automatic backups</h3>
@@ -683,6 +706,7 @@
                 <div id="sched-commands"></div>
                 <p id="sched-commands-empty" class="muted small" hidden>No scheduled commands.</p>
               </div>
+              <p id="schedules-error" class="error" role="alert" hidden></p>
               <div class="form-actions"><button id="schedules-save" class="btn small primary" type="submit">Save schedules</button></div>
             </form>
           </section>

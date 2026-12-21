@@ -445,6 +445,13 @@ pub struct RotatedNodeToken {
     pub timeout_seconds: i64,
 }
 
+/// Result of removing one remote node record.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct RemovedNodeView {
+    pub node_id: String,
+    pub name: String,
+}
+
 /// Input for creating a server on a chosen node through the web panel.
 #[derive(Clone, Debug)]
 pub struct ProvisionInput {
@@ -576,6 +583,9 @@ pub struct PanelService {
     node_health: Arc<NodeHealth>,
     modrinth_base: String,
     update_manifest_url: String,
+    /// Folder that holds the shared installed-content records. `None` in
+    /// memory-only tests; the web binary passes its panel data folder.
+    data_dir: Option<PathBuf>,
     /// One in-flight server action per server id, shared by request threads.
     busy_servers: Arc<Mutex<std::collections::HashSet<String>>>,
 }
@@ -602,8 +612,58 @@ impl PanelService {
             node_health: Arc::new(NodeHealth::default()),
             modrinth_base: "https://api.modrinth.com/v2".to_string(),
             update_manifest_url: crate::update::MANIFEST_URL.to_string(),
+            data_dir: None,
             busy_servers: Arc::new(Mutex::new(std::collections::HashSet::new())),
         }
+    }
+
+    /// Uses the shared data folder for installed-content records and other
+    /// desktop-compatible files. Without it, records stay empty and installs
+    /// still work, but the source hint falls back to a local file.
+    pub fn with_data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.data_dir = Some(dir.into());
+        self
+    }
+
+    fn records_path(&self, server_id: &str) -> Option<PathBuf> {
+        self.data_dir
+            .as_ref()
+            .map(|dir| content_install::metadata_path(dir, server_id))
+    }
+
+    fn install_records(&self, server_id: &str) -> Vec<content_install::InstallRecord> {
+        self.records_path(server_id)
+            .map(|path| content_install::load_records(&path))
+            .unwrap_or_default()
+    }
+
+    fn save_install_record(&self, server_id: &str, record: content_install::InstallRecord) {
+        if let Some(path) = self.records_path(server_id) {
+            let _ = content_install::record_install(&path, record);
+        }
+    }
+
+    fn forget_install_record(&self, server_id: &str, folder: &str, file_name: &str) {
+        let Some(path) = self.records_path(server_id) else {
+            return;
+        };
+        let kind = if folder == "mods" {
+            InstallContentKind::Mods
+        } else {
+            InstallContentKind::Plugins
+        };
+        let records = content_install::load_records(&path);
+        let wanted = file_name.strip_suffix(".disabled").unwrap_or(file_name);
+        let Some(record) = records.iter().find(|record| {
+            let stored = record
+                .file_name
+                .strip_suffix(".disabled")
+                .unwrap_or(&record.file_name);
+            record.kind == kind && stored.eq_ignore_ascii_case(wanted)
+        }) else {
+            return;
+        };
+        let _ = content_install::remove_record(&path, &record.slug, kind);
     }
 
     fn lock_action(&self, server_id: &str) -> Result<ActionLock<'_>, PanelError> {
@@ -3087,6 +3147,50 @@ impl PanelService {
         })
     }
 
+    /// Removes one remote node record. The local node cannot be removed.
+    pub fn remove_node(&self, user_id: &str, node_id: &str) -> Result<RemovedNodeView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can remove a node.".to_string(),
+            ));
+        }
+        let node_id = node_id.trim();
+        if node_id.is_empty()
+            || node_id == self.nodes.local_node_id()
+            || node_id == crate::node::LOCAL_NODE_ID
+        {
+            return Err(PanelError::BadRequest(
+                "The local node cannot be removed.".to_string(),
+            ));
+        }
+        let name = data
+            .nodes
+            .iter()
+            .find(|record| record.id == node_id)
+            .map(|record| record.name.clone())
+            .ok_or_else(|| {
+                PanelError::NotFound("That node is no longer in the list.".to_string())
+            })?;
+        self.store
+            .update(&mut |data| {
+                data.nodes.retain(|record| record.id != node_id);
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        self.record_audit(
+            &user,
+            audit::action::NODE_REMOVE,
+            &name,
+            "Node record removed from the web panel",
+        )?;
+        Ok(RemovedNodeView {
+            node_id: node_id.to_string(),
+            name,
+        })
+    }
+
     /// Lists every node with live disk, memory and CPU capacity. Only owners
     /// and admins may see node capacity and pick a node.
     pub fn list_nodes(&self, user_id: &str) -> Result<Vec<NodeView>, PanelError> {
@@ -3512,9 +3616,34 @@ pub struct PlayersView {
 pub struct ModFileView {
     pub name: String,
     pub base_name: String,
+    pub title: String,
+    pub version: String,
+    pub source: String,
+    pub update_hint: String,
     pub disabled: bool,
     pub size: u64,
     pub modified: Option<u64>,
+}
+
+/// Update hint for one installed Modrinth file.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ModUpdateView {
+    pub file_name: String,
+    pub hint: String,
+    pub latest_version: String,
+}
+
+/// Update hints for the installed plugins and mods of one server.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ModUpdatesView {
+    pub updates: Vec<ModUpdateView>,
+}
+
+/// Name of one server after a rename from the web panel.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ServerNameView {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -4254,6 +4383,42 @@ impl PanelService {
         }
     }
 
+    /// Renames one server after the same name checks the desktop wizard uses.
+    pub fn update_server_name(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        name: &str,
+    ) -> Result<ServerNameView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, user, access) = self.server_view(&data, user_id, server_id)?;
+        Self::require_control(&server, access)?;
+        let name = name.trim().to_string();
+        if let Some(problem) = wizard::name_problem(&name) {
+            return Err(PanelError::BadRequest(problem));
+        }
+        let old_name = server.name.clone();
+        self.store
+            .update(&mut |data| {
+                let Some(target) = data.config.find_mut(server_id) else {
+                    return Err("That server is no longer in the list.".to_string());
+                };
+                target.name = name.clone();
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        self.record_audit(
+            &user,
+            audit::action::CONFIG_CHANGE,
+            &name,
+            &format!("Renamed server {old_name} to {name} from the web panel"),
+        )?;
+        Ok(ServerNameView {
+            id: server_id.to_string(),
+            name,
+        })
+    }
+
     /// Reads memory, JVM/server arguments, jar and Java choices for one server.
     pub fn startup(&self, user_id: &str, server_id: &str) -> Result<StartupView, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
@@ -4851,17 +5016,67 @@ impl PanelService {
                 "Choose a Modrinth project and version first.".to_string(),
             ));
         }
-        if kind == ContentKind::Modpacks {
-            let project = content_source::project_info(&self.modrinth_base, slug)
-                .map_err(|error| Self::modrinth_error("Could not read Modrinth project", error))?;
-            if content_source::server_part(kind, &project, &[])
-                == content_source::ServerPart::ClientOnly
-            {
-                return Err(PanelError::BadRequest(
-                    "This modpack is client-side and has no server part to install.".to_string(),
-                ));
-            }
+        let project = content_source::project_info(&self.modrinth_base, slug)
+            .map_err(|error| Self::modrinth_error("Could not read Modrinth project", error))?;
+        let versions = content_source::project_versions(&self.modrinth_base, slug)
+            .map_err(|error| Self::modrinth_error("Could not read Modrinth versions", error))?;
+        let part = content_source::server_part(kind, &project, &versions);
+        if kind == ContentKind::Modpacks && part == content_source::ServerPart::ClientOnly {
+            return Err(PanelError::BadRequest(
+                "This modpack is client-side and has no server part to install.".to_string(),
+            ));
         }
+        if kind != ContentKind::Modpacks
+            && kind != ContentKind::ResourcePacks
+            && project.is_client_only()
+        {
+            return Err(PanelError::BadRequest(
+                "This project is client-side and cannot be installed on a server.".to_string(),
+            ));
+        }
+        let loader = kind.default_loader(&server.software).unwrap_or_default();
+        let nearest =
+            content_source::nearest_versions_for(kind, &versions, &loader, server.version.trim());
+        let choice = [
+            nearest.chosen.as_ref(),
+            nearest.older.as_ref(),
+            nearest.newer.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|choice| choice.version.id == version_id)
+        .ok_or_else(|| {
+            PanelError::BadRequest(
+                "That version is not compatible with this server's Minecraft version and loader."
+                    .to_string(),
+            )
+        })?;
+        let version = choice.version.clone();
+        let file = choice.file.clone();
+        let game_version = choice.game_version.clone();
+        if !Self::modrinth_download_url(&file.url) {
+            return Err(PanelError::BadRequest(
+                "Modrinth returned a download address that is not secure.".to_string(),
+            ));
+        }
+        let file_name = content_install::sanitize_install_name(&file.filename)
+            .map_err(PanelError::BadRequest)?;
+        let record = |file_name: String| content_install::InstallRecord {
+            project_id: project.project_id.clone(),
+            slug: project.slug.clone(),
+            title: if project.title.trim().is_empty() {
+                slug.to_string()
+            } else {
+                project.title.clone()
+            },
+            version_id: version.id.clone(),
+            version_number: version.version_number.clone(),
+            game_version: game_version.clone(),
+            loader: version.loaders.join("/"),
+            kind: install_kind,
+            file_name,
+            installed_at_unix: content_install::now_unix(),
+        };
         let node = self.node_for(&server)?;
         if node.status(&server.id).is_active() {
             return Err(PanelError::Conflict(
@@ -4879,6 +5094,7 @@ impl PanelService {
                     api_base: self.modrinth_base.clone(),
                 })
                 .map_err(map_remote_install_error)?;
+            self.save_install_record(server_id, record(result.file_name.clone()));
             self.record_audit(
                 &user,
                 audit::action::CONTENT_INSTALL,
@@ -4895,34 +5111,6 @@ impl PanelService {
                 version_number: result.version_number,
             });
         }
-        let versions = content_source::project_versions(&self.modrinth_base, slug)
-            .map_err(|error| Self::modrinth_error("Could not read Modrinth versions", error))?;
-        let version = versions
-            .into_iter()
-            .find(|version| version.id == version_id)
-            .ok_or_else(|| {
-                PanelError::NotFound(
-                    "That version is no longer listed on Modrinth. Search again.".to_string(),
-                )
-            })?;
-        let file = version
-            .files
-            .iter()
-            .find(|file| file.primary)
-            .or_else(|| version.files.first())
-            .cloned()
-            .ok_or_else(|| {
-                PanelError::BadRequest(
-                    "That Modrinth version has no downloadable file.".to_string(),
-                )
-            })?;
-        if !Self::modrinth_download_url(&file.url) {
-            return Err(PanelError::BadRequest(
-                "Modrinth returned a download address that is not secure.".to_string(),
-            ));
-        }
-        let file_name = content_install::sanitize_install_name(&file.filename)
-            .map_err(PanelError::BadRequest)?;
         let world = if install_kind == InstallContentKind::DataPacks {
             Self::read_properties(node.as_ref(), &server)
                 .level_name()
@@ -4978,6 +5166,7 @@ impl PanelService {
             );
             let _ = fs::remove_file(&temp);
             result.map_err(PanelError::BadRequest)?;
+            self.save_install_record(server_id, record(file_name.clone()));
             self.store
                 .update(&mut |data| {
                     data.audit.push(AuditEntry::new(
@@ -5012,6 +5201,7 @@ impl PanelService {
             .and_then(|parent| parent.strip_prefix(&server.dir).ok())
             .map(|path| path.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
+        self.save_install_record(server_id, record(file_name.clone()));
         self.store
             .update(&mut |data| {
                 data.audit.push(AuditEntry::new(
@@ -5067,6 +5257,12 @@ impl PanelService {
         let entries = node
             .list_files(&server.dir, Path::new(&folder))
             .map_err(map_file_error)?;
+        let records = self.install_records(server_id);
+        let record_kind = if folder == "mods" {
+            InstallContentKind::Mods
+        } else {
+            InstallContentKind::Plugins
+        };
         let mut files = Vec::new();
         for entry in entries {
             if entry.kind != EntryKind::File {
@@ -5097,9 +5293,38 @@ impl PanelService {
                 .modified
                 .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
                 .map(|duration| duration.as_secs());
+            let record = records.iter().find(|record| {
+                record.kind == record_kind
+                    && (record.file_name.eq_ignore_ascii_case(&entry.name)
+                        || record.file_name.eq_ignore_ascii_case(&base_name))
+            });
+            let title = record
+                .map(|record| record.title.trim())
+                .filter(|title| !title.is_empty())
+                .unwrap_or(&base_name)
+                .to_string();
+            let version = record
+                .map(|record| record.version_number.trim())
+                .filter(|version| !version.is_empty())
+                .unwrap_or("Unknown")
+                .to_string();
+            let source = if record.is_some() {
+                "Modrinth".to_string()
+            } else {
+                "Local file".to_string()
+            };
+            let update_hint = if record.is_some() {
+                "Not checked".to_string()
+            } else {
+                "Local file".to_string()
+            };
             files.push(ModFileView {
                 name: entry.name,
                 base_name,
+                title,
+                version,
+                source,
+                update_hint,
                 disabled,
                 size: entry.size,
                 modified,
@@ -5116,6 +5341,54 @@ impl PanelService {
                 .collect(),
             files,
         })
+    }
+
+    /// Checks installed Modrinth plugins and mods for a newer compatible build.
+    /// A network failure is reported per row so the installed list still works.
+    pub fn mod_updates(
+        &self,
+        user_id: &str,
+        server_id: &str,
+    ) -> Result<ModUpdatesView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, _user, _access) = self.server_view(&data, user_id, server_id)?;
+        let mut updates = Vec::new();
+        for record in self.install_records(server_id) {
+            let kind = match record.kind {
+                InstallContentKind::Mods => ContentKind::Mods,
+                InstallContentKind::Plugins => ContentKind::Plugins,
+                _ => continue,
+            };
+            let loader = kind.default_loader(&server.software).unwrap_or_default();
+            let (hint, latest_version) =
+                match content_source::project_versions(&self.modrinth_base, &record.slug) {
+                    Ok(versions) => {
+                        let nearest = content_source::nearest_versions_for(
+                            kind,
+                            &versions,
+                            &loader,
+                            server.version.trim(),
+                        );
+                        match nearest.chosen {
+                            Some(choice) if choice.version.id == record.version_id => {
+                                ("Up to date".to_string(), choice.version.version_number)
+                            }
+                            Some(choice) => (
+                                format!("Update available: {}", choice.version.version_number),
+                                choice.version.version_number,
+                            ),
+                            None => ("No compatible version found".to_string(), String::new()),
+                        }
+                    }
+                    Err(_) => ("Update check unavailable".to_string(), String::new()),
+                };
+            updates.push(ModUpdateView {
+                file_name: record.file_name,
+                hint,
+                latest_version,
+            });
+        }
+        Ok(ModUpdatesView { updates })
     }
 
     /// Enables or disables one plugin/mod by adding or removing `.disabled`.
@@ -5137,6 +5410,11 @@ impl PanelService {
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
         Self::require_control(&server, access)?;
         let node = self.node_for(&server)?;
+        if node.status(&server.id).is_active() {
+            return Err(PanelError::Conflict(
+                "Stop the server before changing content files.".to_string(),
+            ));
+        }
         let entries = node
             .list_files(&server.dir, Path::new(&folder))
             .map_err(map_file_error)?;
@@ -5194,6 +5472,11 @@ impl PanelService {
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
         Self::require_control(&server, access)?;
         let node = self.node_for(&server)?;
+        if node.status(&server.id).is_active() {
+            return Err(PanelError::Conflict(
+                "Stop the server before changing content files.".to_string(),
+            ));
+        }
         let entries = node
             .list_files(&server.dir, Path::new(&folder))
             .map_err(map_file_error)?;
@@ -5208,6 +5491,7 @@ impl PanelService {
         let relative = PathBuf::from(&folder).join(name);
         node.delete_file(&server.dir, &relative)
             .map_err(map_file_error)?;
+        self.forget_install_record(server_id, &folder, name);
         self.record_audit(
             &user,
             audit::action::FILE_DELETE,
@@ -5773,7 +6057,7 @@ mod tests {
                 jar.len()
             );
             let handle = std::thread::spawn(move || {
-                for index in 0..2 {
+                for _ in 0..4 {
                     let (mut stream, _) = listener.accept().unwrap();
                     stream
                         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
@@ -5796,14 +6080,20 @@ mod tests {
                         .and_then(|line| line.split_whitespace().nth(1))
                         .unwrap_or("")
                         .to_string();
-                    let (content, content_type) =
-                        if path.starts_with("/project/test-plugin/version") {
-                            (version_body.as_bytes().to_vec(), "application/json")
-                        } else if path == "/files/remote-plugin.jar" && index == 1 {
-                            (jar.clone(), "application/java-archive")
-                        } else {
-                            (b"{}".to_vec(), "application/json")
-                        };
+                    let (content, content_type) = if path
+                        .starts_with("/project/test-plugin/version")
+                    {
+                        (version_body.as_bytes().to_vec(), "application/json")
+                    } else if path.starts_with("/project/test-plugin") {
+                        (
+                                br#"{"id":"p1","slug":"test-plugin","title":"Test Plugin","server_side":"required","project_type":"plugin"}"#.to_vec(),
+                                "application/json",
+                            )
+                    } else if path == "/files/remote-plugin.jar" {
+                        (jar.clone(), "application/java-archive")
+                    } else {
+                        (b"{}".to_vec(), "application/json")
+                    };
                     let head = format!(
                         "HTTP/1.1 200 Stub\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         content.len()

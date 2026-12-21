@@ -6,6 +6,18 @@ and the reason.
 
 ## Done
 
+- [x] Web panel mods, settings and nodes reach desktop parity. Installed mods
+  and plugins show name, version, source and an update hint checked against
+  Modrinth with a clear offline fallback. Modrinth installs keep the shared
+  source records, validate loader, Minecraft version and client-only projects,
+  and uninstall removes the file and its record. Settings cover server name,
+  properties, RAM, Java, start arguments and backup schedules with validation
+  and inline errors; view-only and blocked states are disabled with a reason.
+  Nodes show status, last heartbeat, load and servers, rotate a token with a
+  one-time copy box and remove a remote node after confirmation; the local node
+  keeps those actions disabled with a reason. Headless tests cover search
+  against live Modrinth with an offline fallback, a test modpack install,
+  settings save and reload, node list and token rotation/removal over HTTP.
 - [x] Web panel server operations reach desktop parity. The server table shows
   name, version, status, port, node and player count with desktop status colors
   and state sorting. Start, stop, restart and kill are routed to the node that

@@ -805,3 +805,30 @@ body.modal-open { overflow: hidden; }
 @media (max-width: 380px) {
   .create-row { grid-template-columns: 1fr; }
 }
+
+.node-token-box {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 10px;
+}
+
+.token-value {
+  display: block;
+  overflow-wrap: anywhere;
+  padding: 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.28);
+  font-size: 12px;
+}
+
+.node-actions,
+.mod-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.settings-name-form input {
+  min-width: 180px;
+}

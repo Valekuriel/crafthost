@@ -374,6 +374,12 @@ impl PanelWeb {
         self
     }
 
+    /// Uses the panel data folder for the shared installed-content records.
+    pub fn with_data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.service = self.service.clone().with_data_dir(dir);
+        self
+    }
+
     pub fn store(&self) -> Arc<dyn PanelStore> {
         Arc::clone(&self.store)
     }
@@ -860,6 +866,14 @@ impl PanelWeb {
             let rotated = self.service.rotate_node_token(&user.id, &body.node_id)?;
             return Ok(HttpResponse::json(200, &rotated));
         }
+        if request.path == "/api/nodes/remove" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: RemoveNodeBody = parse_json_body(request)?;
+            let removed = self.service.remove_node(&user.id, &body.node_id)?;
+            return Ok(HttpResponse::json(200, &removed));
+        }
         if request.path == "/api/servers" {
             return match method {
                 "GET" => {
@@ -959,6 +973,13 @@ impl PanelWeb {
                 let view = self.service.update_properties(&user.id, &server_id, body)?;
                 HttpResponse::json(200, &view)
             }
+            ("POST", Some("name"), None) => {
+                let body: ServerNameBody = parse_json_body(request)?;
+                let view = self
+                    .service
+                    .update_server_name(&user.id, &server_id, &body.name)?;
+                HttpResponse::json(200, &view)
+            }
             ("GET", Some("startup"), None) => {
                 let view = self.service.startup(&user.id, &server_id)?;
                 HttpResponse::json(200, &view)
@@ -995,6 +1016,10 @@ impl PanelWeb {
             ("GET", Some("mods"), None) => {
                 let folder = query_param(&request.query, "folder")?;
                 let view = self.service.mods(&user.id, &server_id, folder.as_deref())?;
+                HttpResponse::json(200, &view)
+            }
+            ("GET", Some("mods"), Some("updates")) => {
+                let view = self.service.mod_updates(&user.id, &server_id)?;
                 HttpResponse::json(200, &view)
             }
             ("POST", Some("mods"), Some("toggle")) => {
@@ -1261,9 +1286,13 @@ impl PanelWeb {
             | ("GET", Some("eula"), None)
             | ("GET", Some("sharing"), Some("remove"))
             | ("GET", Some("owner"), None)
+            | ("GET", Some("name"), None)
+            | ("GET", Some("mods"), Some("toggle"))
+            | ("GET", Some("mods"), Some("delete"))
             | ("GET", Some("modrinth"), Some("install")) => method_not_allowed("POST"),
             ("POST", Some("modrinth"), Some("search"))
-            | ("POST", Some("modrinth"), Some("versions")) => method_not_allowed("GET"),
+            | ("POST", Some("modrinth"), Some("versions"))
+            | ("POST", Some("mods"), Some("updates")) => method_not_allowed("GET"),
             ("POST", Some("file"), Some("download")) => method_not_allowed("GET"),
             ("GET", Some("file"), Some("upload")) => method_not_allowed("POST"),
             ("POST", Some("console"), None)
@@ -1876,6 +1905,11 @@ struct ModDeleteBody {
 }
 
 #[derive(Deserialize)]
+struct ServerNameBody {
+    name: String,
+}
+
+#[derive(Deserialize)]
 struct ModrinthInstallBody {
     #[serde(default)]
     kind: String,
@@ -1892,6 +1926,11 @@ struct SwitchWorldBody {
 
 #[derive(Deserialize)]
 struct RotateNodeBody {
+    node_id: String,
+}
+
+#[derive(Deserialize)]
+struct RemoveNodeBody {
     node_id: String,
 }
 
@@ -2877,7 +2916,7 @@ fn start_panel_with_port(
         panel_token,
     ));
     let store = Arc::new(FsPanelStore::new(data_dir.clone()));
-    let web = Arc::new(PanelWeb::new(store, nodes));
+    let web = Arc::new(PanelWeb::new(store, nodes).with_data_dir(data_dir.clone()));
     let tls_identity = TlsIdentity::load_or_create(&data_dir, "panel", "crafthost-panel")?;
     let tls_config = crate::node::server_config(&tls_identity)?;
     let listener =

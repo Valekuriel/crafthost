@@ -280,6 +280,19 @@ impl Node for FakeNode {
                 .save(&dir)
                 .map(|_| NodeReply::Unit)
                 .map_err(|error| format!("{error:#}")),
+            NodeRequest::CreateFolder {
+                root,
+                relative,
+                name,
+            } => files::create_directory(&root, &relative, &name).map(NodeReply::Path),
+            NodeRequest::RenameEntry {
+                root,
+                relative,
+                new_name,
+            } => files::rename_entry(&root, &relative, &new_name).map(NodeReply::Path),
+            NodeRequest::DeleteFile { root, relative } => {
+                files::delete_file(&root, &relative).map(|_| NodeReply::Unit)
+            }
             NodeRequest::ListBackups { server_dir } => {
                 Ok(NodeReply::Backups(crate::backup::list(&server_dir)))
             }
@@ -494,6 +507,7 @@ fn fixture_options(
     if let Some(url) = update_manifest {
         web = web.with_update_manifest(url);
     }
+    web = web.with_data_dir(root.path().to_path_buf());
     let web = Arc::new(web);
     Fixture {
         root,
@@ -3381,6 +3395,10 @@ impl ModrinthStub {
             r#"[{{"id":"ver-1","name":"Release 1.0","version_number":"1.0","version_type":"release","game_versions":["1.21.4"],"loaders":["paper"],"date_published":"2026-01-01T00:00:00Z","environment":"server_only","files":[{{"url":"http://127.0.0.1:{port}/files/test-plugin-1.0.jar","filename":"test-plugin-1.0.jar","primary":true,"size":{}}}]}}]"#,
             jar.len()
         );
+        let client_version_body = format!(
+            r#"[{{"id":"client-1","name":"Client 1.0","version_number":"1.0","version_type":"release","game_versions":["1.21.4"],"loaders":["paper"],"date_published":"2026-01-01T00:00:00Z","environment":"client_only","files":[{{"url":"http://127.0.0.1:{port}/files/test-plugin-1.0.jar","filename":"client-only.jar","primary":true,"size":{}}}]}}]"#,
+            jar.len()
+        );
         let mod_bytes = b"PK\x03\x04crafthost-test-mod".to_vec();
         let mod_sha1 = crate::content_install::sha1_hex_bytes(&mod_bytes);
         let index = format!(
@@ -3454,6 +3472,18 @@ impl ModrinthStub {
                     } else {
                         (200, "application/json", search_body.as_bytes().to_vec())
                     }
+                } else if path.starts_with("/project/client-only/version") {
+                    (
+                        200,
+                        "application/json",
+                        client_version_body.as_bytes().to_vec(),
+                    )
+                } else if path.starts_with("/project/client-only") {
+                    (
+                        200,
+                        "application/json",
+                        br#"{"id":"p3","slug":"client-only","title":"Client Only","server_side":"unsupported","project_type":"mod"}"#.to_vec(),
+                    )
                 } else if path.starts_with("/project/test-plugin/version") {
                     (200, "application/json", version_body.as_bytes().to_vec())
                 } else if path.starts_with("/project/test-plugin") {
@@ -3589,6 +3619,76 @@ fn modrinth_search_versions_and_install_work_for_a_local_server() {
         .unwrap()
         .iter()
         .any(|kind| kind == "plugins"));
+    let installed_file = &mods_body["files"][0];
+    assert_eq!(installed_file["title"], "Test Plugin");
+    assert_eq!(installed_file["version"], "1.0");
+    assert_eq!(installed_file["source"], "Modrinth");
+    assert_eq!(installed_file["update_hint"], "Not checked");
+    let updates = fx
+        .web
+        .handle_at(&get("/api/servers/s1/mods/updates", &owner), 4_007);
+    assert_eq!(updates.status, 200, "{}", updates.body_text());
+    let updates_body = updates.json_value().unwrap();
+    assert_eq!(
+        updates_body["updates"][0]["file_name"],
+        "test-plugin-1.0.jar"
+    );
+    assert_eq!(updates_body["updates"][0]["hint"], "Up to date");
+    let incompatible = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/modrinth/install",
+            &owner,
+            json!({ "kind": "plugins", "slug": "test-plugin", "version_id": "ver-missing" }),
+        ),
+        4_007,
+    );
+    assert_eq!(incompatible.status, 400, "{}", incompatible.body_text());
+    assert!(
+        incompatible.body_text().contains("not compatible"),
+        "{}",
+        incompatible.body_text()
+    );
+    let client_only = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/modrinth/install",
+            &owner,
+            json!({ "kind": "plugins", "slug": "client-only", "version_id": "client-1" }),
+        ),
+        4_007,
+    );
+    assert_eq!(client_only.status, 400, "{}", client_only.body_text());
+    assert!(
+        client_only.body_text().contains("client-side"),
+        "{}",
+        client_only.body_text()
+    );
+    let removed = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/mods/delete",
+            &owner,
+            json!({ "folder": "plugins", "name": "test-plugin-1.0.jar" }),
+        ),
+        4_007,
+    );
+    assert_eq!(removed.status, 200, "{}", removed.body_text());
+    assert_eq!(
+        removed.json_value().unwrap()["files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(!jar.exists());
+    let mods_after_delete = fx
+        .web
+        .handle_at(&get("/api/servers/s1/mods", &owner), 4_007);
+    assert_eq!(
+        mods_after_delete.json_value().unwrap()["files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
     assert!(audit_actions(&fx.web).contains(&audit::action::CONTENT_INSTALL.to_string()));
 
     // The same stub now serves a Fabric modpack with a server part. The panel
@@ -4837,4 +4937,442 @@ fn real_https_panel_round_trip_covers_start_stop_console_players_and_backups() {
     assert_eq!(json_of(&stopped)["status"], "stopped");
     assert_eq!(fake.status_value(), Status::Stopped);
     drop(server);
+}
+#[test]
+fn server_settings_save_validate_and_reload_after_requests() {
+    let fx = fixture("web-settings");
+    let now = crate::schedule::unix_now();
+    let owner = login_at(&fx.web, "owner", now);
+    let viewer = login_at(&fx.web, "viewer", now);
+
+    let properties = fx
+        .web
+        .handle_at(&get("/api/servers/s1/properties", &owner), now + 1);
+    assert_eq!(properties.status, 200, "{}", properties.body_text());
+    let invalid_port = fx.web.handle_at(
+        &post("/api/servers/s1/properties", &owner, json!({ "port": 0 })),
+        now + 2,
+    );
+    assert_eq!(invalid_port.status, 400);
+    assert!(
+        invalid_port.body_text().contains("between 1 and 65535"),
+        "{}",
+        invalid_port.body_text()
+    );
+    let saved = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/properties",
+            &owner,
+            json!({
+                "port": 25580,
+                "motd": "Web settings",
+                "max_players": 30,
+                "view_distance": 12
+            }),
+        ),
+        now + 3,
+    );
+    assert_eq!(saved.status, 200, "{}", saved.body_text());
+    let reloaded = fx
+        .web
+        .handle_at(&get("/api/servers/s1/properties", &owner), now + 4);
+    let reloaded = reloaded.json_value().unwrap();
+    assert_eq!(reloaded["port"], 25580);
+    assert_eq!(reloaded["motd"], "Web settings");
+    assert_eq!(reloaded["max_players"], 30);
+    assert_eq!(reloaded["view_distance"], 12);
+
+    let bad_name = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/name",
+            &owner,
+            json!({ "name": "bad/name" }),
+        ),
+        now + 5,
+    );
+    assert_eq!(bad_name.status, 400);
+    assert!(
+        bad_name.body_text().contains("letters, digits"),
+        "{}",
+        bad_name.body_text()
+    );
+    let renamed = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/name",
+            &owner,
+            json!({ "name": "Renamed Survival" }),
+        ),
+        now + 6,
+    );
+    assert_eq!(renamed.status, 200, "{}", renamed.body_text());
+    assert_eq!(renamed.json_value().unwrap()["name"], "Renamed Survival");
+    let listed = fx
+        .web
+        .handle_at(&get("/api/servers", &owner), now + 7)
+        .json_value()
+        .unwrap();
+    assert_eq!(listed["servers"][0]["name"], "Renamed Survival");
+
+    let startup = fx
+        .web
+        .handle_at(&get("/api/servers/s1/startup", &owner), now + 8);
+    assert_eq!(startup.status, 200, "{}", startup.body_text());
+    let startup_before = startup.json_value().unwrap();
+    let bad_memory = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/startup",
+            &owner,
+            json!({ "memory_min_mb": 4096, "memory_max_mb": 1024 }),
+        ),
+        now + 9,
+    );
+    assert_eq!(bad_memory.status, 400);
+    assert!(
+        bad_memory.body_text().contains("Minimum memory"),
+        "{}",
+        bad_memory.body_text()
+    );
+    let saved_startup = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/startup",
+            &owner,
+            json!({
+                "memory_min_mb": 768,
+                "memory_max_mb": 4096,
+                "jvm_args": "-XX:+UseG1GC",
+                "server_args": "nogui",
+                "launch_args": "",
+                "auto_restart": true
+            }),
+        ),
+        now + 10,
+    );
+    assert_eq!(saved_startup.status, 200, "{}", saved_startup.body_text());
+    let startup_reloaded = fx
+        .web
+        .handle_at(&get("/api/servers/s1/startup", &owner), now + 11)
+        .json_value()
+        .unwrap();
+    assert_eq!(startup_reloaded["memory_min_mb"], 768);
+    assert_eq!(startup_reloaded["memory_max_mb"], 4096);
+    assert_eq!(startup_reloaded["jvm_args"], "-XX:+UseG1GC");
+    assert_eq!(startup_reloaded["server_args"], "nogui");
+    assert_eq!(startup_reloaded["auto_restart"], true);
+    assert_eq!(startup_reloaded["jar"], startup_before["jar"]);
+
+    let schedules = fx
+        .web
+        .handle_at(&get("/api/servers/s1/schedules", &owner), now + 12)
+        .json_value()
+        .unwrap();
+    let mut bad_schedule = schedules.clone();
+    bad_schedule["backup"]["retention"] = json!(0);
+    let rejected = fx.web.handle_at(
+        &post("/api/servers/s1/schedules", &owner, bad_schedule),
+        now + 13,
+    );
+    assert_eq!(rejected.status, 400);
+    assert!(
+        rejected.body_text().contains("retention"),
+        "{}",
+        rejected.body_text()
+    );
+    let mut next_schedule = schedules.clone();
+    next_schedule["backup"]["interval_minutes"] = json!(120);
+    next_schedule["backup"]["retention"] = json!(7);
+    next_schedule["backup"]["retention_days"] = json!(14);
+    next_schedule["backup"]["daily"] = json!({ "hour": 3, "minute": 30 });
+    next_schedule["restart"]["mode"] = json!("off");
+    next_schedule["commands"] = json!([]);
+    let saved_schedule = fx.web.handle_at(
+        &post("/api/servers/s1/schedules", &owner, next_schedule),
+        now + 14,
+    );
+    assert_eq!(saved_schedule.status, 200, "{}", saved_schedule.body_text());
+    let schedule_reloaded = fx
+        .web
+        .handle_at(&get("/api/servers/s1/schedules", &owner), now + 15)
+        .json_value()
+        .unwrap();
+    assert_eq!(schedule_reloaded["backup"]["interval_minutes"], 120);
+    assert_eq!(schedule_reloaded["backup"]["retention"], 7);
+    assert_eq!(schedule_reloaded["backup"]["retention_days"], 14);
+    assert_eq!(schedule_reloaded["backup"]["daily"]["hour"], 3);
+    assert_eq!(schedule_reloaded["backup"]["daily"]["minute"], 30);
+
+    let view_properties = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/properties",
+            &viewer,
+            json!({ "port": 25581 }),
+        ),
+        now + 16,
+    );
+    assert_eq!(view_properties.status, 403);
+    let view_name = fx.web.handle_at(
+        &post("/api/servers/s1/name", &viewer, json!({ "name": "Nope" })),
+        now + 17,
+    );
+    assert_eq!(view_name.status, 403);
+}
+
+#[test]
+fn node_list_rotate_and_remove_work_over_http() {
+    let fx = fixture("web-nodes");
+    let now = crate::schedule::unix_now();
+    let (mut record, old_token) =
+        crate::node::NodeRecord::new_token_node("node-phone", "Phone", "https://phone.test:38412");
+    record.apply_heartbeat(
+        now,
+        2,
+        vec!["Survival".to_string(), "Creative".to_string()],
+        Some(12.5),
+        Some(1024),
+        Some(4096),
+    );
+    fx.store
+        .update(&mut |data| {
+            data.nodes.push(record.clone());
+            Ok(())
+        })
+        .unwrap();
+    let owner = login_at(&fx.web, "owner", now);
+    let viewer = login_at(&fx.web, "viewer", now);
+
+    let listed = fx.web.handle_at(&get("/api/nodes", &owner), now + 1);
+    assert_eq!(listed.status, 200, "{}", listed.body_text());
+    let listed = listed.json_value().unwrap();
+    let nodes = listed["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0]["local"], true);
+    let local_id = nodes[0]["id"].as_str().unwrap().to_string();
+    let phone = &nodes[1];
+    assert_eq!(phone["id"], "node-phone");
+    assert_eq!(phone["name"], "Phone");
+    assert_eq!(phone["status"], "online");
+    assert_eq!(phone["last_seen"], now);
+    assert_eq!(phone["server_count"], 2);
+    assert_eq!(phone["servers"][0], "Survival");
+    assert_eq!(phone["stats"]["cpu_percent"], 12.5);
+    assert_eq!(phone["stats"]["memory_used_bytes"], 1024);
+
+    let denied = fx.web.handle_at(
+        &post(
+            "/api/nodes/rotate",
+            &viewer,
+            json!({ "node_id": "node-phone" }),
+        ),
+        now + 2,
+    );
+    assert_eq!(denied.status, 403);
+    let rotated = fx.web.handle_at(
+        &post(
+            "/api/nodes/rotate",
+            &owner,
+            json!({ "node_id": "node-phone" }),
+        ),
+        now + 3,
+    );
+    assert_eq!(rotated.status, 200, "{}", rotated.body_text());
+    let rotated = rotated.json_value().unwrap();
+    let new_token = rotated["token"].as_str().unwrap().to_string();
+    assert!(!new_token.is_empty());
+    assert_eq!(rotated["name"], "Phone");
+    let snapshot = fx.store.snapshot();
+    let stored = snapshot
+        .nodes
+        .iter()
+        .find(|record| record.id == "node-phone")
+        .unwrap();
+    assert!(!stored.verify_token(&old_token));
+    assert!(stored.verify_token(&new_token));
+    assert_eq!(stored.status, crate::node::NodeStatus::Offline);
+
+    let denied_remove = fx.web.handle_at(
+        &post(
+            "/api/nodes/remove",
+            &viewer,
+            json!({ "node_id": "node-phone" }),
+        ),
+        now + 4,
+    );
+    assert_eq!(denied_remove.status, 403);
+    let local_remove = fx.web.handle_at(
+        &post("/api/nodes/remove", &owner, json!({ "node_id": local_id })),
+        now + 5,
+    );
+    assert_eq!(local_remove.status, 400);
+    assert!(
+        local_remove
+            .body_text()
+            .contains("local node cannot be removed"),
+        "{}",
+        local_remove.body_text()
+    );
+    let removed = fx.web.handle_at(
+        &post(
+            "/api/nodes/remove",
+            &owner,
+            json!({ "node_id": "node-phone" }),
+        ),
+        now + 6,
+    );
+    assert_eq!(removed.status, 200, "{}", removed.body_text());
+    assert_eq!(removed.json_value().unwrap()["name"], "Phone");
+    let again = fx.web.handle_at(
+        &post(
+            "/api/nodes/remove",
+            &owner,
+            json!({ "node_id": "node-phone" }),
+        ),
+        now + 7,
+    );
+    assert_eq!(again.status, 404);
+    let after = fx
+        .web
+        .handle_at(&get("/api/nodes", &owner), now + 8)
+        .json_value()
+        .unwrap();
+    assert_eq!(after["nodes"].as_array().unwrap().len(), 1);
+    let actions = audit_actions(&fx.web);
+    assert!(actions.contains(&audit::action::NODE_ROTATE.to_string()));
+    assert!(actions.contains(&audit::action::NODE_REMOVE.to_string()));
+}
+
+#[test]
+fn live_modrinth_search_answers_or_reports_unavailable() {
+    let fx = fixture("live-modrinth");
+    let now = crate::schedule::unix_now();
+    let owner = login_at(&fx.web, "owner", now);
+    let response = fx.web.handle_at(
+        &get(
+            "/api/servers/s1/modrinth/search?kind=plugins&query=luckperms&sort=relevance&offset=0",
+            &owner,
+        ),
+        now + 1,
+    );
+    if response.status == 200 {
+        let body = response.json_value().unwrap();
+        assert_eq!(body["kind"], "plugins");
+        assert!(
+            !body["hits"].as_array().unwrap().is_empty(),
+            "live Modrinth search returned no hits: {body}"
+        );
+    } else {
+        assert_eq!(response.status, 503, "{}", response.body_text());
+        assert!(
+            response.body_text().contains("Could not search Modrinth"),
+            "{}",
+            response.body_text()
+        );
+    }
+}
+#[test]
+fn installed_mods_show_source_and_fallback_update_hint_when_modrinth_is_offline() {
+    let fx = fixture_with_modrinth("mods-offline", "http://127.0.0.1:9");
+    fs::write(
+        fx.server_dir.join("plugins").join("sample-offline.jar"),
+        b"jar",
+    )
+    .unwrap();
+    let record_path = crate::content_install::metadata_path(fx.root.path(), "s1");
+    crate::content_install::record_install(
+        &record_path,
+        crate::content_install::InstallRecord {
+            project_id: "p1".to_string(),
+            slug: "sample-offline".to_string(),
+            title: "Sample Offline".to_string(),
+            version_id: "ver-1".to_string(),
+            version_number: "1.0".to_string(),
+            game_version: "1.21.4".to_string(),
+            loader: "paper".to_string(),
+            kind: crate::content_install::InstallContentKind::Plugins,
+            file_name: "sample-offline.jar".to_string(),
+            installed_at_unix: 1,
+        },
+    )
+    .unwrap();
+    let now = crate::schedule::unix_now();
+    let owner = login_at(&fx.web, "owner", now);
+    let mods = fx
+        .web
+        .handle_at(&get("/api/servers/s1/mods", &owner), now + 1);
+    assert_eq!(mods.status, 200, "{}", mods.body_text());
+    let mods = mods.json_value().unwrap();
+    let file = mods["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["base_name"] == "sample-offline.jar")
+        .unwrap();
+    assert_eq!(file["title"], "Sample Offline");
+    assert_eq!(file["version"], "1.0");
+    assert_eq!(file["source"], "Modrinth");
+    let updates = fx
+        .web
+        .handle_at(&get("/api/servers/s1/mods/updates", &owner), now + 2);
+    assert_eq!(updates.status, 200, "{}", updates.body_text());
+    assert_eq!(
+        updates.json_value().unwrap()["updates"][0]["hint"],
+        "Update check unavailable"
+    );
+
+    let started = fx
+        .web
+        .handle_at(&post("/api/servers/s1/start", &owner, json!({})), now + 3);
+    assert_eq!(started.status, 200, "{}", started.body_text());
+    let toggle = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/mods/toggle",
+            &owner,
+            json!({ "folder": "plugins", "name": "sample-offline.jar", "enabled": false }),
+        ),
+        now + 4,
+    );
+    assert_eq!(toggle.status, 409, "{}", toggle.body_text());
+    assert!(
+        toggle.body_text().contains("Stop the server"),
+        "{}",
+        toggle.body_text()
+    );
+    let delete = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/mods/delete",
+            &owner,
+            json!({ "folder": "plugins", "name": "sample-offline.jar" }),
+        ),
+        now + 5,
+    );
+    assert_eq!(delete.status, 409, "{}", delete.body_text());
+}
+
+#[test]
+fn static_bundle_contains_mod_settings_and_node_action_controls() {
+    for marker in [
+        "id=\"mods-action-note\"",
+        "id=\"mods-error\"",
+        "<th>Name</th><th>Version</th><th>Source</th><th>Update</th>",
+        "id=\"node-token-box\"",
+        "id=\"node-token-copy\"",
+        "id=\"server-name-form\"",
+        "id=\"server-name-error\"",
+        "id=\"settings-note\"",
+        "id=\"properties-error\"",
+        "id=\"startup-error\"",
+        "id=\"schedules-error\"",
+    ] {
+        assert!(INDEX_HTML.contains(marker), "missing HTML marker {marker}");
+    }
+    for marker in [
+        "/mods/updates",
+        "/api/nodes/remove",
+        "/api/nodes/rotate",
+        "server-name-form",
+        "modContentBlock",
+        "Update check unavailable",
+        "The local node cannot be removed.",
+        "The local node has no token to rotate.",
+    ] {
+        assert!(PANEL_JS.contains(marker), "missing JS marker {marker}");
+    }
 }

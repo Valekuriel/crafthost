@@ -38,6 +38,9 @@
     modrinthOffset: 0,
     modrinthSlug: '',
     modrinthServer: '',
+    modUpdates: {},
+    modUpdatesFailed: false,
+    nodeToken: '',
     worlds: null,
     schedules: null,
     join: null,
@@ -199,6 +202,13 @@
     box.hidden = !message;
   }
 
+  function setFieldError(id, message) {
+    const box = $(id);
+    if (!box) return;
+    box.textContent = message || '';
+    box.hidden = !message;
+  }
+
   function showLogin() {
     stopConsole();
     closeFeedback(true, false);
@@ -338,6 +348,66 @@
     renderNodes();
   }
 
+  function setNodeError(message) {
+    const box = $('node-error');
+    box.textContent = message || '';
+    box.hidden = !message;
+  }
+
+  function hideNodeToken() {
+    state.nodeToken = '';
+    $('node-token-box').hidden = true;
+    $('node-token-value').textContent = '';
+    $('node-token-title').textContent = '';
+    $('node-token-note').textContent = '';
+  }
+
+  function showNodeToken(rotated) {
+    state.nodeToken = rotated.token || '';
+    $('node-token-title').textContent = `New token for ${rotated.name}`;
+    $('node-token-note').textContent = `Copy this token now. It is shown once. The old token stops working and the node must reconnect with the new token. Heartbeat every ${rotated.heartbeat_seconds} seconds; timeout after ${rotated.timeout_seconds} seconds.`;
+    $('node-token-value').textContent = state.nodeToken;
+    $('node-token-box').hidden = false;
+  }
+
+  async function rotateNodeToken(node, button) {
+    if (!window.confirm(`Rotate the token for ${node.name}? The old token stops working at once and the node must reconnect with the new token.`)) return;
+    button.disabled = true;
+    setNodeError('');
+    try {
+      const rotated = await api('/api/nodes/rotate', {
+        method: 'POST',
+        body: { node_id: node.id },
+      });
+      showNodeToken(rotated);
+      showNotice(`Token rotated for ${node.name}. Copy it now.`);
+      await loadNodes();
+    } catch (error) {
+      if (error.status !== 401) setNodeError(error.message);
+      button.disabled = false;
+    }
+  }
+
+  async function removeNode(node, button) {
+    const assigned = Number(node.server_count || 0);
+    const extra = assigned > 0 ? ` ${assigned} server${assigned === 1 ? '' : 's'} stay in the list and cannot be controlled until this node returns.` : '';
+    if (!window.confirm(`Remove node ${node.name} from this panel?${extra}`)) return;
+    button.disabled = true;
+    setNodeError('');
+    try {
+      await api('/api/nodes/remove', {
+        method: 'POST',
+        body: { node_id: node.id },
+      });
+      if (state.nodeToken) hideNodeToken();
+      showNotice(`Node ${node.name} removed.`);
+      await loadNodes();
+    } catch (error) {
+      if (error.status !== 401) setNodeError(error.message);
+      button.disabled = false;
+    }
+  }
+
   function renderNodes() {
     const rows = $('node-rows');
     rows.replaceChildren();
@@ -377,6 +447,20 @@
       row.lastElementChild.dataset.label = 'Memory';
       row.append(el('td', '', formatOptionalBytes(stats.disk_free_bytes)));
       row.lastElementChild.dataset.label = 'Disk free';
+      const actions = el('td', 'node-actions');
+      actions.dataset.label = 'Actions';
+      const rotate = el('button', 'btn small', 'Rotate token');
+      rotate.type = 'button';
+      rotate.disabled = !!node.local;
+      if (node.local) rotate.title = 'The local node has no token to rotate.';
+      else rotate.addEventListener('click', () => rotateNodeToken(node, rotate));
+      const remove = el('button', 'btn small danger', 'Remove');
+      remove.type = 'button';
+      remove.disabled = !!node.local;
+      if (node.local) remove.title = 'The local node cannot be removed.';
+      else remove.addEventListener('click', () => removeNode(node, remove));
+      actions.append(rotate, remove);
+      row.append(actions);
       rows.append(row);
     }
     const canManage = state.nodes.length > 0;
@@ -405,6 +489,16 @@
   }
 
   $('refresh-nodes').addEventListener('click', loadNodes);
+  $('node-token-close').addEventListener('click', hideNodeToken);
+  $('node-token-copy').addEventListener('click', async () => {
+    if (!state.nodeToken) return;
+    try {
+      await navigator.clipboard.writeText(state.nodeToken);
+      showNotice('Token copied.');
+    } catch (_) {
+      showNotice('Copy failed. Select the token and copy it by hand.', true);
+    }
+  });
 
   $('create-form').addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -1750,13 +1844,32 @@
   });
 
   // Mods and plugins
+  function setModError(message) {
+    const box = $('mods-error');
+    box.textContent = message || '';
+    box.hidden = !message;
+  }
+
+  function modContentBlock(server) {
+    if (!server) return 'Select a server.';
+    if (!server.can_control) return 'View only: ask the server owner for control to change mods or plugins.';
+    if (server.action_unavailable_reason) return server.action_unavailable_reason;
+    if (server.active) return 'Stop the server before installing or changing mods and plugins.';
+    return '';
+  }
+
   function renderMods() {
     const data = state.mods;
     if (!data) return;
+    const server = currentServer();
+    const blockReason = modContentBlock(server);
     $('mods-folder').value = data.folder;
     $('mods-note').hidden = data.folder_exists;
     $('mods-note').textContent = data.folder_exists ? '' : `The ${data.folder} folder does not exist yet. Uploading a file creates it.`;
-    $('mods-upload-button').disabled = !data.can_control;
+    $('mods-action-note').textContent = blockReason;
+    $('mods-action-note').hidden = !blockReason;
+    $('mods-upload-button').disabled = !!blockReason;
+    $('mods-upload-button').title = blockReason;
     const kindSelect = $('modrinth-kind');
     const kinds = data.content_kinds || [];
     const previousKind = kindSelect.value;
@@ -1783,8 +1896,23 @@
     rows.replaceChildren();
     for (const file of data.files || []) {
       const row = el('tr');
-      const name = el('td', '', file.base_name);
-      name.dataset.label = 'File';
+      const name = el('td');
+      name.dataset.label = 'Name';
+      name.append(el('strong', '', file.title || file.base_name));
+      if (file.title && file.title !== file.base_name) {
+        name.append(el('div', 'muted small', file.base_name));
+      }
+      const version = el('td', '', file.version || 'Unknown');
+      version.dataset.label = 'Version';
+      const source = el('td', '', file.source || 'Local file');
+      source.dataset.label = 'Source';
+      const hasRecord = file.source === 'Modrinth';
+      const updateHint = hasRecord
+        ? (state.modUpdates[file.base_name] || state.modUpdates[file.name]
+          || (state.modUpdatesFailed ? 'Update check unavailable' : (file.update_hint || 'Not checked')))
+        : (file.update_hint || 'Local file');
+      const update = el('td', '', updateHint);
+      update.dataset.label = 'Update';
       const status = el('td', '');
       status.dataset.label = 'Status';
       status.append(el('span', file.disabled ? 'badge stopped' : 'badge running', file.disabled ? 'Not loaded' : 'Enabled'));
@@ -1792,12 +1920,16 @@
       size.dataset.label = 'Size';
       const modified = el('td', '', formatTime(file.modified));
       modified.dataset.label = 'Modified';
-      const actions = el('td', 'row-actions');
+      const actions = el('td', 'row-actions mod-actions');
       if (data.can_control) {
         const toggle = el('button', 'btn small', file.disabled ? 'Enable' : 'Disable');
         toggle.type = 'button';
+        toggle.disabled = !!blockReason;
+        if (blockReason) toggle.title = blockReason;
         toggle.addEventListener('click', async () => {
+          if (blockReason) return;
           toggle.disabled = true;
+          setModError('');
           try {
             state.mods = await api(`/api/servers/${encodeURIComponent(currentServer().id)}/mods/toggle`, {
               method: 'POST',
@@ -1806,33 +1938,63 @@
             renderMods();
             showNotice(`${file.base_name} ${file.disabled ? 'enabled' : 'disabled'}.`);
           } catch (error) {
-            if (error.status !== 401) showNotice(error.message, true);
+            if (error.status !== 401) {
+              setModError(error.message);
+              showNotice(error.message, true);
+            }
             toggle.disabled = false;
           }
         });
-        const remove = el('button', 'btn small danger', 'Delete');
+        const remove = el('button', 'btn small danger', 'Uninstall');
         remove.type = 'button';
+        remove.disabled = !!blockReason;
+        if (blockReason) remove.title = blockReason;
         remove.addEventListener('click', async () => {
+          if (blockReason) return;
           if (!window.confirm(`Delete ${file.name}?`)) return;
           remove.disabled = true;
+          setModError('');
           try {
             state.mods = await api(`/api/servers/${encodeURIComponent(currentServer().id)}/mods/delete`, {
               method: 'POST',
               body: { folder: data.folder, name: file.name },
             });
-            renderMods();
             showNotice(`Deleted ${file.name}.`);
+            await loadMods(data.folder);
           } catch (error) {
-            if (error.status !== 401) showNotice(error.message, true);
+            if (error.status !== 401) {
+              setModError(error.message);
+              showNotice(error.message, true);
+            }
             remove.disabled = false;
           }
         });
         actions.append(toggle, remove);
       }
-      row.append(name, status, size, modified, actions);
+      row.append(name, version, source, update, status, size, modified, actions);
       rows.append(row);
     }
     $('mods-empty').hidden = (data.files || []).length > 0;
+  }
+
+  async function loadModUpdates() {
+    const server = currentServer();
+    if (!server) return;
+    const serverId = server.id;
+    try {
+      const data = await api(`/api/servers/${encodeURIComponent(serverId)}/mods/updates`);
+      if (!currentServer() || currentServer().id !== serverId) return;
+      const map = {};
+      for (const update of data.updates || []) map[update.file_name] = update.hint;
+      state.modUpdates = map;
+      state.modUpdatesFailed = false;
+    } catch (error) {
+      if (error.status === 401) return;
+      if (!currentServer() || currentServer().id !== serverId) return;
+      state.modUpdates = {};
+      state.modUpdatesFailed = true;
+    }
+    renderMods();
   }
 
   async function loadMods(folder) {
@@ -1842,13 +2004,22 @@
     try {
       state.mods = await api(`/api/servers/${encodeURIComponent(server.id)}/mods${selected ? `?folder=${encodeURIComponent(selected)}` : ''}`);
       state.modsFolder = state.mods.folder;
+      state.modUpdates = {};
+      state.modUpdatesFailed = false;
+      setModError('');
       renderMods();
+      if ((state.mods.files || []).some((file) => file.source === 'Modrinth')) {
+        loadModUpdates();
+      }
       if (state.modrinthServer !== server.id && (state.mods.content_kinds || []).length) {
         state.modrinthServer = server.id;
         loadModrinth(0);
       }
     } catch (error) {
-      if (error.status !== 401) showNotice(error.message, true);
+      if (error.status !== 401) {
+        setModError(error.message);
+        showNotice(error.message, true);
+      }
     }
   }
 
@@ -1865,6 +2036,11 @@
     input.value = '';
     const server = currentServer();
     if (!file || !server) return;
+    const blockReason = modContentBlock(server);
+    if (blockReason) {
+      setModError(blockReason);
+      return;
+    }
     const data = state.mods || { folder: state.modsFolder || 'plugins', folder_exists: false };
     try {
       if (!data.folder_exists) {
@@ -2016,6 +2192,7 @@
     $('modrinth-versions-notice-body').textContent = notice ? notice.body : '';
     const clientOnly = kind === 'shaders' || part === 'client_only';
     const choices = clientOnly ? [] : (data.choices || []);
+    const blockReason = modContentBlock(currentServer());
     for (const choice of choices) {
       const row = el('tr');
       const version = el('td', '', choice.version_number);
@@ -2035,7 +2212,12 @@
       const installLabel = kind === 'modpacks' ? 'Install server part' : 'Install';
       const install = el('button', 'btn small primary', installLabel);
       install.type = 'button';
-      install.addEventListener('click', () => installModrinth(kind, data.slug, choice, install));
+      install.disabled = !!blockReason;
+      if (blockReason) install.title = blockReason;
+      install.addEventListener('click', () => {
+        if (blockReason) return;
+        installModrinth(kind, data.slug, choice, install);
+      });
       actions.append(install);
       row.append(actions);
       rows.append(row);
@@ -2050,6 +2232,11 @@
   async function installModrinth(kind, slug, choice, button) {
     const server = currentServer();
     if (!server) return;
+    const blockReason = modContentBlock(server);
+    if (blockReason) {
+      setModrinthError(blockReason);
+      return;
+    }
     const question = kind === 'modpacks'
       ? `Install the server part of ${slug} ${choice.version_number} (Minecraft ${choice.game_version})? Client-only files are skipped.`
       : `Install ${slug} ${choice.version_number} (Minecraft ${choice.game_version}) into this server?`;
@@ -2125,13 +2312,55 @@
     $('prop-level-seed').value = data.level_seed || '';
     $('prop-level-type').value = data.level_type || 'minecraft:normal';
     const server = currentServer();
-    const disabled = !(server && server.can_control);
-    for (const field of $('properties-form').querySelectorAll('input, select, button')) field.disabled = disabled;
+    const blockReason = !server
+      ? 'Select a server.'
+      : !server.can_control
+        ? 'View only: ask the server owner for control to change settings.'
+        : server.action_unavailable_reason || '';
+    $('settings-note').textContent = blockReason;
+    $('settings-note').hidden = !blockReason;
+    $('server-name').value = server ? server.name : '';
+    for (const field of $('server-name-form').querySelectorAll('input, button')) field.disabled = !!blockReason;
+    $('server-name-save').title = blockReason;
+    for (const field of $('properties-form').querySelectorAll('input, select, button')) field.disabled = !!blockReason;
   }
+
+  $('server-name-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const server = currentServer();
+    if (!server) return;
+    const button = $('server-name-save');
+    button.disabled = true;
+    setFieldError('server-name-error', '');
+    try {
+      const result = await api(`/api/servers/${encodeURIComponent(server.id)}/name`, {
+        method: 'POST',
+        body: { name: $('server-name').value },
+      });
+      $('server-name').value = result.name;
+      showNotice(`Renamed server to ${result.name}.`);
+      await loadServers();
+    } catch (error) {
+      if (error.status !== 401) {
+        setFieldError('server-name-error', error.message);
+        showNotice(error.message, true);
+      }
+    } finally {
+      button.disabled = false;
+    }
+  });
 
   async function loadProperties() {
     const server = currentServer();
     if (!server) return;
+    $('server-name').value = server.name || '';
+    const blockReason = !server.can_control
+      ? 'View only: ask the server owner for control to change settings.'
+      : server.action_unavailable_reason || '';
+    $('settings-note').textContent = blockReason;
+    $('settings-note').hidden = !blockReason;
+    for (const field of $('server-name-form').querySelectorAll('input, button')) field.disabled = !!blockReason;
+    $('server-name-save').title = blockReason;
     try {
       state.properties = await api(`/api/servers/${encodeURIComponent(server.id)}/properties`);
       fillProperties(state.properties);
@@ -2146,6 +2375,7 @@
     if (!server) return;
     const button = $('properties-save');
     button.disabled = true;
+    setFieldError('properties-error', '');
     try {
       state.properties = await api(`/api/servers/${encodeURIComponent(server.id)}/properties`, {
         method: 'POST',
@@ -2179,7 +2409,10 @@
       showNotice('Settings saved.');
       await loadServers();
     } catch (error) {
-      if (error.status !== 401) showNotice(error.message, true);
+      if (error.status !== 401) {
+        setFieldError('properties-error', error.message);
+        showNotice(error.message, true);
+      }
     } finally {
       button.disabled = false;
     }
@@ -2225,7 +2458,14 @@
       ? `Verified server runtime: Java ${data.runtime_major || ''} at ${data.runtime_java}`
       : 'No verified server runtime is in the server folder yet.';
     const server = currentServer();
-    const disabled = !(server && server.can_control);
+    const disabled = !server || !server.can_control || !!server.action_unavailable_reason;
+    const note = !server
+      ? 'Select a server.'
+      : !server.can_control
+        ? 'View only: ask the server owner for control to change startup settings.'
+        : server.action_unavailable_reason || '';
+    $('startup-note').textContent = note;
+    $('startup-note').hidden = !note;
     for (const field of $('startup-form').querySelectorAll('input, select, button')) field.disabled = disabled;
     $('java-install').disabled = disabled;
     acceptEula.disabled = disabled;
@@ -2248,6 +2488,7 @@
     if (!server) return;
     const button = $('startup-save');
     button.disabled = true;
+    setFieldError('startup-error', '');
     try {
       state.startup = await api(`/api/servers/${encodeURIComponent(server.id)}/startup`, {
         method: 'POST',
@@ -2266,7 +2507,10 @@
       showNotice('Startup settings saved.');
       await loadServers();
     } catch (error) {
-      if (error.status !== 401) showNotice(error.message, true);
+      if (error.status !== 401) {
+        setFieldError('startup-error', error.message);
+        showNotice(error.message, true);
+      }
     } finally {
       button.disabled = false;
       if (state.startup) {
@@ -2601,6 +2845,13 @@
     renderScheduleCommands();
     const server = currentServer();
     const disabled = !(server && server.can_control);
+    const note = !server
+      ? 'Select a server.'
+      : !server.can_control
+        ? 'View only: ask the server owner for control to change schedules.'
+        : '';
+    $('schedules-note').textContent = note;
+    $('schedules-note').hidden = !note;
     for (const field of $('schedules-form').querySelectorAll('input, select, button')) field.disabled = disabled;
   }
 
@@ -2632,6 +2883,7 @@
     if (!server || !state.schedules) return;
     const button = $('schedules-save');
     button.disabled = true;
+    setFieldError('schedules-error', '');
     try {
       const old = state.schedules;
       const backup = Object.assign({}, old.backup, {
@@ -2667,7 +2919,10 @@
       fillSchedules(state.schedules);
       showNotice('Schedules saved.');
     } catch (error) {
-      if (error.status !== 401) showNotice(error.message, true);
+      if (error.status !== 401) {
+        setFieldError('schedules-error', error.message);
+        showNotice(error.message, true);
+      }
     } finally {
       button.disabled = false;
       if (state.schedules) {
