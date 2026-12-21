@@ -26,3 +26,11 @@ and the reason.
   archive layouts show a clear error and leave the server folder untouched.
   Desktop, node and panel install paths use the same module. A fixture pack
   lives in `tests/fixtures/server-pack.mrpack`.
+- [x] Simple node concept: `NodeRecord` now stores heartbeat fields (server
+  count, server list, CPU, memory used/total) and the panel store migrates
+  schema version 1 to 2 without loss. Token-only HTTP endpoints
+  `POST /api/nodes/register` and `POST /api/nodes/heartbeat` authenticate with
+  the node token hash only, a missing heartbeat turns the node offline after
+  90 seconds, and the existing panel port is reused. The desktop Nodes dialog
+  lists name, status, servers and load, adds a node by address and port, and
+  shows the generated token once with a Copy token button.

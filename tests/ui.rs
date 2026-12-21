@@ -22880,6 +22880,7 @@ fn legacy_install_loads_once_into_the_central_panel_store() {
             last_seen: 1,
             status: crafthost::node::NodeStatus::Online,
             token_hash: "cd".repeat(32),
+            ..Default::default()
         }],
     };
     fs::write(
@@ -23979,6 +23980,7 @@ fn nodes_roles_protect_management_and_local_node_and_gate_remote_actions() {
         last_seen: 0,
         status: crafthost::node::NodeStatus::Offline,
         token_hash: crafthost::node::token::hash_token(&"11".repeat(32)),
+        ..Default::default()
     });
 
     let fingerprint = "ab".repeat(32);
@@ -24076,6 +24078,7 @@ fn nodes_screen_shows_local_node_and_remote_actions() {
         last_seen: 0,
         status: crafthost::node::NodeStatus::Online,
         token_hash: crafthost::node::token::hash_token(&"11".repeat(32)),
+        ..Default::default()
     });
     app.open_nodes();
     let mut harness = harness(app);
@@ -24108,6 +24111,42 @@ fn nodes_screen_shows_local_node_and_remote_actions() {
     assert_eq!(harness.query_all_by_label("Remove").count(), 1);
     assert_eq!(harness.query_all_by_label("Test").count(), 1);
     assert_eq!(harness.query_all_by_label("Disable").count(), 1);
+}
+
+#[test]
+fn nodes_dialog_adds_a_token_node_and_shows_the_token_once() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![]);
+    app.identity_persisted = false;
+    app.open_nodes();
+    assert!(app.add_token_node("Android phone", "192.168.1.20").is_err());
+    assert!(app.nodes.nodes.is_empty());
+    let (record, token) = app
+        .add_token_node("Android phone", "192.168.1.20:38412")
+        .unwrap();
+    assert_eq!(record.name, "Android phone");
+    assert_eq!(record.address, "192.168.1.20:38412");
+    assert_eq!(record.status, crafthost::node::NodeStatus::Unknown);
+    assert_eq!(token.len(), 64);
+    assert!(record.verify_token(&token));
+    assert!(app
+        .nodes
+        .nodes
+        .iter()
+        .all(|node| !node.token_hash.contains(&token)));
+    assert!(app.nodes_ui.token_name.is_empty());
+    assert!(app.nodes_ui.token_address.is_empty());
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Android phone").is_some());
+    assert!(harness.query_by_label("Servers: 0").is_some());
+    assert!(harness.query_by_label("Copy token").is_some());
+    assert!(harness.query_by_label(&token).is_some());
+    harness.get_by_label("Copy token").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Node token copied.").is_some());
 }
 
 struct PairingTransport {
@@ -24401,6 +24440,7 @@ fn remote_server_routes_all_controls_and_enforces_offline_and_shares() {
         last_seen: 1_700_000_000,
         status: NodeStatus::Online,
         token_hash: crafthost::node::token::hash_token(&"11".repeat(32)),
+        ..Default::default()
     });
     assert!(app.server_is_remote("remote-1"));
     assert_eq!(app.server_node_id("remote-1"), "remote-node-1");
@@ -24629,6 +24669,7 @@ fn remote_server_offline_ui_shows_last_contact_and_hides_start() {
         last_seen: 1_700_000_000,
         status: crafthost::node::NodeStatus::Offline,
         token_hash: crafthost::node::token::hash_token(&"11".repeat(32)),
+        ..Default::default()
     });
     let known = app.runtime("ui-remote");
     known.apply_remote_status(Status::Running);
@@ -24668,6 +24709,7 @@ fn remote_tabs_use_node_client_without_touching_a_local_folder() {
         last_seen: 1_700_000_000,
         status: NodeStatus::Online,
         token_hash: crafthost::node::token::hash_token(&"11".repeat(32)),
+        ..Default::default()
     });
     app.load_server("remote-tabs");
     app.tab = Tab::Settings;
