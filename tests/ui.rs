@@ -12858,6 +12858,67 @@ fn delete_is_hidden_while_a_backup_job_owns_the_folder() {
 
 #[cfg(windows)]
 #[test]
+fn loopback_bound_server_skips_the_firewall_prompt() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    for (id, bind) in [
+        ("loopback-v4", "127.0.0.1"),
+        ("loopback-v6", "[::1]"),
+        ("loopback-localhost", "localhost"),
+    ] {
+        let dir = server_dir(id);
+        fs::write(
+            dir.join("server.properties"),
+            format!("server-ip={bind}\nserver-port=25599\n"),
+        )
+        .unwrap();
+        let fake_java = dir.join("fake-java.exe");
+        fs::write(&fake_java, b"not an executable").unwrap();
+        let ctx = settled_ctx();
+        let mut app = make_app(&ctx, vec![server_config(id, id, &dir)]);
+        app.cfg.find_mut(id).unwrap().java_path = fake_java.to_string_lossy().to_string();
+        app.java_list = vec![JavaInstall {
+            path: fake_java.to_string_lossy().to_string(),
+            version: Some("21.0.1".to_string()),
+        }];
+        app.firewall_override = Some(false);
+
+        app.start_server(id);
+        assert!(
+            app.firewall_prompt.is_none(),
+            "{id} binds {bind} and must not ask for a firewall rule"
+        );
+    }
+
+    let dir = server_dir("public-bind");
+    fs::write(
+        dir.join("server.properties"),
+        "server-ip=0.0.0.0\nserver-port=25599\n",
+    )
+    .unwrap();
+    let fake_java = dir.join("fake-java.exe");
+    fs::write(&fake_java, b"not an executable").unwrap();
+    let ctx = settled_ctx();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("public-bind", "public-bind", &dir)],
+    );
+    app.cfg.find_mut("public-bind").unwrap().java_path = fake_java.to_string_lossy().to_string();
+    app.java_list = vec![JavaInstall {
+        path: fake_java.to_string_lossy().to_string(),
+        version: Some("21.0.1".to_string()),
+    }];
+    app.firewall_override = Some(false);
+    app.start_server("public-bind");
+    assert!(
+        app.firewall_prompt.is_some(),
+        "a server listening on all interfaces still asks for a firewall rule"
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn starting_without_a_firewall_rule_offers_a_one_time_rule() {
     let _guard = serial();
     let _scratch = scratch();
@@ -16658,6 +16719,9 @@ fn live_server_flow_through_ui() {
     app.version_list = versions.clone();
     app.releases = vec![entry.id.clone()];
     app.java_list = minecraft::detect_java();
+    // Exercise the production path: Start copies the cached Java 21 into this
+    // server folder and launches only the verified server-local runtime.
+    app.java_auto_download = true;
     let mut harness = harness(app);
 
     // 1. Create a real server by typing into the dialog and picking its version.
@@ -16682,6 +16746,7 @@ fn live_server_flow_through_ui() {
         "the version combo should choose what gets downloaded"
     );
     harness.state_mut().new.ram = 2048;
+    harness.state_mut().new.start_after_create = false;
     harness.run_steps(1);
     harness.get_by_label("Create server").click();
     wait_for_jobs(&mut harness, 300_000);
@@ -16826,6 +16891,8 @@ fn live_server_flow_through_ui() {
         h.state().status_of(&id) == Status::Stopped
     });
     assert!(!pid_alive(pid2), "Stop should end the restarted process");
+    // Redraw the header with the stopped state before reading its controls.
+    harness.run_steps(3);
 
     harness.get_by_label("Start server").click();
     wait_until(&mut harness, Duration::from_secs(300), |h| {
@@ -16885,11 +16952,20 @@ fn live_server_flow_through_ui() {
     snapshot_only(&mut harness, "17-live-backups");
 
     // 7. Corrupt the world, then restore it through the confirmation dialog.
-    let level = dir.join("world/level.dat");
+    // The New Server dialog derives level-name from the server name.
+    let level_name = Properties::load(&dir)
+        .get("level-name")
+        .unwrap_or("world")
+        .to_string();
+    let level = dir.join(level_name).join("level.dat");
     let original = fs::read(&level).expect("world level.dat");
     fs::write(&level, b"corrupted").unwrap();
 
-    harness.get_by_label("Restore").click();
+    harness
+        .get_all_by_label("Restore")
+        .last()
+        .expect("restore button")
+        .click();
     harness.run_steps(2);
     snapshot_only(&mut harness, "18-live-restore-dialog");
     harness.get_by_label("Restore now").click();
@@ -16899,10 +16975,21 @@ fn live_server_flow_through_ui() {
         original,
         "restore through the dialog should bring the world back"
     );
+    let restore = harness
+        .get_all_by_label("Restore")
+        .last()
+        .expect("restore button")
+        .raw_bounds()
+        .expect("restore bounds");
     assert_inside(
         "live backups",
         "restore button",
-        bounds(&harness, "Restore"),
+        (
+            restore.x0 as f32,
+            restore.y0 as f32,
+            restore.x1 as f32,
+            restore.y1 as f32,
+        ),
         (theme::SIDEBAR_WIDTH, 0.0, WIDTH, HEIGHT),
     );
     snapshot_only(&mut harness, "19-live-restored");

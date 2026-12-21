@@ -39,6 +39,15 @@ use crate::runtime::{self, LogKind, Runtime, Status, StopOutcome};
 use crate::schedule::{self, ServerSchedules};
 use crate::software;
 use crate::status::StatusError;
+
+/// True when server.properties binds only a loopback address. Such a server
+/// cannot be reached from another computer, so it needs no Windows Firewall
+/// approval before Java starts.
+fn server_binds_loopback(dir: &Path) -> bool {
+    let bound = Properties::load(dir).get_or("server-ip", "");
+    let bound = bound.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    bound == "localhost" || bound == "::1" || bound.starts_with("127.")
+}
 use crate::test_join::JoinCheck;
 use crate::theme;
 use crate::tunnel;
@@ -4931,12 +4940,14 @@ impl App {
                 .firewall_skipped
                 .iter()
                 .any(|path| path.eq_ignore_ascii_case(selected_java));
-            let installed = if skipped {
-                true
-            } else {
-                self.firewall_override
-                    .unwrap_or_else(|| firewall::rule_installed(Path::new(selected_java)))
-            };
+            let loopback_only = server_binds_loopback(&cfg.dir);
+            let installed = loopback_only
+                || if skipped {
+                    true
+                } else {
+                    self.firewall_override
+                        .unwrap_or_else(|| firewall::rule_installed(Path::new(selected_java)))
+                };
             if !installed {
                 // Ask before Java starts: adding the rule now means Windows will
                 // not show its own prompt once the server begins listening.

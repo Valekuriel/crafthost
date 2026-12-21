@@ -920,6 +920,10 @@ Windows Firewall
   left in place while another configured server still uses the same `java.exe`.
   A soft remove leaves it in place. No firewall check or approval runs when the
   app starts.
+- A server whose `server.properties` sets `server-ip` to a loopback address
+  (`127.x.x.x`, `::1` or `localhost`) accepts connections only from this
+  computer. Start skips the firewall question and the rule check for it, so a
+  loopback-only test server never opens a Windows firewall prompt.
 
 Console
 - Live stdout + stderr streaming, colourised warnings and errors, follow-output
@@ -1155,6 +1159,7 @@ The heavier opt-in tests touch the network and start a real server:
     cargo test -- --ignored starts_a_java_25_server_with_java_25
     cargo test --lib live_migration_to_paper_keeps_assets -- --ignored --nocapture
     cargo test --lib live_multiverse_download_is_a_plugin_jar -- --ignored --nocapture
+    CRAFTHOST_LIVE_PACK_SERVER_DIR=/path/to/server cargo test --lib live_real_modpacks_apply_overrides_and_skip_client_overrides -- --ignored --nocapture
     cargo test --test ui live_java_25_switch_through_start_button -- --ignored --nocapture
     cargo test --test ui live_server_flow_through_ui -- --ignored --nocapture
     cargo test --test ui live_firewall_failure_and_allow_path -- --ignored --nocapture
@@ -1172,6 +1177,7 @@ processes, never the live Adoptium or Pinggy services:
 | `managed_java_checksum_mismatch_leaves_no_runtime` | a served archive whose official hash does not match is rejected and the managed folder stays empty |
 | `managed_java_cancellation_leaves_no_runtime` | a cancelled install performs no request and leaves no runtime or staging folder |
 | `busy_ports_are_skipped_and_named_by_the_owner_probe` | a loopback-bound port is reported busy through the Windows listener table, automatic selection skips it and excluded ports, the owner probe names this process, and running the probes creates no `checkport`/`porttest`/`portprobe` helper in `%TEMP%` |
+| `loopback_bound_server_skips_the_firewall_prompt` | a server whose `server-ip` is `127.x.x.x`, `::1` or `localhost` starts without the firewall question; a wildcard bind still asks |
 | `removing_a_missing_rule_is_a_noop_and_does_not_open_uac` | on Windows, a Java path with no Crafthost rule is reported false by the read-only check and removal returns without elevation |
 | `tunnel_starts_reports_address_and_stops` | a fake launcher child prints a Pinggy `tcp://host:port` line; the public address is parsed, the relay reports running, and Stop kills it and clears the address |
 | `a_failed_tunnel_launch_reports_a_message` | a launcher failure is returned as a clear error instead of a phantom running tunnel |

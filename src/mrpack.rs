@@ -753,6 +753,105 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "downloads real Modrinth modpacks and needs CRAFTHOST_LIVE_PACK_SERVER_DIR"]
+    fn live_real_modpacks_apply_overrides_and_skip_client_overrides() {
+        use crate::content_source::{self, ContentKind, ServerPart};
+
+        let server_dir = PathBuf::from(
+            std::env::var_os("CRAFTHOST_LIVE_PACK_SERVER_DIR")
+                .expect("set CRAFTHOST_LIVE_PACK_SERVER_DIR to a real server folder"),
+        );
+        fs::create_dir_all(&server_dir).unwrap();
+        let scratch_root = scratch("live-real-packs");
+        let base = "https://api.modrinth.com/v2";
+        let cancel = AtomicBool::new(false);
+
+        let install_real = |slug: &str, version_id: &str, target: &Path, scratch_root: &Path| {
+            let project = content_source::project_info(base, slug).unwrap();
+            let versions = content_source::project_versions(base, slug).unwrap();
+            assert_eq!(
+                content_source::server_part(ContentKind::Modpacks, &project, &versions),
+                ServerPart::HasServerPart,
+                "{slug} must declare a server part"
+            );
+            let version = versions
+                .iter()
+                .find(|version| version.id == version_id)
+                .unwrap_or_else(|| panic!("{slug} version {version_id} is missing"));
+            let file = version
+                .files
+                .iter()
+                .find(|file| file.filename.ends_with(".mrpack"))
+                .expect("mrpack file");
+            assert!(is_allowed_download_url(&file.url), "{}", file.url);
+            let archive = scratch_root.join(format!("{slug}.mrpack"));
+            crate::minecraft::download_to_limited_cancellable(
+                &file.url,
+                &archive,
+                Some(MAX_INSTALL_BYTES),
+                &cancel,
+                &mut |_, _| {},
+            )
+            .unwrap();
+            let mut download = |url: &str, dest: &Path| {
+                if !is_allowed_download_url(url) {
+                    return Err(format!("download address is not allowed: {url}"));
+                }
+                crate::minecraft::download_to_limited_cancellable(
+                    url,
+                    dest,
+                    Some(MAX_INSTALL_BYTES),
+                    &cancel,
+                    &mut |_, _| {},
+                )
+                .map_err(|error| format!("{error:#}"))
+            };
+            fs::create_dir_all(target).unwrap();
+            install_mrpack(
+                &archive,
+                target,
+                false,
+                &cancel,
+                &mut |_, _| {},
+                &mut download,
+            )
+            .unwrap_or_else(|error| panic!("real install of {slug} failed: {error}"))
+        };
+
+        // Hermitcraft Server 1.0.2 for Fabric 1.21.4: common overrides carry
+        // root datapacks, server-overrides carry the Fabric server launcher
+        // and start scripts.
+        let result = install_real("hermitcraft", "8WxsDORG", &server_dir, &scratch_root);
+        assert_eq!(result.installed_files, 21);
+        assert_eq!(result.installed_overrides, 24);
+        assert_eq!(result.skipped_client_only, 0);
+        assert!(server_dir
+            .join("datapacks/toggle-weather-1.2.zip")
+            .is_file());
+        assert!(server_dir
+            .join("datapacks/more mob heads v2.15.0 (MC 1.21-1.21.4).zip")
+            .is_file());
+        assert!(server_dir.join("server.jar").is_file());
+        assert!(server_dir.join("run.sh").is_file());
+        assert!(server_dir.join("run.bat").is_file());
+        assert!(!server_dir.join("client-overrides").exists());
+
+        // Fastly Optimised r-21.4 has a real client-overrides folder. It must
+        // never be copied into the server folder; only its listed server files
+        // are installed.
+        let fastly = scratch_root.join("fastly-server");
+        let result = install_real("fastly-optimised", "ywm5IaoC", &fastly, &scratch_root);
+        assert_eq!(result.installed_files, 9);
+        assert_eq!(result.installed_overrides, 0);
+        assert!(fastly.join("mods/fabric-api-0.119.4+1.21.4.jar").is_file());
+        assert!(!fastly
+            .join("mods/vulkanMod-android-libs-0.2.0.jar")
+            .exists());
+        assert!(!fastly.join("client-overrides").exists());
+        let _ = fs::remove_dir_all(scratch_root);
+    }
+
+    #[test]
     fn client_only_index_has_no_server_plan() {
         let text = r#"{"formatVersion":1,"game":"minecraft","files":[{"path":"mods/a.jar","hashes":{"sha1":"093309ecd183c1ee1e0687a34a01afa3aada6243"},"env":{"client":"required","server":"unsupported"},"downloads":["https://cdn.example.test/a.jar"],"fileSize":1}]}"#;
         let error = parse_index(text)

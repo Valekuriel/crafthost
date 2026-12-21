@@ -4,6 +4,13 @@ Checked the Rust sources for 0.4.2: no `TODO` or `FIXME` markers are open.
 Real work that cannot be finished in a small cleanup goes here with the file
 and the reason.
 
+## Open
+
+- [ ] Step 10 still needs a real remote-node run on two separate machines and
+  an actual release publication. This round stayed on 0.4.3 without a release
+  and had no second machine; the local real-server and real-modpack flows below
+  are the parts that could be run and verified here.
+
 ## Done
 
 - [x] Web panel mods, settings and nodes reach desktop parity. Installed mods
@@ -72,3 +79,35 @@ and the reason.
   labels and server/load fallback; the web panel shows the server count column.
   Loopback HTTPS pins `panel_tls_cert.der`; remote panels require HTTPS. Setup
   steps for a second computer are in `docs/node-agent.md`.
+- [x] Real server and file flow through the desktop UI. The ignored
+  `live_server_flow_through_ui` test was outdated and is repaired: it creates a
+  server through the dialog without auto-start, exercises the production Java
+  21 copy into the server folder instead of the test-only shared-Java seam,
+  reads the `level-name` derived from the server name, and redraws the header
+  before looking for Start. The full test now passes in 502 s with a real
+  Minecraft 1.21.4 server: create, Settings download without saving draft JVM
+  arguments, Start, console `list`, Restart, Stop, Start again, Kill, Create
+  backup, corrupt `level.dat`, Restore through confirmation and restored
+  `level.dat`. Snapshots `16`-`19-live-*` are written under
+  `target/ui-snapshots/`.
+- [x] Real Modrinth modpacks were installed with the production installer by
+  `src/mrpack.rs::tests::live_real_modpacks_apply_overrides_and_skip_client_overrides`:
+  Hermitcraft Server 1.0.2 (`8WxsDORG`, Fabric 1.21.4, 705 KB archive, 21
+  listed files) installed 21 files and 24 overrides (21 `overrides/` + 3
+  `server-overrides/`): `datapacks/toggle-weather-1.2.zip`, the More Mob Heads
+  datapack, `server.jar`, `run.sh` and `run.bat` landed at the server root and
+  no `client-overrides` folder appeared. A Fabric server with these files
+  started with Java 21 (`Loading 62 mods`, `Done (0.988s)!`) and stopped
+  cleanly. Fastly Optimised r-21.4 (`ywm5IaoC`, 5 MB archive, 9 listed files)
+  installed 9 files, skipped its real `client-overrides/mods/vulkanMod-android-libs-0.2.0.jar`
+  and created no `client-overrides` folder; its server was not started because
+  the pack lists no common/server overrides and only that client-only extra.
+  No single small Modrinth Fabric 1.21.4 pack with both common overrides and
+  `client-overrides` was found in the first ~180 hits; precedence is covered by
+  the fixture tests and the two real packs cover both folders separately.
+- [x] Loopback-bound servers skip the Windows Firewall prompt. `server-ip`
+  values `127.x.x.x`, `::1` and `localhost` cannot be reached from another
+  computer, so `src/app.rs::server_binds_loopback` skips the firewall question
+  and rule check during Start; wildcard and LAN binds still ask. Covered by
+  `tests/ui.rs::loopback_bound_server_skips_the_firewall_prompt` and documented
+  in `README.md`.
