@@ -6,10 +6,11 @@ and the reason.
 
 ## Open
 
-- [ ] Step 10 still needs a real remote-node run on two separate machines and
-  an actual release publication. This round stayed on 0.4.3 without a release
-  and had no second machine; the local real-server and real-modpack flows below
-  are the parts that could be run and verified here.
+- [ ] Step 10 still needs a real remote-node run on two separate machines.
+  This round published 0.4.4 with Windows and Linux builds; the local
+  real-server, real-modpack, token-agent and same-device pairing flows are
+  covered headless and stay on loopback, but no second real machine was
+  available for the remote-node test.
 
 ## Done
 

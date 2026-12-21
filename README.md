@@ -176,16 +176,18 @@ It does not publish a release. Each package installs the same single binary at
 `/usr/bin/crafthost`, a desktop entry and a 256 px icon. The AppImage also adds
 its menu entry and icon to `$XDG_DATA_HOME` on first run.
 
-What's new in 0.4.3
+What's new in 0.4.4
 -------------------
 
-- Secrets are masked in logs, audit entries and exports, CLI errors, desktop dialogs and toasts, the web panel, node messages and startup errors on stderr. Home folder names are masked too.
-- `crafthost.log` rotates at 512 KiB and keeps one previous file as `crafthost.log.1`.
-- CI verifies the systemd unit templates in a dedicated `systemd-units` job with `packaging/systemd/verify-units.sh`, and `docs/linux-operations.md` explains how to run the same check locally.
-- The Modrinth browser marks client-only modpacks and shaders clearly: they are not installed on the server, and every player must install them in their own client. Modpacks with a server part are recognized separately, and client-only items show no install button.
-- Desktop dialogs support Escape to close, Enter to confirm and return focus to the previous control. Web panel rows show a visible focus outline.
-- CLI: `--help` works after commands, and busy ports and missing arguments give clearer error messages.
-- Hardened parsing and error paths: bounds-checked reads in archive, HTTP, URL and status parsing, no panic on long Unicode mod file names, and risky production index accesses now return errors.
+- Server-side Modrinth modpack install: `.mrpack` packs install their server files, verify every SHA-1 hash, apply `overrides/` and `server-overrides/` (never `client-overrides/`), skip client-only files with a report, and stage files before moving them into the server folder. Desktop, web panel and nodes share the same installer.
+- The Modrinth browser offers server installation for modpacks with a server part and keeps client-only modpacks and shaders out of installs.
+- Outbound node agent: `crafthost node` registers and sends heartbeats with a node token and opens no local port. The panel adds token nodes, shows server count and load, rotates tokens and handles offline reports. The agent retries with backoff and explains expired, disabled or unreachable panel errors clearly.
+- Pairing codes work without an open node port: `crafthost node pair` stores the derived node token in `node_token`; the Nodes dialog adds a token node from a 10-minute code or pairing link without contacting a listener. The same-device path works, and a missing panel service shows a clear message instead of a raw socket error.
+- Web panel server operations reach desktop parity: start, stop, restart and kill with pending states and double-click locks; live console and commands; players and whitelist; installed mods and plugins with Modrinth install, update and uninstall; server settings; backups with restore, delete and retention; node token rotation and removal. Roles, permissions and audit entries stay enforced.
+- The server header draws a neutral Crafthost motif instead of enlarging a `server-icon.png` file from the server folder as a backdrop. Server icons remain available in Settings.
+- Loopback-bound servers skip the Windows Firewall prompt and rule check.
+- Node and panel docs cover the token agent, pairing without a port and systemd setup.
+- This release ships Windows and Linux desktop builds only; no Android APK is included.
 
 Java runtime
 ------------
