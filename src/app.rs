@@ -6853,6 +6853,10 @@ impl App {
         let Some(cfg) = self.cfg.find(server_id).cloned() else {
             return;
         };
+        if plan.kind == InstallContentKind::Modpacks {
+            self.start_modpack_install(server_id, &cfg, plan);
+            return;
+        }
         let name = match content_install::sanitize_install_name(&plan.record.file_name) {
             Ok(name) => name,
             Err(error) => {
@@ -6954,6 +6958,126 @@ impl App {
                         overwrite,
                     )?;
                     progress(1.0, &format!("Installed {name}"));
+                    Ok(())
+                })();
+                let _ = fs::remove_dir_all(&temp_root);
+                result
+            }),
+        );
+    }
+
+    /// Downloads one `.mrpack`, installs only its server part into the server
+    /// folder and keeps a record. Every file is staged and hash-checked before
+    /// the first move into the server folder.
+    pub(crate) fn start_modpack_install(
+        &mut self,
+        server_id: &str,
+        cfg: &crate::model::ServerConfig,
+        plan: ContentInstallPlan,
+    ) {
+        let name = match content_install::sanitize_install_name(&plan.record.file_name) {
+            Ok(name) => name,
+            Err(error) => {
+                self.toast(error, true);
+                return;
+            }
+        };
+        let mut record = plan.record;
+        record.file_name = name.clone();
+        let relative = PathBuf::from(&name);
+        let record_path = content_install::metadata_path(&crate::model::data_dir(), server_id);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let kind = JobKind::ContentInstall {
+            server_id: server_id.to_string(),
+            relative: relative.clone(),
+            record: Box::new(record.clone()),
+            record_path,
+            cancel: cancel.clone(),
+        };
+        let label = format!("Installing {} from Modrinth", record.title);
+        let url = plan.url;
+        let overwrite = plan.overwrite;
+        let remote_node = if self.server_is_remote(server_id) {
+            match self.node_for_server(server_id) {
+                Ok(node) => Some(node),
+                Err(error) => {
+                    self.toast(error, true);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let remote_request = remote_node.as_ref().map(|_| node::ModrinthInstallRequest {
+            server_dir: cfg.dir.clone(),
+            kind: InstallContentKind::Modpacks,
+            slug: record.slug.clone(),
+            version_id: record.version_id.clone(),
+            overwrite,
+            api_base: self.catalog_base.clone(),
+        });
+        let server_dir = cfg.dir.clone();
+        self.spawn_job(
+            label,
+            Some(server_id.to_string()),
+            Some(cfg.dir.clone()),
+            kind,
+            Box::new(move |progress| {
+                if let (Some(node), Some(request)) = (remote_node, remote_request) {
+                    progress(0.0, &format!("Downloading on the node: {}", request.slug));
+                    let result = node.install_modrinth(request)?;
+                    progress(1.0, &format!("Installed {}", result.file_name));
+                    return Ok(());
+                }
+                let temp_root = std::env::temp_dir().join(format!(
+                    "crafthost-modpack-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos()
+                ));
+                fs::create_dir_all(&temp_root)
+                    .map_err(|error| format!("Could not prepare the download: {error}"))?;
+                let archive = temp_root.join(&name);
+                let result = (|| {
+                    progress(0.0, &format!("Downloading {name}"));
+                    minecraft::download_to_limited_cancellable(
+                        &url,
+                        &archive,
+                        Some(content_install::MAX_INSTALL_BYTES),
+                        &worker_cancel,
+                        &mut |fraction, note| progress(fraction * 0.15, note),
+                    )
+                    .map_err(|error| format!("Download failed for {name}: {error:#}"))?;
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        return Err("Install cancelled.".to_string());
+                    }
+                    let mut download = |file_url: &str, target: &Path| {
+                        if !crate::mrpack::is_allowed_download_url(file_url) {
+                            return Err(
+                                "the modpack returned a download address that is not secure"
+                                    .to_string(),
+                            );
+                        }
+                        minecraft::download_to_limited_cancellable(
+                            file_url,
+                            target,
+                            Some(content_install::MAX_INSTALL_BYTES),
+                            &worker_cancel,
+                            &mut |_, _| {},
+                        )
+                        .map_err(|error| format!("{error:#}"))
+                    };
+                    crate::mrpack::install_mrpack(
+                        &archive,
+                        &server_dir,
+                        overwrite,
+                        &worker_cancel,
+                        &mut |fraction, note| progress(0.15 + fraction * 0.85, note),
+                        &mut download,
+                    )?;
                     Ok(())
                 })();
                 let _ = fs::remove_dir_all(&temp_root);
@@ -11844,25 +11968,48 @@ impl App {
                             .parent()
                             .map(files::display_relative)
                             .unwrap_or_default();
-                        match content_install::record_install(&record_path, (*record).clone()) {
-                            Ok(()) => self.toast(
-                                format!(
-                                    "Installed {} from Modrinth into {folder}.",
-                                    record.title
+                        let saved =
+                            content_install::record_install(&record_path, (*record).clone());
+                        if record.kind == InstallContentKind::Modpacks {
+                            match saved {
+                                Ok(()) => self.toast(
+                                    format!(
+                                        "Installed the server part of {} from Modrinth. Client-only files were skipped.",
+                                        record.title
+                                    ),
+                                    false,
                                 ),
-                                false,
-                            ),
-                            Err(error) => self.toast(
-                                format!(
-                                    "Installed {} into {folder}, but its source record could not be saved: {error}",
-                                    record.title
+                                Err(error) => self.toast(
+                                    format!(
+                                        "Installed {}'s server part, but its source record could not be saved: {error}",
+                                        record.title
+                                    ),
+                                    true,
                                 ),
-                                true,
-                            ),
+                            }
+                        } else {
+                            match saved {
+                                Ok(()) => self.toast(
+                                    format!(
+                                        "Installed {} from Modrinth into {folder}.",
+                                        record.title
+                                    ),
+                                    false,
+                                ),
+                                Err(error) => self.toast(
+                                    format!(
+                                        "Installed {} into {folder}, but its source record could not be saved: {error}",
+                                        record.title
+                                    ),
+                                    true,
+                                ),
+                            }
                         }
                         if let Some(state) = self.server_ui.get_mut(&server_id) {
-                            state.files.relative =
-                                relative.parent().map(Path::to_path_buf).unwrap_or_default();
+                            if record.kind != InstallContentKind::Modpacks {
+                                state.files.relative =
+                                    relative.parent().map(Path::to_path_buf).unwrap_or_default();
+                            }
                             state.files.reload_requested = true;
                             state.catalog.browse.records_loaded = false;
                             state.catalog.browse.packs_loaded = false;

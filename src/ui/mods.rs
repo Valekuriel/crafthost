@@ -1040,8 +1040,10 @@ fn detail(
         .color(theme::muted()),
     );
     ui.add_space(5.0);
-    if !kind.server_installable() {
-        let part = content_source::server_part(kind, &detail.project, &detail.versions_data);
+    let part = content_source::server_part(kind, &detail.project, &detail.versions_data);
+    let modpack_server_install =
+        kind == ContentKind::Modpacks && part == content_source::ServerPart::HasServerPart;
+    if !kind.server_installable() && !modpack_server_install {
         let (title, body) = selection_notice(kind, part).unwrap_or((
             "Not installed on this server",
             "Crafthost does not install this content into a server folder.",
@@ -1066,6 +1068,32 @@ fn detail(
             });
         version_list(ui, &detail.versions_data);
         return;
+    }
+    if modpack_server_install {
+        egui::Frame::new()
+            .fill(theme::accent().gamma_multiply(0.10))
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                theme::accent().gamma_multiply(0.55),
+            ))
+            .corner_radius(egui::CornerRadius::ZERO)
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Modpack with a server part")
+                        .size(11.5)
+                        .strong()
+                        .color(theme::accent()),
+                );
+                ui.label(
+                    RichText::new(
+                        "Crafthost downloads the files the server needs and checks every hash. Client-only files are skipped and are not installed on this server; every player gets them from the modpack in their own client.",
+                    )
+                    .size(11.0)
+                    .color(theme::text()),
+                );
+            });
     }
     let loader = browse.loader.as_deref().unwrap_or("");
     let nearest =
@@ -1134,6 +1162,7 @@ fn detail(
         });
     }
     let install_kind = install_kind(kind);
+    let is_modpack = kind == ContentKind::Modpacks;
     let target_folder = install_kind.server_folder(root, world);
     let target = target_folder
         .as_ref()
@@ -1141,12 +1170,20 @@ fn detail(
         .map(|folder| folder.join(&choice.file.filename));
     let overwrite = target.as_ref().is_some_and(|path| path.exists());
     ui.label(
-        RichText::new(format!(
-            "File: {} - {} - installs into {}",
-            choice.file.filename,
-            human_bytes(choice.file.size),
-            install_kind.folder_label(world)
-        ))
+        RichText::new(if is_modpack {
+            format!(
+                "File: {} - {} - installs the server part into the server folder",
+                choice.file.filename,
+                human_bytes(choice.file.size)
+            )
+        } else {
+            format!(
+                "File: {} - {} - installs into {}",
+                choice.file.filename,
+                human_bytes(choice.file.size),
+                install_kind.folder_label(world)
+            )
+        })
         .size(10.0)
         .color(theme::muted()),
     );
@@ -1165,7 +1202,9 @@ fn detail(
         );
     }
     ui.horizontal(|ui| {
-        let label = if overwrite {
+        let label = if is_modpack {
+            "Install server part".to_string()
+        } else if overwrite {
             format!("Replace {}", choice.file.filename)
         } else {
             format!("Install {}", choice.file.filename)
@@ -1839,10 +1878,7 @@ fn selection_notice(
                 "This modpack only runs in the game client. Crafthost does not install it on this server. Every player must install it in their own client.",
             ));
         }
-        return Some((
-            "Modpack server install is not available",
-            "This modpack has a server part, but Crafthost does not install modpacks into a server folder yet. Download the server pack from Modrinth and install its files yourself.",
-        ));
+        return None;
     }
     None
 }
@@ -1972,14 +2008,14 @@ mod tests {
                 "{body}"
             );
         }
-        let (title, body) = selection_notice(
-            ContentKind::Modpacks,
-            content_source::ServerPart::HasServerPart,
-        )
-        .expect("server-part notice");
-        assert!(title.contains("server install"), "{title}");
-        assert!(!title.contains("Client-side"), "{title}");
-        assert!(body.contains("server part"), "{body}");
+        assert!(
+            selection_notice(
+                ContentKind::Modpacks,
+                content_source::ServerPart::HasServerPart
+            )
+            .is_none(),
+            "a modpack with a server part offers the install button instead of a notice"
+        );
         assert!(
             selection_notice(ContentKind::Mods, content_source::ServerPart::HasServerPart)
                 .is_none()

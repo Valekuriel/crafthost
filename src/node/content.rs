@@ -36,7 +36,7 @@ pub fn install_modrinth(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f32, &str),
 ) -> Result<ModrinthInstallResult, String> {
-    if !request.kind.can_install_to_server() {
+    if !request.kind.can_install_to_server() && request.kind != InstallContentKind::Modpacks {
         return Err(format!(
             "{} is client-side and has no server install folder.",
             request.kind.folder_label("")
@@ -101,6 +101,37 @@ pub fn install_modrinth(
             return Err("Install cancelled.".to_string());
         }
         progress(0.9, &format!("Installing {file_name}"));
+        if request.kind == InstallContentKind::Modpacks {
+            let mut download = |url: &str, target: &std::path::Path| {
+                if !crate::mrpack::is_allowed_download_url(url) {
+                    return Err(
+                        "the modpack returned a download address that is not secure".to_string()
+                    );
+                }
+                minecraft::download_to_limited_cancellable(
+                    url,
+                    target,
+                    Some(content_install::MAX_INSTALL_BYTES),
+                    cancel,
+                    &mut |_, _| {},
+                )
+                .map_err(|error| format!("{error:#}"))
+            };
+            crate::mrpack::install_mrpack(
+                &source,
+                &request.server_dir,
+                request.overwrite,
+                cancel,
+                &mut |fraction, note| progress(0.9 + fraction * 0.05, note),
+                &mut download,
+            )?;
+            return Ok(ModrinthInstallResult {
+                installed: format!("{slug} {}", version.version_number),
+                folder: "server folder".to_string(),
+                file_name: file_name.clone(),
+                version_number: version.version_number,
+            });
+        }
         let target = content_install::install_file(
             &source,
             &request.server_dir,

@@ -4337,7 +4337,8 @@ impl PanelService {
             ContentKind::Plugins => Ok(InstallContentKind::Plugins),
             ContentKind::DataPacks => Ok(InstallContentKind::DataPacks),
             ContentKind::ResourcePacks => Ok(InstallContentKind::ResourcePacks),
-            ContentKind::Modpacks | ContentKind::Shaders => Err(PanelError::BadRequest(
+            ContentKind::Modpacks => Ok(InstallContentKind::Modpacks),
+            ContentKind::Shaders => Err(PanelError::BadRequest(
                 "That content is client-side and cannot be installed on a server.".to_string(),
             )),
         }
@@ -4577,6 +4578,51 @@ impl PanelService {
             return Err(PanelError::Unavailable(format!(
                 "Could not download {file_name} from Modrinth: {error:#}"
             )));
+        }
+        if install_kind == InstallContentKind::Modpacks {
+            let mut download = |url: &str, target: &Path| {
+                if !crate::mrpack::is_allowed_download_url(url) {
+                    return Err(
+                        "the modpack returned a download address that is not secure".to_string()
+                    );
+                }
+                minecraft::download_to_limited_cancellable(
+                    url,
+                    target,
+                    Some(content_install::MAX_INSTALL_BYTES),
+                    &cancel,
+                    &mut |_, _| {},
+                )
+                .map_err(|error| format!("{error:#}"))
+            };
+            let result = crate::mrpack::install_mrpack(
+                &temp,
+                &server.dir,
+                overwrite,
+                &cancel,
+                &mut |_fraction, _note| {},
+                &mut download,
+            );
+            let _ = fs::remove_file(&temp);
+            result.map_err(PanelError::BadRequest)?;
+            self.store
+                .update(&mut |data| {
+                    data.audit.push(AuditEntry::new(
+                        user.username.clone(),
+                        user.id.clone(),
+                        audit::action::CONTENT_INSTALL,
+                        server.name.clone(),
+                        format!("Installed server part of {slug} {}", version.version_number),
+                    ));
+                    Ok(())
+                })
+                .map_err(PanelError::Internal)?;
+            return Ok(ModrinthInstallView {
+                installed: format!("server part of {slug} {}", version.version_number),
+                folder: "server folder".to_string(),
+                file_name,
+                version_number: version.version_number,
+            });
         }
         let installed = content_install::install_file(
             &temp,

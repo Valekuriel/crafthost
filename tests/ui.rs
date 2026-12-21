@@ -6185,11 +6185,20 @@ fn browse_http() -> BrowseHttpServer {
                             .and_then(|value| value.parse::<usize>().ok())
                             .unwrap_or(0);
                         let client_only = path.contains("client-pack");
+                        let server_pack = path.contains("server-pack");
                         let mut hits = Vec::new();
-                        let total = if client_only { 1 } else { 25 };
+                        let total = if client_only || server_pack { 1 } else { 25 };
                         for index in offset..(offset + 20).min(total) {
-                            let (slug, title, versions, project_type, server_side) = if client_only
+                            let (slug, title, versions, project_type, server_side) = if server_pack
                             {
+                                (
+                                    "server-pack".to_string(),
+                                    "Server Pack".to_string(),
+                                    "26.4",
+                                    "modpack",
+                                    "required",
+                                )
+                            } else if client_only {
                                 (
                                     "client-pack".to_string(),
                                     "Client Pack".to_string(),
@@ -6249,6 +6258,12 @@ fn browse_http() -> BrowseHttpServer {
                             "application/json",
                             br#"[{"name":"Adventure","project_type":"plugin","header":"categories"}]"#,
                         );
+                    } else if path.starts_with("/project/server-pack/version") {
+                        let size = include_bytes!("fixtures/server-pack.mrpack").len();
+                        let body = format!(
+                            r#"[{{"id":"v1","name":"Release","version_number":"1.0","version_type":"release","game_versions":["26.4"],"loaders":["fabric"],"date_published":"2026-12-01T00:00:00Z","environment":"server","files":[{{"url":"http://127.0.0.1:{port}/download/server-pack.mrpack","filename":"server-pack.mrpack","primary":true,"size":{size}}}],"dependencies":[]}}]"#
+                        );
+                        browse_response(&mut stream, "application/json", body.as_bytes());
                     } else if path.starts_with("/project/") && path.ends_with("/version") {
                         let body = format!(
                             r#"[{{"id":"v1","name":"Release","version_number":"5.4.1","version_type":"release","game_versions":["26.3"],"loaders":["paper"],"date_published":"2026-12-01T00:00:00Z","environment":"server","files":[{{"url":"http://127.0.0.1:{port}/download/Multiverse-Core-5.4.1.jar","filename":"Multiverse-Core-5.4.1.jar","primary":true,"size":1024}}],"dependencies":[]}}]"#
@@ -6488,9 +6503,14 @@ fn client_only_modpack_and_shader_show_a_clear_notice_before_install() {
             .is_some_and(|detail| detail.loaded && detail.error.is_none())
     });
     render(&mut harness);
+    // A project that declares a server part shows the modpack section, not the
+    // client-side notice. This stub has no .mrpack build, so no install button.
+    assert!(harness
+        .query_by_label("Modpack with a server part")
+        .is_some());
     assert!(harness
         .query_by_label("Modpack server install is not available")
-        .is_some());
+        .is_none());
     assert!(harness
         .query_by_label("Install Multiverse-Core-5.4.1.jar")
         .is_none());
@@ -6568,6 +6588,45 @@ fn client_only_modpack_and_shader_show_a_clear_notice_before_install() {
         .is_some());
     assert!(harness
         .query_by_label("Install Multiverse-Core-5.4.1.jar")
+        .is_none());
+
+    harness.get_by_label("Back to results").click();
+    harness.run_steps(2);
+    harness.get_by_label("Modpacks").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "Search Modrinth", "server-pack");
+    wait_until(&mut harness, Duration::from_secs(8), |harness| {
+        harness
+            .state()
+            .server_ui
+            .get("mods-browse-client")
+            .is_some_and(|state| {
+                !state.catalog.browse.page.running()
+                    && state
+                        .catalog
+                        .browse
+                        .results
+                        .iter()
+                        .any(|hit| hit.slug == "server-pack")
+            })
+    });
+    render(&mut harness);
+    harness.get_by_label("Server Pack").click();
+    wait_until(&mut harness, Duration::from_secs(8), |harness| {
+        harness
+            .state()
+            .server_ui
+            .get("mods-browse-client")
+            .and_then(|state| state.catalog.browse.detail.as_ref())
+            .is_some_and(|detail| detail.loaded && detail.error.is_none())
+    });
+    render(&mut harness);
+    assert!(harness
+        .query_by_label("Modpack with a server part")
+        .is_some());
+    assert!(harness.query_by_label("Install server part").is_some());
+    assert!(harness
+        .query_by_label("Modpack server install is not available")
         .is_none());
 
     stop.store(true, Ordering::Relaxed);
