@@ -110,6 +110,7 @@ pub mod action {
     pub const SESSION_UNLOCK: &str = "session_unlock";
     pub const OWNER_BOOTSTRAP: &str = "owner_bootstrap";
     pub const NODE_ADD: &str = "node_add";
+    pub const NODE_ROTATE: &str = "node_rotate";
     pub const NODE_TEST: &str = "node_test";
     pub const NODE_DISABLE: &str = "node_disable";
     pub const NODE_REMOVE: &str = "node_remove";
@@ -162,6 +163,7 @@ pub fn action_label(action: &str) -> &str {
         action::SESSION_UNLOCK => "Session unlocked",
         action::OWNER_BOOTSTRAP => "First owner",
         action::NODE_ADD => "Node add",
+        action::NODE_ROTATE => "Node token",
         action::NODE_TEST => "Node test",
         action::NODE_DISABLE => "Node disable",
         action::NODE_REMOVE => "Node remove",

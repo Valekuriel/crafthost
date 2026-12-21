@@ -211,3 +211,16 @@ pub fn cpu_ticks_per_second() -> f64 {
         100.0
     }
 }
+
+extern "C" fn handle_shutdown_signal(_signal: libc::c_int) {
+    crate::platform::request_shutdown();
+}
+
+pub fn install_shutdown_handler() -> bool {
+    unsafe {
+        let handler = handle_shutdown_signal as *const () as libc::sighandler_t;
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+    true
+}

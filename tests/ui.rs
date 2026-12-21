@@ -24149,6 +24149,59 @@ fn nodes_dialog_adds_a_token_node_and_shows_the_token_once() {
     assert!(harness.query_by_label("Node token copied.").is_some());
 }
 
+#[test]
+fn nodes_dialog_shows_offline_fallback_and_rotates_the_token() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![]);
+    app.identity_persisted = false;
+    app.open_nodes();
+    let (record, old_token) = app
+        .add_token_node("Android phone", "192.168.1.20:38412")
+        .unwrap();
+    let now = crafthost::schedule::unix_now();
+    {
+        let stored = app.nodes.find_mut(&record.id).unwrap();
+        stored.apply_heartbeat(
+            now - 91,
+            2,
+            vec!["Survival".to_string(), "Creative".to_string()],
+            Some(12.5),
+            Some(512 * 1024 * 1024),
+            Some(8 * 1024 * 1024 * 1024),
+        );
+    }
+    app.refresh_node_stats();
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Offline").is_some());
+    assert!(harness
+        .query_by_label("Servers: 2 (Survival, Creative)")
+        .is_some());
+    assert!(harness.query_by_label("Rotate token").is_some());
+    let state = harness.state_mut();
+    let (rotated, new_token) = state.rotate_node_token(&record.id).unwrap();
+    assert_eq!(rotated.status, crafthost::node::NodeStatus::Offline);
+    assert_eq!(rotated.server_count, 0);
+    assert!(rotated.verify_token(&new_token));
+    assert!(!rotated.verify_token(&old_token));
+    assert_ne!(new_token, old_token);
+    assert!(state
+        .nodes
+        .nodes
+        .iter()
+        .all(|node| !node.token_hash.contains(&new_token)));
+    assert!(state
+        .nodes_ui
+        .notice
+        .as_deref()
+        .is_some_and(|notice| notice.contains("Token rotated for Android phone")));
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Servers: 0").is_some());
+    assert!(harness.query_by_label(&new_token).is_some());
+}
+
 struct PairingTransport {
     calls: Mutex<usize>,
     fingerprint: String,

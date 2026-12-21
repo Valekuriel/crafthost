@@ -18,7 +18,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
 use rustls::{Error as TlsError, ServerConfig, ServerConnection, StreamOwned};
 
-use crate::node::wire::{encode_http_request, parse_http_response, HttpResponse, MAX_HTTP_BODY};
+use crate::node::wire::{
+    encode_http_request_with_host, parse_http_response, HttpResponse, MAX_HTTP_BODY,
+};
 
 const TLS_IO_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -408,7 +410,7 @@ pub fn post_http(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> Result<HttpResponse, String> {
-    let raw = encode_http_request("POST", path, headers, body);
+    let raw = encode_http_request_with_host("POST", &endpoint.authority(), path, headers, body);
     let stream = TcpStream::connect(endpoint.authority())
         .map_err(|error| format!("could not connect to {}: {error}", endpoint.address()))?;
     let _ = stream.set_read_timeout(Some(TLS_IO_TIMEOUT));

@@ -317,24 +317,23 @@ mod linux_service_tests {
                 "{name} unit must limit writable paths"
             );
             assert!(
-                unit.contains("127.0.0.1"),
-                "{name} unit must keep the loopback default"
-            );
-            assert!(
                 !unit.contains("0.0.0.0") && !unit.contains("::"),
                 "{name} unit must not bind all interfaces"
             );
         }
+        assert!(panel.contains("127.0.0.1"));
         assert!(panel.contains("Environment=CRAFTHOST_PANEL_PORT=8443"));
         assert!(panel.contains(
             "ExecStart=/usr/local/bin/crafthost-panel --port ${CRAFTHOST_PANEL_PORT} --data-dir ${CRAFTHOST_DATA_DIR}"
         ));
         assert!(panel.contains("ReadWritePaths=/var/lib/crafthost"));
-        assert!(node.contains("Environment=CRAFTHOST_NODE_BIND=127.0.0.1"));
-        assert!(node.contains("Environment=CRAFTHOST_NODE_PORT=38412"));
+        assert!(node.contains("Environment=CRAFTHOST_PANEL_URL=https://panel.example.invalid"));
         assert!(node.contains(
-            "ExecStart=/usr/local/bin/crafthost node --bind ${CRAFTHOST_NODE_BIND} --port ${CRAFTHOST_NODE_PORT}"
+            "ExecStart=/usr/local/bin/crafthost node --panel ${CRAFTHOST_PANEL_URL} --token-file /var/lib/crafthost/node_token"
         ));
+        assert!(!node.contains("CRAFTHOST_NODE_BIND"));
+        assert!(!node.contains("CRAFTHOST_NODE_PORT"));
+        assert!(!node.contains("--bind"));
         assert!(node.contains("ReadWritePaths=/var/lib/crafthost -/srv/crafthost"));
     }
 }

@@ -1,8 +1,12 @@
-# Crafthost node service template.
+# Crafthost node agent service template.
 # Install to /etc/systemd/system/crafthost-node.service on a node host and
-# adjust paths if needed. The node listens on 127.0.0.1 by default. Change the
-# bind address, port or data folder only through the Environment lines below
-# or with a systemd drop-in override; never expose it without a firewall plan.
+# adjust paths if needed. The agent opens no local port; it connects out to the
+# panel over HTTPS and sends a heartbeat every 30 seconds. Set the real panel
+# HTTPS address in CRAFTHOST_PANEL_URL (or a drop-in override).
+#
+# Copy the node token from the panel into /var/lib/crafthost/node_token
+# (owner crafthost, mode 0600) or provide CRAFTHOST_NODE_TOKEN through an
+# EnvironmentFile with mode 0600. Never put the token in the unit file.
 #
 # The node service uses the crafthost binary with the "node" subcommand.
 # Keep this binary and crafthost-panel from the same Crafthost version.
@@ -21,9 +25,8 @@ StateDirectory=crafthost
 StateDirectoryMode=0700
 UMask=0077
 Environment=CRAFTHOST_DATA_DIR=/var/lib/crafthost
-Environment=CRAFTHOST_NODE_BIND=127.0.0.1
-Environment=CRAFTHOST_NODE_PORT=38412
-ExecStart=/usr/local/bin/crafthost node --bind ${CRAFTHOST_NODE_BIND} --port ${CRAFTHOST_NODE_PORT}
+Environment=CRAFTHOST_PANEL_URL=https://panel.example.invalid
+ExecStart=/usr/local/bin/crafthost node --panel ${CRAFTHOST_PANEL_URL} --token-file /var/lib/crafthost/node_token
 Restart=on-failure
 RestartSec=5
 

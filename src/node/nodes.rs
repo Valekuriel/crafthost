@@ -64,6 +64,9 @@ pub struct NodeRecord {
     pub cpu_percent: Option<f32>,
     pub memory_used_bytes: Option<u64>,
     pub memory_total_bytes: Option<u64>,
+    /// Unix time when the node token expires; zero means no expiry. Rotation
+    /// replaces the hash and makes the old token invalid at once.
+    pub token_expires_at: i64,
 }
 
 impl NodeRecord {
@@ -89,6 +92,29 @@ impl NodeRecord {
     /// Constant-time check of the raw node token against the stored hash.
     pub fn verify_token(&self, token: &str) -> bool {
         !token.is_empty() && hash_matches(&self.token_hash, token)
+    }
+
+    pub fn is_token_expired(&self, now: i64) -> bool {
+        self.token_expires_at > 0 && now >= self.token_expires_at
+    }
+
+    /// Replaces the token hash with a fresh token and returns the raw token
+    /// once. The old token stops working at once; the node stays offline until
+    /// it registers again with the new token. The last server report is
+    /// cleared because it belongs to the old connection.
+    pub fn rotate_token(&mut self) -> String {
+        let token = generate();
+        self.token_hash = hash_token(&token);
+        self.token_expires_at = 0;
+        if self.status != NodeStatus::Disabled {
+            self.status = NodeStatus::Offline;
+        }
+        self.server_count = 0;
+        self.servers.clear();
+        self.cpu_percent = None;
+        self.memory_used_bytes = None;
+        self.memory_total_bytes = None;
+        token
     }
 
     pub fn mark_disabled(&mut self) {
@@ -374,5 +400,39 @@ mod tests {
         record.apply_heartbeat(10_000, 3, Vec::new(), Some(1.0), Some(2), Some(4));
         assert_eq!(record.status, NodeStatus::Disabled);
         assert_eq!(record.last_seen, 1_000);
+    }
+
+    #[test]
+    fn token_rotation_replaces_the_old_token_and_clears_the_report() {
+        let (mut record, old_token) =
+            NodeRecord::new_token_node("node-phone", "Phone", "https://phone.test:38412");
+        record.apply_heartbeat(
+            1_000,
+            2,
+            vec!["Survival".to_string(), "Creative".to_string()],
+            Some(10.0),
+            Some(100),
+            Some(200),
+        );
+        let new_token = record.rotate_token();
+        assert_ne!(new_token, old_token);
+        assert!(!record.verify_token(&old_token));
+        assert!(record.verify_token(&new_token));
+        assert_eq!(record.status, NodeStatus::Offline);
+        assert_eq!(record.server_count, 0);
+        assert!(record.servers.is_empty());
+        assert_eq!(record.cpu_percent, None);
+        assert!(!serde_json::to_string(&record).unwrap().contains(&new_token));
+    }
+
+    #[test]
+    fn token_expiry_is_optional_and_checked_against_now() {
+        let (mut record, _) =
+            NodeRecord::new_token_node("node-phone", "Phone", "https://phone.test:38412");
+        assert!(!record.is_token_expired(9_999));
+        record.token_expires_at = 1_000;
+        assert!(!record.is_token_expired(999));
+        assert!(record.is_token_expired(1_000));
+        assert!(record.is_token_expired(1_001));
     }
 }

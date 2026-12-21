@@ -319,6 +319,15 @@
         : `${Math.round(stats.cpu_percent)}%`;
       row.append(el('td', '', lastSeen));
       row.lastElementChild.dataset.label = 'Last response';
+      const servers = String(node.server_count || 0);
+      row.append(el('td', '', servers));
+      row.lastElementChild.dataset.label = 'Servers';
+      row.lastElementChild.title = (node.servers || []).join(', ');
+      if (node.status === 'offline' || node.status === 'disabled') {
+        row.lastElementChild.title = node.last_seen
+          ? `Last reported servers before offline: ${(node.servers || []).join(', ') || 'none'}`
+          : 'No heartbeat received yet';
+      }
       row.append(el('td', '', node.agent_version || 'unknown'));
       row.lastElementChild.dataset.label = 'Agent';
       const memory = stats.memory_used_bytes === null || stats.memory_used_bytes === undefined

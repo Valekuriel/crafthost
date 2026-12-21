@@ -34,3 +34,15 @@ and the reason.
   90 seconds, and the existing panel port is reused. The desktop Nodes dialog
   lists name, status, servers and load, adds a node by address and port, and
   shows the generated token once with a Copy token button.
+- [x] Token node agent mode: `crafthost node` now runs an outbound heartbeat
+  agent with no listening port. It resolves the token from `--token`,
+  `CRAFTHOST_NODE_TOKEN` or the token file (never prints it), registers with the
+  panel, measures CPU/RAM through the existing Windows/Linux platform APIs, and
+  sends the server list and load every 30 seconds. Send errors retry with
+  exponential backoff; a clean stop posts `/api/nodes/offline` at once. Panel
+  token rotation replaces the hash and makes the old token invalid; expired,
+  rotated and disabled tokens get clear console messages and tests. The
+  desktop dialog reloads live records and has Rotate token, clear offline
+  labels and server/load fallback; the web panel shows the server count column.
+  Loopback HTTPS pins `panel_tls_cert.der`; remote panels require HTTPS. Setup
+  steps for a second computer are in `docs/node-agent.md`.

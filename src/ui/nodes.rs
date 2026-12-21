@@ -50,6 +50,7 @@ pub struct IssuedNodeToken {
 enum NodesAction {
     CreateToken,
     AddToken,
+    RotateToken(String),
     RefreshStats,
     AddPairing,
     Add,
@@ -232,6 +233,11 @@ impl App {
     /// remote node. Offline or disabled nodes are skipped; their cards show
     /// that capacity is unavailable.
     pub fn refresh_node_stats(&mut self) {
+        if self.identity_persisted {
+            if let Ok(registry) = crate::panel::load_nodes_from(&crate::model::data_dir()) {
+                self.nodes = registry;
+            }
+        }
         let mut stats = HashMap::new();
         let local_id = node::LOCAL_NODE_ID.to_string();
         if let Ok(node) = self.node_client_for_id(&local_id) {
@@ -411,6 +417,44 @@ impl App {
         Ok((record, token))
     }
 
+    /// Replaces the token of one remote node. The old token stops working at
+    /// once and the node must register again with the new one. The raw token
+    /// is shown once in the dialog; storage keeps only the new hash.
+    pub fn rotate_node_token(&mut self, id: &str) -> Result<(NodeRecord, String), String> {
+        self.require_node_manager()?;
+        if self.is_local_node(id) {
+            return Err("The local node has no token to rotate.".to_string());
+        }
+        let previous = self.nodes.clone();
+        let (record, token) = {
+            let record = self
+                .nodes
+                .find_mut(id)
+                .ok_or_else(|| "That node is no longer in the list.".to_string())?;
+            let token = record.rotate_token();
+            (record.clone(), token)
+        };
+        if let Err(error) = self.save_node_state() {
+            self.nodes = previous;
+            return Err(error);
+        }
+        self.nodes_ui.issued_node_token = Some(IssuedNodeToken {
+            node_id: record.id.clone(),
+            name: record.name.clone(),
+            token: token.clone(),
+        });
+        self.nodes_ui.notice = Some(format!(
+            "Token rotated for {}. Copy the new token now; the old token no longer works and the node must reconnect.",
+            record.name
+        ));
+        self.log_audit(
+            audit::action::NODE_ROTATE,
+            record.name.clone(),
+            format!("{} token rotated", record.id),
+        );
+        Ok((record, token))
+    }
+
     /// Pairs a remote node with a short one-time code (or a pairing link). The
     /// code resolves the node's HTTPS address, port and certificate
     /// fingerprint from the node's pairing offer, then runs the regular
@@ -574,6 +618,11 @@ impl App {
                 let name = self.nodes_ui.token_name.clone();
                 let address = self.nodes_ui.token_address.clone();
                 if let Err(error) = self.add_token_node(&name, &address) {
+                    self.nodes_ui.error = Some(error);
+                }
+            }
+            NodesAction::RotateToken(id) => {
+                if let Err(error) = self.rotate_node_token(&id) {
                     self.nodes_ui.error = Some(error);
                 }
             }
@@ -868,6 +917,7 @@ impl App {
                                 .inner_margin(10)
                                 .show(ui, |ui| {
                                     ui.set_width(theme::dialog_content_width(ui, 700.0));
+                                    let shown_status = record.effective_status(schedule::unix_now());
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
                                             ui.horizontal(|ui| {
@@ -877,7 +927,6 @@ impl App {
                                                         .strong()
                                                         .color(theme::text_strong()),
                                                 );
-                                                let shown_status = record.effective_status(schedule::unix_now());
                                                 theme::chip(
                                                     ui,
                                                     shown_status.label(),
@@ -930,27 +979,34 @@ impl App {
                                                     .size(10.5)
                                                     .color(theme::muted()),
                                             );
-                                            let shown_stats = if record.is_disabled() {
-                                                None
+                                            let load_line = if record.is_disabled() {
+                                                "Capacity unavailable (node disabled)".to_string()
+                                            } else if shown_status == NodeStatus::Offline {
+                                                if record.last_seen > 0 {
+                                                    format!(
+                                                        "Node is offline. Last heartbeat report: {}",
+                                                        last_seen_label(record.last_seen)
+                                                    )
+                                                } else {
+                                                    "Node is offline. No heartbeat received yet."
+                                                        .to_string()
+                                                }
+                                            } else if shown_status == NodeStatus::Unknown {
+                                                "Node has not connected yet. Copy the token and start `crafthost node` on that machine."
+                                                    .to_string()
                                             } else {
-                                                stats.get(&record.id).cloned().or_else(|| {
-                                                    (record.effective_status(schedule::unix_now())
-                                                        == NodeStatus::Online
-                                                        && (record.cpu_percent.is_some()
-                                                            || record.memory_used_bytes.is_some()
-                                                            || record.memory_total_bytes
-                                                                .is_some()))
+                                                let shown_stats = stats.get(&record.id).cloned().or_else(|| {
+                                                    (record.cpu_percent.is_some()
+                                                        || record.memory_used_bytes.is_some()
+                                                        || record.memory_total_bytes.is_some())
                                                         .then(|| record_stats(record))
-                                                })
+                                                });
+                                                stats_line(shown_stats.as_ref())
                                             };
                                             ui.label(
-                                                RichText::new(if record.is_disabled() {
-                                                    "Capacity unavailable (node disabled)".to_string()
-                                                } else {
-                                                    stats_line(shown_stats.as_ref())
-                                                })
-                                                .size(10.5)
-                                                .color(theme::muted()),
+                                                RichText::new(load_line)
+                                                    .size(10.5)
+                                                    .color(theme::muted()),
                                             );
                                         });
                                         ui.with_layout(
@@ -959,6 +1015,11 @@ impl App {
                                                 ui.add_enabled_ui(can_manage, |ui| {
                                                     if theme::ghost_button(ui, "Remove").clicked() {
                                                         action = Some(NodesAction::Remove(
+                                                            record.id.clone(),
+                                                        ));
+                                                    }
+                                                    if theme::ghost_button(ui, "Rotate token").clicked() {
+                                                        action = Some(NodesAction::RotateToken(
                                                             record.id.clone(),
                                                         ));
                                                     }

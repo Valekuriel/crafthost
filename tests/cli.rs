@@ -607,27 +607,35 @@ fn node_command_is_documented_and_rejects_bad_options_without_listening() {
     // Compare against whitespace-normalized help so line wrapping changes do
     // not break the test while the documented options stay the same.
     let help = normalized(&out);
-    assert!(help.contains("node [--port <port>] [--bind <ip>]"), "{out}");
+    assert!(
+        help.contains(
+            "node [--panel <url>] [--token <token>] [--token-file <path>] [--name <name>]"
+        ),
+        "{out}"
+    );
+    assert!(
+        help.contains("node serve [--port <port>] [--bind <ip>]"),
+        "{out}"
+    );
     assert!(
         help.contains("node pair [--address <url>] [--port <port>]"),
         "{out}"
     );
-    assert!(
-        help.contains("127.0.0.1 and port 38412 by default"),
-        "{out}"
-    );
-    assert!(
-        help.contains("--port 0 picks a free loopback port"),
-        "{out}"
-    );
+    assert!(help.contains("https://127.0.0.1:8443"), "{out}");
+    assert!(help.contains("127.0.0.1:38412 by default"), "{out}");
+    assert!(help.contains("Opens no local port"), "{out}");
 
-    let (code, _, err) = run(&["node", "--port", "70000"], AppConfig::default());
+    let (code, _, err) = run(&["node", "serve", "--port", "70000"], AppConfig::default());
     assert_eq!(code, 2);
     assert!(err.contains("invalid node port: 70000"), "{err}");
 
-    let (code, _, err) = run(&["node", "--port"], AppConfig::default());
+    let (code, _, err) = run(&["node", "serve", "--port"], AppConfig::default());
     assert_eq!(code, 2);
     assert!(err.contains("--port needs a port number"), "{err}");
+
+    let (code, _, err) = run(&["node", "--port", "38412"], AppConfig::default());
+    assert_eq!(code, 2);
+    assert!(err.contains("unknown option for node: --port"), "{err}");
 
     let (code, _, err) = run(&["node", "--wat"], AppConfig::default());
     assert_eq!(code, 2);
@@ -642,7 +650,14 @@ fn a_busy_node_port_is_reported_with_an_actionable_hint() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let (code, _, err) = run_identity(
-        &["node", "--port", &port.to_string(), "--bind", "127.0.0.1"],
+        &[
+            "node",
+            "serve",
+            "--port",
+            &port.to_string(),
+            "--bind",
+            "127.0.0.1",
+        ],
         AppConfig::default(),
         &data.0,
         "",

@@ -5,6 +5,7 @@
 //! the app does not carry platform `if` chains.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(windows)]
 #[path = "sys_windows.rs"]
@@ -17,6 +18,23 @@ mod sys;
 #[cfg(not(any(windows, target_os = "linux")))]
 #[path = "sys_other.rs"]
 mod sys;
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Sets the cooperative shutdown flag from the platform signal handler. The
+/// flag is safe to set from a signal handler; the agent loop polls it.
+pub(crate) fn request_shutdown() {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+}
+
+/// Installs the Ctrl+C/SIGINT and SIGTERM handler once for the process.
+pub fn install_shutdown_handler() -> bool {
+    sys::install_shutdown_handler()
+}
 
 /// The app data folder in the platform's usual location. The caller adds the
 /// app name only through this module, so Linux uses `$XDG_DATA_HOME/crafthost`

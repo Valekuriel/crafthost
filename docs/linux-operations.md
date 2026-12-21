@@ -10,7 +10,8 @@ run automatically.
 - `crafthost-panel`: the separate web panel binary. It serves the panel on
   `127.0.0.1` only.
 - `crafthost`: the desktop/CLI binary. The node service runs it as
-  `crafthost node`; there is no separate node executable in this release.
+  `crafthost node`; there is no separate node executable in this release. The
+  agent opens no local port; see [node-agent.md](node-agent.md).
 - `packaging/systemd/crafthost-panel.service` and
   `packaging/systemd/crafthost-node.service`: unit templates in the repository.
 
@@ -46,13 +47,14 @@ different. Keep write access limited to the data folder and the Minecraft
 server folders. Both units use `ProtectSystem=strict`; a path outside
 `ReadWritePaths=` is read-only for the service.
 
-The templates default to loopback:
+The templates default to:
 
 - Panel: `CRAFTHOST_PANEL_PORT=8443`, binary binds `127.0.0.1:8443`.
-- Node: `CRAFTHOST_NODE_BIND=127.0.0.1`, `CRAFTHOST_NODE_PORT=38412`.
+- Node: `CRAFTHOST_PANEL_URL=https://panel.example.invalid`; the agent opens
+  no listening port and connects out to that HTTPS URL.
 
-Change the values only through the unit arguments/environment, for example
-with a drop-in file:
+Change the values only through the unit environment, for example with a
+drop-in file:
 
 ```sh
 sudo systemctl edit crafthost-node.service
@@ -60,13 +62,23 @@ sudo systemctl edit crafthost-node.service
 
 ```ini
 [Service]
-Environment=CRAFTHOST_NODE_BIND=127.0.0.1
-Environment=CRAFTHOST_NODE_PORT=38412
+Environment=CRAFTHOST_PANEL_URL=https://panel.example.org
 ```
 
 The panel binary always binds loopback; only its port and data folder are
-configurable. The node accepts `--bind <ip>` and `--port <port>`, which the
-template passes from `CRAFTHOST_NODE_BIND` and `CRAFTHOST_NODE_PORT`.
+configurable. The node agent needs no bind address or port. It reads the node
+token from `/var/lib/crafthost/node_token` (owner `crafthost`, mode `0600`) by
+default when the unit passes `--token-file`. Put the token there from the
+Nodes dialog before the first start:
+
+```sh
+sudo install -o crafthost -g crafthost -m 0600 /dev/null /var/lib/crafthost/node_token
+sudo editor /var/lib/crafthost/node_token
+```
+
+The old HTTPS listener remains available as `crafthost node serve --bind <ip>
+--port <port>` for the legacy pairing/TLS flow. It opens a port and is not
+used by the token agent template.
 
 Enable and start the services:
 
@@ -117,10 +129,20 @@ journalctl -u crafthost-panel.service -f
 journalctl -u crafthost-node.service -f
 ```
 
-To pair a remote node with the desktop app, run this on the node machine after
-the node service is running:
+### Token heartbeat node (recommended)
+
+Create the node in the desktop **Nodes** dialog with **Add node by token**, copy
+the token, and put it in `/var/lib/crafthost/node_token` as shown above. Start
+`crafthost-node.service`. The agent registers with the HTTPS panel URL, sends a
+heartbeat every 30 seconds and reports offline on a clean stop. It opens no
+local port. Full steps and console messages: [node-agent.md](node-agent.md).
+
+### Legacy pairing and listener
+
+The old pairing/TLS flow needs the legacy HTTPS listener on the node machine:
 
 ```sh
+crafthost node serve --bind 127.0.0.1 --port 38412
 crafthost node pair --address https://node.example.invalid:38412
 ```
 
@@ -128,7 +150,8 @@ crafthost node pair --address https://node.example.invalid:38412
 certificate fingerprint. It opens no socket. Enter the code under
 **Nodes > Pairing code** in the desktop app. The pairing code is valid for 10
 minutes and works once. Replace `node.example.invalid` with the address the
-desktop uses to reach the node; the default port is `38412`.
+desktop uses to reach the node; the default port is `38412`. `node serve` opens
+a port and may trigger a firewall prompt; the token agent does not need it.
 
 The shared panel data folder is `/var/lib/crafthost` in the template. It
 contains `config.json` (accounts, servers, shares, nodes, sessions, keys and

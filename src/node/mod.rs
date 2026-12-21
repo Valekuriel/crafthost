@@ -6,6 +6,7 @@
 //! later without touching the panel.
 
 pub mod agent;
+pub mod agent_loop;
 pub mod cleanup;
 pub mod client;
 pub mod content;
@@ -28,6 +29,11 @@ pub mod wire;
 mod tests;
 
 pub use agent::NodeAgentServer;
+pub use agent_loop::{
+    loopback_panel_fingerprint, resolve_token, run_agent, AgentBackend, AgentConfig,
+    AgentTransport, HttpAgentTransport, ResolvedToken, SystemBackend, DEFAULT_PANEL_URL,
+    ENV_NODE_TOKEN,
+};
 pub use client::LoopbackClient;
 pub use enroll::{
     accept_node_offer, accept_panel_enrollment, enroll_node_to_panel, enroll_panel_to_node,
@@ -38,8 +44,9 @@ pub use enroll::{
     JOIN_TOKENS_FILE, NODE_ACCESS_FILE,
 };
 pub use heartbeat::{
-    NodeHeartbeatRequest, NodeHeartbeatResponse, NodeRegisterRequest, NodeRegisterResponse,
-    NODE_HEARTBEAT_PATH, NODE_REGISTER_PATH,
+    HeartbeatError, NodeHeartbeatRequest, NodeHeartbeatResponse, NodeOfflineRequest,
+    NodeOfflineResponse, NodeRegisterRequest, NodeRegisterResponse, NODE_HEARTBEAT_PATH,
+    NODE_OFFLINE_PATH, NODE_REGISTER_PATH,
 };
 pub use identity::{load_or_create as ensure_identity, NodeIdentity};
 pub use local::LocalNode;

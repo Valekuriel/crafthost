@@ -28,7 +28,7 @@ use crate::users::{self, Role, ServerAccess, UserAccount, UserStore};
 
 /// Current version of the panel document. An unversioned `config.json` is
 /// schema version 0 and is migrated by [`load_from`].
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 pub const PANEL_FILE: &str = "config.json";
 pub const PANEL_TEMP_FILE: &str = "config.json.tmp";
 
@@ -336,6 +336,14 @@ fn load_text(dir: &Path, path: &Path, text: &str) -> Result<PanelData, String> {
                 node.normalize_heartbeat();
             }
             data.schema_version = 2;
+        }
+        // Version 2 -> 3: node records gained an optional token expiry time
+        // (`token_expires_at`, 0 means no expiry).
+        if data.schema_version < 3 {
+            for node in &mut data.nodes {
+                node.normalize_heartbeat();
+            }
+            data.schema_version = 3;
         }
         // Future document upgrades belong here, keyed by schema_version.
         data.schema_version = SCHEMA_VERSION;
@@ -1051,7 +1059,7 @@ mod tests {
         fs::write(&path, serde_json::to_string_pretty(&v1).unwrap()).unwrap();
         let loaded = load_from(&dir).expect("version 1 store loads");
         assert_eq!(loaded.schema_version, SCHEMA_VERSION);
-        assert_eq!(loaded.schema_version, 2);
+        assert_eq!(loaded.schema_version, 3);
         let node = &loaded.nodes[0];
         assert_eq!(node.name, "Phone");
         assert_eq!(node.server_count, 0);
@@ -1072,7 +1080,7 @@ mod tests {
         );
         save_to(&dir, &migrated).unwrap();
         let reloaded = load_from(&dir).unwrap();
-        assert_eq!(reloaded.schema_version, 2);
+        assert_eq!(reloaded.schema_version, 3);
         assert_eq!(reloaded.nodes[0], migrated.nodes[0]);
         assert_eq!(reloaded.nodes[0].server_count, 2);
         assert_eq!(reloaded.nodes[0].servers, vec!["Survival", "Creative"]);

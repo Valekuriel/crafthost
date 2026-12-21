@@ -39,3 +39,7 @@ pub fn process_usage(_pid: u32) -> Option<(u64, u64)> {
 pub fn cpu_ticks_per_second() -> f64 {
     10_000_000.0
 }
+
+pub fn install_shutdown_handler() -> bool {
+    false
+}

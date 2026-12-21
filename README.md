@@ -60,7 +60,8 @@ a double click still opens the window.
     crafthost backup <server>
     crafthost login [user]
     crafthost logout
-    crafthost node [--port <port>] [--bind <ip>]
+    crafthost node [--panel <url>] [--token <token>] [--token-file <path>] [--name <name>]
+    crafthost node serve [--port <port>] [--bind <ip>]
     crafthost node pair [--address <url>] [--port <port>]
     crafthost mode install
     crafthost mode portable [--path <dir>]
@@ -84,10 +85,15 @@ operation error and 2 for invalid arguments. Errors are one line and include a
 one-line hint.
 
 `login` and `logout` manage only the command-line session in the central panel
-store and never sign the desktop app in or out. `node` runs the headless HTTPS
-node agent on `127.0.0.1:38412` by default. `node pair` prints a short-lived
-pairing code without opening a socket and uses `https://127.0.0.1:38412` by
-default. On a shared machine, sign out with `crafthost logout`.
+store and never sign the desktop app in or out. `node` runs the outbound token
+heartbeat agent: it opens no local port, registers with the panel, sends load
+and the server list every 30 seconds and reports offline on Ctrl+C. Give the
+panel URL with `--panel` (default `https://127.0.0.1:8443`) and the token with
+`--token`, `CRAFTHOST_NODE_TOKEN` or a token file. See
+[docs/node-agent.md](docs/node-agent.md). `node serve` is the legacy HTTPS
+listener on `127.0.0.1:38412`; `node pair` prints a short-lived pairing code
+without opening a socket and uses `https://127.0.0.1:38412` by default. On a
+shared machine, sign out with `crafthost logout`.
 
 `crafthost tui` opens the arrow-key menu with the server list, start/stop, live
 logs, backups and the entry `Open desktop`. The desktop title bar has the

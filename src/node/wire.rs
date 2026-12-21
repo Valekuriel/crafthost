@@ -428,7 +428,20 @@ pub fn encode_http_request(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> Vec<u8> {
-    let mut out = format!("{method} {path} HTTP/1.1\r\nHost: crafthost\r\n");
+    encode_http_request_with_host(method, "crafthost", path, headers, body)
+}
+
+/// Same as [`encode_http_request`] with an explicit Host header. The panel
+/// checks the Host header, so the panel heartbeat transport sends its loopback
+/// authority here.
+pub fn encode_http_request_with_host(
+    method: &str,
+    host: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Vec<u8> {
+    let mut out = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
     for (name, value) in headers {
         let name = name.replace(['\r', '\n'], "");
         let value = value.replace(['\r', '\n'], "");

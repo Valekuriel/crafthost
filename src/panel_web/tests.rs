@@ -4106,6 +4106,141 @@ fn node_token_endpoints_register_report_and_time_out_without_a_session() {
         stored.effective_status(now + crate::node::NODE_HEARTBEAT_TIMEOUT_SECONDS)
             == crate::node::NodeStatus::Online
     );
+
+    // A clean stop reports offline at once without waiting for the timeout.
+    let offline = post_token("/api/nodes/offline", json!({ "token": token }));
+    let response = fx.web.handle_at(&offline, now);
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    assert_eq!(
+        fx.store.snapshot().nodes[0].status,
+        crate::node::NodeStatus::Offline
+    );
+    let listed = fx.web.handle_at(&get("/api/nodes", &session), now);
+    let remote = listed.json_value().unwrap()["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["id"] == "node-phone")
+        .cloned()
+        .unwrap();
+    assert_eq!(remote["status"], "offline");
+    assert_eq!(remote["server_count"], 2);
+}
+
+#[test]
+fn panel_token_rotation_invalidates_the_old_token_and_returns_the_new_one_once() {
+    let fx = fixture("node-rotate");
+    let now = crate::schedule::unix_now();
+    let (record, old_token) =
+        crate::node::NodeRecord::new_token_node("node-phone", "Phone", "https://phone.test:38412");
+    fx.store
+        .update(&mut |data| {
+            data.nodes.push(record.clone());
+            Ok(())
+        })
+        .unwrap();
+    let post_token = |path: &str, body: Value| {
+        HttpRequest::new("POST", path)
+            .with_remote_ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .with_json(&body)
+    };
+    let register = post_token(
+        "/api/nodes/register",
+        json!({ "token": old_token, "name": "Phone", "agent_version": "0.4.3" }),
+    );
+    assert_eq!(fx.web.handle_at(&register, now).status, 200);
+    let owner = login_at(&fx.web, "owner", now);
+    let rotated = fx.web.handle_at(
+        &post(
+            "/api/nodes/rotate",
+            &owner,
+            json!({ "node_id": "node-phone" }),
+        ),
+        now,
+    );
+    assert_eq!(rotated.status, 200, "{}", rotated.body_text());
+    let body = rotated.json_value().unwrap();
+    let new_token = body["token"].as_str().unwrap().to_string();
+    assert_eq!(new_token.len(), 64);
+    assert_ne!(new_token, old_token);
+    assert_eq!(body["node_id"], "node-phone");
+    assert_eq!(body["name"], "Phone");
+    let stored = fx.store.snapshot().nodes[0].clone();
+    assert_eq!(stored.status, crate::node::NodeStatus::Offline);
+    assert_eq!(stored.server_count, 0);
+    assert!(stored.verify_token(&new_token));
+    assert!(!stored.verify_token(&old_token));
+    assert!(!serde_json::to_string(&stored).unwrap().contains(&new_token));
+    assert!(audit_actions(&fx.web)
+        .iter()
+        .any(|action| action == "node_rotate"));
+
+    let old = post_token(
+        "/api/nodes/register",
+        json!({ "token": old_token, "name": "Phone" }),
+    );
+    let old_response = fx.web.handle_at(&old, now);
+    assert_eq!(old_response.status, 401);
+    assert!(old_response.body_text().contains("not valid"));
+    let new = post_token(
+        "/api/nodes/heartbeat",
+        json!({ "token": new_token, "server_count": 1, "servers": ["Survival"] }),
+    );
+    assert_eq!(fx.web.handle_at(&new, now).status, 200);
+    assert_eq!(
+        fx.store.snapshot().nodes[0].status,
+        crate::node::NodeStatus::Online
+    );
+
+    let viewer = login_at(&fx.web, "viewer", now);
+    let denied = fx.web.handle_at(
+        &post(
+            "/api/nodes/rotate",
+            &viewer,
+            json!({ "node_id": "node-phone" }),
+        ),
+        now,
+    );
+    assert_eq!(denied.status, 403);
+    let anonymous = fx.web.handle_at(
+        &post_token("/api/nodes/rotate", json!({ "node_id": "node-phone" })),
+        now,
+    );
+    assert_eq!(anonymous.status, 401);
+}
+
+#[test]
+fn expired_node_token_is_rejected_with_a_clear_expiry_message() {
+    let fx = fixture("node-expired");
+    let now = crate::schedule::unix_now();
+    let (mut record, token) =
+        crate::node::NodeRecord::new_token_node("node-phone", "Phone", "https://phone.test:38412");
+    record.token_expires_at = now - 1;
+    fx.store
+        .update(&mut |data| {
+            data.nodes.push(record.clone());
+            Ok(())
+        })
+        .unwrap();
+    for path in [
+        "/api/nodes/register",
+        "/api/nodes/heartbeat",
+        "/api/nodes/offline",
+    ] {
+        let request = HttpRequest::new("POST", path)
+            .with_remote_ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .with_json(&json!({ "token": token }));
+        let response = fx.web.handle_at(&request, now);
+        assert_eq!(response.status, 401, "{path}: {}", response.body_text());
+        assert!(
+            response.body_text().contains("has expired"),
+            "{path}: {}",
+            response.body_text()
+        );
+    }
+    let expired = fx.store.snapshot().nodes[0].clone();
+    assert_eq!(expired.last_seen, 0);
+    assert_eq!(expired.status, crate::node::NodeStatus::Unknown);
 }
 
 #[test]
@@ -4120,7 +4255,11 @@ fn disabled_node_token_is_forbidden_for_register_and_heartbeat() {
             Ok(())
         })
         .unwrap();
-    for path in ["/api/nodes/register", "/api/nodes/heartbeat"] {
+    for path in [
+        "/api/nodes/register",
+        "/api/nodes/heartbeat",
+        "/api/nodes/offline",
+    ] {
         let request = HttpRequest::new("POST", path)
             .with_remote_ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
             .with_json(&json!({ "token": token }));

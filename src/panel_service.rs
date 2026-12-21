@@ -27,9 +27,9 @@ use crate::model::ServerConfig;
 use crate::node::{
     BackupCreateRequest, BackupPruneRequest, BackupRestoreRequest, ConsoleLine, FileUploadRequest,
     InstallJavaRequest, ModrinthInstallRequest, Node, NodeHealth, NodeHealthInfo,
-    NodeHeartbeatRequest, NodeHeartbeatResponse, NodeRegisterRequest, NodeRegisterResponse,
-    NodeReply, NodeRequest, NodeStats, NodeStatus, ProvisionRequest, StartRequest,
-    NODE_HEARTBEAT_SECONDS, NODE_HEARTBEAT_TIMEOUT_SECONDS,
+    NodeHeartbeatRequest, NodeHeartbeatResponse, NodeOfflineRequest, NodeOfflineResponse,
+    NodeRegisterRequest, NodeRegisterResponse, NodeReply, NodeRequest, NodeStats, NodeStatus,
+    ProvisionRequest, StartRequest, NODE_HEARTBEAT_SECONDS, NODE_HEARTBEAT_TIMEOUT_SECONDS,
 };
 use crate::panel::{self, PanelData};
 use crate::presets;
@@ -408,6 +408,16 @@ pub struct NodeView {
     pub server_count: u32,
     /// Server names from the last heartbeat.
     pub servers: Vec<String>,
+}
+
+/// Raw token returned once after a panel token rotation.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct RotatedNodeToken {
+    pub node_id: String,
+    pub name: String,
+    pub token: String,
+    pub heartbeat_seconds: u32,
+    pub timeout_seconds: i64,
 }
 
 /// Input for creating a server on a chosen node through the web panel.
@@ -2800,6 +2810,31 @@ impl PanelService {
             .map_err(PanelError::Internal)
     }
 
+    /// Finds the node for a token-only request. A wrong token is 401, an
+    /// expired or rotated token is 401 with an expiry message, and a disabled
+    /// node is 403.
+    fn token_node<'a>(
+        data: &'a PanelData,
+        token: &str,
+        now: i64,
+    ) -> Result<&'a crate::node::NodeRecord, PanelError> {
+        let record = data
+            .nodes
+            .iter()
+            .find(|record| record.verify_token(token))
+            .ok_or_else(|| PanelError::Unauthorized("The node token is not valid.".to_string()))?;
+        if record.is_token_expired(now) {
+            return Err(PanelError::Unauthorized(
+                "The node token has expired. Rotate the token in the panel and start the node again."
+                    .to_string(),
+            ));
+        }
+        if record.is_disabled() {
+            return Err(PanelError::Forbidden("This node is disabled.".to_string()));
+        }
+        Ok(record)
+    }
+
     /// Token-only node registration. The node sends its long-lived token; the
     /// panel finds the matching record by token hash and marks it online. No
     /// session or cookie is involved, so the node needs only the panel URL.
@@ -2809,14 +2844,7 @@ impl PanelService {
         now: i64,
     ) -> Result<NodeRegisterResponse, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
-        let record = data
-            .nodes
-            .iter()
-            .find(|record| record.verify_token(&request.token))
-            .ok_or_else(|| PanelError::Unauthorized("The node token is not valid.".to_string()))?;
-        if record.is_disabled() {
-            return Err(PanelError::Forbidden("This node is disabled.".to_string()));
-        }
+        let record = Self::token_node(&data, &request.token, now)?;
         let node_id = record.id.clone();
         let agent_version = request.agent_version.trim().to_string();
         let requested_name = request.name.trim().to_string();
@@ -2860,14 +2888,7 @@ impl PanelService {
         now: i64,
     ) -> Result<NodeHeartbeatResponse, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
-        let record = data
-            .nodes
-            .iter()
-            .find(|record| record.verify_token(&request.token))
-            .ok_or_else(|| PanelError::Unauthorized("The node token is not valid.".to_string()))?;
-        if record.is_disabled() {
-            return Err(PanelError::Forbidden("This node is disabled.".to_string()));
-        }
+        let record = Self::token_node(&data, &request.token, now)?;
         let node_id = record.id.clone();
         let servers: Vec<String> = request
             .servers
@@ -2900,6 +2921,81 @@ impl PanelService {
             ok: true,
             node_id,
             heartbeat_seconds: NODE_HEARTBEAT_SECONDS,
+        })
+    }
+
+    /// Token-only clean shutdown: the node reports offline at once so the
+    /// panel does not wait for the heartbeat timeout.
+    pub fn node_offline(
+        &self,
+        request: &NodeOfflineRequest,
+        now: i64,
+    ) -> Result<NodeOfflineResponse, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let record = Self::token_node(&data, &request.token, now)?;
+        let node_id = record.id.clone();
+        self.store
+            .update(&mut |data| {
+                if let Some(record) = data.nodes.iter_mut().find(|record| record.id == node_id) {
+                    if !record.is_disabled() {
+                        record.status = NodeStatus::Offline;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        Ok(NodeOfflineResponse { ok: true, node_id })
+    }
+
+    /// Rotates one node token. The old token stops working at once; the node
+    /// must register again with the new token. The raw token is returned once.
+    pub fn rotate_node_token(
+        &self,
+        user_id: &str,
+        node_id: &str,
+    ) -> Result<RotatedNodeToken, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can rotate a node token.".to_string(),
+            ));
+        }
+        let record = data
+            .nodes
+            .iter()
+            .find(|record| record.id == node_id)
+            .ok_or_else(|| {
+                PanelError::NotFound("That node is no longer in the list.".to_string())
+            })?;
+        let name = record.name.clone();
+        let mut issued: Option<String> = None;
+        self.store
+            .update(&mut |data| {
+                let record = data
+                    .nodes
+                    .iter_mut()
+                    .find(|record| record.id == node_id)
+                    .ok_or_else(|| "That node is no longer in the list.".to_string())?;
+                issued = Some(record.rotate_token());
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        let token = issued.ok_or_else(|| {
+            PanelError::Internal("The node token could not be rotated.".to_string())
+        })?;
+        self.record_audit(
+            &user,
+            audit::action::NODE_ROTATE,
+            &name,
+            "Node token rotated from the panel",
+        )?;
+        Ok(RotatedNodeToken {
+            node_id: node_id.to_string(),
+            name,
+            token,
+            heartbeat_seconds: NODE_HEARTBEAT_SECONDS,
+            timeout_seconds: NODE_HEARTBEAT_TIMEOUT_SECONDS,
         })
     }
 

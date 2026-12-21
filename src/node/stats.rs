@@ -6,16 +6,24 @@ use std::time::Duration;
 use crate::node::protocol::NodeStats;
 use crate::platform::resources;
 
-/// Samples CPU, memory and free disk for one node. CPU is measured over a
-/// short interval so the first sample is meaningful; missing platform metrics
-/// stay `None` instead of being guessed.
-pub fn collect(disk_path: &Path) -> NodeStats {
+/// Samples only CPU and RAM for the node heartbeat. The values come straight
+/// from the OS (Windows system APIs or `/proc` on Linux); no helper program,
+/// window or extra crate is opened.
+pub fn system_sample() -> (Option<f32>, Option<u64>, Option<u64>) {
     let (memory_used_bytes, memory_total_bytes) = match resources::system_ram() {
         Some((used, total)) => (Some(used), Some(total)),
         None => (None, None),
     };
+    (cpu_percent(), memory_used_bytes, memory_total_bytes)
+}
+
+/// Samples CPU, memory and free disk for one node. CPU is measured over a
+/// short interval so the first sample is meaningful; missing platform metrics
+/// stay `None` instead of being guessed.
+pub fn collect(disk_path: &Path) -> NodeStats {
+    let (cpu_percent, memory_used_bytes, memory_total_bytes) = system_sample();
     NodeStats {
-        cpu_percent: cpu_percent(),
+        cpu_percent,
         memory_used_bytes,
         memory_total_bytes,
         disk_free_bytes: resources::disk_free(disk_path),
@@ -51,6 +59,15 @@ mod tests {
         }
         if let Some(free) = stats.disk_free_bytes {
             assert!(free > 0);
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let (cpu, used, total) = system_sample();
+            assert!(cpu.is_some_and(|percent| (0.0..=100.0).contains(&percent)));
+            let used = used.expect("used RAM on this platform");
+            let total = total.expect("total RAM on this platform");
+            assert!(total > 0);
+            assert!(used <= total);
         }
     }
 }

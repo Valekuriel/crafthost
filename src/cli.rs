@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,12 +46,21 @@ Commands:
   logout                            Forget the command-line sign-in
   mode install                      Add the program folder to the Windows PATH
   mode portable [--path <dir>]      Remove the program folder from the PATH
-  node [--port <port>] [--bind <ip>]
-                                    Run the headless node agent with its
-                                    HTTPS enrollment endpoint (127.0.0.1 and
-                                    port 38412 by default; --bind accepts
-                                    another address and --port 0 picks a free
-                                    loopback port)
+  node [--panel <url>] [--token <token>] [--token-file <path>] [--name <name>]
+                                    Run the node agent: register with the panel
+                                    and send a heartbeat every 30 s with load
+                                    and the local server list. Opens no local
+                                    port and listens on nothing. The token comes
+                                    from --token, CRAFTHOST_NODE_TOKEN, or the
+                                    token file (default: node_token in the data
+                                    folder). --panel defaults to
+                                    https://127.0.0.1:8443 and must be https://
+                                    (loopback http:// is allowed for local tests)
+  node serve [--port <port>] [--bind <ip>]
+                                    Legacy HTTPS enrollment/RPC listener
+                                    (127.0.0.1:38412 by default). Only needed
+                                    for the old pairing/TLS flow; it opens a
+                                    port and may trigger a firewall prompt
   node pair [--address <url>] [--port <port>]
                                     Pair this device: create a 10-minute,
                                     one-time pairing code with address, port
@@ -101,15 +111,32 @@ pub enum Command {
     Start(String),
     Stop(String),
     Restart(String),
-    Logs { server: String, follow: bool },
+    Logs {
+        server: String,
+        follow: bool,
+    },
     Create(CreateOptions),
     Backup(String),
     Login(Option<String>),
     Logout,
     ModeInstall,
-    ModePortable { path: Option<PathBuf> },
-    Node { port: u16, bind: IpAddr },
-    NodePair { address: String, port: u16 },
+    ModePortable {
+        path: Option<PathBuf>,
+    },
+    Node {
+        panel: String,
+        token: Option<String>,
+        token_file: Option<PathBuf>,
+        name: Option<String>,
+    },
+    NodeServe {
+        port: u16,
+        bind: IpAddr,
+    },
+    NodePair {
+        address: String,
+        port: u16,
+    },
     Open,
     Completions(String),
     Tui,
@@ -537,9 +564,85 @@ fn parse_create(args: &[String]) -> Result<CreateOptions, Failure> {
 }
 
 fn parse_node(args: &[String]) -> Result<Command, Failure> {
-    if args.first().map(String::as_str) == Some("pair") {
-        return parse_node_pair(&args[1..]);
+    match args.first().map(String::as_str) {
+        Some("pair") => return parse_node_pair(&args[1..]),
+        Some("serve") => return parse_node_serve(&args[1..]),
+        _ => {}
     }
+    let mut panel = crate::node::DEFAULT_PANEL_URL.to_string();
+    let mut token: Option<String> = None;
+    let mut token_file: Option<PathBuf> = None;
+    let mut name: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        if !matches!(flag, "--panel" | "--token" | "--token-file" | "--name") {
+            return Err(usage(
+                format!("unknown option for node: {flag}"),
+                "Use: crafthost node [--panel <https://host:port>] [--token <token>] [--token-file <path>] [--name <name>]",
+            ));
+        }
+        let Some(value) = args.get(index + 1) else {
+            return Err(usage(
+                format!("{flag} needs a value."),
+                "Use: crafthost node [--panel <https://host:port>] [--token <token>] [--token-file <path>] [--name <name>]",
+            ));
+        };
+        if value.starts_with("--") {
+            return Err(usage(
+                format!("{flag} needs a value."),
+                "Use: crafthost node [--panel <https://host:port>] [--token <token>] [--token-file <path>] [--name <name>]",
+            ));
+        }
+        match flag {
+            "--panel" => {
+                panel = value.trim().to_string();
+                if panel.is_empty() {
+                    return Err(usage(
+                        "--panel needs a URL.",
+                        "Use: crafthost node --panel https://panel.example:8443",
+                    ));
+                }
+            }
+            "--token" => {
+                token = Some(value.trim().to_string());
+                if token.as_deref() == Some("") {
+                    return Err(usage(
+                        "--token needs a value.",
+                        "Use: crafthost node --token <64 hex characters>",
+                    ));
+                }
+            }
+            "--token-file" => {
+                if value.trim().is_empty() {
+                    return Err(usage(
+                        "--token-file needs a path.",
+                        "Use: crafthost node --token-file <path>",
+                    ));
+                }
+                token_file = Some(PathBuf::from(value));
+            }
+            "--name" => {
+                name = Some(value.trim().to_string());
+            }
+            other => {
+                return Err(usage(
+                    format!("unknown option for node: {other}"),
+                    "Use: crafthost node [--panel <https://host:port>] [--token <token>] [--token-file <path>] [--name <name>]",
+                ))
+            }
+        }
+        index += 2;
+    }
+    Ok(Command::Node {
+        panel,
+        token,
+        token_file,
+        name,
+    })
+}
+
+fn parse_node_serve(args: &[String]) -> Result<Command, Failure> {
     let mut port = crate::node::DEFAULT_NODE_PORT;
     let mut bind: IpAddr = IpAddr::from([127, 0, 0, 1]);
     let mut index = 0;
@@ -549,7 +652,7 @@ fn parse_node(args: &[String]) -> Result<Command, Failure> {
                 let Some(value) = args.get(index + 1) else {
                     return Err(usage(
                         "--port needs a port number.",
-                        "Use: crafthost node [--port <port>] [--bind <ip>]",
+                        "Use: crafthost node serve [--port <port>] [--bind <ip>]",
                     ));
                 };
                 port = value.parse::<u16>().map_err(|_| {
@@ -564,7 +667,7 @@ fn parse_node(args: &[String]) -> Result<Command, Failure> {
                 let Some(value) = args.get(index + 1) else {
                     return Err(usage(
                         "--bind needs an IP address.",
-                        "Use: crafthost node [--port <port>] [--bind <ip>]",
+                        "Use: crafthost node serve [--port <port>] [--bind <ip>]",
                     ));
                 };
                 bind = value.parse::<IpAddr>().map_err(|_| {
@@ -577,13 +680,13 @@ fn parse_node(args: &[String]) -> Result<Command, Failure> {
             }
             other => {
                 return Err(usage(
-                    format!("unknown option for node: {other}"),
-                    "Use: crafthost node [--port <port>] [--bind <ip>]",
+                    format!("unknown option for node serve: {other}"),
+                    "Use: crafthost node serve [--port <port>] [--bind <ip>]",
                 ))
             }
         }
     }
-    Ok(Command::Node { port, bind })
+    Ok(Command::NodeServe { port, bind })
 }
 
 fn parse_node_pair(args: &[String]) -> Result<Command, Failure> {
@@ -823,7 +926,20 @@ fn execute(
         }
         Command::ModeInstall => mode_install(out),
         Command::ModePortable { path } => mode_portable(path.as_deref(), out),
-        Command::Node { port, bind } => run_node(bind, port, identity_dir, out),
+        Command::Node {
+            panel,
+            token,
+            token_file,
+            name,
+        } => run_node_agent(
+            &panel,
+            token.as_deref(),
+            token_file.as_deref(),
+            name.as_deref(),
+            identity_dir,
+            out,
+        ),
+        Command::NodeServe { port, bind } => run_node_serve(bind, port, identity_dir, out),
         Command::NodePair { address, port } => run_node_pair(&address, port, identity_dir, out),
         Command::Open => open_desktop(out),
         Command::Completions(shell) => install_completions(&shell, out),
@@ -835,11 +951,55 @@ fn headless_app(config: AppConfig) -> App {
     App::with_config(&egui::Context::default(), config)
 }
 
-/// Runs the HTTPS node agent with the enrollment and RPC endpoints. It binds
-/// loopback only unless the operator passes an explicit `--bind` address. The
-/// token is loaded or generated on first start and never written to output or
-/// logs.
-fn run_node(
+/// Runs the outbound node agent: registers with the panel and sends heartbeats.
+/// It opens no port. The token comes from --token, CRAFTHOST_NODE_TOKEN or the
+/// token file and is never written to output or logs.
+fn run_node_agent(
+    panel: &str,
+    token: Option<&str>,
+    token_file: Option<&Path>,
+    name: Option<&str>,
+    identity_dir: Option<&Path>,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
+    let dir = identity_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::model::data_dir);
+    let env_token = std::env::var(crate::node::ENV_NODE_TOKEN).ok();
+    let resolved = crate::node::resolve_token(token, env_token.as_deref(), token_file, &dir)
+        .map_err(|error| {
+            Failure::hint(
+                error,
+                "Copy the node token from the Nodes dialog in Crafthost into a token file, set CRAFTHOST_NODE_TOKEN, or pass --token.",
+            )
+        })?;
+    let node_name = match name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => name.to_string(),
+        None => {
+            crate::node::ensure_identity(&dir)
+                .map_err(|error| {
+                    Failure::new(format!("could not load the node identity: {error}"))
+                })?
+                .name
+        }
+    };
+    let pin = crate::node::loopback_panel_fingerprint(panel, &dir)
+        .map_err(|error| Failure::hint(error, "Use the panel's https:// proxy address, or start the local panel once so it creates its certificate."))?;
+    let _ = writeln!(out, "Using node token from {}.", resolved.source);
+    let _ = out.flush();
+    let config = crate::node::AgentConfig::new(panel, &resolved.token, &node_name);
+    crate::platform::install_shutdown_handler();
+    let stop = Arc::new(AtomicBool::new(false));
+    let transport = crate::node::HttpAgentTransport::with_panel_fingerprint(pin);
+    let backend = crate::node::SystemBackend::new(&dir);
+    crate::node::run_agent(&config, &transport, &backend, &stop, out).map_err(Failure::new)
+}
+
+/// Runs the legacy HTTPS node listener with the enrollment and RPC endpoints.
+/// It binds loopback only unless the operator passes an explicit `--bind`
+/// address. The token is loaded or generated on first start and never written
+/// to output or logs.
+fn run_node_serve(
     bind: IpAddr,
     port: u16,
     identity_dir: Option<&Path>,
@@ -3350,29 +3510,69 @@ mod tests {
         assert_eq!(
             parse(&["node"]).unwrap(),
             Command::Node {
+                panel: crate::node::DEFAULT_PANEL_URL.to_string(),
+                token: None,
+                token_file: None,
+                name: None,
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "node",
+                "--panel",
+                "https://panel.example.test:8443",
+                "--token",
+                "abc",
+                "--name",
+                "Phone"
+            ])
+            .unwrap(),
+            Command::Node {
+                panel: "https://panel.example.test:8443".to_string(),
+                token: Some("abc".to_string()),
+                token_file: None,
+                name: Some("Phone".to_string()),
+            }
+        );
+        assert_eq!(
+            parse(&["node", "--token-file", "C:/node/token"]).unwrap(),
+            Command::Node {
+                panel: crate::node::DEFAULT_PANEL_URL.to_string(),
+                token: None,
+                token_file: Some(PathBuf::from("C:/node/token")),
+                name: None,
+            }
+        );
+        assert!(parse(&["node", "--panel"]).is_err());
+        assert!(parse(&["node", "--token"]).is_err());
+        assert!(parse(&["node", "--token", ""]).is_err());
+        assert!(parse(&["node", "--wat"]).is_err());
+        assert_eq!(
+            parse(&["node", "serve"]).unwrap(),
+            Command::NodeServe {
                 port: crate::node::DEFAULT_NODE_PORT,
                 bind: "127.0.0.1".parse().unwrap(),
             }
         );
         assert_eq!(
-            parse(&["node", "--port", "0"]).unwrap(),
-            Command::Node {
+            parse(&["node", "serve", "--port", "0"]).unwrap(),
+            Command::NodeServe {
                 port: 0,
                 bind: "127.0.0.1".parse().unwrap(),
             }
         );
         assert_eq!(
-            parse(&["node", "--bind", "::1", "--port", "0"]).unwrap(),
-            Command::Node {
+            parse(&["node", "serve", "--bind", "::1", "--port", "0"]).unwrap(),
+            Command::NodeServe {
                 port: 0,
                 bind: "::1".parse().unwrap(),
             }
         );
-        assert!(parse(&["node", "--port"]).is_err());
-        assert!(parse(&["node", "--port", "70000"]).is_err());
-        assert!(parse(&["node", "--bind"]).is_err());
-        assert!(parse(&["node", "--bind", "not-an-ip"]).is_err());
-        assert!(parse(&["node", "--wat"]).is_err());
+        assert!(parse(&["node", "serve", "--port"]).is_err());
+        assert!(parse(&["node", "serve", "--port", "70000"]).is_err());
+        assert!(parse(&["node", "serve", "--bind"]).is_err());
+        assert!(parse(&["node", "serve", "--bind", "not-an-ip"]).is_err());
+        assert!(parse(&["node", "serve", "--wat"]).is_err());
         assert_eq!(
             parse(&["node", "pair"]).unwrap(),
             Command::NodePair {
@@ -3405,6 +3605,72 @@ mod tests {
         assert!(parse(&["node", "pair", "--address"]).is_err());
         assert!(parse(&["node", "pair", "--address", "http://127.0.0.1:38412"]).is_err());
         assert!(parse(&["node", "pair", "--wat"]).is_err());
+    }
+
+    #[test]
+    fn node_command_reports_bad_panel_and_missing_token_without_printing_the_token() {
+        let dir = std::env::temp_dir().join(format!(
+            "crafthost-cli-node-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = "ab".repeat(32);
+        let args: Vec<OsString> = [
+            "node",
+            "--panel",
+            "http://192.168.1.5:8443",
+            "--token",
+            &token,
+            "--name",
+            "Phone",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_identity_input(
+            &args,
+            AppConfig::default(),
+            &dir,
+            &mut io::empty(),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        let text = String::from_utf8(err).unwrap();
+        assert!(text.contains("https://"), "{text}");
+        assert!(!text.contains(&token), "{text}");
+        assert!(!String::from_utf8(out).unwrap().contains(&token));
+
+        let missing = dir.join("missing-token");
+        let args: Vec<OsString> = [
+            OsString::from("node"),
+            OsString::from("--name"),
+            OsString::from("Phone"),
+            OsString::from("--token-file"),
+            missing.as_os_str().to_os_string(),
+        ]
+        .to_vec();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_identity_input(
+            &args,
+            AppConfig::default(),
+            &dir,
+            &mut io::empty(),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        let text = String::from_utf8(err).unwrap();
+        assert!(text.contains("No node token found"), "{text}");
+        assert!(text.contains("CRAFTHOST_NODE_TOKEN"), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(windows)]

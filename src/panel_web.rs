@@ -520,6 +520,14 @@ impl PanelWeb {
                 let response = self.service.node_heartbeat(&body, now)?;
                 return Ok(HttpResponse::json(200, &response));
             }
+            crate::node::NODE_OFFLINE_PATH => {
+                if method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let body: crate::node::NodeOfflineRequest = parse_json_body(request)?;
+                let response = self.service.node_offline(&body, now)?;
+                return Ok(HttpResponse::json(200, &response));
+            }
             "/api/login" => {
                 if method != "POST" {
                     return Ok(method_not_allowed("POST"));
@@ -843,6 +851,14 @@ impl PanelWeb {
             }
             let nodes = self.service.list_nodes(&user.id)?;
             return Ok(HttpResponse::json(200, &json!({ "nodes": nodes })));
+        }
+        if request.path == "/api/nodes/rotate" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: RotateNodeBody = parse_json_body(request)?;
+            let rotated = self.service.rotate_node_token(&user.id, &body.node_id)?;
+            return Ok(HttpResponse::json(200, &rotated));
         }
         if request.path == "/api/servers" {
             return match method {
@@ -1870,6 +1886,11 @@ struct ModrinthInstallBody {
 #[derive(Deserialize)]
 struct SwitchWorldBody {
     level_name: String,
+}
+
+#[derive(Deserialize)]
+struct RotateNodeBody {
+    node_id: String,
 }
 
 #[derive(Deserialize)]

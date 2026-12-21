@@ -245,3 +245,24 @@ fn process_tree(root: u32) -> Vec<u32> {
 pub fn cpu_ticks_per_second() -> f64 {
     10_000_000.0
 }
+
+unsafe extern "system" fn handle_console_control(control: u32) -> i32 {
+    use windows_sys::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+    };
+    match control {
+        CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT
+        | CTRL_SHUTDOWN_EVENT => {
+            crate::platform::request_shutdown();
+            1
+        }
+        _ => 0,
+    }
+}
+
+pub fn install_shutdown_handler() -> bool {
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(handle_console_control), 1)
+            != 0
+    }
+}
