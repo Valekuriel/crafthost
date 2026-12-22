@@ -68,3 +68,4 @@ Crafthost 0.4.5 by Valekuriel. This is a normal update, not a mandatory one.
 - CLI start, stop, restart and backup now stop at once with the node reason when a server's node is missing, disabled or offline, instead of waiting for a timeout.
 - Desktop Backups, Settings, scheduled commands and Server files now say Node offline when the server's node is unreachable, instead of showing View only or asking for owner access.
 - Desktop Mods & Plugins now tells you to use the web panel for a server on another node, instead of browsing the local folder path on this computer.
+- `crafthost logs` now reads the console of a server on another node from that node and follows new lines with --follow, instead of looking for a local logs/latest.log. A missing, disabled or offline node fails with the node reason.

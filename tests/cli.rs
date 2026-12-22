@@ -643,6 +643,23 @@ fn cli_server_actions_on_an_offline_node_fail_with_a_clear_hint() {
 }
 
 #[test]
+fn cli_logs_explain_an_offline_node_and_fetch_remote_console_lines() {
+    let servers = Scratch::new();
+    let mut config = AppConfig::default();
+    let mut remote = server("Remote", &servers.0.join("remote"), 25573);
+    remote.node_id = "missing-node".to_string();
+    config.servers.push(remote);
+    let (code, out, err) = run(&["logs", "Remote"], config);
+    let text = format!("{out}{err}");
+    assert_ne!(code, 0, "{text}");
+    assert!(
+        text.contains("not enrolled") && text.contains("Nodes tab"),
+        "{text}"
+    );
+    assert!(!text.contains("logs/latest.log"), "{text}");
+}
+
+#[test]
 fn node_command_is_documented_and_rejects_bad_options_without_listening() {
     let (code, out, err) = run(&["--help"], AppConfig::default());
     assert_eq!(code, 0, "{err}");

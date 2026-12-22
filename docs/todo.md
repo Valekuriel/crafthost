@@ -17,6 +17,11 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] `crafthost logs` reads remote console lines from the server's node and
+  supports --follow on them; an offline node fails with the node reason.
+  Covered by `cli::tests::print_logs_reads_remote_console_lines_from_the_node`
+  and `tests/cli.rs::cli_logs_explain_an_offline_node_and_fetch_remote_console_lines`.
+
 - [x] Desktop Mods & Plugins shows a notice pointing to the web panel for
   servers on another node, instead of using the local folder path. Covered by
   `tests/ui.rs::remote_server_mods_tab_points_to_the_web_panel`.

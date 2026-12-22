@@ -1706,6 +1706,39 @@ fn print_logs(app: &mut App, id: &str, follow: bool, out: &mut dyn Write) -> Res
         .find(id)
         .cloned()
         .ok_or_else(|| Failure::new("that server is no longer configured."))?;
+    if app.server_is_remote(id) {
+        if let Some(failure) = offline_node_failure(app, id, &cfg.name) {
+            return Err(failure);
+        }
+        app.refresh_remote_server(id);
+        let lines = app.runtime(id).cache.logs.clone();
+        if lines.is_empty() {
+            return Err(Failure::hint(
+                format!("{} has no console output yet.", cfg.name),
+                format!("Start it once with: crafthost start \"{}\"", cfg.name),
+            ));
+        }
+        let mut last_seq = 0u64;
+        for line in &lines {
+            last_seq = last_seq.max(line.seq);
+            let _ = writeln!(out, "{}", line.text);
+        }
+        let _ = out.flush();
+        if !follow {
+            return Ok(());
+        }
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            app.refresh_remote_server(id);
+            for line in app.runtime(id).cache.logs.clone() {
+                if line.seq > last_seq {
+                    last_seq = line.seq;
+                    let _ = writeln!(out, "{}", line.text);
+                }
+            }
+            let _ = out.flush();
+        }
+    }
     let path = cfg.dir.join("logs").join("latest.log");
     let active = app.live_status_of(id).is_active();
     let lines = match read_log_tail(&path, 200, active) {
@@ -3527,6 +3560,86 @@ mod tests {
             "a CLI start attempt must be audited"
         );
         let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn print_logs_reads_remote_console_lines_from_the_node() {
+        use crate::node::{NodeRecord, NodeStatus, NodeTarget, NodeTransport};
+        use crate::runtime::Status;
+        use std::sync::Arc;
+
+        struct ConsoleTransport;
+        impl NodeTransport for ConsoleTransport {
+            fn enroll(
+                &self,
+                _target: &NodeTarget,
+                _request: &crate::node::EnrollmentRequest,
+            ) -> Result<crate::node::EnrollmentResponse, String> {
+                Err("not used".to_string())
+            }
+            fn call(
+                &self,
+                _target: &NodeTarget,
+                _node_token_hash: &str,
+                _panel_token: &str,
+                request: &crate::node::WireRequest,
+            ) -> Result<crate::node::WireResponse, String> {
+                use crate::node::{ConsoleLine, NodeReply, WireOperation, WireResponse};
+                let reply = match &request.operation {
+                    WireOperation::Status { .. } => NodeReply::Status(Status::Stopped),
+                    WireOperation::Console { .. } => NodeReply::Console {
+                        lines: vec![ConsoleLine {
+                            seq: 7,
+                            kind: crate::runtime::LogKind::Info,
+                            text: "Remote console line".to_string(),
+                        }],
+                        cursor: 7,
+                        reset: false,
+                    },
+                    WireOperation::Players { .. } => NodeReply::Players {
+                        players: Vec::new(),
+                        online_count: Some(0),
+                    },
+                    _ => return Ok(WireResponse::error("unsupported in test transport")),
+                };
+                Ok(WireResponse::ok(reply))
+            }
+        }
+
+        let temp = std::env::temp_dir().join(format!(
+            "crafthost-cli-remote-logs-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+        let mut server = ServerConfig::new("Remote", temp.clone());
+        server.node_id = "remote-node".to_string();
+        let id = server.id.clone();
+        let config = AppConfig {
+            servers: vec![server],
+            ..Default::default()
+        };
+        let mut app = headless_app(config);
+        app.identity_persisted = false;
+        app.node_transport = Arc::new(ConsoleTransport);
+        app.nodes.nodes.push(NodeRecord {
+            id: "remote-node".to_string(),
+            name: "Build box".to_string(),
+            address: "https://node.example.test:38412".to_string(),
+            certificate_fingerprint: "ab".repeat(32),
+            agent_version: crate::version::VERSION.to_string(),
+            protocol_version: crate::node::PROTOCOL_VERSION,
+            last_seen: 1_700_000_000,
+            status: NodeStatus::Online,
+            token_hash: crate::node::token::hash_token(&"11".repeat(32)),
+            ..Default::default()
+        });
+        let mut out = Vec::new();
+        print_logs(&mut app, &id, false, &mut out).expect("remote console lines");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Remote console line"), "{text}");
+        let _ = std::fs::remove_dir_all(temp);
     }
 
     #[test]
