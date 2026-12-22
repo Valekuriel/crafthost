@@ -70,3 +70,4 @@ Crafthost 0.4.5 by Valekuriel. This is a normal update, not a mandatory one.
 - Desktop Mods & Plugins now tells you to use the web panel for a server on another node, instead of browsing the local folder path on this computer.
 - `crafthost logs` now reads the console of a server on another node from that node and follows new lines with --follow, instead of looking for a local logs/latest.log. A missing, disabled or offline node fails with the node reason.
 - The terminal interface now refreshes remote servers once a second and shows their last node console lines on the Live log screen instead of looking for a local logs/latest.log.
+- TUI Backups and MOTD for a server on another node no longer read or write the local folder path; they point to the web panel or desktop app, and an offline node shows its reason.

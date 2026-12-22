@@ -946,6 +946,14 @@ fn open_motd(app: &App, view: &mut View, id: &str) {
         view.message = Some((error.message, true));
         return;
     }
+    if app.server_is_remote(id) {
+        let message = app.server_offline_reason(id).unwrap_or_else(|| {
+            "The TUI MOTD editor is for local servers. Edit the MOTD in the web panel or desktop app for a server on another node."
+                .to_string()
+        });
+        view.message = Some((message, true));
+        return;
+    }
     let Some(server) = app.cfg.find(id) else {
         view.message = Some(("This server is no longer configured.".to_string(), true));
         return;
@@ -1520,6 +1528,21 @@ fn draw_backups(
         server.name
     ));
     body.row(action == 0, &format!("{c_text}Create backup now{RESET}"));
+    if app.server_is_remote(id) {
+        if app.server_node_offline(id) {
+            body.text(format!(
+                "{c_red}Node offline - last contact {} (backups cannot be created or listed){RESET}",
+                app.server_last_contact_label(id)
+            ));
+        } else {
+            body.text(format!(
+                "{c_muted}Backups for a server on another node are listed in the web panel or desktop app.{RESET}"
+            ));
+        }
+        body.text("");
+        body.row(action == 1, &format!("{c_text}Back{RESET}"));
+        return body;
+    }
     if !data.is_loaded(screen) {
         body.text(format!("{c_muted}Loading backups...{RESET}"));
     } else if data.latest.backups.is_empty() {
@@ -1798,6 +1821,57 @@ mod tests {
             );
         }
         assert!(!app.live_status_of(&server_id).is_active());
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn remote_backups_and_motd_do_not_touch_the_local_folder() {
+        use crate::node::{NodeRecord, NodeStatus};
+
+        let temp = std::env::temp_dir().join(format!(
+            "crafthost-tui-remote-backups-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+        let mut server = crate::model::ServerConfig::new("Remote backups", temp.clone());
+        server.node_id = "remote-node".to_string();
+        let id = server.id.clone();
+        let config = AppConfig {
+            servers: vec![server],
+            ..Default::default()
+        };
+        let mut app = App::with_config(&egui::Context::default(), config);
+        app.nodes.nodes.push(NodeRecord {
+            id: "remote-node".to_string(),
+            name: "Build box".to_string(),
+            address: "https://node.example.test:38412".to_string(),
+            certificate_fingerprint: "ab".repeat(32),
+            agent_version: crate::version::VERSION.to_string(),
+            protocol_version: crate::node::PROTOCOL_VERSION,
+            last_seen: 1_700_000_000,
+            status: NodeStatus::Online,
+            token_hash: crate::node::token::hash_token(&"55".repeat(32)),
+            ..Default::default()
+        });
+        let data = DataLoader::new();
+        let backups = plain(&render(&app, &data, &Screen::Backups(id.clone()), 0)).to_string();
+        assert!(
+            backups.contains("listed in the web panel or desktop app"),
+            "{backups}"
+        );
+        assert!(!backups.contains("No backups yet"), "{backups}");
+
+        let mut view = view();
+        view.screen = Screen::Server(id.clone());
+        open_motd(&app, &mut view, &id);
+        let (message, error) = view.message.clone().expect("a MOTD notice");
+        assert!(error);
+        assert!(message.contains("web panel or desktop app"), "{message}");
+        assert!(view.motd.is_none(), "no local MOTD draft");
+        assert_eq!(view.screen, Screen::Server(id));
+        assert!(!temp.join("server.properties").exists());
         let _ = std::fs::remove_dir_all(temp);
     }
 

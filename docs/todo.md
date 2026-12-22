@@ -17,6 +17,11 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] TUI Backups and MOTD for a remote server no longer read or write the
+  local folder; they explain that the web panel or desktop app lists backups
+  and edits the MOTD on the node. Covered by
+  `tui::tests::remote_backups_and_motd_do_not_touch_the_local_folder`.
+
 - [x] TUI refreshes remote servers once a second and Live log shows the last
   node console lines for a remote server, with a Node offline note and last
   contact time. Covered by
