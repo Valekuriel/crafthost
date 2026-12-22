@@ -14,6 +14,15 @@ and the reason.
 
 ## Done
 
+- [x] Real server round trip through the web panel. The ignored
+  `src/panel_web/tests.rs::live_real_server_round_trip_through_the_web_panel`
+  test passes with a real loopback Minecraft 1.21.4 server: start, console
+  `list`, live offline whitelist add/remove, settings save with live
+  `whitelist on` and values kept after stop, backup while running, restart,
+  stop, corrupt `level.dat` plus restore, start, kill and closed port checks.
+  Player-list edits and whitelist toggles now reach the running server by
+  console command like the desktop app, and backups skip the locked
+  `session.lock` file so Windows can archive a running world.
 - [x] Web panel mods, settings and nodes reach desktop parity. Installed mods
   and plugins show name, version, source and an update hint checked against
   Modrinth with a clear offline fallback. Modrinth installs keep the shared

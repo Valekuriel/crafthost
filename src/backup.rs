@@ -203,7 +203,8 @@ fn add_tree(
     let full = base.join(rel);
     if full.is_file() {
         zip.start_file(rel.to_string_lossy().replace('\\', "/"), opts)?;
-        let mut f = File::open(&full)?;
+        let mut f =
+            File::open(&full).with_context(|| format!("could not open {}", rel.display()))?;
         // Stream the file instead of loading a whole region file into memory.
         std::io::copy(&mut f, zip)?;
         return Ok(());
@@ -216,6 +217,12 @@ fn add_tree(
         entries.sort();
         for entry in entries {
             if let Some(name) = entry.file_name() {
+                // Minecraft keeps a byte-range lock on session.lock while it
+                // runs. Windows rejects reads of that locked range, and the
+                // file is only a session marker that the server recreates.
+                if name == "session.lock" {
+                    continue;
+                }
                 add_tree(zip, base, &rel.join(name), opts)?;
             }
         }
@@ -996,6 +1003,24 @@ mod tests {
         assert_eq!(listed[0].reason, Reason::Manual);
         assert_eq!(listed[0].sha256, manifest.sha256);
         assert!(!listed[0].created.is_empty());
+    }
+
+    #[test]
+    fn backup_skips_session_lock_so_a_running_world_can_be_read() {
+        let dir = scratch("backup-session-lock");
+        sample_world(&dir);
+        fs::write(dir.join("world/session.lock"), b"locked").unwrap();
+        let created = create(&dir, &context("server-a"), "world", true, Reason::Manual).unwrap();
+        assert_eq!(
+            zip_entry_bytes(&created.path, "world/level.dat"),
+            b"original level"
+        );
+        let file = File::open(&created.path).unwrap();
+        let mut zip = zip::ZipArchive::new(file).unwrap();
+        assert!(
+            zip.by_name("world/session.lock").is_err(),
+            "session.lock must not be archived"
+        );
     }
 
     #[test]

@@ -221,6 +221,20 @@ impl Node for FakeNode {
                 }
                 Ok(NodeReply::Delivered(running))
             }
+            NodeRequest::CommandAndWait { command, .. } => {
+                let running = *self
+                    .status
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    == Status::Running;
+                if running {
+                    self.commands
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(command);
+                }
+                Ok(NodeReply::Confirmed(running.then_some(true)))
+            }
             NodeRequest::Players { .. } => {
                 let running = *self
                     .status
@@ -5117,6 +5131,175 @@ fn server_settings_save_validate_and_reload_after_requests() {
 }
 
 #[test]
+fn live_player_list_edits_and_whitelist_toggle_use_server_commands() {
+    let fx = fixture("web-live-player-lists-offline");
+    let mut props = crate::minecraft::Properties::load(&fx.server_dir);
+    props.set("online-mode", "false");
+    props.save(&fx.server_dir).unwrap();
+    let now = crate::schedule::unix_now();
+    let owner = login_at(&fx.web, "owner", now);
+    let started = fx
+        .web
+        .handle_at(&post("/api/servers/s1/start", &owner, json!({})), now + 1);
+    assert_eq!(started.status, 200, "{}", started.body_text());
+    assert_eq!(fx.node.status_value(), Status::Running);
+
+    // Offline-mode whitelist: the file gets the offline UUID, then the running
+    // server is told to reload its whitelist.
+    let added = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/players",
+            &owner,
+            json!({ "list": "whitelist", "action": "add", "name": "Alex" }),
+        ),
+        now + 2,
+    );
+    assert_eq!(added.status, 200, "{}", added.body_text());
+    assert_eq!(added.json_value().unwrap()["whitelist"][0]["name"], "Alex");
+    assert!(
+        fx.node
+            .commands()
+            .iter()
+            .any(|command| command == "whitelist reload"),
+        "{:?}",
+        fx.node.commands()
+    );
+    let removed = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/players",
+            &owner,
+            json!({ "list": "whitelist", "action": "remove", "name": "Alex" }),
+        ),
+        now + 3,
+    );
+    assert_eq!(removed.status, 200, "{}", removed.body_text());
+    assert!(removed.json_value().unwrap()["whitelist"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        fx.node
+            .commands()
+            .iter()
+            .filter(|command| *command == "whitelist reload")
+            .count(),
+        2
+    );
+
+    // Saving white-list in Settings must reach the running server too.
+    let saved = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/properties",
+            &owner,
+            json!({ "white_list": true }),
+        ),
+        now + 4,
+    );
+    assert_eq!(saved.status, 200, "{}", saved.body_text());
+    assert_eq!(saved.json_value().unwrap()["white_list"], true);
+    assert!(
+        fx.node
+            .commands()
+            .iter()
+            .any(|command| command == "whitelist on"),
+        "{:?}",
+        fx.node.commands()
+    );
+    let saved = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/properties",
+            &owner,
+            json!({ "white_list": false }),
+        ),
+        now + 5,
+    );
+    assert_eq!(saved.status, 200, "{}", saved.body_text());
+    assert!(
+        fx.node
+            .commands()
+            .iter()
+            .any(|command| command == "whitelist off"),
+        "{:?}",
+        fx.node.commands()
+    );
+
+    // Online-mode whitelist and moderation lists use the server's own commands
+    // so the running server accepts them and writes the right UUIDs.
+    let online = fixture("web-live-player-lists-online");
+    fs::write(
+        online.server_dir.join("whitelist.json"),
+        r#"[{"uuid":"00000000-0000-0000-0000-000000000000","name":"Alex"}]"#,
+    )
+    .unwrap();
+    let owner = login_at(&online.web, "owner", now);
+    let started = online
+        .web
+        .handle_at(&post("/api/servers/s1/start", &owner, json!({})), now + 6);
+    assert_eq!(started.status, 200, "{}", started.body_text());
+    let removed = online.web.handle_at(
+        &post(
+            "/api/servers/s1/players",
+            &owner,
+            json!({ "list": "whitelist", "action": "remove", "name": "Alex" }),
+        ),
+        now + 7,
+    );
+    assert_eq!(removed.status, 200, "{}", removed.body_text());
+    let added = online.web.handle_at(
+        &post(
+            "/api/servers/s1/players",
+            &owner,
+            json!({ "list": "ops", "action": "add", "name": "Steve", "level": 3 }),
+        ),
+        now + 8,
+    );
+    assert_eq!(added.status, 200, "{}", added.body_text());
+    let banned = online.web.handle_at(
+        &post(
+            "/api/servers/s1/players",
+            &owner,
+            json!({
+                "list": "banned-players",
+                "action": "add",
+                "name": "Alex",
+                "reason": "Griefing"
+            }),
+        ),
+        now + 9,
+    );
+    assert_eq!(banned.status, 200, "{}", banned.body_text());
+    let commands = online.node.commands();
+    for expected in ["whitelist remove Alex", "op Steve", "ban Alex Griefing"] {
+        assert!(
+            commands.iter().any(|command| command == expected),
+            "missing {expected}: {commands:?}"
+        );
+    }
+}
+
+#[test]
+fn backup_while_running_pauses_and_resumes_saves_like_desktop() {
+    let fx = fixture("backup-pause-saves");
+    let owner = login_at(&fx.web, "owner", 1_000);
+    let started = fx
+        .web
+        .handle_at(&post("/api/servers/s1/start", &owner, json!({})), 1_001);
+    assert_eq!(started.status, 200, "{}", started.body_text());
+    let created = fx
+        .web
+        .handle_at(&post("/api/servers/s1/backups", &owner, json!({})), 1_002);
+    assert_eq!(created.status, 200, "{}", created.body_text());
+    assert_eq!(
+        fx.node.commands(),
+        vec![
+            "save-off".to_string(),
+            "save-all flush".to_string(),
+            "save-on".to_string()
+        ]
+    );
+}
+
+#[test]
 fn node_list_rotate_and_remove_work_over_http() {
     let fx = fixture("web-nodes");
     let now = crate::schedule::unix_now();
@@ -5375,4 +5558,363 @@ fn static_bundle_contains_mod_settings_and_node_action_controls() {
     ] {
         assert!(PANEL_JS.contains(marker), "missing JS marker {marker}");
     }
+}
+
+#[test]
+#[ignore = "starts a real local Minecraft server over the HTTPS web panel"]
+fn live_real_server_round_trip_through_the_web_panel() {
+    let root = Scratch::new("live-real-panel");
+    let server_dir = root.path().join("server");
+    fs::create_dir_all(&server_dir).unwrap();
+    let _ = fs::remove_dir_all(server_dir.join("world"));
+
+    let versions = crate::minecraft::fetch_versions().expect("version manifest");
+    let entry = versions
+        .iter()
+        .find(|version| version.id == "1.21.4")
+        .or_else(|| versions.iter().find(|version| version.kind == "release"))
+        .cloned()
+        .expect("a Minecraft release version");
+    crate::minecraft::download_server(&server_dir, &entry, &mut |_, _| {}).expect("server jar");
+    crate::minecraft::accept_eula(&server_dir).unwrap();
+    let java = crate::minecraft::detect_java()
+        .into_iter()
+        .find(|java| java.major() == Some(21))
+        .map(|java| java.path)
+        .unwrap_or_else(|| {
+            crate::minecraft::install_java(21, &mut |_, _| {})
+                .expect("install Java 21")
+                .to_string_lossy()
+                .into_owned()
+        });
+    let port = {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let mut props = crate::minecraft::Properties::load(&server_dir);
+    props.set("server-ip", "127.0.0.1");
+    props.set("server-port", port.to_string());
+    props.set("level-name", "world");
+    props.set("level-type", "flat");
+    props.set("view-distance", "4");
+    props.set("simulation-distance", "4");
+    props.set("max-players", "5");
+    props.set("motd", "Live panel test");
+    props.set_bool("online-mode", false);
+    props.set_bool("white-list", false);
+    props.set_bool("enable-rcon", false);
+    props.set_bool("enable-query", false);
+    props.save(&server_dir).unwrap();
+
+    let mut data = test_data(&server_dir);
+    data.config.servers[0].software = "Vanilla".to_string();
+    data.config.servers[0].version = entry.id.clone();
+    data.config.servers[0].jar = "server.jar".to_string();
+    data.config.servers[0].memory_min_mb = 1024;
+    data.config.servers[0].memory_max_mb = 2048;
+    data.config.servers[0].java_path = java;
+    let store = Arc::new(MemoryPanelStore::new(data));
+    let local = Arc::new(crate::node::LocalNode::new(
+        &egui::Context::default(),
+        crate::node::NodeIdentity::local_default(),
+        root.path().join("state"),
+    ));
+    let web = Arc::new(PanelWeb::new(
+        store.clone(),
+        Arc::new(LocalNodes::new(local)),
+    ));
+    let tls_dir = root.path().join("tls");
+    fs::create_dir_all(&tls_dir).unwrap();
+    let identity =
+        crate::node::TlsIdentity::load_or_create(&tls_dir, "panel", "crafthost-panel").unwrap();
+    let tls_config = crate::node::server_config(&identity).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = super::PanelServer::start_on(listener, tls_config, web, addr).unwrap();
+    server
+        .wait_ready(std::time::Duration::from_secs(3))
+        .unwrap();
+    let endpoint =
+        crate::node::tls::validate_endpoint(&server.url(), &identity.fingerprint).unwrap();
+    let send = |method: &str, path: &str, body: &str, cookie: Option<&str>, csrf: Option<&str>| {
+        let mut headers = Vec::new();
+        if let Some(cookie) = cookie {
+            headers.push(("Cookie", cookie));
+        }
+        if let Some(csrf) = csrf {
+            headers.push(("X-CSRF-Token", csrf));
+        }
+        crate::node::tls::request_http(&endpoint, method, path, &headers, body.as_bytes()).unwrap()
+    };
+    let json_of = |response: &crate::node::wire::HttpResponse| -> Value {
+        serde_json::from_slice(&response.body).unwrap_or_else(|_| {
+            panic!(
+                "expected JSON, got {}: {}",
+                response.status,
+                String::from_utf8_lossy(&response.body)
+            )
+        })
+    };
+    let login = send(
+        "POST",
+        "/api/login",
+        &json!({ "username": "owner", "password": "secret-pass" }).to_string(),
+        None,
+        None,
+    );
+    assert_eq!(login.status, 200);
+    let csrf = json_of(&login)["csrf_token"].as_str().unwrap().to_string();
+    let cookie = login
+        .header("Set-Cookie")
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let console_text = |cookie: &str| -> String {
+        let response = send(
+            "GET",
+            "/api/servers/s1/console?after=0",
+            "",
+            Some(cookie),
+            None,
+        );
+        let value = json_of(&response);
+        value["lines"]
+            .as_array()
+            .map(|lines| {
+                lines
+                    .iter()
+                    .filter_map(|line| line["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    };
+    let wait_status = |cookie: &str, wanted: &str, seconds: u64| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+        loop {
+            let listed = send("GET", "/api/servers", "", Some(cookie), None);
+            let value = json_of(&listed);
+            let current = value["servers"][0]["status"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            if current == wanted {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("server never reached {wanted}: {value}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    };
+    let wait_console = |cookie: &str, needle: &str, seconds: u64| -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+        loop {
+            let text = console_text(cookie);
+            if text.to_lowercase().contains(&needle.to_lowercase()) {
+                return text;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("console never contained {needle:?}:\n{text}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    };
+    let post = |path: &str, body: Value, cookie: &str| {
+        send("POST", path, &body.to_string(), Some(cookie), Some(&csrf))
+    };
+    let port_open = || {
+        std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            std::time::Duration::from_millis(300),
+        )
+        .is_ok()
+    };
+
+    let started = post("/api/servers/s1/start", json!({}), &cookie);
+    assert_eq!(
+        started.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&started.body)
+    );
+    wait_status(&cookie, "running", 240);
+    assert!(port_open(), "server port should accept connections");
+
+    let command = post(
+        "/api/servers/s1/command",
+        json!({ "command": "list" }),
+        &cookie,
+    );
+    assert_eq!(command.status, 200);
+    wait_console(&cookie, "players online", 15);
+
+    // Offline-mode whitelist edit while the server is running: the panel writes
+    // the offline UUID and sends "whitelist reload", and the live server must
+    // actually list the new player.
+    let added = post(
+        "/api/servers/s1/players",
+        json!({ "list": "whitelist", "action": "add", "name": "Alex" }),
+        &cookie,
+    );
+    assert_eq!(
+        added.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&added.body)
+    );
+    assert_eq!(json_of(&added)["whitelist"][0]["name"], "Alex");
+    let listed = post(
+        "/api/servers/s1/command",
+        json!({ "command": "whitelist list" }),
+        &cookie,
+    );
+    assert_eq!(listed.status, 200);
+    wait_console(&cookie, "Alex", 15);
+    let removed = post(
+        "/api/servers/s1/players",
+        json!({ "list": "whitelist", "action": "remove", "name": "Alex" }),
+        &cookie,
+    );
+    assert_eq!(
+        removed.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&removed.body)
+    );
+    assert!(json_of(&removed)["whitelist"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // Settings save while running must write server.properties and turn the
+    // live whitelist on at the same time.
+    let saved = post(
+        "/api/servers/s1/properties",
+        json!({ "motd": "Live panel edited", "max_players": 10, "white_list": true }),
+        &cookie,
+    );
+    assert_eq!(
+        saved.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&saved.body)
+    );
+    let saved = json_of(&saved);
+    assert_eq!(saved["motd"], "Live panel edited");
+    assert_eq!(saved["max_players"], 10);
+    assert_eq!(saved["white_list"], true);
+    wait_console(&cookie, "turned on", 15);
+    let properties = send("GET", "/api/servers/s1/properties", "", Some(&cookie), None);
+    assert_eq!(properties.status, 200);
+    let properties = json_of(&properties);
+    assert_eq!(properties["motd"], "Live panel edited");
+    assert_eq!(properties["max_players"], 10);
+    assert_eq!(properties["white_list"], true);
+
+    let backup = post("/api/servers/s1/backups", json!({}), &cookie);
+    assert_eq!(
+        backup.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&backup.body)
+    );
+    let backup_name = json_of(&backup)["name"].as_str().unwrap().to_string();
+    let backups = send("GET", "/api/servers/s1/backups", "", Some(&cookie), None);
+    assert!(
+        json_of(&backups)["backups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == backup_name),
+        "created backup should be listed"
+    );
+
+    let done_before = console_text(&cookie).matches("Done (").count();
+    let restarted = post("/api/servers/s1/restart", json!({}), &cookie);
+    assert_eq!(
+        restarted.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&restarted.body)
+    );
+    wait_status(&cookie, "running", 240);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
+    loop {
+        if console_text(&cookie).matches("Done (").count() > done_before {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("restarted server did not log a new readiness line");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    let command = post(
+        "/api/servers/s1/command",
+        json!({ "command": "list" }),
+        &cookie,
+    );
+    assert_eq!(command.status, 200);
+    wait_console(&cookie, "players online", 15);
+
+    let stopped = post("/api/servers/s1/stop", json!({}), &cookie);
+    assert_eq!(
+        stopped.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&stopped.body)
+    );
+    wait_status(&cookie, "stopped", 120);
+    assert!(!port_open(), "server port should be closed after stop");
+    let properties = send("GET", "/api/servers/s1/properties", "", Some(&cookie), None);
+    assert_eq!(properties.status, 200);
+    let properties = json_of(&properties);
+    assert_eq!(
+        properties["motd"], "Live panel edited",
+        "a shutdown rewrite must not lose the saved settings"
+    );
+    assert_eq!(properties["max_players"], 10);
+    assert_eq!(properties["white_list"], true);
+
+    let level_dat = server_dir.join("world").join("level.dat");
+    fs::write(&level_dat, b"corrupted-level").unwrap();
+    let restored = post(
+        "/api/servers/s1/backups/restore",
+        json!({ "name": backup_name }),
+        &cookie,
+    );
+    assert_eq!(
+        restored.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&restored.body)
+    );
+    let restored_level = fs::read(&level_dat).unwrap();
+    assert!(
+        restored_level.starts_with(&[31, 139]),
+        "restoring the backup must bring a gzip-compressed level.dat back"
+    );
+    assert_ne!(restored_level, b"corrupted-level");
+
+    let started = post("/api/servers/s1/start", json!({}), &cookie);
+    assert_eq!(
+        started.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&started.body)
+    );
+    wait_status(&cookie, "running", 240);
+    let killed = post("/api/servers/s1/kill", json!({}), &cookie);
+    assert_eq!(
+        killed.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&killed.body)
+    );
+    wait_status(&cookie, "stopped", 60);
+    assert!(!port_open(), "server port should be closed after kill");
+    drop(server);
 }

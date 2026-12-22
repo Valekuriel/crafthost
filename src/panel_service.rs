@@ -2410,15 +2410,30 @@ impl PanelService {
             minecraft_version: server.version.clone(),
             loader: server.software.clone(),
         };
-        let created = node
-            .create_backup(BackupCreateRequest {
-                server_dir: server.dir.clone(),
-                context,
-                level: properties.level_name(),
-                world_only: false,
-                reason: Reason::Manual,
-            })
-            .map_err(PanelError::BadRequest)?;
+        // Match the desktop app: pause autosaving and flush the world before
+        // copying it while the server is running, then resume saves afterwards.
+        let running = node.status(&server.id) == Status::Running;
+        let mut resume_saves = false;
+        if running && node.send(&server.id, "save-off") {
+            if node.send(&server.id, "save-all flush") {
+                resume_saves = true;
+                // Give the server thread time to finish writing its region files.
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            } else {
+                let _ = node.send(&server.id, "save-on");
+            }
+        }
+        let result = node.create_backup(BackupCreateRequest {
+            server_dir: server.dir.clone(),
+            context,
+            level: properties.level_name(),
+            world_only: true,
+            reason: Reason::Manual,
+        });
+        if resume_saves {
+            let _ = node.send(&server.id, "save-on");
+        }
+        let created = result.map_err(PanelError::BadRequest)?;
         let name = created
             .path
             .file_name()
@@ -3844,6 +3859,41 @@ fn write_json_list(
     Ok(())
 }
 
+fn banned_command(verb: &str, target: &str, reason: &str) -> String {
+    if reason.is_empty() {
+        format!("{verb} {target}")
+    } else {
+        format!("{verb} {target} {reason}")
+    }
+}
+
+/// Waits briefly for the running server to rewrite its player-list JSON file
+/// after a console command. The command itself is already delivered; the wait
+/// only makes the response show the new list without a second browser reload.
+fn wait_for_player_list_entry(
+    node: &dyn Node,
+    server: &ServerConfig,
+    file: &str,
+    key: &dyn Fn(&Value) -> String,
+    target: &str,
+    present: bool,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let found = read_json_list(node, server, file)
+            .map(|(_, items)| {
+                items
+                    .iter()
+                    .any(|item| key(item).eq_ignore_ascii_case(target))
+            })
+            .unwrap_or(false);
+        if found == present || std::time::Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
 fn now_rfc3339() -> String {
     chrono::Utc::now()
         .format("%Y-%m-%d %H:%M:%S +00:00")
@@ -4332,6 +4382,20 @@ impl PanelService {
             }
             properties.set("simulation-distance", distance.to_string());
         }
+        // Match the desktop app: a running server keeps its whitelist state in
+        // memory and rewrites server.properties when it handles the command.
+        // Send the command first and wait for its reply, then write the saved
+        // file so the server's earlier rewrite cannot overwrite these edits.
+        if node.status(&server.id) == Status::Running {
+            let command = if properties.get_bool("white-list", false) {
+                "whitelist on"
+            } else {
+                "whitelist off"
+            };
+            if node.send_and_wait(&server.id, command).is_none() {
+                let _ = node.send(&server.id, command);
+            }
+        }
         node.write_properties(&server.dir, &properties)
             .map_err(PanelError::BadRequest)?;
         self.record_audit(
@@ -4700,6 +4764,36 @@ impl PanelService {
         } else {
             validate_player_name(name)?
         };
+        let running = node.status(&server.id) == Status::Running;
+        let online_mode =
+            Self::read_properties(node.as_ref(), &server).get_bool("online-mode", true);
+        // A running server keeps its player lists in memory. Match the desktop
+        // app: use the server's own commands while it is online, edit the
+        // JSON file while it is stopped, and only edit whitelist.json directly
+        // in offline mode before reloading the live whitelist.
+        let live_command = if running {
+            match (list, action) {
+                ("whitelist", "add") if online_mode => Some(format!("whitelist add {target}")),
+                ("whitelist", "remove") if online_mode => {
+                    Some(format!("whitelist remove {target}"))
+                }
+                ("whitelist", _) => Some("whitelist reload".to_string()),
+                ("ops", "add") => Some(format!("op {target}")),
+                ("ops", "remove") => Some(format!("deop {target}")),
+                ("banned-players", "add") => Some(banned_command("ban", &target, reason)),
+                ("banned-players", "remove") => Some(format!("pardon {target}")),
+                ("banned-ips", "add") => Some(banned_command("ban-ip", &target, reason)),
+                ("banned-ips", "remove") => Some(format!("pardon-ip {target}")),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let write_file = match (&live_command, list, online_mode) {
+            (Some(_), "whitelist", false) => true,
+            (Some(_), _, _) => false,
+            _ => true,
+        };
         if action == "add" {
             if items
                 .iter()
@@ -4754,7 +4848,26 @@ impl PanelService {
                 )));
             }
         }
-        write_json_list(node.as_ref(), &server, file, &items)?;
+        if write_file {
+            write_json_list(node.as_ref(), &server, file, &items)?;
+        }
+        if let Some(command) = &live_command {
+            if !node.send(&server.id, command) {
+                return Err(PanelError::Unavailable(format!(
+                    "The running server did not accept the {label} change. Check the server console."
+                )));
+            }
+            if !write_file {
+                wait_for_player_list_entry(
+                    node.as_ref(),
+                    &server,
+                    file,
+                    &key,
+                    &target,
+                    action == "add",
+                );
+            }
+        }
         self.record_audit(
             &user,
             audit::action::CONFIG_CHANGE,
