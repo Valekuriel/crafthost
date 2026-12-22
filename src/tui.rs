@@ -1249,10 +1249,15 @@ fn draw_main(app: &App, selected: usize, width: usize) -> Body {
     for (index, server) in servers.iter().enumerate() {
         let status = app.status_of(&server.id);
         let node_offline = app.server_node_offline(&server.id);
-        let label = if node_offline {
+        let base = if node_offline {
             "Node offline"
         } else {
             status.label()
+        };
+        let label = if app.can_control_server(&server.id) {
+            base.to_string()
+        } else {
+            format!("{base} · view only")
         };
         let color = if node_offline {
             c_red
@@ -1334,6 +1339,11 @@ fn draw_server(
         server.version
     ));
     body.text(format!("{c_muted}Folder{RESET} {}", server.dir.display()));
+    if !app.can_control_server(id) {
+        body.text(format!(
+            "{c_muted}Access{RESET} view only - actions are refused"
+        ));
+    }
     if node_offline {
         body.text(format!(
             "{c_red}This server's node is offline. Last contact {}.{RESET}",
@@ -1804,6 +1814,15 @@ mod tests {
         };
         app.session = Some("tui-viewer".to_string());
         app.java_auto_download = false;
+        let data = DataLoader::new();
+        let main = plain(&render(&app, &data, &Screen::Main, 0)).to_string();
+        assert!(main.contains("view only"), "{main}");
+        let server_screen =
+            plain(&render(&app, &data, &Screen::Server(server_id.clone()), 0)).to_string();
+        assert!(
+            server_screen.contains("Access") && server_screen.contains("view only"),
+            "{server_screen}"
+        );
         let mut view_state = View {
             screen: Screen::Server(server_id.clone()),
             selected: 0,

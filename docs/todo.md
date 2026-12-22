@@ -17,6 +17,10 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] TUI marks view-only shares in the main server list and on the server
+  screen. Covered by
+  `tui::tests::a_view_only_account_cannot_start_stop_or_back_up_from_the_tui`.
+
 - [x] `crafthost list` reads remote ports from the node and shows - for an
   offline node. Covered by
   `cli::tests::print_status_reads_the_remote_port_from_the_node`.
