@@ -652,6 +652,77 @@ fn wizard_flow_render_for_release_notes() {
     assert!(harness.query_by_label("Create server").is_some());
 }
 
+#[test]
+fn wizard_review_shows_preflight_fixes_and_applies_them_in_one_click() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.releases = vec!["1.21.4".to_string()];
+    app.java_auto_download = false;
+    app.open_server_assistant();
+    let folder = ui_root().join("servers/wizard-preflight-new");
+    let _ = fs::remove_dir_all(&folder);
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let recommended = crafthost::wizard::recommend_ram(32 * 1024, 10, false);
+    {
+        let w = &mut app.wizard;
+        w.step = Step::Review;
+        w.name = "Preflight Test".to_string();
+        w.folder = folder.to_string_lossy().to_string();
+        w.folder_auto = false;
+        w.software = ServerFlavor::Paper;
+        w.version = "1.21.4".to_string();
+        w.port = port;
+        w.port_auto = false;
+        w.players = 10;
+        w.ram_mb = 32_000;
+        w.ram_auto = false;
+        w.world = WorldChoice::New;
+        w.accept_eula = false;
+        w.invite_friends = false;
+    }
+    app.java_list.clear();
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    assert!(harness.get_by_label("Create server").is_disabled());
+    assert!(harness.query_by_label("Download Java 21").is_some());
+    assert!(harness
+        .query_by_label(&format!("Use {recommended} MB"))
+        .is_some());
+    assert!(harness
+        .query_by_label("Accept the Minecraft EULA")
+        .is_some());
+
+    harness.state_mut().java_list = vec![JavaInstall {
+        path: "C:\\Java\\21\\bin\\java.exe".to_string(),
+        version: Some("21.0.1".to_string()),
+    }];
+    harness.run_steps(2);
+    assert!(harness
+        .query_by_label("Java 21 is ready for Minecraft 1.21.4.")
+        .is_some());
+    assert!(harness.get_by_label("Create server").is_disabled());
+
+    harness
+        .get_by_label(&format!("Use {recommended} MB"))
+        .click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().wizard.ram_mb, recommended);
+    assert!(!harness.get_by_label("Create server").is_disabled());
+
+    harness.get_by_label("Accept the Minecraft EULA").click();
+    harness.run_steps(2);
+    assert!(harness.state().wizard.accept_eula);
+    assert!(harness
+        .query_by_label("Accept the Minecraft EULA")
+        .is_none());
+}
+
 fn compare_with_baseline(image: &image::RgbaImage, name: &str) {
     // The committed PNGs were rendered by Windows. Linux font metrics and
     // anti-aliasing differ, so CI still runs every layout and interaction

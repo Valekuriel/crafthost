@@ -259,6 +259,7 @@ pub mod rfd {
         }
     }
 }
+pub mod preflight;
 pub mod runtime;
 pub mod schedule;
 pub mod server_icon;

@@ -185,6 +185,11 @@ pub struct Wizard {
     pub online_mode: bool,
     pub whitelist: bool,
     pub whitelist_player: String,
+    /// The user accepted the Minecraft EULA in the assistant. False until the
+    /// user ticks the box or clicks the preflight fix.
+    pub accept_eula: bool,
+    /// Ask Crafthost to start a playit.gg invite tunnel with this server.
+    pub invite_friends: bool,
     pub pro_mode: bool,
     pub error: Option<String>,
 }
@@ -213,6 +218,8 @@ impl Default for Wizard {
             online_mode: true,
             whitelist: false,
             whitelist_player: String::new(),
+            accept_eula: false,
+            invite_friends: false,
             pro_mode: false,
             error: None,
         }
@@ -248,6 +255,8 @@ impl Wizard {
         self.online_mode = true;
         self.whitelist = false;
         self.whitelist_player.clear();
+        self.accept_eula = false;
+        self.invite_friends = false;
         self.pro_mode = false;
     }
 
@@ -283,6 +292,7 @@ impl Wizard {
         self.import_world = None;
         self.online_mode = true;
         self.whitelist = false;
+        self.invite_friends = false;
         self.pro_mode = false;
     }
 
@@ -350,6 +360,8 @@ pub struct Plan {
     pub import_world: Option<WorldSource>,
     pub online_mode: bool,
     pub whitelist: bool,
+    pub accept_eula: bool,
+    pub invite_friends: bool,
     pub pro_mode: bool,
 }
 
@@ -367,6 +379,8 @@ impl Wizard {
             import_world: self.import_world.clone(),
             online_mode: self.online_mode,
             whitelist: self.whitelist,
+            accept_eula: self.accept_eula,
+            invite_friends: self.invite_friends,
             pro_mode: self.pro_mode,
         }
     }
@@ -544,13 +558,20 @@ pub fn suggest_port(start: u16, reserved: &[u16], is_free: impl Fn(u16) -> bool)
 }
 
 pub fn port_problem(port: u16, other_server: Option<&str>) -> Option<String> {
+    port_problem_with(port, other_server, minecraft::port_is_available(port))
+}
+
+/// Same rule as [`port_problem`], with the operating-system check supplied by
+/// the caller. The preflight checks use this so the desktop app and the CLI
+/// share one message and one decision.
+pub fn port_problem_with(port: u16, other_server: Option<&str>, is_free: bool) -> Option<String> {
     if !(1024..=65535).contains(&port) {
         return Some("Use a port between 1024 and 65535.".to_string());
     }
     if let Some(name) = other_server {
         return Some(format!("Port {port} is already used by {name}."));
     }
-    if !minecraft::port_is_available(port) {
+    if !is_free {
         return Some(format!("Port {port} is already in use on this computer."));
     }
     None

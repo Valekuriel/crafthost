@@ -3,6 +3,15 @@
 Release notes for Crafthost 0.4.5, containing only the changes since 0.4.4.
 Publisher: Valekuriel.
 
+## Unreleased
+
+- The Server Assistant now checks Java, memory, port, disk space, the Minecraft
+  EULA, existing invite tunnels and the server loader on the Review step before
+  creating a server. Every finding is written in plain language and comes with
+  a one-click fix such as Download Java, Use ... MB, Find a free port, Choose
+  another folder, Accept the Minecraft EULA, Set up playit.gg or Try again.
+  A red check keeps Create server disabled until it is fixed.
+
 ## 0.4.5
 
 Crafthost 0.4.5 by Valekuriel. This is a normal update, not a mandatory one.

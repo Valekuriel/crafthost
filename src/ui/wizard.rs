@@ -9,6 +9,7 @@ use crate::app::{App, NewServerForm};
 use crate::loader::ServerFlavor;
 use crate::minecraft;
 use crate::node;
+use crate::preflight;
 use crate::theme;
 use crate::ui::nodes::stats_line;
 use crate::wizard::{self, Purpose, Step, WorldChoice};
@@ -28,6 +29,10 @@ enum Action {
     PickWorldFolder,
     PickWorldZip,
     FindPort,
+    UseRam(u32),
+    AcceptEula,
+    SetupPlayit,
+    ReloadLoader,
 }
 
 fn note(ui: &mut egui::Ui, text: &str) {
@@ -163,6 +168,49 @@ impl App {
             let id = self.wizard.node_id.trim();
             !id.is_empty() && id != node::LOCAL_NODE_ID && id != self.node_identity.id
         };
+        let port_other = server_ports
+            .iter()
+            .find(|(port, _)| *port == self.wizard.port)
+            .map(|(_, name)| name.clone());
+        let port_free = if remote_node {
+            true
+        } else {
+            minecraft::port_is_available(self.wizard.port)
+        };
+        let disk_free = if remote_node {
+            None
+        } else {
+            preflight::disk_free_bytes(std::path::Path::new(self.wizard.folder.trim()))
+        };
+        let preflight_version = self.wizard.version.clone();
+        let preflight_input = preflight::Input {
+            version: &preflight_version,
+            software: self.wizard.software,
+            required_java: Some(required),
+            java_ready,
+            java_busy,
+            java_error: java_error.as_deref(),
+            ram_mb: self.wizard.ram_mb,
+            total_ram_mb: total_mb,
+            players: self.wizard.players,
+            modded: self.wizard.purpose.modded(),
+            port: self.wizard.port,
+            port_owner: port_other.as_deref(),
+            port_free,
+            disk_free_bytes: disk_free,
+            eula_accepted: self.wizard.accept_eula,
+            existing_tunnels: servers
+                .iter()
+                .filter(|server| server.tunnel_enabled)
+                .count(),
+            playit_linked: self.playit.linked(),
+            playit_agent_installed: self.playit.agent_installed(),
+            loader_ready,
+            loader_busy: loader_loading,
+            loader_error: loader_error.as_deref(),
+            remote: remote_node,
+        };
+        let findings = preflight::evaluate(&preflight_input);
 
         let mut action: Option<Action> = None;
         let mut open = self.wizard.open;
@@ -601,6 +649,23 @@ impl App {
                             ui,
                             "You can add player names in the Players tab after the server starts.",
                         );
+                        ui.add_space(8.0);
+                        ui.checkbox(
+                            &mut w.invite_friends,
+                            "Invite friends outside your network (playit.gg tunnel)",
+                        );
+                        note(
+                            ui,
+                            "Optional. Only needed when players join from another network.",
+                        );
+                        ui.add_space(8.0);
+                        ui.checkbox(&mut w.accept_eula, "I accept the Minecraft EULA");
+                        ui.hyperlink_to(
+                            RichText::new("Read the Minecraft EULA")
+                                .color(theme::accent())
+                                .underline(),
+                            "https://aka.ms/MinecraftEULA",
+                        );
                     }
                     Step::Pro => {
                         ui.label(RichText::new("Pro Mode").size(16.0).strong());
@@ -654,6 +719,63 @@ impl App {
                                     });
                                 });
                         }
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Checks").size(12.0).strong());
+                        note(
+                            ui,
+                            "Crafthost checked these points before creating the server.",
+                        );
+                        ui.add_space(4.0);
+                        for finding in &findings {
+                            let color = match finding.severity {
+                                preflight::Severity::Ok => theme::accent(),
+                                preflight::Severity::Warning => theme::accent(),
+                                preflight::Severity::Problem => theme::red(),
+                            };
+                            egui::Frame::new()
+                                .fill(theme::panel())
+                                .stroke(egui::Stroke::new(1.0_f32, theme::line()))
+                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(finding.title)
+                                                .size(10.0)
+                                                .strong()
+                                                .color(theme::muted()),
+                                        );
+                                        ui.label(
+                                            RichText::new(&finding.detail)
+                                                .size(10.5)
+                                                .color(color),
+                                        );
+                                        if let Some(fix) = &finding.fix {
+                                            if theme::ghost_button(ui, &fix.label()).clicked() {
+                                                action = Some(match fix {
+                                                    preflight::Fix::DownloadJava(major) => {
+                                                        Action::DownloadJava(*major)
+                                                    }
+                                                    preflight::Fix::UseRecommendedRam(mb) => {
+                                                        Action::UseRam(*mb)
+                                                    }
+                                                    preflight::Fix::FindFreePort => Action::FindPort,
+                                                    preflight::Fix::ChooseFolder => {
+                                                        Action::PickServerFolder
+                                                    }
+                                                    preflight::Fix::AcceptEula => Action::AcceptEula,
+                                                    preflight::Fix::SetUpTunnel => {
+                                                        Action::SetupPlayit
+                                                    }
+                                                    preflight::Fix::ReloadLoader => {
+                                                        Action::ReloadLoader
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    });
+                                });
+                        }
                         ui.add_space(6.0);
                         let name_ok = wizard::name_problem(&w.name).is_none();
                         let folder_ok = if remote_node {
@@ -673,12 +795,14 @@ impl App {
                         };
                         let remote_software_ok = !remote_node
                             || crate::node::provision::supported_software(w.software);
+                        let preflight_ok = !findings.iter().any(|finding| finding.is_problem());
                         let can_create = !w.version.is_empty()
                             && name_ok
                             && folder_ok
                             && port_ok
                             && loader_ready
-                            && remote_software_ok;
+                            && remote_software_ok
+                            && preflight_ok;
                         let response = theme::primary_button_enabled(ui, "Create server", can_create);
                         if can_create {
                             dialog_auto_focus(ctx, "wizard-create", &response);
@@ -693,6 +817,12 @@ impl App {
                             warning(
                                 ui,
                                 "Choose Vanilla or Paper for a server created on a node.",
+                            );
+                        }
+                        if !preflight_ok {
+                            note(
+                                ui,
+                                "Use the fixes above to clear the red checks, then create the server.",
                             );
                         }
                     }
@@ -761,7 +891,8 @@ impl App {
             Some(Action::Quick) => {
                 let reserved: Vec<u16> = server_ports.iter().map(|(port, _)| *port).collect();
                 self.wizard.apply_quick_defaults(total_mb, &reserved);
-                self.finish_wizard();
+                self.wizard.step = Step::Review;
+                self.wizard.error = None;
             }
             Some(Action::Next) => {
                 self.wizard.step = self.wizard.step.next();
@@ -774,6 +905,13 @@ impl App {
             Some(Action::Edit(step)) => self.wizard.step = step,
             Some(Action::Create) => self.finish_wizard(),
             Some(Action::DownloadJava(major)) => self.install_java_shared(major),
+            Some(Action::UseRam(mb)) => {
+                self.wizard.ram_mb = mb;
+                self.wizard.ram_auto = false;
+            }
+            Some(Action::AcceptEula) => self.wizard.accept_eula = true,
+            Some(Action::SetupPlayit) => self.playit.begin_setup(),
+            Some(Action::ReloadLoader) => self.retry_loader_versions(),
             Some(Action::FindPort) => {
                 let reserved: Vec<u16> = server_ports.iter().map(|(port, _)| *port).collect();
                 self.wizard.port = wizard::suggest_port(
@@ -886,6 +1024,14 @@ impl App {
                     Some("Pro Mode is not available for node creation yet.".to_string());
                 return;
             }
+            if plan.invite_friends {
+                self.wizard.step = Step::Access;
+                self.wizard.error = Some(
+                    "Invite friends is not available for node creation yet. Turn it off."
+                        .to_string(),
+                );
+                return;
+            }
             if !plan.online_mode || plan.whitelist {
                 self.wizard.step = Step::Access;
                 self.wizard.error = Some(
@@ -965,6 +1111,34 @@ impl App {
                 Some("The loader build list is still loading. Try again in a moment.".to_string());
             return;
         }
+        let required = wizard::required_java(&plan.version);
+        let java_majors: Vec<u32> = self
+            .java_list
+            .iter()
+            .filter_map(minecraft::JavaInstall::major)
+            .collect();
+        let java_busy = self.java_setup.open && self.java_setup.major == required;
+        if !preflight::java_ready(&java_majors, required) && !java_busy {
+            self.wizard.step = Step::Review;
+            self.wizard.error = Some(if let Some(error) = &self.java_setup.error {
+                format!("Java {required} could not be downloaded: {error}")
+            } else {
+                format!("Java {required} is not ready yet. Use the Download Java {required} button, then try again.")
+            });
+            return;
+        }
+        if let Some(free) = preflight::disk_free_bytes(&plan.dir) {
+            let needed = preflight::MIN_FREE_DISK_MB * 1024 * 1024;
+            if free < needed {
+                self.wizard.step = Step::Review;
+                self.wizard.error = Some(format!(
+                    "Only {} are free on this drive. A new server needs at least {}. Choose another folder.",
+                    minecraft::human_bytes(free),
+                    minecraft::human_bytes(needed)
+                ));
+                return;
+            }
+        }
 
         let mut form = NewServerForm {
             name: plan.name,
@@ -977,7 +1151,8 @@ impl App {
             port: plan.port,
             port_auto: false,
             port_checked: None,
-            accept_eula: true,
+            accept_eula: plan.accept_eula,
+            invite_friends: plan.invite_friends,
             start_after_create: false,
             import_world: plan.import_world,
             whitelist: false,
