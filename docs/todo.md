@@ -17,6 +17,10 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] TUI servers on an offline node show Node offline in the main list and
+  on the server screen, plus the last contact time. Covered by
+  `tui::tests::offline_node_servers_are_marked_in_the_tui`.
+
 - [x] The terminal interface has a Restart server action between Start/Stop
   and Live logs. It needs control access and reports a stopped server as not
   running. Covered by

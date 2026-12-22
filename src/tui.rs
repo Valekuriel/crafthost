@@ -1232,13 +1232,23 @@ fn draw_main(app: &App, selected: usize, width: usize) -> Body {
     }
     for (index, server) in servers.iter().enumerate() {
         let status = app.status_of(&server.id);
-        let color = match status {
-            Status::Running | Status::RunningUntracked => c_accent,
-            Status::Starting | Status::Stopping => c_accent,
-            Status::StoppedUnexpectedly => c_red,
-            Status::Stopped => c_muted,
+        let node_offline = app.server_node_offline(&server.id);
+        let label = if node_offline {
+            "Node offline"
+        } else {
+            status.label()
         };
-        let text = format!("{:<30} {color}{:<22}{RESET}", server.name, status.label());
+        let color = if node_offline {
+            c_red
+        } else {
+            match status {
+                Status::Running | Status::RunningUntracked => c_accent,
+                Status::Starting | Status::Stopping => c_accent,
+                Status::StoppedUnexpectedly => c_red,
+                Status::Stopped => c_muted,
+            }
+        };
+        let text = format!("{:<30} {color}{:<22}{RESET}", server.name, label);
         body.row(index == selected, &text);
     }
     body.text("");
@@ -1270,6 +1280,12 @@ fn draw_server(
         return body;
     };
     let status = app.status_of(id);
+    let node_offline = app.server_node_offline(id);
+    let state_label = if node_offline {
+        "Node offline"
+    } else {
+        status.label()
+    };
     let port = if data.is_loaded(screen) {
         data.latest
             .ports
@@ -1282,7 +1298,7 @@ fn draw_server(
     body.text(format!("{c_strong}{}{RESET}", server.name));
     body.text(format!(
         "{c_muted}State{RESET} {:<20} {c_muted}Port{RESET} {port}",
-        status.label()
+        state_label
     ));
     body.text(format!(
         "{c_muted}Software{RESET} {} {}",
@@ -1294,6 +1310,12 @@ fn draw_server(
         server.version
     ));
     body.text(format!("{c_muted}Folder{RESET} {}", server.dir.display()));
+    if node_offline {
+        body.text(format!(
+            "{c_red}This server's node is offline. Last contact {}.{RESET}",
+            app.server_last_contact_label(id)
+        ));
+    }
     if let Some(runtime) = app.runtimes.get(id) {
         if let Some(pid) = runtime.pid() {
             body.text(format!("{c_muted}PID{RESET} {pid}"));
@@ -1738,6 +1760,39 @@ mod tests {
             );
         }
         assert!(!app.live_status_of(&server_id).is_active());
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn offline_node_servers_are_marked_in_the_tui() {
+        let temp = std::env::temp_dir().join(format!(
+            "crafthost-tui-offline-node-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+        let mut server = crate::model::ServerConfig::new("Remote server", temp.clone());
+        server.node_id = "missing-node".to_string();
+        let id = server.id.clone();
+        let config = AppConfig {
+            servers: vec![server],
+            ..Default::default()
+        };
+        let app = App::with_config(&egui::Context::default(), config);
+        let data = DataLoader::new();
+        let main = plain(&render(&app, &data, &Screen::Main, 0)).to_string();
+        assert!(main.contains("Node offline"), "main list: {main}");
+        let server_screen = plain(&render(&app, &data, &Screen::Server(id), 0)).to_string();
+        assert!(
+            server_screen.contains("State Node offline"),
+            "server screen: {server_screen}"
+        );
+        assert!(
+            server_screen.contains("node is offline")
+                && server_screen.contains("Last contact never"),
+            "server screen must explain the offline node: {server_screen}"
+        );
         let _ = std::fs::remove_dir_all(temp);
     }
 
