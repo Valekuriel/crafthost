@@ -178,7 +178,10 @@
               <h2>Accounts</h2>
               <p class="muted small">These accounts can sign in to this Crafthost install. Only owners and admins see this list.</p>
             </div>
-            <button id="accounts-refresh" class="btn small" type="button">Refresh</button>
+            <div class="actions">
+              <a class="btn small" href="/">Back to servers</a>
+              <button id="accounts-refresh" class="btn small" type="button">Refresh</button>
+            </div>
           </div>
           <div id="accounts-role-help" class="role-help"></div>
           <form id="account-create-form" class="account-form account-create">
@@ -301,6 +304,7 @@
               <p class="muted small">Newest events first. The view loads the newest 500 entries; the full history stays in audit.jsonl on the server. Filters and exports use these entries.</p>
             </div>
             <div class="actions">
+              <a class="btn small" href="/">Back to servers</a>
               <button id="audit-refresh" class="btn small" type="button">Refresh</button>
               <button id="audit-export-csv" class="btn small" type="button">Export CSV</button>
               <button id="audit-export-json" class="btn small" type="button">Export JSONL</button>
@@ -325,7 +329,7 @@
             <button id="audit-clear-filters" class="btn small" type="button">Clear filters</button>
           </div>
           <div class="account-table-wrap">
-            <table class="dense accounts-table">
+            <table class="dense accounts-table audit-table">
               <thead>
                 <tr><th>Time</th><th>User</th><th>Action</th><th>Target</th><th>Detail</th></tr>
               </thead>
@@ -400,24 +404,28 @@
               <p id="player-control-note" class="muted small" hidden></p>
               <p class="muted small">While the server is running, changes are sent to the live server right away. While it is stopped, they are written to Minecraft's JSON files in the server folder and applied at the next start.</p>
               <form id="player-add-form" class="inline-form">
-                <label for="player-list">List</label>
-                <select id="player-list">
-                  <option value="whitelist">Whitelist</option>
-                  <option value="ops">Operators</option>
-                  <option value="banned-players">Banned players</option>
-                  <option value="banned-ips">Banned IPs</option>
-                </select>
-                <label for="player-name">Player or IP</label>
-                <input id="player-name" type="text" maxlength="64" placeholder="Alex" required>
-                <label for="player-level">Op level</label>
-                <select id="player-level">
-                  <option value="1">1</option>
-                  <option value="2">2</option>
-                  <option value="3">3</option>
-                  <option value="4" selected>4</option>
-                </select>
-                <label for="player-reason">Reason (optional)</label>
-                <input id="player-reason" type="text" maxlength="200" placeholder="Griefing">
+                <label for="player-list">List
+                  <select id="player-list">
+                    <option value="whitelist">Whitelist</option>
+                    <option value="ops">Operators</option>
+                    <option value="banned-players">Banned players</option>
+                    <option value="banned-ips">Banned IPs</option>
+                  </select>
+                </label>
+                <label for="player-name">Player or IP
+                  <input id="player-name" type="text" maxlength="64" placeholder="Alex" required>
+                </label>
+                <label for="player-level">Op level
+                  <select id="player-level">
+                    <option value="1">1</option>
+                    <option value="2">2</option>
+                    <option value="3">3</option>
+                    <option value="4" selected>4</option>
+                  </select>
+                </label>
+                <label for="player-reason">Reason (optional)
+                  <input id="player-reason" type="text" maxlength="200" placeholder="Griefing">
+                </label>
                 <button id="player-add" class="btn small primary" type="submit">Add entry</button>
               </form>
             </div>

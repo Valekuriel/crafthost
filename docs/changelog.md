@@ -22,3 +22,24 @@ Crafthost 0.4.5 by Valekuriel. This is a normal update, not a mandatory one.
   folders like the desktop app.
 - Backups skip Minecraft's locked `session.lock` file, so Windows can archive
   a running world without a file-lock error.
+- The web panel sidebar keeps server rows and node cards inside the rail: long
+  server and node names truncate with a tooltip, nodes render as compact
+  two-column cards, and buttons stay on one line with their labels attached.
+- Modrinth results keep the author, download count and latest version on one
+  line instead of breaking them mid-word.
+- The settings server name input and label match the other fields, including a
+  visible focus ring.
+- Your account forms pack into two balanced columns on desktop and one column
+  on phones, with the password form in the same grid as the other forms.
+- The players and settings pages now explain that edits reach a running server
+  live instead of asking for a manual reload.
+- Rotating a node token in the web panel now keeps the one-time token box and
+  its Copy and Hide buttons visible; status notices no longer overwrite it.
+- Account management in the web panel follows the server's role rules: admins
+  only see actions for normal user accounts and can only create users, while
+  accounts a signed-in user cannot manage, including their own, stay read-only.
+- The audit log keeps time, user, action and target on one line and wraps long
+  details inside the detail column; the Accounts and Audit pages now offer a
+  Back to servers button on desktop.
+- The player list form keeps each label attached to its field in one compact
+  row instead of wrapping the reason field away from its label.

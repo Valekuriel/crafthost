@@ -185,14 +185,14 @@
   }
 
   function showNotice(message, isError = false) {
-    for (const notice of document.querySelectorAll('.notice')) {
+    for (const notice of document.querySelectorAll('.notice:not(#node-token-box)')) {
       notice.textContent = message;
       notice.className = isError ? 'notice error' : 'notice';
       notice.hidden = false;
     }
     if (state.noticeTimer) clearTimeout(state.noticeTimer);
     state.noticeTimer = setTimeout(() => {
-      for (const notice of document.querySelectorAll('.notice')) notice.hidden = true;
+      for (const notice of document.querySelectorAll('.notice:not(#node-token-box)')) notice.hidden = true;
     }, isError ? 7000 : 3500);
   }
 
@@ -3233,7 +3233,22 @@
     renderAccounts();
   }
 
+  function canManageAccount(account) {
+    if (!state.user || account.id === state.user.id) return false;
+    if (state.user.role === 'Owner') return true;
+    return state.user.role === 'Admin' && account.role === 'User';
+  }
+
+  function configureAccountCreateRoles() {
+    const select = $('account-new-role');
+    const allowed = state.user && state.user.role === 'Owner' ? ['User', 'Admin', 'Owner'] : ['User'];
+    const current = select.value;
+    select.replaceChildren(...allowed.map((role) => new Option(role, role)));
+    select.value = allowed.includes(current) ? current : 'User';
+  }
+
   function renderAccounts() {
+    configureAccountCreateRoles();
     renderRoleHelp($('accounts-role-help'), state.roles);
     const rows = $('account-rows');
     rows.replaceChildren();
@@ -3265,7 +3280,7 @@
       row.append(passwordCell);
       const actionCell = el('td');
       actionCell.dataset.label = 'Action';
-      if (state.user && account.id !== state.user.id) {
+      if (canManageAccount(account)) {
         const actions = el('div', 'row-actions');
         const runAccountAction = (button, path, body, confirmText) => {
           button.addEventListener('click', async () => {

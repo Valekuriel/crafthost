@@ -449,6 +449,9 @@ body.modal-open { overflow: hidden; }
 .role-help { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-bottom: 12px; padding: 8px 10px; background: var(--card); border: 1px solid var(--line); border-radius: 4px; color: var(--muted); font-size: 11.5px; line-height: 1.45; }
 .role-help strong { color: var(--label); }
 .account-table-wrap { overflow-x: auto; }
+.audit-table th:nth-child(-n+4),
+.audit-table td:nth-child(-n+4) { white-space: nowrap; }
+.audit-table td:nth-child(5) { overflow-wrap: anywhere; }
 .audit-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin: 10px 0; }
 .audit-filters label { display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 11px; }
 .audit-filters select { padding: 6px 8px; background: var(--input); color: var(--text); border: 1px solid var(--line); border-radius: 4px; font: inherit; min-width: 130px; }
@@ -814,6 +817,7 @@ body.modal-open { overflow: hidden; }
   .editor-wrap .toolbar .btn { flex: 1 1 auto; }
 
   table.dense { font-size: 13px; }
+  table.audit-table td:nth-child(-n+4) { white-space: normal; overflow-wrap: anywhere; }
   table.dense thead { display: none; }
   table.dense, table.dense tbody, table.dense tr, table.dense td { display: block; width: 100%; }
   table.dense tr {

@@ -5599,6 +5599,46 @@ fn static_bundle_keeps_controls_dense_and_player_notes_live() {
 }
 
 #[test]
+fn static_bundle_keeps_token_panel_roles_audit_and_player_form_intact() {
+    assert_eq!(
+        PANEL_JS.matches(".notice:not(#node-token-box)").count(),
+        2,
+        "notices must never overwrite the node token panel"
+    );
+    for marker in [
+        "function canManageAccount(account)",
+        "return state.user.role === 'Admin' && account.role === 'User';",
+        "if (canManageAccount(account)) {",
+        "const allowed = state.user && state.user.role === 'Owner' ? ['User', 'Admin', 'Owner'] : ['User'];",
+    ] {
+        assert!(PANEL_JS.contains(marker), "JS missing {marker}");
+    }
+    for marker in [
+        ".audit-table th:nth-child(-n+4),",
+        ".audit-table td:nth-child(-n+4) { white-space: nowrap; }",
+        ".audit-table td:nth-child(5) { overflow-wrap: anywhere; }",
+        "table.audit-table td:nth-child(-n+4) { white-space: normal; overflow-wrap: anywhere; }",
+    ] {
+        assert!(PANEL_CSS.contains(marker), "CSS missing {marker}");
+    }
+    assert_eq!(
+        INDEX_HTML
+            .matches("<a class=\"btn small\" href=\"/\">Back to servers</a>")
+            .count(),
+        3,
+        "accounts, audit and account views each need a way back to the servers"
+    );
+    assert!(
+        INDEX_HTML.contains("<table class=\"dense accounts-table audit-table\">"),
+        "the audit table needs its own wrapping rules"
+    );
+    assert!(
+        INDEX_HTML.contains("<label for=\"player-reason\">Reason (optional)\n                  <input id=\"player-reason\""),
+        "player list labels must stay attached to their fields"
+    );
+}
+
+#[test]
 #[ignore = "starts a real local Minecraft server over the HTTPS web panel"]
 fn live_real_server_round_trip_through_the_web_panel() {
     let root = Scratch::new("live-real-panel");
