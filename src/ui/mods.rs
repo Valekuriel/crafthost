@@ -61,6 +61,24 @@ impl App {
         let Some(cfg) = self.cfg.find(id).cloned() else {
             return;
         };
+        if self.server_is_remote(id) {
+            let node_name = self
+                .nodes
+                .find(cfg.node_id.trim())
+                .map(|node| node.name.clone())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| cfg.node_id.trim().to_string());
+            ui.label(RichText::new("Mods & Plugins").size(16.0).strong());
+            ui.add_space(5.0);
+            ui.label(
+                RichText::new(format!(
+                    "Mods & Plugins for a server on another node ({node_name}) are managed in the web panel. Open this server in the web panel to browse and install content on that node."
+                ))
+                .size(12.0)
+                .color(theme::text()),
+            );
+            return;
+        }
         let available = ContentKind::available_for(&cfg.software);
         if available.is_empty() {
             unavailable(ui, &cfg.software, &cfg.version);

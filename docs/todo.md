@@ -17,6 +17,10 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] Desktop Mods & Plugins shows a notice pointing to the web panel for
+  servers on another node, instead of using the local folder path. Covered by
+  `tests/ui.rs::remote_server_mods_tab_points_to_the_web_panel`.
+
 - [x] Desktop Backups, Settings, scheduled commands and Server files show
   Node offline guidance when the server's node is unreachable instead of
   View only or owner-access hints. Covered by

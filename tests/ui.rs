@@ -8797,6 +8797,44 @@ fn settings_edits_save_and_dialogs_render() {
 }
 
 #[test]
+fn remote_server_mods_tab_points_to_the_web_panel() {
+    use crafthost::node::{NodeRecord, NodeStatus};
+
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let remote_dir =
+        std::env::temp_dir().join(format!("crafthost-remote-mods-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&remote_dir);
+    let mut cfg = server_config("remote-mods", "Remote Mods", &remote_dir);
+    cfg.node_id = "remote-node-mods".to_string();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.show_server_list = false;
+    app.identity_persisted = false;
+    app.nodes.nodes.push(NodeRecord {
+        id: "remote-node-mods".to_string(),
+        name: "Build box".to_string(),
+        address: "https://node.example.test:38412".to_string(),
+        certificate_fingerprint: "ab".repeat(32),
+        agent_version: "0.4.4".to_string(),
+        protocol_version: crafthost::node::PROTOCOL_VERSION,
+        last_seen: 1_700_000_000,
+        status: NodeStatus::Online,
+        token_hash: crafthost::node::token::hash_token(&"33".repeat(32)),
+        ..Default::default()
+    });
+    app.load_server("remote-mods");
+    app.tab = Tab::Mods;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label(
+        "Mods & Plugins for a server on another node (Build box) are managed in the web panel. Open this server in the web panel to browse and install content on that node.",
+    );
+    assert!(harness.query_by_label("Browse content").is_none());
+    assert!(!remote_dir.exists(), "the local folder must not be touched");
+}
+
+#[test]
 fn offline_node_tabs_explain_the_node_instead_of_view_only() {
     let _guard = serial();
     let _scratch = scratch();

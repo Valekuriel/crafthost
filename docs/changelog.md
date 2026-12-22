@@ -67,3 +67,4 @@ Crafthost 0.4.5 by Valekuriel. This is a normal update, not a mandatory one.
 - The web panel shows a server load error in the main area when no server is open, so the mobile Servers view never shows the old empty message after a failed load.
 - CLI start, stop, restart and backup now stop at once with the node reason when a server's node is missing, disabled or offline, instead of waiting for a timeout.
 - Desktop Backups, Settings, scheduled commands and Server files now say Node offline when the server's node is unreachable, instead of showing View only or asking for owner access.
+- Desktop Mods & Plugins now tells you to use the web panel for a server on another node, instead of browsing the local folder path on this computer.
