@@ -5665,6 +5665,21 @@ fn static_bundle_shows_create_and_audit_errors_inside_their_views() {
 }
 
 #[test]
+fn static_bundle_shows_server_and_node_load_errors_inline() {
+    assert!(INDEX_HTML.contains("id=\"servers-error\""));
+    for marker in [
+        "setFieldError('servers-error', error.message);",
+        "if (error.status !== 403) setNodeError(error.message);",
+    ] {
+        assert!(PANEL_JS.contains(marker), "JS missing {marker}");
+    }
+    assert!(
+        !PANEL_JS.contains("if (error.status !== 403) showNotice(error.message, true);"),
+        "node load errors must show inside the Nodes section"
+    );
+}
+
+#[test]
 #[ignore = "starts a real local Minecraft server over the HTTPS web panel"]
 fn live_real_server_round_trip_through_the_web_panel() {
     let root = Scratch::new("live-real-panel");

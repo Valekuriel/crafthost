@@ -306,11 +306,13 @@
   });
 
   async function loadServers() {
+    setFieldError('servers-error', '');
     try {
       const data = await api('/api/servers');
       state.servers = data.servers || [];
     } catch (error) {
       if (error.status === 401) return;
+      setFieldError('servers-error', error.message);
       showNotice(error.message, true);
       return;
     }
@@ -336,13 +338,14 @@
 
   // Nodes
   async function loadNodes() {
+    setNodeError('');
     try {
       const data = await api('/api/nodes');
       state.nodes = data.nodes || [];
     } catch (error) {
       if (error.status === 401) return;
       state.nodes = [];
-      if (error.status !== 403) showNotice(error.message, true);
+      if (error.status !== 403) setNodeError(error.message);
     }
     state.nodesLoaded = true;
     renderNodes();

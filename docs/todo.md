@@ -21,8 +21,12 @@ Changes since 0.4.4 for the next release notes are kept in
   views. The create form has an inline error line, a node hint with the chosen
   node's free memory and disk space, a clear reason with Create disabled while
   no node is online, and a folder note that the path must be new or empty. The
-  Audit page shows load failures in its own error line. Covered by
-  `src/panel_web/tests.rs::static_bundle_shows_create_and_audit_errors_inside_their_views`.
+  Audit page shows load failures in its own error line, and server or node
+  list failures show under the server table and in the Nodes section. Covered
+  by
+  `src/panel_web/tests.rs::static_bundle_shows_create_and_audit_errors_inside_their_views`
+  and
+  `src/panel_web/tests.rs::static_bundle_shows_server_and_node_load_errors_inline`.
 
 - [x] Real server round trip through the web panel. The ignored
   `src/panel_web/tests.rs::live_real_server_round_trip_through_the_web_panel`

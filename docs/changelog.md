@@ -49,7 +49,7 @@ Crafthost 0.4.5 by Valekuriel. This is a normal update, not a mandatory one.
   newer. A pack without these stays installed, but Minecraft would reject it
   for players, so Crafthost does not offer it for serving.
 - Creating a server in the web panel now shows errors inside the create form, so a failed attempt is visible without an open server and on phones. The node picker shows the chosen node's free memory and disk space, the Create button stays disabled with a clear reason while no node is online, and the folder field explains that it needs a full path on the node that is new or empty.
-- When the web panel cannot load the audit log, the error now appears inside the Audit page instead of updating a notice on another page.
+- When the web panel cannot load the audit log, the server list or the node list, the error now appears inside the Audit page, under the server table or in the Nodes section instead of updating a notice on another page.
 - The Windows release executable is now a console program. PowerShell and cmd
   wait for `crafthost create` and `crafthost cli`, guided server creation reads
   its answers from the terminal, and the terminal UI receives keys again. A
