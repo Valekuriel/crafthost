@@ -321,6 +321,14 @@
       if (error.status === 401) return;
       setFieldError('servers-error', error.message);
       showNotice(error.message, true);
+      if (state.servers.length === 0) {
+        const noServer = $('no-server');
+        noServer.textContent = `Servers could not be loaded: ${error.message}`;
+        noServer.classList.remove('muted');
+        noServer.classList.add('error');
+        noServer.hidden = false;
+        $('server-view').hidden = true;
+      }
       return;
     }
     if (state.selectedId && !state.servers.some((server) => server.id === state.selectedId)) {
@@ -328,6 +336,8 @@
     }
     renderServers();
     const noServer = $('no-server');
+    noServer.classList.remove('error');
+    noServer.classList.add('muted');
     noServer.textContent = state.servers.length === 0
       ? 'No servers are available to this account.'
       : 'Select a server to open its console, files and backups.';

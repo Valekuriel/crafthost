@@ -5697,6 +5697,18 @@ fn static_bundle_shows_server_and_node_load_errors_inline() {
 }
 
 #[test]
+fn static_bundle_shows_server_load_errors_when_no_server_is_open() {
+    for marker in [
+        "noServer.textContent = `Servers could not be loaded: ${error.message}`;",
+        "noServer.classList.remove('muted');",
+        "noServer.classList.add('error');",
+        "noServer.classList.remove('error');",
+    ] {
+        assert!(PANEL_JS.contains(marker), "JS missing {marker}");
+    }
+}
+
+#[test]
 #[ignore = "starts a real local Minecraft server over the HTTPS web panel"]
 fn live_real_server_round_trip_through_the_web_panel() {
     let root = Scratch::new("live-real-panel");

@@ -17,6 +17,11 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] Web panel: a failed server load shows Servers could not be loaded in
+  the main empty area when no server is open, so the mobile Servers view has
+  a visible error instead of the old empty message. Covered by
+  `panel_web::tests::static_bundle_shows_server_load_errors_when_no_server_is_open`.
+
 - [x] Desktop server cards show a node chip with the node name for remote
   servers, and the library summary says in this library when a remote server
   is present. Covered by
