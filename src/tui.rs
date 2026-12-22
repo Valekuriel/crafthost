@@ -838,6 +838,10 @@ fn handle_enter(app: &mut App, view: &mut View) -> bool {
                 .unwrap_or_else(|| id.clone());
             match view.action {
                 0 => {
+                    if let Err(error) = cli::require_control(app, &id) {
+                        view.message = Some((error.message, true));
+                        return false;
+                    }
                     app.action_error = None;
                     if app.live_status_of(&id).is_active() {
                         app.stop_server(&id);
@@ -856,6 +860,10 @@ fn handle_enter(app: &mut App, view: &mut View) -> bool {
                 1 => view.screen = Screen::Logs(id),
                 MOTD_ACTION => open_motd(app, view, &id),
                 3 => {
+                    if let Err(error) = cli::require_control(app, &id) {
+                        view.message = Some((error.message, true));
+                        return false;
+                    }
                     app.action_error = None;
                     app.create_backup(&id);
                     view.message = Some(match app.action_error.take() {
@@ -880,6 +888,10 @@ fn handle_enter(app: &mut App, view: &mut View) -> bool {
         }
         Screen::Backups(id) => {
             if view.action == 0 {
+                if let Err(error) = cli::require_control(app, &id) {
+                    view.message = Some((error.message, true));
+                    return false;
+                }
                 let name = app
                     .cfg
                     .find(&id)
@@ -1632,6 +1644,77 @@ mod tests {
             input: motd::encode(&current).into_bytes(),
             current,
         }
+    }
+
+    #[test]
+    fn a_view_only_account_cannot_start_stop_or_back_up_from_the_tui() {
+        let temp = std::env::temp_dir().join(format!(
+            "crafthost-tui-view-only-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+        let mut server = crate::model::ServerConfig::new("Shared server", temp.clone());
+        let server_id = server.id.clone();
+        server.owner = "tui-owner".to_string();
+        let config = AppConfig {
+            servers: vec![server],
+            shares: vec![crate::users::ServerShare {
+                server_id: server_id.clone(),
+                user_id: "tui-viewer".to_string(),
+                access: crate::users::ShareLevel::View,
+            }],
+            ..Default::default()
+        };
+        let mut app = App::with_config(&egui::Context::default(), config);
+        let account = |id: &str, username: &str| crate::users::UserAccount {
+            id: id.to_string(),
+            username: username.to_string(),
+            role: crate::users::Role::User,
+            password_hash: String::new(),
+            created_at: 0,
+            disabled: false,
+            totp_secret: String::new(),
+            must_change_password: false,
+            recovery_code_hashes: Vec::new(),
+        };
+        app.users = crate::users::UserStore {
+            users: vec![
+                account("tui-owner", "owner"),
+                account("tui-viewer", "viewer"),
+            ],
+        };
+        app.session = Some("tui-viewer".to_string());
+        app.java_auto_download = false;
+        let mut view_state = View {
+            screen: Screen::Server(server_id.clone()),
+            selected: 0,
+            action: 0,
+            message: None,
+            dirty: true,
+            painted: Vec::new(),
+            motd: None,
+        };
+        for (screen, action) in [
+            (Screen::Server(server_id.clone()), 0),
+            (Screen::Server(server_id.clone()), 3),
+            (Screen::Backups(server_id.clone()), 0),
+        ] {
+            view_state.screen = screen;
+            view_state.action = action;
+            view_state.message = None;
+            let (quit, _) = apply_key(&mut app, &mut view_state, Key::Enter);
+            assert!(!quit);
+            let message = view_state.message.as_ref().expect("a refusal message");
+            assert!(message.1, "the refusal must be an error: {message:?}");
+            assert!(
+                message.0.contains("view access"),
+                "unexpected refusal: {message:?}"
+            );
+        }
+        assert!(!app.live_status_of(&server_id).is_active());
+        let _ = std::fs::remove_dir_all(temp);
     }
 
     #[test]

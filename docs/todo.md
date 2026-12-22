@@ -17,6 +17,11 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] The terminal interface enforces control access for Start, Stop, Backup
+  and the Backups screen. A view-only account gets a clear refusal and the
+  server stays stopped. Covered by
+  `tui::tests::a_view_only_account_cannot_start_stop_or_back_up_from_the_tui`.
+
 - [x] Tab completion for all four shells lists every documented command
   (`login`, `logout`, `gui`, `help`) and the current `node` and `create`
   options. Covered by
