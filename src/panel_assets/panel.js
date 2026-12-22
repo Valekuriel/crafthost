@@ -168,7 +168,14 @@
     if (method !== 'GET' && state.csrf) {
       init.headers['X-CSRF-Token'] = state.csrf;
     }
-    const response = await fetch(path, init);
+    let response;
+    try {
+      response = await fetch(path, init);
+    } catch (_) {
+      const error = new Error('Cannot reach the Crafthost panel. Check that the panel is still running, then try again.');
+      error.status = 0;
+      throw error;
+    }
     const text = await response.text();
     let data = null;
     if (text) {

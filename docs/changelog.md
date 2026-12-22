@@ -59,3 +59,4 @@ Crafthost 0.4.5 by Valekuriel. This is a normal update, not a mandatory one.
 - The terminal interface now enforces view-only shares: Start, Stop, Backup and the Backups screen show a clear refusal and change nothing. The TUI start path no longer bypasses the control-access check.
 - Starting a server from the CLI or the terminal interface now writes a `Server start` entry to the audit log, like a start from the desktop app or web panel. Stop, restart and backup entries are unchanged.
 - When the web panel cannot load the signed-in account, the error now shows at the top of the Your account page. Before, the message landed in the success boxes of the account forms.
+- When the browser loses the connection to the web panel, actions and sign-in now explain that the panel cannot be reached and should be started or checked, instead of showing the browser's raw `Failed to fetch` message.

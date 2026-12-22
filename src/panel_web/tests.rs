@@ -5667,6 +5667,21 @@ fn static_bundle_shows_create_and_audit_errors_inside_their_views() {
 }
 
 #[test]
+fn static_bundle_explains_a_lost_panel_connection() {
+    for marker in [
+        "try {\n      response = await fetch(path, init);",
+        "Cannot reach the Crafthost panel. Check that the panel is still running, then try again.",
+        "error.status = 0;",
+    ] {
+        assert!(PANEL_JS.contains(marker), "JS missing {marker}");
+    }
+    assert!(
+        !PANEL_JS.contains("const response = await fetch(path, init);"),
+        "a failed fetch must be turned into a clear panel connection message"
+    );
+}
+
+#[test]
 fn static_bundle_shows_server_and_node_load_errors_inline() {
     assert!(INDEX_HTML.contains("id=\"servers-error\""));
     for marker in [
