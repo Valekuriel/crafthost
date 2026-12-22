@@ -826,6 +826,9 @@ fn handle_enter(app: &mut App, view: &mut View) -> bool {
                 .get(view.selected)
                 .map(|server| server.id.clone())
             {
+                if app.server_is_remote(&id) {
+                    app.load_server(&id);
+                }
                 view.screen = Screen::Server(id);
             } else {
                 match spawn_desktop() {
@@ -1299,7 +1302,15 @@ fn draw_server(
     } else {
         status.label()
     };
-    let port = if data.is_loaded(screen) {
+    let port = if node_offline {
+        "-".to_string()
+    } else if app.server_is_remote(id) {
+        app.server_ui
+            .get(id)
+            .filter(|ui| ui.props_loaded)
+            .map(|ui| ui.port.to_string())
+            .unwrap_or_else(|| "remote".to_string())
+    } else if data.is_loaded(screen) {
         data.latest
             .ports
             .get(id)
@@ -1821,6 +1832,49 @@ mod tests {
             );
         }
         assert!(!app.live_status_of(&server_id).is_active());
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn remote_server_screen_shows_the_node_port() {
+        use crate::node::{NodeRecord, NodeStatus};
+
+        let temp = std::env::temp_dir().join(format!(
+            "crafthost-tui-remote-port-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+        let mut server = crate::model::ServerConfig::new("Remote port", temp.clone());
+        server.node_id = "remote-node".to_string();
+        let id = server.id.clone();
+        let config = AppConfig {
+            servers: vec![server],
+            ..Default::default()
+        };
+        let mut app = App::with_config(&egui::Context::default(), config);
+        app.nodes.nodes.push(NodeRecord {
+            id: "remote-node".to_string(),
+            name: "Build box".to_string(),
+            address: "https://node.example.test:38412".to_string(),
+            certificate_fingerprint: "ab".repeat(32),
+            agent_version: crate::version::VERSION.to_string(),
+            protocol_version: crate::node::PROTOCOL_VERSION,
+            last_seen: 1_700_000_000,
+            status: NodeStatus::Online,
+            token_hash: crate::node::token::hash_token(&"77".repeat(32)),
+            ..Default::default()
+        });
+        {
+            let ui = app.server_ui.entry(id.clone()).or_default();
+            ui.props_loaded = true;
+            ui.port = 25678;
+        }
+        let data = DataLoader::new();
+        let lines = plain(&render(&app, &data, &Screen::Server(id), 0)).to_string();
+        assert!(lines.contains("Port 25678"), "{lines}");
+        assert!(!lines.contains("Port 25565"), "{lines}");
         let _ = std::fs::remove_dir_all(temp);
     }
 

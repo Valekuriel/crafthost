@@ -17,6 +17,10 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] TUI server screen shows the node port for a remote server and loads
+  server.properties from the node on open. Covered by
+  `tui::tests::remote_server_screen_shows_the_node_port`.
+
 - [x] `crafthost status` reads the port of a remote server from the node's
   server.properties instead of the local folder. Covered by
   `cli::tests::print_status_reads_the_remote_port_from_the_node`.
