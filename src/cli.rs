@@ -19,6 +19,7 @@ use crate::audit::{self, AuditEntry};
 use crate::loader::ServerFlavor;
 use crate::minecraft::Properties;
 use crate::model::{AppConfig, ServerConfig};
+use crate::preflight;
 use crate::runtime::{read_log_tail, Status};
 use crate::users::{self, Role, UserStore};
 use crate::wizard;
@@ -163,6 +164,19 @@ pub struct CreateOptions {
     pub guided: bool,
 }
 
+/// Optional live-probe overrides for `create`. Tests use them to run the same
+/// preflight checks without touching a real port, disk or Java download. All
+/// fields `None` means "probe this computer".
+#[derive(Clone, Debug, Default)]
+pub struct CreateProbes {
+    pub total_ram_mb: Option<u64>,
+    pub disk_free_bytes: Option<u64>,
+    pub java_ready: Option<bool>,
+    pub java_download_error: Option<String>,
+    pub port_free: Option<bool>,
+    pub playit_ready: Option<bool>,
+}
+
 #[derive(Debug)]
 pub struct Failure {
     pub message: String,
@@ -268,6 +282,19 @@ pub fn run_with_identity_input(
     run_inner(args, config, Some(data_dir), input, out, err)
 }
 
+/// Runs one command with explicit preflight probe values. Tests use this to
+/// check `create` error cases without a real busy port, low disk or download.
+pub fn run_with_probes(
+    args: &[OsString],
+    config: AppConfig,
+    probes: CreateProbes,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mut input = io::empty();
+    run_inner_with_probes(args, config, None, &mut input, out, err, &probes)
+}
+
 fn run_inner(
     args: &[OsString],
     config: AppConfig,
@@ -275,6 +302,26 @@ fn run_inner(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
+) -> i32 {
+    run_inner_with_probes(
+        args,
+        config,
+        identity_dir,
+        input,
+        out,
+        err,
+        &CreateProbes::default(),
+    )
+}
+
+fn run_inner_with_probes(
+    args: &[OsString],
+    config: AppConfig,
+    identity_dir: Option<&Path>,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    probes: &CreateProbes,
 ) -> i32 {
     let args: Vec<String> = args
         .iter()
@@ -290,7 +337,7 @@ fn run_inner(
             return 2;
         }
     };
-    match execute(command, config, identity_dir, input, out, err) {
+    match execute(command, config, identity_dir, input, out, err, probes) {
         Ok(()) => 0,
         Err(error) => {
             let _ = writeln!(err, "error: {}", one_line(&error.message));
@@ -855,6 +902,7 @@ fn execute(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
     err: &mut dyn Write,
+    probes: &CreateProbes,
 ) -> Result<(), Failure> {
     match command {
         Command::Help => {
@@ -905,7 +953,7 @@ fn execute(
         }
         Command::Create(options) => {
             let mut app = cli_app(config, identity_dir)?;
-            create_server(&mut app, options, input, out)
+            create_server(&mut app, options, input, out, probes)
         }
         Command::Backup(name) => {
             let mut app = cli_app(config, identity_dir)?;
@@ -1851,6 +1899,7 @@ fn create_server(
     mut options: CreateOptions,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
+    probes: &CreateProbes,
 ) -> Result<(), Failure> {
     if options.guided {
         options = guided_create_options(&app.cfg, &wizard::default_base(), input, out)?;
@@ -1909,7 +1958,7 @@ fn create_server(
     let folder = options
         .dir
         .clone()
-        .unwrap_or_else(|| wizard::default_folder(&wizard::default_base(), &name));
+        .unwrap_or_else(|| wizard::default_free_folder(&wizard::default_base(), &name));
     if let Some(problem) = wizard::folder_problem(&folder, &app.cfg.servers) {
         return Err(Failure::hint(
             format!("{problem} Folder: {}", folder.display()),
@@ -1928,18 +1977,21 @@ fn create_server(
         .iter()
         .find(|server| Properties::load(&server.dir).port() == port)
         .map(|server| server.name.as_str());
-    if let Some(problem) = wizard::port_problem(port, other_owner) {
+    let port_free = probes
+        .port_free
+        .unwrap_or_else(|| crate::minecraft::port_is_available(port));
+    if let Some(problem) = wizard::port_problem_with(port, other_owner, port_free) {
         return Err(Failure::hint(
             problem,
             if port_was_default {
                 "Port 25565 and the next ports are busy. Use --port with a free port."
             } else {
-                "Choose another port with --port."
+                "Use --port with a free port, for example --port 25566."
             },
         ));
     }
 
-    let total_ram_mb = total_ram_mb();
+    let total_ram_mb = probes.total_ram_mb.unwrap_or_else(total_ram_mb);
     let players = wizard::Purpose::Friends.players();
     let ram_mb = options
         .ram_mb
@@ -2015,6 +2067,43 @@ fn create_server(
         }
     }
 
+    // Run the shared preflight before any network access. When an explicit
+    // version is given, Java can already be checked and downloaded here too.
+    let explicit_version = options
+        .version
+        .as_deref()
+        .filter(|version| !version.eq_ignore_ascii_case("latest"));
+    let early_required = explicit_version.map(wizard::required_java);
+    let early_findings = cli_preflight_findings(
+        app,
+        explicit_version.unwrap_or(""),
+        early_required,
+        flavor,
+        ram_mb,
+        total_ram_mb,
+        players,
+        port,
+        &folder,
+        options.accept_eula,
+        true,
+        None,
+        probes,
+    );
+    if let Some(problem) = early_findings
+        .iter()
+        .find(|finding| finding.is_problem() && finding.kind != preflight::CheckKind::Java)
+    {
+        return Err(preflight_failure(problem));
+    }
+    if let Some(required) = early_required {
+        if early_findings
+            .iter()
+            .any(|finding| finding.kind == preflight::CheckKind::Java && finding.is_problem())
+        {
+            ensure_java(app, required, probes, out)?;
+        }
+    }
+
     let _ = writeln!(out, "Loading the Minecraft version list...");
     let _ = out.flush();
     let versions = crate::minecraft::fetch_versions().map_err(|error| {
@@ -2024,7 +2113,8 @@ fn create_server(
         )
     })?;
     let requested_version = options.version.as_deref().unwrap_or("latest");
-    let version = if requested_version.eq_ignore_ascii_case("latest") {
+    let latest_requested = requested_version.eq_ignore_ascii_case("latest");
+    let version = if latest_requested {
         versions
             .iter()
             .find(|entry| entry.kind == "release")
@@ -2045,50 +2135,12 @@ fn create_server(
     app.version_list = versions.clone();
     app.releases = versions.into_iter().map(|entry| entry.id).collect();
     let java = wizard::required_java(&version);
+    if latest_requested {
+        ensure_java(app, java, probes, out)?;
+    }
 
     let mut loader_version = String::new();
     if flavor.needs_loader() {
-        let _ = writeln!(out, "Detecting Java...");
-        let _ = out.flush();
-        app.java_list = app.node.scan_java(&app.cfg.servers);
-        if flavor.needs_java_installer() && app.java_list.is_empty() {
-            let major = crate::loader::required_java_for_game(&version);
-            let _ = writeln!(
-                out,
-                "Downloading Java {major} for the {} installer...",
-                flavor.label()
-            );
-            let _ = out.flush();
-            app.install_java_shared(major);
-            let deadline = Instant::now() + Duration::from_secs(15 * 60);
-            let mut seen = HashMap::new();
-            while app.java_list.is_empty() {
-                app.cli_poll();
-                print_jobs(app, &mut seen, out);
-                if let Some(error) = app.java_setup.error.clone() {
-                    return Err(Failure::hint(
-                        format!("could not install Java {major}: {error}"),
-                        "Install Java with the desktop app, then run create again.",
-                    ));
-                }
-                if Instant::now() >= deadline {
-                    return Err(Failure::hint(
-                        format!("downloading Java {major} did not finish within 15 minutes."),
-                        "Check the internet connection, then try again.",
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(250));
-            }
-        }
-        if flavor.needs_java_installer() && app.java_list.is_empty() {
-            return Err(Failure::hint(
-                format!(
-                    "{} needs a Java runtime to run its installer.",
-                    flavor.label()
-                ),
-                "Install Java from the desktop app's Java card, then run create again.",
-            ));
-        }
         let _ = writeln!(
             out,
             "Loading {} versions for Minecraft {version}...",
@@ -2116,6 +2168,33 @@ fn create_server(
         loader_version = first.id.clone();
         app.loader_key = Some(key);
         app.loader_catalog = catalog;
+    }
+
+    let checks = cli_preflight_findings(
+        app,
+        &version,
+        Some(java),
+        flavor,
+        ram_mb,
+        total_ram_mb,
+        players,
+        port,
+        &folder,
+        options.accept_eula,
+        true,
+        None,
+        probes,
+    );
+    for finding in &checks {
+        let prefix = match finding.severity {
+            preflight::Severity::Ok => "OK",
+            preflight::Severity::Warning => "Note",
+            preflight::Severity::Problem => "Problem",
+        };
+        let _ = writeln!(out, "{prefix}: {}: {}", finding.title, finding.detail);
+    }
+    if let Some(problem) = checks.iter().find(|finding| finding.is_problem()) {
+        return Err(preflight_failure(problem));
     }
 
     app.new = crate::app::NewServerForm {
@@ -2220,6 +2299,186 @@ fn create_server(
     }
 }
 
+/// Runs the shared preflight checks against live probes and returns the same
+/// findings the Server Assistant shows. `loader_ready` is true while the
+/// version or loader list is not loaded yet; loader failures return before the
+/// final list is printed.
+#[allow(clippy::too_many_arguments)]
+fn cli_preflight_findings(
+    app: &mut App,
+    version: &str,
+    required_java: Option<u32>,
+    software: ServerFlavor,
+    ram_mb: u32,
+    total_ram_mb: u64,
+    players: u32,
+    port: u16,
+    folder: &Path,
+    eula_accepted: bool,
+    loader_ready: bool,
+    loader_error: Option<&str>,
+    probes: &CreateProbes,
+) -> Vec<preflight::Finding> {
+    let port_owner = app
+        .cfg
+        .servers
+        .iter()
+        .find(|server| Properties::load(&server.dir).port() == port)
+        .map(|server| server.name.clone());
+    let port_free = probes
+        .port_free
+        .unwrap_or_else(|| crate::minecraft::port_is_available(port));
+    let folder_error = wizard::folder_problem(folder, &app.cfg.servers);
+    let disk_free_bytes = probes
+        .disk_free_bytes
+        .or_else(|| preflight::disk_free_bytes(folder));
+    let java_ready = match (required_java, probes.java_ready) {
+        (None, _) => true,
+        (Some(_), Some(ready)) => ready,
+        (Some(required), None) => {
+            app.java_list = app.node.scan_java(&app.cfg.servers);
+            let majors: Vec<u32> = app
+                .java_list
+                .iter()
+                .filter_map(crate::minecraft::JavaInstall::major)
+                .collect();
+            preflight::java_ready(&majors, required)
+        }
+    };
+    let existing_tunnels = app
+        .cfg
+        .servers
+        .iter()
+        .filter(|server| server.tunnel_enabled)
+        .count();
+    let (playit_linked, playit_agent_installed) = match probes.playit_ready {
+        Some(ready) => (ready, ready),
+        None => (app.playit.linked(), app.playit.agent_installed()),
+    };
+    let input = preflight::Input {
+        version,
+        software,
+        required_java,
+        java_ready,
+        java_busy: false,
+        java_error: probes.java_download_error.as_deref(),
+        ram_mb,
+        total_ram_mb,
+        players,
+        modded: false,
+        port,
+        port_owner: port_owner.as_deref(),
+        port_free,
+        folder_error: folder_error.as_deref(),
+        disk_free_bytes,
+        eula_accepted,
+        existing_tunnels,
+        playit_linked,
+        playit_agent_installed,
+        loader_ready,
+        loader_busy: false,
+        loader_error,
+        remote: false,
+    };
+    preflight::evaluate(&input)
+}
+
+fn preflight_failure(problem: &preflight::Finding) -> Failure {
+    let hint = match &problem.fix {
+        Some(preflight::Fix::DownloadJava(major)) => format!(
+            "Use the desktop app to install Java {major}, or check the internet connection and run create again."
+        ),
+        Some(preflight::Fix::UseRecommendedRam(mb)) => {
+            format!("Use --ram {mb} with the recommended memory size.")
+        }
+        Some(preflight::Fix::FindFreePort) => {
+            "Use --port with a free port, for example --port 25566.".to_string()
+        }
+        Some(preflight::Fix::ChooseFolder) => {
+            "Use --dir with another folder that has enough free space, or free up space on this drive."
+                .to_string()
+        }
+        Some(preflight::Fix::AcceptEula) => {
+            "Add --accept-eula to accept the Minecraft EULA.".to_string()
+        }
+        Some(preflight::Fix::SetUpTunnel) => {
+            "Open the desktop app and set up playit.gg in the tunnel card, then run create again."
+                .to_string()
+        }
+        Some(preflight::Fix::ReloadLoader) => {
+            "Check the internet connection, then run create again.".to_string()
+        }
+        None => "Fix the check above, then run create again.".to_string(),
+    };
+    Failure::hint(problem.detail.clone(), hint)
+}
+
+/// Makes sure the matching Java major is present, either already installed or
+/// downloaded through the same shared runtime cache the desktop app uses.
+fn ensure_java(
+    app: &mut App,
+    required: u32,
+    probes: &CreateProbes,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
+    let ready = match probes.java_ready {
+        Some(ready) => ready,
+        None => {
+            app.java_list = app.node.scan_java(&app.cfg.servers);
+            let majors: Vec<u32> = app
+                .java_list
+                .iter()
+                .filter_map(crate::minecraft::JavaInstall::major)
+                .collect();
+            preflight::java_ready(&majors, required)
+        }
+    };
+    if ready {
+        return Ok(());
+    }
+    if let Some(error) = &probes.java_download_error {
+        return Err(Failure::hint(
+            format!(
+                "Minecraft needs Java {required}, but it is not installed and could not be downloaded: {error}"
+            ),
+            format!(
+                "Install Java {required} in the desktop app's Java card, or check the internet connection and run create again."
+            ),
+        ));
+    }
+    let _ = writeln!(
+        out,
+        "Java {required} is missing. Downloading Java {required}..."
+    );
+    let _ = out.flush();
+    app.install_java_shared(required);
+    let deadline = Instant::now() + Duration::from_secs(15 * 60);
+    let mut seen = HashMap::new();
+    loop {
+        app.cli_poll();
+        print_jobs(app, &mut seen, out);
+        if let Some(error) = app.java_setup.error.clone() {
+            return Err(Failure::hint(
+                format!("could not install Java {required}: {error}"),
+                "Check the internet connection, then run create again.",
+            ));
+        }
+        let installed = app.java_setup.done
+            || app.java_setup.installed.is_some()
+            || preflight::java_ready(&[], required);
+        if installed {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(Failure::hint(
+                format!("downloading Java {required} did not finish within 15 minutes."),
+                "Check the internet connection, then run create again.",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 fn reserved_ports(config: &AppConfig) -> Vec<u16> {
     config
         .servers
@@ -2317,7 +2576,7 @@ fn guided_create_options(
         }
         break ram_mb;
     };
-    let folder_default = wizard::default_folder(base, &name);
+    let folder_default = wizard::default_free_folder(base, &name);
     let folder = loop {
         let value = ask(
             input,

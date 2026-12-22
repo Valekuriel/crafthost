@@ -336,7 +336,7 @@ fn newest_crash_report(server_dir: &Path) -> Option<PathBuf> {
             (modified, path)
         })
         .collect();
-    reports.sort_by(|left, right| right.0.cmp(&left.0));
+    reports.sort_by_key(|left| std::cmp::Reverse(left.0));
     reports.into_iter().next().map(|(_, path)| path)
 }
 

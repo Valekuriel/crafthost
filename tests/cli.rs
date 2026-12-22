@@ -65,6 +65,22 @@ fn normalized(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn run_probes(
+    args: &[&str],
+    config: AppConfig,
+    probes: crafthost::cli::CreateProbes,
+) -> (i32, String, String) {
+    let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = crafthost::cli::run_with_probes(&args, config, probes, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
 fn run_identity(
     args: &[&str],
     config: AppConfig,
@@ -489,6 +505,119 @@ fn a_busy_port_is_reported_before_the_version_download() {
     assert_eq!(code, 1);
     assert!(err.contains("already in use"), "{err}");
     drop(listener);
+}
+
+#[test]
+fn create_preflight_reports_a_busy_port_without_network_or_folder_changes() {
+    let scratch = Scratch::new();
+    let folder = scratch.0.join("busy-port-server");
+    let probes = crafthost::cli::CreateProbes {
+        port_free: Some(false),
+        java_ready: Some(true),
+        ..Default::default()
+    };
+    let (code, out, err) = run_probes(
+        &[
+            "create",
+            "--name",
+            "Alpha",
+            "--version",
+            "1.21.4",
+            "--port",
+            "25565",
+            "--dir",
+            folder.to_str().unwrap(),
+            "--accept-eula",
+        ],
+        AppConfig::default(),
+        probes,
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("already in use"), "{err}");
+    assert!(err.contains("hint: Use --port with a free port"), "{err}");
+    assert!(
+        !out.contains("Loading the Minecraft version list"),
+        "preflight must stop before the network fetch: {out}"
+    );
+    assert!(!folder.exists(), "no server folder may be created");
+}
+
+#[test]
+fn create_preflight_reports_missing_java_that_cannot_be_downloaded() {
+    let scratch = Scratch::new();
+    let folder = scratch.0.join("no-java-server");
+    let probes = crafthost::cli::CreateProbes {
+        port_free: Some(true),
+        java_ready: Some(false),
+        java_download_error: Some("test network offline".to_string()),
+        ..Default::default()
+    };
+    let (code, out, err) = run_probes(
+        &[
+            "create",
+            "--name",
+            "Alpha",
+            "--version",
+            "1.21.4",
+            "--port",
+            "25565",
+            "--dir",
+            folder.to_str().unwrap(),
+            "--accept-eula",
+        ],
+        AppConfig::default(),
+        probes,
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("Java 21"), "{err}");
+    assert!(err.contains("could not be downloaded"), "{err}");
+    assert!(err.contains("test network offline"), "{err}");
+    assert!(err.contains("hint: Install Java 21"), "{err}");
+    assert!(
+        !out.contains("Loading the Minecraft version list"),
+        "preflight must stop before the network fetch: {out}"
+    );
+    assert!(!folder.exists(), "no server folder may be created");
+}
+
+#[test]
+fn create_preflight_reports_too_little_disk_space() {
+    let scratch = Scratch::new();
+    let folder = scratch.0.join("low-disk-server");
+    let probes = crafthost::cli::CreateProbes {
+        port_free: Some(true),
+        java_ready: Some(true),
+        disk_free_bytes: Some(200 * 1024 * 1024),
+        ..Default::default()
+    };
+    let (code, out, err) = run_probes(
+        &[
+            "create",
+            "--name",
+            "Alpha",
+            "--version",
+            "1.21.4",
+            "--port",
+            "25565",
+            "--dir",
+            folder.to_str().unwrap(),
+            "--accept-eula",
+        ],
+        AppConfig::default(),
+        probes,
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("Only 200.0 MB are free on this drive"),
+        "{err}"
+    );
+    assert!(err.contains("at least 2.0 GB"), "{err}");
+    assert!(err.contains("hint: Use --dir"), "{err}");
+    assert!(
+        !out.contains("Loading the Minecraft version list"),
+        "preflight must stop before the network fetch: {out}"
+    );
+    assert!(!folder.exists(), "no server folder may be created");
 }
 
 #[test]

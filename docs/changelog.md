@@ -22,6 +22,13 @@ Publisher: Valekuriel.
   `logs/latest.log`, names the likely cause (out of memory, old Java, busy
   port, EULA, mod mismatch, damaged world, broken server file, Java crash or
   bad start options) and suggests the next step.
+- `crafthost create` now runs the same preflight checks as the Server
+  Assistant before it touches the network or creates a folder: Java (present
+  or downloaded through the shared cache), memory, port, folder, disk space,
+  EULA, existing invite tunnels and loader. It prints the same findings with
+  actionable hints for --port, --ram, --dir and --accept-eula, creates the
+  server through the same NewServerForm path as the desktop app, and picks a
+  free default folder when the usual name is already in use.
 
 ## 0.4.5
 
