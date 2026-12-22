@@ -850,6 +850,11 @@ fn handle_enter(app: &mut App, view: &mut View) -> bool {
                             None => (format!("Stopping {name}..."), false),
                         });
                     } else {
+                        app.log_audit(
+                            crate::audit::action::SERVER_START,
+                            name.clone(),
+                            "Start requested",
+                        );
                         app.start_server_with_firewall(&id, false);
                         view.message = Some(match app.action_error.take() {
                             Some(error) => (error, true),
@@ -1714,6 +1719,31 @@ mod tests {
             );
         }
         assert!(!app.live_status_of(&server_id).is_active());
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn starting_from_the_tui_writes_a_start_audit_entry() {
+        let (mut app, temp) = test_app();
+        let id = app.cfg.servers[0].id.clone();
+        let mut view_state = View {
+            screen: Screen::Server(id.clone()),
+            selected: 0,
+            action: 0,
+            message: None,
+            dirty: true,
+            painted: Vec::new(),
+            motd: None,
+        };
+        let (quit, _) = apply_key(&mut app, &mut view_state, Key::Enter);
+        assert!(!quit);
+        assert!(
+            app.users_ui
+                .audit_entries
+                .iter()
+                .any(|entry| entry.action == crate::audit::action::SERVER_START),
+            "a start attempt from the TUI must be audited"
+        );
         let _ = std::fs::remove_dir_all(temp);
     }
 

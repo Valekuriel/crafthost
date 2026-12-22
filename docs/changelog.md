@@ -57,3 +57,4 @@ Crafthost 0.4.5 by Valekuriel. This is a normal update, not a mandatory one.
   and update relaunches open no console window either.
 - Tab completion for bash, zsh, fish and PowerShell now lists the current commands (`login`, `logout`, `gui`, `help`) and the `node` and `create` options (`node serve`, `node pair`, `--panel`, `--token-file`, `--world`, `--pro-mode`, `--accept-eula`).
 - The terminal interface now enforces view-only shares: Start, Stop, Backup and the Backups screen show a clear refusal and change nothing. The TUI start path no longer bypasses the control-access check.
+- Starting a server from the CLI or the terminal interface now writes a `Server start` entry to the audit log, like a start from the desktop app or web panel. Stop, restart and backup entries are unchanged.

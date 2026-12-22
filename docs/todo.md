@@ -17,6 +17,11 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] CLI and TUI start attempts write the `Server start` audit entry under
+  the signed-in account, matching the desktop and web paths. Covered by
+  `cli::tests::start_and_wait_logs_a_start_audit_entry_before_the_launch_attempt`
+  and `tui::tests::starting_from_the_tui_writes_a_start_audit_entry`.
+
 - [x] The terminal interface enforces control access for Start, Stop, Backup
   and the Backups screen. A view-only account gets a clear refusal and the
   server stays stopped. Covered by

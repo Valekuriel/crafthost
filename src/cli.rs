@@ -1467,6 +1467,7 @@ fn start_and_wait(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), Fa
     let _ = writeln!(out, "Starting {name}...");
     let _ = out.flush();
     app.action_error = None;
+    app.log_audit(audit::action::SERVER_START, name.clone(), "Start requested");
     app.start_server_with_firewall(id, false);
     let deadline = Instant::now() + Duration::from_secs(600);
     let mut seen = HashMap::new();
@@ -3464,6 +3465,36 @@ mod tests {
 
     /// The two guided-create default tests probe the same real loopback port.
     static GUIDED_DEFAULTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn start_and_wait_logs_a_start_audit_entry_before_the_launch_attempt() {
+        let temp = std::env::temp_dir().join(format!(
+            "crafthost-cli-start-audit-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+        let mut server = ServerConfig::new("Solo", temp.clone());
+        server.software = "Paper".to_string();
+        server.version = "1.21.4".to_string();
+        let config = AppConfig {
+            servers: vec![server],
+            ..Default::default()
+        };
+        let mut app = headless_app(config);
+        let id = app.cfg.servers[0].id.clone();
+        let mut out = Vec::new();
+        let result = start_and_wait(&mut app, &id, &mut out);
+        assert!(result.is_err(), "a missing launch target must fail");
+        assert!(
+            app.users_ui.audit_entries.iter().any(|entry| {
+                entry.action == audit::action::SERVER_START && entry.target == "Solo"
+            }),
+            "a CLI start attempt must be audited"
+        );
+        let _ = fs::remove_dir_all(temp);
+    }
 
     #[test]
     fn tab_completions_list_every_documented_command_and_option() {
