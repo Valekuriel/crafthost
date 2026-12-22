@@ -60,6 +60,7 @@ pub enum CheckKind {
     Java,
     Memory,
     Port,
+    Folder,
     Disk,
     Eula,
     Tunnel,
@@ -100,6 +101,9 @@ pub struct Input<'a> {
     pub port: u16,
     pub port_owner: Option<&'a str>,
     pub port_free: bool,
+    /// The folder rule result from `wizard::folder_problem` or
+    /// `wizard::node_folder_problem`. None means the folder can be used.
+    pub folder_error: Option<&'a str>,
     pub disk_free_bytes: Option<u64>,
     pub eula_accepted: bool,
     pub existing_tunnels: usize,
@@ -129,6 +133,7 @@ impl Default for Input<'_> {
             port: 25565,
             port_owner: None,
             port_free: true,
+            folder_error: None,
             disk_free_bytes: None,
             eula_accepted: false,
             existing_tunnels: 0,
@@ -282,6 +287,29 @@ pub fn check_port(input: &Input) -> Finding {
             title: "Port",
             severity: Severity::Ok,
             detail: format!("Port {} is free.", input.port),
+            fix: None,
+        },
+    }
+}
+
+pub fn check_folder(input: &Input) -> Finding {
+    match input.folder_error {
+        Some(problem) => Finding {
+            kind: CheckKind::Folder,
+            title: "Folder",
+            severity: Severity::Problem,
+            detail: problem.to_string(),
+            fix: Some(Fix::ChooseFolder),
+        },
+        None => Finding {
+            kind: CheckKind::Folder,
+            title: "Folder",
+            severity: Severity::Ok,
+            detail: if input.remote {
+                "The folder path has the right shape for the node.".to_string()
+            } else {
+                "The folder is new or empty.".to_string()
+            },
             fix: None,
         },
     }
@@ -476,6 +504,7 @@ pub fn evaluate(input: &Input) -> Vec<Finding> {
         check_java(input),
         check_memory(input),
         check_port(input),
+        check_folder(input),
         check_disk(input),
         check_eula(input),
         check_tunnel(input),
@@ -504,6 +533,7 @@ mod tests {
             players: 10,
             port: 25565,
             port_free: true,
+            folder_error: None,
             disk_free_bytes: Some(10 * 1024 * 1024 * 1024),
             eula_accepted: true,
             loader_ready: true,
@@ -514,7 +544,7 @@ mod tests {
     #[test]
     fn a_ready_server_has_no_findings_that_block_creation() {
         let findings = evaluate(&base());
-        assert_eq!(findings.len(), 7);
+        assert_eq!(findings.len(), 8);
         assert!(findings.iter().all(|finding| !finding.is_problem()));
         assert!(findings.iter().all(|finding| finding.fix.is_none()));
     }
@@ -549,6 +579,14 @@ mod tests {
         assert_eq!(port.severity, Severity::Problem);
         assert_eq!(port.fix, Some(Fix::FindFreePort));
         assert!(port.detail.contains("already used by Other server"));
+
+        let folder = Input {
+            folder_error: Some("This folder is not empty. Choose a new folder or an empty one."),
+            ..base()
+        };
+        let folder = check_folder(&folder);
+        assert_eq!(folder.severity, Severity::Problem);
+        assert_eq!(folder.fix, Some(Fix::ChooseFolder));
 
         let disk = findings
             .iter()

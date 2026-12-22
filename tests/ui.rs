@@ -723,6 +723,95 @@ fn wizard_review_shows_preflight_fixes_and_applies_them_in_one_click() {
         .is_none());
 }
 
+#[test]
+fn quick_setup_lands_on_review_with_recommended_defaults() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.releases = vec!["1.21.4".to_string()];
+    app.java_auto_download = false;
+    app.java_list = vec![JavaInstall {
+        path: "C:\\Java\\21\\bin\\java.exe".to_string(),
+        version: Some("21.0.1".to_string()),
+    }];
+    app.open_server_assistant();
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    harness.get_by_label("Quick setup").click();
+    harness.run_steps(2);
+    let w = &harness.state().wizard;
+    assert!(w.open);
+    assert_eq!(w.step, Step::Review);
+    assert_eq!(w.software, ServerFlavor::Paper);
+    assert_eq!(w.version, "1.21.4");
+    assert_eq!(w.purpose, crafthost::wizard::Purpose::Friends);
+    assert_eq!(w.players, 10);
+    assert!(w.ram_mb >= 1024);
+    assert!(w.accept_eula);
+    assert!(!w.invite_friends);
+    assert!((1024..=65535).contains(&w.port));
+    assert!(!w.folder.is_empty());
+    assert!(!harness.get_by_label("Create server").is_disabled());
+}
+
+#[test]
+fn guided_setup_walks_every_step_with_back_and_next() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.releases = vec!["1.21.4".to_string()];
+    app.java_auto_download = false;
+    app.open_server_assistant();
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    harness.get_by_label("Guided setup").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().wizard.step, Step::Purpose);
+
+    harness.get_by_label("Modded server").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().wizard.software, ServerFlavor::Fabric);
+    assert_eq!(harness.state().wizard.players, 15);
+
+    harness.get_by_label("Next").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().wizard.step, Step::Software);
+    harness.get_by_label("Back").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().wizard.step, Step::Purpose);
+
+    let forward = [
+        Step::Software,
+        Step::Identity,
+        Step::Port,
+        Step::Memory,
+        Step::World,
+        Step::Access,
+        Step::Pro,
+        Step::Review,
+    ];
+    for expected in forward {
+        harness.get_by_label("Next").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().wizard.step, expected);
+        if expected == Step::Access {
+            assert!(harness
+                .query_by_label("I accept the Minecraft EULA")
+                .is_some());
+            assert!(harness
+                .query_by_label("Invite friends outside your network (playit.gg tunnel)")
+                .is_some());
+            harness.get_by_label("I accept the Minecraft EULA").click();
+            harness.run_steps(2);
+            assert!(harness.state().wizard.accept_eula);
+        }
+    }
+}
+
 fn compare_with_baseline(image: &image::RgbaImage, name: &str) {
     // The committed PNGs were rendered by Windows. Linux font metrics and
     // anti-aliasing differ, so CI still runs every layout and interaction

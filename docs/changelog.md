@@ -11,6 +11,12 @@ Publisher: Valekuriel.
   a one-click fix such as Download Java, Use ... MB, Find a free port, Choose
   another folder, Accept the Minecraft EULA, Set up playit.gg or Try again.
   A red check keeps Create server disabled until it is fixed.
+- Quick setup now lands on the Review step with recommended values and the
+  preflight checks, so one click creates the server. Guided setup walks through
+  purpose, software, name and folder, port, memory, world, access (including
+  the EULA and invite choice) and Pro Mode, with valid defaults on every step
+  and Back/Next navigation. Quick setup also picks a free folder name when the
+  default folder is already in use.
 
 ## 0.4.5
 

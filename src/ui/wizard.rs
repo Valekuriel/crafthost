@@ -177,6 +177,11 @@ impl App {
         } else {
             minecraft::port_is_available(self.wizard.port)
         };
+        let folder_error = if remote_node {
+            wizard::node_folder_problem(std::path::Path::new(self.wizard.folder.trim()))
+        } else {
+            wizard::folder_problem(std::path::Path::new(self.wizard.folder.trim()), &servers)
+        };
         let disk_free = if remote_node {
             None
         } else {
@@ -197,6 +202,7 @@ impl App {
             port: self.wizard.port,
             port_owner: port_other.as_deref(),
             port_free,
+            folder_error: folder_error.as_deref(),
             disk_free_bytes: disk_free,
             eula_accepted: self.wizard.accept_eula,
             existing_tunnels: servers
@@ -778,12 +784,7 @@ impl App {
                         }
                         ui.add_space(6.0);
                         let name_ok = wizard::name_problem(&w.name).is_none();
-                        let folder_ok = if remote_node {
-                            wizard::node_folder_problem(std::path::Path::new(&w.folder)).is_none()
-                        } else {
-                            wizard::folder_problem(std::path::Path::new(&w.folder), &servers)
-                                .is_none()
-                        };
+                        let folder_ok = folder_error.is_none();
                         let other = server_ports
                             .iter()
                             .find(|(port, _)| *port == w.port)
@@ -891,6 +892,7 @@ impl App {
             Some(Action::Quick) => {
                 let reserved: Vec<u16> = server_ports.iter().map(|(port, _)| *port).collect();
                 self.wizard.apply_quick_defaults(total_mb, &reserved);
+                self.wizard.sync_folder(&wizard::default_base());
                 self.wizard.step = Step::Review;
                 self.wizard.error = None;
             }

@@ -241,7 +241,7 @@ impl Wizard {
             self.version = latest.to_string();
         }
         self.name = "My Minecraft server".to_string();
-        self.folder = default_folder(base, &self.name)
+        self.folder = default_free_folder(base, &self.name)
             .to_string_lossy()
             .to_string();
         self.folder_auto = true;
@@ -292,13 +292,14 @@ impl Wizard {
         self.import_world = None;
         self.online_mode = true;
         self.whitelist = false;
+        self.accept_eula = true;
         self.invite_friends = false;
         self.pro_mode = false;
     }
 
     pub fn sync_folder(&mut self, base: &Path) {
         if self.folder_auto {
-            self.folder = default_folder(base, &self.name)
+            self.folder = default_free_folder(base, &self.name)
                 .to_string_lossy()
                 .to_string();
         }
@@ -395,6 +396,34 @@ pub fn default_base() -> PathBuf {
 
 pub fn default_folder(base: &Path, name: &str) -> PathBuf {
     base.join(folder_name(name))
+}
+
+/// The default folder, with a numeric suffix when the plain name already
+/// belongs to a folder that is not empty. Quick setup must always propose a
+/// folder that the Create button can actually use.
+pub fn default_free_folder(base: &Path, name: &str) -> PathBuf {
+    let stem = folder_name(name);
+    let first = base.join(&stem);
+    if folder_is_free(&first) {
+        return first;
+    }
+    for number in 2..=999 {
+        let candidate = base.join(format!("{stem}-{number}"));
+        if folder_is_free(&candidate) {
+            return candidate;
+        }
+    }
+    first
+}
+
+fn folder_is_free(path: &Path) -> bool {
+    if !path.exists() {
+        return true;
+    }
+    match std::fs::read_dir(path) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(_) => false,
+    }
 }
 
 /// A safe folder name. Only ASCII letters, digits, dash, underscore and dot
@@ -844,6 +873,21 @@ mod tests {
     }
 
     #[test]
+    fn default_folder_skips_a_folder_that_is_already_in_use() {
+        let base = scratch("default-free");
+        let first = default_free_folder(&base, "My Minecraft server");
+        assert_eq!(first.file_name().unwrap(), "My-Minecraft-server");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::write(first.join("server.jar"), b"jar").unwrap();
+        let second = default_free_folder(&base, "My Minecraft server");
+        assert_eq!(second.file_name().unwrap(), "My-Minecraft-server-2");
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("server.jar"), b"jar").unwrap();
+        let third = default_free_folder(&base, "My Minecraft server");
+        assert_eq!(third.file_name().unwrap(), "My-Minecraft-server-3");
+    }
+
+    #[test]
     fn quick_defaults_are_ready_to_create() {
         let mut wizard = Wizard::default();
         wizard.open_chooser(Path::new("C:/base"), Some("1.21.4"), &[]);
@@ -853,6 +897,8 @@ mod tests {
         assert!(wizard.online_mode);
         assert_eq!(wizard.world, WorldChoice::New);
         assert!(wizard.ram_mb >= 1024);
+        assert!(wizard.accept_eula);
+        assert!(!wizard.invite_friends);
         assert!(name_problem(&wizard.name).is_none());
     }
 }
