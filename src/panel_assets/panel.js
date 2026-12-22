@@ -3421,12 +3421,13 @@
   }
 
   async function loadAccount() {
+    setFieldError('account-load-error', '');
     try {
       const data = await api('/api/account');
       state.account = data.account;
       state.roles = data.roles || state.roles;
     } catch (error) {
-      if (error.status !== 401) showNotice(error.message, true);
+      if (error.status !== 401) setFieldError('account-load-error', error.message);
       return;
     }
     renderAccount();

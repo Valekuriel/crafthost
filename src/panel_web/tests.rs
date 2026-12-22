@@ -2443,6 +2443,7 @@ fn static_bundle_has_accounts_and_own_account_views() {
         "id=\"account-new-password\"",
         "id=\"account-confirm-password\"",
         "id=\"account-password-hint\"",
+        "id=\"account-load-error\"",
         "Change password",
         "data-view=\"accounts\"",
         "data-view=\"account\"",
@@ -2461,6 +2462,7 @@ fn static_bundle_has_accounts_and_own_account_views() {
         "account-password-form",
         "Password changed",
         "Display name saved",
+        "setFieldError('account-load-error', error.message);",
     ] {
         assert!(js.contains(marker), "JS missing {marker}");
     }

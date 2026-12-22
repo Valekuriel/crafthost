@@ -17,6 +17,11 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] Web panel account load failures show in a dedicated error line at the
+  top of the Your account page instead of inside the form success boxes.
+  Covered by
+  `panel_web::tests::static_bundle_has_accounts_and_own_account_views`.
+
 - [x] CLI and TUI start attempts write the `Server start` audit entry under
   the signed-in account, matching the desktop and web paths. Covered by
   `cli::tests::start_and_wait_logs_a_start_audit_entry_before_the_launch_attempt`
