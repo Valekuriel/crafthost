@@ -1345,13 +1345,17 @@ fn print_list(app: &App, out: &mut dyn Write) -> Result<(), Failure> {
         "NAME", "STATE", "VERSION", "SOFTWARE", "PORT"
     );
     for server in visible {
-        let state = app.status_of(&server.id);
+        let state_label = if app.server_node_offline(&server.id) {
+            "Node offline".to_string()
+        } else {
+            app.status_of(&server.id).label().to_string()
+        };
         let port = Properties::load(&server.dir).port();
         let _ = writeln!(
             out,
             "{:<24} {:<20} {:<10} {:<10} {:>5}",
             server.name,
-            state.label(),
+            state_label,
             if server.version.is_empty() {
                 "-"
             } else {
@@ -1374,7 +1378,12 @@ fn print_status(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), Fail
         .find(id)
         .cloned()
         .ok_or_else(|| Failure::new("that server is no longer configured."))?;
-    let state = app.status_of(id);
+    let node_offline = app.server_node_offline(id);
+    let state_label = if node_offline {
+        "Node offline".to_string()
+    } else {
+        app.status_of(id).label().to_string()
+    };
     let port = Properties::load(&server.dir).port();
     let (pid, uptime, players) = app
         .runtimes
@@ -1388,7 +1397,10 @@ fn print_status(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), Fail
         })
         .unwrap_or((None, None, None));
     let _ = writeln!(out, "Name: {}", server.name);
-    let _ = writeln!(out, "State: {}", state.label());
+    let _ = writeln!(out, "State: {state_label}");
+    if node_offline {
+        let _ = writeln!(out, "Last contact: {}", app.server_last_contact_label(id));
+    }
     let _ = writeln!(
         out,
         "Software: {} {}",

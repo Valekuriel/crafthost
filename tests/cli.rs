@@ -601,6 +601,26 @@ fn empty_configs_list_an_actionable_hint_instead_of_failing() {
 }
 
 #[test]
+fn cli_list_and_status_mark_servers_on_an_offline_node() {
+    let servers = Scratch::new();
+    let mut config = AppConfig::default();
+    let mut remote = server("Remote", &servers.0.join("remote"), 25573);
+    remote.node_id = "missing-node".to_string();
+    config.servers.push(remote);
+
+    let (code, out, err) = run(&["list"], config.clone());
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("Remote") && out.contains("Node offline"),
+        "{out}"
+    );
+    let (code, out, err) = run(&["status", "Remote"], config);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("State: Node offline"), "{out}");
+    assert!(out.contains("Last contact: never"), "{out}");
+}
+
+#[test]
 fn node_command_is_documented_and_rejects_bad_options_without_listening() {
     let (code, out, err) = run(&["--help"], AppConfig::default());
     assert_eq!(code, 0, "{err}");

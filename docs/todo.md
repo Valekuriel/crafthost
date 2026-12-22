@@ -17,6 +17,11 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] `crafthost list` and `crafthost status` show Node offline for servers on
+  a missing or disabled node, and status prints the last contact time.
+  Covered by
+  `tests/cli.rs::cli_list_and_status_mark_servers_on_an_offline_node`.
+
 - [x] TUI servers on an offline node show Node offline in the main list and
   on the server screen, plus the last contact time. Covered by
   `tui::tests::offline_node_servers_are_marked_in_the_tui`.

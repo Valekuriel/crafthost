@@ -62,3 +62,4 @@ Crafthost 0.4.5 by Valekuriel. This is a normal update, not a mandatory one.
 - When the browser loses the connection to the web panel, actions and sign-in now explain that the panel cannot be reached and should be started or checked, instead of showing the browser's raw `Failed to fetch` message.
 - The terminal interface now offers Restart server on the server screen. It follows the same control-access rule and reports when the server is not running.
 - The terminal interface now marks servers on an offline node as Node offline in the server list and on the server screen, with the last contact time, instead of showing the old local state.
+- `crafthost list` and `crafthost status` now show Node offline for a server on a disabled or missing node, and status adds the last contact time instead of showing the old local state.
