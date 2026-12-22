@@ -17,6 +17,11 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] Tab completion for all four shells lists every documented command
+  (`login`, `logout`, `gui`, `help`) and the current `node` and `create`
+  options. Covered by
+  `cli::tests::tab_completions_list_every_documented_command_and_option`.
+
 - [x] Web panel create-server errors and audit errors show inside their own
   views. The create form has an inline error line, a node hint with the chosen
   node's free memory and disk space, a clear reason with Create disabled while

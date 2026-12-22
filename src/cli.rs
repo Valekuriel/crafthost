@@ -3333,10 +3333,11 @@ const BASH_COMPLETION: &str = r#"_crafthost() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    commands="list status start stop restart logs create backup mode node open completions tui help"
+    commands="list status start stop restart logs create backup login logout mode node gui open completions tui help"
     case "$prev" in
-        mode) COMPREPLY=( $(compgen -W "install portable" -- "$cur") ); return 0;;
+        mode) COMPREPLY=( $(compgen -W "install portable --path" -- "$cur") ); return 0;;
         completions) COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "$cur") ); return 0;;
+        node) COMPREPLY=( $(compgen -W "serve pair --panel --token --token-file --name --help" -- "$cur") ); return 0;;
         --software) COMPREPLY=( $(compgen -W "paper vanilla fabric quilt forge neoforge" -- "$cur") ); return 0;;
         --ram) COMPREPLY=( $(compgen -W "2G 4G 6G 8G" -- "$cur") ); return 0;;
     esac
@@ -3346,8 +3347,14 @@ const BASH_COMPLETION: &str = r#"_crafthost() {
     fi
     case "${COMP_WORDS[1]}" in
         logs) COMPREPLY=( $(compgen -W "--follow" -- "$cur") );;
-        create) COMPREPLY=( $(compgen -W "--software --version --port --ram --dir" -- "$cur") );;
+        create) COMPREPLY=( $(compgen -W "--name --software --version --port --ram --dir --world --pro-mode --accept-eula" -- "$cur") );;
         mode) COMPREPLY=( $(compgen -W "install portable --path" -- "$cur") );;
+        node)
+            case "${COMP_WORDS[2]}" in
+                serve) COMPREPLY=( $(compgen -W "--port --bind --help" -- "$cur") );;
+                pair) COMPREPLY=( $(compgen -W "--address --port --help" -- "$cur") );;
+                *) COMPREPLY=( $(compgen -W "serve pair --panel --token --token-file --name --help" -- "$cur") );;
+            esac;;
     esac
 }
 complete -F _crafthost crafthost
@@ -3365,11 +3372,15 @@ _crafthost() {
         'logs:Show server logs'
         'create:Create a server'
         'backup:Back up a server'
+        'login:Sign in for command-line commands'
+        'logout:Forget the command-line sign-in'
         'mode:Install or remove the PATH entry'
         'node:Run the headless local node agent'
+        'gui:Open the desktop app'
         'open:Open the desktop app'
         'completions:Install tab completion'
         'tui:Open the terminal interface'
+        'help:Show this help'
     )
     _arguments -C '1: :->command' '*::arg:->args'
     case $state in
@@ -3377,9 +3388,9 @@ _crafthost() {
         args)
             case $words[1] in
                 mode) _values 'mode' install portable;;
-                node) _arguments '--port[node port]:port:';;
+                node) _arguments '--panel[panel URL]:url:' '--token[node token]:token:' '--token-file[token file]:file:_files' '--name[node name]:name:' '1: :((serve pair))' '--port[port]:port:' '--bind[bind address]:address:' '--address[panel address]:url:' '--help[show help]';;
                 completions) _values 'shell' bash zsh fish powershell;;
-                create) _arguments '--software[server software]:software:(paper vanilla fabric quilt forge neoforge)' '--version[Minecraft version]:version:' '--port[server port]:port:' '--ram[maximum memory]:size:' '--dir[server folder]:folder:_directories';;
+                create) _arguments '--name[server name]:name:' '--software[server software]:software:(paper vanilla fabric quilt forge neoforge)' '--version[Minecraft version]:version:' '--port[server port]:port:' '--ram[maximum memory]:size:' '--dir[server folder]:folder:_directories' '--world[new world or import path]:world:' '--pro-mode[leave jar and launch to you]' '--accept-eula[accept the Minecraft EULA]';;
                 logs) _arguments '--follow[follow new log lines]';;
             esac;;
     esac
@@ -3396,29 +3407,47 @@ complete -c crafthost -n '__fish_use_subcommand' -a restart -d 'Restart a runnin
 complete -c crafthost -n '__fish_use_subcommand' -a logs -d 'Show server logs'
 complete -c crafthost -n '__fish_use_subcommand' -a create -d 'Create a server'
 complete -c crafthost -n '__fish_use_subcommand' -a backup -d 'Back up a server'
+complete -c crafthost -n '__fish_use_subcommand' -a login -d 'Sign in for command-line commands'
+complete -c crafthost -n '__fish_use_subcommand' -a logout -d 'Forget the command-line sign-in'
 complete -c crafthost -n '__fish_use_subcommand' -a mode -d 'Change the Windows PATH mode'
 complete -c crafthost -n '__fish_use_subcommand' -a node -d 'Run the headless local node agent'
+complete -c crafthost -n '__fish_use_subcommand' -a gui -d 'Open the desktop app'
 complete -c crafthost -n '__fish_use_subcommand' -a open -d 'Open the desktop app'
 complete -c crafthost -n '__fish_use_subcommand' -a completions -d 'Install tab completion'
 complete -c crafthost -n '__fish_use_subcommand' -a tui -d 'Open the terminal interface'
+complete -c crafthost -n '__fish_use_subcommand' -a help -d 'Show this help'
 complete -c crafthost -n '__fish_seen_subcommand_from mode' -a 'install portable'
 complete -c crafthost -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish powershell'
+complete -c crafthost -n '__fish_seen_subcommand_from node' -a 'serve pair'
+complete -c crafthost -n '__fish_seen_subcommand_from node' -l panel -d 'Panel URL'
+complete -c crafthost -n '__fish_seen_subcommand_from node' -l token -d 'Node token'
+complete -c crafthost -n '__fish_seen_subcommand_from node' -l token-file -d 'Token file'
+complete -c crafthost -n '__fish_seen_subcommand_from node' -l name -d 'Node name'
+complete -c crafthost -n '__fish_seen_subcommand_from node' -l port -d 'Node port'
+complete -c crafthost -n '__fish_seen_subcommand_from node' -l bind -d 'Bind address'
+complete -c crafthost -n '__fish_seen_subcommand_from node' -l address -d 'Panel address'
+complete -c crafthost -n '__fish_seen_subcommand_from create' -l name -d 'Server name'
 complete -c crafthost -n '__fish_seen_subcommand_from create' -l software -a 'paper vanilla fabric quilt forge neoforge'
 complete -c crafthost -n '__fish_seen_subcommand_from create' -l version -d 'Minecraft version'
 complete -c crafthost -n '__fish_seen_subcommand_from create' -l port -d 'Server port'
 complete -c crafthost -n '__fish_seen_subcommand_from create' -l ram -d 'Maximum memory'
+complete -c crafthost -n '__fish_seen_subcommand_from create' -l dir -d 'Server folder'
+complete -c crafthost -n '__fish_seen_subcommand_from create' -l world -d 'New world or import path'
+complete -c crafthost -n '__fish_seen_subcommand_from create' -l pro-mode -d 'Leave jar and launch to you'
+complete -c crafthost -n '__fish_seen_subcommand_from create' -l accept-eula -d 'Accept the Minecraft EULA'
 complete -c crafthost -n '__fish_seen_subcommand_from logs' -l follow -d 'Follow new log lines'
 "#;
 
 const POWERSHELL_COMPLETION: &str = r#"Register-ArgumentCompleter -Native -CommandName crafthost -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    $commands = @('list', 'status', 'start', 'stop', 'restart', 'logs', 'create', 'backup', 'mode', 'node', 'open', 'completions', 'tui')
+    $commands = @('list', 'status', 'start', 'stop', 'restart', 'logs', 'create', 'backup', 'login', 'logout', 'mode', 'node', 'gui', 'open', 'completions', 'tui', 'help')
     $words = $commandAst.ToString().Split(' ')
     $choices = if ($words.Count -le 1) { $commands } else {
         switch ($words[1]) {
-            'mode' { @('install', 'portable') }
+            'mode' { @('install', 'portable', '--path') }
             'completions' { @('bash', 'zsh', 'fish', 'powershell') }
-            'create' { @('--software', '--version', '--port', '--ram', '--dir') }
+            'node' { @('serve', 'pair', '--panel', '--token', '--token-file', '--name', '--port', '--bind', '--address', '--help') }
+            'create' { @('--name', '--software', '--version', '--port', '--ram', '--dir', '--world', '--pro-mode', '--accept-eula') }
             'logs' { @('--follow') }
             default { @() }
         }
@@ -3435,6 +3464,78 @@ mod tests {
 
     /// The two guided-create default tests probe the same real loopback port.
     static GUIDED_DEFAULTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn tab_completions_list_every_documented_command_and_option() {
+        let commands = [
+            "list",
+            "status",
+            "start",
+            "stop",
+            "restart",
+            "logs",
+            "create",
+            "backup",
+            "login",
+            "logout",
+            "mode",
+            "node",
+            "gui",
+            "open",
+            "completions",
+            "tui",
+            "help",
+        ];
+        let bash_commands = BASH_COMPLETION
+            .split("commands=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("bash command list");
+        for command in commands {
+            assert!(
+                bash_commands.split_whitespace().any(|item| item == command),
+                "bash completion is missing {command}"
+            );
+            assert!(
+                ZSH_COMPLETION.contains(&format!("'{command}:")),
+                "zsh completion is missing {command}"
+            );
+            assert!(
+                FISH_COMPLETION.contains(&format!("-a {command} -d")),
+                "fish completion is missing {command}"
+            );
+            assert!(
+                POWERSHELL_COMPLETION.contains(&format!("'{command}'")),
+                "PowerShell completion is missing {command}"
+            );
+        }
+        for option in [
+            "accept-eula",
+            "pro-mode",
+            "world",
+            "panel",
+            "token-file",
+            "bind",
+            "address",
+        ] {
+            assert!(
+                BASH_COMPLETION.contains(&format!("--{option}")),
+                "bash completion is missing --{option}"
+            );
+            assert!(
+                ZSH_COMPLETION.contains(&format!("--{option}")),
+                "zsh completion is missing --{option}"
+            );
+            assert!(
+                FISH_COMPLETION.contains(&format!("-l {option}")),
+                "fish completion is missing -l {option}"
+            );
+            assert!(
+                POWERSHELL_COMPLETION.contains(&format!("'--{option}'")),
+                "PowerShell completion is missing --{option}"
+            );
+        }
+    }
 
     #[test]
     fn parses_the_documented_commands() {

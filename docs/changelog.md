@@ -55,3 +55,4 @@ Crafthost 0.4.5 by Valekuriel. This is a normal update, not a mandatory one.
   its answers from the terminal, and the terminal UI receives keys again. A
   double-click still opens the desktop window without leaving a console behind,
   and update relaunches open no console window either.
+- Tab completion for bash, zsh, fish and PowerShell now lists the current commands (`login`, `logout`, `gui`, `help`) and the `node` and `create` options (`node serve`, `node pair`, `--panel`, `--token-file`, `--world`, `--pro-mode`, `--accept-eula`).
