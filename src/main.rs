@@ -1,4 +1,7 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// The executable stays a console program on Windows, also in release builds, so
+// cmd and PowerShell wait for CLI commands and the terminal UI reads its keys
+// from the attached console. A double click creates a private console; main
+// releases it before the desktop window opens.
 
 use std::ffi::OsString;
 
@@ -7,12 +10,16 @@ use crafthost::app::App;
 fn main() {
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
 
-    // A GUI-subsystem executable has no console of its own. Attach to the
-    // parent console before any output, so --version and CLI errors are seen
-    // in cmd and PowerShell. A double click has no parent console, so this
-    // still opens the window.
+    // A command started from cmd or PowerShell may not have inherited a usable
+    // console handle. Attach to the parent console before any output, so
+    // --version and CLI errors are seen there. A desktop launch has no CLI
+    // arguments and must not attach to another terminal's console.
     #[cfg(windows)]
-    let console_cp = attach_parent_console();
+    let console_cp = if args.is_empty() {
+        None
+    } else {
+        attach_parent_console()
+    };
 
     // A relaunch after an update carries an internal flag. Remove it before
     // CLI dispatch, so the new desktop process opens the window as intended.
@@ -52,10 +59,25 @@ fn main() {
         std::process::exit(code);
     }
 
+    // A double click or an update relaunch starts the desktop window without a
+    // terminal. Release the console that Windows created for this process so no
+    // extra console window stays behind the app.
+    #[cfg(windows)]
+    let detached_console = {
+        let gui_launch = args.is_empty()
+            || matches!(
+                args.first().and_then(|arg| arg.to_str()),
+                Some("gui" | "open")
+            );
+        gui_launch && detach_private_console()
+    };
+    #[cfg(not(windows))]
+    let detached_console = false;
+
     // No arguments in a terminal shows the short help and exits 0. A desktop
     // double click has no terminal, so it still opens the window below. An
     // update relaunch opens the window even when it inherited a terminal.
-    if !updated_relaunch {
+    if !updated_relaunch && !detached_console {
         use std::io::IsTerminal;
         if std::io::stdout().is_terminal() {
             print!("{}", crafthost::cli::HELP);
@@ -150,8 +172,45 @@ fn restore_console_cp(old: Option<u32>) {
     }
 }
 
+/// True only for a console that belongs to this process alone, which is what a
+/// double click or a desktop launcher gets. A console shared with cmd or
+/// PowerShell is left alone so command output stays visible.
+#[cfg(windows)]
+fn detach_private_console() -> bool {
+    use windows_sys::Win32::System::Console::{
+        FreeConsole, GetConsoleProcessList, GetConsoleWindow,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    unsafe {
+        let window = GetConsoleWindow();
+        if window.is_null() {
+            return false;
+        }
+        let mut processes = [0u32; 8];
+        let count = GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32);
+        if count == 1 && processes[0] == std::process::id() {
+            // Hide the window before releasing it so the desktop launch does not
+            // flash an empty console frame.
+            ShowWindow(window, SW_HIDE);
+            return FreeConsole() != 0;
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_windows_release_stays_a_console_program() {
+        // cmd and PowerShell only wait for console programs. Turning the
+        // release build into a GUI-subsystem program breaks interactive create
+        // and the terminal UI input again.
+        assert!(
+            !include_str!("main.rs").contains("windows_subsystem = \"windows\""),
+            "the release executable must stay a console program"
+        );
+    }
+
     #[test]
     fn startup_errors_mask_secrets_and_home_user_names() {
         let raw =

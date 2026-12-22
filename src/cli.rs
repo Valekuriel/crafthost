@@ -2333,17 +2333,22 @@ fn open_desktop(out: &mut dyn Write) -> Result<(), Failure> {
     }
     let exe = std::env::current_exe()
         .map_err(|error| Failure::new(format!("could not find the Crafthost program: {error}")))?;
-    std::process::Command::new(exe)
+    let mut command = std::process::Command::new(exe);
+    command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|error| {
-            Failure::hint(
-                format!("could not open the desktop app: {error}"),
-                "Start Crafthost without arguments from your desktop.",
-            )
-        })?;
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command.spawn().map_err(|error| {
+        Failure::hint(
+            format!("could not open the desktop app: {error}"),
+            "Start Crafthost without arguments from your desktop.",
+        )
+    })?;
     let _ = writeln!(out, "Opened the Crafthost desktop app.");
     Ok(())
 }

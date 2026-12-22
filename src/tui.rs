@@ -20,6 +20,10 @@ use crate::runtime::{read_log_tail, Status};
 
 const RESET: &str = "\x1b[0m";
 
+/// A console-program child started without its own console window.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 const DESKTOP_ENTRY: &str = "Open desktop";
 
 /// Header, two dividers, the message row, the job row and the footer. The
@@ -924,10 +928,17 @@ fn spawn_desktop() -> Result<(), String> {
     }
     let exe = std::env::current_exe()
         .map_err(|error| format!("Could not find the Crafthost program: {error}"))?;
-    std::process::Command::new(exe)
+    let mut command = std::process::Command::new(exe);
+    command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
         .spawn()
         .map(|_| ())
         .map_err(|error| format!("Could not open the desktop app: {error}"))

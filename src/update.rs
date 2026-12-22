@@ -888,7 +888,8 @@ pub fn launch_helper(
         return Err("could not locate the running Crafthost executable".to_string());
     }
     let _ = fs::remove_file(helper_error_path());
-    Command::new(staged)
+    let mut command = Command::new(staged);
+    command
         .arg(HELPER_FLAG)
         .arg(target)
         .arg(staged)
@@ -898,7 +899,13 @@ pub fn launch_helper(
         .arg(parent_pid.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
         .spawn()
         .map_err(|error| format!("could not start the update helper: {error}"))?;
     Ok(())
@@ -1115,12 +1122,19 @@ fn apply_update_helper(
             fs::rename(&temporary, &installed)
                 .map_err(|error| format!("could not install the verified update: {error}"))?;
         }
-        Command::new(&installed)
+        let mut relaunch = Command::new(&installed);
+        relaunch
             .arg(UPDATED_FLAG)
             .arg(version)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            relaunch.creation_flags(0x0800_0000);
+        }
+        relaunch
             .spawn()
             .map_err(|error| format!("the update was installed but did not relaunch: {error}"))?;
         Ok(())

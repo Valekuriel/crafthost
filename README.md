@@ -46,9 +46,10 @@ The same executable has a headless command line. A double click without
 arguments opens the desktop app; in a terminal, no arguments print the help.
 Any argument runs a command. `crafthost cli` (or `crafthost tui`) opens the
 interactive terminal UI, and `crafthost gui` (or `crafthost open`) opens the
-desktop app. On Windows the release executable keeps the GUI subsystem and
-attaches to the parent cmd or PowerShell console when arguments are present, so
-a double click still opens the window.
+desktop app. On Windows the release executable is a console program, so cmd and
+PowerShell wait for CLI commands, guided `create` reads its answers from the
+terminal and the terminal UI receives keys. A double click creates a private
+console; Crafthost releases it and opens the desktop window instead.
 
     crafthost list
     crafthost status <server>

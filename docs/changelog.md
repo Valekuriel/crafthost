@@ -43,3 +43,13 @@ Crafthost 0.4.5 by Valekuriel. This is a normal update, not a mandatory one.
   Back to servers button on desktop.
 - The player list form keeps each label attached to its field in one compact
   row instead of wrapping the reason field away from its label.
+- The Installed tab now explains why a resource pack cannot be served: the ZIP
+  needs a valid `pack.mcmeta` at its top level with `pack_format` or
+  `supported_formats`, or `min_format` and `max_format` on Minecraft 1.21.9 and
+  newer. A pack without these stays installed, but Minecraft would reject it
+  for players, so Crafthost does not offer it for serving.
+- The Windows release executable is now a console program. PowerShell and cmd
+  wait for `crafthost create` and `crafthost cli`, guided server creation reads
+  its answers from the terminal, and the terminal UI receives keys again. A
+  double-click still opens the desktop window without leaving a console behind,
+  and update relaunches open no console window either.

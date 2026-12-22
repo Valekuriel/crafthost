@@ -1491,6 +1491,58 @@ fn installed(
         );
         return;
     }
+    if available.contains(&ContentKind::ResourcePacks) {
+        let pack_rows: Vec<&InstalledRow> = browse
+            .installed_rows
+            .iter()
+            .filter(|row| row.kind == ContentKind::ResourcePacks)
+            .collect();
+        if !pack_rows.is_empty() {
+            let failed = pack_rows
+                .iter()
+                .filter(|row| {
+                    matches!(
+                        browse.pack_checks.get(&row.file_name.to_ascii_lowercase()),
+                        Some(Err(_))
+                    )
+                })
+                .count();
+            egui::Frame::new()
+                .fill(theme::input())
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Why some resource packs cannot be served")
+                            .size(10.5)
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Crafthost can serve a resource pack only when its ZIP has pack.mcmeta at \
+                             the top level with valid JSON and a pack format: pack_format or \
+                             supported_formats, or min_format and max_format on Minecraft 1.21.9 and \
+                             newer. A pack without these stays installed but cannot be sent to players, \
+                             because Minecraft would reject it for every player. Fix the ZIP, then \
+                             press Refresh folder.",
+                        )
+                        .size(9.5)
+                        .color(theme::muted()),
+                    );
+                    if failed > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "{failed} installed resource pack{} cannot be served; the reason is \
+                                 shown on its row.",
+                                if failed == 1 { "" } else { "s" }
+                            ))
+                            .size(9.5)
+                            .color(theme::red()),
+                        );
+                    }
+                });
+            ui.add_space(4.0);
+        }
+    }
     let height = ui.available_height().max(120.0);
     theme::scroll_area(
         ui,

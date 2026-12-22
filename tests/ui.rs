@@ -6913,6 +6913,17 @@ fn installed_resource_packs_are_checked_before_serving_and_modern_formats_work()
     assert!(harness
         .query_by_label("Cannot serve: pack.mcmeta is not at the zip root.")
         .is_some());
+    assert!(
+        harness
+            .query_by_label("Why some resource packs cannot be served")
+            .is_some(),
+        "the Installed tab must explain why a pack cannot be served"
+    );
+    assert!(harness
+        .query_by_label(
+            "2 installed resource packs cannot be served; the reason is shown on its row."
+        )
+        .is_some());
     assert!(harness.query_by_label("A-Dark.zip").is_some());
     assert!(harness.query_by_label("B-Legacy.zip").is_some());
     assert!(harness.query_by_label("readme.txt").is_none());
