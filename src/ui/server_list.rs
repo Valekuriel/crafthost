@@ -322,6 +322,21 @@ fn server_card(
                             );
                         }
                         theme::chip(ui, &format!("port {port}"), theme::muted());
+                        if !cfg.is_local_node(&app.node_identity.id) {
+                            let node_label = app
+                                .nodes
+                                .find(cfg.node_id.trim())
+                                .map(|node| node.name.clone())
+                                .filter(|name| !name.trim().is_empty())
+                                .unwrap_or_else(|| cfg.node_id.trim().to_string());
+                            if !node_label.is_empty() {
+                                theme::chip(
+                                    ui,
+                                    &format!("node {node_label}"),
+                                    theme::muted(),
+                                );
+                            }
+                        }
                     });
                     ui.add_space(if mobile { 6.0 } else { 8.0 });
                     ui.add(
@@ -453,8 +468,16 @@ fn library_summary(app: &App, servers: &[ServerConfig]) -> String {
         parts.push(format!("{} {verb} stopped", join_names(&stopped)));
     }
     let open_name = online.first().copied().unwrap_or(servers[0].name.as_str());
+    let place = if servers
+        .iter()
+        .all(|server| server.is_local_node(&app.node_identity.id))
+    {
+        "on this computer"
+    } else {
+        "in this library"
+    };
     format!(
-        "{} server{} on this computer. {}. Open {open_name} to see the console, players, files and backups.",
+        "{} server{} {place}. {}. Open {open_name} to see the console, players, files and backups.",
         number_word(count),
         if count == 1 { "" } else { "s" },
         parts.join("; "),

@@ -17,6 +17,11 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] Desktop server cards show a node chip with the node name for remote
+  servers, and the library summary says in this library when a remote server
+  is present. Covered by
+  `tests/ui.rs::server_card_shows_the_node_name_for_remote_servers`.
+
 - [x] `crafthost list` and `crafthost status` show Node offline for servers on
   a missing or disabled node, and status prints the last contact time.
   Covered by

@@ -8797,6 +8797,41 @@ fn settings_edits_save_and_dialogs_render() {
 }
 
 #[test]
+fn server_card_shows_the_node_name_for_remote_servers() {
+    use crafthost::node::{NodeRecord, NodeStatus};
+
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let remote_dir =
+        std::env::temp_dir().join(format!("crafthost-node-chip-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&remote_dir);
+    let mut cfg = server_config("remote-chip", "Remote Chip", &remote_dir);
+    cfg.node_id = "remote-node-chip".to_string();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.show_server_list = true;
+    app.identity_persisted = false;
+    app.nodes.nodes.push(NodeRecord {
+        id: "remote-node-chip".to_string(),
+        name: "Build box".to_string(),
+        address: "https://node.example.test:38412".to_string(),
+        certificate_fingerprint: "ab".repeat(32),
+        agent_version: "0.4.4".to_string(),
+        protocol_version: crafthost::node::PROTOCOL_VERSION,
+        last_seen: 1_700_000_000,
+        status: NodeStatus::Online,
+        token_hash: crafthost::node::token::hash_token(&"22".repeat(32)),
+        ..Default::default()
+    });
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label("node Build box");
+    harness.get_by_label(
+        "One server in this library. Remote Chip is stopped. Open Remote Chip to see the console, players, files and backups.",
+    );
+}
+
+#[test]
 fn server_list_opens_a_server_and_returns_to_the_list() {
     let _guard = serial();
     let _scratch = scratch();
