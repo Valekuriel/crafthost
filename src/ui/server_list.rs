@@ -449,10 +449,11 @@ fn library_summary(app: &App, servers: &[ServerConfig]) -> String {
     let count = servers.len();
     let mut online: Vec<&str> = Vec::new();
     let mut stopped: Vec<&str> = Vec::new();
+    let mut offline_nodes: Vec<&str> = Vec::new();
     for server in servers {
-        let is_online =
-            !app.server_node_offline(&server.id) && app.status_of(&server.id).is_active();
-        if is_online {
+        if app.server_node_offline(&server.id) {
+            offline_nodes.push(server.name.as_str());
+        } else if app.status_of(&server.id).is_active() {
             online.push(server.name.as_str());
         } else {
             stopped.push(server.name.as_str());
@@ -466,6 +467,19 @@ fn library_summary(app: &App, servers: &[ServerConfig]) -> String {
     if !stopped.is_empty() {
         let verb = if stopped.len() == 1 { "is" } else { "are" };
         parts.push(format!("{} {verb} stopped", join_names(&stopped)));
+    }
+    if !offline_nodes.is_empty() {
+        let verb = if offline_nodes.len() == 1 {
+            "is"
+        } else {
+            "are"
+        };
+        let place = if offline_nodes.len() == 1 {
+            "an offline node"
+        } else {
+            "offline nodes"
+        };
+        parts.push(format!("{} {verb} on {place}", join_names(&offline_nodes)));
     }
     let open_name = online.first().copied().unwrap_or(servers[0].name.as_str());
     let place = if servers

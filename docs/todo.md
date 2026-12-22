@@ -17,6 +17,10 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] Desktop library summary says a server is on an offline node instead of
+  counting it as stopped. Covered by
+  `tests/ui.rs::server_list_summary_mentions_offline_nodes`.
+
 - [x] TUI Backups and MOTD for a remote server no longer read or write the
   local folder; they explain that the web panel or desktop app lists backups
   and edits the MOTD on the node. Covered by

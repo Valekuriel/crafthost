@@ -8886,6 +8886,27 @@ fn offline_node_tabs_explain_the_node_instead_of_view_only() {
 }
 
 #[test]
+fn server_list_summary_mentions_offline_nodes() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let remote_dir =
+        std::env::temp_dir().join(format!("crafthost-node-summary-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&remote_dir);
+    let mut cfg = server_config("remote-summary", "Remote Offline", &remote_dir);
+    cfg.node_id = "missing-node".to_string();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.show_server_list = true;
+    app.identity_persisted = false;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label(
+        "One server in this library. Remote Offline is on an offline node. Open Remote Offline to see the console, players, files and backups.",
+    );
+    harness.get_by_label("Node offline");
+}
+
+#[test]
 fn server_card_shows_the_node_name_for_remote_servers() {
     use crafthost::node::{NodeRecord, NodeStatus};
 
