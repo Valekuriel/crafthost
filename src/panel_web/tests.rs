@@ -5639,6 +5639,32 @@ fn static_bundle_keeps_token_panel_roles_audit_and_player_form_intact() {
 }
 
 #[test]
+fn static_bundle_shows_create_and_audit_errors_inside_their_views() {
+    for marker in [
+        "id=\"create-node-hint\"",
+        "id=\"create-error\"",
+        "id=\"audit-error\"",
+        "The folder must be new or empty; the node creates it.",
+    ] {
+        assert!(INDEX_HTML.contains(marker), "HTML missing {marker}");
+    }
+    for marker in [
+        "function updateCreateNodeHint()",
+        "No node is online. Wait until a node reconnects or open the Nodes tab, then try again.",
+        "is online. The node creates the folder and downloads the server jar.",
+        "setFieldError('create-error', error.message);",
+        "setFieldError('audit-error', error.message);",
+        "$('create-node').addEventListener('change', () => updateCreateNodeHint());",
+    ] {
+        assert!(PANEL_JS.contains(marker), "JS missing {marker}");
+    }
+    assert!(
+        !PANEL_JS.contains("if (error.status !== 401) showNotice(error.message, true);\n    } finally {\n      updateCreateNodeHint();"),
+        "create errors must show inside the create view"
+    );
+}
+
+#[test]
 #[ignore = "starts a real local Minecraft server over the HTTPS web panel"]
 fn live_real_server_round_trip_through_the_web_panel() {
     let root = Scratch::new("live-real-panel");

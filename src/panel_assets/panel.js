@@ -486,6 +486,41 @@
     if (previous && Array.from(select.options).some((option) => option.value === previous)) {
       select.value = previous;
     }
+    updateCreateNodeHint();
+  }
+
+  // Shows the load of the chosen node and keeps Create disabled with a reason
+  // when no node can take a new server right now.
+  function updateCreateNodeHint() {
+    const select = $('create-node');
+    const hint = $('create-node-hint');
+    const button = $('create-submit');
+    if (!select || !hint || !button) return false;
+    const node = state.nodes.find((item) => item.id === select.value);
+    const online = !!node && node.status !== 'offline' && node.status !== 'disabled';
+    if (!online) {
+      hint.textContent = 'No node is online. Wait until a node reconnects or open the Nodes tab, then try again.';
+      button.disabled = true;
+      button.title = 'No node is online.';
+      return false;
+    }
+    const label = node.local ? `${node.name} (local)` : node.name;
+    const stats = node.stats || {};
+    const parts = [];
+    if (stats.memory_total_bytes !== null && stats.memory_total_bytes !== undefined) {
+      const total = Number(stats.memory_total_bytes);
+      const used = Number(stats.memory_used_bytes || 0);
+      parts.push(`Free memory: ${formatBytes(Math.max(total - used, 0))} of ${formatBytes(total)}`);
+    }
+    if (stats.disk_free_bytes !== null && stats.disk_free_bytes !== undefined) {
+      parts.push(`Disk free: ${formatBytes(stats.disk_free_bytes)}`);
+    }
+    hint.textContent = parts.length
+      ? `${label} is online. ${parts.join(' · ')}.`
+      : `${label} is online. The node creates the folder and downloads the server jar.`;
+    button.disabled = false;
+    button.title = '';
+    return true;
   }
 
   $('refresh-nodes').addEventListener('click', loadNodes);
@@ -500,8 +535,12 @@
     }
   });
 
+  $('create-node').addEventListener('change', () => updateCreateNodeHint());
+
   $('create-form').addEventListener('submit', async (event) => {
     event.preventDefault();
+    setFieldError('create-error', '');
+    if (!updateCreateNodeHint()) return;
     const button = $('create-submit');
     const progress = $('create-progress');
     button.disabled = true;
@@ -539,9 +578,9 @@
       await loadNodes();
     } catch (error) {
       progress.hidden = true;
-      if (error.status !== 401) showNotice(error.message, true);
+      if (error.status !== 401) setFieldError('create-error', error.message);
     } finally {
-      button.disabled = false;
+      updateCreateNodeHint();
     }
   });
 
@@ -3495,6 +3534,7 @@
   }
 
   async function loadAudit() {
+    setFieldError('audit-error', '');
     const query = auditFilterParams().toString();
     const path = query ? `/api/audit?${query}` : '/api/audit';
     try {
@@ -3507,7 +3547,7 @@
       }
     } catch (error) {
       if (error.status === 401) return;
-      showNotice(error.message, true);
+      setFieldError('audit-error', error.message);
       return;
     }
     renderAudit();

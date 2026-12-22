@@ -104,6 +104,7 @@
           <form id="create-form" class="create-form">
             <label for="create-node">Node</label>
             <select id="create-node" required></select>
+            <p id="create-node-hint" class="muted small" role="status"></p>
             <label for="create-name">Name</label>
             <input id="create-name" type="text" maxlength="48" placeholder="My Minecraft server" required>
             <label for="create-software">Software</label>
@@ -140,10 +141,12 @@
             </div>
             <label for="create-folder">Folder on the node</label>
             <input id="create-folder" type="text" placeholder="/srv/minecraft or C:\\servers\\minecraft" required>
+            <p class="muted small">Use a full path on the node, for example /srv/minecraft or C:\servers\minecraft. The folder must be new or empty; the node creates it.</p>
             <label class="check-field"><input id="create-eula" type="checkbox" checked> Accept the Minecraft EULA</label>
             <label class="check-field"><input id="create-start" type="checkbox"> Start the server after creation</label>
             <button id="create-submit" class="btn small primary" type="submit">Create server</button>
             <p id="create-progress" class="muted small" hidden></p>
+            <p id="create-error" class="error" role="alert" hidden></p>
           </form>
         </details>
       </aside>
@@ -328,6 +331,7 @@
             </label>
             <button id="audit-clear-filters" class="btn small" type="button">Clear filters</button>
           </div>
+          <p id="audit-error" class="error" role="alert" hidden></p>
           <div class="account-table-wrap">
             <table class="dense accounts-table audit-table">
               <thead>
