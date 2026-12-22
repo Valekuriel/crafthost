@@ -3571,6 +3571,12 @@ impl App {
         self.refresh_remote_server_internal(id);
     }
 
+    /// Refreshes every reachable remote server once. Used by the TUI loop so
+    /// remote status and console lines stay current without the desktop frame.
+    pub fn refresh_remote_servers(&mut self) {
+        self.refresh_remote_servers_only();
+    }
+
     fn node_probe_interval(&self, node_id: &str, now: Instant) -> Duration {
         let _ = now;
         let offline = self

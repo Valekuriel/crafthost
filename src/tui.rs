@@ -500,6 +500,7 @@ fn event_loop(
     let mut escape: Vec<u8> = Vec::new();
     let mut escape_at: Option<Instant> = None;
     let mut last_poll = Instant::now() - Duration::from_millis(250);
+    let mut last_remote_poll = Instant::now();
     let mut size = terminal_size();
     let mut painted_size: Option<Size> = None;
     loop {
@@ -537,6 +538,10 @@ fn event_loop(
         // most four times a second and only marks the view for a diff check.
         if last_poll.elapsed() >= Duration::from_millis(250) {
             app.cli_poll();
+            if last_remote_poll.elapsed() >= Duration::from_secs(1) {
+                app.refresh_remote_servers();
+                last_remote_poll = Instant::now();
+            }
             last_poll = Instant::now();
             view.dirty = true;
         }
@@ -1432,6 +1437,39 @@ fn draw_logs(app: &App, data: &DataLoader, screen: &Screen, id: &str, width: usi
         "{c_strong}Live log{RESET}  {c_muted}{}{RESET}",
         server.name
     ));
+    if app.server_is_remote(id) {
+        if app.server_node_offline(id) {
+            body.text(format!(
+                "{c_red}Node offline - last contact {} (last known lines){RESET}",
+                app.server_last_contact_label(id)
+            ));
+        }
+        let lines: Vec<String> = app
+            .runtimes
+            .get(id)
+            .map(|runtime| {
+                runtime
+                    .cache
+                    .logs
+                    .iter()
+                    .rev()
+                    .take(18)
+                    .map(|line| line.text.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if lines.is_empty() {
+            body.text(format!(
+                "{c_muted}No console lines yet. Start the server once.{RESET}"
+            ));
+        } else {
+            for line in lines.into_iter().rev() {
+                body.text(format!("{c_text}{line}{RESET}"));
+            }
+            body.focus_last();
+        }
+        return body;
+    }
     if !data.is_loaded(screen) {
         body.text(format!("{c_muted}Loading the log...{RESET}"));
         return body;
@@ -1760,6 +1798,54 @@ mod tests {
             );
         }
         assert!(!app.live_status_of(&server_id).is_active());
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn remote_logs_show_the_last_node_console_lines() {
+        use crate::node::{NodeRecord, NodeStatus};
+
+        let temp = std::env::temp_dir().join(format!(
+            "crafthost-tui-remote-logs-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+        let mut server = crate::model::ServerConfig::new("Remote logs", temp.clone());
+        server.node_id = "remote-node".to_string();
+        let id = server.id.clone();
+        let config = AppConfig {
+            servers: vec![server],
+            ..Default::default()
+        };
+        let mut app = App::with_config(&egui::Context::default(), config);
+        app.identity_persisted = false;
+        app.nodes.nodes.push(NodeRecord {
+            id: "remote-node".to_string(),
+            name: "Build box".to_string(),
+            address: "https://node.example.test:38412".to_string(),
+            certificate_fingerprint: "ab".repeat(32),
+            agent_version: crate::version::VERSION.to_string(),
+            protocol_version: crate::node::PROTOCOL_VERSION,
+            last_seen: 1_700_000_000,
+            status: NodeStatus::Online,
+            token_hash: crate::node::token::hash_token(&"44".repeat(32)),
+            ..Default::default()
+        });
+        app.runtime(&id).apply_remote_console(
+            &[crate::node::ConsoleLine {
+                seq: 1,
+                kind: crate::runtime::LogKind::Info,
+                text: "Remote console line".to_string(),
+            }],
+            true,
+        );
+        let data = DataLoader::new();
+        let screen = Screen::Logs(id);
+        let lines = plain(&render(&app, &data, &screen, 0)).to_string();
+        assert!(lines.contains("Remote console line"), "{lines}");
+        assert!(!lines.contains("No logs/latest.log yet"), "{lines}");
         let _ = std::fs::remove_dir_all(temp);
     }
 

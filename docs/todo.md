@@ -17,6 +17,11 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] TUI refreshes remote servers once a second and Live log shows the last
+  node console lines for a remote server, with a Node offline note and last
+  contact time. Covered by
+  `tui::tests::remote_logs_show_the_last_node_console_lines`.
+
 - [x] `crafthost logs` reads remote console lines from the server's node and
   supports --follow on them; an offline node fails with the node reason.
   Covered by `cli::tests::print_logs_reads_remote_console_lines_from_the_node`
