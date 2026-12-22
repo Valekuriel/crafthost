@@ -17,6 +17,12 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] The terminal interface has a Restart server action between Start/Stop
+  and Live logs. It needs control access and reports a stopped server as not
+  running. Covered by
+  `tui::tests::a_view_only_account_cannot_start_stop_or_back_up_from_the_tui`
+  and `tui::tests::starting_from_the_tui_writes_a_start_audit_entry`.
+
 - [x] Web panel requests that lose the connection show a clear message:
   the panel cannot be reached, check that it is still running. Covered by
   `panel_web::tests::static_bundle_explains_a_lost_panel_connection`.

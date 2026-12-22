@@ -6,13 +6,13 @@ Software Vanilla
 Folder servers\My Minecraft server
 
 > Start server
+  Restart server
   Live logs
   MOTD
   Backup now
   Backups
   Open desktop
   Back
-
 
 
 

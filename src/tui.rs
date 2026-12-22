@@ -34,7 +34,7 @@ const MIN_ROWS: usize = 15;
 /// A paste cannot make the editor grow without a limit.
 const MOTD_INPUT_LIMIT: usize = 512;
 /// The server action that opens the MOTD editor.
-const MOTD_ACTION: usize = 2;
+const MOTD_ACTION: usize = 3;
 /// The list column never grows past the old 62 cells, even on a wide window.
 const MAX_FRAME_WIDTH: usize = 62;
 const ENTER_SCREEN: &str = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H";
@@ -805,7 +805,7 @@ fn main_len(app: &App) -> usize {
 fn action_len(screen: &Screen) -> usize {
     match screen {
         Screen::Main => 0,
-        Screen::Server(_) => 7,
+        Screen::Server(_) => 8,
         Screen::Logs(_) => 0,
         Screen::Backups(_) => 2,
         Screen::Motd(_) => 0,
@@ -862,9 +862,26 @@ fn handle_enter(app: &mut App, view: &mut View) -> bool {
                         });
                     }
                 }
-                1 => view.screen = Screen::Logs(id),
+                1 => {
+                    if let Err(error) = cli::require_control(app, &id) {
+                        view.message = Some((error.message, true));
+                        return false;
+                    }
+                    app.action_error = None;
+                    let (text, error) = match app.restart_server(&id) {
+                        crate::schedule::RestartResult::Completed => {
+                            (format!("Restarting {name}..."), false)
+                        }
+                        crate::schedule::RestartResult::AbortedNotRunning => {
+                            (format!("{name} is not running."), true)
+                        }
+                        crate::schedule::RestartResult::Failed(error) => (error, true),
+                    };
+                    view.message = Some((text, error));
+                }
+                2 => view.screen = Screen::Logs(id),
                 MOTD_ACTION => open_motd(app, view, &id),
-                3 => {
+                4 => {
                     if let Err(error) = cli::require_control(app, &id) {
                         view.message = Some((error.message, true));
                         return false;
@@ -876,8 +893,8 @@ fn handle_enter(app: &mut App, view: &mut View) -> bool {
                         None => (format!("Backing up {name}..."), false),
                     });
                 }
-                4 => view.screen = Screen::Backups(id),
-                5 => {
+                5 => view.screen = Screen::Backups(id),
+                6 => {
                     if cli::display_available() {
                         match spawn_desktop() {
                             Ok(()) => return true,
@@ -1297,6 +1314,7 @@ fn draw_server(
     };
     let actions = [
         toggle,
+        "Restart server",
         "Live logs",
         "MOTD",
         "Backup now",
@@ -1703,7 +1721,8 @@ mod tests {
         };
         for (screen, action) in [
             (Screen::Server(server_id.clone()), 0),
-            (Screen::Server(server_id.clone()), 3),
+            (Screen::Server(server_id.clone()), 1),
+            (Screen::Server(server_id.clone()), 4),
             (Screen::Backups(server_id.clone()), 0),
         ] {
             view_state.screen = screen;
@@ -1743,6 +1762,19 @@ mod tests {
                 .iter()
                 .any(|entry| entry.action == crate::audit::action::SERVER_START),
             "a start attempt from the TUI must be audited"
+        );
+        view_state.action = 1;
+        view_state.message = None;
+        let (quit, _) = apply_key(&mut app, &mut view_state, Key::Enter);
+        assert!(!quit);
+        let message = view_state.message.as_ref().expect("a restart message");
+        assert!(
+            message.1,
+            "restarting a stopped server is an error: {message:?}"
+        );
+        assert!(
+            message.0.contains("is not running"),
+            "unexpected restart message: {message:?}"
         );
         let _ = std::fs::remove_dir_all(temp);
     }
