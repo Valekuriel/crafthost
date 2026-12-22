@@ -65,3 +65,4 @@ Crafthost 0.4.5 by Valekuriel. This is a normal update, not a mandatory one.
 - `crafthost list` and `crafthost status` now show Node offline for a server on a disabled or missing node, and status adds the last contact time instead of showing the old local state.
 - A server card in the desktop library now shows the node name for servers on another node, and the library summary says in this library instead of on this computer when remote servers are present.
 - The web panel shows a server load error in the main area when no server is open, so the mobile Servers view never shows the old empty message after a failed load.
+- CLI start, stop, restart and backup now stop at once with the node reason when a server's node is missing, disabled or offline, instead of waiting for a timeout.

@@ -621,6 +621,28 @@ fn cli_list_and_status_mark_servers_on_an_offline_node() {
 }
 
 #[test]
+fn cli_server_actions_on_an_offline_node_fail_with_a_clear_hint() {
+    let servers = Scratch::new();
+    let mut config = AppConfig::default();
+    let mut remote = server("Remote", &servers.0.join("remote"), 25573);
+    remote.node_id = "missing-node".to_string();
+    config.servers.push(remote);
+
+    for action in ["start", "stop", "restart", "backup"] {
+        let (code, out, err) = run(&[action, "Remote"], config.clone());
+        let text = format!("{out}{err}");
+        assert_ne!(code, 0, "{action} must fail on an offline node: {text}");
+        assert!(
+            text.contains("Remote") && text.contains("not enrolled"),
+            "{text}"
+        );
+        assert!(text.contains("Nodes tab"), "{text}");
+        assert!(!text.contains("within 60 seconds"), "{text}");
+        assert!(!text.contains("did not start:"), "{text}");
+    }
+}
+
+#[test]
 fn node_command_is_documented_and_rejects_bad_options_without_listening() {
     let (code, out, err) = run(&["--help"], AppConfig::default());
     assert_eq!(code, 0, "{err}");

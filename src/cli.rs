@@ -1468,8 +1468,20 @@ fn print_jobs(app: &App, seen: &mut HashMap<String, String>, out: &mut dyn Write
     }
 }
 
+fn offline_node_failure(app: &App, id: &str, name: &str) -> Option<Failure> {
+    app.server_offline_reason(id).map(|reason| {
+        Failure::hint(
+            format!("{name} is not available: {reason}"),
+            "Open the Nodes tab in the desktop app to check the node, then try again.",
+        )
+    })
+}
+
 fn start_and_wait(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), Failure> {
     let name = cfg_name(app, id)?;
+    if let Some(failure) = offline_node_failure(app, id, &name) {
+        return Err(failure);
+    }
     if app.live_status_of(id).is_active() {
         return Err(Failure::hint(
             format!("{name} is already running."),
@@ -1547,6 +1559,9 @@ fn start_and_wait(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), Fa
 
 fn stop_and_wait(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), Failure> {
     let name = cfg_name(app, id)?;
+    if let Some(failure) = offline_node_failure(app, id, &name) {
+        return Err(failure);
+    }
     if !app.live_status_of(id).is_active() {
         let _ = writeln!(out, "{name} is already offline.");
         return Ok(());
@@ -1571,6 +1586,9 @@ fn stop_and_wait(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), Fai
 
 fn restart_and_wait(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), Failure> {
     let name = cfg_name(app, id)?;
+    if let Some(failure) = offline_node_failure(app, id, &name) {
+        return Err(failure);
+    }
     if !app.live_status_of(id).is_active() {
         return Err(Failure::hint(
             format!("{name} is not running, so there is nothing to restart."),
@@ -1602,6 +1620,9 @@ fn restart_and_wait(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), 
 
 fn backup_and_wait(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), Failure> {
     let name = cfg_name(app, id)?;
+    if let Some(failure) = offline_node_failure(app, id, &name) {
+        return Err(failure);
+    }
     let was_running = app.live_status_of(id).is_active();
     if was_running {
         // A live world must not be copied. Stopping uses the normal save

@@ -17,6 +17,11 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] CLI start, stop, restart and backup refuse a server on a missing,
+  disabled or offline node at once with the node reason and a hint to open the
+  Nodes tab, instead of waiting for the 60 second timeout. Covered by
+  `tests/cli.rs::cli_server_actions_on_an_offline_node_fail_with_a_clear_hint`.
+
 - [x] Web panel: a failed server load shows Servers could not be loaded in
   the main empty area when no server is open, so the mobile Servers view has
   a visible error instead of the old empty message. Covered by
