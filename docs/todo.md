@@ -4,6 +4,9 @@ Checked the Rust sources for 0.4.2: no `TODO` or `FIXME` markers are open.
 Real work that cannot be finished in a small cleanup goes here with the file
 and the reason.
 
+Changes since 0.4.4 for the next release notes are kept in
+[changelog.md](changelog.md). Publisher: Valekuriel.
+
 ## Open
 
 - [ ] Step 10 still needs a real remote-node run on two separate machines.

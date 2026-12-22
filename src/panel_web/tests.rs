@@ -5561,6 +5561,44 @@ fn static_bundle_contains_mod_settings_and_node_action_controls() {
 }
 
 #[test]
+fn static_bundle_keeps_controls_dense_and_player_notes_live() {
+    for marker in [
+        "While the server is running, changes are sent to the live server right away.",
+        "A running server applies the white-list toggle live; restart it to apply the other changes.",
+        "<a class=\"btn small\" href=\"/\">Back to servers</a>",
+    ] {
+        assert!(INDEX_HTML.contains(marker), "HTML missing {marker}");
+    }
+    assert!(
+        !INDEX_HTML.contains("/whitelist reload"),
+        "the player note should describe live edits, not manual reloads"
+    );
+    assert_eq!(
+        INDEX_HTML.matches("class=\"account-grid\"").count(),
+        1,
+        "the account forms should pack into one balanced layout"
+    );
+    for marker in [
+        "display: inline-flex;",
+        "text-decoration: none;",
+        "white-space: nowrap;",
+        "padding: 5px 0; margin: -5px 0;",
+        ".account-grid { columns: 2; column-gap: 12px; }",
+        ".account-grid .account-form { break-inside: avoid; margin-bottom: 12px; }",
+        ".settings-name-form input {",
+        ".modrinth-table td[data-label=\"Latest\"] { white-space: nowrap; overflow-wrap: normal; }",
+    ] {
+        assert!(PANEL_CSS.contains(marker), "CSS missing {marker}");
+    }
+    for marker in [
+        "const nodeLabel = server.node_name || server.node_id || 'This computer';",
+        "nodeCell.title = nodeLabel;",
+    ] {
+        assert!(PANEL_JS.contains(marker), "JS missing {marker}");
+    }
+}
+
+#[test]
 #[ignore = "starts a real local Minecraft server over the HTTPS web panel"]
 fn live_real_server_round_trip_through_the_web_panel() {
     let root = Scratch::new("live-real-panel");

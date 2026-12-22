@@ -241,8 +241,6 @@
               <p id="account-password-error" class="error" role="alert" hidden></p>
               <p id="account-password-success" class="notice" role="status" hidden></p>
             </form>
-          </div>
-          <div class="account-grid">
             <form id="account-totp-form" class="account-form">
               <h3>Two-factor sign-in</h3>
               <p class="muted small">Add a six-digit code from an authenticator app when you sign in to the web panel.</p>
@@ -400,7 +398,7 @@
             <div id="player-add-wrap" class="panel-section">
               <h3 class="panel-title">Manage player lists</h3>
               <p id="player-control-note" class="muted small" hidden></p>
-              <p class="muted small">Changes are written to Minecraft's JSON files in the server folder. Run <code>/whitelist reload</code> in the console if the server is running.</p>
+              <p class="muted small">While the server is running, changes are sent to the live server right away. While it is stopped, they are written to Minecraft's JSON files in the server folder and applied at the next start.</p>
               <form id="player-add-form" class="inline-form">
                 <label for="player-list">List</label>
                 <select id="player-list">
@@ -569,7 +567,7 @@
             </form>
             <p id="server-name-error" class="error" role="alert" hidden></p>
             <h3 class="panel-title">Server properties</h3>
-            <p class="muted small">These fields edit <code>server.properties</code>. Other keys remain unchanged. Restart the server to apply changes. RAM, Java and arguments are in Startup; backup times are in Schedules.</p>
+            <p class="muted small">These fields edit <code>server.properties</code>. Other keys remain unchanged. A running server applies the white-list toggle live; restart it to apply the other changes. RAM, Java and arguments are in Startup; backup times are in Schedules.</p>
             <form id="properties-form" class="grid-form">
               <div class="form-field"><label for="prop-motd">MOTD</label><input id="prop-motd" type="text" maxlength="2000"></div>
               <div class="form-field"><label for="prop-port">Port</label><input id="prop-port" type="number" min="1" max="65535" required></div>

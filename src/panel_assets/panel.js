@@ -751,8 +751,10 @@
       portCell.dataset.label = 'Port';
       row.append(portCell);
 
-      const nodeCell = el('td', '', server.node_name || server.node_id || 'This computer');
+      const nodeLabel = server.node_name || server.node_id || 'This computer';
+      const nodeCell = el('td', '', nodeLabel);
       nodeCell.dataset.label = 'Node';
+      nodeCell.title = nodeLabel;
       row.append(nodeCell);
 
       let players = '—';
