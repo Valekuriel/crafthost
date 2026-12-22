@@ -11,6 +11,7 @@ pub mod client_provision;
 pub mod config_watch;
 pub mod content_install;
 pub mod content_source;
+pub mod crash;
 pub mod dashboard;
 pub mod feedback;
 pub mod files;

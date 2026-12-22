@@ -1793,6 +1793,14 @@ fn print_logs(app: &mut App, id: &str, follow: bool, out: &mut dyn Write) -> Res
     for line in &lines {
         let _ = writeln!(out, "{line}");
     }
+    if !active {
+        if let Some(crash) = crate::crash::explain(&cfg.dir) {
+            let _ = writeln!(out);
+            let _ = writeln!(out, "Crash found: {}", crash.title);
+            let _ = writeln!(out, "What happened: {}", crash.what_happened);
+            let _ = writeln!(out, "What to do: {}", crash.what_to_do);
+        }
+    }
     let _ = out.flush();
     if !follow {
         return Ok(());

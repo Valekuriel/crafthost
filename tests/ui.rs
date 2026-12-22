@@ -23031,6 +23031,36 @@ fn startup_reports_a_start_time_mismatch_as_stopped_unexpectedly() {
 }
 
 #[test]
+fn a_crashed_console_explains_the_crash_and_what_to_do() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let id = "crash-card";
+    let dir = server_dir(id);
+    fs::create_dir_all(dir.join("logs")).unwrap();
+    fs::write(
+        dir.join("logs/latest.log"),
+        "[12:00:00] [Server thread/ERROR]: java.lang.OutOfMemoryError: Java heap space\n",
+    )
+    .unwrap();
+    let pid = std::process::id();
+    let start = process_state::process_start_time(pid).expect("test process creation time");
+    let state = saved_process(id, &dir, pid, start.wrapping_add(1));
+    process_state::write(&state).unwrap();
+
+    let mut harness = harness(make_app(
+        &egui::Context::default(),
+        vec![server_config(id, "Saved Server", &dir)],
+    ));
+    harness.run_steps(2);
+    assert!(harness
+        .query_by_label("The server ran out of memory.")
+        .is_some());
+    assert!(harness
+        .query_by_label("What to do: Open Settings and raise Memory, close other apps, or remove some mods or plugins, then start the server again.")
+        .is_some());
+}
+
+#[test]
 fn the_motd_editor_warns_about_the_line_limit_and_saves_two_lines() {
     let _guard = serial();
     let _scratch = scratch();

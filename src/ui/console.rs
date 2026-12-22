@@ -34,6 +34,15 @@ impl App {
             )
         };
 
+        let crash = if crashed_note.is_some() {
+            self.cfg
+                .find(id)
+                .or_else(|| self.cfg.find(&runtime_id))
+                .and_then(|cfg| crate::crash::explain(&cfg.dir))
+        } else {
+            None
+        };
+
         let mut send: Option<String> = None;
         let mut clear = false;
         let mut load_history = false;
@@ -158,11 +167,42 @@ impl App {
         let console_label = console_label.unwrap_or_else(|| ui.id().with("live-console"));
 
         if let Some(note) = crashed_note {
-            ui.label(
-                RichText::new(format!("Last run ended unexpectedly: {note}"))
-                    .size(11.5)
-                    .color(theme::red()),
-            );
+            if let Some(crash) = &crash {
+                egui::Frame::new()
+                    .fill(theme::panel())
+                    .stroke(egui::Stroke::new(1.0_f32, theme::red()))
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(&crash.title)
+                                .size(12.5)
+                                .strong()
+                                .color(theme::red()),
+                        );
+                        ui.label(
+                            RichText::new(&crash.what_happened)
+                                .size(11.5)
+                                .color(theme::text()),
+                        );
+                        ui.label(
+                            RichText::new(format!("What to do: {}", crash.what_to_do))
+                                .size(11.5)
+                                .color(theme::accent()),
+                        );
+                        ui.label(
+                            RichText::new(format!("Last run ended unexpectedly: {note}"))
+                                .size(10.5)
+                                .color(theme::muted()),
+                        );
+                    });
+            } else {
+                ui.label(
+                    RichText::new(format!("Last run ended unexpectedly: {note}"))
+                        .size(11.5)
+                        .color(theme::red()),
+                );
+            }
         }
 
         // Space kept for the input row, its spacing and the quick-command row.

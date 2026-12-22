@@ -17,6 +17,11 @@ Publisher: Valekuriel.
   the EULA and invite choice) and Pro Mode, with valid defaults on every step
   and Back/Next navigation. Quick setup also picks a free folder name when the
   default folder is already in use.
+- A crashed server now gets a plain-language explanation in Live console and
+  in `crafthost logs`: Crafthost reads the newest crash report and the end of
+  `logs/latest.log`, names the likely cause (out of memory, old Java, busy
+  port, EULA, mod mismatch, damaged world, broken server file, Java crash or
+  bad start options) and suggests the next step.
 
 ## 0.4.5
 

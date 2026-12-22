@@ -550,6 +550,39 @@ fn logs_print_the_latest_log_from_the_temp_folder() {
     let (code, out, err) = run(&["logs", "alpha"], config);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("Done (1.2s)!"), "{out}");
+    assert!(!out.contains("Crash found:"), "{out}");
+}
+
+#[test]
+fn logs_explain_a_crash_in_plain_language() {
+    let scratch = Scratch::new();
+    let alpha = server("Alpha", &scratch.0.join("servers").join("alpha"), 25566);
+    let log_dir = alpha.dir.join("logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::write(
+        log_dir.join("latest.log"),
+        "[12:00:00] [Server thread/ERROR]: java.lang.OutOfMemoryError: Java heap space\n",
+    )
+    .unwrap();
+    let config = AppConfig {
+        servers: vec![alpha],
+        ..Default::default()
+    };
+
+    let (code, out, err) = run(&["logs", "alpha"], config);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("Crash found: The server ran out of memory."),
+        "{out}"
+    );
+    assert!(
+        out.contains("What happened: Minecraft did not have enough memory"),
+        "{out}"
+    );
+    assert!(
+        out.contains("What to do: Open Settings and raise Memory"),
+        "{out}"
+    );
 }
 
 #[test]
