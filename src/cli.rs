@@ -1384,7 +1384,14 @@ fn print_status(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), Fail
     } else {
         app.status_of(id).label().to_string()
     };
-    let port = Properties::load(&server.dir).port();
+    let port = if app.server_is_remote(id) {
+        if !node_offline {
+            app.load_server(id);
+        }
+        app.server_ui.get(id).map(|ui| ui.port).unwrap_or(25565)
+    } else {
+        Properties::load(&server.dir).port()
+    };
     let (pid, uptime, players) = app
         .runtimes
         .get(id)
@@ -3560,6 +3567,79 @@ mod tests {
             "a CLI start attempt must be audited"
         );
         let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn print_status_reads_the_remote_port_from_the_node() {
+        use crate::node::{NodeRecord, NodeStatus, NodeTarget, NodeTransport};
+        use crate::runtime::Status;
+        use std::sync::Arc;
+
+        struct PropertiesTransport;
+        impl NodeTransport for PropertiesTransport {
+            fn enroll(
+                &self,
+                _target: &NodeTarget,
+                _request: &crate::node::EnrollmentRequest,
+            ) -> Result<crate::node::EnrollmentResponse, String> {
+                Err("not used".to_string())
+            }
+            fn call(
+                &self,
+                _target: &NodeTarget,
+                _node_token_hash: &str,
+                _panel_token: &str,
+                request: &crate::node::WireRequest,
+            ) -> Result<crate::node::WireResponse, String> {
+                use crate::node::{NodeReply, WireOperation, WireResponse};
+                let reply = match &request.operation {
+                    WireOperation::Status { .. } => NodeReply::Status(Status::Stopped),
+                    WireOperation::FileRead { relative, .. }
+                        if relative == std::path::Path::new("server.properties") =>
+                    {
+                        NodeReply::Text("server-port=25678\n".to_string())
+                    }
+                    _ => return Ok(WireResponse::error("not found in test transport")),
+                };
+                Ok(WireResponse::ok(reply))
+            }
+        }
+
+        let temp = std::env::temp_dir().join(format!(
+            "crafthost-cli-remote-status-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+        let mut server = ServerConfig::new("Remote", temp.clone());
+        server.node_id = "remote-node".to_string();
+        let id = server.id.clone();
+        let config = AppConfig {
+            servers: vec![server],
+            ..Default::default()
+        };
+        let mut app = headless_app(config);
+        app.identity_persisted = false;
+        app.node_transport = Arc::new(PropertiesTransport);
+        app.nodes.nodes.push(NodeRecord {
+            id: "remote-node".to_string(),
+            name: "Build box".to_string(),
+            address: "https://node.example.test:38412".to_string(),
+            certificate_fingerprint: "ab".repeat(32),
+            agent_version: crate::version::VERSION.to_string(),
+            protocol_version: crate::node::PROTOCOL_VERSION,
+            last_seen: 1_700_000_000,
+            status: NodeStatus::Online,
+            token_hash: crate::node::token::hash_token(&"66".repeat(32)),
+            ..Default::default()
+        });
+        let mut out = Vec::new();
+        print_status(&mut app, &id, &mut out).expect("remote status");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Port: 25678"), "{text}");
+        assert!(!temp.join("server.properties").exists());
+        let _ = std::fs::remove_dir_all(temp);
     }
 
     #[test]

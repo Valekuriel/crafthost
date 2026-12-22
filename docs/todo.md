@@ -17,6 +17,10 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] `crafthost status` reads the port of a remote server from the node's
+  server.properties instead of the local folder. Covered by
+  `cli::tests::print_status_reads_the_remote_port_from_the_node`.
+
 - [x] Desktop library summary says a server is on an offline node instead of
   counting it as stopped. Covered by
   `tests/ui.rs::server_list_summary_mentions_offline_nodes`.
