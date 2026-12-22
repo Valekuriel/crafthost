@@ -57,6 +57,25 @@ impl App {
         dir: &Path,
         props: &mut Properties,
     ) {
+        if self.server_is_remote(id) {
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                card_header(
+                    ui,
+                    "Server list",
+                    "MOTD and icon players see before they join",
+                    |_ui| {},
+                );
+                ui.label(
+                    RichText::new(
+                        "MOTD and server icon for a server on another node are not edited here. Use the web panel or the Files tab on that server.",
+                    )
+                    .size(11.0)
+                    .color(theme::muted()),
+                );
+            });
+            return;
+        }
         let can_control = self.can_control_server(id);
         let mut value = motd::decode(&props.get_or("motd", "A Minecraft server"));
         let mut save_motd = false;

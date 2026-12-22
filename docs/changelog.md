@@ -77,3 +77,4 @@ Crafthost 0.4.5 by Valekuriel. This is a normal update, not a mandatory one.
 - `crafthost list` now reads the port of a server on another node from that node and shows - while the node is offline, instead of a local fallback port.
 - The terminal interface now marks view-only shares in the server list and on the server screen, so the access level is visible before an action is refused.
 - The TUI Backups screen now also shows that a view-only share cannot create a backup.
+- Desktop Settings no longer shows the local MOTD and icon editor for a server on another node; it points to the web panel or Files tab instead of writing to the local folder path.

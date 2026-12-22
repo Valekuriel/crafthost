@@ -17,6 +17,10 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] Desktop Settings hides the local MOTD and icon editor for remote servers
+  and points to the web panel or Files tab. Covered by
+  `tests/ui.rs::remote_server_identity_card_does_not_edit_local_files`.
+
 - [x] TUI Backups screen marks a view-only share before Create backup now is
   tried. Covered by
   `tui::tests::a_view_only_account_cannot_start_stop_or_back_up_from_the_tui`.

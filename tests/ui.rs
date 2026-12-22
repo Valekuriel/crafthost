@@ -8797,6 +8797,47 @@ fn settings_edits_save_and_dialogs_render() {
 }
 
 #[test]
+fn remote_server_identity_card_does_not_edit_local_files() {
+    use crafthost::node::{NodeRecord, NodeStatus};
+
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let remote_dir =
+        std::env::temp_dir().join(format!("crafthost-remote-identity-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&remote_dir);
+    let mut cfg = server_config("remote-identity", "Remote Identity", &remote_dir);
+    cfg.node_id = "remote-node-identity".to_string();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.show_server_list = false;
+    app.identity_persisted = false;
+    app.nodes.nodes.push(NodeRecord {
+        id: "remote-node-identity".to_string(),
+        name: "Build box".to_string(),
+        address: "https://node.example.test:38412".to_string(),
+        certificate_fingerprint: "ab".repeat(32),
+        agent_version: "0.4.4".to_string(),
+        protocol_version: crafthost::node::PROTOCOL_VERSION,
+        last_seen: 1_700_000_000,
+        status: NodeStatus::Online,
+        token_hash: crafthost::node::token::hash_token(&"88".repeat(32)),
+        ..Default::default()
+    });
+    app.load_server("remote-identity");
+    app.tab = Tab::Settings;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label(
+        "MOTD and server icon for a server on another node are not edited here. Use the web panel or the Files tab on that server.",
+    );
+    assert!(
+        harness.query_by_label("Save MOTD").is_none(),
+        "a remote server must not show the local MOTD Save button"
+    );
+    assert!(!remote_dir.exists(), "the local folder must not be touched");
+}
+
+#[test]
 fn remote_server_mods_tab_points_to_the_web_panel() {
     use crafthost::node::{NodeRecord, NodeStatus};
 
