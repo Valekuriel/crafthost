@@ -8797,6 +8797,57 @@ fn settings_edits_save_and_dialogs_render() {
 }
 
 #[test]
+fn offline_node_tabs_explain_the_node_instead_of_view_only() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let remote_dir =
+        std::env::temp_dir().join(format!("crafthost-offline-tabs-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&remote_dir);
+    let mut cfg = server_config("remote-offline", "Remote Offline", &remote_dir);
+    cfg.node_id = "offline-node".to_string();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.show_server_list = false;
+    app.identity_persisted = false;
+    app.load_server("remote-offline");
+    app.tab = Tab::Backups;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label("Node offline");
+    assert!(
+        harness.query_by_label("View only").is_none(),
+        "an offline node must not be described as view-only access"
+    );
+
+    harness.state_mut().tab = Tab::Settings;
+    harness.run_steps(2);
+    harness.get_by_label("Node offline - settings are read-only until the node reconnects.");
+    harness.get_by_label(
+        "Node offline - scheduled commands cannot be changed until the node reconnects.",
+    );
+    assert!(
+        harness
+            .query_by_label("View only - scheduled commands cannot be changed.")
+            .is_none(),
+        "an offline node must not be described as view-only access"
+    );
+    assert!(
+        harness
+            .query_by_label(
+                "View only - settings are read-only. Ask the server owner for control to make changes."
+            )
+            .is_none(),
+        "an offline node must not be described as view-only access"
+    );
+
+    harness.state_mut().tab = Tab::Files;
+    harness.run_steps(2);
+    harness.get_by_label("Node offline");
+    assert!(harness.query_by_label("View only").is_none());
+    assert!(!remote_dir.exists());
+}
+
+#[test]
 fn server_card_shows_the_node_name_for_remote_servers() {
     use crafthost::node::{NodeRecord, NodeStatus};
 

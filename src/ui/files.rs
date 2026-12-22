@@ -176,6 +176,7 @@ impl App {
             props_dirty,
             pro_mode,
             can_control,
+            node_offline,
             &mut install_request,
             &mut browse_catalog,
             &mut notice,
@@ -300,11 +301,12 @@ fn render(
     props_dirty: bool,
     pro_mode: bool,
     can_control: bool,
+    node_offline: bool,
     install_request: &mut Option<InstallIntent>,
     browse_catalog: &mut bool,
     notice: &mut Option<(String, bool)>,
 ) -> Option<FilesMutation> {
-    header(ui, state, status, busy, can_control);
+    header(ui, state, status, busy, can_control, node_offline);
     if state.editor.is_some() {
         return editor_panel(
             ui,
@@ -334,7 +336,14 @@ fn render(
     renamed.or(deleted)
 }
 
-fn header(ui: &mut egui::Ui, state: &FilesState, status: Status, busy: bool, can_control: bool) {
+fn header(
+    ui: &mut egui::Ui,
+    state: &FilesState,
+    status: Status,
+    busy: bool,
+    can_control: bool,
+    node_offline: bool,
+) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Server files").size(14.0).strong());
         theme::chip(
@@ -348,7 +357,9 @@ fn header(ui: &mut egui::Ui, state: &FilesState, status: Status, busy: bool, can
         if busy {
             theme::chip(ui, "folder busy", theme::accent());
         }
-        if !can_control {
+        if node_offline {
+            theme::chip(ui, "Node offline", theme::red());
+        } else if !can_control {
             theme::chip(ui, "View only", theme::blue());
         }
     });

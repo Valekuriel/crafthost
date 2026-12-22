@@ -17,6 +17,11 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] Desktop Backups, Settings, scheduled commands and Server files show
+  Node offline guidance when the server's node is unreachable instead of
+  View only or owner-access hints. Covered by
+  `tests/ui.rs::offline_node_tabs_explain_the_node_instead_of_view_only`.
+
 - [x] CLI start, stop, restart and backup refuse a server on a missing,
   disabled or offline node at once with the node reason and a hint to open the
   Nodes tab, instead of waiting for the 60 second timeout. Covered by

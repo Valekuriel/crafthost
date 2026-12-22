@@ -80,7 +80,8 @@ impl App {
             })
             .unwrap_or_default();
         let busy = self.job_in_flight(id);
-        let can_control = self.can_control_server(id) && !self.server_node_offline(id);
+        let node_offline = self.server_node_offline(id);
+        let can_control = self.can_control_server(id) && !node_offline;
         let schedules = self.cfg.schedules(id);
         let mut backup_policy = schedules.backup.clone();
         let mut when = if backup_policy.daily.is_some() {
@@ -117,6 +118,8 @@ impl App {
                     if theme::primary_button(ui, "Create backup").clicked() {
                         create = true;
                     }
+                } else if node_offline {
+                    theme::chip(ui, "Node offline", theme::red());
                 } else {
                     theme::chip(ui, "View only", theme::blue());
                 }
@@ -400,7 +403,10 @@ impl App {
                                                 .stroke(egui::Stroke::new(1.0_f32, theme::line()))
                                                 .corner_radius(egui::CornerRadius::ZERO),
                                             )
-                                            .on_disabled_hover_text(if !can_control {
+                                            .on_disabled_hover_text(if node_offline {
+                                                "Node offline: reconnect the node before \
+                                                 restoring a backup."
+                                            } else if !can_control {
                                                 "View only: ask the server owner for control \
                                                  to restore a backup."
                                             } else if busy {

@@ -326,7 +326,8 @@ impl App {
     /// restarts. Edits save immediately and never enter the runtime draft.
     fn command_schedule_card(&mut self, ui: &mut egui::Ui, id: &str) {
         let schedules = self.cfg.schedules(id);
-        let can_control = self.can_control_server(id) && !self.server_node_offline(id);
+        let node_offline = self.server_node_offline(id);
+        let can_control = self.can_control_server(id) && !node_offline;
         let mut tasks = schedules.commands.clone();
         let mut changed = false;
         let mut add = false;
@@ -470,11 +471,12 @@ impl App {
             }
             ui.add_space(6.0);
             if !can_control {
-                ui.label(
-                    RichText::new("View only - scheduled commands cannot be changed.")
-                        .size(10.5)
-                        .color(theme::blue()),
-                );
+                let message = if node_offline {
+                    "Node offline - scheduled commands cannot be changed until the node reconnects."
+                } else {
+                    "View only - scheduled commands cannot be changed."
+                };
+                ui.label(RichText::new(message).size(10.5).color(theme::blue()));
             }
             if count < schedule::MAX_COMMAND_TASKS {
                 if ui
@@ -632,7 +634,8 @@ impl App {
             }
         };
 
-        let can_control = self.can_control_server(id) && !self.server_node_offline(id);
+        let node_offline = self.server_node_offline(id);
+        let can_control = self.can_control_server(id) && !node_offline;
         let mut save_runtime = false;
         let mut save_props = false;
         let mut accept_eula = false;
@@ -661,11 +664,12 @@ impl App {
                 if !can_control {
                     theme::inset().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new("View only - settings are read-only. Ask the server owner for control to make changes.")
-                                .size(11.5)
-                                .color(theme::muted()),
-                        );
+                        let message = if node_offline {
+                            "Node offline - settings are read-only until the node reconnects."
+                        } else {
+                            "View only - settings are read-only. Ask the server owner for control to make changes."
+                        };
+                        ui.label(RichText::new(message).size(11.5).color(theme::muted()));
                     });
                     ui.add_space(8.0);
                 }
