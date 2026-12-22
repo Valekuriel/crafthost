@@ -618,6 +618,8 @@ fn cli_list_and_status_mark_servers_on_an_offline_node() {
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("State: Node offline"), "{out}");
     assert!(out.contains("Last contact: never"), "{out}");
+    assert!(out.contains("Port: -"), "{out}");
+    assert!(!out.contains("Port: 25565"), "{out}");
 }
 
 #[test]

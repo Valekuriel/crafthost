@@ -868,7 +868,7 @@ fn execute(
         Command::List => {
             let mut app = cli_app(config, identity_dir)?;
             app.cli_poll();
-            print_list(&app, out)
+            print_list(&mut app, out)
         }
         Command::Status(name) => {
             let mut app = cli_app(config, identity_dir)?;
@@ -1320,7 +1320,7 @@ fn resolve_server(config: &AppConfig, name: &str) -> Result<String, Failure> {
     }
 }
 
-fn print_list(app: &App, out: &mut dyn Write) -> Result<(), Failure> {
+fn print_list(app: &mut App, out: &mut dyn Write) -> Result<(), Failure> {
     if app.cfg.servers.is_empty() {
         let _ = writeln!(out, "No servers are configured.");
         let _ = writeln!(
@@ -1329,11 +1329,12 @@ fn print_list(app: &App, out: &mut dyn Write) -> Result<(), Failure> {
         );
         return Ok(());
     }
-    let visible: Vec<&ServerConfig> = app
+    let visible: Vec<String> = app
         .cfg
         .servers
         .iter()
         .filter(|server| app.can_view_server(&server.id))
+        .map(|server| server.id.clone())
         .collect();
     if visible.is_empty() {
         let _ = writeln!(out, "No servers are shared with this account.");
@@ -1344,13 +1345,32 @@ fn print_list(app: &App, out: &mut dyn Write) -> Result<(), Failure> {
         "{:<24} {:<20} {:<10} {:<10} {:>5}",
         "NAME", "STATE", "VERSION", "SOFTWARE", "PORT"
     );
-    for server in visible {
-        let state_label = if app.server_node_offline(&server.id) {
+    for id in visible {
+        let Some(server) = app.cfg.find(&id).cloned() else {
+            continue;
+        };
+        let node_offline = app.server_node_offline(&id);
+        let state_label = if node_offline {
             "Node offline".to_string()
         } else {
-            app.status_of(&server.id).label().to_string()
+            app.status_of(&id).label().to_string()
         };
-        let port = Properties::load(&server.dir).port();
+        let remote = app.server_is_remote(&id);
+        if remote && !node_offline {
+            app.load_server(&id);
+        }
+        let port = if remote {
+            if node_offline {
+                "-".to_string()
+            } else {
+                app.server_ui
+                    .get(&id)
+                    .map(|ui| ui.port.to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            }
+        } else {
+            Properties::load(&server.dir).port().to_string()
+        };
         let _ = writeln!(
             out,
             "{:<24} {:<20} {:<10} {:<10} {:>5}",
@@ -1388,9 +1408,16 @@ fn print_status(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), Fail
         if !node_offline {
             app.load_server(id);
         }
-        app.server_ui.get(id).map(|ui| ui.port).unwrap_or(25565)
+        if node_offline {
+            "-".to_string()
+        } else {
+            app.server_ui
+                .get(id)
+                .map(|ui| ui.port.to_string())
+                .unwrap_or_else(|| "-".to_string())
+        }
     } else {
-        Properties::load(&server.dir).port()
+        Properties::load(&server.dir).port().to_string()
     };
     let (pid, uptime, players) = app
         .runtimes
@@ -3638,6 +3665,10 @@ mod tests {
         print_status(&mut app, &id, &mut out).expect("remote status");
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("Port: 25678"), "{text}");
+        let mut list_out = Vec::new();
+        print_list(&mut app, &mut list_out).expect("remote list");
+        let list_text = String::from_utf8(list_out).unwrap();
+        assert!(list_text.contains("25678"), "{list_text}");
         assert!(!temp.join("server.properties").exists());
         let _ = std::fs::remove_dir_all(temp);
     }

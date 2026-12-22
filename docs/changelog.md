@@ -72,5 +72,6 @@ Crafthost 0.4.5 by Valekuriel. This is a normal update, not a mandatory one.
 - The terminal interface now refreshes remote servers once a second and shows their last node console lines on the Live log screen instead of looking for a local logs/latest.log.
 - TUI Backups and MOTD for a server on another node no longer read or write the local folder path; they point to the web panel or desktop app, and an offline node shows its reason.
 - The desktop library summary now names servers whose node is offline instead of counting them as stopped.
-- `crafthost status` now reads the port of a server on another node from that node's server.properties instead of a local file.
+- `crafthost status` now reads the port of a server on another node from that node's server.properties instead of a local file, and shows - while the node is offline.
 - The TUI server screen now shows the port read from the node for a remote server instead of the local folder port, and reads server.properties when you open the server.
+- `crafthost list` now reads the port of a server on another node from that node and shows - while the node is offline, instead of a local fallback port.
