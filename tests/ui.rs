@@ -8977,9 +8977,15 @@ fn server_card_shows_the_node_name_for_remote_servers() {
     let mut harness = harness(app);
     harness.run_steps(2);
     harness.get_by_label("node Build box");
-    harness.get_by_label(
-        "One server in this library. Remote Chip is stopped. Open Remote Chip to see the console, players, files and backups.",
-    );
+    // A background health probe can finish at different times on different
+    // systems. Accept either summary so the test checks the node chip and the
+    // library wording without depending on the probe timing.
+    let summary = if harness.state().server_node_offline("remote-chip") {
+        "One server in this library. Remote Chip is on an offline node. Open Remote Chip to see the console, players, files and backups."
+    } else {
+        "One server in this library. Remote Chip is stopped. Open Remote Chip to see the console, players, files and backups."
+    };
+    harness.get_by_label(summary);
 }
 
 #[test]
