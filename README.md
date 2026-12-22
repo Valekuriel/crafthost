@@ -177,18 +177,50 @@ It does not publish a release. Each package installs the same single binary at
 `/usr/bin/crafthost`, a desktop entry and a 256 px icon. The AppImage also adds
 its menu entry and icon to `$XDG_DATA_HOME` on first run.
 
-What's new in 0.4.4
+What's new in 0.4.5
 -------------------
 
-- Server-side Modrinth modpack install: `.mrpack` packs install their server files, verify every SHA-1 hash, apply `overrides/` and `server-overrides/` (never `client-overrides/`), skip client-only files with a report, and stage files before moving them into the server folder. Desktop, web panel and nodes share the same installer.
-- The Modrinth browser offers server installation for modpacks with a server part and keeps client-only modpacks and shaders out of installs.
-- Outbound node agent: `crafthost node` registers and sends heartbeats with a node token and opens no local port. The panel adds token nodes, shows server count and load, rotates tokens and handles offline reports. The agent retries with backoff and explains expired, disabled or unreachable panel errors clearly.
-- Pairing codes work without an open node port: `crafthost node pair` stores the derived node token in `node_token`; the Nodes dialog adds a token node from a 10-minute code or pairing link without contacting a listener. The same-device path works, and a missing panel service shows a clear message instead of a raw socket error.
-- Web panel server operations reach desktop parity: start, stop, restart and kill with pending states and double-click locks; live console and commands; players and whitelist; installed mods and plugins with Modrinth install, update and uninstall; server settings; backups with restore, delete and retention; node token rotation and removal. Roles, permissions and audit entries stay enforced.
-- The server header draws a neutral Crafthost motif instead of enlarging a `server-icon.png` file from the server folder as a backdrop. Server icons remain available in Settings.
-- Loopback-bound servers skip the Windows Firewall prompt and rule check.
-- Node and panel docs cover the token agent, pairing without a port and systemd setup.
-- This release ships Windows and Linux desktop builds only; no Android APK is included.
+Web panel player lists now reach a running server as live console commands: whitelist adds and removals use `whitelist add`/`whitelist remove` in online mode, offline-mode whitelist edits write the offline UUID and send `whitelist reload`, and operator and ban changes use `op`/`deop`, `ban`/`pardon` and `ban-ip`/`pardon-ip`.
+
+- Saving server settings in the web panel now applies the `white-list` toggle to a running server with `whitelist on`/`whitelist off`, and writes `server.properties` after the server's own rewrite so the saved MOTD, player limit and other values stay after stop.
+- Backups created from the web panel while a server is running now pause autosaving with `save-off`, flush the world with `save-all flush`, wait for the flush, and resume saves with `save-on`; the archive contains the world folders like the desktop app.
+- Backups skip Minecraft's locked `session.lock` file, so Windows can archive a running world without a file-lock error.
+- The web panel sidebar keeps server rows and node cards inside the rail: long server and node names truncate with a tooltip, nodes render as compact two-column cards, and buttons stay on one line with their labels attached.
+- Modrinth results keep the author, download count and latest version on one line instead of breaking them mid-word.
+- The settings server name input and label match the other fields, including a visible focus ring.
+- Your account forms pack into two balanced columns on desktop and one column on phones, with the password form in the same grid as the other forms.
+- The players and settings pages now explain that edits reach a running server live instead of asking for a manual reload.
+- Rotating a node token in the web panel now keeps the one-time token box and its Copy and Hide buttons visible; status notices no longer overwrite it.
+- Account management in the web panel follows the server's role rules: admins only see actions for normal user accounts and can only create users, while accounts a signed-in user cannot manage, including their own, stay read-only.
+- The audit log keeps time, user, action and target on one line and wraps long details inside the detail column; the Accounts and Audit pages now offer a Back to servers button on desktop.
+- The player list form keeps each label attached to its field in one compact row instead of wrapping the reason field away from its label.
+- The Installed tab now explains why a resource pack cannot be served: the ZIP needs a valid `pack.mcmeta` at its top level with `pack_format` or `supported_formats`, or `min_format` and `max_format` on Minecraft 1.21.9 and newer. A pack without these stays installed, but Minecraft would reject it for players, so Crafthost does not offer it for serving.
+- Creating a server in the web panel now shows errors inside the create form, so a failed attempt is visible without an open server and on phones. The node picker shows the chosen node's free memory and disk space, the Create button stays disabled with a clear reason while no node is online, and the folder field explains that it needs a full path on the node that is new or empty.
+- When the web panel cannot load the audit log, the server list or the node list, the error now appears inside the Audit page, under the server table or in the Nodes section instead of updating a notice on another page.
+- The Windows release executable is now a console program. PowerShell and cmd wait for `crafthost create` and `crafthost cli`, guided server creation reads its answers from the terminal, and the terminal UI receives keys again. A double-click still opens the desktop window without leaving a console behind, and update relaunches open no console window either.
+- Tab completion for bash, zsh, fish and PowerShell now lists the current commands (`login`, `logout`, `gui`, `help`) and the `node` and `create` options (`node serve`, `node pair`, `--panel`, `--token-file`, `--world`, `--pro-mode`, `--accept-eula`).
+- The terminal interface now enforces view-only shares: Start, Stop, Backup and the Backups screen show a clear refusal and change nothing. The TUI start path no longer bypasses the control-access check.
+- Starting a server from the CLI or the terminal interface now writes a `Server start` entry to the audit log, like a start from the desktop app or web panel. Stop, restart and backup entries are unchanged.
+- When the web panel cannot load the signed-in account, the error now shows at the top of the Your account page. Before, the message landed in the success boxes of the account forms.
+- When the browser loses the connection to the web panel, actions and sign-in now explain that the panel cannot be reached and should be started or checked, instead of showing the browser's raw `Failed to fetch` message.
+- The terminal interface now offers Restart server on the server screen. It follows the same control-access rule and reports when the server is not running.
+- The terminal interface now marks servers on an offline node as Node offline in the server list and on the server screen, with the last contact time, instead of showing the old local state.
+- `crafthost list` and `crafthost status` now show Node offline for a server on a disabled or missing node, and status adds the last contact time instead of showing the old local state.
+- A server card in the desktop library now shows the node name for servers on another node, and the library summary says in this library instead of on this computer when remote servers are present.
+- The web panel shows a server load error in the main area when no server is open, so the mobile Servers view never shows the old empty message after a failed load.
+- CLI start, stop, restart and backup now stop at once with the node reason when a server's node is missing, disabled or offline, instead of waiting for a timeout.
+- Desktop Backups, Settings, scheduled commands and Server files now say Node offline when the server's node is unreachable, instead of showing View only or asking for owner access.
+- Desktop Mods & Plugins now tells you to use the web panel for a server on another node, instead of browsing the local folder path on this computer.
+- `crafthost logs` now reads the console of a server on another node from that node and follows new lines with --follow, instead of looking for a local logs/latest.log. A missing, disabled or offline node fails with the node reason.
+- The terminal interface now refreshes remote servers once a second and shows their last node console lines on the Live log screen instead of looking for a local logs/latest.log.
+- TUI Backups and MOTD for a server on another node no longer read or write the local folder path; they point to the web panel or desktop app, and an offline node shows its reason.
+- The desktop library summary now names servers whose node is offline instead of counting them as stopped.
+- `crafthost status` now reads the port of a server on another node from that node's server.properties instead of a local file, and shows - while the node is offline.
+- The TUI server screen now shows the port read from the node for a remote server instead of the local folder port, and reads server.properties when you open the server.
+- `crafthost list` now reads the port of a server on another node from that node and shows - while the node is offline, instead of a local fallback port.
+- The terminal interface now marks view-only shares in the server list and on the server screen, so the access level is visible before an action is refused.
+- The TUI Backups screen now also shows that a view-only share cannot create a backup.
+- Desktop Settings no longer shows the local MOTD and icon editor for a server on another node; it points to the web panel or Files tab instead of writing to the local folder path.
 
 Java runtime
 ------------

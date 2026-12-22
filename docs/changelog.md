@@ -1,9 +1,9 @@
 # Changelog
 
-Release notes for the next Crafthost build, containing only the changes since
-0.4.4. Publisher: Valekuriel.
+Release notes for Crafthost 0.4.5, containing only the changes since 0.4.4.
+Publisher: Valekuriel.
 
-## Next release (0.4.5, unreleased)
+## 0.4.5
 
 Crafthost 0.4.5 by Valekuriel. This is a normal update, not a mandatory one.
 
