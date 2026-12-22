@@ -1549,6 +1549,11 @@ fn draw_backups(
         server.name
     ));
     body.row(action == 0, &format!("{c_text}Create backup now{RESET}"));
+    if !app.can_control_server(id) {
+        body.text(format!(
+            "{c_muted}Access view only - creating a backup is refused{RESET}"
+        ));
+    }
     if app.server_is_remote(id) {
         if app.server_node_offline(id) {
             body.text(format!(
@@ -1823,6 +1828,9 @@ mod tests {
             server_screen.contains("Access") && server_screen.contains("view only"),
             "{server_screen}"
         );
+        let backups =
+            plain(&render(&app, &data, &Screen::Backups(server_id.clone()), 0)).to_string();
+        assert!(backups.contains("view only"), "{backups}");
         let mut view_state = View {
             screen: Screen::Server(server_id.clone()),
             selected: 0,

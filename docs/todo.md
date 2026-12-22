@@ -17,6 +17,10 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] TUI Backups screen marks a view-only share before Create backup now is
+  tried. Covered by
+  `tui::tests::a_view_only_account_cannot_start_stop_or_back_up_from_the_tui`.
+
 - [x] TUI marks view-only shares in the main server list and on the server
   screen. Covered by
   `tui::tests::a_view_only_account_cannot_start_stop_or_back_up_from_the_tui`.

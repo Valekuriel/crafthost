@@ -76,3 +76,4 @@ Crafthost 0.4.5 by Valekuriel. This is a normal update, not a mandatory one.
 - The TUI server screen now shows the port read from the node for a remote server instead of the local folder port, and reads server.properties when you open the server.
 - `crafthost list` now reads the port of a server on another node from that node and shows - while the node is offline, instead of a local fallback port.
 - The terminal interface now marks view-only shares in the server list and on the server screen, so the access level is visible before an action is refused.
+- The TUI Backups screen now also shows that a view-only share cannot create a backup.
