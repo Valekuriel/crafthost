@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,6 +25,10 @@ use crate::runtime::{read_log_tail, Status};
 use crate::users::{self, Role, UserStore};
 use crate::wizard;
 use crate::world_import;
+
+/// True only when the real CLI entry point is running, not a test calling
+/// `run_with`. Test sessions keep the direct stdin writer.
+static REAL_CLI: AtomicBool = AtomicBool::new(false);
 
 pub const HELP: &str = "\
 Crafthost - Minecraft server manager
@@ -208,6 +213,11 @@ fn usage(message: impl Into<String>, hint: impl Into<String>) -> Failure {
 
 /// CLI entry point. Returns the process exit code.
 pub fn run(args: &[OsString]) -> i32 {
+    REAL_CLI.store(true, std::sync::atomic::Ordering::SeqCst);
+    if args.first().and_then(|arg| arg.to_str()) == Some("__server-host") && args.len() >= 2 {
+        let control = PathBuf::from(&args[1]);
+        return run_server_host(&control);
+    }
     let stdout = io::stdout();
     let stderr = io::stderr();
     let mut out = stdout.lock();
@@ -327,6 +337,9 @@ fn run_inner_with_probes(
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
+    if args.first().map(String::as_str) == Some("__server-host") && args.len() >= 2 {
+        return run_server_host(Path::new(&args[1]));
+    }
     let command = match parse_args(&args) {
         Ok(command) => command,
         Err(error) => {
@@ -1164,8 +1177,72 @@ fn run_node_pair(
 /// * Otherwise use the saved CLI session (separate from the desktop session in
 ///   the central panel store) and require `crafthost login` when it is missing
 ///   or points at a removed account.
+// Hidden process host for CLI-started servers. It is the parent of the JVM,
+// so it owns the server's stdin pipe for the whole server lifetime. Commands
+// from the spool folder (including `stop` from a later CLI invocation) are
+// written straight to that pipe, and the server's output flows through this
+// process to the CLI while it is attached.
+fn run_server_host(control: &Path) -> i32 {
+    let Some(launch) = crate::process_state::read_console_launch(control) else {
+        crate::process_state::write_console_launch_error(
+            control,
+            "Could not read the server launch command.",
+        );
+        return 1;
+    };
+    let mut cmd = crate::minecraft::command(&launch.program);
+    cmd.args(&launch.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    if let Some(cwd) = &launch.cwd {
+        cmd.current_dir(cwd);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            crate::process_state::write_console_launch_error(
+                control,
+                &format!("Could not launch Java: {error}"),
+            );
+            return 1;
+        }
+    };
+    let pid = child.id();
+    let _ = crate::process_state::write_console_pid_to_dir(control, pid);
+    let mut stdin = child.stdin.take();
+    let mut stopping = false;
+    loop {
+        if !stopping {
+            for command in crate::process_state::take_control_commands(control) {
+                if let Some(pipe) = stdin.as_mut() {
+                    if writeln!(pipe, "{command}")
+                        .and_then(|_| pipe.flush())
+                        .is_err()
+                    {
+                        stdin = None;
+                    }
+                }
+                if matches!(command.as_str(), "stop" | "end") {
+                    stopping = true;
+                    break;
+                }
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return status.code().unwrap_or(1),
+            Ok(None) => {}
+            Err(_) => return 1,
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
 fn cli_app(config: AppConfig, identity_dir: Option<&Path>) -> Result<App, Failure> {
     let mut app = headless_app(config);
+    if REAL_CLI.load(std::sync::atomic::Ordering::SeqCst) {
+        app.set_console_helper(std::env::current_exe().ok());
+    }
     if let Some(dir) = identity_dir {
         load_cli_identity(&mut app, dir)?;
     }
@@ -2160,9 +2237,24 @@ fn create_server(
             },
         )?;
         let Some(first) = catalog.versions.first() else {
+            let mut hint = match flavor.alternative_loader() {
+                Some(alternative) => format!(
+                    "Use --software {} for Minecraft {version}, or choose another Minecraft version.",
+                    alternative.label().to_ascii_lowercase()
+                ),
+                None => "Choose another Minecraft version.".to_string(),
+            };
+            if let Ok(games) = crate::loader::supported_games(flavor, &app.loader_sources) {
+                if let Some(newest) = games.first() {
+                    hint.push_str(&format!(
+                        " The newest Minecraft version {} supports is {newest}.",
+                        flavor.label()
+                    ));
+                }
+            }
             return Err(Failure::hint(
-                format!("{} has no build for Minecraft {version}.", flavor.label()),
-                "Choose another Minecraft version.",
+                crate::loader::missing_build_detail(flavor, &version),
+                hint,
             ));
         };
         loader_version = first.id.clone();
@@ -2408,6 +2500,10 @@ fn preflight_failure(problem: &preflight::Finding) -> Failure {
         Some(preflight::Fix::ReloadLoader) => {
             "Check the internet connection, then run create again.".to_string()
         }
+        Some(preflight::Fix::UseLoader(flavor)) => format!(
+            "Run the command again with --software {} for this Minecraft version, or choose another Minecraft version.",
+            flavor.label().to_ascii_lowercase()
+        ),
         None => "Fix the check above, then run create again.".to_string(),
     };
     Failure::hint(problem.detail.clone(), hint)

@@ -1497,6 +1497,9 @@ pub struct App {
     /// Notices servers created or removed by the CLI while the window is open.
     config_watch: crate::config_watch::ConfigWatch,
     pub runtimes: HashMap<String, Runtime>,
+    /// CLI sessions use the detached console bridge so a later `stop` sends
+    /// the normal save-and-exit command instead of terminating the JVM.
+    console_helper: Option<std::path::PathBuf>,
     pub server_ui: HashMap<String, ServerUi>,
     pub card_cache: HashMap<String, ServerCardCache>,
     pending_properties: HashMap<String, PendingPropertiesSave>,
@@ -2068,6 +2071,7 @@ impl App {
                 ctx.clone(),
             ),
             runtimes: HashMap::new(),
+            console_helper: None,
             server_ui: HashMap::new(),
             card_cache: HashMap::new(),
             pending_properties: HashMap::new(),
@@ -3003,6 +3007,7 @@ impl App {
             // This runtime owns the same folder the state was loaded from, so
             // stopping a reattached server removes the real state file.
             let mut runtime = Runtime::with_state_dir(&self.ctx, process_state::state_dir());
+            runtime.set_console_helper(self.console_helper.clone());
             match process_state::check(&state) {
                 process_state::ProcessCheck::Alive => {
                     runtime.reattach(&cfg, &state);
@@ -3045,14 +3050,23 @@ impl App {
         }
     }
 
+    pub(crate) fn set_console_helper(&mut self, helper: Option<std::path::PathBuf>) {
+        self.console_helper = helper.clone();
+        for runtime in self.runtimes.values_mut() {
+            runtime.set_console_helper(helper.clone());
+        }
+    }
+
     pub fn runtime(&mut self, id: &str) -> &mut Runtime {
         let ctx = self.ctx.clone();
         let node = Arc::clone(&self.node);
         let remote = self.server_is_remote(id);
-        let runtime = self
-            .runtimes
-            .entry(id.to_string())
-            .or_insert_with(|| Runtime::new(&ctx));
+        let helper = self.console_helper.clone();
+        let runtime = self.runtimes.entry(id.to_string()).or_insert_with(|| {
+            let mut runtime = Runtime::new(&ctx);
+            runtime.set_console_helper(helper);
+            runtime
+        });
         if remote {
             runtime.set_remote(true);
         } else {

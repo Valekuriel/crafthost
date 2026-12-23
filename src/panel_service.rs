@@ -3525,6 +3525,7 @@ impl PanelService {
                         preflight::Fix::AcceptEula => ("accept_eula", None),
                         preflight::Fix::SetUpTunnel => ("set_up_tunnel", None),
                         preflight::Fix::ReloadLoader => ("reload_loader", None),
+                        preflight::Fix::UseLoader(_) => ("use_loader", None),
                     };
                     PreflightFixView {
                         action: action.to_string(),

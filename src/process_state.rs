@@ -6,7 +6,9 @@
 //! the old server.
 
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -157,10 +159,199 @@ pub(crate) fn remove_in(root: &Path, id: &str) {
     let _ = fs::remove_file(state_path_in(root, id));
 }
 
+/// A small spool folder used to hand console commands to the detached console
+/// bridge. Each command is a new file, so a later `crafthost stop` can write to
+/// the same folder without sharing a pipe handle with the app that started the
+/// server.
+pub fn control_dir(id: &str) -> PathBuf {
+    control_dir_in(&state_dir(), id)
+}
+
+pub(crate) fn control_dir_in(root: &Path, id: &str) -> PathBuf {
+    let safe: String = id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    root.join(format!("{safe}.control"))
+}
+
+static CONTROL_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+pub fn send_control_command(id: &str, command: &str) -> Result<(), String> {
+    send_control_command_in(&state_dir(), id, command)
+}
+
+pub(crate) fn send_control_command_in(root: &Path, id: &str, command: &str) -> Result<(), String> {
+    let dir = control_dir_in(root, id);
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
+    let sequence = CONTROL_SEQUENCE.fetch_add(1, Ordering::SeqCst);
+    let name = format!("{:020}-{}-{sequence:08}.cmd", unix_ms(), std::process::id());
+    let tmp = dir.join(format!("{name}.tmp"));
+    let path = dir.join(name);
+    if let Err(error) = fs::write(&tmp, format!("{command}\n")) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("could not write {}: {error}", tmp.display()));
+    }
+    if let Err(error) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("could not queue {}: {error}", path.display()));
+    }
+    Ok(())
+}
+
+/// Reads and removes every queued command in spool order. The console bridge
+/// writes the returned lines to the server's stdin.
+pub fn take_control_commands(dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("cmd"))
+        .collect();
+    paths.sort();
+    let mut commands = Vec::new();
+    for path in paths {
+        if let Ok(text) = fs::read_to_string(&path) {
+            for line in text.lines() {
+                let command = line.trim();
+                if !command.is_empty() {
+                    commands.push(command.to_string());
+                }
+            }
+        }
+        let _ = fs::remove_file(&path);
+    }
+    commands
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConsoleLaunch {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+}
+
+pub(crate) fn write_console_launch_in(
+    root: &Path,
+    id: &str,
+    launch: &ConsoleLaunch,
+) -> Result<(), String> {
+    let dir = control_dir_in(root, id);
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
+    let path = dir.join("launch.json");
+    let text = serde_json::to_string(launch)
+        .map_err(|error| format!("could not encode the server launch: {error}"))?;
+    fs::write(&path, text).map_err(|error| format!("could not write {}: {error}", path.display()))
+}
+
+pub fn read_console_launch(dir: &Path) -> Option<ConsoleLaunch> {
+    let text = fs::read_to_string(dir.join("launch.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub fn write_console_launch_error(dir: &Path, message: &str) {
+    let _ = fs::create_dir_all(dir);
+    let _ = fs::write(dir.join("launch.error"), message);
+}
+
+pub fn read_console_launch_error(dir: &Path) -> Option<String> {
+    fs::read_to_string(dir.join("launch.error"))
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+}
+
+pub fn write_console_pid_to_dir(dir: &Path, pid: u32) -> Result<(), String> {
+    fs::create_dir_all(dir)
+        .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
+    let path = dir.join("server.pid");
+    fs::write(&path, pid.to_string())
+        .map_err(|error| format!("could not write {}: {error}", path.display()))
+}
+
+/// 0 means "no server will appear, exit"; `None` means the pid file is not
+/// written yet.
+pub fn read_console_pid(dir: &Path) -> Option<u32> {
+    let text = fs::read_to_string(dir.join("server.pid")).ok()?;
+    text.trim().parse::<u32>().ok()
+}
+
+pub(crate) fn remove_control_in(root: &Path, id: &str) {
+    let _ = fs::remove_dir_all(control_dir_in(root, id));
+}
+
+/// Writer handed to the runtime in place of the child's stdin when a console
+/// bridge owns the real pipe. Lines are queued in the spool folder.
+pub struct ControlWriter {
+    root: PathBuf,
+    id: String,
+    buffer: Vec<u8>,
+}
+
+impl ControlWriter {
+    pub fn new(root: PathBuf, id: &str) -> Self {
+        Self {
+            root,
+            id: id.to_string(),
+            buffer: Vec::new(),
+        }
+    }
+
+    fn send(&mut self, line: &str) -> io::Result<()> {
+        let command = line.trim();
+        if command.is_empty() {
+            return Ok(());
+        }
+        send_control_command_in(&self.root, &self.id, command).map_err(io::Error::other)
+    }
+}
+
+impl Write for ControlWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.buffer.extend_from_slice(buf);
+        while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = self.buffer.drain(..=position).collect();
+            let text = String::from_utf8_lossy(&line[..line.len().saturating_sub(1)])
+                .trim_end_matches('\r')
+                .to_string();
+            self.send(&text)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.buffer.is_empty() {
+            let text = String::from_utf8_lossy(&self.buffer).to_string();
+            self.buffer.clear();
+            self.send(&text)?;
+        }
+        Ok(())
+    }
+}
+
+/// True while a process with this PID exists. The console bridge uses this
+/// to exit after its server is gone.
+pub fn pid_exists(pid: u32) -> bool {
+    process_snapshot(pid)
+        .map(|(_, alive)| alive)
+        .unwrap_or(false)
+}
+
 /// The saved file is stale or unreadable. Removing it prevents the same report
 /// on every launch.
 pub fn discard(id: &str) {
     remove(id);
+    remove_control_in(&state_dir(), id);
 }
 
 /// Result of checking a saved PID against the live process table.
@@ -294,6 +485,27 @@ mod tests {
         let root = temp_root("path");
         assert_eq!(state_path_in(&root, "../evil"), root.join("___evil.json"));
         assert_eq!(state_path_in(&root, "a/b\\c"), root.join("a_b_c.json"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn queued_console_commands_round_trip_in_order() {
+        let root = temp_root("control");
+        let id = "console-test";
+        let mut writer = ControlWriter::new(root.clone(), id);
+        writer.write_all(b"say hello\nlist\n").unwrap();
+        writer.flush().unwrap();
+        let dir = control_dir_in(&root, id);
+        let commands = take_control_commands(&dir);
+        assert_eq!(commands, vec!["say hello", "list"]);
+        assert!(
+            take_control_commands(&dir).is_empty(),
+            "commands are consumed once"
+        );
+        send_control_command_in(&root, id, "stop").unwrap();
+        assert_eq!(take_control_commands(&dir), vec!["stop"]);
+        remove_control_in(&root, id);
+        assert!(!dir.exists());
         let _ = fs::remove_dir_all(&root);
     }
 

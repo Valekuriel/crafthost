@@ -103,6 +103,18 @@ impl ServerFlavor {
         )
     }
 
+    /// A loader that fits the same mod ecosystem when this one has no build
+    /// for the chosen Minecraft version.
+    pub fn alternative_loader(self) -> Option<Self> {
+        match self {
+            Self::Fabric => Some(Self::Quilt),
+            Self::Quilt => Some(Self::Fabric),
+            Self::Forge => Some(Self::NeoForge),
+            Self::NeoForge => Some(Self::Forge),
+            _ => None,
+        }
+    }
+
     pub fn from_software(value: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
@@ -241,6 +253,28 @@ fn get_json<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T> {
     response
         .body_mut()
         .read_json()
+        .with_context(|| format!("unexpected metadata format from {url}"))
+}
+
+fn get_json_optional<T: for<'de> Deserialize<'de>>(url: &str) -> Result<Option<T>> {
+    let mut response = match ureq::get(url)
+        .config()
+        .timeout_global(Some(HTTP_TIMEOUT))
+        .timeout_connect(Some(HTTP_TIMEOUT))
+        .build()
+        .header("User-Agent", UA)
+        .call()
+    {
+        Ok(response) => response,
+        // Quilt answers 404 when it publishes no loader for a game version.
+        // That is a missing build, not a network failure.
+        Err(ureq::Error::StatusCode(404)) => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("could not reach {url}")),
+    };
+    response
+        .body_mut()
+        .read_json()
+        .map(Some)
         .with_context(|| format!("unexpected metadata format from {url}"))
 }
 
@@ -400,8 +434,11 @@ fn stable_first<T>(entries: &mut [T], stable: impl Fn(&T) -> bool) {
 
 fn fetch_fabric(game: &str, sources: &Sources) -> Result<LoaderCatalog> {
     let base = sources.fabric.trim_end_matches('/');
-    let loaders: Vec<FabricLoaderEntry> =
-        get_json(&format!("{base}/versions/loader/{}", percent_encode(game)))?;
+    let Some(loaders): Option<Vec<FabricLoaderEntry>> =
+        get_json_optional(&format!("{base}/versions/loader/{}", percent_encode(game)))?
+    else {
+        return Ok(LoaderCatalog::default());
+    };
     let installers: Vec<InstallerEntry> = get_json(&format!("{base}/versions/installer"))?;
     let Some(installer) = installers
         .iter()
@@ -433,8 +470,14 @@ fn fetch_fabric(game: &str, sources: &Sources) -> Result<LoaderCatalog> {
 
 fn fetch_quilt(game: &str, sources: &Sources) -> Result<LoaderCatalog> {
     let base = sources.quilt.trim_end_matches('/');
-    let loaders: Vec<QuiltLoaderEntry> =
-        get_json(&format!("{base}/versions/loader/{}", percent_encode(game)))?;
+    let Some(loaders): Option<Vec<QuiltLoaderEntry>> =
+        get_json_optional(&format!("{base}/versions/loader/{}", percent_encode(game)))?
+    else {
+        return Ok(LoaderCatalog::default());
+    };
+    if loaders.is_empty() {
+        return Ok(LoaderCatalog::default());
+    }
     let installers: Vec<InstallerEntry> = get_json(&format!("{base}/versions/installer"))?;
     let Some(installer) = installers
         .iter()
@@ -444,10 +487,14 @@ fn fetch_quilt(game: &str, sources: &Sources) -> Result<LoaderCatalog> {
     else {
         bail!("Quilt did not publish an installer version.");
     };
+    let mut versions: Vec<QuiltLoaderEntry> = loaders
+        .into_iter()
+        .filter(|entry| !entry.loader.version.trim().is_empty())
+        .collect();
+    sort_quilt_versions(&mut versions);
     Ok(LoaderCatalog {
-        versions: loaders
+        versions: versions
             .into_iter()
-            .filter(|entry| !entry.loader.version.trim().is_empty())
             .take(100)
             .map(|entry| LoaderVersion {
                 id: entry.loader.version.clone(),
@@ -458,6 +505,34 @@ fn fetch_quilt(game: &str, sources: &Sources) -> Result<LoaderCatalog> {
         installer: installer.version,
         installer_url: installer.url,
     })
+}
+
+/// Quilt's metadata does not mark stable builds, and it can list a beta before
+/// the newest release. Prefer stable-looking versions and the newest build
+/// within each group so the automatic pick is a usable release.
+fn sort_quilt_versions(versions: &mut [QuiltLoaderEntry]) {
+    versions.sort_by(|a, b| {
+        is_prerelease(&a.loader.version)
+            .cmp(&is_prerelease(&b.loader.version))
+            .then_with(|| numeric_key(&b.loader.version).cmp(&numeric_key(&a.loader.version)))
+    });
+}
+
+/// A plain explanation with an alternative when a loader has no build for the
+/// chosen Minecraft version.
+pub fn missing_build_detail(flavor: ServerFlavor, game: &str) -> String {
+    match flavor.alternative_loader() {
+        Some(alternative) => format!(
+            "{} has no build for Minecraft {game}. Use {} for this version, or choose another Minecraft version that {} supports.",
+            flavor.label(),
+            alternative.label(),
+            flavor.label()
+        ),
+        None => format!(
+            "{} has no build for Minecraft {game}. Choose another Minecraft version.",
+            flavor.label()
+        ),
+    }
 }
 
 fn maven_versions(xml: &str) -> Vec<String> {
@@ -1445,6 +1520,46 @@ mod tests {
         ]"#;
         let parsed: Vec<QuiltLoaderEntry> = serde_json::from_str(loaders).unwrap();
         assert_eq!(parsed[0].loader.version, "0.20.0-beta.9");
+    }
+
+    #[test]
+    fn quilt_automatic_pick_prefers_newest_stable_release() {
+        let mut parsed: Vec<QuiltLoaderEntry> = serde_json::from_str(
+            r#"[
+              {"loader":{"version":"0.20.0-beta.9"}},
+              {"loader":{"version":"0.24.0"}},
+              {"loader":{"version":"0.26.4"}},
+              {"loader":{"version":"0.27.0-beta.1"}}
+            ]"#,
+        )
+        .unwrap();
+        sort_quilt_versions(&mut parsed);
+        let order: Vec<&str> = parsed
+            .iter()
+            .map(|entry| entry.loader.version.as_str())
+            .collect();
+        assert_eq!(
+            order,
+            vec!["0.26.4", "0.24.0", "0.27.0-beta.1", "0.20.0-beta.9"]
+        );
+    }
+
+    #[test]
+    fn a_missing_loader_build_names_an_alternative() {
+        let quilt = missing_build_detail(ServerFlavor::Quilt, "1.21.4");
+        assert!(quilt.contains("Quilt has no build for Minecraft 1.21.4"));
+        assert!(quilt.contains("Use Fabric"));
+        let neo = missing_build_detail(ServerFlavor::NeoForge, "1.12.2");
+        assert!(neo.contains("NeoForge has no build for Minecraft 1.12.2"));
+        assert!(neo.contains("Use Forge"));
+        assert_eq!(
+            ServerFlavor::Quilt.alternative_loader(),
+            Some(ServerFlavor::Fabric)
+        );
+        assert_eq!(
+            ServerFlavor::NeoForge.alternative_loader(),
+            Some(ServerFlavor::Forge)
+        );
     }
 
     #[test]

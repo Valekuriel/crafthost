@@ -39,6 +39,7 @@ pub enum Fix {
     AcceptEula,
     SetUpTunnel,
     ReloadLoader,
+    UseLoader(ServerFlavor),
 }
 
 impl Fix {
@@ -51,6 +52,7 @@ impl Fix {
             Self::AcceptEula => "Accept the Minecraft EULA".to_string(),
             Self::SetUpTunnel => "Set up playit.gg".to_string(),
             Self::ReloadLoader => "Try again".to_string(),
+            Self::UseLoader(flavor) => format!("Use {}", flavor.label()),
         }
     }
 }
@@ -486,15 +488,17 @@ pub fn check_loader(input: &Input) -> Finding {
             fix: None,
         }
     } else {
+        let fix = input
+            .software
+            .alternative_loader()
+            .map(Fix::UseLoader)
+            .or(Some(Fix::ReloadLoader));
         Finding {
             kind: CheckKind::Loader,
             title: "Loader",
             severity: Severity::Problem,
-            detail: format!(
-                "The {} build list is not loaded yet.",
-                input.software.label()
-            ),
-            fix: Some(Fix::ReloadLoader),
+            detail: crate::loader::missing_build_detail(input.software, input.version),
+            fix,
         }
     }
 }
@@ -666,6 +670,20 @@ mod tests {
             ..base()
         };
         assert_eq!(check_loader(&loading).severity, Severity::Warning);
+
+        let missing = Input {
+            software: ServerFlavor::Quilt,
+            version: "1.21.4",
+            loader_ready: false,
+            ..base()
+        };
+        let no_build = check_loader(&missing);
+        assert_eq!(no_build.severity, Severity::Problem);
+        assert_eq!(no_build.fix, Some(Fix::UseLoader(ServerFlavor::Fabric)));
+        assert!(no_build
+            .detail
+            .contains("Quilt has no build for Minecraft 1.21.4"));
+        assert!(no_build.detail.contains("Use Fabric"));
     }
 
     #[test]

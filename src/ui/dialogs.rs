@@ -3043,6 +3043,7 @@ impl App {
         let mut retry_versions = false;
         let mut retry_source_versions = false;
         let mut retry_loader = false;
+        let mut alternative_loader: Option<ServerFlavor> = None;
         let mut open_playit_setup = false;
         let mut install_java_major = None;
         let releases = self.releases.clone();
@@ -3521,12 +3522,18 @@ impl App {
                             retry_loader = true;
                         }
                     } else if versions.is_empty() {
-                        let message = format!(
-                            "No {} build is published for Minecraft {}.",
-                            flavor.label(),
-                            self.new.version
-                        );
+                        let message = crate::loader::missing_build_detail(flavor, &self.new.version);
                         ui.label(RichText::new(message).size(10.5).color(theme::accent()));
+                        if let Some(alternative) = flavor.alternative_loader() {
+                            if theme::ghost_button(
+                                ui,
+                                &format!("Use {}", alternative.label()),
+                            )
+                            .clicked()
+                            {
+                                alternative_loader = Some(alternative);
+                            }
+                        }
                     } else {
                         if !versions
                             .iter()
@@ -4319,7 +4326,7 @@ impl App {
                 } else if !version_ready {
                     Some("Choose an available Minecraft version to enable Create server.")
                 } else if !loader_ready {
-                    Some("Waiting for the loader build list before Create server is enabled.")
+                    Some("This loader has no build for the chosen Minecraft version. Choose another version or use the offered loader.")
                 } else if !invite_ready {
                     Some(
                         "Choose raw TCP, raw UDP (plan-checked by playit), or Pinggy for this \
@@ -4377,6 +4384,17 @@ impl App {
         }
         if retry_source_versions {
             self.retry_source_versions();
+        }
+        if let Some(alternative) = alternative_loader {
+            self.new.server_type = alternative;
+            if !crate::software::geyser_compatible(alternative) {
+                self.new.geyser = false;
+            }
+            self.reset_loader_choice();
+            self.source_versions_key = None;
+            self.source_versions_list.clear();
+            self.source_experimental_list.clear();
+            self.source_versions_error = None;
         }
         if retry_loader {
             self.retry_loader_versions();

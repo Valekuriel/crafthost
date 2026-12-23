@@ -5,6 +5,21 @@ Publisher: Valekuriel.
 
 ## Unreleased
 
+- Quilt and NeoForge now work like Fabric and Forge in one-click creation: the
+  Server Assistant and New Server dialog list the Minecraft versions the loader
+  publishes, pick the newest stable loader build automatically (Quilt betas are
+  no longer preferred over stable releases), use the matching Java version and
+  the shared preflight checks, and create a startable server with normal
+  console progress.
+- When a loader has no build for the chosen Minecraft version (for example
+  Quilt or NeoForge on 1.7.10), the Assistant, New Server dialog and
+  `crafthost create` show a plain message with a matching alternative (Fabric
+  for Quilt, Forge for NeoForge) instead of a generic loading or network error.
+- `crafthost stop` now shuts a separately started server down through its
+  console: it sends `stop`, waits for the world to be saved and the server to
+  exit normally, and then removes the state file. It no longer kills the JVM
+  for servers started with the CLI, and the console host keeps working when a
+  shell pipes or captures the output of `crafthost start`.
 - The Server Assistant now checks Java, memory, port, disk space, the Minecraft
   EULA, existing invite tunnels and the server loader on the Review step before
   creating a server. Every finding is written in plain language and comes with

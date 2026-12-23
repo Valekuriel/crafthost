@@ -568,7 +568,8 @@ pub struct Inner {
     pub stopped_at: Option<Instant>,
     pub child: Option<Child>,
     /// A detached process reattached after an app restart. It has no child
-    /// handle and no stdin; Stop terminates the recorded PID instead.
+    /// handle in this runtime; Stop uses its console command channel when one
+    /// exists, and only falls back to terminating the recorded PID otherwise.
     pub server_process: Option<ServerProcessState>,
     pub external: bool,
     /// Wall-clock launch time, used for uptime after a reattach. `started_at`
@@ -862,6 +863,95 @@ fn sync_cached_logs(cache: &mut Vec<LogLine>, shared: &VecDeque<LogLine>) {
 /// Follows a server's own log while the app only has the detached process.
 /// The tail already imported by `reattach` sets the starting offset, so old
 /// lines are never shown twice. A rotated (shorter) file restarts at zero.
+/// Starts the hidden bridge process. It receives the write end of the server's
+/// stdin as its own stdout and forwards commands from the spool folder, so the
+/// pipe stays open after the CLI that started the server exits.
+fn wait_for_hosted_pid(control: &Path, child: &mut std::process::Child) -> Result<u32, String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(error) = process_state::read_console_launch_error(control) {
+            return Err(error);
+        }
+        if let Some(pid) = process_state::read_console_pid(control) {
+            if pid == 0 {
+                return Err(
+                    "Could not launch Java: the server host reported no process id.".to_string(),
+                );
+            }
+            return Ok(pid);
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!(
+                "Could not launch Java: the server host exited ({status})."
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(
+                "Could not launch Java: timed out waiting for the server process.".to_string(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn spawn_console_helper(helper: &Path, control: &Path) -> std::io::Result<std::process::Child> {
+    let mut cmd = std::process::Command::new(helper);
+    cmd.arg("__server-host")
+        .arg(control)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    // On Windows the parent's stdout/stderr pipe handles (for example a shell
+    // pipeline or command substitution) are inheritable. The long-lived host
+    // must not keep them open after the CLI exits, or `crafthost start | ...`
+    // would hang until the server stops.
+    #[cfg(windows)]
+    let saved = make_standard_handles_non_inheritable();
+    let result = cmd.spawn();
+    #[cfg(windows)]
+    restore_standard_handle_inheritance(&saved);
+    result
+}
+
+#[cfg(windows)]
+fn make_standard_handles_non_inheritable() -> Vec<(windows_sys::Win32::Foundation::HANDLE, u32)> {
+    use windows_sys::Win32::Foundation::{
+        GetHandleInformation, SetHandleInformation, HANDLE_FLAG_INHERIT,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    let mut saved = Vec::new();
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        let handle = unsafe { GetStdHandle(which) };
+        if handle.is_null() {
+            continue;
+        }
+        let mut flags = 0u32;
+        if unsafe { GetHandleInformation(handle, &mut flags) } != 0
+            && (flags & HANDLE_FLAG_INHERIT) != 0
+            && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } != 0
+        {
+            saved.push((handle, flags));
+        }
+    }
+    saved
+}
+
+#[cfg(windows)]
+fn restore_standard_handle_inheritance(saved: &[(windows_sys::Win32::Foundation::HANDLE, u32)]) {
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    for (handle, flags) in saved {
+        let _ = unsafe { SetHandleInformation(*handle, HANDLE_FLAG_INHERIT, *flags) };
+    }
+}
+
 fn spawn_external_watcher(
     shared: Arc<Shared>,
     state: ServerProcessState,
@@ -895,9 +985,7 @@ fn spawn_external_watcher(
             if g.generation != generation || !g.external {
                 return;
             }
-            g.status = Status::StoppedUnexpectedly;
-            g.crashed = true;
-            g.exit_note = Some("the process exited while Crafthost was attached".to_string());
+            let stopped_by_user = g.user_stopped;
             g.external = false;
             g.server_process = None;
             g.started_unix_ms = None;
@@ -908,16 +996,35 @@ fn spawn_external_watcher(
             g.whitelist_add = None;
             g.outstanding_whitelist_adds.clear();
             g.generation = g.generation.wrapping_add(1);
-            push_line(
-                &mut g,
-                LogLine {
-                    text: "Server stopped unexpectedly (the process exited).".to_string(),
-                    kind: LogKind::Error,
-                    seq: 0,
-                    history: false,
-                },
-            );
+            if stopped_by_user {
+                g.status = Status::Stopped;
+                g.crashed = false;
+                g.exit_note = Some("the server was stopped from Crafthost".to_string());
+                push_line(
+                    &mut g,
+                    LogLine {
+                        text: "Server stopped.".to_string(),
+                        kind: LogKind::System,
+                        seq: 0,
+                        history: false,
+                    },
+                );
+            } else {
+                g.status = Status::StoppedUnexpectedly;
+                g.crashed = true;
+                g.exit_note = Some("the process exited while Crafthost was attached".to_string());
+                push_line(
+                    &mut g,
+                    LogLine {
+                        text: "Server stopped unexpectedly (the process exited).".to_string(),
+                        kind: LogKind::Error,
+                        seq: 0,
+                        history: false,
+                    },
+                );
+            }
             process_state::remove_in(&state_root, &state.id);
+            process_state::remove_control_in(&state_root, &state.id);
             drop(g);
             shared.bump();
             return;
@@ -1224,6 +1331,11 @@ pub struct Runtime {
     /// Where this runtime writes the detached-process description. Tests use a
     /// scratch folder; production uses the app data folder's `server-state`.
     state_root: PathBuf,
+    /// Path to the Crafthost executable used for the detached console bridge.
+    /// CLI sessions set this so a later `crafthost stop` can send the normal
+    /// `stop` command instead of killing the JVM. Tests and the desktop app
+    /// leave it unset and keep the direct stdin writer.
+    console_helper: Option<PathBuf>,
     /// Shared with cheap mirror handles. Only the last handle clears the shared
     /// process state on drop, so a node mirror never detaches the app's runtime.
     lifetime: Arc<()>,
@@ -1292,8 +1404,13 @@ impl Runtime {
             player_probe: None,
             player_probe_at: None,
             state_root,
+            console_helper: None,
             lifetime: Arc::new(()),
         }
+    }
+
+    pub fn set_console_helper(&mut self, helper: Option<PathBuf>) {
+        self.console_helper = helper;
     }
 
     /// A second handle on the same process state, used by the local node so it
@@ -1307,6 +1424,7 @@ impl Runtime {
             player_probe: None,
             player_probe_at: None,
             state_root: self.state_root.clone(),
+            console_helper: self.console_helper.clone(),
             lifetime: Arc::clone(&self.lifetime),
         }
     }
@@ -1631,19 +1749,62 @@ impl Runtime {
         }
 
         let mut cmd = launch_command(java, cfg, java_major)?;
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Could not launch Java ({java}): {e}"))?;
+        let control = process_state::control_dir_in(&self.state_root, &cfg.id);
+        let helper = self.console_helper.clone();
+        let mut child;
+        let pid;
+        if let Some(helper_path) = &helper {
+            let _ = std::fs::remove_dir_all(&control);
+            if let Err(error) = std::fs::create_dir_all(&control) {
+                return Err(format!(
+                    "Could not create the server console channel ({}): {error}",
+                    control.display()
+                ));
+            }
+            let launch = process_state::ConsoleLaunch {
+                program: cmd.get_program().to_string_lossy().into_owned(),
+                args: cmd
+                    .get_args()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect(),
+                cwd: cmd.get_current_dir().map(|dir| dir.to_path_buf()),
+            };
+            if let Err(error) =
+                process_state::write_console_launch_in(&self.state_root, &cfg.id, &launch)
+            {
+                process_state::remove_control_in(&self.state_root, &cfg.id);
+                return Err(format!("Could not prepare the server launch ({error})."));
+            }
+            child = match spawn_console_helper(helper_path, &control) {
+                Ok(child) => child,
+                Err(error) => {
+                    process_state::remove_control_in(&self.state_root, &cfg.id);
+                    return Err(format!("Could not start the server console host: {error}"));
+                }
+            };
+            match wait_for_hosted_pid(&control, &mut child) {
+                Ok(hosted_pid) => pid = hosted_pid,
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    process_state::remove_control_in(&self.state_root, &cfg.id);
+                    return Err(error);
+                }
+            }
+        } else {
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            child = cmd
+                .spawn()
+                .map_err(|e| format!("Could not launch Java ({java}): {e}"))?;
+            pid = child.id();
+        }
 
         // A bare PID is not an identity: Windows reuses PIDs. Record the exact
         // process creation time before the JVM can outlive this app. A process
         // that already exited (for example a bad command) needs no reattach
         // file; its waiter reports the exit.
-        let pid = child.id();
         let mut start_time = None;
         for _ in 0..20 {
             if let Some(time) = process_state::process_start_time(pid) {
@@ -1670,8 +1831,13 @@ impl Runtime {
         });
         if let Some(state) = &state {
             if let Err(error) = process_state::write_in(&self.state_root, state) {
-                let _ = child.kill();
+                if helper.is_some() {
+                    let _ = process_state::terminate(state);
+                } else {
+                    let _ = child.kill();
+                }
                 let _ = child.wait();
+                process_state::remove_control_in(&self.state_root, &cfg.id);
                 return Err(format!(
                     "Could not save the server state ({error}). The server was stopped."
                 ));
@@ -1680,14 +1846,22 @@ impl Runtime {
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let console_writer: Option<Box<dyn Write + Send>> = if helper.is_some() {
+            Some(Box::new(process_state::ControlWriter::new(
+                self.state_root.clone(),
+                &cfg.id,
+            )))
+        } else {
+            child
+                .stdin
+                .take()
+                .map(|stdin| Box::new(stdin) as Box<dyn Write + Send>)
+        };
 
         let generation;
         {
             let mut g = self.shared.lock();
-            g.stdin = child
-                .stdin
-                .take()
-                .map(|stdin| Box::new(stdin) as Box<dyn Write + Send>);
+            g.stdin = console_writer;
             g.child = Some(child);
             g.server_process = state;
             g.external = false;
@@ -1774,6 +1948,7 @@ impl Runtime {
                         // report now. A file left for the next start would
                         // repeat the same news.
                         process_state::remove_in(&state_root, &saved.id);
+                        process_state::remove_control_in(&state_root, &saved.id);
                     }
                     g.stopped_at = Some(Instant::now());
                     g.players.clear();
@@ -1824,6 +1999,7 @@ impl Runtime {
                     g.started_unix_ms = None;
                     if let Some(saved) = g.server_process.take() {
                         process_state::remove_in(&state_root, &saved.id);
+                        process_state::remove_control_in(&state_root, &saved.id);
                     }
                     g.status = Status::Stopped;
                     g.outstanding_whitelist_adds.clear();
@@ -2082,7 +2258,52 @@ impl Runtime {
         if !g.status.is_active() {
             return StopOutcome::NotRunning;
         }
+        // BungeeCord shuts down with `end`, not the Bukkit/Vanilla `stop`.
+        let stop_command = if g
+            .started_with
+            .as_ref()
+            .is_some_and(|cfg| cfg.software == minecraft::SOFTWARE_BUNGEECORD)
+        {
+            "end"
+        } else {
+            "stop"
+        };
         if let Some(state) = g.server_process.clone().filter(|_| g.external) {
+            let control = process_state::control_dir_in(&self.state_root, &state.id);
+            if control.is_dir() {
+                if let Err(error) = process_state::send_control_command_in(
+                    &self.state_root,
+                    &state.id,
+                    stop_command,
+                ) {
+                    drop(g);
+                    self.shared.bump();
+                    return StopOutcome::Failed(format!(
+                        "could not send stop to the reattached server: {error}"
+                    ));
+                }
+                g.user_stopped = true;
+                cancel_pending_whitelist_add(
+                    &mut g,
+                    "The server is stopping before answering the whitelist add.",
+                );
+                g.outstanding_whitelist_adds.clear();
+                g.status = Status::Stopping;
+                push_line(
+                    &mut g,
+                    LogLine {
+                        text: format!("Sending {stop_command} command ..."),
+                        kind: LogKind::System,
+                        seq: 0,
+                        history: false,
+                    },
+                );
+                drop(g);
+                self.shared.bump();
+                return StopOutcome::Sent;
+            }
+            // A server started before the console bridge existed has no
+            // command channel; keep the old stop path for that case.
             g.user_stopped = true;
             drop(g);
             let stopped = process_state::terminate(&state);
@@ -2112,6 +2333,7 @@ impl Runtime {
             g.whitelist_add = None;
             g.outstanding_whitelist_adds.clear();
             process_state::remove_in(&self.state_root, &state.id);
+            process_state::remove_control_in(&self.state_root, &state.id);
             push_line(
                 &mut g,
                 LogLine {
@@ -2126,16 +2348,6 @@ impl Runtime {
             return StopOutcome::Sent;
         }
         g.user_stopped = true;
-        // BungeeCord shuts down with `end`, not the Bukkit/Vanilla `stop`.
-        let stop_command = if g
-            .started_with
-            .as_ref()
-            .is_some_and(|cfg| cfg.software == minecraft::SOFTWARE_BUNGEECORD)
-        {
-            "end"
-        } else {
-            "stop"
-        };
         // Write the real graceful-stop command even when a test has no child
         // process behind the stdin recorder. Production normally has a child
         // here; a simulated/headless runtime still gets the protocol bytes.
@@ -2216,6 +2428,7 @@ impl Runtime {
             g.whitelist_add = None;
             g.outstanding_whitelist_adds.clear();
             process_state::remove_in(&self.state_root, &state.id);
+            process_state::remove_control_in(&self.state_root, &state.id);
             push_line(
                 &mut g,
                 LogLine {
@@ -2235,7 +2448,13 @@ impl Runtime {
         // The waiter will not run for this generation, so this path owns the
         // state file it would otherwise remove.
         if let Some(saved) = g.server_process.take() {
+            if self.console_helper.is_some() {
+                // The child handle belongs to the console host; the JVM is the
+                // recorded server PID and must be stopped with it.
+                let _ = process_state::terminate(&saved);
+            }
             process_state::remove_in(&self.state_root, &saved.id);
+            process_state::remove_control_in(&self.state_root, &saved.id);
         }
         if let Some(mut child) = g.child.take() {
             self.shared.kills.fetch_add(1, Ordering::SeqCst);
@@ -2274,8 +2493,10 @@ impl Runtime {
 
     /// Adopts a process that is still running after Crafthost closed. The
     /// caller has already checked the PID and start time. The last log lines
-    /// come back, new lines are followed from the file, and Stop terminates
-    /// the recorded process because there is no stdin to send `stop` to.
+    /// come back and new lines are followed from the file. Stop sends `stop`
+    /// through the console spool when the CLI host created one, so the server
+    /// saves and exits normally; older sessions without a channel fall back to
+    /// terminating the recorded PID.
     pub fn reattach(&mut self, cfg: &ServerConfig, state: &ServerProcessState) {
         let generation;
         {
@@ -3926,6 +4147,88 @@ mod detached_tests {
             process_state::load_from(&root, &cfg.id).unwrap().is_none(),
             "a stopped server removes its state file"
         );
+
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_reattached_server_with_a_console_channel_is_stopped_with_the_stop_command() {
+        let dir = std::env::temp_dir().join(format!(
+            "crafthost-reattach-graceful-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("a real child starts");
+        let pid = child.id();
+        let start = process_state::process_start_time(pid).expect("child creation time");
+
+        let mut cfg = ServerConfig::new("Reattach graceful", dir.clone());
+        cfg.id = "reattach-graceful".to_string();
+        let mut state = ServerProcessState::new(
+            &cfg.id,
+            &cfg.name,
+            &cfg.dir,
+            &cfg.jar_path(),
+            pid,
+            start,
+            25565,
+            cfg.memory_min_mb,
+            cfg.memory_max_mb,
+        );
+        state.log_path = dir.join("logs").join("latest.log");
+
+        let root = std::env::temp_dir().join(format!(
+            "crafthost-reattach-graceful-root-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        process_state::write_in(&root, &state).unwrap();
+        let control = process_state::control_dir_in(&root, &cfg.id);
+        std::fs::create_dir_all(&control).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut runtime = Runtime::with_state_dir(&ctx, root.clone());
+        runtime.reattach(&cfg, &state);
+
+        assert_eq!(runtime.stop(), StopOutcome::Sent);
+        assert_eq!(
+            runtime.live_status(),
+            Status::Stopping,
+            "the JVM gets time to save and exit after the stop command"
+        );
+        assert!(
+            process_state::is_alive(&state),
+            "Stop must not kill the process when a console channel exists"
+        );
+        assert_eq!(process_state::take_control_commands(&control), vec!["stop"]);
+
+        // The real JVM exits after handling `stop`; the watcher then reports a
+        // clean stop instead of a crash.
+        assert!(process_state::terminate(&state));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            runtime.refresh();
+            if runtime.live_status() == Status::Stopped {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(runtime.live_status(), Status::Stopped);
+        assert!(!runtime.cache.crashed, "a requested stop is not a crash");
+        assert!(
+            process_state::load_from(&root, &cfg.id).unwrap().is_none(),
+            "a cleanly stopped server removes its state file"
+        );
+        assert!(!control.exists());
 
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);

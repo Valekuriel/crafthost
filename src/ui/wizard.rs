@@ -33,6 +33,7 @@ enum Action {
     AcceptEula,
     SetupPlayit,
     ReloadLoader,
+    UseLoader(ServerFlavor),
 }
 
 fn note(ui: &mut egui::Ui, text: &str) {
@@ -104,10 +105,35 @@ impl App {
         self.new.server_type = self.wizard.software;
         self.new.version = self.wizard.version.clone();
         if self.wizard.software.needs_loader() {
+            // Use the loader's own supported game list, like the New Server
+            // dialog, so the default Minecraft version is one the loader
+            // actually publishes builds for.
+            self.ensure_source_versions();
+            if self.source_versions_key == Some(self.wizard.software)
+                && !self.source_versions_list.is_empty()
+                && !self
+                    .source_versions_list
+                    .iter()
+                    .any(|version| version == &self.wizard.version)
+            {
+                if let Some(first) = self.source_versions_list.first().cloned() {
+                    self.wizard.version = first;
+                    self.new.version = self.wizard.version.clone();
+                    self.reset_loader_choice();
+                }
+            }
+            self.new.version = self.wizard.version.clone();
             self.ensure_loader_versions();
         }
 
-        let versions = self.releases.clone();
+        let versions = if self.wizard.software.needs_loader()
+            && self.source_versions_key == Some(self.wizard.software)
+            && !self.source_versions_list.is_empty()
+        {
+            self.source_versions_list.clone()
+        } else {
+            self.releases.clone()
+        };
         let servers = self.cfg.servers.clone();
         let server_ports: Vec<(u16, String)> = servers
             .iter()
@@ -449,8 +475,30 @@ impl App {
                                 });
                             } else if let Some(error) = &loader_error {
                                 warning(ui, error);
+                                if theme::ghost_button(ui, "Retry loader list").clicked() {
+                                    action = Some(Action::ReloadLoader);
+                                }
                             } else {
-                                note(ui, "The loader build list will load automatically.");
+                                warning(
+                                    ui,
+                                    &crate::loader::missing_build_detail(
+                                        w.software,
+                                        &w.version,
+                                    ),
+                                );
+                                if let Some(alternative) = w.software.alternative_loader() {
+                                    if theme::ghost_button(
+                                        ui,
+                                        &format!("Use {}", alternative.label()),
+                                    )
+                                    .clicked()
+                                    {
+                                        action = Some(Action::UseLoader(alternative));
+                                    }
+                                }
+                                if theme::ghost_button(ui, "Retry loader list").clicked() {
+                                    action = Some(Action::ReloadLoader);
+                                }
                             }
                         }
                     }
@@ -776,6 +824,9 @@ impl App {
                                                     preflight::Fix::ReloadLoader => {
                                                         Action::ReloadLoader
                                                     }
+                                                    preflight::Fix::UseLoader(flavor) => {
+                                                        Action::UseLoader(*flavor)
+                                                    }
                                                 });
                                             }
                                         }
@@ -914,6 +965,14 @@ impl App {
             Some(Action::AcceptEula) => self.wizard.accept_eula = true,
             Some(Action::SetupPlayit) => self.playit.begin_setup(),
             Some(Action::ReloadLoader) => self.retry_loader_versions(),
+            Some(Action::UseLoader(flavor)) => {
+                self.wizard.software = flavor;
+                self.wizard.error = None;
+                self.new.server_type = flavor;
+                self.reset_loader_choice();
+                self.ensure_source_versions();
+                self.ensure_loader_versions();
+            }
             Some(Action::FindPort) => {
                 let reserved: Vec<u16> = server_ports.iter().map(|(port, _)| *port).collect();
                 self.wizard.port = wizard::suggest_port(
@@ -1109,8 +1168,11 @@ impl App {
         }
         if plan.software.needs_loader() && self.loader_catalog.versions.is_empty() {
             self.wizard.step = Step::Software;
-            self.wizard.error =
-                Some("The loader build list is still loading. Try again in a moment.".to_string());
+            self.wizard.error = Some(if self.loader_async.running() {
+                "The loader build list is still loading. Try again in a moment.".to_string()
+            } else {
+                crate::loader::missing_build_detail(plan.software, &plan.version)
+            });
             return;
         }
         let required = wizard::required_java(&plan.version);

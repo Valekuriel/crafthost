@@ -812,6 +812,82 @@ fn guided_setup_walks_every_step_with_back_and_next() {
     }
 }
 
+#[test]
+fn wizard_loader_no_build_offers_an_alternative_and_selects_supported_games() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let (port, _requests) = loader_http(false);
+    let mut app = make_app(&egui::Context::default(), Vec::new());
+    app.releases = vec!["26.3".to_string(), "1.21.4".to_string()];
+    app.java_auto_download = false;
+    app.loader_sources = crafthost::loader::Sources {
+        fabric: format!("http://127.0.0.1:{port}/fabric/v2"),
+        quilt: format!("http://127.0.0.1:{port}/quilt/v3"),
+        forge: format!("http://127.0.0.1:{port}/forge"),
+        neoforge: format!("http://127.0.0.1:{port}/neoforge"),
+    };
+    let catalog = |versions: Vec<&str>| crafthost::software::SourceCatalog {
+        stable: versions.iter().map(|v| v.to_string()).collect(),
+        experimental: versions.iter().map(|v| v.to_string()).collect(),
+    };
+    app.source_versions_cache
+        .insert(ServerFlavor::Quilt, catalog(vec!["26.3", "1.21.4"]));
+    app.source_versions_cache
+        .insert(ServerFlavor::Fabric, catalog(vec!["1.21.4"]));
+    app.source_versions_cache
+        .insert(ServerFlavor::NeoForge, catalog(vec!["1.21.4"]));
+    app.open_server_assistant();
+    {
+        let w = &mut app.wizard;
+        w.step = Step::Software;
+        w.software = ServerFlavor::Quilt;
+        w.version = "26.3".to_string();
+    }
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    wait_until(&mut harness, Duration::from_secs(8), |h| {
+        h.state().loader_key.is_some()
+            && !h.state().loader_async.running()
+            && h.state().loader_catalog.versions.is_empty()
+    });
+    let missing = crafthost::loader::missing_build_detail(ServerFlavor::Quilt, "26.3");
+    assert!(
+        harness.query_by_label(&missing).is_some(),
+        "the missing Quilt build should be explained: {:?}",
+        harness.state().loader_error
+    );
+    harness.get_by_label("Use Fabric").click();
+    harness.run_steps(2);
+    wait_until(&mut harness, Duration::from_secs(8), |h| {
+        h.state().wizard.software == ServerFlavor::Fabric
+            && h.state().wizard.version == "1.21.4"
+            && !h.state().loader_catalog.versions.is_empty()
+    });
+    assert!(
+        harness
+            .query_by_label("The latest Fabric build is ready to install.")
+            .is_some(),
+        "the alternative Fabric loader should become ready"
+    );
+
+    {
+        let w = &mut harness.state_mut().wizard;
+        w.step = Step::Software;
+        w.software = ServerFlavor::NeoForge;
+        w.version = "26.3".to_string();
+    }
+    harness.run_steps(2);
+    wait_until(&mut harness, Duration::from_secs(8), |h| {
+        h.state().wizard.software == ServerFlavor::NeoForge
+            && h.state().wizard.version == "1.21.4"
+            && !h.state().loader_catalog.versions.is_empty()
+    });
+    assert_eq!(harness.state().new.loader_version, "21.4.100");
+    assert!(harness
+        .query_by_label("The latest NeoForge build is ready to install.")
+        .is_some());
+}
+
 fn compare_with_baseline(image: &image::RgbaImage, name: &str) {
     // The committed PNGs were rendered by Windows. Linux font metrics and
     // anti-aliasing differ, so CI still runs every layout and interaction
