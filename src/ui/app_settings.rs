@@ -16,6 +16,18 @@ fn shorten_update_notes(notes: &str) -> String {
     }
 }
 
+/// One grouped heading in the app settings. Cards stay dense and flat; the
+/// heading only separates related cards so the page is easy to scan.
+fn section_title(ui: &mut egui::Ui, title: &str) {
+    ui.label(
+        RichText::new(title.to_uppercase())
+            .size(10.5)
+            .strong()
+            .color(theme::accent()),
+    );
+    ui.add_space(1.0);
+}
+
 fn idle_lock_label(minutes: u32) -> String {
     match minutes {
         0 => "Off".to_string(),
@@ -72,41 +84,47 @@ impl App {
                             first = false;
                         };
                         gap(ui);
-                        self.appearance_card(ui);
+                        section_title(ui, "General");
+                        self.anonymous_usage_card(ui);
                         gap(ui);
-                        self.update_card(ui);
+                        self.java_cleanup_card(ui);
                         if !android {
                             gap(ui);
                             self.startup_card(ui);
-                        }
-                        if !android {
                             gap(ui);
                             self.test_client_card(ui);
-                        }
-                        if !android {
-                            gap(ui);
-                            self.nodes_card(ui);
-                        }
-                        gap(ui);
-                        self.accounts_card(ui);
-                        if !android {
                             gap(ui);
                             self.command_line_card(ui);
                         }
                         gap(ui);
+                        section_title(ui, "Appearance");
+                        self.appearance_card(ui);
+                        gap(ui);
+                        section_title(ui, "Updates");
+                        self.update_card(ui);
+                        gap(ui);
+                        section_title(ui, "Devices & downloads");
+                        self.downloads_card(ui);
+                        if !android {
+                            gap(ui);
+                            section_title(ui, "Network & nodes");
+                            self.nodes_card(ui);
+                        }
+                        gap(ui);
+                        section_title(ui, "Account & access");
+                        self.accounts_card(ui);
+                        gap(ui);
                         self.curseforge_card(ui);
                         gap(ui);
+                        section_title(ui, "Feedback");
                         self.feedback_card(ui);
                         gap(ui);
-                        self.anonymous_usage_card(ui);
-                        gap(ui);
+                        section_title(ui, "About & version");
                         about_card(ui);
                         if cfg!(windows) {
                             gap(ui);
                             self.defender_card(ui);
                         }
-                        gap(ui);
-                        self.java_cleanup_card(ui);
                     },
                 );
                 ui.add_space(8.0);
@@ -951,11 +969,114 @@ impl App {
         });
     }
 
+    /// Direct links to the newest build for the other systems. The version and
+    /// file names come from the update feed, and each link opens the site's
+    /// counted download route, so a new release needs no app change.
+    fn downloads_card(&mut self, ui: &mut egui::Ui) {
+        let install_kind = crate::update::current_kind();
+        let latest = self
+            .update
+            .latest_manifest
+            .clone()
+            .or_else(|| self.update.found.clone());
+        let current = crate::update::current_version();
+        let mut open: Option<String> = None;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            card_header(
+                ui,
+                "Devices & downloads",
+                "Crafthost for your other devices, from the Crafthost site",
+                |_| {},
+            );
+            let Some(kind) = install_kind else {
+                ui.label(
+                    RichText::new("This system has no download links.")
+                        .size(11.0)
+                        .color(theme::muted()),
+                );
+                return;
+            };
+            ui.label(
+                RichText::new(format!(
+                    "This device: {} - Crafthost {} installed.",
+                    crate::update::platform_name(kind),
+                    current
+                ))
+                .size(11.0)
+                .color(theme::muted()),
+            );
+            let Some(manifest) = latest else {
+                ui.label(
+                    RichText::new(
+                        "The newest release for each system is not loaded yet. Check for updates to load it.",
+                    )
+                    .size(11.0)
+                    .color(theme::muted()),
+                );
+                return;
+            };
+            ui.add_space(4.0);
+            let groups = crate::update::platform_downloads(kind, &manifest);
+            if groups.is_empty() {
+                ui.label(
+                    RichText::new("The update feed has no download for another system yet.")
+                        .size(11.0)
+                        .color(theme::muted()),
+                );
+                return;
+            }
+            let mut first_group = true;
+            for group in groups {
+                if !first_group {
+                    ui.add_space(6.0);
+                }
+                first_group = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} - v{}", group.platform, group.version))
+                            .size(12.0)
+                            .strong()
+                            .color(theme::text_strong()),
+                    );
+                    theme::chip(ui, "Newest", theme::muted());
+                });
+                for link in group.links {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("{}: {}", link.label, link.file_name))
+                                .size(10.5)
+                                .color(theme::muted()),
+                        );
+                        if theme::ghost_button(ui, link.action).clicked() {
+                            open = Some(link.url.clone());
+                        }
+                    });
+                }
+            }
+            help_text(
+                ui,
+                "Each link opens the download for the newest build on the Crafthost site. The version comes from the update feed.",
+            );
+        });
+        if let Some(url) = open {
+            if let Err(error) = (self.panel_url_opener)(&url) {
+                self.toast(error, true);
+            }
+        }
+    }
+
     /// The single app-update card. It is rendered only by
     /// `app_settings_dialog`, never by a server's Settings tab.
     fn update_card(&mut self, ui: &mut egui::Ui) {
         let updates_supported = crate::platform::app_updates_supported();
         let install_kind = crate::update::current_kind();
+        let current_platform = install_kind.map(crate::update::platform_name);
+        let latest = self
+            .update
+            .latest_manifest
+            .clone()
+            .or_else(|| self.update.found.clone());
         let system_installer = install_kind.is_some_and(crate::update::kind_uses_system_installer);
         let install_command = self.update.ready.as_ref().and_then(|path| {
             install_kind.and_then(|kind| crate::update::install_command(kind, path))
@@ -1021,6 +1142,60 @@ impl App {
                     );
                 }
             });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Installed as")
+                        .size(11.0)
+                        .color(theme::muted()),
+                );
+                theme::chip(
+                    ui,
+                    install_kind
+                        .map(|kind| kind.package_label())
+                        .unwrap_or("Unknown package"),
+                    theme::muted(),
+                );
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Latest version by platform")
+                    .size(10.5)
+                    .color(theme::muted()),
+            );
+            if let Some(manifest) = &latest {
+                for (platform, version) in crate::update::latest_by_platform(manifest) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(platform)
+                                .size(11.0)
+                                .color(theme::text()),
+                        );
+                        match version {
+                            Some(version) => {
+                                theme::chip(ui, &format!("v{version}"), theme::accent());
+                            }
+                            None => {
+                                ui.label(
+                                    RichText::new("Not in the update feed")
+                                        .size(10.5)
+                                        .color(theme::muted()),
+                                );
+                            }
+                        }
+                        if current_platform == Some(platform) {
+                            theme::chip(ui, "This device", theme::muted());
+                        }
+                    });
+                }
+            } else {
+                ui.label(
+                    RichText::new(
+                        "Run Check for updates to load the newest version for each platform.",
+                    )
+                    .size(10.5)
+                    .color(theme::muted()),
+                );
+            }
 
             ui.add_space(4.0);
             if checking {

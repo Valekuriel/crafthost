@@ -20122,6 +20122,105 @@ fn crafthost_settings_shows_the_version_installed_by_the_update_helper() {
     harness.get_by_label("Updated to 9.9.9");
 }
 
+#[test]
+fn crafthost_settings_groups_and_offers_links_for_other_systems() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let ctx = settled_ctx();
+    let mut app = make_app(&ctx, Vec::new());
+    app.update.checked = true;
+    let mut manifest = update_test_manifest(
+        "9.9.9",
+        "https://crafthost.freebuff.site/downloads/Crafthost-9.9.9.exe",
+        b"staged update",
+    );
+    manifest.android.apk = Some(crafthost::update::UpdateAsset {
+        download_url: "https://example.com/crafthost-9.9.9-android.apk".to_string(),
+        sha256: manifest.sha256.clone(),
+        size: manifest.size,
+    });
+    app.update.latest_manifest = Some(manifest);
+    app.update.settings_open = true;
+    let opened: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let opened_urls = Arc::clone(&opened);
+    app.panel_url_opener = Arc::new(move |url: &str| {
+        opened_urls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(url.to_string());
+        Ok(())
+    });
+    let mut harness = harness(app);
+    harness.run_steps(2);
+
+    for heading in [
+        "GENERAL",
+        "APPEARANCE",
+        "UPDATES",
+        "DEVICES & DOWNLOADS",
+        "NETWORK & NODES",
+        "ACCOUNT & ACCESS",
+        "FEEDBACK",
+        "ABOUT & VERSION",
+    ] {
+        assert!(
+            harness.query_by_label(heading).is_some(),
+            "missing settings group {heading}"
+        );
+    }
+
+    // The update card shows the installed version and the newest version the
+    // feed publishes for each platform.
+    harness.get_by_label("Latest version by platform");
+    harness.get_by_label("Installed as");
+    assert_eq!(
+        harness.get_all_by_label("v9.9.9").count(),
+        3,
+        "each platform must show the newest version from the feed"
+    );
+    harness.get_by_label("This device");
+
+    // The downloads card names the other systems and opens the site route.
+    let kind = crafthost::update::current_kind().expect("test platform has a package type");
+    let groups = crafthost::update::platform_downloads(
+        kind,
+        harness
+            .state()
+            .update
+            .latest_manifest
+            .as_ref()
+            .expect("latest manifest"),
+    );
+    assert!(!groups.is_empty(), "another system must have a download");
+    for group in &groups {
+        let heading = format!("{} - v9.9.9", group.platform);
+        assert!(
+            harness.query_by_label(&heading).is_some(),
+            "missing download group {heading}"
+        );
+        for link in &group.links {
+            let row = format!("{}: {}", link.label, link.file_name);
+            assert!(
+                harness.query_by_label(&row).is_some(),
+                "missing download file {row}"
+            );
+        }
+    }
+    let link = groups[0].links[0].clone();
+    scroll_label_to(&mut harness, link.action, 430.0);
+    harness.get_by_label(link.action).click();
+    harness.run_steps(2);
+    assert_eq!(
+        opened
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_slice(),
+        [link.url.as_str()],
+        "the download button must open the newest file on the Crafthost site"
+    );
+}
+
 /// The notes the build compiles in, as the panel shows them.
 fn compiled_notes() -> &'static [&'static str] {
     changelog::notes_for(crafthost::version::VERSION)

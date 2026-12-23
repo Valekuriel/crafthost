@@ -1055,6 +1055,10 @@ pub struct UpdateUi {
     pub checked: bool,
     pub auto_check_pending: bool,
     pub found: Option<update::UpdateManifest>,
+    /// Newest manifest from the last successful check, even when this install
+    /// is already current. The settings read version and download links for
+    /// the other systems from it.
+    pub latest_manifest: Option<update::UpdateManifest>,
     pub ready: Option<PathBuf>,
     pub ready_manifest: Option<update::UpdateManifest>,
     pub download: Option<UpdateDownload>,
@@ -1082,6 +1086,7 @@ impl Default for UpdateUi {
             checked: false,
             auto_check_pending: false,
             found: None,
+            latest_manifest: None,
             ready: None,
             ready_manifest: None,
             download: None,
@@ -4701,6 +4706,7 @@ impl App {
                         ));
                         self.update.error = None;
                         self.update.error_title.clear();
+                        self.update.latest_manifest = Some(check.manifest.clone());
                         if check.newer {
                             let version = check.manifest.version.clone();
                             if self.update.ready_manifest.as_ref() != Some(&check.manifest) {

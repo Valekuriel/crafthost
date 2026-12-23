@@ -321,8 +321,16 @@ In-app updates
 
 The app version comes from `Cargo.toml`; the CLI, web panel, About window and Android build read the same version, and the Android Gradle build derives `versionCode` from it. There is no hard-coded "newest version" in the UI. One check runs after startup, and **Crafthost
 settings → Updates → Check for updates** always performs a manual check. The **Crafthost settings** button in the top bar opens it, with or without a
-server selected. The same card is used on Windows, AppImage, .deb and .rpm
-installs. It shows the new version, download progress and a plain error message.
+server selected. The same card is used on Windows, AppImage, .deb, .rpm and
+Android installs. It shows the installed version, the newest feed version for
+Windows, Linux and Android, download progress and a plain error message.
+
+The settings page is grouped into General, Appearance, Updates, Devices &
+downloads, Network & nodes, Account & access, Feedback and About & version.
+Android shows only the groups that apply there. Devices & downloads lists the
+newest build for the other systems from the update feed and opens the site
+routes `/download/windows-x64`, `/download/linux-deb`, `/download/linux-rpm`,
+`/download/linux-appimage` and `/download/android-apk`.
 
 The check uses the Crafthost site's release manifest at
 `https://crafthost.freebuff.site/updates.json` with a short timeout and a

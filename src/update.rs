@@ -22,6 +22,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{minecraft, model};
 
+/// Public Crafthost site. It serves the counted download routes used for the
+/// other systems' links in the app settings.
+pub const SITE_URL: &str = "https://crafthost.freebuff.site";
 /// Production endpoint. The site chat owns this file and the build it names.
 pub const MANIFEST_URL: &str = "https://crafthost.freebuff.site/updates.json";
 pub use crate::version::VERSION as CURRENT_VERSION;
@@ -590,6 +593,133 @@ const ASSET_SUFFIX: &str = "-windows-x64.exe";
 /// installed executable, so an updated app cannot keep an old version name.
 pub fn asset_name(version: &str) -> String {
     format!("crafthost-{}{ASSET_SUFFIX}", safe_version(version))
+}
+
+/// One file a visitor can download for another system. The URL is the site
+/// download route, so it always hands out the newest build the feed names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadLink {
+    pub action: &'static str,
+    pub label: &'static str,
+    pub file_name: String,
+    pub url: String,
+}
+
+/// The newest build for one system other than this install.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlatformDownloads {
+    pub platform: &'static str,
+    pub version: String,
+    pub links: Vec<DownloadLink>,
+}
+
+/// The system name shown beside the installed version.
+pub fn platform_name(kind: UpdateKind) -> &'static str {
+    match kind {
+        UpdateKind::Windows => "Windows",
+        UpdateKind::AppImage | UpdateKind::Deb | UpdateKind::Rpm => "Linux",
+        UpdateKind::Apk => "Android",
+    }
+}
+
+/// The newest version the feed publishes for each system. `None` means the
+/// feed has no valid file for that system, so the page never shows a version
+/// that cannot be downloaded.
+pub fn latest_by_platform(manifest: &UpdateManifest) -> [(&'static str, Option<&str>); 3] {
+    let windows = manifest.asset_for(UpdateKind::Windows).ok();
+    let linux = [UpdateKind::AppImage, UpdateKind::Deb, UpdateKind::Rpm]
+        .into_iter()
+        .find(|kind| manifest.asset_for(*kind).is_ok());
+    let android = manifest.asset_for(UpdateKind::Apk).ok();
+    let version = manifest.version.as_str();
+    [
+        ("Windows", windows.as_ref().map(|_| version)),
+        ("Linux", linux.map(|_| version)),
+        ("Android", android.as_ref().map(|_| version)),
+    ]
+}
+
+/// Download links for the other systems' newest build. Only systems with a
+/// valid package in the feed are listed, and the system that is running is
+/// left out on purpose.
+pub fn platform_downloads(
+    current: UpdateKind,
+    manifest: &UpdateManifest,
+) -> Vec<PlatformDownloads> {
+    let version = manifest.version.clone();
+    let mut groups = Vec::new();
+
+    if !matches!(current, UpdateKind::Windows) && manifest.asset_for(UpdateKind::Windows).is_ok() {
+        groups.push(PlatformDownloads {
+            platform: "Windows",
+            version: version.clone(),
+            links: vec![DownloadLink {
+                action: "Download .exe",
+                label: "Windows x64 (portable .exe)",
+                file_name: package_name(UpdateKind::Windows, &version),
+                url: format!("{SITE_URL}/download/windows-x64"),
+            }],
+        });
+    }
+
+    if !matches!(
+        current,
+        UpdateKind::AppImage | UpdateKind::Deb | UpdateKind::Rpm
+    ) {
+        let mut links = Vec::new();
+        for (kind, label, route) in [
+            (
+                UpdateKind::Deb,
+                "Linux .deb (Debian, Ubuntu)",
+                "/download/linux-deb",
+            ),
+            (
+                UpdateKind::Rpm,
+                "Linux .rpm (Fedora, openSUSE)",
+                "/download/linux-rpm",
+            ),
+            (
+                UpdateKind::AppImage,
+                "Linux .AppImage (any Linux)",
+                "/download/linux-appimage",
+            ),
+        ] {
+            if manifest.asset_for(kind).is_ok() {
+                links.push(DownloadLink {
+                    action: match kind {
+                        UpdateKind::Deb => "Download .deb",
+                        UpdateKind::Rpm => "Download .rpm",
+                        _ => "Download .AppImage",
+                    },
+                    label,
+                    file_name: package_name(kind, &version),
+                    url: format!("{SITE_URL}{route}"),
+                });
+            }
+        }
+        if !links.is_empty() {
+            groups.push(PlatformDownloads {
+                platform: "Linux",
+                version: version.clone(),
+                links,
+            });
+        }
+    }
+
+    if !matches!(current, UpdateKind::Apk) && manifest.asset_for(UpdateKind::Apk).is_ok() {
+        groups.push(PlatformDownloads {
+            platform: "Android",
+            version: version.clone(),
+            links: vec![DownloadLink {
+                action: "Download .apk",
+                label: "Android app (APK)",
+                file_name: package_name(UpdateKind::Apk, &version),
+                url: format!("{SITE_URL}/download/android-apk"),
+            }],
+        });
+    }
+
+    groups
 }
 
 /// Release package name for each install kind.
@@ -1387,6 +1517,120 @@ mod tests {
         missing.android.apk = None;
         let android_error = missing.asset_for(UpdateKind::Apk).unwrap_err();
         assert!(android_error.contains("no Android APK"), "{android_error}");
+    }
+
+    fn download_manifest(version: &str) -> UpdateManifest {
+        let hash = "c".repeat(64);
+        let asset = |name: &str| UpdateAsset {
+            download_url: format!("https://example.com/{name}"),
+            sha256: hash.clone(),
+            size: 10,
+        };
+        UpdateManifest {
+            version: version.into(),
+            download_url: format!("https://example.com/crafthost-{version}-windows-x64.exe"),
+            sha256: hash.clone(),
+            size: 10,
+            notes: String::new(),
+            mandatory: false,
+            linux: LinuxAssets {
+                appimage: Some(asset(&format!("Crafthost-{version}-x86_64.AppImage"))),
+                deb: Some(asset(&format!("crafthost_{version}_amd64.deb"))),
+                rpm: Some(asset(&format!("crafthost-{version}-1.x86_64.rpm"))),
+            },
+            android: AndroidAssets {
+                apk: Some(asset(&format!("crafthost-{version}-android.apk"))),
+            },
+        }
+    }
+
+    #[test]
+    fn settings_download_links_name_the_other_systems_newest_build() {
+        let manifest = download_manifest("9.9.9");
+
+        let on_windows = platform_downloads(UpdateKind::Windows, &manifest);
+        assert_eq!(
+            on_windows
+                .iter()
+                .map(|group| group.platform)
+                .collect::<Vec<_>>(),
+            vec!["Linux", "Android"]
+        );
+        assert_eq!(on_windows[0].version, "9.9.9");
+        assert_eq!(on_windows[0].links.len(), 3);
+        assert_eq!(
+            on_windows[0].links[0].url,
+            "https://crafthost.freebuff.site/download/linux-deb"
+        );
+        assert_eq!(
+            on_windows[0].links[0].file_name,
+            "crafthost_9.9.9_amd64.deb"
+        );
+        assert_eq!(
+            on_windows[0].links[1].url,
+            "https://crafthost.freebuff.site/download/linux-rpm"
+        );
+        assert_eq!(
+            on_windows[0].links[2].url,
+            "https://crafthost.freebuff.site/download/linux-appimage"
+        );
+        assert_eq!(
+            on_windows[1].links[0].url,
+            "https://crafthost.freebuff.site/download/android-apk"
+        );
+        assert_eq!(
+            on_windows[1].links[0].file_name,
+            "crafthost-9.9.9-android.apk"
+        );
+
+        let on_linux = platform_downloads(UpdateKind::Deb, &manifest);
+        assert_eq!(
+            on_linux
+                .iter()
+                .map(|group| group.platform)
+                .collect::<Vec<_>>(),
+            vec!["Windows", "Android"]
+        );
+        assert_eq!(
+            on_linux[0].links[0].url,
+            "https://crafthost.freebuff.site/download/windows-x64"
+        );
+        assert_eq!(
+            on_linux[0].links[0].file_name,
+            "crafthost-9.9.9-windows-x64.exe"
+        );
+
+        let on_android = platform_downloads(UpdateKind::Apk, &manifest);
+        assert_eq!(
+            on_android
+                .iter()
+                .map(|group| group.platform)
+                .collect::<Vec<_>>(),
+            vec!["Windows", "Linux"]
+        );
+        assert_eq!(on_android[1].links.len(), 3);
+    }
+
+    #[test]
+    fn settings_latest_versions_skip_files_missing_from_the_feed() {
+        let mut manifest = download_manifest("9.9.9");
+        assert_eq!(
+            latest_by_platform(&manifest),
+            [
+                ("Windows", Some("9.9.9")),
+                ("Linux", Some("9.9.9")),
+                ("Android", Some("9.9.9")),
+            ]
+        );
+        manifest.linux.deb = None;
+        manifest.linux.rpm = None;
+        manifest.linux.appimage = None;
+        manifest.android.apk = None;
+        let latest = latest_by_platform(&manifest);
+        assert_eq!(latest[0], ("Windows", Some("9.9.9")));
+        assert_eq!(latest[1], ("Linux", None));
+        assert_eq!(latest[2], ("Android", None));
+        assert!(platform_downloads(UpdateKind::Windows, &manifest).is_empty());
     }
 
     #[test]
