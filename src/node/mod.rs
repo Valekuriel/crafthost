@@ -64,7 +64,8 @@ pub use protocol::{
     BackupCreateRequest, BackupPruneRequest, BackupRestoreRequest, CleanupJavaRequest, ConsoleLine,
     FileChunk, FileUploadRequest, InstallFileRequest, InstallJavaRequest, MigrateRequest,
     ModrinthInstallRequest, ModrinthInstallResult, NodeHealthInfo, NodeReply, NodeRequest,
-    NodeStats, ProvisionRequest, ProvisionResult, StartRequest, CONSOLE_REPLAY_LINES,
+    NodeStats, ProvisionRequest, ProvisionResult, ServerUsageInfo, StartRequest,
+    CONSOLE_REPLAY_LINES,
 };
 pub use remote::{NodeContact, NodeHealth, RemoteNode};
 pub use server::{NodeServer, DEFAULT_NODE_PORT};
@@ -402,6 +403,17 @@ pub trait Node: Send + Sync {
         }) {
             Ok(NodeReply::Crash(explanation)) => explanation,
             _ => None,
+        }
+    }
+
+    /// Current RAM use and folder size of one server.
+    fn server_usage(&self, server_id: &str, server_dir: &Path) -> ServerUsageInfo {
+        match self.execute(NodeRequest::ServerUsage {
+            server_id: server_id.to_string(),
+            server_dir: server_dir.to_path_buf(),
+        }) {
+            Ok(NodeReply::ServerUsage(usage)) => usage,
+            _ => ServerUsageInfo::default(),
         }
     }
 

@@ -543,6 +543,38 @@ impl From<NodeStats> for NodeStatsView {
     }
 }
 
+/// One server's consumption against its own configured limits. Missing values
+/// stay `None`; the UI shows a dash instead of inventing a number.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct ResourceUsageView {
+    pub ram_limit_mb: u32,
+    pub cpu_cores: u32,
+    pub disk_limit_mb: u64,
+    pub ram_used_bytes: Option<u64>,
+    pub disk_used_bytes: Option<u64>,
+    pub ram_percent: Option<f32>,
+    pub disk_percent: Option<f32>,
+    pub ram_warning: bool,
+    pub disk_warning: bool,
+    pub disk_near_limit: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Sum of the servers assigned to one node, compared with the sum of their
+/// configured limits. Used by the node overview cards.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct NodeServerUsageView {
+    pub ram_used_bytes: Option<u64>,
+    pub ram_limit_bytes: u64,
+    pub disk_used_bytes: Option<u64>,
+    pub disk_limit_bytes: u64,
+    pub ram_percent: Option<f32>,
+    pub disk_percent: Option<f32>,
+    pub ram_warning: bool,
+    pub disk_warning: bool,
+    pub resource_warning: bool,
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct NodeView {
     pub id: String,
@@ -558,6 +590,8 @@ pub struct NodeView {
     pub server_count: u32,
     /// Server names from the last heartbeat.
     pub servers: Vec<String>,
+    /// Consumption of the servers on this node against their configured limits.
+    pub server_usage: NodeServerUsageView,
 }
 
 /// Raw token returned once after a panel token rotation.
@@ -4883,6 +4917,9 @@ impl PanelService {
             ),
         };
         let local_servers = server_names(&local_id);
+        let local_node = self.nodes.node_for_id(&local_id).ok();
+        let local_usage =
+            self.node_server_usage(local_node.as_deref(), &data.config.servers, &local_id);
         out.push(NodeView {
             id: local_id.clone(),
             name: local_name,
@@ -4898,8 +4935,10 @@ impl PanelService {
             stats: local_stats.into(),
             server_count: local_servers.len() as u32,
             servers: local_servers,
+            server_usage: local_usage,
         });
         for record in &data.nodes {
+            let mut live_node: Option<Arc<dyn Node>> = None;
             let (status, stats) = if record.is_disabled() {
                 ("disabled".to_string(), NodeStats::default())
             } else if record.effective_status(now) == NodeStatus::Online {
@@ -4909,7 +4948,11 @@ impl PanelService {
                     self.nodes.node_for_id(&record.id)
                 };
                 match live {
-                    Ok(node) => ("online".to_string(), node.node_stats()),
+                    Ok(node) => {
+                        let stats = node.node_stats();
+                        live_node = Some(node);
+                        ("online".to_string(), stats)
+                    }
                     Err(_) => (
                         "online".to_string(),
                         NodeStats {
@@ -4917,12 +4960,15 @@ impl PanelService {
                             memory_used_bytes: record.memory_used_bytes,
                             memory_total_bytes: record.memory_total_bytes,
                             disk_free_bytes: None,
+                            cpu_cores: None,
                         },
                     ),
                 }
             } else {
                 ("offline".to_string(), NodeStats::default())
             };
+            let server_usage =
+                self.node_server_usage(live_node.as_deref(), &data.config.servers, &record.id);
             let mut servers = record.servers.clone();
             if servers.is_empty() && status == "online" {
                 servers = server_names(&record.id);
@@ -4939,6 +4985,7 @@ impl PanelService {
                 stats: stats.into(),
                 server_count,
                 servers,
+                server_usage,
             });
         }
         self.record_audit(
@@ -5630,7 +5677,7 @@ pub struct WorldInfo {
     pub has_level_data: bool,
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct ServerOverview {
     pub id: String,
     pub name: String,
@@ -5653,6 +5700,9 @@ pub struct ServerOverview {
     pub max_players: u32,
     pub memory_min_mb: u32,
     pub memory_max_mb: u32,
+    pub cpu_cores: u32,
+    pub disk_limit_mb: u64,
+    pub resource: ResourceUsageView,
     pub java_path: String,
     pub java_major: Option<u32>,
     pub online_count: Option<u32>,
@@ -5738,6 +5788,9 @@ pub struct StartupView {
     pub java_options: Vec<JavaOptionView>,
     pub auto_restart: bool,
     pub eula_accepted: bool,
+    pub cpu_cores: u32,
+    pub disk_limit_mb: u64,
+    pub limit_warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -5745,6 +5798,8 @@ pub struct StartupView {
 pub struct StartupUpdate {
     pub memory_min_mb: Option<u32>,
     pub memory_max_mb: Option<u32>,
+    pub cpu_cores: Option<u32>,
+    pub disk_limit_mb: Option<u64>,
     pub jvm_args: Option<String>,
     pub server_args: Option<String>,
     pub launch_args: Option<String>,
@@ -6158,6 +6213,7 @@ impl PanelService {
             (Vec::new(), Some(0))
         };
         let runtime = node.server_java_runtime(&server);
+        let resource = self.resource_usage_view(node.as_ref(), &server);
         let worlds = collect_worlds(node.as_ref(), &server, &properties.level_name());
         let has_icon = node
             .list_files(&server.dir, Path::new(""))
@@ -6185,6 +6241,9 @@ impl PanelService {
             max_players: properties.get_u32("max-players", 20).max(1),
             memory_min_mb: server.memory_min_mb,
             memory_max_mb: server.memory_max_mb,
+            cpu_cores: server.cpu_cores,
+            disk_limit_mb: server.disk_limit_mb,
+            resource,
             java_path: server.java_path.clone(),
             java_major: runtime.map(|info| info.manifest.major),
             online_count,
@@ -6600,12 +6659,127 @@ impl PanelService {
 }
 
 impl PanelService {
+    fn host_for_server(
+        &self,
+        node: &dyn Node,
+        server: &ServerConfig,
+    ) -> crate::limits::HostResources {
+        if server.is_local_node(&self.nodes.local_node_id()) {
+            crate::limits::HostResources::local_for(&server.dir)
+        } else {
+            let stats = node.node_stats();
+            crate::limits::HostResources {
+                ram_total_mb: stats.memory_total_bytes.map(|bytes| bytes / (1024 * 1024)),
+                cpu_cores: stats.cpu_cores,
+                disk_free_mb: stats.disk_free_bytes.map(|bytes| bytes / (1024 * 1024)),
+            }
+        }
+    }
+
+    fn resource_usage_view(&self, node: &dyn Node, server: &ServerConfig) -> ResourceUsageView {
+        let usage = node.server_usage(&server.id, &server.dir);
+        let host = self.host_for_server(node, server);
+        let warnings = crate::limits::validate_limits(
+            server.memory_min_mb,
+            server.memory_max_mb,
+            server.cpu_cores,
+            server.disk_limit_mb,
+            &host,
+        )
+        .unwrap_or_default();
+        let ram_percent = usage
+            .ram_bytes
+            .and_then(|used| crate::limits::usage_percent(used, u64::from(server.memory_max_mb)));
+        let disk_percent = usage
+            .disk_bytes
+            .and_then(|used| crate::limits::usage_percent(used, server.disk_limit_mb));
+        ResourceUsageView {
+            ram_limit_mb: server.memory_max_mb,
+            cpu_cores: server.cpu_cores,
+            disk_limit_mb: server.disk_limit_mb,
+            ram_used_bytes: usage.ram_bytes,
+            disk_used_bytes: usage.disk_bytes,
+            ram_percent,
+            disk_percent,
+            ram_warning: crate::limits::is_warning_percent(ram_percent),
+            disk_warning: crate::limits::is_warning_percent(disk_percent),
+            disk_near_limit: crate::limits::disk_near_limit(usage.disk_bytes, server.disk_limit_mb),
+            warnings,
+        }
+    }
+
+    fn node_server_usage(
+        &self,
+        node: Option<&dyn Node>,
+        servers: &[ServerConfig],
+        node_id: &str,
+    ) -> NodeServerUsageView {
+        let local_id = self.nodes.local_node_id();
+        let assigned: Vec<&ServerConfig> = servers
+            .iter()
+            .filter(|server| {
+                let assigned = server.node_id.trim();
+                assigned == node_id || (node_id == local_id && assigned.is_empty())
+            })
+            .collect();
+        let ram_limit_mb: u64 = assigned
+            .iter()
+            .map(|server| u64::from(server.memory_max_mb))
+            .sum();
+        let disk_limit_mb: u64 = assigned.iter().map(|server| server.disk_limit_mb).sum();
+        let mut ram_used = 0u64;
+        let mut disk_used = 0u64;
+        let mut ram_known = false;
+        let mut disk_known = false;
+        if let Some(node) = node {
+            for server in &assigned {
+                let usage = node.server_usage(&server.id, &server.dir);
+                if let Some(bytes) = usage.ram_bytes {
+                    ram_used = ram_used.saturating_add(bytes);
+                    ram_known = true;
+                }
+                if let Some(bytes) = usage.disk_bytes {
+                    disk_used = disk_used.saturating_add(bytes);
+                    disk_known = true;
+                }
+            }
+        }
+        let ram_percent = ram_known
+            .then(|| crate::limits::usage_percent(ram_used, ram_limit_mb))
+            .flatten();
+        let disk_percent = disk_known
+            .then(|| crate::limits::usage_percent(disk_used, disk_limit_mb))
+            .flatten();
+        let ram_warning = crate::limits::is_warning_percent(ram_percent);
+        let disk_warning = crate::limits::is_warning_percent(disk_percent);
+        NodeServerUsageView {
+            ram_used_bytes: ram_known.then_some(ram_used),
+            ram_limit_bytes: ram_limit_mb.saturating_mul(1024 * 1024),
+            disk_used_bytes: disk_known.then_some(disk_used),
+            disk_limit_bytes: disk_limit_mb.saturating_mul(1024 * 1024),
+            ram_percent,
+            disk_percent,
+            ram_warning,
+            disk_warning,
+            resource_warning: ram_warning || disk_warning,
+        }
+    }
+
     fn startup_view(
         &self,
         node: &dyn Node,
         server: &ServerConfig,
         servers: &[ServerConfig],
     ) -> StartupView {
+        let host = self.host_for_server(node, server);
+        let limit_warnings = crate::limits::validate_limits(
+            server.memory_min_mb,
+            server.memory_max_mb,
+            server.cpu_cores,
+            server.disk_limit_mb,
+            &host,
+        )
+        .unwrap_or_default();
         let runtime = node.server_java_runtime(server);
         let java_options = node
             .scan_java(servers)
@@ -6635,6 +6809,9 @@ impl PanelService {
                 .read_file(&server.dir, Path::new("eula.txt"))
                 .map(|text| eula_text_accepted(&text))
                 .unwrap_or(false),
+            cpu_cores: server.cpu_cores,
+            disk_limit_mb: server.disk_limit_mb,
+            limit_warnings,
         }
     }
 
@@ -6696,16 +6873,11 @@ impl PanelService {
         let current = self.startup_view(node.as_ref(), &server, &data.config.servers);
         let memory_min = update.memory_min_mb.unwrap_or(current.memory_min_mb);
         let memory_max = update.memory_max_mb.unwrap_or(current.memory_max_mb);
-        if !(128..=1_048_576).contains(&memory_min) || !(128..=1_048_576).contains(&memory_max) {
-            return Err(PanelError::BadRequest(
-                "Memory must be between 128 and 1048576 MB.".to_string(),
-            ));
-        }
-        if memory_min > memory_max {
-            return Err(PanelError::BadRequest(
-                "Minimum memory cannot be larger than maximum memory.".to_string(),
-            ));
-        }
+        let cpu_cores = update.cpu_cores.unwrap_or(current.cpu_cores);
+        let disk_limit_mb = update.disk_limit_mb.unwrap_or(current.disk_limit_mb);
+        let host = self.host_for_server(node.as_ref(), &server);
+        crate::limits::validate_limits(memory_min, memory_max, cpu_cores, disk_limit_mb, &host)
+            .map_err(PanelError::BadRequest)?;
         let clean_arg = |value: String, label: &str| -> Result<String, PanelError> {
             let value = value.trim().to_string();
             if value.len() > 4096 || value.chars().any(|c| c == '\0' || c == '\n' || c == '\r') {
@@ -6791,6 +6963,8 @@ impl PanelService {
                 };
                 target.memory_min_mb = memory_min;
                 target.memory_max_mb = memory_max;
+                target.cpu_cores = cpu_cores;
+                target.disk_limit_mb = disk_limit_mb;
                 target.jvm_args = jvm_args.clone();
                 target.server_args = server_args.clone();
                 target.launch_args = launch_args.clone();

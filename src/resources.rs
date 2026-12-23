@@ -326,7 +326,7 @@ fn process_percent(ticks: u64, elapsed: Duration) -> Option<f32> {
     )
 }
 
-fn folder_size(path: &Path) -> Option<u64> {
+pub(crate) fn folder_size(path: &Path) -> Option<u64> {
     let mut total = 0u64;
     let mut pending = vec![path.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -362,7 +362,7 @@ fn system_free_disk(dir: Option<&Path>) -> Option<u64> {
     crate::platform::resources::disk_free(&dir)
 }
 
-fn process_usage(pid: u32) -> Option<(u64, u64)> {
+pub(crate) fn process_usage(pid: u32) -> Option<(u64, u64)> {
     crate::platform::resources::process_usage(pid)
 }
 

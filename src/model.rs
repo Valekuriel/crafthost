@@ -94,6 +94,10 @@ pub struct ServerConfig {
     pub software: String,
     pub memory_min_mb: u32,
     pub memory_max_mb: u32,
+    /// Java CPU limit (`-XX:ActiveProcessorCount`). Zero means all cores.
+    pub cpu_cores: u32,
+    /// Maximum disk space for this server folder in MB. Zero means no limit.
+    pub disk_limit_mb: u64,
     pub java_path: String,
     /// Java executables this server has used and for which Crafthost added a
     /// firewall rule. Keeping the history lets deletion remove rules left by an
@@ -155,6 +159,8 @@ impl Default for ServerConfig {
             software: "Vanilla".to_string(),
             memory_min_mb: 1024,
             memory_max_mb: 4096,
+            cpu_cores: 0,
+            disk_limit_mb: 0,
             java_path: String::new(),
             firewall_java_paths: Vec::new(),
             jvm_args: "-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=200"
@@ -185,6 +191,10 @@ impl ServerConfig {
             // `Default` stays Pinggy for old configs; a newly created server
             // gets the durable provider.
             tunnel_provider: TunnelProvider::Playit,
+            // Old configs keep unlimited CPU/disk; new servers get modest
+            // defaults that are easy to raise in Settings.
+            cpu_cores: crate::limits::DEFAULT_CPU_CORES,
+            disk_limit_mb: crate::limits::DEFAULT_DISK_LIMIT_MB,
             ..Default::default()
         }
     }

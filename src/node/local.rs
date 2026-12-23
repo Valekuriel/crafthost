@@ -219,6 +219,23 @@ impl Node for LocalNode {
                     reset,
                 })
             }
+            NodeRequest::ServerUsage {
+                server_id,
+                server_dir,
+            } => {
+                let pid = self
+                    .with_runtime(&server_id, |runtime| runtime.pid())
+                    .flatten()
+                    .or_else(|| self.untracked_process(&server_id).map(|state| state.pid));
+                let ram_bytes = pid
+                    .and_then(crate::resources::process_usage)
+                    .map(|(_, ram)| ram);
+                let disk_bytes = crate::resources::folder_size(&server_dir);
+                Ok(NodeReply::ServerUsage(crate::node::ServerUsageInfo {
+                    ram_bytes,
+                    disk_bytes,
+                }))
+            }
             NodeRequest::Players { server_id } => {
                 let answer = self.with_runtime(&server_id, |runtime| {
                     let g = runtime.shared.lock();

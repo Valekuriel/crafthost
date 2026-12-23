@@ -211,14 +211,14 @@
   }
 
   function showNotice(message, isError = false) {
-    for (const notice of document.querySelectorAll('.notice:not(#node-token-box):not(.modrinth-notice)')) {
+    for (const notice of document.querySelectorAll('.notice:not(#node-token-box):not(.modrinth-notice):not(#members-invite-result):not(#invite-accept-success)')) {
       notice.textContent = message;
       notice.className = isError ? 'notice error' : 'notice';
       notice.hidden = false;
     }
     if (state.noticeTimer) clearTimeout(state.noticeTimer);
     state.noticeTimer = setTimeout(() => {
-      for (const notice of document.querySelectorAll('.notice:not(#node-token-box):not(.modrinth-notice)')) notice.hidden = true;
+      for (const notice of document.querySelectorAll('.notice:not(#node-token-box):not(.modrinth-notice):not(#members-invite-result):not(#invite-accept-success)')) notice.hidden = true;
     }, isError ? 7000 : 3500);
   }
 
@@ -532,6 +532,34 @@
       row.lastElementChild.dataset.label = 'Memory';
       row.append(el('td', '', formatOptionalBytes(stats.disk_free_bytes)));
       row.lastElementChild.dataset.label = 'Disk free';
+      const usage = node.server_usage || {};
+      const limitParts = [];
+      const percent = (value) => (value === null || value === undefined ? '' : ` (${Math.round(value)}%)`);
+      if (usage.ram_limit_bytes) {
+        const used = usage.ram_used_bytes === null || usage.ram_used_bytes === undefined
+          ? 'n/a'
+          : formatBytes(usage.ram_used_bytes);
+        limitParts.push(`RAM ${used} / ${formatBytes(usage.ram_limit_bytes)}${percent(usage.ram_percent)}`);
+      }
+      if (usage.disk_limit_bytes) {
+        const used = usage.disk_used_bytes === null || usage.disk_used_bytes === undefined
+          ? 'n/a'
+          : formatBytes(usage.disk_used_bytes);
+        limitParts.push(`Disk ${used} / ${formatBytes(usage.disk_limit_bytes)}${percent(usage.disk_percent)}`);
+      }
+      if (!limitParts.length && usage.ram_used_bytes !== null && usage.ram_used_bytes !== undefined) {
+        limitParts.push(`RAM ${formatBytes(usage.ram_used_bytes)} used`);
+      }
+      if (!limitParts.length && usage.disk_used_bytes !== null && usage.disk_used_bytes !== undefined) {
+        limitParts.push(`Disk ${formatBytes(usage.disk_used_bytes)} used`);
+      }
+      const limitsCell = el('td', '', limitParts.join(' · ') || 'n/a');
+      limitsCell.dataset.label = 'Server limits';
+      if (usage.resource_warning) {
+        limitsCell.classList.add('limit-warning');
+        limitsCell.title = 'Server RAM or disk usage is at or above 85% of the configured limit.';
+      }
+      row.append(limitsCell);
       const actions = el('td', 'node-actions');
       actions.dataset.label = 'Actions';
       const rotate = el('button', 'btn small', 'Rotate token');
@@ -2188,6 +2216,63 @@
       worlds.append(el('span', world.active ? 'chip chip-blue' : 'chip', label));
     }
     $('overview-empty').hidden = (data.worlds || []).length > 0;
+    renderResourceLimits(data);
+  }
+
+  function renderResourceLimits(data) {
+    const grid = $('overview-resource-grid');
+    const warnings = $('overview-resource-warnings');
+    if (!grid || !warnings) return;
+    const resource = data.resource || {};
+    grid.replaceChildren();
+    warnings.replaceChildren();
+    const addCard = (label, value, warn, detail) => {
+      const card = el('div', `stat-card resource-limit${warn ? ' warning' : ''}`);
+      card.append(el('span', 'stat-label', label));
+      card.append(el('strong', 'stat-value', value));
+      if (detail) card.append(el('span', 'muted small', detail));
+      grid.append(card);
+    };
+    const pct = (value) => (value === null || value === undefined ? '' : ` (${Math.round(value)}%)`);
+    const ramUsed = resource.ram_used_bytes;
+    const ramLimit = Number(resource.ram_limit_mb) || 0;
+    const ramValue = ramUsed === null || ramUsed === undefined
+      ? 'n/a'
+      : `${formatBytes(ramUsed)} / ${formatBytes(ramLimit * 1024 * 1024)}${pct(resource.ram_percent)}`;
+    addCard(
+      'RAM usage vs limit',
+      ramValue,
+      !!resource.ram_warning,
+      resource.ram_warning
+        ? 'Warning: RAM usage is at or above 85% of the limit.'
+        : (data.running ? `Limit ${ramLimit} MB in -Xmx` : 'Server is stopped; RAM usage is unavailable.'),
+    );
+    const cores = Number(resource.cpu_cores) || 0;
+    addCard(
+      'CPU limit',
+      cores > 0 ? `${cores} cores` : 'All available cores',
+      false,
+      cores > 0 ? `Java starts with -XX:ActiveProcessorCount=${cores}` : 'No CPU core limit in the Java start parameters.',
+    );
+    const diskUsed = resource.disk_used_bytes;
+    const diskLimit = Number(resource.disk_limit_mb) || 0;
+    const diskValue = diskUsed === null || diskUsed === undefined
+      ? 'n/a'
+      : diskLimit > 0
+        ? `${formatBytes(diskUsed)} / ${formatBytes(diskLimit * 1024 * 1024)}${pct(resource.disk_percent)}`
+        : `${formatBytes(diskUsed)} used (no limit)`;
+    addCard(
+      'Disk usage vs limit',
+      diskValue,
+      !!resource.disk_warning,
+      resource.disk_near_limit
+        ? 'Warning: disk usage is close to the limit (85% or more). Free space in the server folder.'
+        : (diskLimit > 0 ? `Folder limit ${formatBytes(diskLimit * 1024 * 1024)}` : 'No disk limit is set for this server.'),
+    );
+    for (const warning of resource.warnings || []) {
+      const line = el('p', 'notice warning small', warning);
+      warnings.append(line);
+    }
   }
 
   // Switch software and Minecraft version
@@ -3286,9 +3371,39 @@
   });
 
   // Startup and Java
+  function renderStartupLimitWarnings(warnings) {
+    const box = $('startup-limit-warning');
+    if (!box) return;
+    box.replaceChildren();
+    if (!warnings || !warnings.length) {
+      box.hidden = true;
+      return;
+    }
+    for (const warning of warnings) box.append(el('div', '', warning));
+    box.hidden = false;
+  }
+
+  function liveStartupLimitWarnings() {
+    const warnings = [];
+    const maxMemory = Number($('startup-max-memory').value) || 0;
+    const cores = Number($('startup-cpu-cores').value) || 0;
+    const disk = Number($('startup-disk-limit').value) || 0;
+    if (maxMemory > 32768) warnings.push(`RAM limit ${maxMemory} MB is above the recommended 32768 MB; make sure the node has enough memory.`);
+    if (cores > 32) warnings.push(`CPU limit ${cores} cores is above the recommended 32 cores.`);
+    if (disk > 1048576) warnings.push(`Disk limit ${disk} MB is above the recommended 1048576 MB.`);
+    return warnings;
+  }
+
+  for (const id of ['startup-max-memory', 'startup-cpu-cores', 'startup-disk-limit']) {
+    $(id).addEventListener('input', () => renderStartupLimitWarnings(liveStartupLimitWarnings()));
+  }
+
   function fillStartup(data) {
     $('startup-min-memory').value = data.memory_min_mb;
     $('startup-max-memory').value = data.memory_max_mb;
+    $('startup-cpu-cores').value = data.cpu_cores === undefined ? 0 : data.cpu_cores;
+    $('startup-disk-limit').value = data.disk_limit_mb === undefined ? 0 : data.disk_limit_mb;
+    renderStartupLimitWarnings(data.limit_warnings || []);
     $('startup-jar').value = data.jar || '';
     $('startup-jvm-args').value = data.jvm_args || '';
     $('startup-server-args').value = data.server_args || '';
@@ -3325,11 +3440,11 @@
       ? `Verified server runtime: Java ${data.runtime_major || ''} at ${data.runtime_java}`
       : 'No verified server runtime is in the server folder yet.';
     const server = currentServer();
-    const disabled = !server || !server.can_control || !!server.action_unavailable_reason;
+    const disabled = !server || !server.can_settings || !!server.action_unavailable_reason;
     const note = !server
       ? 'Select a server.'
-      : !server.can_control
-        ? 'View only: ask the server owner for control to change startup settings.'
+      : !server.can_settings
+        ? 'Your role cannot change startup or resource limits. Ask an owner or admin.'
         : server.action_unavailable_reason || '';
     $('startup-note').textContent = note;
     $('startup-note').hidden = !note;
@@ -3362,6 +3477,8 @@
         body: {
           memory_min_mb: Number($('startup-min-memory').value),
           memory_max_mb: Number($('startup-max-memory').value),
+          cpu_cores: Number($('startup-cpu-cores').value),
+          disk_limit_mb: Number($('startup-disk-limit').value),
           jar: $('startup-jar').value,
           jvm_args: $('startup-jvm-args').value,
           server_args: $('startup-server-args').value,
@@ -3382,7 +3499,7 @@
       button.disabled = false;
       if (state.startup) {
         const serverNow = currentServer();
-        button.disabled = !(serverNow && serverNow.can_control);
+        button.disabled = !(serverNow && serverNow.can_settings);
       }
     }
   });

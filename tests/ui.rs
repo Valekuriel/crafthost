@@ -411,6 +411,8 @@ fn server_config(id: &str, name: &str, dir: &Path) -> ServerConfig {
         software: "Vanilla".to_string(),
         memory_min_mb: 1024,
         memory_max_mb: 2048,
+        cpu_cores: 0,
+        disk_limit_mb: 0,
         java_path: String::new(),
         firewall_java_paths: Vec::new(),
         jvm_args: "-XX:+UseG1GC".to_string(),

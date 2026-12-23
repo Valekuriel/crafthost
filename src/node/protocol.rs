@@ -144,6 +144,15 @@ pub struct NodeStats {
     pub memory_used_bytes: Option<u64>,
     pub memory_total_bytes: Option<u64>,
     pub disk_free_bytes: Option<u64>,
+    #[serde(default)]
+    pub cpu_cores: Option<u32>,
+}
+
+/// Current RAM of one server's process tree and the size of its folder.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServerUsageInfo {
+    pub ram_bytes: Option<u64>,
+    pub disk_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -229,6 +238,10 @@ pub enum NodeRequest {
     },
     Status {
         server_id: String,
+    },
+    ServerUsage {
+        server_id: String,
+        server_dir: PathBuf,
     },
     /// Returns console lines after `after_seq`. Zero asks for the replay tail.
     Console {
@@ -374,6 +387,7 @@ pub enum NodeReply {
     Delivered(bool),
     Confirmed(Option<bool>),
     Status(Status),
+    ServerUsage(ServerUsageInfo),
     Console {
         lines: Vec<ConsoleLine>,
         cursor: u64,

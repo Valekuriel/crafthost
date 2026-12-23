@@ -17,6 +17,18 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] Per-server resource limits (RAM, CPU cores, maximum disk space) with
+  sensible defaults, validation and warnings for high values, `-Xmx` and
+  `-XX:ActiveProcessorCount` in the Java start arguments and start log,
+  RAM/disk usage against limits on the server overview and node overview with
+  a red warning from 85%, disk near-limit hints, and Operator/Admin rights in
+  the desktop app and web panel. Covered by `limits::tests`,
+  `runtime::launch_command_tests::ram_and_cpu_limits_are_in_launch_arguments_preview_and_start_log`,
+  `dashboard::tests::usage_at_or_above_85_percent_sets_the_warning_state_and_disk_hint`,
+  `permission_matrix_tests::desktop_resource_limits_operator_blocked_admin_allowed`
+  and
+  `panel_web::tests::role_tests::resource_limits_respect_roles_and_show_usage_warnings_in_web_panel`.
+
 - [x] Per-server users and roles (Owner, Admin, Operator, Viewer) with
   one-time expiring invite codes/links, role change and removal confirmations,
   audit entries, and last-owner protection in the desktop app and web panel.

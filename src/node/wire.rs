@@ -110,6 +110,10 @@ pub enum WireOperation {
         server_dir: PathBuf,
     },
     NodeStats,
+    ServerUsage {
+        server_id: String,
+        server_dir: PathBuf,
+    },
     WriteProperties {
         dir: PathBuf,
         properties: crate::minecraft::Properties,
@@ -221,6 +225,13 @@ impl WireOperation {
                 server_dir: server_dir.clone(),
             },
             Self::NodeStats => NodeRequest::NodeStats,
+            Self::ServerUsage {
+                server_id,
+                server_dir,
+            } => NodeRequest::ServerUsage {
+                server_id: server_id.clone(),
+                server_dir: server_dir.clone(),
+            },
             Self::WriteProperties { dir, properties } => NodeRequest::WriteProperties {
                 dir: dir.clone(),
                 properties: properties.clone(),
@@ -377,6 +388,7 @@ pub fn reply_matches(operation: &WireOperation, reply: &NodeReply) -> bool {
         WireOperation::InstallModrinth(_) => matches!(reply, NodeReply::ModrinthInstalled(_)),
         WireOperation::DeleteServerFolder { .. } => matches!(reply, NodeReply::Unit),
         WireOperation::NodeStats => matches!(reply, NodeReply::Stats(_)),
+        WireOperation::ServerUsage { .. } => matches!(reply, NodeReply::ServerUsage(_)),
         WireOperation::FileWrite { .. }
         | WireOperation::CreateFolder { .. }
         | WireOperation::RenameEntry { .. }

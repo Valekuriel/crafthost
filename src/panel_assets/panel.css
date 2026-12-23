@@ -332,6 +332,10 @@ table.dense tbody tr.clickable:focus-visible { background: var(--selected); outl
 
 .notice { margin-bottom: 10px; padding: 7px 10px; border: 1px solid var(--line-strong); background: var(--panel); border-radius: 4px; color: var(--text); font-size: 12px; }
 .notice.error { border-color: var(--red); background: var(--red-dim); color: var(--red); }
+.notice.warning { border-color: var(--accent); background: var(--accent-dim); color: var(--accent); }
+.resource-limit.warning { border-color: var(--red); background: var(--red-dim); }
+.resource-limit.warning .stat-value, .resource-limit.warning .stat-label { color: var(--red); }
+.limit-warning { color: var(--red); font-weight: 600; }
 
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 12px; min-height: 180px; }
 .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }

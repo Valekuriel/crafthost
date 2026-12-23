@@ -5,6 +5,17 @@ Publisher: Valekuriel.
 
 ## Unreleased
 
+- Every server now has configurable resource limits in the desktop app and web
+  panel: RAM limit, CPU cores and maximum disk space. New servers start with
+  2 CPU cores and 10 GB disk space, while existing servers keep unlimited
+  CPU/disk until changed. Too-low values are rejected and values above the
+  recommended or node capacity show a warning. The RAM limit is passed as
+  `-Xmx` and the CPU limit as `-XX:ActiveProcessorCount` in the Java start
+  arguments, visible in the start line and server log. The server overview
+  shows RAM and disk usage against the configured limits, and the node
+  overview sums the servers on each node; usage at 85% or more turns red and
+  disk usage near the limit shows a hint. Operators cannot change limits;
+  Admins and Owners can.
 - Every server now supports per-server users and roles in the desktop app and
   web panel: Owner, Admin, Operator and Viewer. Owner manages everything
   including ownership and deleting the server; Admin adds settings and user

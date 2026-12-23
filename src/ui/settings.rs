@@ -640,6 +640,7 @@ impl App {
 
         let node_offline = self.server_node_offline(id);
         let can_control = self.can_control_server(id) && !node_offline;
+        let can_settings = self.can_settings_server(id) && !node_offline;
         let mut save_runtime = false;
         let mut save_props = false;
         let mut accept_eula = false;
@@ -689,14 +690,14 @@ impl App {
                     theme::card().show($left, |ui| {
                         ui.set_width(ui.available_width());
                         card_header(ui, "Runtime", "how Java is launched", |ui| {
-                            let save = ui.add_enabled_ui(can_control, |ui| {
+                            let save = ui.add_enabled_ui(can_settings, |ui| {
                                 theme::primary_button(ui, "Save runtime").clicked()
                             });
                             if save.inner {
                                 save_runtime = true;
                             }
                             save.response.on_disabled_hover_text(
-                                "View only: ask the server owner for control to save settings.",
+                                "Your role cannot change settings or resource limits. Ask an owner or admin.",
                             );
                         });
 
@@ -808,6 +809,50 @@ impl App {
                         help_text(
                             ui,
                             "Maximum memory: most RAM the server may use. Initial memory: RAM reserved when it starts; keep it at or below the maximum.",
+                        );
+
+                        ui.add_space(4.0);
+                        ui.add_enabled_ui(can_settings, |ui| {
+                            theme::slider_scope(ui, |ui| {
+                                ui.add(
+                                    egui::Slider::new(&mut cfg.cpu_cores, 0..=64)
+                                        .text("CPU cores (0 = all)"),
+                                )
+                            });
+                            theme::slider_scope(ui, |ui| {
+                                ui.add(
+                                    egui::Slider::new(&mut cfg.disk_limit_mb, 0..=4_194_304)
+                                        .step_by(1024.0)
+                                        .text("Disk limit MB (0 = none)"),
+                                )
+                            });
+                        });
+                        let limit_host = crate::limits::HostResources::local_for(&cfg.dir);
+                        match crate::limits::validate_limits(
+                            cfg.memory_min_mb,
+                            cfg.memory_max_mb,
+                            cfg.cpu_cores,
+                            cfg.disk_limit_mb,
+                            &limit_host,
+                        ) {
+                            Ok(warnings) => {
+                                for warning in warnings {
+                                    ui.label(
+                                        RichText::new(warning)
+                                            .size(10.5)
+                                            .color(theme::accent()),
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                ui.label(
+                                    RichText::new(error).size(10.5).color(theme::red()),
+                                );
+                            }
+                        }
+                        help_text(
+                            ui,
+                            "CPU cores limit Java with -XX:ActiveProcessorCount; 0 uses all cores. Disk limit watches this server folder; 0 means no limit. Values above 85% of a limit turn red on the Dashboard and in the web panel.",
                         );
 
                         ui.add_space(4.0);
@@ -1453,14 +1498,14 @@ impl App {
                     ui.painter().rect_filled(rule, 0.0, theme::accent());
                     ui.add_space(8.0);
                     card_header(ui, "Pro mode", "manual setup; Java stays managed", |ui| {
-                        let save = ui.add_enabled_ui(can_control, |ui| {
+                        let save = ui.add_enabled_ui(can_settings, |ui| {
                             theme::primary_button(ui, "Save Pro & runtime").clicked()
                         });
                         if save.inner {
                             save_runtime = true;
                         }
                         save.response.on_disabled_hover_text(
-                            "View only: ask the server owner for control to save settings.",
+                            "Your role cannot change settings or resource limits. Ask an owner or admin.",
                         );
                     });
                     ui.add_enabled_ui(can_control && !job_busy, |ui| {
@@ -1743,8 +1788,8 @@ impl App {
             // A migration/Multiverse/restore job captured this server's jar or
             // version. Saving a new path underneath it would make the completed
             // job and the next Start disagree.
-            if !can_control {
-                self.toast("You have view-only access to this server.", true);
+            if !can_settings {
+                self.toast("Your role cannot change settings on this server.", true);
             } else if self.job_in_flight(id) {
                 self.toast(
                     "Wait for the background job to finish before saving runtime settings.",

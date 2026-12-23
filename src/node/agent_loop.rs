@@ -230,6 +230,7 @@ impl AgentBackend for SystemBackend {
             memory_used_bytes,
             memory_total_bytes,
             disk_free_bytes: None,
+            cpu_cores: None,
         }
     }
 }
@@ -557,6 +558,7 @@ mod tests {
                 memory_used_bytes: Some(512 * 1024 * 1024),
                 memory_total_bytes: Some(8 * 1024 * 1024 * 1024),
                 disk_free_bytes: None,
+                cpu_cores: None,
             }
         }
     }

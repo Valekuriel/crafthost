@@ -1058,3 +1058,51 @@ fn desktop_member_invites_roles_remove_last_owner_and_audit() {
         Some(users::ServerRole::Admin)
     );
 }
+
+#[test]
+fn desktop_resource_limits_operator_blocked_admin_allowed() {
+    let _serial = MATRIX_SERIAL
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let _ = matrix_data_dir();
+
+    let (mut app, id, root) = matrix_app(MatrixActor::ServerOperator);
+    let old = app.cfg.find(&id).unwrap().clone();
+    let mut edited = old.clone();
+    edited.memory_max_mb = 2048;
+    edited.cpu_cores = 4;
+    edited.disk_limit_mb = 20_480;
+    app.save_runtime_config(&id, &edited);
+    let stored = app.cfg.find(&id).unwrap();
+    assert_eq!(
+        stored.cpu_cores, old.cpu_cores,
+        "operator must not change limits"
+    );
+    assert_eq!(stored.disk_limit_mb, old.disk_limit_mb);
+    assert!(
+        app.toasts
+            .iter()
+            .any(|toast| toast.text.contains("cannot change settings")),
+        "{:?}",
+        app.toasts
+            .iter()
+            .map(|toast| toast.text.as_str())
+            .collect::<Vec<_>>()
+    );
+    app.stop_tunnel(&id);
+    let _ = fs::remove_dir_all(root);
+
+    let (mut app, id, root) = matrix_app(MatrixActor::ServerAdmin);
+    let old = app.cfg.find(&id).unwrap().clone();
+    let mut edited = old.clone();
+    edited.memory_max_mb = 2048;
+    edited.cpu_cores = 4;
+    edited.disk_limit_mb = 20_480;
+    app.save_runtime_config(&id, &edited);
+    let stored = app.cfg.find(&id).unwrap();
+    assert_eq!(stored.memory_max_mb, 2048);
+    assert_eq!(stored.cpu_cores, 4);
+    assert_eq!(stored.disk_limit_mb, 20_480);
+    app.stop_tunnel(&id);
+    let _ = fs::remove_dir_all(root);
+}

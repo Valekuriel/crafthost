@@ -471,3 +471,155 @@ fn server_roles_enforce_and_manage_members_in_web_panel() {
         );
     }
 }
+
+#[test]
+fn resource_limits_respect_roles_and_show_usage_warnings_in_web_panel() {
+    let fx = fixture("resource-limits");
+    let hash = hash_password("secret-pass").unwrap();
+    fx.store
+        .update(&mut |data| {
+            for (id, username) in [("u-op", "op"), ("u-admin2", "admin2")] {
+                data.users.push(UserAccount {
+                    id: id.to_string(),
+                    username: username.to_string(),
+                    role: Role::User,
+                    password_hash: hash.clone(),
+                    created_at: 1,
+                    disabled: false,
+                    totp_secret: String::new(),
+                    must_change_password: false,
+                    recovery_code_hashes: Vec::new(),
+                });
+            }
+            for (user_id, role) in [
+                ("u-op", crate::users::ServerRole::Operator),
+                ("u-admin2", crate::users::ServerRole::Admin),
+            ] {
+                data.config.members.push(crate::users::ServerMember {
+                    server_id: "s1".to_string(),
+                    user_id: user_id.to_string(),
+                    role,
+                    added_at: 0,
+                    added_by: "test".to_string(),
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+    let owner = login_at(&fx.web, "owner", 1_000);
+    let operator = login_at(&fx.web, "op", 1_000);
+    let admin = login_at(&fx.web, "admin2", 1_000);
+
+    // Operator can read startup limits but cannot change them.
+    assert_eq!(
+        fx.web
+            .handle_at(&get("/api/servers/s1/startup", &operator), 1_010)
+            .status,
+        200
+    );
+    let refused = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/startup",
+            &operator,
+            json!({ "memory_max_mb": 2048, "cpu_cores": 3, "disk_limit_mb": 1024 }),
+        ),
+        1_011,
+    );
+    assert_eq!(refused.status, 403, "{}", refused.body_text());
+
+    // Admin can change the limits.
+    let saved = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/startup",
+            &admin,
+            json!({
+                "memory_min_mb": 512,
+                "memory_max_mb": 2048,
+                "cpu_cores": 3,
+                "disk_limit_mb": 1024
+            }),
+        ),
+        1_020,
+    );
+    assert_eq!(saved.status, 200, "{}", saved.body_text());
+    let saved_body = saved.json_value().unwrap();
+    assert_eq!(saved_body["memory_max_mb"], 2048);
+    assert_eq!(saved_body["cpu_cores"], 3);
+    assert_eq!(saved_body["disk_limit_mb"], 1024);
+
+    // Invalid values are rejected; very high values save with warnings.
+    for bad in [
+        json!({ "cpu_cores": 65 }),
+        json!({ "disk_limit_mb": 64 }),
+        json!({ "memory_max_mb": 100_000 }),
+    ] {
+        let response = fx
+            .web
+            .handle_at(&post("/api/servers/s1/startup", &admin, bad.clone()), 1_021);
+        assert_eq!(response.status, 400, "{bad}: {}", response.body_text());
+    }
+    let high = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/startup",
+            &admin,
+            json!({ "memory_max_mb": 65_536 }),
+        ),
+        1_022,
+    );
+    assert_eq!(high.status, 200, "{}", high.body_text());
+    let high_body = high.json_value().unwrap();
+    assert!(
+        !high_body["limit_warnings"].as_array().unwrap().is_empty(),
+        "{high_body}"
+    );
+
+    // Start the server so the fake node reports RAM, then set limits that put
+    // RAM and disk usage above 85%.
+    let started = fx
+        .web
+        .handle_at(&post("/api/servers/s1/start", &admin, json!({})), 1_023);
+    assert_eq!(started.status, 200, "{}", started.body_text());
+    let warn = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/startup",
+            &admin,
+            json!({
+                "memory_min_mb": 512,
+                "memory_max_mb": 1024,
+                "cpu_cores": 2,
+                "disk_limit_mb": 128
+            }),
+        ),
+        1_024,
+    );
+    assert_eq!(warn.status, 200, "{}", warn.body_text());
+
+    let overview = fx
+        .web
+        .handle_at(&get("/api/servers/s1/overview", &operator), 1_025)
+        .json_value()
+        .unwrap();
+    assert_eq!(overview["cpu_cores"], 2);
+    assert_eq!(overview["disk_limit_mb"], 128);
+    assert_eq!(overview["resource"]["ram_limit_mb"], 1024);
+    assert_eq!(overview["resource"]["ram_warning"], true);
+    assert_eq!(overview["resource"]["disk_warning"], true);
+    assert_eq!(overview["resource"]["disk_near_limit"], true);
+    let ram_percent = overview["resource"]["ram_percent"].as_f64().unwrap();
+    assert!((ram_percent - 87.89).abs() < 0.2, "{ram_percent}");
+    let disk_percent = overview["resource"]["disk_percent"].as_f64().unwrap();
+    assert!((disk_percent - 93.75).abs() < 0.2, "{disk_percent}");
+
+    // Node overview aggregates the servers assigned to a node against limits.
+    let nodes = fx
+        .web
+        .handle_at(&get("/api/nodes", &owner), 1_026)
+        .json_value()
+        .unwrap();
+    let usage = &nodes["nodes"][0]["server_usage"];
+    assert_eq!(usage["ram_warning"], true, "{usage}");
+    assert_eq!(usage["disk_warning"], true, "{usage}");
+    assert_eq!(usage["resource_warning"], true);
+    assert_eq!(usage["ram_limit_bytes"], 1024u64 * 1024 * 1024);
+    assert_eq!(usage["disk_limit_bytes"], 128u64 * 1024 * 1024);
+}

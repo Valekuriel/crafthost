@@ -262,6 +262,13 @@ impl RemoteNode {
                 Ok(WireOperation::DeleteServerFolder { server_dir })
             }
             NodeRequest::NodeStats => Ok(WireOperation::NodeStats),
+            NodeRequest::ServerUsage {
+                server_id,
+                server_dir,
+            } => Ok(WireOperation::ServerUsage {
+                server_id,
+                server_dir,
+            }),
             NodeRequest::ListBackups { server_dir } => Ok(WireOperation::BackupList { server_dir }),
             NodeRequest::CreateBackup(request) => Ok(WireOperation::BackupCreate(request)),
             NodeRequest::RestoreBackup(request) => Ok(WireOperation::BackupRestore(request)),
@@ -640,6 +647,7 @@ mod tests {
             memory_used_bytes: Some(1),
             memory_total_bytes: Some(2),
             disk_free_bytes: Some(3),
+            cpu_cores: Some(4),
         }))));
         assert_eq!(node.node_stats().disk_free_bytes, Some(3));
         transport.push(Ok(WireResponse::ok(NodeReply::Provisioned(

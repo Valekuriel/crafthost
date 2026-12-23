@@ -27,6 +27,9 @@ pub fn collect(disk_path: &Path) -> NodeStats {
         memory_used_bytes,
         memory_total_bytes,
         disk_free_bytes: resources::disk_free(disk_path),
+        cpu_cores: std::thread::available_parallelism()
+            .ok()
+            .map(|cores| cores.get() as u32),
     }
 }
 

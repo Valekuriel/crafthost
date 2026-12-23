@@ -24,6 +24,7 @@ pub mod java_cleanup;
 pub mod java_runtime;
 pub mod join;
 pub mod legal;
+pub mod limits;
 pub mod loader;
 pub mod migration;
 pub mod minecraft;

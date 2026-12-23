@@ -86,7 +86,7 @@
           </div>
           <table class="dense node-table">
             <thead>
-              <tr><th>Node</th><th>Status</th><th>Last heartbeat</th><th>Servers</th><th>Agent</th><th>CPU</th><th>Memory</th><th>Disk free</th><th>Actions</th></tr>
+              <tr><th>Node</th><th>Status</th><th>Last heartbeat</th><th>Servers</th><th>Agent</th><th>CPU</th><th>Memory</th><th>Disk free</th><th>Server limits</th><th>Actions</th></tr>
             </thead>
             <tbody id="node-rows"></tbody>
           </table>
@@ -424,6 +424,11 @@
 
           <section id="overview-panel" class="panel" hidden>
             <div id="overview-grid" class="overview-grid"></div>
+            <div class="panel-section">
+              <h3 class="panel-title">Resource limits</h3>
+              <div id="overview-resource-grid" class="overview-grid"></div>
+              <div id="overview-resource-warnings"></div>
+            </div>
             <h3 class="panel-title">Worlds</h3>
             <div id="overview-worlds" class="chip-row"></div>
             <p id="overview-empty" class="muted small" hidden>No world folders were found.</p>
@@ -764,8 +769,11 @@
             <h3 class="panel-title">Memory and arguments</h3>
             <p id="startup-note" class="muted small" role="status" hidden></p>
             <form id="startup-form" class="grid-form">
-              <div class="form-field"><label for="startup-min-memory">Min memory (MB)</label><input id="startup-min-memory" type="number" min="128" max="1048576" required></div>
-              <div class="form-field"><label for="startup-max-memory">Max memory (MB)</label><input id="startup-max-memory" type="number" min="128" max="1048576" required></div>
+              <div class="form-field"><label for="startup-min-memory">Min memory (MB)</label><input id="startup-min-memory" type="number" min="128" max="65536" required></div>
+              <div class="form-field"><label for="startup-max-memory">Max memory (MB)</label><input id="startup-max-memory" type="number" min="128" max="65536" required></div>
+              <div class="form-field"><label for="startup-cpu-cores">CPU cores (0 = all)</label><input id="startup-cpu-cores" type="number" min="0" max="64" required></div>
+              <div class="form-field"><label for="startup-disk-limit">Disk limit (MB, 0 = no limit)</label><input id="startup-disk-limit" type="number" min="0" max="4194304" required></div>
+              <p id="startup-limit-warning" class="notice warning" role="status" hidden></p>
               <div class="form-field wide-field"><label for="startup-jar">Server jar</label><input id="startup-jar" type="text" maxlength="1024" required></div>
               <div class="form-field wide-field"><label for="startup-jvm-args">JVM arguments</label><input id="startup-jvm-args" type="text" maxlength="4096"></div>
               <div class="form-field wide-field"><label for="startup-server-args">Server arguments</label><input id="startup-server-args" type="text" maxlength="4096"></div>

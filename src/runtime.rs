@@ -1250,6 +1250,10 @@ pub(crate) fn launch_arguments(
         format!("-Xmx{}M", cfg.memory_max_mb),
         "-Dfile.encoding=UTF-8".to_string(),
     ];
+    if cfg.cpu_cores > 0 {
+        let cores = cfg.cpu_cores.clamp(1, crate::limits::MAX_CPU_CORES);
+        args.push(format!("-XX:ActiveProcessorCount={cores}"));
+    }
     if minecraft::supports_native_access(java_major) {
         args.push(minecraft::NATIVE_ACCESS_FLAG.to_string());
     }
@@ -1316,6 +1320,14 @@ pub fn command_preview(
         text.push_str(&quote_for_display(&arg));
     }
     Ok(text)
+}
+
+/// The exact line written to the server log when a start begins. It uses the
+/// same preview as the Pro settings and the command that is actually spawned,
+/// so RAM and CPU limits are visible in the start line and in the log.
+pub(crate) fn command_log_line(java: &str, cfg: &ServerConfig, java_major: Option<u32>) -> String {
+    command_preview(java, cfg, java_major)
+        .unwrap_or_else(|error| format!("Could not build the launch command: {error}"))
 }
 
 pub struct Runtime {
@@ -1893,8 +1905,7 @@ impl Runtime {
             for line in g.logs.iter_mut() {
                 line.history = true;
             }
-            let cmd_line = command_preview(java, cfg, java_major)
-                .unwrap_or_else(|error| format!("Could not build the launch command: {error}"));
+            let cmd_line = command_log_line(java, cfg, java_major);
             push_line(
                 &mut g,
                 LogLine {
@@ -3505,6 +3516,8 @@ mod live_tests {
             software: "Vanilla".to_string(),
             memory_min_mb: 1024,
             memory_max_mb: 2048,
+            cpu_cores: 0,
+            disk_limit_mb: 0,
             java_path: java.clone(),
             firewall_java_paths: Vec::new(),
             jvm_args: String::new(),
@@ -3627,6 +3640,8 @@ mod live_tests {
             software: "Paper".to_string(),
             memory_min_mb: 1024,
             memory_max_mb: 2048,
+            cpu_cores: 0,
+            disk_limit_mb: 0,
             java_path: java.clone(),
             firewall_java_paths: Vec::new(),
             jvm_args: String::new(),
@@ -3744,6 +3759,8 @@ mod live_tests {
             software: "Vanilla".to_string(),
             memory_min_mb: 1024,
             memory_max_mb: 2048,
+            cpu_cores: 0,
+            disk_limit_mb: 0,
             java_path: java.clone(),
             firewall_java_paths: Vec::new(),
             jvm_args: String::new(),
@@ -3885,6 +3902,34 @@ mod launch_command_tests {
         assert!(args.contains(&format!("@{}", cfg.launch_args)));
         assert!(!args.contains(&"-jar".to_string()));
         assert_eq!(args.last().map(String::as_str), Some("--nogui"));
+    }
+
+    #[test]
+    fn ram_and_cpu_limits_are_in_launch_arguments_preview_and_start_log() {
+        let mut cfg = config();
+        cfg.memory_min_mb = 512;
+        cfg.memory_max_mb = 3072;
+        cfg.cpu_cores = 3;
+        let parsed = args(&cfg, Some(21));
+        assert!(parsed.contains(&"-Xms512M".to_string()));
+        assert!(parsed.contains(&"-Xmx3072M".to_string()));
+        assert!(parsed.contains(&"-XX:ActiveProcessorCount=3".to_string()));
+        let preview = command_preview("java", &cfg, Some(21)).unwrap();
+        assert!(preview.contains("-Xmx3072M"), "{preview}");
+        assert!(preview.contains("-XX:ActiveProcessorCount=3"), "{preview}");
+        let log_line = command_log_line("java", &cfg, Some(21));
+        assert_eq!(log_line, preview);
+        assert!(log_line.contains("-Xmx3072M"), "{log_line}");
+        assert!(
+            log_line.contains("-XX:ActiveProcessorCount=3"),
+            "{log_line}"
+        );
+        // Zero means all available cores and adds no CPU limit flag.
+        cfg.cpu_cores = 0;
+        let unlimited = args(&cfg, Some(21));
+        assert!(!unlimited
+            .iter()
+            .any(|arg| arg.starts_with("-XX:ActiveProcessorCount=")));
     }
 
     #[test]

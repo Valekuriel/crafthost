@@ -103,6 +103,9 @@ pub struct DashboardRow {
     pub ram: String,
     pub ram_peak: String,
     pub disk: String,
+    pub ram_warning: bool,
+    pub disk_warning: bool,
+    pub disk_note: String,
 }
 
 pub fn dashboard_row(
@@ -110,6 +113,7 @@ pub fn dashboard_row(
     running: bool,
     view: &DashboardView,
     memory_limit_mb: u32,
+    disk_limit_mb: u64,
     peaks: &ServerPeaks,
 ) -> DashboardRow {
     let cpu = if !running {
@@ -140,9 +144,26 @@ pub fn dashboard_row(
         ),
         None => "-".to_string(),
     };
-    let disk = match view.disk_bytes {
-        Some(bytes) => format_disk(bytes),
-        None => "n/a".to_string(),
+    let ram_warning = running
+        && view
+            .ram_bytes
+            .and_then(|bytes| crate::limits::usage_percent(bytes, u64::from(memory_limit_mb)))
+            .is_some_and(|percent| crate::limits::is_warning_percent(Some(percent)));
+    let (disk, disk_warning) = match view.disk_bytes {
+        Some(bytes) => {
+            let percent = crate::limits::usage_percent(bytes, disk_limit_mb);
+            let mut text = format_disk(bytes);
+            if let Some(percent) = percent {
+                text.push_str(&format!(" ({percent:.0}% of limit)"));
+            }
+            (text, crate::limits::is_warning_percent(percent))
+        }
+        None => ("n/a".to_string(), false),
+    };
+    let disk_note = if disk_warning {
+        "Close to disk limit".to_string()
+    } else {
+        String::new()
     };
     DashboardRow {
         status: status.to_string(),
@@ -152,6 +173,9 @@ pub fn dashboard_row(
         ram,
         ram_peak,
         disk,
+        ram_warning,
+        disk_warning,
+        disk_note,
     }
 }
 
@@ -592,10 +616,12 @@ mod tests {
             true,
             &monitor.view_at("server", true, at),
             2048,
+            0,
             &peaks(),
         );
         assert_eq!(row.cpu, "n/a");
         assert_eq!(row.ram, "512 MB (25%)");
+        assert!(!row.ram_warning);
         assert_eq!(row.disk, "n/a");
     }
 
@@ -616,13 +642,39 @@ mod tests {
             false,
             &monitor.view_at("server", false, at),
             4096,
+            0,
             &peaks,
         );
         assert_eq!(row.cpu, "-");
         assert_eq!(row.ram, "-");
         assert_eq!(row.disk, "3072 MB (3.00 GB)");
+        assert!(!row.disk_warning);
         assert_eq!(row.cpu_peak, "40.0% at 14:03:11");
         assert_eq!(row.ram_peak, "2048 MB (50%) at 14:03:11");
+    }
+
+    #[test]
+    fn usage_at_or_above_85_percent_sets_the_warning_state_and_disk_hint() {
+        let at = Instant::now();
+        let monitor = DashboardMonitor::fixed_for_test(vec![DashboardReading {
+            id: "server".to_string(),
+            cpu_percent: Some(10.0),
+            ram_bytes: Some(900 * 1024 * 1024),
+            disk_bytes: Some(90 * 1024 * 1024),
+            at: Some(at),
+        }]);
+        let view = monitor.view_at("server", true, at);
+        let warned = dashboard_row("Online", true, &view, 1024, 100, &peaks());
+        assert_eq!(warned.ram, "900 MB (88%)");
+        assert!(warned.ram_warning);
+        assert_eq!(warned.disk, "90 MB (0.09 GB) (90% of limit)");
+        assert!(warned.disk_warning);
+        assert_eq!(warned.disk_note, "Close to disk limit");
+
+        let below = dashboard_row("Online", true, &view, 1024, 1000, &peaks());
+        assert!(below.ram_warning, "RAM is still at 88%");
+        assert!(!below.disk_warning, "90 MB of 1000 MB is only 9%");
+        assert!(below.disk_note.is_empty());
     }
 
     #[test]

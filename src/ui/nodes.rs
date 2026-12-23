@@ -164,6 +164,11 @@ fn record_stats(record: &NodeRecord) -> NodeStats {
         memory_used_bytes: record.memory_used_bytes,
         memory_total_bytes: record.memory_total_bytes,
         disk_free_bytes: None,
+        cpu_cores: Some(
+            std::thread::available_parallelism()
+                .map(|c| c.get() as u32)
+                .unwrap_or(1),
+        ),
     }
 }
 

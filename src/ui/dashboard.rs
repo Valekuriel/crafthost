@@ -27,7 +27,14 @@ impl App {
                 .unwrap_or_default();
             rows.push((
                 server.name.clone(),
-                dashboard_row(status.label(), running, &view, server.memory_max_mb, &peaks),
+                dashboard_row(
+                    status.label(),
+                    running,
+                    &view,
+                    server.memory_max_mb,
+                    server.disk_limit_mb,
+                    &peaks,
+                ),
                 server.dir.to_string_lossy().to_string(),
             ));
         }
@@ -98,19 +105,28 @@ impl App {
                                     .color(theme::text()),
                             );
                             peak(&mut columns[1], &row.cpu_peak);
-                            columns[2].label(
-                                RichText::new(&row.ram)
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(theme::text()),
-                            );
+                            columns[2].label(RichText::new(&row.ram).monospace().size(12.0).color(
+                                if row.ram_warning {
+                                    theme::red()
+                                } else {
+                                    theme::text()
+                                },
+                            ));
                             peak(&mut columns[2], &row.ram_peak);
                             columns[3].label(
-                                RichText::new(&row.disk)
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(theme::text()),
+                                RichText::new(&row.disk).monospace().size(11.0).color(
+                                    if row.disk_warning {
+                                        theme::red()
+                                    } else {
+                                        theme::text()
+                                    },
+                                ),
                             );
+                            if !row.disk_note.is_empty() {
+                                columns[3].label(
+                                    RichText::new(&row.disk_note).size(9.5).color(theme::red()),
+                                );
+                            }
                         });
                         ui.response().on_hover_text(format!(
                             "{dir}\nMemory limit is shown as a percent of the server's own limit."
