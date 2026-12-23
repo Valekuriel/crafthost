@@ -20,13 +20,15 @@ use crate::audit::{self, AuditEntry};
 use crate::backup::{ArchiveContext, BackupInfo, Reason, Retention};
 use crate::content_install::{self, InstallContentKind};
 use crate::content_source::{self, ContentKind, SearchRequest, Sort};
+use crate::crash::CrashExplanation;
 use crate::files::{self, EntryKind};
-use crate::loader::ServerFlavor;
-use crate::minecraft::{self, Properties};
+use crate::loader::{self, ServerFlavor};
+use crate::migration::{self, ContentAction, ContentOutcome, Report, Software};
+use crate::minecraft::{self, Properties, VersionEntry};
 use crate::model::ServerConfig;
 use crate::node::{
     BackupCreateRequest, BackupPruneRequest, BackupRestoreRequest, ConsoleLine, FileUploadRequest,
-    InstallJavaRequest, ModrinthInstallRequest, Node, NodeHealth, NodeHealthInfo,
+    InstallJavaRequest, MigrateRequest, ModrinthInstallRequest, Node, NodeHealth, NodeHealthInfo,
     NodeHeartbeatRequest, NodeHeartbeatResponse, NodeOfflineRequest, NodeOfflineResponse,
     NodeRegisterRequest, NodeRegisterResponse, NodeReply, NodeRequest, NodeStats, NodeStatus,
     ProvisionRequest, StartRequest, NODE_HEARTBEAT_SECONDS, NODE_HEARTBEAT_TIMEOUT_SECONDS,
@@ -343,6 +345,17 @@ pub struct ConsoleView {
     pub lines: Vec<ConsoleLine>,
     pub cursor: u64,
     pub reset: bool,
+    /// Plain-language crash explanation for a stopped server, when the files
+    /// in its folder show a crash.
+    pub crash: Option<CrashView>,
+}
+
+/// Crash explanation as shown in the web panel's Live console card.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct CrashView {
+    pub title: String,
+    pub what_happened: String,
+    pub what_to_do: String,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -529,6 +542,148 @@ pub struct ProvisionView {
     pub start_error: Option<String>,
 }
 
+/// One selectable Minecraft version for the web switch dialog.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct SwitchVersionView {
+    pub id: String,
+    pub kind: String,
+}
+
+/// State and choices for switching one server's software or version.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct SwitchOptionsView {
+    pub id: String,
+    pub name: String,
+    pub software: String,
+    pub version: String,
+    pub running: bool,
+    pub pro_mode: bool,
+    pub can_switch: bool,
+    pub reason: Option<String>,
+    pub source_software: String,
+    pub source_supported: bool,
+    pub requires_loader_replacement: bool,
+    pub source_warning: Option<String>,
+    pub world_version: Option<String>,
+    pub requires_downgrade: bool,
+    pub downgrade_warning: Option<String>,
+    pub targets: Vec<String>,
+    pub versions: Vec<SwitchVersionView>,
+}
+
+/// Input for one web-panel switch.
+#[derive(Clone, Debug, Default)]
+pub struct SwitchInput {
+    pub software: String,
+    pub version: String,
+    pub accept_loader_replacement: bool,
+    pub accept_downgrade: bool,
+}
+
+/// Counts by result in one switch report.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct SwitchSummary {
+    pub changed: usize,
+    pub kept: usize,
+    pub disabled: usize,
+    pub skipped: usize,
+}
+
+/// One plugin or mod row in the web switch report.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct SwitchContentRow {
+    pub file: String,
+    pub project: String,
+    pub action: String,
+    pub action_label: String,
+    pub reason: String,
+    pub new_file: Option<String>,
+}
+
+/// Serializable switch report shown in the web panel.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct SwitchReportView {
+    pub source_version: String,
+    pub target_version: String,
+    pub software: String,
+    pub backup: String,
+    pub previous_jar: Option<String>,
+    pub target_jar: String,
+    pub target_launch_args: String,
+    pub loader_build: Option<String>,
+    pub world_version: Option<String>,
+    pub downgrade_warning: Option<String>,
+    pub assets: migration::Assets,
+    pub summary: SwitchSummary,
+    pub content: Vec<SwitchContentRow>,
+    pub notes: Vec<String>,
+    pub completed_at_unix: u64,
+}
+
+/// Result of a completed web-panel switch.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct SwitchResultView {
+    pub ok: bool,
+    pub id: String,
+    pub name: String,
+    pub software: String,
+    pub version: String,
+    pub report: SwitchReportView,
+}
+
+fn parse_switch_software(value: &str) -> Option<Software> {
+    Software::ALL
+        .into_iter()
+        .find(|software| software.label().eq_ignore_ascii_case(value.trim()))
+}
+
+fn switch_report_view(report: &Report) -> SwitchReportView {
+    let count = |action: ContentAction| {
+        report
+            .content
+            .iter()
+            .filter(|outcome| outcome.action == action)
+            .count()
+    };
+    let content = report
+        .content
+        .iter()
+        .map(|outcome: &ContentOutcome| SwitchContentRow {
+            file: outcome.file.clone(),
+            project: outcome.project.clone(),
+            action: outcome.action.label().to_string(),
+            action_label: outcome.action.label().to_string(),
+            reason: outcome.reason.clone(),
+            new_file: outcome.new_file.clone(),
+        })
+        .collect();
+    SwitchReportView {
+        source_version: report.source_version.clone(),
+        target_version: report.target_version.clone(),
+        software: report.software.label().to_string(),
+        backup: report.backup.to_string_lossy().into_owned(),
+        previous_jar: report
+            .previous_jar
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+        target_jar: report.target_jar.clone(),
+        target_launch_args: report.target_launch_args.clone(),
+        loader_build: report.loader_build.clone(),
+        world_version: report.world_version.clone(),
+        downgrade_warning: report.downgrade_warning.clone(),
+        assets: report.assets.clone(),
+        summary: SwitchSummary {
+            changed: count(ContentAction::Moved),
+            kept: count(ContentAction::Kept),
+            disabled: count(ContentAction::Disabled),
+            skipped: count(ContentAction::Skipped),
+        },
+        content,
+        notes: report.notes.clone(),
+        completed_at_unix: report.completed_at_unix,
+    }
+}
+
 fn status_key(status: Status) -> &'static str {
     match status {
         Status::Stopped => "stopped",
@@ -629,6 +784,9 @@ pub struct PanelService {
     node_health: Arc<NodeHealth>,
     modrinth_base: String,
     update_manifest_url: String,
+    /// Optional fixed Minecraft version list for tests. Production reads the
+    /// public Mojang manifest.
+    switch_versions: Option<Vec<VersionEntry>>,
     /// Folder that holds the shared installed-content records. `None` in
     /// memory-only tests; the web binary passes its panel data folder.
     data_dir: Option<PathBuf>,
@@ -658,6 +816,7 @@ impl PanelService {
             node_health: Arc::new(NodeHealth::default()),
             modrinth_base: "https://api.modrinth.com/v2".to_string(),
             update_manifest_url: crate::update::MANIFEST_URL.to_string(),
+            switch_versions: None,
             data_dir: None,
             busy_servers: Arc::new(Mutex::new(std::collections::HashSet::new())),
         }
@@ -774,6 +933,13 @@ impl PanelService {
             running: status_is_running(status),
             active: status.is_active(),
         })
+    }
+
+    /// Uses a fixed Minecraft version list for the switch dialog. Tests use
+    /// this to stay offline; production reads the public Mojang manifest.
+    pub fn with_switch_versions(mut self, versions: Vec<VersionEntry>) -> Self {
+        self.switch_versions = Some(versions);
+        self
     }
 
     /// Points Modrinth lookups and downloads at another API base. Tests use a
@@ -2265,6 +2431,16 @@ impl PanelService {
             }
         };
         let status = node.status(&server.id);
+        let crash = if status.is_active() {
+            None
+        } else {
+            node.crash_explanation(&server.dir)
+                .map(|explanation: CrashExplanation| CrashView {
+                    title: explanation.title,
+                    what_happened: explanation.what_happened,
+                    what_to_do: explanation.what_to_do,
+                })
+        };
         Ok(ConsoleView {
             status: status_key(status).to_string(),
             status_label: status.label().to_string(),
@@ -2276,6 +2452,7 @@ impl PanelService {
             lines,
             cursor,
             reset,
+            crash,
         })
     }
 
@@ -3450,7 +3627,16 @@ impl PanelService {
         let players = input.players.unwrap_or(20).clamp(1, 200);
         let accept_eula = input.accept_eula.unwrap_or(true);
         let modded = flavor.needs_loader();
-        let loader_ready = !flavor.needs_loader();
+        let (loader_ready, loader_busy, loader_error_text) =
+            if !flavor.needs_loader() || version.is_empty() {
+                (true, false, None)
+            } else {
+                match loader::fetch_catalog(flavor, &version, &loader::Sources::default()) {
+                    Ok(catalog) if !catalog.versions.is_empty() => (true, false, None),
+                    Ok(_) => (false, false, None),
+                    Err(error) => (false, false, Some(format!("{error:#}"))),
+                }
+            };
         let existing_tunnels = servers
             .iter()
             .filter(|server| server.tunnel_enabled)
@@ -3476,8 +3662,8 @@ impl PanelService {
             playit_linked: false,
             playit_agent_installed: false,
             loader_ready,
-            loader_busy: false,
-            loader_error: None,
+            loader_busy,
+            loader_error: loader_error_text.as_deref(),
             remote,
         };
         let evaluated = preflight::evaluate(&preflight_input);
@@ -3656,7 +3842,7 @@ impl PanelService {
         })?;
         if !crate::node::provision::supported_software(software) {
             return Err(PanelError::BadRequest(format!(
-                "{} is not supported for node provisioning yet. Choose Vanilla or Paper.",
+                "{} is not supported for node provisioning yet. Choose one of the six server targets.",
                 software.label()
             )));
         }
@@ -3714,6 +3900,7 @@ impl PanelService {
         cfg.version = result.version.clone();
         cfg.software = result.software.software().to_string();
         cfg.jar = result.jar.clone();
+        cfg.launch_args = result.launch_args.clone();
         cfg.memory_max_mb = result.memory_mb;
         cfg.memory_min_mb = (result.memory_mb / 2).max(512);
         let cfg_for_store = cfg.clone();
@@ -3762,6 +3949,267 @@ impl PanelService {
             progress,
             started,
             start_error,
+        })
+    }
+
+    fn switch_version_entries(&self) -> Result<Vec<VersionEntry>, PanelError> {
+        match &self.switch_versions {
+            Some(versions) => Ok(versions.clone()),
+            None => minecraft::fetch_versions().map_err(|error| {
+                PanelError::Unavailable(format!(
+                    "Could not load the Minecraft version list: {error:#}"
+                ))
+            }),
+        }
+    }
+
+    /// Options, warnings and version choices for the web switch dialog.
+    /// Optional target values preview the downgrade warning for that choice.
+    pub fn switch_options(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        target_software: Option<&str>,
+        target_version: Option<&str>,
+    ) -> Result<SwitchOptionsView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, _user, access) = self.server_view(&data, user_id, server_id)?;
+        Self::require_control(&server, access)?;
+        let node = self.node_for(&server)?;
+        let running = node.status(&server.id).is_active();
+        let pro_mode = server.pro_mode;
+        let unavailable = self.nodes.action_unavailable_reason(&server);
+        let reason = if running {
+            Some("Stop the server before switching its software.".to_string())
+        } else if pro_mode {
+            Some(
+                "Pro mode keeps this server's jar and launch under your control. Turn Pro mode off before switching it."
+                    .to_string(),
+            )
+        } else {
+            unavailable
+        };
+        let source_supported = Software::is_supported_software(&server.software);
+        let source_software = if server.software.trim().is_empty() {
+            "Unknown".to_string()
+        } else {
+            server.software.clone()
+        };
+        let source_warning = if source_supported {
+            None
+        } else {
+            Some(format!(
+                "This server is labelled {} - not Vanilla or Paper. Its current loader jar will be replaced; mods stay on disk but will not load until you install that loader for the target version.",
+                source_software
+            ))
+        };
+        let versions = self.switch_version_entries()?;
+        let world_version = crate::world_import::world_version(&server.dir);
+        let mut requires_downgrade = false;
+        let mut downgrade_warning = None;
+        let preview_version = target_version.map(str::trim).unwrap_or("");
+        let preview_software_ok = target_software
+            .map(parse_switch_software)
+            .unwrap_or(None)
+            .is_some();
+        if preview_software_ok && !preview_version.is_empty() {
+            downgrade_warning =
+                migration::downgrade_warning(world_version.as_deref(), preview_version);
+            requires_downgrade = downgrade_warning.is_some();
+        }
+        let version_views = versions
+            .into_iter()
+            .map(|entry| SwitchVersionView {
+                id: entry.id,
+                kind: entry.kind,
+            })
+            .collect();
+        Ok(SwitchOptionsView {
+            id: server.id.clone(),
+            name: server.name.clone(),
+            software: server.software.clone(),
+            version: server.version.clone(),
+            running,
+            pro_mode,
+            can_switch: reason.is_none(),
+            reason,
+            source_software,
+            source_supported,
+            requires_loader_replacement: !source_supported,
+            source_warning,
+            world_version,
+            requires_downgrade,
+            downgrade_warning,
+            targets: Software::ALL
+                .iter()
+                .map(|software| software.label().to_string())
+                .collect(),
+            versions: version_views,
+        })
+    }
+
+    /// Switches one stopped server to another software or Minecraft version.
+    /// The node writes the safety backup and changes the folder; the panel
+    /// saves the report, updates the server entry and install records, and
+    /// records an audit entry.
+    pub fn switch_server(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        input: SwitchInput,
+    ) -> Result<SwitchResultView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, user, access) = self.server_view(&data, user_id, server_id)?;
+        Self::require_control(&server, access)?;
+        self.ensure_actions_available(&server)?;
+        let _lock = self.lock_action(&server.id)?;
+        let node = self.node_for(&server)?;
+        if node.status(&server.id).is_active() {
+            return Err(PanelError::Conflict(
+                "Stop the server before switching its software.".to_string(),
+            ));
+        }
+        if server.pro_mode {
+            return Err(PanelError::Conflict(
+                "Pro mode keeps this server's jar and launch under your control. Turn Pro mode off before switching it."
+                    .to_string(),
+            ));
+        }
+        let target_software = parse_switch_software(&input.software).ok_or_else(|| {
+            PanelError::BadRequest(format!("Unknown server software: {}.", input.software))
+        })?;
+        let target_version = input.version.trim().to_string();
+        if target_version.is_empty() {
+            return Err(PanelError::BadRequest(
+                "Choose a Minecraft version.".to_string(),
+            ));
+        }
+        let versions = self.switch_version_entries()?;
+        let entry = versions
+            .into_iter()
+            .find(|entry| entry.id == target_version)
+            .ok_or_else(|| {
+                PanelError::BadRequest(
+                    "Choose a target version from the loaded Minecraft release list.".to_string(),
+                )
+            })?;
+        if entry.id == server.version.trim()
+            && target_software
+                .label()
+                .eq_ignore_ascii_case(server.software.trim())
+        {
+            return Err(PanelError::BadRequest(format!(
+                "{} already uses {} for Minecraft {}.",
+                server.name,
+                target_software.label(),
+                entry.id
+            )));
+        }
+        let source_supported = Software::is_supported_software(&server.software);
+        if !source_supported && !input.accept_loader_replacement {
+            return Err(PanelError::BadRequest(
+                "This server's jar is not one of the six switch targets. Confirm the loader replacement first."
+                    .to_string(),
+            ));
+        }
+        let world_version = crate::world_import::world_version(&server.dir);
+        if let Some(warning) = migration::downgrade_warning(world_version.as_deref(), &entry.id) {
+            if !input.accept_downgrade {
+                return Err(PanelError::BadRequest(format!(
+                    "{warning} Confirm the downgrade warning before switching."
+                )));
+            }
+        }
+        let java = if target_software.needs_java_installer() {
+            let required = loader::required_java_for_game(&entry.id);
+            match Self::resolve_java(node.as_ref(), &server) {
+                Ok((path, major))
+                    if major.map(|major| major >= required).unwrap_or(true)
+                        || !server.java_path.trim().is_empty() =>
+                {
+                    Some(path)
+                }
+                _ => {
+                    return Err(PanelError::Conflict(format!(
+                    "{} needs Java {required} for its installer. Install that Java runtime first.",
+                    target_software.label()
+                )))
+                }
+            }
+        } else {
+            None
+        };
+        let jar = if matches!(target_software, Software::Vanilla | Software::Paper)
+            || server.jar.trim().is_empty()
+        {
+            "server.jar".to_string()
+        } else {
+            server.jar.clone()
+        };
+        let request = MigrateRequest {
+            dir: server.dir.clone(),
+            jar_name: jar,
+            source_version: server.version.clone(),
+            target_version: entry,
+            software: target_software,
+            java,
+            modrinth_base: self.modrinth_base.clone(),
+            records: self.install_records(&server.id),
+        };
+        let report = node.migrate_server(request).map_err(|error| {
+            PanelError::BadRequest(format!("The switch of {} failed: {error}", server.name))
+        })?;
+        let old_software = server.software.clone();
+        let old_version = server.version.clone();
+        self.store
+            .update(&mut |data| {
+                let Some(cfg) = data.config.find_mut(&server.id) else {
+                    return Err(format!("{} is no longer configured.", server.name));
+                };
+                cfg.software = target_software.label().to_string();
+                cfg.version = report.target_version.clone();
+                if !report.target_jar.trim().is_empty() {
+                    cfg.jar = report.target_jar.clone();
+                }
+                cfg.launch_args = report.target_launch_args.clone();
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        if let Some(dir) = &self.data_dir {
+            migration::save_report(&migration::report_path(dir, &server.id), &report)
+                .map_err(|error| PanelError::Internal(format!("{error:#}")))?;
+        }
+        for record in &report.updated_records {
+            self.save_install_record(&server.id, record.clone());
+        }
+        self.record_audit(
+            &user,
+            audit::action::CONFIG_CHANGE,
+            &server.name,
+            &format!(
+                "Switched from {} {} to {} {} in the web panel; safety backup at {}",
+                if old_software.is_empty() {
+                    "unknown software"
+                } else {
+                    &old_software
+                },
+                if old_version.is_empty() {
+                    "unknown version"
+                } else {
+                    &old_version
+                },
+                target_software.label(),
+                report.target_version,
+                report.backup.display()
+            ),
+        )?;
+        Ok(SwitchResultView {
+            ok: true,
+            id: server.id.clone(),
+            name: server.name.clone(),
+            software: target_software.label().to_string(),
+            version: report.target_version.clone(),
+            report: switch_report_view(&report),
         })
     }
 }

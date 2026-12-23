@@ -308,6 +308,24 @@ table.dense tbody tr.clickable:focus-visible { background: var(--selected); outl
 .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
 .toolbar .path { margin-right: auto; }
 
+/* Crash explanation */
+.console-crash { margin-bottom: 10px; padding: 10px 12px; border: 1px solid var(--red); background: var(--red-dim); border-radius: 4px; }
+.console-crash strong { display: block; color: var(--red); margin-bottom: 6px; }
+.console-crash h4 { margin: 8px 0 2px; font-size: 12px; color: var(--strong); }
+.console-crash p { margin: 0; color: var(--text); font-size: 12px; overflow-wrap: anywhere; }
+
+/* Switch */
+.switch-form { margin-top: 10px; }
+.switch-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
+.switch-warning { overflow-wrap: anywhere; }
+.switch-actions { margin-top: 10px; }
+.switch-report { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
+.switch-report-table td { vertical-align: top; overflow-wrap: anywhere; }
+.switch-report-notes { margin: 8px 0 0; padding-left: 18px; }
+.switch-action-changed { color: var(--accent); font-weight: 600; }
+.switch-action-kept { color: var(--green, var(--blue)); font-weight: 600; }
+.switch-action-disabled, .switch-action-skipped { color: var(--red); font-weight: 600; }
+
 /* Console */
 .console {
   background: var(--input);
@@ -818,6 +836,8 @@ body.modal-open { overflow: hidden; }
   .toolbar .btn { flex: 1 1 auto; }
   .notice { overflow-wrap: anywhere; }
 
+  .switch-row { grid-template-columns: 1fr; }
+  .switch-actions .btn { width: 100%; }
   .console {
     height: 55vh;
     min-height: 200px;

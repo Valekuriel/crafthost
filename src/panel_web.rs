@@ -380,6 +380,12 @@ impl PanelWeb {
         self
     }
 
+    /// Uses a fixed Minecraft version list for the switch dialog in tests.
+    pub fn with_switch_versions(mut self, versions: Vec<crate::minecraft::VersionEntry>) -> Self {
+        self.service = self.service.clone().with_switch_versions(versions);
+        self
+    }
+
     pub fn store(&self) -> Arc<dyn PanelStore> {
         Arc::clone(&self.store)
     }
@@ -1128,6 +1134,31 @@ impl PanelWeb {
                 let view = self
                     .service
                     .switch_world(&user.id, &server_id, &body.level_name)?;
+                HttpResponse::json(200, &view)
+            }
+            ("GET", Some("switch"), None) => {
+                let software = query_param(&request.query, "software")?;
+                let version = query_param(&request.query, "version")?;
+                let view = self.service.switch_options(
+                    &user.id,
+                    &server_id,
+                    software.as_deref(),
+                    version.as_deref(),
+                )?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("switch"), None) => {
+                let body: SwitchBody = parse_json_body(request)?;
+                let view = self.service.switch_server(
+                    &user.id,
+                    &server_id,
+                    crate::panel_service::SwitchInput {
+                        software: body.software,
+                        version: body.version,
+                        accept_loader_replacement: body.accept_loader_replacement,
+                        accept_downgrade: body.accept_downgrade,
+                    },
+                )?;
                 HttpResponse::json(200, &view)
             }
             ("GET", Some("schedules"), None) => {
@@ -1956,6 +1987,18 @@ struct ModrinthInstallBody {
 #[derive(Deserialize)]
 struct SwitchWorldBody {
     level_name: String,
+}
+
+#[derive(Deserialize)]
+struct SwitchBody {
+    #[serde(default)]
+    software: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    accept_loader_replacement: bool,
+    #[serde(default)]
+    accept_downgrade: bool,
 }
 
 #[derive(Deserialize)]

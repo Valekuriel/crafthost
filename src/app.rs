@@ -10043,6 +10043,7 @@ impl App {
                     modrinth_base: &modrinth_base,
                     app_data: &app_data,
                     server_id: &server_id,
+                    records: None,
                 };
                 let report = migration::migrate_cancellable(
                     &dir,

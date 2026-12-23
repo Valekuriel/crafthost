@@ -7,9 +7,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-use crate::loader::ServerFlavor;
+use crate::loader::{self, InstallerRunner, LoaderCatalog, ServerFlavor, Sources};
 use crate::minecraft;
+use crate::model::ServerConfig;
 use crate::node::protocol::{ProvisionRequest, ProvisionResult};
 use crate::presets;
 use crate::software;
@@ -66,6 +68,10 @@ pub fn supported_software(flavor: ServerFlavor) -> bool {
             | ServerFlavor::Pufferfish
             | ServerFlavor::Leaf
             | ServerFlavor::Velocity
+            | ServerFlavor::Fabric
+            | ServerFlavor::Quilt
+            | ServerFlavor::Forge
+            | ServerFlavor::NeoForge
     )
 }
 
@@ -104,7 +110,7 @@ fn provision_with(
     }
     if !supported_software(request.software) {
         return Err(format!(
-            "{} is not supported for node provisioning yet. Choose Vanilla or Paper.",
+            "{} is not supported for node provisioning yet. Choose one of the six server targets.",
             request.software.label()
         ));
     }
@@ -113,6 +119,26 @@ fn provision_with(
     }
     if cancel.load(Ordering::SeqCst) {
         return Err("Server creation was cancelled; nothing was added.".to_string());
+    }
+    if request.software.needs_loader() {
+        let sources = Sources::default();
+        let mut catalog = |request: &ProvisionRequest| {
+            loader::fetch_catalog(request.software, request.version.trim(), &sources)
+                .map_err(|error| format!("{error:#}"))
+        };
+        let runner: InstallerRunner = Arc::new(loader::run_installer);
+        let mut java = |request: &ProvisionRequest, progress: &mut dyn FnMut(f32, &str)| {
+            ensure_loader_java(request, progress)
+        };
+        return provision_loader_with(
+            request,
+            cancel,
+            progress,
+            &mut catalog,
+            &runner,
+            &mut java,
+            &sources,
+        );
     }
 
     let existed = request.dir.exists();
@@ -173,6 +199,150 @@ fn provision_with(
         jar: "server.jar".to_string(),
         port: request.port,
         memory_mb: request.memory_mb,
+        launch_args: String::new(),
+    })
+}
+
+/// Resolves Java for the Quilt/Forge/NeoForge installer. A matching managed
+/// runtime is reused; otherwise the official Temurin JDK is downloaded into the
+/// shared Java cache so one click on the node is enough.
+fn ensure_loader_java(
+    request: &ProvisionRequest,
+    progress: &mut dyn FnMut(f32, &str),
+) -> Result<Option<String>, String> {
+    if !request.software.needs_java_installer() {
+        return Ok(None);
+    }
+    let required = loader::required_java_for_game(request.version.trim());
+    let available = crate::java_runtime::scan_available(&[]);
+    if let Some(install) = available
+        .into_iter()
+        .find(|install| install.major().unwrap_or(0) >= required)
+    {
+        return Ok(Some(install.path));
+    }
+    progress(
+        0.02,
+        &format!(
+            "Downloading Java {required} for the {} installer",
+            request.software.label()
+        ),
+    );
+    let cancel = AtomicBool::new(false);
+    let path = minecraft::install_java_from(
+        required,
+        "https://api.adoptium.net/v3",
+        &cancel,
+        &mut |fraction, note| progress(0.02 + fraction.clamp(0.0, 1.0) * 0.10, note),
+    )
+    .map_err(|error| format!("could not prepare Java {required}: {error:#}"))?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+type JavaPreparer<'a> =
+    dyn FnMut(&ProvisionRequest, &mut dyn FnMut(f32, &str)) -> Result<Option<String>, String> + 'a;
+
+/// Creates a loader server from the official loader source. The prepared
+/// loader folder is committed only after everything downloaded; settings are
+/// written into the server folder and the launch jar/args are returned.
+#[allow(clippy::too_many_arguments)]
+fn provision_loader_with(
+    request: &ProvisionRequest,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32, &str),
+    catalog: &mut dyn FnMut(&ProvisionRequest) -> Result<LoaderCatalog, String>,
+    runner: &InstallerRunner,
+    java: &mut JavaPreparer<'_>,
+    sources: &Sources,
+) -> Result<ProvisionResult, String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Server creation was cancelled; nothing was added.".to_string());
+    }
+    progress(
+        0.04,
+        &format!("Reading the latest {} build", request.software.label()),
+    );
+    let catalog = catalog(request)?;
+    let Some(loader_version) = catalog.versions.first().cloned() else {
+        return Err(loader::missing_build_detail(
+            request.software,
+            request.version.trim(),
+        ));
+    };
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Server creation was cancelled; nothing was added.".to_string());
+    }
+    let java_path = if request.software.needs_java_installer() {
+        let mut java_progress = |fraction: f32, note: &str| {
+            progress(0.04 + fraction.clamp(0.0, 1.0) * 0.10, note);
+        };
+        java(request, &mut java_progress)?
+    } else {
+        None
+    };
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Server creation was cancelled; nothing was added.".to_string());
+    }
+    let existed = request.dir.exists();
+    let mut guard = FolderGuard::new(request.dir.clone(), existed);
+    let mut config = ServerConfig::new(&request.name, request.dir.clone());
+    config.id = request.server_id.clone();
+    config.version = request.version.trim().to_string();
+    config.software = request.software.software().to_string();
+    config.memory_max_mb = request.memory_mb;
+    config.memory_min_mb = (request.memory_mb / 2).max(512);
+    let cancel_arc = Arc::new(AtomicBool::new(cancel.load(Ordering::SeqCst)));
+    let plan = loader::create_plan(
+        request.software,
+        request.version.trim(),
+        &loader_version.id,
+        &catalog,
+        sources,
+        request.dir.clone(),
+        config,
+        java_path,
+        cancel_arc,
+    )
+    .map_err(|error| format!("{error:#}"))?;
+    let prepared = loader::prepare(&plan, runner, &mut |fraction, note| {
+        progress(0.16 + fraction.clamp(0.0, 1.0) * 0.74, note);
+    })
+    .map_err(|error| format!("{error:#}"))?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Server creation was cancelled; nothing was added.".to_string());
+    }
+    let prepared_config = prepared.prepared_config().clone();
+    let committed = prepared.commit().map_err(|error| format!("{error:#}"))?;
+    progress(0.93, "Writing the server settings");
+    if request.accept_eula {
+        minecraft::accept_eula(&request.dir)
+            .map_err(|error| format!("could not write eula.txt: {error:#}"))?;
+    }
+    let motd = if request.motd.trim().is_empty() {
+        presets::suggested_motd(&request.name)
+    } else {
+        request.motd.trim().to_string()
+    };
+    presets::apply_identity(
+        &request.dir,
+        request.port,
+        request.players.max(1),
+        &motd,
+        "world",
+    )
+    .map_err(|error| format!("could not write server.properties: {error:#}"))?;
+    guard.committed = true;
+    progress(0.98, "Finishing server creation");
+    progress(1.0, "Server folder ready");
+    Ok(ProvisionResult {
+        server_id: request.server_id.clone(),
+        dir: request.dir.clone(),
+        software: request.software,
+        version: request.version.trim().to_string(),
+        jar: committed.jar.clone(),
+        port: request.port,
+        memory_mb: request.memory_mb,
+        launch_args: prepared_config.launch_args.clone(),
     })
 }
 
@@ -281,6 +451,21 @@ mod tests {
     }
 
     #[test]
+    fn supported_software_lists_all_six_targets() {
+        for flavor in [
+            ServerFlavor::Vanilla,
+            ServerFlavor::Paper,
+            ServerFlavor::Fabric,
+            ServerFlavor::Quilt,
+            ServerFlavor::Forge,
+            ServerFlavor::NeoForge,
+        ] {
+            assert!(supported_software(flavor), "{flavor:?} must be supported");
+        }
+        assert!(!supported_software(ServerFlavor::BungeeCord));
+    }
+
+    #[test]
     fn provision_refuses_bad_inputs_and_cleans_up_after_a_failed_download() {
         let root = scratch("bad");
         let cancel = AtomicBool::new(false);
@@ -289,7 +474,7 @@ mod tests {
                         _cancel: &AtomicBool,
                         _progress: &mut dyn FnMut(f32, &str)| Ok(());
         let mut bad = sample_request(root.join("bad"));
-        bad.software = ServerFlavor::Forge;
+        bad.software = ServerFlavor::BungeeCord;
         assert!(provision_with(&bad, &cancel, &mut |_, _| {}, &mut noop)
             .unwrap_err()
             .contains("not supported"));

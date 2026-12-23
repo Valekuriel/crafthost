@@ -102,6 +102,10 @@ pub enum WireOperation {
     },
     FileUpload(FileUploadRequest),
     Provision(ProvisionRequest),
+    MigrateServer(crate::node::protocol::MigrateRequest),
+    CrashExplanation {
+        server_dir: PathBuf,
+    },
     DeleteServerFolder {
         server_dir: PathBuf,
     },
@@ -209,6 +213,10 @@ impl WireOperation {
             },
             Self::FileUpload(request) => NodeRequest::FileUpload(request.clone()),
             Self::Provision(request) => NodeRequest::Provision(request.clone()),
+            Self::MigrateServer(request) => NodeRequest::MigrateServer(request.clone()),
+            Self::CrashExplanation { server_dir } => NodeRequest::CrashExplanation {
+                server_dir: server_dir.clone(),
+            },
             Self::DeleteServerFolder { server_dir } => NodeRequest::DeleteServerFolder {
                 server_dir: server_dir.clone(),
             },
@@ -364,6 +372,8 @@ pub fn reply_matches(operation: &WireOperation, reply: &NodeReply) -> bool {
         WireOperation::FileDownload { .. } => matches!(reply, NodeReply::FileChunk(_)),
         WireOperation::FileUpload(_) => matches!(reply, NodeReply::FileWritten(_)),
         WireOperation::Provision(_) => matches!(reply, NodeReply::Provisioned(_)),
+        WireOperation::MigrateServer(_) => matches!(reply, NodeReply::Migrated(_)),
+        WireOperation::CrashExplanation { .. } => matches!(reply, NodeReply::Crash(_)),
         WireOperation::InstallModrinth(_) => matches!(reply, NodeReply::ModrinthInstalled(_)),
         WireOperation::DeleteServerFolder { .. } => matches!(reply, NodeReply::Unit),
         WireOperation::NodeStats => matches!(reply, NodeReply::Stats(_)),

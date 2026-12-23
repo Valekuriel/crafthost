@@ -47,6 +47,10 @@
     actionPending: {},
     consoleStatus: '',
     consoleCanSend: false,
+    switchOptions: null,
+    switchPreview: null,
+    switchPreviewSeq: 0,
+    switchBusy: false,
   };
 
   let createPreflight = null;
@@ -661,6 +665,14 @@
         createJavaInstalling = false;
         progress.hidden = true;
       }
+    } else if (fix.action === 'use_loader') {
+      const label = String(fix.label || '').replace(/^Use /, '');
+      const select = $('create-software');
+      if (Array.from(select.options).some((option) => option.value === label)) {
+        select.value = label;
+      }
+    } else if (fix.action === 'reload_loader') {
+      // The next preflight run tries the loader catalog again.
     } else if (fix.action === 'set_up_tunnel') {
       note.textContent = 'Open the desktop app to set up playit.gg, then check again.';
       note.hidden = false;
@@ -1004,6 +1016,12 @@
     state.join = null;
     state.consoleStatus = '';
     state.consoleCanSend = false;
+    state.switchOptions = null;
+    state.switchPreview = null;
+    $('switch-report').hidden = true;
+    $('switch-error').hidden = true;
+    $('switch-progress').hidden = true;
+    $('console-crash').hidden = true;
     $('console-error').hidden = true;
     $('players-error').hidden = true;
     $('backup-error').hidden = true;
@@ -1159,6 +1177,7 @@
   function startConsole() {
     stopConsole();
     $('console').replaceChildren();
+    renderConsoleCrash(null);
     $('console-error').hidden = true;
     state.consoleCursor = 0;
     state.consoleLastSeq = 0;
@@ -1254,6 +1273,7 @@
       if (data.cursor > state.consoleCursor) state.consoleCursor = data.cursor;
       state.consoleStatus = data.status || '';
       state.consoleCanSend = !!data.can_send;
+      renderConsoleCrash(data.crash);
       setConsoleError('');
       updateStatusFromConsole(id, data);
       if (state.selectedId === id) renderConsoleControls();
@@ -1266,6 +1286,22 @@
     if (token === state.consoleToken && state.selectedId === id && state.tab === 'console') {
       state.consoleTimer = setTimeout(() => pollConsole(token), 1500);
     }
+  }
+
+  function renderConsoleCrash(crash) {
+    const box = $('console-crash');
+    if (!box) return;
+    if (!crash) {
+      box.hidden = true;
+      $('console-crash-title').textContent = '';
+      $('console-crash-what').textContent = '';
+      $('console-crash-todo').textContent = '';
+      return;
+    }
+    $('console-crash-title').textContent = crash.title || 'The server stopped with an error.';
+    $('console-crash-what').textContent = crash.what_happened || '';
+    $('console-crash-todo').textContent = crash.what_to_do || '';
+    box.hidden = false;
   }
 
   function updateStatusFromConsole(id, data) {
@@ -1314,6 +1350,7 @@
     if (tab === 'worlds') loadWorlds();
     if (tab === 'schedules') loadSchedules();
     if (tab === 'join') loadJoin();
+    if (tab === 'switch') loadSwitch();
   }
 
   // Files
@@ -1833,6 +1870,235 @@
     }
     $('overview-empty').hidden = (data.worlds || []).length > 0;
   }
+
+  // Switch software and Minecraft version
+  function switchTargetValues() {
+    return {
+      software: $('switch-software').value,
+      version: $('switch-version').value,
+    };
+  }
+
+  function renderSwitchWarnings() {
+    const options = state.switchOptions;
+    if (!options) return;
+    const preview = state.switchPreview || {};
+    const sourceWarning = preview.source_warning !== undefined ? preview.source_warning : options.source_warning;
+    const requiresLoader = preview.requires_loader_replacement !== undefined
+      ? preview.requires_loader_replacement
+      : options.requires_loader_replacement;
+    if (sourceWarning) {
+      $('switch-source-warning').textContent = sourceWarning;
+      $('switch-source-warning').hidden = false;
+      $('switch-loader-ack-wrap').hidden = false;
+      $('switch-loader-ack-wrap').style.display = 'flex';
+    } else {
+      $('switch-source-warning').hidden = true;
+      $('switch-loader-ack-wrap').hidden = true;
+      $('switch-loader-ack-wrap').style.display = '';
+      $('switch-loader-ack').checked = false;
+    }
+    const downgradeWarning = preview.downgrade_warning || null;
+    const requiresDowngrade = preview.requires_downgrade !== undefined
+      ? preview.requires_downgrade
+      : !!downgradeWarning;
+    if (downgradeWarning && requiresDowngrade) {
+      $('switch-downgrade-warning').textContent = downgradeWarning;
+      $('switch-downgrade-warning').hidden = false;
+      $('switch-downgrade-ack-wrap').hidden = false;
+      $('switch-downgrade-ack-wrap').style.display = 'flex';
+    } else {
+      $('switch-downgrade-warning').hidden = true;
+      $('switch-downgrade-ack-wrap').hidden = true;
+      $('switch-downgrade-ack-wrap').style.display = '';
+      $('switch-downgrade-ack').checked = false;
+    }
+    const reason = preview.reason !== undefined ? preview.reason : options.reason;
+    const canSwitch = preview.can_switch !== undefined ? preview.can_switch : options.can_switch;
+    $('switch-unavailable').textContent = reason || '';
+    $('switch-unavailable').hidden = !reason;
+    $('switch-form').hidden = !options.can_switch && !preview.can_switch;
+    const loaderAck = requiresLoader ? $('switch-loader-ack').checked : true;
+    const downgradeAck = downgradeWarning && requiresDowngrade ? $('switch-downgrade-ack').checked : true;
+    $('switch-submit').disabled = state.switchBusy || !canSwitch || !loaderAck || !downgradeAck;
+  }
+
+  function fillSwitchSelects(options, keepSelection) {
+    const software = $('switch-software');
+    const version = $('switch-version');
+    const selectedSoftware = keepSelection ? software.value : '';
+    const selectedVersion = keepSelection ? version.value : '';
+    software.replaceChildren();
+    for (const target of options.targets || []) {
+      const option = el('option', '', target);
+      option.value = target;
+      software.append(option);
+    }
+    version.replaceChildren();
+    for (const entry of options.versions || []) {
+      const option = el('option', '', entry.kind === 'snapshot' ? `${entry.id} (snapshot)` : entry.id);
+      option.value = entry.id;
+      version.append(option);
+    }
+    software.value = Array.from(software.options).some((option) => option.value === selectedSoftware)
+      ? selectedSoftware
+      : ((options.targets || []).includes(options.software) ? options.software : (options.targets || [])[0] || '');
+    version.value = Array.from(version.options).some((option) => option.value === selectedVersion)
+      ? selectedVersion
+      : (Array.from(version.options).some((option) => option.value === options.version)
+        ? options.version
+        : (version.options[0] ? version.options[0].value : ''));
+  }
+
+  async function loadSwitch() {
+    const server = currentServer();
+    if (!server) return;
+    setFieldError('switch-load-error', '');
+    setFieldError('switch-error', '');
+    if (!server.can_control) {
+      state.switchOptions = null;
+      $('switch-form').hidden = true;
+      $('switch-report').hidden = true;
+      $('switch-unavailable').textContent = 'View only: ask the server owner for control to switch this server.';
+      $('switch-unavailable').hidden = false;
+      return;
+    }
+    try {
+      const options = await api(`/api/servers/${encodeURIComponent(server.id)}/switch`);
+      if (state.selectedId !== server.id) return;
+      const keepSelection = !!state.switchOptions;
+      state.switchOptions = options;
+      state.switchPreview = null;
+      fillSwitchSelects(options, keepSelection);
+      renderSwitchWarnings();
+      if (keepSelection) scheduleSwitchPreview();
+    } catch (error) {
+      if (error.status === 401) return;
+      state.switchOptions = null;
+      $('switch-form').hidden = true;
+      setFieldError('switch-load-error', error.message || 'The switch options could not be loaded.');
+    }
+  }
+
+  let switchPreviewTimer = null;
+
+  function scheduleSwitchPreview() {
+    clearTimeout(switchPreviewTimer);
+    switchPreviewTimer = setTimeout(refreshSwitchPreview, 150);
+  }
+
+  async function refreshSwitchPreview() {
+    const server = currentServer();
+    const options = state.switchOptions;
+    if (!server || !options) return;
+    const { software, version } = switchTargetValues();
+    const seq = ++state.switchPreviewSeq;
+    try {
+      const query = new URLSearchParams({ software, version });
+      const preview = await api(`/api/servers/${encodeURIComponent(server.id)}/switch?${query.toString()}`);
+      if (seq !== state.switchPreviewSeq || state.selectedId !== server.id) return;
+      state.switchPreview = preview;
+      renderSwitchWarnings();
+    } catch (error) {
+      if (error.status === 401) return;
+      if (seq !== state.switchPreviewSeq) return;
+    }
+  }
+
+  function renderSwitchReport(report) {
+    const box = $('switch-report');
+    if (!report) {
+      box.hidden = true;
+      return;
+    }
+    const summary = report.summary || {};
+    $('switch-report-summary').textContent =
+      `Content: ${summary.changed || 0} changed - ${summary.kept || 0} kept - ${summary.disabled || 0} disabled - ${summary.skipped || 0} skipped`;
+    $('switch-report-backup').textContent = `Safety backup: ${report.backup || ''}`;
+    const details = [];
+    if (report.previous_jar) details.push(`Previous jar: ${report.previous_jar}`);
+    if (report.loader_build) details.push(`Loader build: ${report.loader_build}`);
+    $('switch-report-loader').textContent = details.join(' · ');
+    if (report.downgrade_warning) {
+      $('switch-report-warning').textContent = report.downgrade_warning;
+      $('switch-report-warning').hidden = false;
+    } else {
+      $('switch-report-warning').hidden = true;
+    }
+    const rows = $('switch-report-rows');
+    rows.replaceChildren();
+    for (const row of report.content || []) {
+      const tr = el('tr');
+      const fileCell = el('td');
+      fileCell.append(el('strong', '', row.file));
+      if (row.project && row.project !== row.file) fileCell.append(el('span', 'muted small', ` · ${row.project}`));
+      const actionCell = el('td');
+      actionCell.append(el('span', `switch-action-${row.action}`, String(row.action || '').toUpperCase()));
+      const reasonCell = el('td');
+      reasonCell.append(el('span', '', row.reason || ''));
+      if (row.new_file) reasonCell.append(el('div', 'muted small', `New file: ${row.new_file}`));
+      tr.append(fileCell, actionCell, reasonCell);
+      rows.append(tr);
+    }
+    $('switch-report-empty').hidden = (report.content || []).length > 0;
+    const notes = $('switch-report-notes');
+    notes.replaceChildren();
+    for (const note of report.notes || []) notes.append(el('li', '', note));
+    box.hidden = false;
+  }
+
+  $('switch-software').addEventListener('change', () => {
+    state.switchPreview = null;
+    renderSwitchWarnings();
+    scheduleSwitchPreview();
+  });
+  $('switch-version').addEventListener('change', () => {
+    state.switchPreview = null;
+    renderSwitchWarnings();
+    scheduleSwitchPreview();
+  });
+  $('switch-loader-ack').addEventListener('change', renderSwitchWarnings);
+  $('switch-downgrade-ack').addEventListener('change', renderSwitchWarnings);
+  $('switch-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const server = currentServer();
+    const options = state.switchOptions;
+    if (!server || !options || state.switchBusy) return;
+    setFieldError('switch-error', '');
+    const { software, version } = switchTargetValues();
+    if (!software || !version) {
+      setFieldError('switch-error', 'Choose the target software and Minecraft version.');
+      return;
+    }
+    if (options.requires_loader_replacement && !$('switch-loader-ack').checked) return;
+    if (!$('switch-downgrade-ack-wrap').hidden && !$('switch-downgrade-ack').checked) return;
+    state.switchBusy = true;
+    $('switch-submit').disabled = true;
+    $('switch-progress').hidden = false;
+    $('switch-progress').textContent = 'Switching the server. The safety backup, content check and report can take a while...';
+    try {
+      const result = await api(`/api/servers/${encodeURIComponent(server.id)}/switch`, {
+        method: 'POST',
+        body: {
+          software,
+          version,
+          accept_loader_replacement: $('switch-loader-ack').checked,
+          accept_downgrade: $('switch-downgrade-ack').checked,
+        },
+      });
+      renderSwitchReport(result.report);
+      showNotice(`Switched ${result.name} to ${result.software} (Minecraft ${result.version}).`);
+      await loadServers();
+      if (state.tab === 'switch') await loadSwitch();
+      if (state.tab === 'overview') await loadOverview();
+    } catch (error) {
+      if (error.status !== 401) setFieldError('switch-error', error.message || 'The switch failed.');
+    } finally {
+      state.switchBusy = false;
+      $('switch-progress').hidden = true;
+      renderSwitchWarnings();
+    }
+  });
 
   // Console command input
   $('console-form').addEventListener('submit', async (event) => {

@@ -6,6 +6,8 @@ use std::sync::atomic::AtomicBool;
 use std::thread::JoinHandle;
 
 use base64::Engine as _;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 
 use crate::audit;
 use crate::backup::RestoreOutcome;
@@ -57,6 +59,8 @@ struct FakeNode {
     kills: Mutex<u32>,
     commands: Mutex<Vec<String>>,
     provisioned: Mutex<Vec<ProvisionRequest>>,
+    migrations: Mutex<Vec<crate::node::MigrateRequest>>,
+    no_java: AtomicBool,
     start_gate: Mutex<Option<StartGate>>,
     start_entered: AtomicBool,
 }
@@ -70,6 +74,8 @@ impl FakeNode {
             kills: Mutex::new(0),
             commands: Mutex::new(Vec::new()),
             provisioned: Mutex::new(Vec::new()),
+            migrations: Mutex::new(Vec::new()),
+            no_java: AtomicBool::new(false),
             start_gate: Mutex::new(None),
             start_entered: AtomicBool::new(false),
         }
@@ -112,6 +118,18 @@ impl FakeNode {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+
+    fn migrated_requests(&self) -> Vec<crate::node::MigrateRequest> {
+        self.migrations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn set_no_java(&self, value: bool) {
+        self.no_java
+            .store(value, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn status_value(&self) -> Status {
@@ -376,6 +394,19 @@ impl Node for FakeNode {
             NodeRequest::Provision(request) => {
                 fs::create_dir_all(&request.dir).map_err(|error| error.to_string())?;
                 fs::write(request.dir.join("server.jar"), b"jar").map_err(|e| e.to_string())?;
+                let launch_args = if matches!(
+                    request.software,
+                    crate::loader::ServerFlavor::Forge | crate::loader::ServerFlavor::NeoForge
+                ) {
+                    "libraries/args.txt".to_string()
+                } else {
+                    String::new()
+                };
+                let jar = if request.software.needs_loader() {
+                    format!("{}-launch.jar", request.software.label().to_lowercase())
+                } else {
+                    "server.jar".to_string()
+                };
                 self.provisioned
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
@@ -385,15 +416,115 @@ impl Node for FakeNode {
                     dir: request.dir,
                     software: request.software,
                     version: request.version,
-                    jar: "server.jar".to_string(),
+                    jar,
                     port: request.port,
                     memory_mb: request.memory_mb,
+                    launch_args,
                 }))
             }
-            NodeRequest::ScanJava { .. } => Ok(NodeReply::JavaInstalls(vec![JavaInstall {
-                path: "java".to_string(),
-                version: Some("21.0.1".to_string()),
-            }])),
+            NodeRequest::MigrateServer(request) => {
+                let backup = request.dir.join("backups/pre-migration-web.zip");
+                if let Some(parent) = backup.parent() {
+                    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+                }
+                fs::write(&backup, b"backup").map_err(|error| error.to_string())?;
+                self.migrations
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(request.clone());
+                let content = vec![
+                    crate::migration::ContentOutcome {
+                        file: "ExamplePlugin.jar".to_string(),
+                        project: "Example Plugin".to_string(),
+                        action: crate::migration::ContentAction::Moved,
+                        reason: "A matching mod build was found on Modrinth. The old file is kept at plugins-disabled/ExamplePlugin.jar.".to_string(),
+                        new_file: Some("mods/ExamplePlugin-fabric.jar".to_string()),
+                    },
+                    crate::migration::ContentOutcome {
+                        file: "KeptMod.jar".to_string(),
+                        project: "Kept Mod".to_string(),
+                        action: crate::migration::ContentAction::Kept,
+                        reason: "Same mod family and Minecraft version.".to_string(),
+                        new_file: None,
+                    },
+                    crate::migration::ContentOutcome {
+                        file: "OldPlugin.jar".to_string(),
+                        project: "Old Plugin".to_string(),
+                        action: crate::migration::ContentAction::Disabled,
+                        reason: "No Fabric build was found; the old file was disabled.".to_string(),
+                        new_file: Some("plugins-disabled/OldPlugin.jar".to_string()),
+                    },
+                    crate::migration::ContentOutcome {
+                        file: "Broken.jar".to_string(),
+                        project: "Broken".to_string(),
+                        action: crate::migration::ContentAction::Skipped,
+                        reason: "The download failed; the old file was disabled at mods-disabled/Broken.jar.".to_string(),
+                        new_file: None,
+                    },
+                ];
+                let updated_record = crate::content_install::InstallRecord {
+                    project_id: "proj".to_string(),
+                    slug: "example-plugin".to_string(),
+                    title: "Example Plugin".to_string(),
+                    version_id: "v2".to_string(),
+                    version_number: "2.0".to_string(),
+                    game_version: request.target_version.id.clone(),
+                    loader: request.software.target_loader().to_string(),
+                    kind: crate::content_install::InstallContentKind::Mods,
+                    file_name: "ExamplePlugin-fabric.jar".to_string(),
+                    installed_at_unix: 1,
+                };
+                let report = crate::migration::Report {
+                    source_version: request.source_version.clone(),
+                    target_version: request.target_version.id.clone(),
+                    software: request.software,
+                    backup,
+                    previous_jar: Some(
+                        request
+                            .dir
+                            .join(format!("server.jar.previous-{}", request.source_version)),
+                    ),
+                    assets: crate::migration::Assets {
+                        worlds: vec!["world".to_string()],
+                        players: 1,
+                        plugins: 2,
+                        mods: 1,
+                        resource_packs: 0,
+                        config_files: 1,
+                    },
+                    target_jar: if request.software.flavor().needs_loader() {
+                        "fabric-server-launch.jar".to_string()
+                    } else {
+                        "server.jar".to_string()
+                    },
+                    target_launch_args: String::new(),
+                    loader_build: request
+                        .software
+                        .flavor()
+                        .needs_loader()
+                        .then(|| "0.20.1".to_string()),
+                    world_version: Some("1.21.4".to_string()),
+                    downgrade_warning: None,
+                    content,
+                    notes: vec!["The safety backup was written before any change.".to_string()],
+                    completed_at_unix: 1,
+                    updated_records: vec![updated_record],
+                };
+                Ok(NodeReply::Migrated(Box::new(report)))
+            }
+            NodeRequest::CrashExplanation { server_dir } => {
+                Ok(NodeReply::Crash(crate::crash::explain(&server_dir)))
+            }
+            NodeRequest::ScanJava { .. } => Ok(NodeReply::JavaInstalls(
+                if self.no_java.load(std::sync::atomic::Ordering::SeqCst) {
+                    Vec::new()
+                } else {
+                    vec![JavaInstall {
+                        path: "java".to_string(),
+                        version: Some("21.0.1".to_string()),
+                    }]
+                },
+            )),
             NodeRequest::ServerJavaRuntime { .. } => Ok(NodeReply::JavaRuntime(None)),
             _ => Err("unexpected node request in web panel test".to_string()),
         }
@@ -482,6 +613,26 @@ fn fixture_with_update(name: &str, manifest_url: &str) -> Fixture {
     fixture_options(name, None, None, Some(manifest_url))
 }
 
+fn test_versions() -> Vec<crate::minecraft::VersionEntry> {
+    vec![
+        crate::minecraft::VersionEntry {
+            id: "1.21.4".to_string(),
+            kind: "release".to_string(),
+            url: String::new(),
+        },
+        crate::minecraft::VersionEntry {
+            id: "1.21.5".to_string(),
+            kind: "snapshot".to_string(),
+            url: String::new(),
+        },
+        crate::minecraft::VersionEntry {
+            id: "1.20.1".to_string(),
+            kind: "release".to_string(),
+            url: String::new(),
+        },
+    ]
+}
+
 fn fixture_at(name: &str, feedback_endpoint: Option<&str>) -> Fixture {
     fixture_options(name, feedback_endpoint, None, None)
 }
@@ -521,6 +672,7 @@ fn fixture_options(
     if let Some(url) = update_manifest {
         web = web.with_update_manifest(url);
     }
+    web = web.with_switch_versions(test_versions());
     web = web.with_data_dir(root.path().to_path_buf());
     let web = Arc::new(web);
     Fixture {
@@ -2334,7 +2486,7 @@ fn node_capacity_and_provisioning_check_permissions_and_audit() {
             "unsupported software",
             json!({
                 "name": "Bad Software",
-                "software": "Fabric",
+                "software": "BungeeCord",
                 "version": "1.21.4",
                 "port": 25581,
                 "memory_mb": 2048,
@@ -6200,4 +6352,516 @@ fn live_real_server_round_trip_through_the_web_panel() {
     wait_status(&cookie, "stopped", 60);
     assert!(!port_open(), "server port should be closed after kill");
     drop(server);
+}
+
+fn level_dat_with_version(name: &str, version: &str) -> Vec<u8> {
+    let mut nbt = vec![10, 0, 0];
+    nbt.extend([10, 0, 4]);
+    nbt.extend(b"Data");
+    nbt.extend([8, 0, 9]);
+    nbt.extend(b"LevelName");
+    let bytes = name.as_bytes();
+    nbt.extend((bytes.len() as u16).to_be_bytes());
+    nbt.extend(bytes);
+    nbt.extend([10, 0, 7]);
+    nbt.extend(b"Version");
+    nbt.extend([8, 0, 4]);
+    nbt.extend(b"Name");
+    let bytes = version.as_bytes();
+    nbt.extend((bytes.len() as u16).to_be_bytes());
+    nbt.extend(bytes);
+    nbt.push(0);
+    nbt.push(0);
+    nbt.push(0);
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&nbt).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn set_server_software(fx: &Fixture, software: &str) {
+    fx.store
+        .update(&mut |data| {
+            data.config.find_mut("s1").unwrap().software = software.to_string();
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn set_node_status(fx: &Fixture, status: Status) {
+    *fx.node
+        .status
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = status;
+}
+
+#[test]
+fn web_switch_options_and_warnings_follow_desktop_rules() {
+    let fx = fixture("switch-options");
+    let owner = login_at(&fx.web, "owner", 1);
+    let viewer = login_at(&fx.web, "viewer", 1);
+
+    let response = fx.web.handle_at(
+        &get(
+            "/api/servers/s1/switch?software=Fabric&version=1.20.1",
+            &owner,
+        ),
+        1,
+    );
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let body = response.json_value().unwrap();
+    let targets: Vec<&str> = body["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    for target in ["Vanilla", "Paper", "Fabric", "Quilt", "Forge", "NeoForge"] {
+        assert!(targets.contains(&target), "switch targets miss {target}");
+    }
+    assert_eq!(body["versions"].as_array().unwrap().len(), 3);
+    assert_eq!(body["can_switch"], true);
+    assert!(body["reason"].is_null());
+    assert_eq!(body["source_supported"], true);
+    assert!(body["source_warning"].is_null());
+    assert_eq!(body["requires_loader_replacement"], false);
+    assert_eq!(body["requires_downgrade"], false);
+    assert!(body["downgrade_warning"].is_null());
+
+    let viewer_response = fx.web.handle_at(&get("/api/servers/s1/switch", &viewer), 1);
+    assert_eq!(viewer_response.status, 403);
+    let post_viewer = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/switch",
+            &viewer,
+            json!({ "software": "Fabric", "version": "1.20.1" }),
+        ),
+        1,
+    );
+    assert_eq!(post_viewer.status, 403);
+
+    set_node_status(&fx, Status::Running);
+    let running = fx
+        .web
+        .handle_at(&get("/api/servers/s1/switch", &owner), 1)
+        .json_value()
+        .unwrap();
+    assert_eq!(running["can_switch"], false);
+    assert!(running["reason"]
+        .as_str()
+        .unwrap()
+        .contains("Stop the server"));
+    set_node_status(&fx, Status::Stopped);
+
+    set_server_software(&fx, "BungeeCord");
+    let source = fx
+        .web
+        .handle_at(&get("/api/servers/s1/switch", &owner), 1)
+        .json_value()
+        .unwrap();
+    assert_eq!(source["source_supported"], false);
+    assert_eq!(source["requires_loader_replacement"], true);
+    let warning = source["source_warning"].as_str().unwrap();
+    assert!(warning.contains("not Vanilla or Paper"));
+    assert!(warning.contains("loader jar will be replaced"));
+
+    set_server_software(&fx, "Paper");
+    fs::write(
+        fx.server_dir.join("world").join("level.dat"),
+        level_dat_with_version("world", "1.21.5"),
+    )
+    .unwrap();
+    let downgrade = fx
+        .web
+        .handle_at(
+            &get(
+                "/api/servers/s1/switch?software=Paper&version=1.21.4",
+                &owner,
+            ),
+            1,
+        )
+        .json_value()
+        .unwrap();
+    assert_eq!(downgrade["world_version"], "1.21.5");
+    assert_eq!(downgrade["requires_downgrade"], true);
+    assert!(downgrade["downgrade_warning"]
+        .as_str()
+        .unwrap()
+        .contains("older server cannot read newer chunks"));
+}
+
+#[test]
+fn web_switch_saves_backup_report_records_config_and_audit() {
+    let fx = fixture("switch-success");
+    let owner = login_at(&fx.web, "owner", 1);
+
+    let response = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/switch",
+            &owner,
+            json!({ "software": "Fabric", "version": "1.20.1" }),
+        ),
+        1_000,
+    );
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let body = response.json_value().unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["software"], "Fabric");
+    assert_eq!(body["version"], "1.20.1");
+    let report = &body["report"];
+    assert_eq!(report["summary"]["changed"], 1);
+    assert_eq!(report["summary"]["kept"], 1);
+    assert_eq!(report["summary"]["disabled"], 1);
+    assert_eq!(report["summary"]["skipped"], 1);
+    let content = report["content"].as_array().unwrap();
+    assert_eq!(content.len(), 4);
+    assert_eq!(content[0]["action"], "changed");
+    assert_eq!(content[1]["action"], "kept");
+    assert_eq!(content[2]["action"], "disabled");
+    assert_eq!(content[3]["action"], "skipped");
+    assert!(content[0]["reason"].as_str().unwrap().contains("Modrinth"));
+    assert!(content[2]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("No Fabric build"));
+    assert!(content[3]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("download failed"));
+    let backup = report["backup"].as_str().unwrap();
+    assert!(backup.contains("pre-migration-web.zip"));
+    assert!(Path::new(backup).is_file(), "safety backup must exist");
+    assert_eq!(report["loader_build"], "0.20.1");
+
+    let data = fx.store.load().unwrap();
+    let saved = data.config.find("s1").unwrap();
+    assert_eq!(saved.software, "Fabric");
+    assert_eq!(saved.version, "1.20.1");
+    assert_eq!(saved.jar, "fabric-server-launch.jar");
+    assert_eq!(saved.launch_args, "");
+
+    let report_path = crate::migration::report_path(fx.root.path(), "s1");
+    let stored = crate::migration::load_report(&report_path).expect("report must be saved");
+    assert_eq!(stored.target_version, "1.20.1");
+    assert_eq!(stored.content.len(), 4);
+    let records = crate::content_install::load_records(&crate::content_install::metadata_path(
+        fx.root.path(),
+        "s1",
+    ));
+    assert!(records
+        .iter()
+        .any(|record| record.file_name == "ExamplePlugin-fabric.jar"));
+
+    let requests = fx.node.migrated_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].software, crate::migration::Software::Fabric);
+    assert_eq!(requests[0].target_version.id, "1.20.1");
+    assert_eq!(requests[0].source_version, "1.21.4");
+    assert_eq!(requests[0].java, None);
+    assert!(audit_actions(&fx.web)
+        .iter()
+        .any(|action| action == audit::action::CONFIG_CHANGE));
+    let audit_text = fx
+        .store
+        .load()
+        .unwrap()
+        .audit
+        .into_iter()
+        .find(|entry| entry.action == audit::action::CONFIG_CHANGE)
+        .expect("switch must write a config audit entry")
+        .detail;
+    assert!(
+        audit_text.contains("Switched from Paper 1.21.4 to Fabric 1.20.1"),
+        "{audit_text}"
+    );
+    assert!(audit_text.contains("pre-migration-web.zip"));
+
+    let csrf_missing = fx.web.handle_at(
+        &HttpRequest::new("POST", "/api/servers/s1/switch")
+            .with_header("cookie", &owner.cookie)
+            .with_remote_ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .with_json(&json!({ "software": "Paper", "version": "1.21.4" })),
+        1_001,
+    );
+    assert_eq!(csrf_missing.status, 403);
+    let same_target = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/switch",
+            &owner,
+            json!({ "software": "Fabric", "version": "1.20.1" }),
+        ),
+        1_002,
+    );
+    assert_eq!(same_target.status, 400);
+    set_node_status(&fx, Status::Running);
+    let running = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/switch",
+            &owner,
+            json!({ "software": "Paper", "version": "1.21.4" }),
+        ),
+        1_003,
+    );
+    assert_eq!(running.status, 409);
+    set_node_status(&fx, Status::Stopped);
+    fx.store
+        .update(&mut |data| {
+            data.config.find_mut("s1").unwrap().pro_mode = true;
+            Ok(())
+        })
+        .unwrap();
+    let pro_mode = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/switch",
+            &owner,
+            json!({ "software": "Paper", "version": "1.21.4" }),
+        ),
+        1_004,
+    );
+    assert_eq!(pro_mode.status, 409);
+    assert_eq!(fx.node.migrated_requests().len(), 1);
+}
+
+#[test]
+fn web_switch_requires_loader_and_downgrade_confirmations_and_java() {
+    let fx = fixture("switch-guards");
+    let owner = login_at(&fx.web, "owner", 1);
+    set_server_software(&fx, "BungeeCord");
+
+    let missing_ack = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/switch",
+            &owner,
+            json!({ "software": "Paper", "version": "1.21.4" }),
+        ),
+        1,
+    );
+    assert_eq!(missing_ack.status, 400);
+    assert!(missing_ack.body_text().contains("loader replacement"));
+    let accepted = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/switch",
+            &owner,
+            json!({
+                "software": "Paper",
+                "version": "1.21.4",
+                "accept_loader_replacement": true
+            }),
+        ),
+        2,
+    );
+    assert_eq!(accepted.status, 200, "{}", accepted.body_text());
+
+    fs::write(
+        fx.server_dir.join("world").join("level.dat"),
+        level_dat_with_version("world", "1.21.5"),
+    )
+    .unwrap();
+    let missing_downgrade = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/switch",
+            &owner,
+            json!({ "software": "Vanilla", "version": "1.21.4" }),
+        ),
+        3,
+    );
+    assert_eq!(missing_downgrade.status, 400);
+    assert!(missing_downgrade
+        .body_text()
+        .contains("Confirm the downgrade warning"));
+    let accepted = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/switch",
+            &owner,
+            json!({
+                "software": "Vanilla",
+                "version": "1.21.4",
+                "accept_downgrade": true
+            }),
+        ),
+        4,
+    );
+    assert_eq!(accepted.status, 200, "{}", accepted.body_text());
+    let data = fx.store.load().unwrap();
+    let saved = data.config.find("s1").unwrap();
+    assert_eq!(saved.software, "Vanilla");
+    assert_eq!(saved.jar, "server.jar");
+
+    fx.node.set_no_java(true);
+    let no_java = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/switch",
+            &owner,
+            json!({
+                "software": "Quilt",
+                "version": "1.21.4",
+                "accept_downgrade": true
+            }),
+        ),
+        5,
+    );
+    assert_eq!(no_java.status, 409);
+    assert!(no_java.body_text().contains("needs Java"));
+    fx.node.set_no_java(false);
+    let quilt = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/switch",
+            &owner,
+            json!({
+                "software": "Quilt",
+                "version": "1.21.4",
+                "accept_downgrade": true
+            }),
+        ),
+        51,
+    );
+    assert_eq!(quilt.status, 200, "{}", quilt.body_text());
+    let requests = fx.node.migrated_requests();
+    assert_eq!(requests.last().unwrap().java.as_deref(), Some("java"));
+    assert_eq!(
+        fx.store.load().unwrap().config.find("s1").unwrap().software,
+        "Quilt"
+    );
+    let unknown_version = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/switch",
+            &owner,
+            json!({ "software": "Fabric", "version": "9.9.9" }),
+        ),
+        6,
+    );
+    assert_eq!(unknown_version.status, 400);
+    let unknown_software = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/switch",
+            &owner,
+            json!({ "software": "BungeeCord", "version": "1.21.4" }),
+        ),
+        7,
+    );
+    assert_eq!(unknown_software.status, 400);
+    let put = fx.web.handle_at(
+        &HttpRequest::new("PUT", "/api/servers/s1/switch")
+            .with_header("cookie", &owner.cookie)
+            .with_header("x-csrf-token", &owner.csrf),
+        8,
+    );
+    assert_eq!(put.status, 405);
+}
+
+#[test]
+fn web_console_shows_crash_card_and_clears_when_running() {
+    let fx = fixture("console-crash");
+    let owner = login_at(&fx.web, "owner", 1);
+    fs::create_dir_all(fx.server_dir.join("crash-reports")).unwrap();
+    fs::write(
+        fx.server_dir
+            .join("crash-reports")
+            .join("crash-2026-12-23_12.00.00-server.txt"),
+        "java.lang.OutOfMemoryError: Java heap space",
+    )
+    .unwrap();
+    let console = fx.web.handle_at(&get("/api/servers/s1/console", &owner), 1);
+    assert_eq!(console.status, 200, "{}", console.body_text());
+    let body = console.json_value().unwrap();
+    assert_eq!(body["crash"]["title"], "The server ran out of memory.");
+    assert!(body["crash"]["what_happened"]
+        .as_str()
+        .unwrap()
+        .contains("did not have enough memory"));
+    assert!(!body["crash"]["what_to_do"].as_str().unwrap().is_empty());
+
+    set_node_status(&fx, Status::Running);
+    let running = fx
+        .web
+        .handle_at(&get("/api/servers/s1/console", &owner), 1)
+        .json_value()
+        .unwrap();
+    assert!(running["crash"].is_null());
+}
+
+#[test]
+fn web_create_supports_all_six_software_targets() {
+    let fx = fixture("create-six");
+    let owner = login_at(&fx.web, "owner", 1);
+    let targets = ["Vanilla", "Paper", "Fabric", "Quilt", "Forge", "NeoForge"];
+    for (index, software) in targets.iter().enumerate() {
+        let folder = fx
+            .root
+            .path()
+            .join(format!("create-{}", software.to_lowercase()));
+        let response = fx.web.handle_at(
+            &post(
+                "/api/servers",
+                &owner,
+                json!({
+                    "name": format!("{software} Server"),
+                    "software": software,
+                    "version": "1.21.4",
+                    "port": 25610 + index as u16,
+                    "memory_mb": 2048,
+                    "folder": folder.to_string_lossy()
+                }),
+            ),
+            10 + index as i64,
+        );
+        assert_eq!(response.status, 200, "{software}: {}", response.body_text());
+        let body = response.json_value().unwrap();
+        assert_eq!(body["software"], *software);
+        let expected_jar = if matches!(*software, "Vanilla" | "Paper") {
+            "server.jar".to_string()
+        } else {
+            format!("{}-launch.jar", software.to_lowercase())
+        };
+        assert_eq!(body["dir"], folder.to_string_lossy().as_ref());
+        let data = fx.store.load().unwrap();
+        let saved = data
+            .config
+            .servers
+            .iter()
+            .find(|server| server.name == format!("{software} Server"))
+            .unwrap();
+        assert_eq!(saved.software, *software);
+        assert_eq!(saved.version, "1.21.4");
+        assert_eq!(saved.jar, expected_jar);
+        let expected_args = if matches!(*software, "Forge" | "NeoForge") {
+            "libraries/args.txt"
+        } else {
+            ""
+        };
+        assert_eq!(saved.launch_args, expected_args, "{software} launch args");
+        assert!(folder.is_dir());
+    }
+    assert_eq!(fx.node.provisioned_requests().len(), targets.len());
+    assert_eq!(
+        fx.store.load().unwrap().config.servers.len(),
+        targets.len() + 1
+    );
+}
+
+#[test]
+fn static_bundle_has_switch_crash_card_and_six_create_targets() {
+    for software in ["Fabric", "Quilt", "Forge", "NeoForge"] {
+        assert!(
+            INDEX_HTML.contains(&format!("<option value=\"{software}\">{software}</option>")),
+            "create dialog misses {software}"
+        );
+    }
+    assert!(INDEX_HTML.contains("data-tab=\"switch\""));
+    assert!(INDEX_HTML.contains("id=\"switch-panel\""));
+    assert!(INDEX_HTML.contains("id=\"switch-software\""));
+    assert!(INDEX_HTML.contains("id=\"switch-version\""));
+    assert!(INDEX_HTML.contains("id=\"switch-loader-ack\""));
+    assert!(INDEX_HTML.contains("id=\"switch-downgrade-ack\""));
+    assert!(INDEX_HTML.contains("id=\"switch-report\""));
+    assert!(INDEX_HTML.contains("id=\"console-crash\""));
+    assert!(INDEX_HTML.contains("<h4>What happened</h4>"));
+    assert!(INDEX_HTML.contains("<h4>What to do</h4>"));
+    assert!(PANEL_JS.contains("/switch"));
+    assert!(PANEL_JS.contains("accept_loader_replacement"));
+    assert!(PANEL_JS.contains("accept_downgrade"));
+    assert!(PANEL_JS.contains("renderConsoleCrash"));
+    assert!(PANEL_JS.contains("renderSwitchReport"));
+    assert!(PANEL_JS.contains("reload_loader"));
+    assert!(PANEL_CSS.contains(".console-crash"));
+    assert!(PANEL_CSS.contains(".switch-report"));
 }

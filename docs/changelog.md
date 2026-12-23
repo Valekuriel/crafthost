@@ -70,6 +70,18 @@ Publisher: Valekuriel.
 - `crafthost start` no longer stops with a Windows Firewall decision error
   after it prepares Java. The desktop firewall question stays enabled for a
   desktop start, while a non-interactive start keeps its earlier answer.
+- The web panel can now switch a stopped server to Vanilla, Paper, Fabric,
+  Quilt, Forge, NeoForge or another Minecraft version from the Switch tab. It
+  asks for the same loader-replacement and downgrade confirmations as the
+  desktop app, shows progress while the node writes the safety backup, checks
+  content and prepares the target, then lists the backup path, the report with
+  changed, kept, disabled and skipped files plus reasons, and the loader build.
+- Live console in the web panel now shows the same crash explanation card as
+  the desktop app, with What happened and What to do, and hides it while the
+  server is running again.
+- The web panel New Server dialog offers all six server targets (Vanilla,
+  Paper, Fabric, Quilt, Forge and NeoForge) in one click and uses the loader
+  preflight hints while the form changes.
 - Creating a server in the web panel now shows the same Checks and fix hints
   as the desktop Server Assistant before Create server is enabled. The checks
   refresh as the form changes, and Download Java, Use ... MB, Find a free port,

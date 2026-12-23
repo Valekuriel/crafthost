@@ -236,6 +236,11 @@ pub struct Report {
     pub content: Vec<ContentOutcome>,
     pub notes: Vec<String>,
     pub completed_at_unix: u64,
+    /// Install records created or replaced by this switch. Desktop and CLI
+    /// write them directly; the web panel receives them from the node and
+    /// stores them in its own data folder.
+    #[serde(default)]
+    pub updated_records: Vec<InstallRecord>,
 }
 
 /// The network and installer boundaries used by a switch. Keeping them in one
@@ -246,6 +251,9 @@ pub struct SwitchContext<'a> {
     pub modrinth_base: &'a str,
     pub app_data: &'a Path,
     pub server_id: &'a str,
+    /// Optional install records supplied by a caller that does not share the
+    /// app data folder, for example a web panel server on a remote node.
+    pub records: Option<&'a [InstallRecord]>,
 }
 
 #[derive(Clone, Debug)]
@@ -1019,7 +1027,8 @@ fn apply_move(
     record: Option<&InstallRecord>,
     candidate: VersionChoice,
     target: &Target,
-    records_path: &Path,
+    records_path: Option<&Path>,
+    updated_records: &mut Vec<InstallRecord>,
     reason: String,
     source: &Path,
 ) -> ContentOutcome {
@@ -1084,9 +1093,12 @@ fn apply_move(
             file_name: new_name.clone(),
             installed_at_unix: now_unix(),
         };
-        if let Err(error) = content_install::record_install(records_path, new_record) {
-            reason = format!("{reason} The install record could not be updated: {error:#}.");
+        if let Some(path) = records_path {
+            if let Err(error) = content_install::record_install(path, new_record.clone()) {
+                reason = format!("{reason} The install record could not be updated: {error:#}.");
+            }
         }
+        updated_records.push(new_record);
     }
     ContentOutcome {
         file: file.file_name.clone(),
@@ -1170,12 +1182,14 @@ fn prepare_content_downloads(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_content(
     dir: &Path,
     target: &Target,
     plans: Vec<(ContentFile, Option<InstallRecord>, ContentDecision)>,
     prepared: &PreparedDownloads,
-    records_path: &Path,
+    records_path: Option<&Path>,
+    updated_records: &mut Vec<InstallRecord>,
     progress: &mut dyn FnMut(f32, &str),
 ) -> Vec<ContentOutcome> {
     let total = plans.len().max(1);
@@ -1223,6 +1237,7 @@ fn apply_content(
                     *candidate,
                     target,
                     records_path,
+                    updated_records,
                     reason,
                     source,
                 ),
@@ -1313,7 +1328,13 @@ pub fn migrate_cancellable(
     );
 
     let records_path = content_install::metadata_path(context.app_data, context.server_id);
-    let records = content_install::load_records(&records_path);
+    let (records, records_write_path) = match context.records {
+        Some(records) => (records.to_vec(), None),
+        None => (
+            content_install::load_records(&records_path),
+            Some(records_path.as_path()),
+        ),
+    };
     let content_files = scan_content(dir);
     let target = Target { software };
     let mut plans = Vec::new();
@@ -1347,12 +1368,14 @@ pub fn migrate_cancellable(
         "Applying the new server software and content (final step)",
     );
     let installed = commit_target(dir, source_version, prepared_target, progress)?;
+    let mut updated_records = Vec::new();
     let content = apply_content(
         dir,
         &target,
         plans,
         &prepared_content,
-        &records_path,
+        records_write_path,
+        &mut updated_records,
         progress,
     );
 
@@ -1423,6 +1446,7 @@ pub fn migrate_cancellable(
         content,
         notes,
         completed_at_unix: now_unix(),
+        updated_records,
     })
 }
 
@@ -1680,6 +1704,7 @@ mod tests {
             }],
             notes: vec!["note".to_string()],
             completed_at_unix: 1,
+            updated_records: Vec::new(),
         };
         save_report(&path, &report).unwrap();
         assert_eq!(load_report(&path), Some(report));
@@ -1754,6 +1779,7 @@ mod tests {
             modrinth_base: "http://127.0.0.1:9",
             app_data: dir,
             server_id: "test",
+            records: None,
         }
     }
 
@@ -2005,12 +2031,14 @@ mod tests {
         let target = Target {
             software: Software::Fabric,
         };
+        let mut updated_records = Vec::new();
         let outcomes = apply_content(
             &dir,
             &target,
             plans,
             &prepared,
-            &records_path,
+            Some(&records_path),
+            &mut updated_records,
             &mut |_, _| {},
         );
         server.join().unwrap();

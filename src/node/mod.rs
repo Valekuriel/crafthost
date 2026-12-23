@@ -62,9 +62,9 @@ pub use pairing::{
 };
 pub use protocol::{
     BackupCreateRequest, BackupPruneRequest, BackupRestoreRequest, CleanupJavaRequest, ConsoleLine,
-    FileChunk, FileUploadRequest, InstallFileRequest, InstallJavaRequest, ModrinthInstallRequest,
-    ModrinthInstallResult, NodeHealthInfo, NodeReply, NodeRequest, NodeStats, ProvisionRequest,
-    ProvisionResult, StartRequest, CONSOLE_REPLAY_LINES,
+    FileChunk, FileUploadRequest, InstallFileRequest, InstallJavaRequest, MigrateRequest,
+    ModrinthInstallRequest, ModrinthInstallResult, NodeHealthInfo, NodeReply, NodeRequest,
+    NodeStats, ProvisionRequest, ProvisionResult, StartRequest, CONSOLE_REPLAY_LINES,
 };
 pub use remote::{NodeContact, NodeHealth, RemoteNode};
 pub use server::{NodeServer, DEFAULT_NODE_PORT};
@@ -82,9 +82,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use crate::backup::{BackupInfo, BackupRunOutcome, Created, RestoreOutcome};
+use crate::crash::CrashExplanation;
 use crate::files::FileEntry;
 use crate::java_cleanup::CleanupReport;
 use crate::java_runtime::{RuntimeEntry, RuntimeInfo};
+use crate::migration::Report;
 use crate::minecraft::JavaInstall;
 use crate::model::ServerConfig;
 use crate::runtime::{Runtime, Status, StopOutcome};
@@ -378,6 +380,29 @@ pub trait Node: Send + Sync {
                 _ => None,
             },
         )
+    }
+
+    /// Switches one stopped server's software or version on the node and
+    /// returns the switch report. The node writes the backup and changes only
+    /// the server folder.
+    fn migrate_server(&self, request: MigrateRequest) -> Result<Report, String> {
+        expect(
+            self.execute(NodeRequest::MigrateServer(request))?,
+            |reply| match reply {
+                NodeReply::Migrated(report) => Some(*report),
+                _ => None,
+            },
+        )
+    }
+
+    /// Explains a crash found in the server folder, when one exists.
+    fn crash_explanation(&self, server_dir: &Path) -> Option<CrashExplanation> {
+        match self.execute(NodeRequest::CrashExplanation {
+            server_dir: server_dir.to_path_buf(),
+        }) {
+            Ok(NodeReply::Crash(explanation)) => explanation,
+            _ => None,
+        }
     }
 
     /// Live disk, memory and CPU for this node.

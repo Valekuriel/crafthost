@@ -117,6 +117,10 @@
               <option value="Purpur">Purpur</option>
               <option value="Pufferfish">Pufferfish</option>
               <option value="Leaf">Leaf</option>
+              <option value="Fabric">Fabric</option>
+              <option value="Quilt">Quilt</option>
+              <option value="Forge">Forge</option>
+              <option value="NeoForge">NeoForge</option>
               <option value="Velocity">Velocity</option>
             </select>
             <label for="create-version">Minecraft version</label>
@@ -370,6 +374,7 @@
           <nav class="tabs" aria-label="Server sections">
             <button class="tab" data-tab="overview" type="button">Overview</button>
             <button class="tab" data-tab="console" type="button">Console</button>
+            <button class="tab" data-tab="switch" type="button">Switch</button>
             <button class="tab" data-tab="players" type="button">Players</button>
             <button class="tab" data-tab="mods" type="button">Mods &amp; Plugins</button>
             <button class="tab" data-tab="files" type="button">Files</button>
@@ -395,6 +400,13 @@
               <strong>Live console</strong>
               <span id="console-status" class="muted small"></span>
             </div>
+            <div id="console-crash" class="console-crash" role="status" hidden>
+              <strong id="console-crash-title"></strong>
+              <h4>What happened</h4>
+              <p id="console-crash-what"></p>
+              <h4>What to do</h4>
+              <p id="console-crash-todo"></p>
+            </div>
             <div id="console" class="console" aria-live="polite"></div>
             <p id="console-error" class="error" role="alert" hidden></p>
             <form id="console-form" class="command-row">
@@ -402,6 +414,41 @@
               <button id="console-send" class="btn small primary" type="submit">Send command</button>
             </form>
             <p id="console-hint" class="muted small">Commands need control access and a running server.</p>
+          </section>
+
+          <section id="switch-panel" class="panel" hidden>
+            <div class="toolbar"><strong>Switch software or Minecraft version</strong></div>
+            <p class="muted small">Worlds and player data, server.properties, whitelist, OPs, permissions and resource packs stay. A safety backup is written before any file changes. Plugins and mods are checked against Modrinth for the target software and version.</p>
+            <p id="switch-load-error" class="error" role="alert" hidden></p>
+            <p id="switch-unavailable" class="notice small" role="status" hidden></p>
+            <form id="switch-form" class="switch-form">
+              <div class="switch-row">
+                <div class="form-field"><label for="switch-software">Software</label><select id="switch-software"></select></div>
+                <div class="form-field"><label for="switch-version">Minecraft version</label><select id="switch-version"></select></div>
+              </div>
+              <p id="switch-source-warning" class="notice small switch-warning" hidden></p>
+              <label id="switch-loader-ack-wrap" class="check-field" hidden><input id="switch-loader-ack" type="checkbox"> I understand and want to replace the loader jar</label>
+              <p id="switch-downgrade-warning" class="notice error switch-warning" hidden></p>
+              <label id="switch-downgrade-ack-wrap" class="check-field" hidden><input id="switch-downgrade-ack" type="checkbox"> I understand the downgrade warning</label>
+              <div class="switch-actions">
+                <button id="switch-submit" class="btn primary" type="submit">Switch server</button>
+              </div>
+              <p id="switch-progress" class="muted small" role="status" hidden>Switching the server. This can take a while...</p>
+              <p id="switch-error" class="error" role="alert" hidden></p>
+            </form>
+            <div id="switch-report" class="switch-report" hidden>
+              <h3 class="panel-title">Switch report</h3>
+              <p id="switch-report-summary" class="muted small"></p>
+              <p id="switch-report-backup" class="muted small"></p>
+              <p id="switch-report-loader" class="muted small"></p>
+              <p id="switch-report-warning" class="notice small" hidden></p>
+              <table class="dense switch-report-table">
+                <thead><tr><th>File</th><th>Result</th><th>Reason</th></tr></thead>
+                <tbody id="switch-report-rows"></tbody>
+              </table>
+              <p id="switch-report-empty" class="muted small" hidden>No plugins or mods were found.</p>
+              <ul id="switch-report-notes" class="muted small switch-report-notes"></ul>
+            </div>
           </section>
 
           <section id="players-panel" class="panel" hidden>

@@ -954,7 +954,7 @@ pub fn human_bytes(bytes: u64) -> String {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VersionEntry {
     pub id: String,
     pub kind: String,

@@ -254,6 +254,10 @@ impl RemoteNode {
             }),
             NodeRequest::FileUpload(request) => Ok(WireOperation::FileUpload(request)),
             NodeRequest::Provision(request) => Ok(WireOperation::Provision(request)),
+            NodeRequest::MigrateServer(request) => Ok(WireOperation::MigrateServer(request)),
+            NodeRequest::CrashExplanation { server_dir } => {
+                Ok(WireOperation::CrashExplanation { server_dir })
+            }
             NodeRequest::DeleteServerFolder { server_dir } => {
                 Ok(WireOperation::DeleteServerFolder { server_dir })
             }
@@ -647,6 +651,7 @@ mod tests {
                 jar: "server.jar".to_string(),
                 port: 25565,
                 memory_mb: 2048,
+                launch_args: String::new(),
             },
         ))));
         let mut progress = Vec::new();

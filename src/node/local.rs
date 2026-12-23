@@ -2,9 +2,9 @@
 //! modules from this single place.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use base64::Engine as _;
 
@@ -316,6 +316,32 @@ impl Node for LocalNode {
             NodeRequest::Provision(request) => {
                 let result = self.provision(request, &AtomicBool::new(false), &mut |_, _| {})?;
                 Ok(NodeReply::Provisioned(result))
+            }
+            NodeRequest::MigrateServer(request) => {
+                let runner: crate::loader::InstallerRunner = Arc::new(crate::loader::run_installer);
+                let context = crate::migration::SwitchContext {
+                    java: request.java.clone(),
+                    installer_runner: &runner,
+                    modrinth_base: &request.modrinth_base,
+                    app_data: Path::new(""),
+                    server_id: "",
+                    records: Some(&request.records),
+                };
+                let report = crate::migration::migrate_cancellable(
+                    &request.dir,
+                    &request.jar_name,
+                    &request.source_version,
+                    &request.target_version,
+                    request.software,
+                    &context,
+                    Arc::new(AtomicBool::new(false)),
+                    &mut |_, _| {},
+                )
+                .map_err(|error| format!("{error:#}"))?;
+                Ok(NodeReply::Migrated(Box::new(report)))
+            }
+            NodeRequest::CrashExplanation { server_dir } => {
+                Ok(NodeReply::Crash(crate::crash::explain(&server_dir)))
             }
             NodeRequest::DeleteServerFolder { server_dir } => {
                 crate::node::cleanup::delete_server_folder(&self.data_root, &server_dir)?;

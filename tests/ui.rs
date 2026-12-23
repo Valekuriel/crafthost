@@ -14427,6 +14427,7 @@ fn switch_dialog_and_saved_report_are_readable() {
         ],
         notes: vec!["Modrinth was checked for every file.".to_string()],
         completed_at_unix: 1,
+        updated_records: Vec::new(),
     };
     let path = crafthost::migration::report_path(&crafthost::model::data_dir(), "switch-ui");
     crafthost::migration::save_report(&path, &report).unwrap();

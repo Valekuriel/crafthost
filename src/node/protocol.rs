@@ -8,10 +8,13 @@ use crate::backup::{
     ArchiveContext, BackupInfo, BackupRunOutcome, Created, Reason, RestoreOutcome, Retention,
 };
 use crate::content_install::InstallContentKind;
+use crate::crash::CrashExplanation;
 use crate::files::{FileEntry, InstallDestination};
 use crate::java_cleanup::CleanupReport;
 use crate::java_runtime::{RuntimeEntry, RuntimeInfo};
 use crate::loader::ServerFlavor;
+use crate::migration::{Report, Software};
+use crate::minecraft::VersionEntry;
 use crate::minecraft::{JavaInstall, Properties};
 use crate::model::ServerConfig;
 use crate::node::identity::NodeIdentity;
@@ -83,6 +86,26 @@ pub struct ProvisionResult {
     pub jar: String,
     pub port: u16,
     pub memory_mb: u32,
+    /// Loader launch arguments relative to the server folder. Empty for a
+    /// normal `-jar` launch.
+    #[serde(default)]
+    pub launch_args: String,
+}
+
+/// One software or Minecraft-version switch handled by the node. The node
+/// writes the backup and changes only the server folder; the panel stores the
+/// returned report and install records in its own data folder.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MigrateRequest {
+    pub dir: PathBuf,
+    pub jar_name: String,
+    pub source_version: String,
+    pub target_version: VersionEntry,
+    pub software: Software,
+    pub java: Option<String>,
+    pub modrinth_base: String,
+    #[serde(default)]
+    pub records: Vec<crate::content_install::InstallRecord>,
 }
 
 /// One Modrinth install handled by the node: the node resolves the project
@@ -257,6 +280,10 @@ pub enum NodeRequest {
     },
     FileUpload(FileUploadRequest),
     Provision(ProvisionRequest),
+    MigrateServer(MigrateRequest),
+    CrashExplanation {
+        server_dir: PathBuf,
+    },
     DeleteServerFolder {
         server_dir: PathBuf,
     },
@@ -362,6 +389,8 @@ pub enum NodeReply {
     FileChunk(FileChunk),
     FileWritten(u64),
     Provisioned(ProvisionResult),
+    Migrated(Box<Report>),
+    Crash(Option<CrashExplanation>),
     ModrinthInstalled(ModrinthInstallResult),
     Stats(NodeStats),
     Backups(Vec<BackupInfo>),
