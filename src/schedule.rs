@@ -575,8 +575,8 @@ impl Scheduler {
                     task.last_run = None;
                 }
             }
-            let armed = task.enabled
-                && (task.kind != TaskKind::Command || !task.command.trim().is_empty());
+            let armed =
+                task.enabled && (task.kind != TaskKind::Command || !task.command.trim().is_empty());
             if !armed {
                 task.next_run = None;
             }
@@ -965,9 +965,7 @@ pub fn tick_restart(policy: &mut RestartPolicy, now: i64, running: bool) -> Vec<
 /// now; daily schedules keep the configured local wall time.
 pub fn next_task_time(schedule: &TaskSchedule, now: i64) -> i64 {
     match schedule {
-        TaskSchedule::EveryMinutes { minutes } => {
-            now + i64::from((*minutes).max(1)) * 60
-        }
+        TaskSchedule::EveryMinutes { minutes } => now + i64::from((*minutes).max(1)) * 60,
         TaskSchedule::Daily { hour, minute } => next_daily(now, *hour, *minute),
     }
 }
@@ -983,8 +981,8 @@ pub fn tick_tasks(
 ) -> Vec<(u64, TaskKind, String)> {
     let mut due = Vec::new();
     for task in tasks.iter_mut() {
-        let armed = task.enabled
-            && (task.kind != TaskKind::Command || !task.command.trim().is_empty());
+        let armed =
+            task.enabled && (task.kind != TaskKind::Command || !task.command.trim().is_empty());
         if !armed {
             task.next_run = None;
             continue;
@@ -1831,9 +1829,16 @@ mod tests {
             task_fixture(
                 TaskKind::Restart,
                 "",
-                TaskSchedule::Daily { hour: 4, minute: 30 },
+                TaskSchedule::Daily {
+                    hour: 4,
+                    minute: 30,
+                },
             ),
-            task_fixture(TaskKind::Backup, "", TaskSchedule::EveryMinutes { minutes: 60 }),
+            task_fixture(
+                TaskKind::Backup,
+                "",
+                TaskSchedule::EveryMinutes { minutes: 60 },
+            ),
         ];
         tasks[1].id = 8;
         tasks[2].id = 9;
@@ -1848,18 +1853,15 @@ mod tests {
         assert_eq!(tasks[2].next_run, Some(now + 60 * 60));
 
         let due = tick_tasks(&mut tasks, now + 15 * 60, true);
-        assert_eq!(
-            due,
-            vec![(7, TaskKind::Command, "say hello".to_string())]
-        );
+        assert_eq!(due, vec![(7, TaskKind::Command, "say hello".to_string())]);
         assert_eq!(tasks[0].next_run, Some(now + 30 * 60));
         assert!(tick_tasks(&mut tasks, now + 15 * 60, true).is_empty());
 
         let daily_due = tick_tasks(&mut tasks, daily, true);
         assert!(
-            daily_due
-                .iter()
-                .any(|(id, kind, command)| *id == 8 && *kind == TaskKind::Restart && command.is_empty()),
+            daily_due.iter().any(|(id, kind, command)| *id == 8
+                && *kind == TaskKind::Restart
+                && command.is_empty()),
             "the daily restart fires at its local time: {daily_due:?}"
         );
         assert!(tasks[1].next_run.unwrap() > daily);
@@ -1945,8 +1947,15 @@ mod tests {
         scheduler.replace("s", edited);
         let updated = scheduler.get("s");
         assert_eq!(updated.tasks[0].next_run, None, "changed timing disarms");
-        assert_eq!(updated.tasks[0].last_run.as_ref().unwrap().outcome, RunOutcome::Success);
-        assert_eq!(updated.task_runs.len(), 1, "history belongs to the scheduler");
+        assert_eq!(
+            updated.tasks[0].last_run.as_ref().unwrap().outcome,
+            RunOutcome::Success
+        );
+        assert_eq!(
+            updated.task_runs.len(),
+            1,
+            "history belongs to the scheduler"
+        );
 
         let mut disabled = armed;
         disabled.tasks[0].enabled = false;

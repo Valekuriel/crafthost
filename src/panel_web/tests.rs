@@ -7757,7 +7757,10 @@ fn web_tasks_crud_permissions_and_manual_runs_are_audited() {
     let created = created.json_value().unwrap();
     let tasks = created["tasks"].as_array().unwrap();
     assert_eq!(tasks.len(), 4);
-    let ids: Vec<u64> = tasks.iter().map(|task| task["id"].as_u64().unwrap()).collect();
+    let ids: Vec<u64> = tasks
+        .iter()
+        .map(|task| task["id"].as_u64().unwrap())
+        .collect();
     assert!(ids.iter().all(|id| *id > 0));
     let mut unique = ids.clone();
     unique.sort_unstable();
@@ -7779,7 +7782,10 @@ fn web_tasks_crud_permissions_and_manual_runs_are_audited() {
         1_005,
     );
     assert_eq!(stopped.status, 409, "{}", stopped.body_text());
-    assert!(fx.node.commands().is_empty(), "a stopped server gets no command");
+    assert!(
+        fx.node.commands().is_empty(),
+        "a stopped server gets no command"
+    );
     assert!(!audit_actions(&fx.web).contains(&crate::audit::action::TASK_RUN.to_string()));
 
     set_node_status(&fx, Status::Running);
@@ -7798,7 +7804,10 @@ fn web_tasks_crud_permissions_and_manual_runs_are_audited() {
     assert_eq!(ran["run"]["manual"], true);
     assert_eq!(ran["run"]["task_id"], command_id);
     assert_eq!(ran["run"]["label"], "Command: say task-hello");
-    assert!(ran["run"]["detail"].as_str().unwrap().contains("Command sent: say task-hello"));
+    assert!(ran["run"]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Command sent: say task-hello"));
     assert_eq!(fx.node.commands(), vec!["say task-hello".to_string()]);
 
     let backup_run = fx.web.handle_at(
@@ -7828,9 +7837,15 @@ fn web_tasks_crud_permissions_and_manual_runs_are_audited() {
     let restart_run = restart_run.json_value().unwrap();
     assert_eq!(restart_run["run"]["outcome"], "success");
     assert_eq!(restart_run["run"]["label"], "Restart server");
-    assert!(restart_run["run"]["detail"].as_str().unwrap().contains("Restart requested"));
+    assert!(restart_run["run"]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Restart requested"));
     assert_eq!(fx.node.status_value(), Status::Running);
-    assert!(fx.node.start_count() > starts_before, "restart starts the server again");
+    assert!(
+        fx.node.start_count() > starts_before,
+        "restart starts the server again"
+    );
 
     let data = fx.web.store().load().unwrap();
     let task_entries: Vec<_> = data
@@ -7841,13 +7856,15 @@ fn web_tasks_crud_permissions_and_manual_runs_are_audited() {
     assert_eq!(task_entries.len(), 3, "one audit entry per manual run");
     assert!(task_entries.iter().all(|entry| entry.actor == "owner"));
     assert!(task_entries.iter().all(|entry| entry.actor_id == "u-owner"));
-    assert!(task_entries.iter().all(|entry| entry.detail.contains("(manual)")));
+    assert!(task_entries
+        .iter()
+        .all(|entry| entry.detail.contains("(manual)")));
     assert!(task_entries
         .iter()
         .any(|entry| entry.detail.contains("Restart server (manual): Succeeded")));
-    assert!(task_entries
-        .iter()
-        .any(|entry| entry.detail.contains("Command: say task-hello (manual): Succeeded")));
+    assert!(task_entries.iter().any(|entry| entry
+        .detail
+        .contains("Command: say task-hello (manual): Succeeded")));
 
     let after = fx
         .web
@@ -7875,9 +7892,10 @@ fn web_tasks_crud_permissions_and_manual_runs_are_audited() {
     assert_eq!(saved["tasks"][0]["command"], "say task-changed");
     assert_eq!(saved["recent_runs"].as_array().unwrap().len(), 3);
 
-    let cleared = fx
-        .web
-        .handle_at(&post("/api/servers/s1/tasks", &owner, json!({ "tasks": [] })), 1_011);
+    let cleared = fx.web.handle_at(
+        &post("/api/servers/s1/tasks", &owner, json!({ "tasks": [] })),
+        1_011,
+    );
     assert_eq!(cleared.status, 200, "{}", cleared.body_text());
     let cleared = cleared.json_value().unwrap();
     assert_eq!(cleared["tasks"], json!([]));
@@ -7916,7 +7934,11 @@ fn web_task_worker_runs_due_command_restart_and_backup_with_audit_and_results() 
     assert_eq!(armed["tasks"][0]["next_run"], json!(now + 300));
     assert_eq!(armed["tasks"][1]["next_run"], json!(now + 1_200));
     assert_eq!(armed["tasks"][2]["next_run"], json!(now + 1_800));
-    assert_eq!(armed["tasks"][3]["next_run"], Value::Null, "disabled stays unarmed");
+    assert_eq!(
+        armed["tasks"][3]["next_run"],
+        Value::Null,
+        "disabled stays unarmed"
+    );
     assert_eq!(armed["recent_runs"], json!([]));
 
     assert_eq!(fx.web.service().run_due_tasks(now + 300).unwrap(), 1);
@@ -7924,7 +7946,10 @@ fn web_task_worker_runs_due_command_restart_and_backup_with_audit_and_results() 
     assert_eq!(fx.web.service().run_due_tasks(now + 900).unwrap(), 1);
     let starts_before_restart = fx.node.start_count();
     assert_eq!(fx.web.service().run_due_tasks(now + 1_200).unwrap(), 2);
-    assert!(fx.node.start_count() > starts_before_restart, "due restart relaunches");
+    assert!(
+        fx.node.start_count() > starts_before_restart,
+        "due restart relaunches"
+    );
     assert_eq!(fx.node.status_value(), Status::Running);
     assert_eq!(fx.web.service().run_due_tasks(now + 1_500).unwrap(), 1);
     assert_eq!(fx.web.service().run_due_tasks(now + 1_800).unwrap(), 2);
@@ -7954,12 +7979,17 @@ fn web_task_worker_runs_due_command_restart_and_backup_with_audit_and_results() 
     assert_eq!(runs.len(), 8, "short result list keeps recent runs");
     assert!(runs.iter().all(|run| run["manual"] == false));
     assert!(runs.iter().all(|run| run["outcome"] == "success"));
-    assert!(runs.iter().any(|run| run["label"] == "Command: say worker-hello"));
+    assert!(runs
+        .iter()
+        .any(|run| run["label"] == "Command: say worker-hello"));
     assert!(runs.iter().any(|run| run["label"] == "Restart server"));
     assert!(runs.iter().any(|run| run["label"] == "Backup"));
     let last = runs.last().unwrap();
     assert_eq!(last["label"], "Backup");
-    assert!(last["detail"].as_str().unwrap().contains("Automatic backup saved"));
+    assert!(last["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Automatic backup saved"));
 
     let data = fx.web.store().load().unwrap();
     let task_entries: Vec<_> = data
@@ -7983,9 +8013,9 @@ fn web_task_worker_runs_due_command_restart_and_backup_with_audit_and_results() 
     assert!(task_entries
         .iter()
         .any(|entry| entry.detail.starts_with("Backup: Succeeded")));
-    assert!(task_entries
-        .iter()
-        .any(|entry| entry.detail.starts_with("Command: say worker-hello: Succeeded")));
+    assert!(task_entries.iter().any(|entry| entry
+        .detail
+        .starts_with("Command: say worker-hello: Succeeded")));
 
     let backups = fx
         .web

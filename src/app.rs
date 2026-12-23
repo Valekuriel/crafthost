@@ -8215,9 +8215,7 @@ impl App {
                 } else {
                     (
                         schedule::RunOutcome::Failed,
-                        format!(
-                            "Not sent: {command} (the server did not accept console input)"
-                        ),
+                        format!("Not sent: {command} (the server did not accept console input)"),
                     )
                 };
                 self.record_task_run(id, task_id, outcome, detail, manual);
@@ -8297,7 +8295,15 @@ impl App {
                 "Backup started; the result appears in the run list.".to_string()
             }
         };
-        self.perform_task(id, task_id, task.kind, task.command.trim(), keep, keep_days, true);
+        self.perform_task(
+            id,
+            task_id,
+            task.kind,
+            task.command.trim(),
+            keep,
+            keep_days,
+            true,
+        );
         Ok(message)
     }
 
@@ -8317,9 +8323,14 @@ impl App {
             .find(|task| task.id == task_id)
             .map(|task| schedule::task_label(task.kind, &task.command))
             .unwrap_or_else(|| "Task".to_string());
-        self.cfg
-            .schedules
-            .record_task(id, task_id, self.schedule_now, outcome, detail.clone(), manual);
+        self.cfg.schedules.record_task(
+            id,
+            task_id,
+            self.schedule_now,
+            outcome,
+            detail.clone(),
+            manual,
+        );
         self.cfg.save();
         let target = self
             .cfg
@@ -8334,7 +8345,13 @@ impl App {
         if manual {
             self.log_audit(audit::action::TASK_RUN, target, detail);
         } else {
-            self.log_audit_as("Scheduler", "system", audit::action::TASK_RUN, target, detail);
+            self.log_audit_as(
+                "Scheduler",
+                "system",
+                audit::action::TASK_RUN,
+                target,
+                detail,
+            );
         }
     }
 

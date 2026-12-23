@@ -7732,7 +7732,16 @@ impl PanelService {
         }
         let now = schedule::unix_now();
         let (outcome, detail) = self.execute_task(&server, node.as_ref(), &task);
-        self.record_task_result(&server, &task, now, outcome, detail, true, &user.username, &user.id)
+        self.record_task_result(
+            &server,
+            &task,
+            now,
+            outcome,
+            detail,
+            true,
+            &user.username,
+            &user.id,
+        )
     }
 
     /// Runs a task action on the node and returns the observed outcome.
@@ -7768,9 +7777,7 @@ impl PanelService {
                 } else {
                     (
                         schedule::RunOutcome::Failed,
-                        format!(
-                            "Not sent: {command} (the server did not accept console input)"
-                        ),
+                        format!("Not sent: {command} (the server did not accept console input)"),
                     )
                 }
             }
@@ -7886,13 +7893,7 @@ impl PanelService {
                     detail.clone(),
                     manual,
                 );
-                if let Some(last) = data
-                    .config
-                    .schedules(&server.id)
-                    .task_runs
-                    .last()
-                    .cloned()
-                {
+                if let Some(last) = data.config.schedules(&server.id).task_runs.last().cloned() {
                     recorded = last;
                 }
                 data.audit.push(entry.clone());

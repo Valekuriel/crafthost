@@ -1410,7 +1410,9 @@ impl PanelWeb {
             }
             ("POST", Some("tasks"), Some("run")) => {
                 let body: TaskRunBody = parse_json_body(request)?;
-                let run = self.service.run_task_now(&user.id, &server_id, body.task_id)?;
+                let run = self
+                    .service
+                    .run_task_now(&user.id, &server_id, body.task_id)?;
                 HttpResponse::json(200, &json!({ "ok": true, "run": run }))
             }
             ("GET", Some("join"), None) => {
@@ -1628,7 +1630,7 @@ impl PanelWeb {
             | ("GET", Some("sharing"), Some("remove"))
             | ("GET", Some("owner"), None)
             | ("GET", Some("name"), None)
-            |             ("GET", Some("mods"), Some("toggle"))
+            | ("GET", Some("mods"), Some("toggle"))
             | ("GET", Some("mods"), Some("delete"))
             | ("GET", Some("tasks"), Some("run"))
             | ("GET", Some("modrinth"), Some("install")) => method_not_allowed("POST"),
