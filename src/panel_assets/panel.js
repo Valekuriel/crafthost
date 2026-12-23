@@ -1971,7 +1971,7 @@
       state.switchPreview = null;
       fillSwitchSelects(options, keepSelection);
       renderSwitchWarnings();
-      if (keepSelection) scheduleSwitchPreview();
+      scheduleSwitchPreview();
     } catch (error) {
       if (error.status === 401) return;
       state.switchOptions = null;
@@ -2030,11 +2030,14 @@
     for (const row of report.content || []) {
       const tr = el('tr');
       const fileCell = el('td');
+      fileCell.dataset.label = 'File';
       fileCell.append(el('strong', '', row.file));
-      if (row.project && row.project !== row.file) fileCell.append(el('span', 'muted small', ` · ${row.project}`));
+      if (row.project && row.project !== row.file) fileCell.append(el('div', 'muted small', row.project));
       const actionCell = el('td');
+      actionCell.dataset.label = 'Result';
       actionCell.append(el('span', `switch-action-${row.action}`, String(row.action || '').toUpperCase()));
       const reasonCell = el('td');
+      reasonCell.dataset.label = 'Reason';
       reasonCell.append(el('span', '', row.reason || ''));
       if (row.new_file) reasonCell.append(el('div', 'muted small', `New file: ${row.new_file}`));
       tr.append(fileCell, actionCell, reasonCell);

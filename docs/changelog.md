@@ -70,6 +70,15 @@ Publisher: Valekuriel.
 - `crafthost start` no longer stops with a Windows Firewall decision error
   after it prepares Java. The desktop firewall question stays enabled for a
   desktop start, while a non-interactive start keeps its earlier answer.
+- The web panel now keeps its header in place on desktop with separate
+  scrolling for the server list and the main view, hides the stray horizontal
+  scrollbar in the server list, shows full node names instead of cutting off
+  "This computer", and displays clean paths without doubled separators. On a
+  phone-width screen the server tabs use an even three-column grid, and the
+  switch report lists each file as a readable card with File, Result and Reason
+  labels instead of squeezing the reason beside the new file name. The switch
+  dialog now checks the downgrade warning for the default target as soon as it
+  opens.
 - The web panel can now switch a stopped server to Vanilla, Paper, Fabric,
   Quilt, Forge, NeoForge or another Minecraft version from the Switch tab. It
   asks for the same loader-replacement and downgrade confirmations as the

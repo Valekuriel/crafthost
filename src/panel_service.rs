@@ -709,10 +709,7 @@ fn access_label(access: ServerAccess) -> &'static str {
 }
 
 fn path_display(path: &Path) -> String {
-    path.components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
+    path.to_string_lossy().replace('\\', "/")
 }
 
 /// Validates a path from the web API before it reaches the node. The node's
