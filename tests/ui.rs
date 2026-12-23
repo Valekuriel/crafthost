@@ -36,7 +36,6 @@ use crafthost::status::{ServerStatus, StatusErrorKind};
 use crafthost::test_join::CheckResult;
 use crafthost::theme;
 use crafthost::tunnel;
-#[cfg(windows)]
 use crafthost::update;
 use crafthost::users::{self, Role, ShareLevel, UserStore};
 use crafthost::wizard::{Step, WorldChoice};
