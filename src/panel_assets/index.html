@@ -554,6 +554,11 @@
             <p id="mods-note" class="muted small" hidden></p>
             <p id="mods-action-note" class="muted small" role="status" hidden></p>
             <p id="mods-error" class="error" role="alert" hidden></p>
+            <div id="mods-warnings" class="notice modrinth-notice content-warnings" role="status" hidden>
+              <strong>Start warnings</strong>
+              <p class="muted small">These warnings were collected when the server last started.</p>
+              <ul id="mods-warnings-list" class="warnings-list"></ul>
+            </div>
             <table class="dense">
               <thead><tr><th>Name</th><th>Version</th><th>Source</th><th>Update</th><th>Status</th><th>Size</th><th>Modified</th><th></th></tr></thead>
               <tbody id="mods-rows"></tbody>
@@ -583,7 +588,7 @@
               <p id="modrinth-status" class="muted small" hidden></p>
               <p id="modrinth-error" class="error" role="alert" hidden></p>
               <table class="dense modrinth-table">
-                <thead><tr><th>Project</th><th>Author</th><th>Downloads</th><th>Latest</th><th></th></tr></thead>
+                <thead><tr><th>Project</th><th>Author</th><th>Downloads</th><th>Updated</th><th>Matched file</th><th>Latest</th><th></th></tr></thead>
                 <tbody id="modrinth-rows"></tbody>
               </table>
               <div id="modrinth-more" class="modrinth-more" hidden>
@@ -599,7 +604,7 @@
                   <p id="modrinth-versions-notice-body" class="muted small"></p>
                 </div>
                 <table class="dense">
-                  <thead><tr><th>Version</th><th>Minecraft</th><th>Compatibility</th><th>File</th><th></th></tr></thead>
+                  <thead><tr><th>Version</th><th>Minecraft</th><th>Compatibility</th><th>File</th><th>Required dependencies</th><th></th></tr></thead>
                   <tbody id="modrinth-version-rows"></tbody>
                 </table>
                 <p id="modrinth-versions-empty" class="muted small" hidden>No compatible version was found for this server.</p>

@@ -226,6 +226,9 @@ pub struct ProjectHit {
     pub icon_url: String,
     #[serde(default)]
     pub latest_version: String,
+    /// ISO timestamp of the last Modrinth update, shown as recency.
+    #[serde(default)]
+    pub date_updated: String,
     #[serde(default)]
     pub versions: Vec<String>,
     #[serde(default)]
@@ -549,6 +552,183 @@ pub fn parse_tags(game_versions: &str, loaders: &str, categories: &str) -> Resul
 
 pub fn parse_versions(text: &str) -> Result<Vec<ProjectVersion>> {
     serde_json::from_str(text).context("unexpected Modrinth version response")
+}
+
+/// True when the version's loaders fit the given server software and content
+/// category. Plugins accept any Bukkit platform; mods must match the loader.
+pub fn loaders_match_software(kind: ContentKind, software: &str, loaders: &[String]) -> bool {
+    match kind.default_loader(software) {
+        Some(requested) => loader_matches(&requested, loaders),
+        None => true,
+    }
+}
+
+/// Explains why a version cannot be installed on this server, or returns None
+/// when loader, Minecraft version, server environment and file type all fit.
+/// The result is shown verbatim before an install, and no file is placed while
+/// it is Some.
+pub fn compatibility_error(
+    kind: ContentKind,
+    software: &str,
+    server_version: &str,
+    version: &ProjectVersion,
+) -> Option<String> {
+    let server_version = server_version.trim();
+    if server_version.is_empty() {
+        return Some("This server has no Minecraft version set.".to_string());
+    }
+    if !version_server_capable(version) {
+        return Some("This build is client-side and cannot run on a server.".to_string());
+    }
+    if !version
+        .game_versions
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(server_version))
+    {
+        let available = if version.game_versions.is_empty() {
+            "no Minecraft version".to_string()
+        } else {
+            version.game_versions.join(", ")
+        };
+        return Some(format!(
+            "Not compatible with Minecraft {server_version}: this build is for Minecraft {available}."
+        ));
+    }
+    if let Some(requested) = kind.default_loader(software) {
+        if !loader_matches(&requested, &version.loaders) {
+            let available = if version.loaders.is_empty() {
+                "no loader".to_string()
+            } else {
+                version.loaders.join(", ")
+            };
+            return Some(format!(
+                "Not compatible with {software} ({requested}): this build is for {available}."
+            ));
+        }
+    }
+    if usable_file(kind, &version.files).is_none() {
+        return Some(format!(
+            "Not compatible: this version has no usable {} file.",
+            kind.label().to_ascii_lowercase()
+        ));
+    }
+    None
+}
+
+/// One required dependency resolved for the current server. `choice` is set
+/// only when an exact compatible build exists; otherwise `error` explains why
+/// the dependency cannot be installed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedDependency {
+    pub project_id: String,
+    pub version_id: Option<String>,
+    pub slug: String,
+    pub title: String,
+    pub choice: Option<VersionChoice>,
+    pub error: Option<String>,
+}
+
+/// Resolves the required dependencies declared by one project version. Those
+/// with an exact server-compatible build carry it in `choice`; the rest carry
+/// a clear reason in `error`. Optional, incompatible and embedded entries are
+/// ignored, matching Modrinth's dependency types.
+pub fn resolve_required(
+    base: &str,
+    kind: ContentKind,
+    version: &ProjectVersion,
+    software: &str,
+    server_version: &str,
+) -> Vec<ResolvedDependency> {
+    let loader = kind.default_loader(software).unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    let mut resolved = Vec::new();
+    for dependency in &version.dependencies {
+        if dependency.dependency_type.trim() != "required" {
+            continue;
+        }
+        let Some(project_id) = dependency
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        if !seen.insert(project_id.to_string()) {
+            continue;
+        }
+        let mut item = ResolvedDependency {
+            project_id: project_id.to_string(),
+            version_id: dependency.version_id.clone(),
+            slug: project_id.to_string(),
+            title: project_id.to_string(),
+            choice: None,
+            error: None,
+        };
+        match project_info(base, project_id) {
+            Ok(project) => {
+                if !project.slug.trim().is_empty() {
+                    item.slug = project.slug.clone();
+                }
+                if !project.title.trim().is_empty() {
+                    item.title = project.title.clone();
+                }
+                if project.is_client_only() {
+                    item.error = Some(format!(
+                        "{} is client-side and has no server build.",
+                        item.title
+                    ));
+                } else {
+                    match project_versions(base, &item.slug) {
+                        Ok(versions) => {
+                            let nearest = nearest_versions_for(
+                                kind,
+                                &versions,
+                                &loader,
+                                server_version.trim(),
+                            );
+                            let choice = nearest.chosen.filter(|choice| choice.exact);
+                            match choice {
+                                Some(choice) => {
+                                    if let Some(reason) = compatibility_error(
+                                        kind,
+                                        software,
+                                        server_version,
+                                        &choice.version,
+                                    ) {
+                                        item.error = Some(format!("{}: {reason}", item.title));
+                                    } else {
+                                        item.choice = Some(choice);
+                                    }
+                                }
+                                None => {
+                                    item.error = Some(format!(
+                                        "No compatible build of {} for Minecraft {} ({}).",
+                                        item.title,
+                                        server_version.trim(),
+                                        kind.default_loader(software).unwrap_or_default()
+                                    ));
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            item.error = Some(format!(
+                                "Could not read versions for {}: {error:#}",
+                                item.title
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                item.error = Some(format!(
+                    "Could not read required dependency {project_id}: {error:#}"
+                ));
+            }
+        }
+        resolved.push(item);
+    }
+    resolved
 }
 
 /// Chooses an exact build when one exists. Otherwise it returns the nearest

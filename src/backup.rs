@@ -13,6 +13,7 @@ use zip::write::SimpleFileOptions;
 pub const AUTO_BACKUP_PREFIX: &str = "auto-backup-";
 const MANUAL_BACKUP_PREFIX: &str = "backup-";
 const BEFORE_RESTORE_PREFIX: &str = "before-restore-";
+pub const BEFORE_INSTALL_PREFIX: &str = "before-install-";
 pub const WORLD_DOWNLOAD_PREFIX: &str = "world-download-";
 const MANIFEST_SUFFIX: &str = ".zip.json";
 const SHA_BUFFER: usize = 64 * 1024;
@@ -25,6 +26,8 @@ pub enum Reason {
     Manual,
     Scheduled,
     BeforeRestore,
+    /// Content folders and the world saved before a mod or plugin install.
+    BeforeInstall,
     /// A temporary world snapshot prepared for a direct download. It is hidden
     /// from the normal backup list and removed after the transfer.
     Download,
@@ -36,6 +39,7 @@ impl Reason {
             Reason::Manual => "Manual",
             Reason::Scheduled => "Scheduled",
             Reason::BeforeRestore => "Before restore",
+            Reason::BeforeInstall => "Before install",
             Reason::Download => "World download",
         }
     }
@@ -45,6 +49,7 @@ impl Reason {
             Reason::Manual => MANUAL_BACKUP_PREFIX,
             Reason::Scheduled => AUTO_BACKUP_PREFIX,
             Reason::BeforeRestore => BEFORE_RESTORE_PREFIX,
+            Reason::BeforeInstall => BEFORE_INSTALL_PREFIX,
             Reason::Download => WORLD_DOWNLOAD_PREFIX,
         }
     }
@@ -54,6 +59,8 @@ impl Reason {
             Reason::Scheduled
         } else if name.starts_with(BEFORE_RESTORE_PREFIX) {
             Reason::BeforeRestore
+        } else if name.starts_with(BEFORE_INSTALL_PREFIX) {
+            Reason::BeforeInstall
         } else if name.starts_with(WORLD_DOWNLOAD_PREFIX) {
             Reason::Download
         } else {
@@ -302,16 +309,27 @@ pub fn create(
     } else {
         level_name.trim()
     };
-    if !server_dir.join(level).is_dir() {
+    let before_install = reason == Reason::BeforeInstall;
+    if !server_dir.join(level).is_dir() && !before_install {
         return Err(anyhow::anyhow!(
             "the world folder \"{level}\" does not exist yet - start the server once first"
         ));
     }
     let path = unique_archive_path(&dir, reason.prefix());
-    let mut roots: Vec<String> = vec![level.to_string()];
-    for sibling in [format!("{level}_nether"), format!("{level}_the_end")] {
-        if server_dir.join(&sibling).is_dir() {
-            roots.push(sibling);
+    let mut roots: Vec<String> = Vec::new();
+    if server_dir.join(level).is_dir() {
+        roots.push(level.to_string());
+        for sibling in [format!("{level}_nether"), format!("{level}_the_end")] {
+            if server_dir.join(&sibling).is_dir() {
+                roots.push(sibling);
+            }
+        }
+    }
+    if before_install {
+        for content in ["mods", "plugins", "config", "resourcepacks"] {
+            if server_dir.join(content).is_dir() && !roots.iter().any(|root| root == content) {
+                roots.push(content.to_string());
+            }
         }
     }
 

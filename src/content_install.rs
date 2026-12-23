@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::minecraft::Properties;
 
 /// A kind of content the browser can install into a server.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstallContentKind {
     Mods,
@@ -91,6 +91,20 @@ pub const MAX_INSTALL_BYTES: u64 = 250 * 1024 * 1024;
 
 /// One installed project, saved next to the app data so a restart can show
 /// what is really installed instead of guessing from a file name.
+/// One required Modrinth dependency stored with an install record so server
+/// start can report a missing dependency or a wrong dependency version.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequiredDependency {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub version_id: Option<String>,
+    #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
+    pub title: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallRecord {
     pub project_id: String,
@@ -103,6 +117,10 @@ pub struct InstallRecord {
     pub kind: InstallContentKind,
     pub file_name: String,
     pub installed_at_unix: u64,
+    /// Required dependencies declared by the installed version. Older records
+    /// do not have this field and load as an empty list.
+    #[serde(default)]
+    pub required_dependencies: Vec<RequiredDependency>,
 }
 
 /// Validates and returns one safe file name. Invalid characters are replaced,
@@ -916,6 +934,7 @@ mod tests {
             kind: InstallContentKind::Plugins,
             file_name: "Example.jar".to_string(),
             installed_at_unix: 123,
+            required_dependencies: Vec::new(),
         };
         record_install(&path, record.clone()).unwrap();
         assert_eq!(load_records(&path), vec![record.clone()]);

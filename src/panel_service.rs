@@ -830,6 +830,8 @@ pub struct PanelService {
     data_dir: Option<PathBuf>,
     /// One in-flight server action per server id, shared by request threads.
     busy_servers: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Content warnings collected at the last server start, keyed by server id.
+    content_warnings: Arc<Mutex<std::collections::HashMap<String, ContentWarningsView>>>,
 }
 
 /// Removes the server id from the in-flight set even when the action fails.
@@ -857,7 +859,70 @@ impl PanelService {
             switch_versions: None,
             data_dir: None,
             busy_servers: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            content_warnings: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
+    }
+
+    /// Collects missing dependencies and wrong loader or version warnings for
+    /// enabled mods and plugins, then stores the result for the panel.
+    fn refresh_content_warnings(&self, server: &ServerConfig, node: &dyn Node) {
+        let records = self.install_records(&server.id);
+        let mut enabled_files: Vec<(InstallContentKind, String)> = Vec::new();
+        for (folder, kind) in [
+            ("mods", InstallContentKind::Mods),
+            ("plugins", InstallContentKind::Plugins),
+        ] {
+            let entries = node
+                .list_files(&server.dir, Path::new(folder))
+                .unwrap_or_default();
+            for entry in entries {
+                if entry.kind != EntryKind::File {
+                    continue;
+                }
+                let lower = entry.name.to_ascii_lowercase();
+                if lower.ends_with(".disabled") {
+                    continue;
+                }
+                if lower.ends_with(".jar") || lower.ends_with(".zip") {
+                    enabled_files.push((kind, entry.name));
+                }
+            }
+        }
+        let warnings = crate::content_check::startup_warnings(
+            &server.software,
+            &server.version,
+            &records,
+            &enabled_files,
+        );
+        let view = ContentWarningsView {
+            server_id: server.id.clone(),
+            checked_at: Some(content_install::now_unix()),
+            warnings,
+        };
+        if let Ok(mut map) = self.content_warnings.lock() {
+            map.insert(server.id.clone(), view);
+        }
+    }
+
+    /// Returns the warnings collected at the last server start. Before the
+    /// first start the list is empty and `checked_at` is null.
+    pub fn content_warnings(
+        &self,
+        user_id: &str,
+        server_id: &str,
+    ) -> Result<ContentWarningsView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, _user, _access) = self.server_view(&data, user_id, server_id)?;
+        let cached = self
+            .content_warnings
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&server.id).cloned());
+        Ok(cached.unwrap_or(ContentWarningsView {
+            server_id: server.id,
+            checked_at: None,
+            warnings: Vec::new(),
+        }))
     }
 
     /// Uses the shared data folder for installed-content records and other
@@ -956,6 +1021,7 @@ impl PanelService {
             port: properties.port(),
         };
         node.start(request).map_err(PanelError::Unavailable)?;
+        self.refresh_content_warnings(server, node);
         self.record_audit(
             user,
             audit::action::SERVER_START,
@@ -5055,7 +5121,25 @@ pub struct ModrinthHitView {
     pub downloads: u64,
     pub icon_url: String,
     pub latest_version: String,
+    /// ISO timestamp of the last Modrinth update (recency).
+    pub updated: String,
+    /// File that matches this server's loader and Minecraft version.
+    pub matched_file: String,
     pub categories: Vec<String>,
+}
+
+/// One required dependency of an installable version.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ModrinthDependencyView {
+    pub project_id: String,
+    pub slug: String,
+    pub title: String,
+    pub version_id: String,
+    pub version_number: String,
+    pub game_version: String,
+    pub filename: String,
+    pub size: u64,
+    pub error: String,
 }
 
 /// One page of Modrinth results for a server and content category.
@@ -5083,6 +5167,12 @@ pub struct ModrinthVersionView {
     pub size: u64,
     pub relation: String,
     pub exact: bool,
+    /// True only when loader, Minecraft version and file type match.
+    pub installable: bool,
+    /// Clear reason when the version cannot be installed; empty otherwise.
+    pub reason: String,
+    /// Required dependencies resolved for this server.
+    pub dependencies: Vec<ModrinthDependencyView>,
 }
 
 /// Version choices for one project relative to the server version.
@@ -5104,6 +5194,16 @@ pub struct ModrinthInstallView {
     pub folder: String,
     pub file_name: String,
     pub version_number: String,
+    pub dependencies_installed: Vec<String>,
+    pub backup_file: String,
+}
+
+/// Warnings collected when the server last started.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ContentWarningsView {
+    pub server_id: String,
+    pub checked_at: Option<u64>,
+    pub warnings: Vec<crate::content_check::ContentWarning>,
 }
 
 /// Release notes for one version as shown in the panel's What's new dialog.
@@ -6356,6 +6456,39 @@ impl PanelService {
             || url.starts_with("http://[::1]:")
     }
 
+    /// File that matches this server's loader and Minecraft version, or a clear
+    /// fallback label when the project has no exact build.
+    fn modrinth_matched_file(
+        &self,
+        kind: ContentKind,
+        software: &str,
+        server_version: &str,
+        slug: &str,
+    ) -> String {
+        let loader = kind.default_loader(software).unwrap_or_default();
+        let versions = match content_source::project_versions(&self.modrinth_base, slug) {
+            Ok(versions) => versions,
+            Err(_) => return "No compatible file".to_string(),
+        };
+        let nearest =
+            content_source::nearest_versions_for(kind, &versions, &loader, server_version.trim());
+        match nearest.chosen {
+            Some(choice)
+                if choice.exact
+                    && content_source::compatibility_error(
+                        kind,
+                        software,
+                        server_version,
+                        &choice.version,
+                    )
+                    .is_none() =>
+            {
+                choice.file.filename
+            }
+            _ => "No compatible file".to_string(),
+        }
+    }
+
     fn modrinth_error(context: &str, error: anyhow::Error) -> PanelError {
         PanelError::Unavailable(format!("{context}: {error:#}"))
     }
@@ -6391,15 +6524,21 @@ impl PanelService {
         let hits = page
             .hits
             .into_iter()
-            .map(|hit| ModrinthHitView {
-                slug: hit.slug,
-                title: hit.title,
-                description: hit.description,
-                author: hit.author,
-                downloads: hit.downloads,
-                icon_url: hit.icon_url,
-                latest_version: hit.latest_version,
-                categories: hit.categories,
+            .map(|hit| {
+                let matched_file =
+                    self.modrinth_matched_file(kind, &server.software, &server.version, &hit.slug);
+                ModrinthHitView {
+                    slug: hit.slug,
+                    title: hit.title,
+                    description: hit.description,
+                    author: hit.author,
+                    downloads: hit.downloads,
+                    icon_url: hit.icon_url,
+                    latest_version: hit.latest_version,
+                    updated: hit.date_updated,
+                    matched_file,
+                    categories: hit.categories,
+                }
             })
             .collect();
         Ok(ModrinthSearchView {
@@ -6459,14 +6598,64 @@ impl PanelService {
                 {
                     continue;
                 }
+                let reason = content_source::compatibility_error(
+                    kind,
+                    &server.software,
+                    &server.version,
+                    &choice.version,
+                );
+                let installable = reason.is_none();
+                let mut dependencies = Vec::new();
+                if installable && matches!(kind, ContentKind::Mods | ContentKind::Plugins) {
+                    for dep in content_source::resolve_required(
+                        &self.modrinth_base,
+                        kind,
+                        &choice.version,
+                        &server.software,
+                        &server.version,
+                    ) {
+                        let error = dep.error.clone().unwrap_or_default();
+                        let (version_id, version_number, game_version, filename, size) =
+                            match &dep.choice {
+                                Some(dep_choice) => (
+                                    dep_choice.version.id.clone(),
+                                    dep_choice.version.version_number.clone(),
+                                    dep_choice.game_version.clone(),
+                                    dep_choice.file.filename.clone(),
+                                    dep_choice.file.size,
+                                ),
+                                None => (
+                                    dep.version_id.clone().unwrap_or_default(),
+                                    String::new(),
+                                    String::new(),
+                                    String::new(),
+                                    0,
+                                ),
+                            };
+                        dependencies.push(ModrinthDependencyView {
+                            project_id: dep.project_id,
+                            slug: dep.slug,
+                            title: dep.title,
+                            version_id,
+                            version_number,
+                            game_version,
+                            filename,
+                            size,
+                            error,
+                        });
+                    }
+                }
                 choices.push(ModrinthVersionView {
-                    version_id: choice.version.id,
-                    version_number: choice.version.version_number,
-                    game_version: choice.game_version,
-                    filename: choice.file.filename,
+                    version_id: choice.version.id.clone(),
+                    version_number: choice.version.version_number.clone(),
+                    game_version: choice.game_version.clone(),
+                    filename: choice.file.filename.clone(),
                     size: choice.file.size,
                     relation: choice.relation.label().to_string(),
                     exact: choice.exact,
+                    installable,
+                    reason: reason.unwrap_or_default(),
+                    dependencies,
                 });
             }
         }
@@ -6480,9 +6669,10 @@ impl PanelService {
     }
 
     /// Downloads one Modrinth version and installs it into the server folder.
-    /// The server must be stopped, the account needs control access and the
-    /// server must run on the local node because the archive is checked and
-    /// moved into place on this computer.
+    /// Loader and Minecraft version must match exactly. Before anything is
+    /// written an automatic before-install backup is created; required
+    /// dependencies are offered and, with `with_dependencies`, installed too.
+    #[allow(clippy::too_many_arguments)]
     pub fn install_modrinth(
         &self,
         user_id: &str,
@@ -6491,6 +6681,7 @@ impl PanelService {
         slug: &str,
         version_id: &str,
         overwrite: bool,
+        with_dependencies: bool,
     ) -> Result<ModrinthInstallView, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
@@ -6535,10 +6726,20 @@ impl PanelService {
         .find(|choice| choice.version.id == version_id)
         .ok_or_else(|| {
             PanelError::BadRequest(
-                "That version is not compatible with this server's Minecraft version and loader."
+                "That version is not compatible with this server's Minecraft version and loader. No file was installed."
                     .to_string(),
             )
         })?;
+        if let Some(reason) = content_source::compatibility_error(
+            kind,
+            &server.software,
+            &server.version,
+            &choice.version,
+        ) {
+            return Err(PanelError::BadRequest(format!(
+                "That version is not compatible with this server: {reason} No file was installed."
+            )));
+        }
         let version = choice.version.clone();
         let file = choice.file.clone();
         let game_version = choice.game_version.clone();
@@ -6549,6 +6750,45 @@ impl PanelService {
         }
         let file_name = content_install::sanitize_install_name(&file.filename)
             .map_err(PanelError::BadRequest)?;
+        let required = if matches!(kind, ContentKind::Mods | ContentKind::Plugins) {
+            content_source::resolve_required(
+                &self.modrinth_base,
+                kind,
+                &version,
+                &server.software,
+                &server.version,
+            )
+        } else {
+            Vec::new()
+        };
+        if with_dependencies {
+            if let Some(failed) = required
+                .iter()
+                .find(|dependency| dependency.choice.is_none())
+            {
+                let label = if failed.title.trim().is_empty() {
+                    failed.slug.as_str()
+                } else {
+                    failed.title.as_str()
+                };
+                let reason = failed
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "no compatible build is available".to_string());
+                return Err(PanelError::BadRequest(format!(
+                    "Cannot install {slug}: required dependency {label} cannot be installed: {reason} No file was installed."
+                )));
+            }
+        }
+        let required_dependencies: Vec<content_install::RequiredDependency> = required
+            .iter()
+            .map(|dependency| content_install::RequiredDependency {
+                project_id: dependency.project_id.clone(),
+                version_id: dependency.version_id.clone(),
+                slug: dependency.slug.clone(),
+                title: dependency.title.clone(),
+            })
+            .collect();
         let record = |file_name: String| content_install::InstallRecord {
             project_id: project.project_id.clone(),
             slug: project.slug.clone(),
@@ -6564,6 +6804,7 @@ impl PanelService {
             kind: install_kind,
             file_name,
             installed_at_unix: content_install::now_unix(),
+            required_dependencies: required_dependencies.clone(),
         };
         let node = self.node_for(&server)?;
         if node.status(&server.id).is_active() {
@@ -6571,6 +6812,46 @@ impl PanelService {
                 "Stop the server before installing content.".to_string(),
             ));
         }
+        let existing_records = self.install_records(server_id);
+        let dependencies_to_install: Vec<&content_source::ResolvedDependency> = if with_dependencies
+        {
+            required
+                .iter()
+                .filter(|dependency| {
+                    dependency.choice.is_some()
+                        && !existing_records.iter().any(|record| {
+                            record.kind == install_kind
+                                && (record.project_id == dependency.project_id
+                                    || record.slug.eq_ignore_ascii_case(&dependency.slug))
+                        })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let properties = Self::read_properties(node.as_ref(), &server);
+        let backup_file = node
+            .create_backup(BackupCreateRequest {
+                server_dir: server.dir.clone(),
+                context: ArchiveContext {
+                    server_id: server.id.clone(),
+                    server_name: server.name.clone(),
+                    minecraft_version: server.version.clone(),
+                    loader: server.software.clone(),
+                },
+                level: properties.level_name(),
+                world_only: false,
+                reason: Reason::BeforeInstall,
+            })
+            .map_err(|error| {
+                PanelError::Unavailable(format!(
+                    "Could not write the automatic backup before install: {error}. No file was installed."
+                ))
+            })?
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         if !server.is_local_node(&self.nodes.local_node_id()) {
             let result = node
                 .install_modrinth(ModrinthInstallRequest {
@@ -6583,12 +6864,59 @@ impl PanelService {
                 })
                 .map_err(map_remote_install_error)?;
             self.save_install_record(server_id, record(result.file_name.clone()));
+            let mut dependencies_installed = Vec::new();
+            for dependency in &dependencies_to_install {
+                let Some(dep_choice) = dependency.choice.as_ref() else {
+                    continue;
+                };
+                let dep_result = node
+                    .install_modrinth(ModrinthInstallRequest {
+                        server_dir: server.dir.clone(),
+                        kind: install_kind,
+                        slug: dependency.slug.clone(),
+                        version_id: dep_choice.version.id.clone(),
+                        overwrite: false,
+                        api_base: self.modrinth_base.clone(),
+                    })
+                    .map_err(map_remote_install_error)?;
+                self.save_install_record(
+                    server_id,
+                    content_install::InstallRecord {
+                        project_id: dependency.project_id.clone(),
+                        slug: dependency.slug.clone(),
+                        title: dependency.title.clone(),
+                        version_id: dep_choice.version.id.clone(),
+                        version_number: dep_choice.version.version_number.clone(),
+                        game_version: dep_choice.game_version.clone(),
+                        loader: dep_choice.version.loaders.join("/"),
+                        kind: install_kind,
+                        file_name: dep_result.file_name.clone(),
+                        installed_at_unix: content_install::now_unix(),
+                        required_dependencies: Vec::new(),
+                    },
+                );
+                dependencies_installed.push(format!(
+                    "{} {} into {}/{}",
+                    dependency.title,
+                    dep_result.version_number,
+                    dep_result.folder,
+                    dep_result.file_name
+                ));
+            }
+            let dep_note = if dependencies_installed.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " with {} required dependencies",
+                    dependencies_installed.len()
+                )
+            };
             self.record_audit(
                 &user,
                 audit::action::CONTENT_INSTALL,
                 &server.name,
                 &format!(
-                    "Installed {slug} {} into {}/{}",
+                    "Installed {slug} {} into {}/{}{dep_note}",
                     result.version_number, result.folder, result.file_name
                 ),
             )?;
@@ -6597,6 +6925,8 @@ impl PanelService {
                 folder: result.folder,
                 file_name: result.file_name,
                 version_number: result.version_number,
+                dependencies_installed,
+                backup_file,
             });
         }
         let world = if install_kind == InstallContentKind::DataPacks {
@@ -6672,6 +7002,8 @@ impl PanelService {
                 folder: "server folder".to_string(),
                 file_name,
                 version_number: version.version_number,
+                dependencies_installed: Vec::new(),
+                backup_file,
             });
         }
         let installed = content_install::install_file(
@@ -6690,6 +7022,78 @@ impl PanelService {
             .map(|path| path.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
         self.save_install_record(server_id, record(file_name.clone()));
+        let mut dependencies_installed = Vec::new();
+        for dependency in &dependencies_to_install {
+            let Some(dep_choice) = dependency.choice.as_ref() else {
+                continue;
+            };
+            let dep_name = content_install::sanitize_install_name(&dep_choice.file.filename)
+                .map_err(PanelError::BadRequest)?;
+            let dep_temp = std::env::temp_dir().join(format!(
+                "crafthost-panel-dependency-{}-{}.tmp",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            let downloaded = minecraft::download_to_limited_cancellable(
+                &dep_choice.file.url,
+                &dep_temp,
+                Some(content_install::MAX_INSTALL_BYTES),
+                &cancel,
+                &mut |_fraction, _note| {},
+            );
+            if let Err(error) = downloaded {
+                let _ = fs::remove_file(&dep_temp);
+                return Err(PanelError::Unavailable(format!(
+                    "Could not download required dependency {dep_name} from Modrinth: {error:#}"
+                )));
+            }
+            let dep_installed = content_install::install_file(
+                &dep_temp,
+                &server.dir,
+                install_kind,
+                &world,
+                &dep_name,
+                false,
+            );
+            let _ = fs::remove_file(&dep_temp);
+            let dep_target = dep_installed.map_err(PanelError::BadRequest)?;
+            let dep_folder = dep_target
+                .parent()
+                .and_then(|parent| parent.strip_prefix(&server.dir).ok())
+                .map(|path| path.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            self.save_install_record(
+                server_id,
+                content_install::InstallRecord {
+                    project_id: dependency.project_id.clone(),
+                    slug: dependency.slug.clone(),
+                    title: dependency.title.clone(),
+                    version_id: dep_choice.version.id.clone(),
+                    version_number: dep_choice.version.version_number.clone(),
+                    game_version: dep_choice.game_version.clone(),
+                    loader: dep_choice.version.loaders.join("/"),
+                    kind: install_kind,
+                    file_name: dep_name.clone(),
+                    installed_at_unix: content_install::now_unix(),
+                    required_dependencies: Vec::new(),
+                },
+            );
+            dependencies_installed.push(format!(
+                "{} {} into {dep_folder}/{dep_name}",
+                dependency.title, dep_choice.version.version_number
+            ));
+        }
+        let dep_note = if dependencies_installed.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " with {} required dependencies",
+                dependencies_installed.len()
+            )
+        };
         self.store
             .update(&mut |data| {
                 data.audit.push(AuditEntry::new(
@@ -6698,7 +7102,7 @@ impl PanelService {
                     audit::action::CONTENT_INSTALL,
                     server.name.clone(),
                     format!(
-                        "Installed {slug} {} into {folder}/{file_name}",
+                        "Installed {slug} {} into {folder}/{file_name}{dep_note}",
                         version.version_number
                     ),
                 ));
@@ -6710,6 +7114,8 @@ impl PanelService {
             folder,
             file_name,
             version_number: version.version_number,
+            dependencies_installed,
+            backup_file,
         })
     }
 
@@ -6858,14 +7264,29 @@ impl PanelService {
                             server.version.trim(),
                         );
                         match nearest.chosen {
-                            Some(choice) if choice.version.id == record.version_id => {
-                                ("Up to date".to_string(), choice.version.version_number)
+                            Some(choice)
+                                if choice.exact
+                                    && content_source::compatibility_error(
+                                        kind,
+                                        &server.software,
+                                        &server.version,
+                                        &choice.version,
+                                    )
+                                    .is_none() =>
+                            {
+                                if choice.version.id == record.version_id {
+                                    ("Up to date".to_string(), choice.version.version_number)
+                                } else {
+                                    (
+                                        format!(
+                                            "Update available: {}",
+                                            choice.version.version_number
+                                        ),
+                                        choice.version.version_number,
+                                    )
+                                }
                             }
-                            Some(choice) => (
-                                format!("Update available: {}", choice.version.version_number),
-                                choice.version.version_number,
-                            ),
-                            None => ("No compatible version found".to_string(), String::new()),
+                            _ => ("No compatible version found".to_string(), String::new()),
                         }
                     }
                     Err(_) => ("Update check unavailable".to_string(), String::new()),
@@ -7650,6 +8071,7 @@ mod tests {
                 Some("plugins"),
                 "test-plugin",
                 "ver-1",
+                false,
                 false,
             )
             .unwrap();

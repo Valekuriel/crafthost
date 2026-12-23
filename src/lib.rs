@@ -9,6 +9,7 @@ pub mod changelog;
 pub mod cli;
 pub mod client_provision;
 pub mod config_watch;
+pub mod content_check;
 pub mod content_install;
 pub mod content_source;
 pub mod crash;

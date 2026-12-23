@@ -1282,6 +1282,10 @@ impl PanelWeb {
                 let view = self.service.mod_updates(&user.id, &server_id)?;
                 HttpResponse::json(200, &view)
             }
+            ("GET", Some("content-warnings"), None) => {
+                let view = self.service.content_warnings(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
             ("POST", Some("mods"), Some("toggle")) => {
                 let body: ModToggleBody = parse_json_body(request)?;
                 let view = self.service.set_mod_enabled(
@@ -1342,6 +1346,7 @@ impl PanelWeb {
                     &body.slug,
                     &body.version_id,
                     body.overwrite,
+                    body.install_dependencies,
                 )?;
                 HttpResponse::json(200, &json!({ "ok": true, "installed": view }))
             }
@@ -2285,6 +2290,8 @@ struct ModrinthInstallBody {
     version_id: String,
     #[serde(default)]
     overwrite: bool,
+    #[serde(default)]
+    install_dependencies: bool,
 }
 
 #[derive(Deserialize)]

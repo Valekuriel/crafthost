@@ -5,6 +5,17 @@ Publisher: Valekuriel.
 
 ## Unreleased
 
+- Mods and plugins from Modrinth can be browsed and installed directly in the
+  desktop app and the web panel. Search results show name, description,
+  downloads, last update and the matching file for the server's loader and
+  Minecraft version. Before any install the app checks that loader and version
+  match exactly, explains why when they do not, and places no file on a
+  mismatch. Required dependencies are resolved and offered on install; the
+  server stop backup is written automatically as a `before-install` archive
+  before the first download. Installed mods and plugins show their version and
+  an update hint, can be disabled and deleted after a confirmation, and server
+  start collects missing-dependency, wrong-version and wrong-loader warnings
+  and shows them in the web panel.
 - Automatic backups in the web panel now run on the server's schedule while
   the panel is open: the Backups view shows the next and last automatic run
   and the retention plan, and each scheduled backup removes old automatic

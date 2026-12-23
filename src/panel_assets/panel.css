@@ -254,6 +254,13 @@ table.dense tbody tr.clickable:focus-visible { background: var(--selected); outl
 }
 .link-button:hover { color: var(--accent); }
 
+/* Content warnings and required dependency offer */
+.content-warnings { margin: 10px 0; }
+.warnings-list { margin: 6px 0 0; padding-left: 18px; }
+.warning-item { margin: 4px 0; line-height: 1.45; }
+.dep-check-label { display: inline-flex; align-items: flex-start; gap: 6px; cursor: pointer; line-height: 1.4; }
+.dep-check-label input { margin-top: 3px; }
+
 /* Modrinth browser */
 .modrinth-section { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
 .modrinth-search { margin: 8px 0; }

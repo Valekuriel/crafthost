@@ -1092,6 +1092,7 @@ fn apply_move(
             kind: target.software.family().install_kind(),
             file_name: new_name.clone(),
             installed_at_unix: now_unix(),
+            required_dependencies: Vec::new(),
         };
         if let Some(path) = records_path {
             if let Err(error) = content_install::record_install(path, new_record.clone()) {
@@ -1962,6 +1963,7 @@ mod tests {
             kind: InstallContentKind::Plugins,
             file_name: "OldPlugin.jar".to_string(),
             installed_at_unix: 1,
+            required_dependencies: Vec::new(),
         };
         content_install::record_install(&records_path, old_record.clone()).unwrap();
 

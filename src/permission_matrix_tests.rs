@@ -214,7 +214,9 @@ fn exercise(app: &mut App, id: &str, action: MatrixAction) -> bool {
                     kind: InstallContentKind::Shaders,
                     file_name: "missing.jar".to_string(),
                     installed_at_unix: 0,
+                    required_dependencies: Vec::new(),
                 },
+                extra_files: Vec::new(),
             };
             app.start_content_install(id, plan);
             Ok(())

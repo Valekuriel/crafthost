@@ -14,7 +14,8 @@ use crate::catalog;
 use crate::client_provision;
 use crate::content_install::{self, InstallContentKind, InstallRecord};
 use crate::content_source::{
-    ContentKind, ProjectHit, ProjectVersion, SearchPage, SearchRequest, Sort, TagData,
+    ContentKind, ProjectHit, ProjectVersion, ResolvedDependency, SearchPage, SearchRequest, Sort,
+    TagData,
 };
 use crate::files::{self, FilesState};
 use crate::firewall;
@@ -354,6 +355,12 @@ pub struct BrowseUi {
     /// until an install, toggle, refresh or server change invalidates them.
     pub installed_rows: Vec<InstalledRow>,
     pub installed_rows_loaded: bool,
+    /// Update hints for installed Modrinth content, keyed by file name.
+    pub update_hints: HashMap<String, String>,
+    pub update_check: Async<Vec<(String, String)>>,
+    pub update_check_key: Option<String>,
+    /// File name whose delete confirmation is open in the Installed view.
+    pub pending_delete: Option<String>,
 }
 
 /// One row of the Mods-tab Installed view.
@@ -376,6 +383,13 @@ pub struct BrowseDetail {
     pub versions_data: Vec<ProjectVersion>,
     pub error: Option<String>,
     pub loaded: bool,
+    /// Required dependencies resolved for the selected build.
+    pub dependencies: Async<Vec<ResolvedDependency>>,
+    pub dependencies_data: Vec<ResolvedDependency>,
+    pub dependencies_for: Option<String>,
+    pub dependencies_loaded_for: Option<String>,
+    pub dependencies_error: Option<String>,
+    pub include_dependencies: bool,
 }
 
 #[derive(Clone)]
@@ -427,6 +441,10 @@ impl Default for BrowseUi {
             selected_packs: Vec::new(),
             packs_loaded: false,
             pack_checks: HashMap::new(),
+            update_hints: HashMap::new(),
+            update_check: Async::new(),
+            update_check_key: None,
+            pending_delete: None,
         }
     }
 }
@@ -471,6 +489,10 @@ impl BrowseUi {
         self.records_loaded = false;
         self.installed_rows.clear();
         self.installed_rows_loaded = false;
+        self.update_hints.clear();
+        self.update_check_key = None;
+        self.update_check = Async::new();
+        self.pending_delete = None;
     }
 
     /// Drops the cached Installed-view rows after the content folders or the
@@ -1454,12 +1476,20 @@ impl Job {
     }
 }
 
+pub(crate) struct ContentInstallFile {
+    pub url: String,
+    pub record: InstallRecord,
+}
+
 pub(crate) struct ContentInstallPlan {
     pub url: String,
     pub kind: InstallContentKind,
     pub world: String,
     pub overwrite: bool,
     pub record: InstallRecord,
+    /// Required dependencies selected for install. They are downloaded and
+    /// placed after the main file, in the same install job and backup.
+    pub extra_files: Vec<ContentInstallFile>,
 }
 
 /// Builds a running panel service for the desktop app.
@@ -6875,6 +6905,28 @@ impl App {
         );
     }
 
+    /// Builds the automatic before-install backup request for a server.
+    fn content_install_backup_request(
+        &self,
+        cfg: &crate::model::ServerConfig,
+    ) -> BackupCreateRequest {
+        let level = crate::minecraft::Properties::load(&cfg.dir)
+            .level_name()
+            .to_string();
+        BackupCreateRequest {
+            server_dir: cfg.dir.clone(),
+            context: ArchiveContext {
+                server_id: cfg.id.clone(),
+                server_name: cfg.name.clone(),
+                minecraft_version: cfg.version.clone(),
+                loader: cfg.software.clone(),
+            },
+            level,
+            world_only: false,
+            reason: Reason::BeforeInstall,
+        }
+    }
+
     /// Downloads one browsed archive, then hands it to the safe content copy.
     /// The record is saved only after the final file exists.
     pub(crate) fn start_content_install(&mut self, server_id: &str, plan: ContentInstallPlan) {
@@ -6922,6 +6974,7 @@ impl App {
         let mut record = plan.record;
         record.file_name = name.clone();
         let record_path = content_install::metadata_path(&crate::model::data_dir(), server_id);
+        let extra_record_path = record_path.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
         let kind = JobKind::ContentInstall {
@@ -6936,18 +6989,16 @@ impl App {
         let target_kind = plan.kind;
         let world = plan.world;
         let overwrite = plan.overwrite;
-        let remote_node = if self.server_is_remote(server_id) {
-            match self.node_for_server(server_id) {
-                Ok(node) => Some(node),
-                Err(error) => {
-                    self.toast(error, true);
-                    return;
-                }
+        let extra_files = plan.extra_files;
+        let node = match self.node_for_server(server_id) {
+            Ok(node) => node,
+            Err(error) => {
+                self.toast(error, true);
+                return;
             }
-        } else {
-            None
         };
-        let remote_request = remote_node.as_ref().map(|_| node::ModrinthInstallRequest {
+        let remote = self.server_is_remote(server_id);
+        let remote_request = remote.then(|| node::ModrinthInstallRequest {
             server_dir: cfg.dir.clone(),
             kind: target_kind,
             slug: record.slug.clone(),
@@ -6955,15 +7006,37 @@ impl App {
             overwrite,
             api_base: self.catalog_base.clone(),
         });
+        let backup_request = self.content_install_backup_request(&cfg);
+        let catalog_base = self.catalog_base.clone();
+        let server_dir = cfg.dir.clone();
         self.spawn_job(
             label,
             Some(server_id.to_string()),
             Some(cfg.dir.clone()),
             kind,
             Box::new(move |progress| {
-                if let (Some(node), Some(request)) = (remote_node, remote_request) {
-                    progress(0.0, &format!("Downloading on the node: {}", request.slug));
+                progress(0.01, "Writing automatic backup");
+                node.create_backup(backup_request).map_err(|error| {
+                    format!(
+                        "Install stopped before any file was placed: the automatic backup failed: {error}"
+                    )
+                })?;
+                if let Some(request) = remote_request {
+                    progress(0.05, &format!("Downloading on the node: {}", request.slug));
                     let result = node.install_modrinth(request)?;
+                    for extra in &extra_files {
+                        let extra_result = node.install_modrinth(node::ModrinthInstallRequest {
+                            server_dir: server_dir.clone(),
+                            kind: target_kind,
+                            slug: extra.record.slug.clone(),
+                            version_id: extra.record.version_id.clone(),
+                            overwrite: false,
+                            api_base: catalog_base.clone(),
+                        })?;
+                        let mut extra_record = extra.record.clone();
+                        extra_record.file_name = extra_result.file_name;
+                        content_install::record_install(&extra_record_path, extra_record)?;
+                    }
                     progress(1.0, &format!("Installed {}", result.file_name));
                     return Ok(());
                 }
@@ -6979,27 +7052,62 @@ impl App {
                     .map_err(|error| format!("Could not prepare the download: {error}"))?;
                 let source = temp_root.join(&name);
                 let result = (|| {
-                    progress(0.0, &format!("Downloading {name}"));
+                    progress(0.05, &format!("Downloading {name}"));
                     minecraft::download_to_limited_cancellable(
                         &url,
                         &source,
                         Some(content_install::MAX_INSTALL_BYTES),
                         &worker_cancel,
-                        &mut |fraction, note| progress(fraction * 0.85, note),
+                        &mut |fraction, note| progress(0.05 + fraction * 0.55, note),
                     )
                     .map_err(|error| format!("Download failed for {name}: {error:#}"))?;
                     if worker_cancel.load(Ordering::Relaxed) {
                         return Err("Install cancelled.".to_string());
                     }
-                    progress(0.9, &format!("Installing {name}"));
+                    progress(0.62, &format!("Installing {name}"));
                     content_install::install_file(
                         &source,
-                        &cfg.dir,
+                        &server_dir,
                         target_kind,
                         &world,
                         &name,
                         overwrite,
                     )?;
+                    for (index, extra) in extra_files.iter().enumerate() {
+                        if worker_cancel.load(Ordering::Relaxed) {
+                            return Err("Install cancelled.".to_string());
+                        }
+                        let extra_name = content_install::sanitize_install_name(
+                            &extra.record.file_name,
+                        )?;
+                        let extra_source = temp_root.join(&extra_name);
+                        let base_fraction = 0.66 + 0.30 * (index as f32 / extra_files.len().max(1) as f32);
+                        progress(base_fraction, &format!("Downloading dependency {extra_name}"));
+                        minecraft::download_to_limited_cancellable(
+                            &extra.url,
+                            &extra_source,
+                            Some(content_install::MAX_INSTALL_BYTES),
+                            &worker_cancel,
+                            &mut |fraction, note| {
+                                progress(base_fraction + fraction * 0.04, note)
+                            },
+                        )
+                        .map_err(|error| {
+                            format!("Download failed for required dependency {extra_name}: {error:#}")
+                        })?;
+                        progress(base_fraction + 0.05, &format!("Installing dependency {extra_name}"));
+                        content_install::install_file(
+                            &extra_source,
+                            &server_dir,
+                            target_kind,
+                            "",
+                            &extra_name,
+                            false,
+                        )?;
+                        let mut extra_record = extra.record.clone();
+                        extra_record.file_name = extra_name;
+                        content_install::record_install(&extra_record_path, extra_record)?;
+                    }
                     progress(1.0, &format!("Installed {name}"));
                     Ok(())
                 })();
@@ -7041,18 +7149,15 @@ impl App {
         let label = format!("Installing {} from Modrinth", record.title);
         let url = plan.url;
         let overwrite = plan.overwrite;
-        let remote_node = if self.server_is_remote(server_id) {
-            match self.node_for_server(server_id) {
-                Ok(node) => Some(node),
-                Err(error) => {
-                    self.toast(error, true);
-                    return;
-                }
+        let node = match self.node_for_server(server_id) {
+            Ok(node) => node,
+            Err(error) => {
+                self.toast(error, true);
+                return;
             }
-        } else {
-            None
         };
-        let remote_request = remote_node.as_ref().map(|_| node::ModrinthInstallRequest {
+        let remote = self.server_is_remote(server_id);
+        let remote_request = remote.then(|| node::ModrinthInstallRequest {
             server_dir: cfg.dir.clone(),
             kind: InstallContentKind::Modpacks,
             slug: record.slug.clone(),
@@ -7060,6 +7165,7 @@ impl App {
             overwrite,
             api_base: self.catalog_base.clone(),
         });
+        let backup_request = self.content_install_backup_request(cfg);
         let server_dir = cfg.dir.clone();
         self.spawn_job(
             label,
@@ -7067,8 +7173,14 @@ impl App {
             Some(cfg.dir.clone()),
             kind,
             Box::new(move |progress| {
-                if let (Some(node), Some(request)) = (remote_node, remote_request) {
-                    progress(0.0, &format!("Downloading on the node: {}", request.slug));
+                progress(0.01, "Writing automatic backup");
+                node.create_backup(backup_request).map_err(|error| {
+                    format!(
+                        "Install stopped before any file was placed: the automatic backup failed: {error}"
+                    )
+                })?;
+                if let Some(request) = remote_request {
+                    progress(0.05, &format!("Downloading on the node: {}", request.slug));
                     let result = node.install_modrinth(request)?;
                     progress(1.0, &format!("Installed {}", result.file_name));
                     return Ok(());
@@ -7693,6 +7805,49 @@ impl App {
 
     /// Enables or disables one installed content file under plugins/ or mods/.
     /// View-only access is refused before anything on disk changes.
+    /// Deletes one installed content file after the UI confirmation.
+    pub fn delete_content_file(
+        &mut self,
+        id: &str,
+        destination: crate::files::InstallDestination,
+        file: &crate::mods::InstalledFile,
+    ) -> Result<(), String> {
+        if !self.can_control_server(id) {
+            return Err("You have view-only access to this server.".to_string());
+        }
+        let cfg = self
+            .cfg
+            .find(id)
+            .cloned()
+            .ok_or_else(|| "That server is no longer in the list.".to_string())?;
+        if self.live_status_of(id).is_active() {
+            return Err("Stop the server before changing content files.".to_string());
+        }
+        if self.job_in_flight(id) {
+            return Err("Wait for the background job to finish before changing files.".to_string());
+        }
+        crate::mods::delete(&cfg.dir, destination, file)?;
+        let path = content_install::metadata_path(&crate::model::data_dir(), id);
+        let mut records = content_install::load_records(&path);
+        let kind = match destination {
+            crate::files::InstallDestination::Mods => InstallContentKind::Mods,
+            crate::files::InstallDestination::Plugins => InstallContentKind::Plugins,
+        };
+        let wanted = file.name.trim_end_matches(".disabled");
+        records.retain(|record| {
+            !(record.kind == kind
+                && (record.file_name.eq_ignore_ascii_case(&file.name)
+                    || record.file_name.eq_ignore_ascii_case(wanted)))
+        });
+        let _ = content_install::save_records(&path, &records);
+        self.log_audit(
+            audit::action::FILE_DELETE,
+            &cfg.name,
+            format!("Deleted {} ({})", file.display_name(), destination.folder()),
+        );
+        Ok(())
+    }
+
     pub fn set_content_enabled(
         &mut self,
         id: &str,

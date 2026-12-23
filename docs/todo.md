@@ -17,6 +17,14 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] Mods and plugins from Modrinth install in the desktop app and web panel
+  with filtered search, exact loader/version checks, offered required
+  dependencies, an automatic before-install backup, installed list with update
+  hint and confirmed delete, and server-start warnings shown in the panel.
+  Covered by `content_check::tests`, `panel_web::tests::modrinth_search_versions_and_install_work_for_a_local_server`,
+  `panel_web::tests::modrinth_rejects_mismatched_versions_and_installs_required_dependencies_with_backup`
+  and `panel_web::tests::start_collects_content_warnings_and_panel_shows_them`.
+
 - [x] Desktop Settings hides the local MOTD and icon editor for remote servers
   and points to the web panel or Files tab. Covered by
   `tests/ui.rs::remote_server_identity_card_does_not_edit_local_files`.

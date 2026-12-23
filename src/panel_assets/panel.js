@@ -2616,9 +2616,42 @@
     return '';
   }
 
+  function renderContentWarnings() {
+    const box = $('mods-warnings');
+    const list = $('mods-warnings-list');
+    list.replaceChildren();
+    const warnings = (state.contentWarnings && state.contentWarnings.warnings) || [];
+    const labels = { missing_dependency: 'Missing dependency', wrong_version: 'Wrong version', wrong_loader: 'Wrong loader' };
+    for (const warning of warnings) {
+      const item = el('li', 'warning-item');
+      item.append(el('span', 'badge stopped', labels[warning.kind] || warning.kind));
+      item.append(document.createTextNode(` ${warning.message}`));
+      list.append(item);
+    }
+    box.hidden = warnings.length === 0;
+  }
+
+  async function loadContentWarnings() {
+    const server = currentServer();
+    if (!server) return;
+    const serverId = server.id;
+    try {
+      const data = await api(`/api/servers/${encodeURIComponent(serverId)}/content-warnings`);
+      if (!currentServer() || currentServer().id !== serverId) return;
+      state.contentWarnings = data;
+      renderContentWarnings();
+    } catch (error) {
+      if (error.status === 401) return;
+      if (!currentServer() || currentServer().id !== serverId) return;
+      state.contentWarnings = null;
+      renderContentWarnings();
+    }
+  }
+
   function renderMods() {
     const data = state.mods;
     if (!data) return;
+    renderContentWarnings();
     const server = currentServer();
     const blockReason = modContentBlock(server);
     $('mods-folder').value = data.folder;
@@ -2766,6 +2799,7 @@
       state.modUpdatesFailed = false;
       setModError('');
       renderMods();
+      loadContentWarnings();
       if ((state.mods.files || []).some((file) => file.source === 'Modrinth')) {
         loadModUpdates();
       }
@@ -2881,6 +2915,13 @@
     }
   }
 
+  function formatModrinthUpdated(value) {
+    if (!value) return '—';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return value;
+    return date.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+  }
+
   function renderModrinth(data) {
     const rows = $('modrinth-rows');
     rows.replaceChildren();
@@ -2901,6 +2942,12 @@
       const downloads = el('td', '', Number(hit.downloads || 0).toLocaleString());
       downloads.dataset.label = 'Downloads';
       row.append(downloads);
+      const updated = el('td', '', formatModrinthUpdated(hit.updated));
+      updated.dataset.label = 'Updated';
+      row.append(updated);
+      const matched = el('td', hit.matched_file && hit.matched_file !== 'No compatible file' ? '' : 'muted small', hit.matched_file || 'No compatible file');
+      matched.dataset.label = 'Matched file';
+      row.append(matched);
       const latest = el('td', '', hit.latest_version || '—');
       latest.dataset.label = 'Latest';
       row.append(latest);
@@ -2961,20 +3008,45 @@
       row.append(minecraft);
       const relation = el('td');
       relation.dataset.label = 'Compatibility';
-      relation.append(el('span', `badge ${choice.exact ? 'running' : 'stopped'}`, choice.relation));
+      relation.append(el('span', `badge ${choice.installable ? 'running' : 'stopped'}`, choice.relation));
+      if (!choice.installable && choice.reason) {
+        relation.append(el('div', 'error small', choice.reason));
+      }
       row.append(relation);
       const file = el('td', '', `${choice.filename} · ${formatBytes(choice.size)}`);
       file.dataset.label = 'File';
       row.append(file);
+      const deps = choice.dependencies || [];
+      const depError = deps.find((dep) => dep.error);
+      const dependencyCell = el('td');
+      dependencyCell.dataset.label = 'Required dependencies';
+      if (depError) {
+        dependencyCell.append(el('div', 'error small', `Cannot install: required dependency ${depError.title || depError.slug}: ${depError.error}`));
+      } else if (deps.length) {
+        const label = el('label', 'dep-check-label');
+        const check = document.createElement('input');
+        check.type = 'checkbox';
+        check.className = 'dep-check';
+        check.checked = true;
+        label.append(check);
+        label.append(document.createTextNode(` Install required: ${deps.map((dep) => `${dep.title} ${dep.version_number} (${dep.filename})`).join(', ')}`));
+        dependencyCell.append(label);
+      } else {
+        dependencyCell.className = 'muted small';
+        dependencyCell.textContent = 'None';
+      }
+      row.append(dependencyCell);
       const actions = el('td', 'row-actions');
       const installLabel = kind === 'modpacks' ? 'Install server part' : 'Install';
       const install = el('button', 'btn small primary', installLabel);
       install.type = 'button';
-      install.disabled = !!blockReason;
-      if (blockReason) install.title = blockReason;
+      const disabledReason = blockReason || (!choice.installable ? (choice.reason || 'Not compatible with this server.') : '') || (depError ? `Required dependency ${depError.title || depError.slug} cannot be installed.` : '');
+      install.disabled = !!disabledReason;
+      if (disabledReason) install.title = disabledReason;
       install.addEventListener('click', () => {
-        if (blockReason) return;
-        installModrinth(kind, data.slug, choice, install);
+        if (disabledReason) return;
+        const check = row.querySelector('.dep-check');
+        installModrinth(kind, data.slug, choice, install, !check || check.checked);
       });
       actions.append(install);
       row.append(actions);
@@ -2987,7 +3059,7 @@
       : 'No compatible version was found for this server.';
   }
 
-  async function installModrinth(kind, slug, choice, button) {
+  async function installModrinth(kind, slug, choice, button, includeDependencies) {
     const server = currentServer();
     if (!server) return;
     const blockReason = modContentBlock(server);
@@ -2995,15 +3067,21 @@
       setModrinthError(blockReason);
       return;
     }
+    if (!choice.installable) {
+      setModrinthError(choice.reason || 'This version is not compatible with this server. No file was installed.');
+      return;
+    }
+    const depCount = (choice.dependencies || []).length;
+    const depText = includeDependencies && depCount ? ` and ${depCount} required dependenc${depCount === 1 ? 'y' : 'ies'}` : '';
     const question = kind === 'modpacks'
-      ? `Install the server part of ${slug} ${choice.version_number} (Minecraft ${choice.game_version})? Client-only files are skipped.`
-      : `Install ${slug} ${choice.version_number} (Minecraft ${choice.game_version}) into this server?`;
+      ? `Install the server part of ${slug} ${choice.version_number} (Minecraft ${choice.game_version})? Client-only files are skipped. A backup is written first.`
+      : `Install ${slug} ${choice.version_number} (Minecraft ${choice.game_version})${depText} into this server? A backup is written first.`;
     if (!window.confirm(question)) return;
     button.disabled = true;
     setModrinthError('');
     const send = (overwrite) => api(`/api/servers/${encodeURIComponent(server.id)}/modrinth/install`, {
       method: 'POST',
-      body: { kind, slug, version_id: choice.version_id, overwrite },
+      body: { kind, slug, version_id: choice.version_id, overwrite, install_dependencies: !!includeDependencies },
     });
     try {
       let data;
@@ -3020,10 +3098,14 @@
           throw error;
         }
       }
+      const dependencyNote = (data.installed.dependencies_installed || []).length
+        ? ` Installed ${data.installed.dependencies_installed.length} required dependenc${data.installed.dependencies_installed.length === 1 ? 'y' : 'ies'}.`
+        : '';
+      const backupNote = data.installed.backup_file ? ` Backup: ${data.installed.backup_file}.` : '';
       if (kind === 'modpacks') {
-        showNotice(`Installed the server part of ${data.installed.installed}. Client-only files were skipped.`);
+        showNotice(`Installed the server part of ${data.installed.installed}. Client-only files were skipped.${backupNote}`);
       } else {
-        showNotice(`Installed ${data.installed.installed} into ${data.installed.folder}/${data.installed.file_name}.`);
+        showNotice(`Installed ${data.installed.installed} into ${data.installed.folder}/${data.installed.file_name}.${dependencyNote}${backupNote}`);
       }
       button.disabled = false;
       await loadMods(state.modsFolder);

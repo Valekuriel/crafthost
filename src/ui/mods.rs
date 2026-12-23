@@ -11,11 +11,13 @@ use std::time::Duration;
 use egui::{Align, Color32, Layout, RichText, Sense, Stroke};
 
 use crate::app::{
-    App, Async, BrowseDetail, BrowseUi, ContentInstallPlan, InstalledRow, ServePack, Tab,
+    App, Async, BrowseDetail, BrowseUi, ContentInstallFile, ContentInstallPlan, InstalledRow,
+    ServePack, Tab,
 };
 use crate::content_install::{self, InstallContentKind, InstallRecord};
 use crate::content_source::{
-    self, ContentKind, ProjectHit, SearchRequest, Sort, VersionChoice, VersionRelation,
+    self, ContentKind, ProjectHit, ResolvedDependency, SearchRequest, Sort, VersionChoice,
+    VersionRelation,
 };
 use crate::files::InstallDestination;
 use crate::icons::IconCache;
@@ -37,12 +39,21 @@ enum Action {
     Install {
         project: ProjectHit,
         choice: Box<VersionChoice>,
+        source_kind: ContentKind,
         kind: InstallContentKind,
         overwrite: bool,
+        include_dependencies: bool,
+        dependencies: Vec<ResolvedDependency>,
     },
     Toggle {
         file: InstalledFile,
         enabled: bool,
+        kind: ContentKind,
+    },
+    AskDelete(String),
+    CancelDelete,
+    Delete {
+        file: InstalledFile,
         kind: ContentKind,
     },
     Serve(String),
@@ -99,6 +110,8 @@ impl App {
         poll_tags(&mut cat.browse);
         poll_page(&mut cat.browse);
         poll_detail(&mut cat.browse);
+        ensure_dependencies(&mut cat.browse, &base, &cfg.software, &cfg.version);
+        ensure_update_hints(&mut cat.browse, &base, id, &cfg.software, &cfg.version);
         if !cat.browse.records_loaded {
             let path = content_install::metadata_path(&crate::model::data_dir(), id);
             cat.browse.records = content_install::load_records(&path);
@@ -123,11 +136,12 @@ impl App {
         }
         if cat.browse.page.running()
             || cat.browse.tags.running()
+            || cat.browse.update_check.running()
             || cat
                 .browse
                 .detail
                 .as_ref()
-                .is_some_and(|detail| detail.versions.running())
+                .is_some_and(|detail| detail.versions.running() || detail.dependencies.running())
         {
             ui.ctx().request_repaint_after(Duration::from_millis(80));
         }
@@ -165,6 +179,8 @@ impl App {
                         | Action::RefreshInstalled
                         | Action::RetryTags
                         | Action::ShowDataPack(_)
+                        | Action::AskDelete(_)
+                        | Action::CancelDelete
                 )
             {
                 self.toast("You have view-only access to this server.", true);
@@ -187,6 +203,12 @@ impl App {
                         versions_data: Vec::new(),
                         error: None,
                         loaded: false,
+                        dependencies: Async::new(),
+                        dependencies_data: Vec::new(),
+                        dependencies_for: None,
+                        dependencies_loaded_for: None,
+                        dependencies_error: None,
+                        include_dependencies: true,
                     };
                     let slug = detail.project.slug.clone();
                     let base = base.clone();
@@ -205,10 +227,35 @@ impl App {
                 Action::Install {
                     project,
                     choice,
+                    source_kind,
                     kind,
                     overwrite,
+                    include_dependencies,
+                    dependencies,
                 } => {
                     let choice = *choice;
+                    if let Some(reason) = content_source::compatibility_error(
+                        source_kind,
+                        &cfg.software,
+                        &cfg.version,
+                        &choice.version,
+                    ) {
+                        self.toast(
+                            format!("Cannot install: {reason} No file was placed."),
+                            true,
+                        );
+                        continue;
+                    }
+                    let required_dependencies: Vec<content_install::RequiredDependency> =
+                        dependencies
+                            .iter()
+                            .map(|dependency| content_install::RequiredDependency {
+                                project_id: dependency.project_id.clone(),
+                                version_id: dependency.version_id.clone(),
+                                slug: dependency.slug.clone(),
+                                title: dependency.title.clone(),
+                            })
+                            .collect();
                     let record = InstallRecord {
                         project_id: project.project_id.clone(),
                         slug: project.slug.clone(),
@@ -220,13 +267,56 @@ impl App {
                         kind,
                         file_name: choice.file.filename.clone(),
                         installed_at_unix: content_install::now_unix(),
+                        required_dependencies,
                     };
+                    let mut extra_files = Vec::new();
+                    let mut dependency_error = None;
+                    if include_dependencies {
+                        for dependency in &dependencies {
+                            let Some(dep_choice) = dependency.choice.as_ref() else {
+                                continue;
+                            };
+                            if let Some(reason) = content_source::compatibility_error(
+                                source_kind,
+                                &cfg.software,
+                                &cfg.version,
+                                &dep_choice.version,
+                            ) {
+                                dependency_error = Some(format!(
+                                    "required dependency {} cannot be installed: {reason}",
+                                    dependency.title
+                                ));
+                                break;
+                            }
+                            extra_files.push(ContentInstallFile {
+                                url: dep_choice.file.url.clone(),
+                                record: InstallRecord {
+                                    project_id: dependency.project_id.clone(),
+                                    slug: dependency.slug.clone(),
+                                    title: dependency.title.clone(),
+                                    version_id: dep_choice.version.id.clone(),
+                                    version_number: dep_choice.version.version_number.clone(),
+                                    game_version: dep_choice.game_version.clone(),
+                                    loader: dep_choice.version.loaders.join("/"),
+                                    kind,
+                                    file_name: dep_choice.file.filename.clone(),
+                                    installed_at_unix: content_install::now_unix(),
+                                    required_dependencies: Vec::new(),
+                                },
+                            });
+                        }
+                    }
+                    if let Some(error) = dependency_error {
+                        self.toast(format!("Cannot install: {error} No file was placed."), true);
+                        continue;
+                    }
                     let plan = ContentInstallPlan {
                         url: choice.file.url.clone(),
                         kind,
                         world: world.clone(),
                         overwrite,
                         record,
+                        extra_files,
                     };
                     self.start_content_install(id, plan);
                     cat.browse.records_loaded = false;
@@ -260,6 +350,33 @@ impl App {
                             ),
                             Err(error) => self.toast(error, true),
                         }
+                        cat.browse.records_loaded = false;
+                        cat.browse.invalidate_installed_rows();
+                    }
+                }
+                Action::AskDelete(name) => {
+                    cat.browse.pending_delete = Some(name);
+                }
+                Action::CancelDelete => {
+                    cat.browse.pending_delete = None;
+                }
+                Action::Delete { file, kind } => {
+                    if status.is_active() {
+                        self.toast("Stop the server before changing content files.", true);
+                    } else if busy {
+                        self.toast(
+                            "Wait for the background job to finish before changing files.",
+                            true,
+                        );
+                    } else {
+                        let destination = destination_for(kind);
+                        match self.delete_content_file(id, destination, &file) {
+                            Ok(()) => {
+                                self.toast(format!("Deleted {}.", file.display_name()), false)
+                            }
+                            Err(error) => self.toast(error, true),
+                        }
+                        cat.browse.pending_delete = None;
                         cat.browse.records_loaded = false;
                         cat.browse.invalidate_installed_rows();
                     }
@@ -601,6 +718,126 @@ fn poll_page(browse: &mut BrowseUi) {
     }
 }
 
+fn ensure_dependencies(browse: &mut BrowseUi, base: &str, software: &str, server_version: &str) {
+    let kind = browse.kind;
+    let loader = browse
+        .loader
+        .clone()
+        .unwrap_or_else(|| kind.default_loader(software).unwrap_or_default());
+    let Some(detail) = browse.detail.as_mut() else {
+        return;
+    };
+    if !detail.loaded || detail.versions_data.is_empty() {
+        return;
+    }
+    let nearest =
+        content_source::nearest_versions_for(kind, &detail.versions_data, &loader, server_version);
+    let Some(choice) = nearest.chosen else {
+        return;
+    };
+    let key = choice.version.id.clone();
+    if detail.dependencies_for.as_deref() != Some(key.as_str()) {
+        detail.dependencies_for = Some(key);
+        detail.dependencies_loaded_for = None;
+        detail.dependencies = Async::new();
+        detail.dependencies_data.clear();
+        detail.dependencies_error = None;
+        detail.include_dependencies = true;
+        let base = base.to_string();
+        let version = choice.version;
+        let software = software.to_string();
+        let server_version = server_version.to_string();
+        detail.dependencies.spawn(move || {
+            Ok(content_source::resolve_required(
+                &base,
+                kind,
+                &version,
+                &software,
+                &server_version,
+            ))
+        });
+    }
+    if let Some(result) = detail.dependencies.take() {
+        match result {
+            Ok(dependencies) => {
+                detail.dependencies_data = dependencies;
+                detail.dependencies_loaded_for = detail.dependencies_for.clone();
+                detail.dependencies_error = None;
+            }
+            Err(error) => {
+                detail.dependencies_error = Some(error);
+            }
+        }
+    }
+}
+
+fn ensure_update_hints(browse: &mut BrowseUi, base: &str, id: &str, software: &str, version: &str) {
+    if !browse.show_installed || !browse.records_loaded {
+        return;
+    }
+    let mut key = format!("{id}|{software}|{version}");
+    for record in &browse.records {
+        key.push('|');
+        key.push_str(&record.file_name);
+        key.push(':');
+        key.push_str(&record.version_id);
+    }
+    if browse.update_check_key.as_deref() != Some(key.as_str()) {
+        browse.update_check_key = Some(key);
+        browse.update_hints.clear();
+        browse.update_check = Async::new();
+        let base = base.to_string();
+        let software = software.to_string();
+        let version = version.to_string();
+        let records = browse.records.clone();
+        browse.update_check.spawn(move || {
+            let mut hints = Vec::new();
+            for record in records {
+                let kind = match record.kind {
+                    InstallContentKind::Mods => ContentKind::Mods,
+                    InstallContentKind::Plugins => ContentKind::Plugins,
+                    _ => continue,
+                };
+                let loader = kind.default_loader(&software).unwrap_or_default();
+                let hint = match content_source::project_versions(&base, &record.slug) {
+                    Ok(versions) => {
+                        let nearest = content_source::nearest_versions_for(
+                            kind, &versions, &loader, &version,
+                        );
+                        match nearest.chosen {
+                            Some(choice)
+                                if choice.exact
+                                    && content_source::compatibility_error(
+                                        kind,
+                                        &software,
+                                        &version,
+                                        &choice.version,
+                                    )
+                                    .is_none() =>
+                            {
+                                if choice.version.id == record.version_id {
+                                    "Up to date".to_string()
+                                } else {
+                                    format!("Update available: {}", choice.version.version_number)
+                                }
+                            }
+                            _ => "No compatible version found".to_string(),
+                        }
+                    }
+                    Err(_) => "Update check unavailable".to_string(),
+                };
+                hints.push((record.file_name, hint));
+            }
+            Ok(hints)
+        });
+    }
+    if let Some(Ok(hints)) = browse.update_check.take() {
+        for (file_name, hint) in hints {
+            browse.update_hints.insert(file_name, hint);
+        }
+    }
+}
+
 fn poll_detail(browse: &mut BrowseUi) {
     let Some(detail) = browse.detail.as_mut() else {
         return;
@@ -666,6 +903,7 @@ fn render(
                     browse,
                     icons,
                     available,
+                    software,
                     server_version,
                     root,
                     world,
@@ -747,6 +985,7 @@ fn middle(
     browse: &mut BrowseUi,
     icons: &mut IconCache,
     available: &[ContentKind],
+    software: &str,
     server_version: &str,
     root: &Path,
     world: &str,
@@ -817,6 +1056,7 @@ fn middle(
             browse,
             root,
             world,
+            software,
             server_version,
             status,
             busy,
@@ -1000,6 +1240,7 @@ fn detail(
     browse: &mut BrowseUi,
     root: &Path,
     world: &str,
+    software: &str,
     server_version: &str,
     status: Status,
     busy: bool,
@@ -1129,7 +1370,39 @@ fn detail(
         version_list(ui, &detail.versions_data);
         return;
     };
-    if choice.exact {
+    let compat_reason =
+        content_source::compatibility_error(kind, software, server_version, &choice.version);
+    if let Some(reason) = &compat_reason {
+        ui.label(
+            RichText::new(format!(
+                "Cannot install this build: {reason} No file will be placed."
+            ))
+            .size(11.0)
+            .color(theme::red()),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if let Some(older) = &nearest.older {
+                ui.label(
+                    RichText::new(format!(
+                        "Nearest older: {} (build {})",
+                        older.game_version, older.version.version_number
+                    ))
+                    .size(10.0)
+                    .color(theme::muted()),
+                );
+            }
+            if let Some(newer) = &nearest.newer {
+                ui.label(
+                    RichText::new(format!(
+                        "Nearest newer: {} (build {})",
+                        newer.game_version, newer.version.version_number
+                    ))
+                    .size(10.0)
+                    .color(theme::muted()),
+                );
+            }
+        });
+    } else if choice.exact {
         ui.label(
             RichText::new(format!(
                 "Build {} is for Minecraft {} and {}.",
@@ -1156,31 +1429,71 @@ fn detail(
             .size(11.0)
             .color(theme::accent()),
         );
-        ui.horizontal_wrapped(|ui| {
-            if let Some(older) = &nearest.older {
-                ui.label(
-                    RichText::new(format!(
-                        "Nearest older: {} (build {})",
-                        older.game_version, older.version.version_number
-                    ))
-                    .size(10.0)
-                    .color(theme::muted()),
-                );
-            }
-            if let Some(newer) = &nearest.newer {
-                ui.label(
-                    RichText::new(format!(
-                        "Nearest newer: {} (build {})",
-                        newer.game_version, newer.version.version_number
-                    ))
-                    .size(10.0)
-                    .color(theme::muted()),
-                );
-            }
-        });
     }
     let install_kind = install_kind(kind);
     let is_modpack = kind == ContentKind::Modpacks;
+    let dependencies_applicable = matches!(kind, ContentKind::Mods | ContentKind::Plugins);
+    let dependencies_ready =
+        detail.dependencies_loaded_for.as_deref() == Some(choice.version.id.as_str());
+    let mut dependency_problem: Option<String> = None;
+    if dependencies_applicable {
+        if let Some(error) = &detail.dependencies_error {
+            dependency_problem = Some(format!("Could not check required dependencies: {error}"));
+        } else if !dependencies_ready {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Checking required dependencies...")
+                        .size(10.5)
+                        .color(theme::muted()),
+                );
+            });
+        } else if let Some(failed) = detail
+            .dependencies_data
+            .iter()
+            .find(|dependency| dependency.choice.is_none())
+        {
+            dependency_problem = Some(format!(
+                "Required dependency {} cannot be installed: {}",
+                failed.title,
+                failed.error.clone().unwrap_or_default()
+            ));
+        } else if !detail.dependencies_data.is_empty() {
+            let names = detail
+                .dependencies_data
+                .iter()
+                .filter_map(|dependency| {
+                    dependency.choice.as_ref().map(|choice| {
+                        format!(
+                            "{} {} ({})",
+                            dependency.title, choice.version.version_number, choice.file.filename
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            ui.checkbox(
+                &mut detail.include_dependencies,
+                format!(
+                    "Install {} required dependencies: {names}",
+                    detail.dependencies_data.len()
+                ),
+            );
+        }
+    }
+    if let Some(problem) = &dependency_problem {
+        ui.label(
+            RichText::new(format!(
+                "Cannot install: {problem}. No file will be placed."
+            ))
+            .size(10.5)
+            .color(theme::red()),
+        );
+    }
+    let dependencies_blocked = dependencies_applicable
+        && (!dependencies_ready
+            || detail.dependencies_error.is_some()
+            || dependency_problem.is_some());
     let target_folder = install_kind.server_folder(root, world);
     let target = target_folder
         .as_ref()
@@ -1205,6 +1518,13 @@ fn detail(
         .size(10.0)
         .color(theme::muted()),
     );
+    ui.label(
+        RichText::new(
+            "An automatic before-install backup is written before any file is downloaded.",
+        )
+        .size(9.5)
+        .color(theme::muted()),
+    );
     if status.is_active() {
         ui.label(
             RichText::new("Stop the server before installing this content.")
@@ -1227,15 +1547,20 @@ fn detail(
         } else {
             format!("Install {}", choice.file.filename)
         };
-        if theme::primary_button_enabled(ui, &label, !status.is_active() && !busy).clicked() {
+        let can_install =
+            !status.is_active() && !busy && compat_reason.is_none() && !dependencies_blocked;
+        if theme::primary_button_enabled(ui, &label, can_install).clicked() {
             actions.push(Action::Install {
                 project: detail.project.clone(),
                 choice: Box::new(choice.clone()),
+                source_kind: kind,
                 kind: install_kind,
                 overwrite,
+                include_dependencies: detail.include_dependencies,
+                dependencies: detail.dependencies_data.clone(),
             });
         }
-        if !choice.exact
+        if compat_reason.is_some()
             && theme::ghost_button(ui, "Change the server version in Settings").clicked()
         {
             actions.push(Action::Settings);
@@ -1633,9 +1958,23 @@ fn installed(
                                     .as_ref()
                                     .map(|record| format!(" - build {}", record.version_number))
                                     .unwrap_or_default();
+                                let update_hint = row
+                                    .record
+                                    .as_ref()
+                                    .map(|record| {
+                                        browse
+                                            .update_hints
+                                            .get(&record.file_name)
+                                            .cloned()
+                                            .unwrap_or_else(|| {
+                                                "Checking for updates...".to_string()
+                                            })
+                                    })
+                                    .map(|hint| format!(" - {hint}"))
+                                    .unwrap_or_default();
                                 ui.label(
                                     RichText::new(format!(
-                                        "{} - {} - {} - {state}{build}",
+                                        "{} - {} - {} - {state}{build}{update_hint}",
                                         row.folder,
                                         row.file_name,
                                         human_bytes(row.size)
@@ -1688,18 +2027,52 @@ fn installed(
                                         disabled: row.disabled,
                                         size: row.size,
                                     };
+                                    let editable = !status.is_active() && !busy;
                                     if ui
                                         .add_enabled(
-                                            !status.is_active() && !busy,
+                                            editable,
                                             egui::Button::new(label).frame(false),
                                         )
                                         .clicked()
                                     {
                                         actions.push(Action::Toggle {
-                                            file,
+                                            file: file.clone(),
                                             enabled: row.disabled,
                                             kind: row.kind,
                                         });
+                                    }
+                                    if browse.pending_delete.as_deref()
+                                        == Some(row.file_name.as_str())
+                                    {
+                                        if ui
+                                            .add_enabled(
+                                                editable,
+                                                egui::Button::new("Confirm delete").frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(Action::Delete {
+                                                file: file.clone(),
+                                                kind: row.kind,
+                                            });
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                editable,
+                                                egui::Button::new("Cancel").frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(Action::CancelDelete);
+                                        }
+                                    } else if ui
+                                        .add_enabled(
+                                            editable,
+                                            egui::Button::new("Delete").frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(Action::AskDelete(row.file_name.clone()));
                                     }
                                 }
                             });

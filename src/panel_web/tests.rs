@@ -473,6 +473,7 @@ impl Node for FakeNode {
                     kind: crate::content_install::InstallContentKind::Mods,
                     file_name: "ExamplePlugin-fabric.jar".to_string(),
                     installed_at_unix: 1,
+                    required_dependencies: Vec::new(),
                 };
                 let report = crate::migration::Report {
                     source_version: request.source_version.clone(),
@@ -3551,7 +3552,7 @@ impl ModrinthStub {
         let seen = Arc::clone(&requests);
         let stop = Arc::new(AtomicBool::new(false));
         let running = Arc::clone(&stop);
-        let search_body = r#"{"hits":[{"project_id":"p1","slug":"test-plugin","title":"Test Plugin","description":"A test plugin","author":"Builder","downloads":1234,"icon_url":"","latest_version":"1.0","versions":["1.21.4"],"categories":["paper"],"project_type":"plugin","server_side":"required"}],"offset":0,"limit":20,"total_hits":1}"#.to_string();
+        let search_body = r#"{"hits":[{"project_id":"p1","slug":"test-plugin","title":"Test Plugin","description":"A test plugin","author":"Builder","downloads":1234,"icon_url":"","latest_version":"1.0","date_updated":"2026-01-02T00:00:00Z","versions":["1.21.4"],"categories":["paper"],"project_type":"plugin","server_side":"required"}],"offset":0,"limit":20,"total_hits":1}"#.to_string();
         let pack_search_body = r#"{"hits":[{"project_id":"p2","slug":"server-pack","title":"Server Pack","description":"A small modpack with a server part","author":"Builder","downloads":4321,"icon_url":"","latest_version":"1.0","versions":["1.21.4"],"categories":["fabric"],"project_type":"modpack","server_side":"required"}],"offset":0,"limit":20,"total_hits":1}"#.to_string();
         let jar = b"PK\x03\x04crafthost-test-plugin".to_vec();
         let version_body = format!(
@@ -3560,6 +3561,18 @@ impl ModrinthStub {
         );
         let client_version_body = format!(
             r#"[{{"id":"client-1","name":"Client 1.0","version_number":"1.0","version_type":"release","game_versions":["1.21.4"],"loaders":["paper"],"date_published":"2026-01-01T00:00:00Z","environment":"client_only","files":[{{"url":"http://127.0.0.1:{port}/files/test-plugin-1.0.jar","filename":"client-only.jar","primary":true,"size":{}}}]}}]"#,
+            jar.len()
+        );
+        let old_version_body = format!(
+            r#"[{{"id":"old-1","name":"Old 1.0","version_number":"1.0","version_type":"release","game_versions":["1.20.1"],"loaders":["paper"],"date_published":"2026-01-01T00:00:00Z","environment":"server_only","files":[{{"url":"http://127.0.0.1:{port}/files/old-plugin-1.0.jar","filename":"old-plugin-1.0.jar","primary":true,"size":{}}}]}}]"#,
+            jar.len()
+        );
+        let dep_version_body = format!(
+            r#"[{{"id":"ver-main","name":"Main 1.0","version_number":"1.0","version_type":"release","game_versions":["1.21.4"],"loaders":["paper"],"date_published":"2026-01-01T00:00:00Z","environment":"server_only","files":[{{"url":"http://127.0.0.1:{port}/files/dep-plugin-1.0.jar","filename":"dep-plugin-1.0.jar","primary":true,"size":{}}}],"dependencies":[{{"project_id":"p-dep","version_id":"ver-dep","dependency_type":"required"}}]}}]"#,
+            jar.len()
+        );
+        let library_version_body = format!(
+            r#"[{{"id":"ver-dep","name":"Library 1.0","version_number":"1.0","version_type":"release","game_versions":["1.21.4"],"loaders":["paper"],"date_published":"2026-01-01T00:00:00Z","environment":"server_only","files":[{{"url":"http://127.0.0.1:{port}/files/library-1.0.jar","filename":"library-1.0.jar","primary":true,"size":{}}}]}}]"#,
             jar.len()
         );
         let mod_bytes = b"PK\x03\x04crafthost-test-mod".to_vec();
@@ -3647,6 +3660,44 @@ impl ModrinthStub {
                         "application/json",
                         br#"{"id":"p3","slug":"client-only","title":"Client Only","server_side":"unsupported","project_type":"mod"}"#.to_vec(),
                     )
+                } else if path.starts_with("/project/old-plugin/version") {
+                    (
+                        200,
+                        "application/json",
+                        old_version_body.as_bytes().to_vec(),
+                    )
+                } else if path.starts_with("/project/old-plugin") {
+                    (
+                        200,
+                        "application/json",
+                        br#"{"id":"p-old","slug":"old-plugin","title":"Old Plugin","server_side":"required","project_type":"plugin"}"#.to_vec(),
+                    )
+                } else if path.starts_with("/project/dep-plugin/version") {
+                    (
+                        200,
+                        "application/json",
+                        dep_version_body.as_bytes().to_vec(),
+                    )
+                } else if path.starts_with("/project/dep-plugin")
+                    || path.starts_with("/project/p-main")
+                {
+                    (
+                        200,
+                        "application/json",
+                        br#"{"id":"p-main","slug":"dep-plugin","title":"Dependency Plugin","server_side":"required","project_type":"plugin"}"#.to_vec(),
+                    )
+                } else if path.starts_with("/project/p-dep") {
+                    (
+                        200,
+                        "application/json",
+                        br#"{"id":"p-dep","slug":"library-plugin","title":"Library Plugin","server_side":"required","project_type":"plugin"}"#.to_vec(),
+                    )
+                } else if path.starts_with("/project/library-plugin/version") {
+                    (
+                        200,
+                        "application/json",
+                        library_version_body.as_bytes().to_vec(),
+                    )
                 } else if path.starts_with("/project/test-plugin/version") {
                     (200, "application/json", version_body.as_bytes().to_vec())
                 } else if path.starts_with("/project/test-plugin") {
@@ -3667,7 +3718,11 @@ impl ModrinthStub {
                             "application/json",
                             br#"{"id":"p2","slug":"server-pack","title":"Server Pack","server_side":"required","project_type":"modpack"}"#.to_vec(),
                         )
-                } else if path == "/files/test-plugin-1.0.jar" {
+                } else if path == "/files/test-plugin-1.0.jar"
+                    || path == "/files/old-plugin-1.0.jar"
+                    || path == "/files/dep-plugin-1.0.jar"
+                    || path == "/files/library-1.0.jar"
+                {
                     (200, "application/java-archive", jar.clone())
                 } else if path == "/files/server-pack.mrpack" {
                     (200, "application/zip", mrpack.clone())
@@ -3718,6 +3773,9 @@ fn modrinth_search_versions_and_install_work_for_a_local_server() {
     assert_eq!(body["kind"], "plugins");
     assert_eq!(body["hits"][0]["slug"], "test-plugin");
     assert_eq!(body["hits"][0]["title"], "Test Plugin");
+    assert_eq!(body["hits"][0]["downloads"], 1234);
+    assert_eq!(body["hits"][0]["updated"], "2026-01-02T00:00:00Z");
+    assert_eq!(body["hits"][0]["matched_file"], "test-plugin-1.0.jar");
     assert_eq!(body["can_control"], true);
     let kinds: Vec<&str> = body["kinds"]
         .as_array()
@@ -3769,6 +3827,20 @@ fn modrinth_search_versions_and_install_work_for_a_local_server() {
     assert_eq!(
         installed_body["installed"]["file_name"],
         "test-plugin-1.0.jar"
+    );
+    assert!(
+        !installed_body["installed"]["backup_file"]
+            .as_str()
+            .unwrap()
+            .is_empty(),
+        "an automatic before-install backup is written"
+    );
+    let backups = crate::backup::list(&fx.server_dir);
+    assert!(
+        backups
+            .iter()
+            .any(|backup| backup.reason == crate::backup::Reason::BeforeInstall),
+        "expected a BeforeInstall backup"
     );
     let jar = fx.server_dir.join("plugins").join("test-plugin-1.0.jar");
     assert!(jar.is_file());
@@ -3926,6 +3998,174 @@ fn modrinth_search_versions_and_install_work_for_a_local_server() {
     assert!(seen.iter().any(|path| path == "/files/mod-a.jar"));
     assert!(!seen.iter().any(|path| path.contains("client-b.jar")));
     stub.finish();
+}
+
+#[test]
+fn modrinth_rejects_mismatched_versions_and_installs_required_dependencies_with_backup() {
+    let stub = ModrinthStub::start();
+    let fx = fixture_with_modrinth("modrinth-deps", &stub.base);
+    let owner = login_at(&fx.web, "owner", 4_100);
+
+    // A build for another Minecraft version is shown with a clear reason and a
+    // disabled install state. Even a direct install request places no file.
+    let old_versions = fx.web.handle_at(
+        &get(
+            "/api/servers/s1/modrinth/versions?kind=plugins&slug=old-plugin",
+            &owner,
+        ),
+        4_101,
+    );
+    assert_eq!(old_versions.status, 200, "{}", old_versions.body_text());
+    let old_body = old_versions.json_value().unwrap();
+    assert_eq!(old_body["choices"][0]["installable"], false);
+    assert!(
+        old_body["choices"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Not compatible with Minecraft 1.21.4"),
+        "{}",
+        old_versions.body_text()
+    );
+    let rejected = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/modrinth/install",
+            &owner,
+            json!({ "kind": "plugins", "slug": "old-plugin", "version_id": "old-1" }),
+        ),
+        4_102,
+    );
+    assert_eq!(rejected.status, 400, "{}", rejected.body_text());
+    assert!(
+        rejected.body_text().contains("not compatible")
+            && rejected.body_text().contains("No file was installed"),
+        "{}",
+        rejected.body_text()
+    );
+    assert!(!fx.server_dir.join("plugins/old-plugin-1.0.jar").exists());
+
+    // Required dependencies are resolved and offered before install.
+    let dep_versions = fx.web.handle_at(
+        &get(
+            "/api/servers/s1/modrinth/versions?kind=plugins&slug=dep-plugin",
+            &owner,
+        ),
+        4_103,
+    );
+    assert_eq!(dep_versions.status, 200, "{}", dep_versions.body_text());
+    let dep_body = dep_versions.json_value().unwrap();
+    assert_eq!(dep_body["choices"][0]["installable"], true);
+    let dependency = &dep_body["choices"][0]["dependencies"][0];
+    assert_eq!(dependency["title"], "Library Plugin");
+    assert_eq!(dependency["filename"], "library-1.0.jar");
+    assert_eq!(dependency["error"], "");
+
+    let installed = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/modrinth/install",
+            &owner,
+            json!({
+                "kind": "plugins",
+                "slug": "dep-plugin",
+                "version_id": "ver-main",
+                "install_dependencies": true
+            }),
+        ),
+        4_104,
+    );
+    assert_eq!(installed.status, 200, "{}", installed.body_text());
+    let installed_body = installed.json_value().unwrap();
+    assert_eq!(
+        installed_body["installed"]["dependencies_installed"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let backup_file = installed_body["installed"]["backup_file"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!backup_file.is_empty());
+    assert!(fx.server_dir.join("plugins/dep-plugin-1.0.jar").is_file());
+    assert!(fx.server_dir.join("plugins/library-1.0.jar").is_file());
+    let backup = crate::backup::list(&fx.server_dir)
+        .into_iter()
+        .find(|backup| backup.reason == crate::backup::Reason::BeforeInstall)
+        .expect("automatic before-install backup");
+    assert_eq!(backup.name, backup_file);
+    let archive = std::fs::File::open(&backup.path).unwrap();
+    let mut zip = zip::ZipArchive::new(archive).unwrap();
+    let names: Vec<String> = (0..zip.len())
+        .map(|index| zip.by_index(index).unwrap().name().to_string())
+        .collect();
+    assert!(
+        names.iter().any(|name| name == "plugins/config.yml"),
+        "backup should contain the existing plugins folder: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name.contains("dep-plugin-1.0.jar")),
+        "backup must be written before the new file is placed: {names:?}"
+    );
+    stub.finish();
+}
+
+#[test]
+fn start_collects_content_warnings_and_panel_shows_them() {
+    let fx = fixture("content-warnings");
+    fs::write(fx.server_dir.join("plugins/warn.jar"), b"PK\x03\x04").unwrap();
+    let record_path = crate::content_install::metadata_path(fx.root.path(), "s1");
+    crate::content_install::record_install(
+        &record_path,
+        crate::content_install::InstallRecord {
+            project_id: "p-warn".to_string(),
+            slug: "warn-plugin".to_string(),
+            title: "Warn Plugin".to_string(),
+            version_id: "ver-warn".to_string(),
+            version_number: "1.0".to_string(),
+            game_version: "1.20.1".to_string(),
+            loader: "paper".to_string(),
+            kind: crate::content_install::InstallContentKind::Plugins,
+            file_name: "warn.jar".to_string(),
+            installed_at_unix: 1,
+            required_dependencies: vec![crate::content_install::RequiredDependency {
+                project_id: "p-missing".to_string(),
+                version_id: None,
+                slug: "missing-lib".to_string(),
+                title: "Missing Library".to_string(),
+            }],
+        },
+    )
+    .unwrap();
+    let now = crate::schedule::unix_now();
+    let owner = login_at(&fx.web, "owner", now);
+    let before_start = fx
+        .web
+        .handle_at(&get("/api/servers/s1/content-warnings", &owner), now + 1);
+    assert_eq!(before_start.status, 200, "{}", before_start.body_text());
+    assert!(before_start.json_value().unwrap()["checked_at"].is_null());
+    let started = fx
+        .web
+        .handle_at(&post("/api/servers/s1/start", &owner, json!({})), now + 2);
+    assert_eq!(started.status, 200, "{}", started.body_text());
+    let warnings = fx
+        .web
+        .handle_at(&get("/api/servers/s1/content-warnings", &owner), now + 3);
+    assert_eq!(warnings.status, 200, "{}", warnings.body_text());
+    let body = warnings.json_value().unwrap();
+    assert_eq!(body["server_id"], "s1");
+    assert!(body["checked_at"].as_u64().is_some());
+    let warnings = body["warnings"].as_array().unwrap();
+    assert!(warnings
+        .iter()
+        .any(|warning| warning["kind"] == "missing_dependency"
+            && warning["message"]
+                .as_str()
+                .unwrap()
+                .contains("Missing Library")));
+    assert!(warnings
+        .iter()
+        .any(|warning| warning["kind"] == "wrong_version"
+            && warning["message"].as_str().unwrap().contains("1.20.1")));
 }
 
 #[test]
@@ -5707,6 +5947,37 @@ fn node_list_rotate_and_remove_work_over_http() {
 }
 
 #[test]
+fn static_bundle_has_content_warnings_and_dependency_controls() {
+    let fx = fixture("modrinth-assets");
+    let html = fx.web.handle(&HttpRequest::new("GET", "/")).body_text();
+    let js = fx
+        .web
+        .handle(&HttpRequest::new("GET", "/assets/panel.js"))
+        .body_text();
+    for marker in [
+        "id=\"mods-warnings\"",
+        "id=\"mods-warnings-list\"",
+        "Start warnings",
+        "<th>Updated</th>",
+        "<th>Matched file</th>",
+        "<th>Required dependencies</th>",
+    ] {
+        assert!(html.contains(marker), "missing {marker} in index.html");
+    }
+    for marker in [
+        "Missing dependency",
+        "loadContentWarnings",
+        "content-warnings",
+        "install_dependencies",
+        "Matched file",
+        "Install required:",
+        "dep-check",
+    ] {
+        assert!(js.contains(marker), "missing {marker} in panel.js");
+    }
+}
+
+#[test]
 fn live_modrinth_search_answers_or_reports_unavailable() {
     let fx = fixture("live-modrinth");
     let now = crate::schedule::unix_now();
@@ -5756,6 +6027,7 @@ fn installed_mods_show_source_and_fallback_update_hint_when_modrinth_is_offline(
             kind: crate::content_install::InstallContentKind::Plugins,
             file_name: "sample-offline.jar".to_string(),
             installed_at_unix: 1,
+            required_dependencies: Vec::new(),
         },
     )
     .unwrap();
