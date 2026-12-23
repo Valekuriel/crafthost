@@ -405,6 +405,47 @@ pub struct RestoreView {
     pub worlds: Vec<String>,
     pub before: Option<String>,
     pub progress: Vec<String>,
+    /// The panel stopped a running server before restoring.
+    pub stopped_server: bool,
+    /// The panel started the server again after restoring.
+    pub restarted_server: bool,
+    /// Why the restarted server did not accept the start request, if any.
+    pub start_error: Option<String>,
+}
+
+/// Temporary world ZIP prepared for a direct browser download.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct WorldDownloadView {
+    pub name: String,
+    pub size: u64,
+    pub running: bool,
+}
+
+/// One panel access token row. The hash and raw token never leave the server.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct AccessTokenView {
+    pub id: String,
+    pub label: String,
+    pub created_by: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    pub expires_at: Option<i64>,
+}
+
+/// One active web session in the who-is-signed-in list.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct SessionView {
+    pub id: String,
+    pub user_id: String,
+    pub username: String,
+    pub role: String,
+    pub ip: String,
+    pub user_agent: String,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    pub expires_at: i64,
+    pub via: String,
+    pub current: bool,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -2998,9 +3039,10 @@ impl PanelService {
         })
     }
 
-    /// Restores one listed backup through the node. The node keeps a
-    /// before-restore undo copy and reports progress; the server must be
-    /// stopped first.
+    /// Restores one listed backup through the node. A running server is
+    /// stopped first, the current world is kept as a before-restore archive,
+    /// then the chosen backup is restored and the server is started again
+    /// when it was running before. The result reports every step.
     pub fn restore_backup(
         &self,
         user_id: &str,
@@ -3015,13 +3057,9 @@ impl PanelService {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
         Self::require_control(&server, access)?;
+        self.ensure_actions_available(&server)?;
+        let _lock = self.lock_action(&server.id)?;
         let node = self.node_for(&server)?;
-        if node.status(&server.id).is_active() {
-            return Err(PanelError::Conflict(format!(
-                "Stop {} before restoring a backup.",
-                server.name
-            )));
-        }
         let backups = node
             .list_backups(&server.dir)
             .map_err(PanelError::Unavailable)?;
@@ -3030,6 +3068,35 @@ impl PanelService {
                 "The backup {name} is no longer in the list."
             )));
         };
+        let was_active = node.status(&server.id).is_active();
+        let mut stopped_server = false;
+        if was_active {
+            match node.stop(&server.id) {
+                StopOutcome::Sent | StopOutcome::NotRunning => {}
+                StopOutcome::Failed(error) => return Err(PanelError::Unavailable(error)),
+            }
+            let mut stopped = false;
+            for _ in 0..200 {
+                if !node.status(&server.id).is_active() {
+                    stopped = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if !stopped {
+                return Err(PanelError::Conflict(format!(
+                    "{} is still stopping. Nothing was replaced; try the restore again once it has stopped.",
+                    server.name
+                )));
+            }
+            stopped_server = true;
+            self.record_audit(
+                &user,
+                audit::action::SERVER_STOP,
+                &server.name,
+                "Stopped for a backup restore from the web panel",
+            )?;
+        }
         let properties = Self::read_properties(node.as_ref(), &server);
         let context = ArchiveContext {
             server_id: server.id.clone(),
@@ -3038,25 +3105,49 @@ impl PanelService {
             loader: server.software.clone(),
         };
         let mut progress = Vec::new();
-        let outcome = node
-            .restore_backup_with_progress(
-                BackupRestoreRequest {
-                    server_dir: server.dir.clone(),
-                    archive: backup.path.clone(),
-                    context,
-                    level: properties.level_name(),
-                },
-                &mut |fraction, message| {
-                    progress.push(format!("{:.0}% {}", (fraction * 100.0).round(), message));
-                },
-            )
-            .map_err(PanelError::BadRequest)?;
-        self.record_audit(
-            &user,
-            audit::action::BACKUP_RESTORE,
-            &server.name,
-            &format!("Restored {name} from the web panel"),
-        )?;
+        let restore_result = node.restore_backup_with_progress(
+            BackupRestoreRequest {
+                server_dir: server.dir.clone(),
+                archive: backup.path.clone(),
+                context,
+                level: properties.level_name(),
+            },
+            &mut |fraction, message| {
+                progress.push(format!("{:.0}% {}", (fraction * 100.0).round(), message));
+            },
+        );
+        let mut restarted_server = false;
+        let mut start_error = None;
+        if stopped_server {
+            match self.start_on_node(&server, &user, node.as_ref()) {
+                Ok(_) => restarted_server = true,
+                Err(error) => start_error = Some(error.message().to_string()),
+            }
+        }
+        let outcome = match restore_result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let suffix = if stopped_server {
+                    match &start_error {
+                        Some(reason) => format!(" The server could not be started again: {reason}"),
+                        None => " The server was started again.".to_string(),
+                    }
+                } else {
+                    String::new()
+                };
+                return Err(PanelError::BadRequest(format!("{error}{suffix}")));
+            }
+        };
+        let detail = match (&start_error, stopped_server) {
+            (Some(reason), _) => format!(
+                "Restored {name} from the web panel; the server could not be started again: {reason}"
+            ),
+            (None, true) => format!(
+                "Restored {name} from the web panel after stopping the server; restarted the server"
+            ),
+            (None, false) => format!("Restored {name} from the web panel"),
+        };
+        self.record_audit(&user, audit::action::BACKUP_RESTORE, &server.name, &detail)?;
         if let Ok(remaining) = node.list_backups(&server.dir) {
             self.refresh_backups(&server.id, &remaining);
         }
@@ -3070,7 +3161,135 @@ impl PanelService {
             worlds: outcome.report.worlds,
             before,
             progress,
+            stopped_server,
+            restarted_server,
+            start_error,
         })
+    }
+
+    /// Prepares a temporary ZIP of the active world folders while the server
+    /// keeps running. Autosaving is paused and the world is flushed first so
+    /// the archive is a clean snapshot. The browser downloads it in chunks
+    /// and then calls [`Self::finish_world_download`] to remove the snapshot.
+    pub fn start_world_download(
+        &self,
+        user_id: &str,
+        server_id: &str,
+    ) -> Result<WorldDownloadView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, user, access) = self.server_view(&data, user_id, server_id)?;
+        Self::require_control(&server, access)?;
+        self.ensure_actions_available(&server)?;
+        let _lock = self.lock_action(&server.id)?;
+        let node = self.node_for(&server)?;
+        let properties = Self::read_properties(node.as_ref(), &server);
+        let context = ArchiveContext {
+            server_id: server.id.clone(),
+            server_name: server.name.clone(),
+            minecraft_version: server.version.clone(),
+            loader: server.software.clone(),
+        };
+        let running = node.status(&server.id) == Status::Running;
+        let mut resume_saves = false;
+        if running && node.send(&server.id, "save-off") {
+            if node.send(&server.id, "save-all flush") {
+                resume_saves = true;
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            } else {
+                let _ = node.send(&server.id, "save-on");
+            }
+        }
+        let result = node.create_backup(BackupCreateRequest {
+            server_dir: server.dir.clone(),
+            context,
+            level: properties.level_name(),
+            world_only: true,
+            reason: Reason::Download,
+        });
+        if resume_saves {
+            let _ = node.send(&server.id, "save-on");
+        }
+        let created = result.map_err(PanelError::BadRequest)?;
+        let name = created
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "world-download.zip".to_string());
+        self.record_audit(
+            &user,
+            audit::action::WORLD_DOWNLOAD,
+            &server.name,
+            &format!("Prepared world ZIP {name} for download from the web panel"),
+        )?;
+        Ok(WorldDownloadView {
+            name,
+            size: created.manifest.size,
+            running,
+        })
+    }
+
+    /// Downloads one bounded chunk of a prepared world snapshot.
+    pub fn download_world(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        name: &str,
+        offset: u64,
+        max_bytes: u32,
+    ) -> Result<FileChunkView, PanelError> {
+        if !valid_backup_name(name) || !name.starts_with(crate::backup::WORLD_DOWNLOAD_PREFIX) {
+            return Err(PanelError::BadRequest(
+                "That world download name is not valid.".to_string(),
+            ));
+        }
+        let max_bytes = if max_bytes == 0 {
+            files::TRANSFER_CHUNK_BYTES as u32
+        } else {
+            max_bytes.min(files::TRANSFER_CHUNK_BYTES as u32)
+        };
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, user, access) = self.server_view(&data, user_id, server_id)?;
+        Self::require_control(&server, access)?;
+        let node = self.node_for(&server)?;
+        let relative = std::path::PathBuf::from("backups").join(name);
+        let chunk = node
+            .download_file_chunk(&server.dir, &relative, offset, max_bytes)
+            .map_err(PanelError::Unavailable)?;
+        if offset == 0 {
+            self.record_audit(
+                &user,
+                audit::action::WORLD_DOWNLOAD,
+                &server.name,
+                &format!("Downloaded world ZIP {name} from the web panel"),
+            )?;
+        }
+        Ok(FileChunkView {
+            path: name.to_string(),
+            offset: chunk.offset,
+            total: chunk.total,
+            data: chunk.data,
+            eof: chunk.eof,
+        })
+    }
+
+    /// Removes one temporary world snapshot after the browser download ends.
+    pub fn finish_world_download(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        name: &str,
+    ) -> Result<(), PanelError> {
+        if !valid_backup_name(name) || !name.starts_with(crate::backup::WORLD_DOWNLOAD_PREFIX) {
+            return Err(PanelError::BadRequest(
+                "That world download name is not valid.".to_string(),
+            ));
+        }
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, _user, access) = self.server_view(&data, user_id, server_id)?;
+        Self::require_control(&server, access)?;
+        let node = self.node_for(&server)?;
+        let path = server.dir.join("backups").join(name);
+        node.delete_backup(&path).map_err(PanelError::BadRequest)
     }
 
     /// Applies backup retention through the node. Only scheduled archives are
@@ -3119,6 +3338,433 @@ impl PanelService {
             removed: outcome.removed,
             cleanup_error: outcome.cleanup_error,
         })
+    }
+
+    /// Runs automatic backups whose timer is due at `now`. The server must be
+    /// running. After each new scheduled archive, the configured retention is
+    /// applied so old automatic backups are removed by plan. Returns how many
+    /// backup jobs were due and started.
+    pub fn run_due_backups(&self, now: i64) -> Result<usize, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let mut statuses = Vec::new();
+        for server in &data.config.servers {
+            let running = self
+                .node_for(server)
+                .ok()
+                .is_some_and(|node| node.status(&server.id) == Status::Running);
+            statuses.push((server.id.clone(), running));
+        }
+        let mut schedules = data.config.schedules.clone();
+        let tick = schedules.advance_backups(now, &statuses);
+        if tick.changed {
+            self.store
+                .update(&mut |data| {
+                    data.config.schedules = schedules.clone();
+                    Ok(())
+                })
+                .map_err(PanelError::Internal)?;
+        }
+        let mut count = 0;
+        for action in tick.actions {
+            if let schedule::ScheduleAction::Backup {
+                server_id,
+                keep,
+                keep_days,
+            } = action
+            {
+                self.run_scheduled_backup(&server_id, keep, keep_days, now);
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    fn run_scheduled_backup(&self, server_id: &str, keep: u32, keep_days: u32, now: i64) {
+        let Ok(data) = self.store.load() else {
+            return;
+        };
+        let Some(server) = data.config.find(server_id).cloned() else {
+            return;
+        };
+        let (outcome, detail, removed) = self.execute_scheduled_backup(&server, keep, keep_days);
+        let audit_entry = AuditEntry::new(
+            "Scheduler",
+            "system",
+            audit::action::BACKUP_CREATE,
+            server.name.clone(),
+            detail.clone(),
+        );
+        let retention_entry = (removed > 0).then(|| {
+            AuditEntry::new(
+                "Scheduler",
+                "system",
+                audit::action::BACKUP_RETENTION,
+                server.name.clone(),
+                format!(
+                    "Automatic retention removed {removed} old backup{} after the scheduled backup",
+                    if removed == 1 { "" } else { "s" }
+                ),
+            )
+        });
+        let _ = self.store.update(&mut |data| {
+            data.config
+                .schedules
+                .record_backup(server_id, now, outcome, detail.clone());
+            data.audit.push(audit_entry.clone());
+            if let Some(entry) = retention_entry.clone() {
+                data.audit.push(entry);
+            }
+            Ok(())
+        });
+        if let Ok(node) = self.node_for(&server) {
+            if let Ok(backups) = node.list_backups(&server.dir) {
+                self.refresh_backups(&server.id, &backups);
+            }
+        }
+    }
+
+    fn execute_scheduled_backup(
+        &self,
+        server: &ServerConfig,
+        keep: u32,
+        keep_days: u32,
+    ) -> (schedule::RunOutcome, String, usize) {
+        let node = match self.node_for(server) {
+            Ok(node) => node,
+            Err(error) => {
+                return (
+                    schedule::RunOutcome::Failed,
+                    format!("Automatic backup failed: {}", error.message()),
+                    0,
+                )
+            }
+        };
+        if let Some(reason) = self.nodes.action_unavailable_reason(server) {
+            return (
+                schedule::RunOutcome::Aborted,
+                format!("Automatic backup skipped: {reason}"),
+                0,
+            );
+        }
+        let _lock = match self.lock_action(&server.id) {
+            Ok(lock) => lock,
+            Err(error) => {
+                return (
+                    schedule::RunOutcome::Aborted,
+                    format!("Automatic backup skipped: {}", error.message()),
+                    0,
+                )
+            }
+        };
+        if node.status(&server.id) != Status::Running {
+            return (
+                schedule::RunOutcome::Aborted,
+                "Automatic backup skipped: the server is not running".to_string(),
+                0,
+            );
+        }
+        let properties = Self::read_properties(node.as_ref(), server);
+        let context = ArchiveContext {
+            server_id: server.id.clone(),
+            server_name: server.name.clone(),
+            minecraft_version: server.version.clone(),
+            loader: server.software.clone(),
+        };
+        let mut resume_saves = false;
+        if node.send(&server.id, "save-off") {
+            if node.send(&server.id, "save-all flush") {
+                resume_saves = true;
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            } else {
+                let _ = node.send(&server.id, "save-on");
+            }
+        }
+        let result = node.create_backup(BackupCreateRequest {
+            server_dir: server.dir.clone(),
+            context,
+            level: properties.level_name(),
+            world_only: true,
+            reason: Reason::Scheduled,
+        });
+        if resume_saves {
+            let _ = node.send(&server.id, "save-on");
+        }
+        let created = match result {
+            Ok(created) => created,
+            Err(error) => {
+                return (
+                    schedule::RunOutcome::Failed,
+                    format!("Automatic backup failed: {error}"),
+                    0,
+                )
+            }
+        };
+        let name = created
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "auto-backup.zip".to_string());
+        let prune = node
+            .prune_backups(BackupPruneRequest {
+                server_dir: server.dir.clone(),
+                retention: Retention {
+                    keep: keep.max(1),
+                    days: keep_days,
+                },
+                now: schedule::unix_now(),
+            })
+            .unwrap_or_default();
+        if let Some(error) = &prune.cleanup_error {
+            return (
+                schedule::RunOutcome::Warning,
+                format!("Automatic backup saved as {name}; cleanup failed: {error}"),
+                prune.removed,
+            );
+        }
+        let detail = if prune.removed > 0 {
+            format!(
+                "Automatic backup saved as {name}; removed {} old backup{}",
+                prune.removed,
+                if prune.removed == 1 { "" } else { "s" }
+            )
+        } else {
+            format!("Automatic backup saved as {name}")
+        };
+        (schedule::RunOutcome::Success, detail, prune.removed)
+    }
+
+    /// Lists panel access tokens for an owner. The hashes and raw values never
+    /// leave the server.
+    pub fn list_access_tokens(&self, actor_id: &str) -> Result<Vec<AccessTokenView>, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let actor = self.user(&data, actor_id)?;
+        if actor.role != Role::Owner {
+            return Err(PanelError::Forbidden(
+                "Only an owner-role account can manage remote access tokens.".to_string(),
+            ));
+        }
+        Ok(data
+            .access_tokens
+            .iter()
+            .map(|token| AccessTokenView {
+                id: token.id.clone(),
+                label: token.label.clone(),
+                created_by: token.created_by.clone(),
+                created_at: token.created_at,
+                last_used_at: token.last_used_at,
+                expires_at: token.expires_at,
+            })
+            .collect())
+    }
+
+    /// Creates a remote access token. The raw token is returned once and only
+    /// its SHA-256 hash is stored.
+    pub fn create_access_token(
+        &self,
+        actor_id: &str,
+        label: &str,
+        expires_at: Option<i64>,
+        now: i64,
+    ) -> Result<(AccessTokenView, String), PanelError> {
+        let label = label.trim();
+        if label.is_empty() {
+            return Err(PanelError::BadRequest(
+                "Give the access token a short label so you can recognise it later.".to_string(),
+            ));
+        }
+        if label.chars().count() > 60 {
+            return Err(PanelError::BadRequest(
+                "The access token label can have at most 60 characters.".to_string(),
+            ));
+        }
+        if let Some(expiry) = expires_at {
+            if expiry <= now {
+                return Err(PanelError::BadRequest(
+                    "The access token expiry must be in the future.".to_string(),
+                ));
+            }
+        }
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let actor = self.user(&data, actor_id)?;
+        if actor.role != Role::Owner {
+            return Err(PanelError::Forbidden(
+                "Only an owner-role account can manage remote access tokens.".to_string(),
+            ));
+        }
+        if data.access_tokens.len() >= 20 {
+            return Err(PanelError::Conflict(
+                "This panel already has 20 access tokens. Revoke an old token first.".to_string(),
+            ));
+        }
+        let raw = format!("cpa_{}", crate::node::token::generate());
+        let token_hash = crate::node::token::hash_token(&raw);
+        let id = format!("access-{}", crate::node::token::generate());
+        let token = panel::AccessToken {
+            id: id.clone(),
+            label: label.to_string(),
+            token_hash,
+            created_by: actor.id.clone(),
+            created_at: now,
+            last_used_at: None,
+            expires_at,
+        };
+        let view = AccessTokenView {
+            id,
+            label: token.label.clone(),
+            created_by: token.created_by.clone(),
+            created_at: now,
+            last_used_at: None,
+            expires_at,
+        };
+        self.store
+            .update(&mut |data| {
+                if !data
+                    .users
+                    .iter()
+                    .any(|user| user.id == actor_id && user.is_enabled())
+                {
+                    return Err("sign in to continue".to_string());
+                }
+                data.access_tokens.push(token.clone());
+                data.audit.push(AuditEntry::new(
+                    actor.username.clone(),
+                    actor.id.clone(),
+                    audit::action::ACCESS_TOKEN_CREATE,
+                    label.to_string(),
+                    match expires_at {
+                        Some(expiry) => {
+                            format!("Remote access token created, expires at {expiry}")
+                        }
+                        None => "Remote access token created, no expiry".to_string(),
+                    },
+                ));
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        Ok((view, raw))
+    }
+
+    /// Revokes one remote access token. Existing browser sessions stay signed
+    /// in until they end, but new external requests need another valid token.
+    pub fn revoke_access_token(&self, actor_id: &str, id: &str) -> Result<(), PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let actor = self.user(&data, actor_id)?;
+        if actor.role != Role::Owner {
+            return Err(PanelError::Forbidden(
+                "Only an owner-role account can manage remote access tokens.".to_string(),
+            ));
+        }
+        let Some(token) = data.access_tokens.iter().find(|token| token.id == id) else {
+            return Err(PanelError::NotFound(
+                "That access token no longer exists.".to_string(),
+            ));
+        };
+        let label = token.label.clone();
+        self.store
+            .update(&mut |data| {
+                data.access_tokens.retain(|token| token.id != id);
+                data.audit.push(AuditEntry::new(
+                    actor.username.clone(),
+                    actor.id.clone(),
+                    audit::action::ACCESS_TOKEN_REVOKE,
+                    label.clone(),
+                    "Remote access token revoked from the web panel",
+                ));
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        Ok(())
+    }
+
+    /// Lists active web sessions. Owners and admins see every signed-in
+    /// account; other users see only their own sessions.
+    pub fn list_sessions(
+        &self,
+        actor_id: &str,
+        current_session_id: &str,
+        now: i64,
+    ) -> Result<Vec<SessionView>, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let actor = self.user(&data, actor_id)?;
+        let can_see_all = matches!(actor.role, Role::Owner | Role::Admin);
+        let mut sessions: Vec<SessionView> = data
+            .web_sessions
+            .iter()
+            .filter(|session| session.expires_at > now)
+            .filter(|session| can_see_all || session.user_id == actor.id)
+            .filter_map(|session| {
+                let user = data.users.iter().find(|user| user.id == session.user_id)?;
+                if !user.is_enabled() {
+                    return None;
+                }
+                let id = session.public_id();
+                Some(SessionView {
+                    current: id == current_session_id,
+                    id,
+                    user_id: user.id.clone(),
+                    username: user.username.clone(),
+                    role: user.role.label().to_string(),
+                    ip: session.ip.clone(),
+                    user_agent: session.user_agent.clone(),
+                    created_at: session.created_at,
+                    last_seen_at: session.last_seen_at.max(session.created_at),
+                    expires_at: session.expires_at,
+                    via: session.via.clone(),
+                })
+            })
+            .collect();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.created_at));
+        Ok(sessions)
+    }
+
+    /// Ends one signed-in web session. A user can end their own sessions;
+    /// owners and admins can end sessions of accounts they manage.
+    pub fn revoke_session(
+        &self,
+        actor_id: &str,
+        current_session_id: &str,
+        id: &str,
+    ) -> Result<(), PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let actor = self.user(&data, actor_id)?;
+        let Some(session) = data
+            .web_sessions
+            .iter()
+            .find(|session| session.public_id() == id)
+            .cloned()
+        else {
+            return Err(PanelError::NotFound(
+                "That session is no longer signed in.".to_string(),
+            ));
+        };
+        let target = data
+            .users
+            .iter()
+            .find(|user| user.id == session.user_id)
+            .cloned()
+            .ok_or_else(|| PanelError::NotFound("That account no longer exists.".to_string()))?;
+        if target.id != actor.id && !users::can_manage_user(&actor, &target) {
+            return Err(PanelError::Forbidden(
+                "You cannot end that account's session.".to_string(),
+            ));
+        }
+        let target_name = target.username.clone();
+        let _ = current_session_id;
+        self.store
+            .update(&mut |data| {
+                data.web_sessions
+                    .retain(|candidate| candidate.token_hash != session.token_hash);
+                data.audit.push(AuditEntry::new(
+                    actor.username.clone(),
+                    actor.id.clone(),
+                    audit::action::SESSION_REVOKE,
+                    target_name.clone(),
+                    "Web session ended from the signed-in sessions list",
+                ));
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        Ok(())
     }
 
     /// Probes every non-disabled remote node that is due. Healthy nodes are

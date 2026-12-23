@@ -31,11 +31,13 @@ use crate::panel_service::{
     FsPanelStore, PanelError, PanelService, PanelStore, PreflightInput, PropertiesUpdate,
     ProvisionInput, ServerNodes, StartupUpdate,
 };
-use crate::schedule::ServerSchedules;
+use crate::schedule::{self, ServerSchedules};
 use crate::users::ShareLevel;
 
 pub const DEFAULT_PORT: u16 = 8443;
 pub const SESSION_COOKIE: &str = "crafthost_panel_session";
+pub const ACCESS_COOKIE: &str = "crafthost_access";
+pub const ACCESS_COOKIE_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 pub const SESSION_TTL_SECS: i64 = 12 * 60 * 60;
 pub const MAX_SESSIONS_PER_USER: usize = 16;
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -435,6 +437,148 @@ impl PanelWeb {
             .take(key, now)
     }
 
+    fn check_access_limit(&self, key: &str, now: i64) -> Option<u64> {
+        self.limiter
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retry_after(key, now)
+    }
+
+    fn record_access_failure(&self, key: &str, now: i64) {
+        self.limiter
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .record_failure(key, now);
+    }
+
+    fn clear_access_failures(&self, key: &str) {
+        self.limiter
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear(key);
+    }
+
+    /// True when an external request presents a valid access token in its
+    /// cookie or the X-Crafthost-Access-Token header.
+    fn external_access_allowed(&self, request: &HttpRequest, now: i64) -> bool {
+        let header = request
+            .header("x-crafthost-access-token")
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let cookie = cookie_value(request, ACCESS_COOKIE);
+        if header.is_none() && cookie.is_none() {
+            return false;
+        }
+        let Ok(data) = self.store.load() else {
+            return false;
+        };
+        header.is_some_and(|raw| access_token_matches(&data, raw, now))
+            || cookie.is_some_and(|raw| access_token_matches(&data, &raw, now))
+    }
+
+    fn exchange_access_token(
+        &self,
+        raw: &str,
+        next: &str,
+        request: &HttpRequest,
+        now: i64,
+    ) -> HttpResponse {
+        let raw = raw.trim();
+        let key = format!("access|{}", client_ip_label(request));
+        if let Some(retry) = self.check_access_limit(&key, now) {
+            return access_gate_page(429, "Too many token attempts. Try again later", next)
+                .with_header("Retry-After", retry.to_string());
+        }
+        if raw.is_empty() || raw.len() > 256 {
+            self.record_access_failure(&key, now);
+            return access_gate_page(403, "Enter the access token", next);
+        }
+        let Ok(data) = self.store.load() else {
+            return HttpResponse::error(500, "Internal server error.");
+        };
+        let Some(token) = data.access_tokens.iter().find(|token| {
+            token.expires_at.is_none_or(|expiry| expiry > now)
+                && hash_matches(&token.token_hash, raw)
+        }) else {
+            self.record_access_failure(&key, now);
+            return access_gate_page(403, "The access token is not valid or has expired", next);
+        };
+        let token_id = token.id.clone();
+        let _ = self.store.update(&mut |data| {
+            if let Some(token) = data
+                .access_tokens
+                .iter_mut()
+                .find(|item| item.id == token_id)
+            {
+                token.last_used_at = Some(now);
+            }
+            Ok(())
+        });
+        self.clear_access_failures(&key);
+        HttpResponse {
+            status: 303,
+            content_type: String::new(),
+            headers: vec![
+                (
+                    "Location".to_string(),
+                    safe_next_path(Some(next.to_string())),
+                ),
+                ("Set-Cookie".to_string(), access_cookie(raw)),
+            ],
+            body: Vec::new(),
+        }
+    }
+
+    /// Handles the token gate page and token exchange. Loopback visitors are
+    /// sent straight back to the panel.
+    fn access_page(&self, request: &HttpRequest, now: i64) -> HttpResponse {
+        let method = request.method.as_str();
+        if method == "GET" {
+            if let Ok(Some(raw)) = query_param(&request.query, "token") {
+                let next = safe_next_path(query_param(&request.query, "next").ok().flatten());
+                return self.exchange_access_token(&raw, &next, request, now);
+            }
+            if request_is_external(request) && !self.external_access_allowed(request, now) {
+                return access_gate_page(403, "", "/");
+            }
+            return HttpResponse {
+                status: 303,
+                content_type: String::new(),
+                headers: vec![("Location".to_string(), "/".to_string())],
+                body: Vec::new(),
+            };
+        }
+        if method != "POST" {
+            return method_not_allowed("GET, POST");
+        }
+        let text = String::from_utf8_lossy(&request.body).into_owned();
+        let (raw, next) = if request
+            .header("content-type")
+            .is_some_and(|value| value.to_ascii_lowercase().contains("application/json"))
+        {
+            let value: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+            (
+                value
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                safe_next_path(
+                    value
+                        .get("next")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                ),
+            )
+        } else {
+            (
+                form_value(&text, "token").unwrap_or_default(),
+                safe_next_path(form_value(&text, "next")),
+            )
+        };
+        self.exchange_access_token(&raw, &next, request, now)
+    }
+
     /// Handles one request using the current wall clock.
     pub fn handle(&self, request: &HttpRequest) -> HttpResponse {
         self.handle_at(request, crate::schedule::unix_now())
@@ -451,14 +595,28 @@ impl PanelWeb {
         if request.body.len() > MAX_BODY_BYTES {
             return HttpResponse::error(413, "The request body is too large.");
         }
-        if !request_host_allowed(request) {
+        let external = request_is_external(request);
+        if !request_host_allowed(request, external) {
             return HttpResponse::error(403, "Invalid Host header.");
         }
-        if !request_origin_allowed(request) {
+        if !request_origin_allowed(request, external) {
             return HttpResponse::error(403, "Cross-origin requests are not allowed.");
         }
         let path = request.path.as_str();
         let method = request.method.as_str();
+        if path == "/access" {
+            return self.access_page(request, now);
+        }
+        if external && !is_node_protocol_path(path) && !self.external_access_allowed(request, now) {
+            if path == "/api" || path.starts_with("/api/") {
+                return HttpResponse::error(
+                    403,
+                    "Enter the panel access token to use the panel from another device.",
+                );
+            }
+            let next = safe_next_path(Some(format!("{path}?{}", request.query)));
+            return access_gate_page(403, "", &next);
+        }
         if path == "/" || path == "/index.html" {
             if method != "GET" {
                 return method_not_allowed("GET");
@@ -713,6 +871,61 @@ impl PanelWeb {
             }
             let body: ApiKeyRevokeBody = parse_json_body(request)?;
             self.service.revoke_api_key(&user.id, &body.id)?;
+            return Ok(HttpResponse::json(200, &json!({ "ok": true })));
+        }
+        if request.path == "/api/access" {
+            if method != "GET" {
+                return Ok(method_not_allowed("GET"));
+            }
+            let tokens = self.service.list_access_tokens(&user.id)?;
+            return Ok(HttpResponse::json(
+                200,
+                &json!({ "tokens": tokens, "loopback_only": false }),
+            ));
+        }
+        if request.path == "/api/access/token" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: AccessTokenCreateBody = parse_json_body(request)?;
+            let (token, raw) =
+                self.service
+                    .create_access_token(&user.id, &body.label, body.expires_at, now)?;
+            return Ok(HttpResponse::json(
+                201,
+                &json!({ "ok": true, "token": token, "raw": raw }),
+            ));
+        }
+        if request.path == "/api/access/revoke" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: AccessTokenRevokeBody = parse_json_body(request)?;
+            self.service.revoke_access_token(&user.id, &body.id)?;
+            return Ok(HttpResponse::json(200, &json!({ "ok": true })));
+        }
+        if request.path == "/api/sessions" {
+            if method != "GET" {
+                return Ok(method_not_allowed("GET"));
+            }
+            let current_id = session
+                .as_ref()
+                .map(|session| session.public_id())
+                .unwrap_or_default();
+            let sessions = self.service.list_sessions(&user.id, &current_id, now)?;
+            return Ok(HttpResponse::json(200, &json!({ "sessions": sessions })));
+        }
+        if request.path == "/api/sessions/revoke" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: SessionRevokeBody = parse_json_body(request)?;
+            let current_id = session
+                .as_ref()
+                .map(|session| session.public_id())
+                .unwrap_or_default();
+            self.service
+                .revoke_session(&user.id, &current_id, &body.id)?;
             return Ok(HttpResponse::json(200, &json!({ "ok": true })));
         }
         if request.path == "/api/account/totp/begin" {
@@ -1283,6 +1496,38 @@ impl PanelWeb {
                     .prune_backups(&user.id, &server_id, body.keep, body.days)?;
                 HttpResponse::json(200, &view)
             }
+            ("POST", Some("world-download"), None) => {
+                if !request.body.is_empty() {
+                    let _: Value = parse_json_body(request)?;
+                }
+                let view = self.service.start_world_download(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
+            ("GET", Some("world-download"), None) => {
+                let name = query_param(&request.query, "name")?.unwrap_or_default();
+                let offset = match query_param(&request.query, "offset")? {
+                    Some(value) if !value.is_empty() => value.parse::<u64>().map_err(|_| {
+                        PanelError::BadRequest("The download offset is not valid.".to_string())
+                    })?,
+                    _ => 0,
+                };
+                let max = match query_param(&request.query, "max")? {
+                    Some(value) if !value.is_empty() => value.parse::<u32>().map_err(|_| {
+                        PanelError::BadRequest("The download chunk size is not valid.".to_string())
+                    })?,
+                    _ => 0,
+                };
+                let chunk = self
+                    .service
+                    .download_world(&user.id, &server_id, &name, offset, max)?;
+                HttpResponse::json(200, &chunk)
+            }
+            ("POST", Some("world-download"), Some("finish")) => {
+                let body: WorldDownloadFinishBody = parse_json_body(request)?;
+                self.service
+                    .finish_world_download(&user.id, &server_id, &body.name)?;
+                HttpResponse::json(200, &json!({ "ok": true }))
+            }
             ("GET", Some("backups"), Some("download")) => {
                 let name = query_param(&request.query, "name")?.unwrap_or_default();
                 let offset = match query_param(&request.query, "offset")? {
@@ -1346,6 +1591,7 @@ impl PanelWeb {
             ("GET", Some("backups"), Some("create")) => method_not_allowed("POST"),
             ("GET", Some("backups"), Some("restore")) => method_not_allowed("POST"),
             ("GET", Some("backups"), Some("prune")) => method_not_allowed("POST"),
+            ("GET", Some("world-download"), Some("finish")) => method_not_allowed("POST"),
             ("POST", Some("backups"), Some("download")) => method_not_allowed("GET"),
             ("GET", Some("delete"), None)
             | ("GET", Some("eula"), None)
@@ -1559,11 +1805,16 @@ impl PanelWeb {
                 for_user.retain(|(hash, _)| hash != &oldest);
             }
             data.web_sessions.push(WebSession {
+                id: format!("sess-{}", generate()),
                 token_hash: token_hash.clone(),
                 csrf_token: csrf_for_session.clone(),
                 user_id: user_id.clone(),
                 created_at: now,
                 expires_at,
+                ip: client_ip_label(request),
+                user_agent: client_user_agent(request),
+                last_seen_at: now,
+                via: "Password sign-in".to_string(),
             });
             data.audit.push(AuditEntry::new(
                 current.username.clone(),
@@ -1674,11 +1925,16 @@ impl PanelWeb {
                 for_user.retain(|(hash, _)| hash != &oldest);
             }
             data.web_sessions.push(WebSession {
+                id: format!("sess-{}", generate()),
                 token_hash: token_hash.clone(),
                 csrf_token: csrf.clone(),
                 user_id: user_id.clone(),
                 created_at: now,
                 expires_at,
+                ip: client_ip_label(request),
+                user_agent: client_user_agent(request),
+                last_seen_at: now,
+                via: "Desktop sign-in".to_string(),
             });
             data.auto_login_tokens
                 .retain(|token| token.user_id != user_id);
@@ -1714,7 +1970,21 @@ impl PanelWeb {
             Err(error) => return HttpResponse::error(500, error),
         };
         let token = cookie_value(request, SESSION_COOKIE);
-        if let Some((session, user)) = self.authenticated(request, &data, now) {
+        if let Some((mut session, user)) = self.authenticated(request, &data, now) {
+            if now.saturating_sub(session.last_seen_at) >= 30 {
+                let hash = session.token_hash.clone();
+                let _ = self.store.update(&mut |data| {
+                    if let Some(stored) = data
+                        .web_sessions
+                        .iter_mut()
+                        .find(|candidate| candidate.token_hash == hash)
+                    {
+                        stored.last_seen_at = now;
+                    }
+                    Ok(())
+                });
+                session.last_seen_at = now;
+            }
             return HttpResponse::json(
                 200,
                 &json!({
@@ -1722,6 +1992,9 @@ impl PanelWeb {
                     "user": user_json(&user),
                     "csrf_token": session.csrf_token,
                     "expires_at": session.expires_at,
+                    "session_id": session.public_id(),
+                    "ip": session.ip,
+                    "via": session.via,
                 }),
             );
         }
@@ -1844,6 +2117,24 @@ struct ApiKeyRevokeBody {
 }
 
 #[derive(Deserialize)]
+struct AccessTokenCreateBody {
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    expires_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct AccessTokenRevokeBody {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct SessionRevokeBody {
+    id: String,
+}
+
+#[derive(Deserialize)]
 struct TotpBeginBody {
     #[serde(default)]
     current_password: String,
@@ -1892,6 +2183,11 @@ struct PruneBackupsBody {
     keep: u32,
     #[serde(default)]
     days: u32,
+}
+
+#[derive(Deserialize)]
+struct WorldDownloadFinishBody {
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -2195,17 +2491,37 @@ fn loopback_authority(authority: &str) -> bool {
     )
 }
 
-fn request_host_allowed(request: &HttpRequest) -> bool {
+/// Any syntactically valid Host authority for a request that reached the panel
+/// from another device or through a reverse proxy. Loopback requests still
+/// accept only loopback names, so DNS rebinding cannot reach the local panel.
+fn external_authority(authority: &str) -> bool {
+    let authority = authority.trim();
+    !authority.is_empty()
+        && authority.len() <= 255
+        && authority.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'.' | b'-' | b'_' | b':' | b'[' | b']' | b'%')
+        })
+}
+
+fn request_host_allowed(request: &HttpRequest, external: bool) -> bool {
     match request.header("host") {
         None => true,
-        Some(host) => loopback_authority(host),
+        Some(host) => {
+            if external {
+                external_authority(host)
+            } else {
+                loopback_authority(host)
+            }
+        }
     }
 }
 
-/// Rejects cross-origin browser requests in addition to the CSRF token. An
-/// Origin, when present, must be an http(s) loopback origin. Sec-Fetch-Site, when
-/// present, must say same-origin or none.
-fn request_origin_allowed(request: &HttpRequest) -> bool {
+/// Rejects cross-origin browser requests in addition to the CSRF token. Local
+/// requests must come from a loopback origin. Requests from another device or
+/// tunnel may use a valid http(s) origin; the access-token cookie and CSRF
+/// token still guard state-changing calls.
+fn request_origin_allowed(request: &HttpRequest, external: bool) -> bool {
     if let Some(origin) = request.header("origin") {
         let lower = origin.trim().to_ascii_lowercase();
         let rest = lower
@@ -2215,7 +2531,11 @@ fn request_origin_allowed(request: &HttpRequest) -> bool {
             return false;
         };
         let authority = rest.split('/').next().unwrap_or("");
-        if !loopback_authority(authority) {
+        if external {
+            if !external_authority(authority) {
+                return false;
+            }
+        } else if !loopback_authority(authority) {
             return false;
         }
     }
@@ -2226,6 +2546,112 @@ fn request_origin_allowed(request: &HttpRequest) -> bool {
         }
     }
     true
+}
+
+fn forwarded_ip(request: &HttpRequest) -> Option<IpAddr> {
+    for name in ["cf-connecting-ip", "x-forwarded-for", "x-real-ip"] {
+        let Some(value) = request.header(name) else {
+            continue;
+        };
+        let first = value.split(',').next().unwrap_or("").trim();
+        if let Ok(ip) = first.parse::<IpAddr>() {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+/// Effective client address. A directly connected non-loopback peer is never
+/// overwritten by headers. A loopback reverse proxy may report the real phone or
+/// tunnel visitor through a forwarding header.
+fn effective_client_ip(request: &HttpRequest) -> Option<IpAddr> {
+    match request.remote_ip {
+        Some(ip) if !ip.is_loopback() => Some(ip),
+        direct => forwarded_ip(request).or(direct),
+    }
+}
+
+fn request_is_external(request: &HttpRequest) -> bool {
+    effective_client_ip(request).is_some_and(|ip| !ip.is_loopback())
+}
+
+fn client_ip_label(request: &HttpRequest) -> String {
+    effective_client_ip(request)
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "local".to_string())
+}
+
+fn client_user_agent(request: &HttpRequest) -> String {
+    request
+        .header("user-agent")
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(200)
+        .collect()
+}
+
+fn is_node_protocol_path(path: &str) -> bool {
+    matches!(
+        path,
+        crate::node::NODE_REGISTER_PATH
+            | crate::node::NODE_HEARTBEAT_PATH
+            | crate::node::NODE_OFFLINE_PATH
+    )
+}
+
+fn access_token_matches(data: &PanelData, raw: &str, now: i64) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 256
+        && data.access_tokens.iter().any(|token| {
+            token.expires_at.is_none_or(|expiry| expiry > now)
+                && hash_matches(&token.token_hash, raw)
+        })
+}
+
+fn access_cookie(token: &str) -> String {
+    format!(
+        "{ACCESS_COOKIE}={token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={ACCESS_COOKIE_TTL_SECS}"
+    )
+}
+
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn access_gate_page(status: u16, error: &str, next: &str) -> HttpResponse {
+    let error_html = if error.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<p class=\"error\" role=\"alert\">{}.</p>",
+            html_escape(error.trim_end_matches('.'))
+        )
+    };
+    let html = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Crafthost Panel - Access token</title><style>body{{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:#201f1d;color:#e7e1d6;font:14px/1.5 'Segoe UI',system-ui,sans-serif;box-sizing:border-box}}main{{width:min(400px,100%);padding:24px;background:#252320;border:1px solid #39352e;border-radius:6px}}h1{{margin:0 0 8px;color:#f5efe4;font-size:20px}}.lead{{margin:0 0 14px;color:#a09788;font-size:13px}}.error{{margin:0 0 12px;color:#cf7b68;font-size:13px}}form{{display:flex;flex-direction:column;gap:8px}}label{{color:#baae9a;font-size:12px}}input{{width:100%;padding:9px 10px;background:#181715;color:#e7e1d6;border:1px solid #39352e;border-radius:4px;font:inherit;box-sizing:border-box}}button{{margin-top:8px;padding:8px 12px;background:#d9a441;color:#181510;border:1px solid #d9a441;border-radius:4px;font:inherit;font-weight:650;cursor:pointer}}small{{display:block;margin-top:12px;color:#a09788;font-size:12px}}</style></head><body><main><h1>Crafthost Panel</h1><p class=\"lead\">This panel is reachable from other devices only with an access token. Enter the token you created under Your account.</p>{}<form method=\"post\" action=\"/access\"><input type=\"hidden\" name=\"next\" value=\"{}\"><label for=\"access-token\">Access token</label><input id=\"access-token\" name=\"token\" type=\"password\" autocomplete=\"off\" maxlength=\"256\" required autofocus><button type=\"submit\">Continue</button></form><small>{} </small></main></body></html>",
+                error_html,
+        html_escape(next),
+        "After the token is accepted, sign in with your account."
+    );
+    HttpResponse::text(status, "text/html; charset=utf-8", &html)
+}
+
+fn form_value(body: &str, key: &str) -> Option<String> {
+    for pair in body.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode(name, true).ok().as_deref() == Some(key) {
+            return percent_decode(value, true).ok();
+        }
+    }
+    None
 }
 
 fn parse_role(raw: &str) -> Result<crate::users::Role, PanelError> {
@@ -2898,6 +3324,7 @@ pub struct PanelServer {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     health_thread: Option<JoinHandle<()>>,
+    scheduler_thread: Option<JoinHandle<()>>,
 }
 
 impl PanelServer {
@@ -2955,6 +3382,27 @@ impl PanelServer {
                 }
             })
             .map_err(|error| format!("could not start the panel health thread: {error}"))?;
+        let scheduler_web = Arc::clone(&web);
+        let scheduler_stop = Arc::clone(&stop);
+        let scheduler_thread = thread::Builder::new()
+            .name("crafthost-panel-scheduler".to_string())
+            .spawn(move || {
+                while !scheduler_stop.load(Ordering::SeqCst) {
+                    for _ in 0..50 {
+                        if scheduler_stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    if scheduler_stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let _ = scheduler_web
+                        .service()
+                        .run_due_backups(schedule::unix_now());
+                }
+            })
+            .map_err(|error| format!("could not start the panel schedule thread: {error}"))?;
         let thread = thread::Builder::new()
             .name("crafthost-panel".to_string())
             .spawn(move || accept_loop(listener, tls_config, web, loop_stop))
@@ -2964,6 +3412,7 @@ impl PanelServer {
             stop,
             thread: Some(thread),
             health_thread: Some(health_thread),
+            scheduler_thread: Some(scheduler_thread),
         })
     }
 }
@@ -2987,6 +3436,9 @@ impl Drop for PanelServer {
         if let Some(thread) = self.health_thread.take() {
             let _ = thread.join();
         }
+        if let Some(thread) = self.scheduler_thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -2995,13 +3447,44 @@ fn start_panel_with_port(
     port: u16,
     allow_ephemeral: bool,
 ) -> Result<PanelServer, String> {
+    start_panel_on(data_dir, port, allow_ephemeral, None)
+}
+
+fn start_panel_on(
+    data_dir: PathBuf,
+    port: u16,
+    allow_ephemeral: bool,
+    bind: Option<IpAddr>,
+) -> Result<PanelServer, String> {
     if !allow_ephemeral {
         validate_port(port)?;
     }
-    let addr = loopback_addr(port);
-    ensure_loopback(addr.ip())?;
+    let addr = match bind {
+        Some(ip) => SocketAddr::new(ip, port),
+        None => loopback_addr(port),
+    };
     let data = panel::load_from(&data_dir)?;
-    let _ = data;
+    if addr.ip().is_loopback() {
+        ensure_loopback(addr.ip())?;
+    } else {
+        if addr.ip().is_unspecified() || addr.ip().is_multicast() {
+            return Err(
+                "Use one specific LAN address with --bind. The panel refuses wildcard listeners."
+                    .to_string(),
+            );
+        }
+        let now = schedule::unix_now();
+        let has_token = data
+            .access_tokens
+            .iter()
+            .any(|token| token.expires_at.is_none_or(|expiry| expiry > now));
+        if !has_token {
+            return Err(
+                "Remote access needs an access token. Start the panel on 127.0.0.1, create a token under Your account, then start again with --bind."
+                    .to_string(),
+            );
+        }
+    }
     let identity = crate::node::ensure_identity(&data_dir)?;
     let panel_token = NodeToken::load_or_create_panel(&data_dir)?;
     let local = Arc::new(LocalNode::new(
@@ -3027,7 +3510,9 @@ fn start_panel_with_port(
     let bound = listener
         .local_addr()
         .map_err(|error| format!("could not read the panel listener address: {error}"))?;
-    ensure_loopback(bound.ip())?;
+    if bound.ip().is_loopback() {
+        ensure_loopback(bound.ip())?;
+    }
     PanelServer::start_on(listener, tls_config, web, bound)
 }
 
@@ -3035,6 +3520,17 @@ fn start_panel_with_port(
 /// `crafthost-panel` binary calls this after an explicit owner start.
 pub fn start_panel(data_dir: PathBuf, port: u16) -> Result<PanelServer, String> {
     start_panel_with_port(data_dir, port, false)
+}
+
+/// Starts the HTTPS web panel on a specific bind address. A non-loopback
+/// address is only accepted when the data folder already has an access token,
+/// and wildcard addresses are refused.
+pub fn start_panel_with_bind(
+    data_dir: PathBuf,
+    port: u16,
+    bind: Option<IpAddr>,
+) -> Result<PanelServer, String> {
+    start_panel_on(data_dir, port, false, bind)
 }
 
 /// Starts the HTTPS web panel on a free loopback port chosen by the OS. The

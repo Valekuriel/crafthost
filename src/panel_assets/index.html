@@ -25,7 +25,7 @@
       <input id="login-code" name="code" type="text" inputmode="text" autocomplete="one-time-code" maxlength="16" placeholder="123456">
       <button id="login-submit" class="btn primary wide" type="submit">Sign in</button>
       <p id="login-error" class="error" role="alert" hidden></p>
-      <p class="muted small login-note">The panel listens on 127.0.0.1 only. It uses the accounts from the Crafthost panel store.</p>
+      <p class="muted small login-note">The panel listens on 127.0.0.1 by default. Access from a phone or tunnel needs an access token. It uses the accounts from the Crafthost panel store.</p>
     </form>
   </main>
 
@@ -35,7 +35,7 @@
         <span class="brand-mark" aria-hidden="true">C</span>
         <div>
           <h1>Crafthost Panel</h1>
-          <p class="muted small">Local HTTPS panel</p>
+          <p class="muted small">HTTPS panel</p>
         </div>
       </div>
       <div class="topbar-right">
@@ -312,6 +312,31 @@
               <ul id="account-key-list" class="key-list"></ul>
               <p id="account-key-error" class="error" role="alert" hidden></p>
               <p id="account-key-success" class="notice" role="status" hidden></p>
+            </form>
+            <form id="account-access-form" class="account-form" hidden>
+              <h3>Remote access tokens</h3>
+              <p class="muted small">A phone on the same network or a tunnel must enter one of these tokens before the panel opens. Create a token here while the panel runs on 127.0.0.1, then start <code>crafthost-panel --bind &lt;LAN address&gt;</code>. Only owners can manage tokens.</p>
+              <label for="account-access-label">Token label</label>
+              <input id="account-access-label" type="text" maxlength="60" placeholder="Phone at home">
+              <label for="account-access-expires">Expires on (optional)</label>
+              <input id="account-access-expires" type="date">
+              <button id="account-access-submit" class="btn small primary" type="submit">Create token</button>
+              <div id="account-access-created" hidden>
+                <p class="notice">Copy this token now. It is shown once and cannot be recovered.</p>
+                <p><code id="account-access-token"></code></p>
+                <button id="account-access-copy" class="btn small" type="button">Copy token</button>
+              </div>
+              <ul id="account-access-list" class="key-list"></ul>
+              <p id="account-access-error" class="error" role="alert" hidden></p>
+              <p id="account-access-success" class="notice" role="status" hidden></p>
+            </form>
+            <form id="account-sessions-form" class="account-form">
+              <h3>Signed-in sessions</h3>
+              <p class="muted small">Who is signed in to this web panel right now, from which address and how. Ending a session signs that browser out.</p>
+              <ul id="account-session-list" class="key-list session-list"></ul>
+              <p id="account-sessions-empty" class="muted small" hidden>No active web sessions.</p>
+              <p id="account-sessions-error" class="error" role="alert" hidden></p>
+              <p id="account-sessions-success" class="notice" role="status" hidden></p>
             </form>
           </div>
         </section>
@@ -610,6 +635,7 @@
           <section id="backups-panel" class="panel" hidden>
             <div class="toolbar">
               <button id="backup-create" class="btn small primary" type="button">Create backup</button>
+              <button id="backup-world-download" class="btn small" type="button">Download world ZIP</button>
               <button id="backup-refresh" class="btn small" type="button">Refresh</button>
               <span class="retention-controls">
                 <label for="backup-keep">Keep</label>
@@ -620,6 +646,7 @@
               </span>
             </div>
             <p id="backup-note" class="muted small" role="status" hidden></p>
+            <p id="backup-schedule-status" class="muted small backup-schedule-status"></p>
             <p id="backup-error" class="error" role="alert" hidden></p>
             <table class="dense">
               <thead><tr><th>Backup</th><th>Created</th><th>Size</th><th>Reason</th><th></th></tr></thead>
@@ -744,7 +771,7 @@
               <strong>Schedules</strong>
               <button id="schedules-refresh" class="btn small" type="button">Refresh</button>
             </div>
-            <p class="muted small">These are the same schedules the desktop app runs. Use 0 minutes to turn off an interval.</p>
+            <p class="muted small">The web panel runs due automatic backups and their retention while it is open. Other scheduled actions run in the desktop app. Use 0 minutes to turn off an interval; the desktop app rotates old automatic backups after each scheduled backup, and manual Apply retention always asks first.</p>
             <p id="schedules-note" class="muted small" role="status" hidden></p>
             <form id="schedules-form" class="schedule-form">
               <div class="panel-section">

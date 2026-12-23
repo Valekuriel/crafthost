@@ -5,6 +5,25 @@ Publisher: Valekuriel.
 
 ## Unreleased
 
+- Automatic backups in the web panel now run on the server's schedule while
+  the panel is open: the Backups view shows the next and last automatic run
+  and the retention plan, and each scheduled backup removes old automatic
+  archives by plan. Manual deletion and Apply retention still ask first;
+  manual and before-restore backups are never removed automatically.
+- Restoring a backup from the web panel now stops a running server, saves the
+  current world as a before-restore copy, restores the chosen archive and
+  starts the server again. The report says whether the server was stopped and
+  restarted, and shows a start error if it could not be started again.
+- The Backups view can download the current world as a ZIP while the server
+  keeps running. The panel pauses autosaving, flushes the world, builds a
+  clean snapshot, and removes the temporary ZIP after the download.
+- The web panel can be reached from a phone on the same network or through a
+  tunnel with an access token created under Your account. External requests
+  without a valid token get a token page or 403; tokens are stored hashed,
+  expire when set, are audited and can be revoked. `crafthost-panel --bind
+  <LAN address>` listens on one specific address only when a token exists.
+  Your account also lists signed-in sessions with address, source and time,
+  and lets owners and admins end sessions.
 - Switching a server between Vanilla, Paper, Fabric, Quilt, Forge and NeoForge
   or to another Minecraft version now keeps worlds, player data,
   `server.properties`, whitelist, OPs, permissions and resource packs. A full

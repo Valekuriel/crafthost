@@ -22,6 +22,9 @@
     account: null,
     roles: {},
     apiKeys: [],
+    accessTokens: [],
+    sessions: [],
+    sessionInfo: null,
     totpSetup: null,
     totpRecovery: [],
     auditEntries: [],
@@ -232,6 +235,9 @@
     closeFeedback(true, false);
     state.csrf = '';
     state.user = null;
+    state.sessionInfo = null;
+    state.accessTokens = [];
+    state.sessions = [];
     state.accounts = [];
     state.account = null;
     state.totpSetup = null;
@@ -247,10 +253,20 @@
     return !!state.user && ['Owner', 'Admin'].includes(state.user.role);
   }
 
+  function renderWho() {
+    if (!state.user) {
+      $('who').textContent = '';
+      return;
+    }
+    const info = state.sessionInfo;
+    const where = info && info.ip ? ` · ${info.ip}${info.via ? ` (${info.via})` : ''}` : '';
+    $('who').textContent = `${state.user.username} · ${state.user.role}${where}`;
+  }
+
   function showApp() {
     $('login-view').hidden = true;
     $('app-view').hidden = false;
-    $('who').textContent = `${state.user.username} · ${state.user.role}`;
+    renderWho();
     const allowed = canSeeAccounts();
     $('accounts-button').hidden = !allowed;
     $('mobile-accounts').hidden = !allowed;
@@ -274,6 +290,7 @@
       const data = await response.json();
       state.csrf = data.csrf_token || '';
       state.user = data.user;
+      state.sessionInfo = data;
       showApp();
       if (state.user.must_change_password) {
         await loadAccount();
@@ -299,6 +316,11 @@
       });
       state.csrf = data.csrf_token || '';
       state.user = data.user;
+      try {
+        state.sessionInfo = await api('/api/session');
+      } catch (_) {
+        state.sessionInfo = null;
+      }
       showApp();
       if (state.user.must_change_password) {
         await loadAccount();
@@ -1613,30 +1635,62 @@
     const blockReason = backupWriteBlock(server);
     const create = $('backup-create');
     const prune = $('backup-prune');
+    const world = $('backup-world-download');
     create.disabled = !!blockReason;
     prune.disabled = !!blockReason;
-    if (blockReason) {
-      create.title = blockReason;
-      prune.title = blockReason;
-    } else {
-      create.removeAttribute('title');
-      prune.removeAttribute('title');
+    world.disabled = !!blockReason;
+    for (const [button, title] of [[create, blockReason], [prune, blockReason], [world, blockReason]]) {
+      if (title) button.title = title;
+      else button.removeAttribute('title');
     }
     let note = blockReason;
     if (!note && server && server.active) {
-      note = 'Stop the server before restoring a backup.';
+      note = 'Restoring stops the server, saves the current world, applies the backup and starts the server again. Download world ZIP works while the server runs.';
     }
     $('backup-note').textContent = note;
     $('backup-note').hidden = !note;
+  }
+
+  function renderBackupScheduleStatus(schedule) {
+    const box = $('backup-schedule-status');
+    if (!schedule || !schedule.backup) {
+      box.textContent = '';
+      return;
+    }
+    const backup = schedule.backup;
+    const enabled = !!backup.daily || (backup.interval_minutes || 0) > 0;
+    let plan = 'Automatic backups are off.';
+    if (backup.daily) {
+      plan = `Automatic backups daily at ${String(backup.daily.hour).padStart(2, '0')}:${String(backup.daily.minute).padStart(2, '0')}.`;
+    } else if ((backup.interval_minutes || 0) > 0) {
+      const minutes = backup.interval_minutes;
+      plan = minutes % 60 === 0
+        ? `Automatic backups every ${minutes / 60} hour${minutes === 60 ? '' : 's'}.`
+        : `Automatic backups every ${minutes} minutes.`;
+    }
+    const parts = [plan];
+    if (enabled) {
+      parts.push(`Next: ${backup.next_run ? formatTime(backup.next_run) : 'waiting for the server to run'}.`);
+      const last = backup.last_run;
+      if (last && last.at) {
+        parts.push(`Last: ${formatTime(last.at)} · ${String(last.outcome || 'unknown').replace(/_/g, ' ')}${last.detail ? ` · ${last.detail}` : ''}.`);
+      }
+      parts.push(`Keeps ${backup.retention || 5} automatic backup${backup.retention === 1 ? '' : 's'}${(backup.retention_days || 0) > 0 ? ` and ${backup.retention_days} days` : ''}; older automatic backups are removed after each scheduled run. Confirmations are required for manual deletion and Apply retention.`);
+    }
+    box.textContent = parts.join(' ');
   }
 
   async function loadBackups() {
     const server = currentServer();
     if (!server) return;
     try {
-      const data = await api(`/api/servers/${encodeURIComponent(server.id)}/backups`);
+      const [data, schedule] = await Promise.all([
+        api(`/api/servers/${encodeURIComponent(server.id)}/backups`),
+        api(`/api/servers/${encodeURIComponent(server.id)}/schedules`).catch(() => null),
+      ]);
       setBackupError('');
       renderBackups(data.backups || []);
+      renderBackupScheduleStatus(schedule);
     } catch (error) {
       if (error.status !== 401) {
         setBackupError(error.message);
@@ -1651,7 +1705,7 @@
     rows.replaceChildren();
     const server = currentServer();
     const blockReason = backupWriteBlock(server);
-    const restoreBlock = blockReason || (server && server.active ? 'Stop the server before restoring a backup.' : '');
+    const restoreBlock = blockReason;
     for (const backup of backups) {
       const row = el('tr');
       const nameCell = el('td', '', backup.name);
@@ -1678,7 +1732,7 @@
         if (restoreBlock) restore.title = restoreBlock;
         restore.addEventListener('click', async () => {
           if (restoreBlock) return;
-          if (!window.confirm(`Restore backup ${backup.name}? The server must be stopped. A before-restore copy is kept on the node.`)) return;
+          if (!window.confirm(`Restore backup ${backup.name}? If the server is running it is stopped first, the current world is saved as a before-restore copy, then this backup is restored and the server is started again.`)) return;
           restore.disabled = true;
           setBackupError('');
           try {
@@ -1688,8 +1742,12 @@
             });
             const worlds = (result.worlds || []).join(', ');
             const before = result.before ? ` Undo copy: ${result.before}.` : '';
+            const stopped = result.stopped_server ? ' Server stopped before restore.' : '';
+            const restarted = result.restarted_server ? ' Server started again.' : '';
+            const startError = result.start_error ? ` Start failed: ${result.start_error}.` : '';
             const steps = (result.progress || []).join(' · ');
-            showNotice(`Restored ${backup.name}${worlds ? ` (${worlds})` : ''}.${before}${steps ? ` ${steps}` : ''}`);
+            showNotice(`Restored ${backup.name}${worlds ? ` (${worlds})` : ''}.${stopped}${restarted}${startError}${before}${steps ? ` ${steps}` : ''}`);
+            await loadServers();
             await loadBackups();
           } catch (error) {
             if (error.status !== 401) {
@@ -1705,7 +1763,7 @@
         if (blockReason) remove.title = blockReason;
         remove.addEventListener('click', async () => {
           if (blockReason) return;
-          if (!window.confirm(`Delete backup ${backup.name}?`)) return;
+          if (!window.confirm(`Delete backup ${backup.name}? This permanently removes the archive from the node and cannot be undone.`)) return;
           remove.disabled = true;
           setBackupError('');
           try {
@@ -1764,6 +1822,61 @@
     }
   }
 
+  async function downloadWorld(button) {
+    const server = currentServer();
+    if (!server) return;
+    const blockReason = backupWriteBlock(server);
+    if (blockReason) {
+      setBackupError(blockReason);
+      return;
+    }
+    if (button) button.disabled = true;
+    let prepared = null;
+    try {
+      setBackupError('');
+      prepared = await api(`/api/servers/${encodeURIComponent(server.id)}/world-download`, { method: 'POST', body: {} });
+      const parts = [];
+      let offset = 0;
+      for (;;) {
+        const chunk = await api(`/api/servers/${encodeURIComponent(server.id)}/world-download?name=${encodeURIComponent(prepared.name)}&offset=${offset}`);
+        const bytes = base64ToBytes(chunk.data);
+        parts.push(bytes);
+        offset = chunk.offset + bytes.length;
+        if (chunk.eof || bytes.length === 0) break;
+      }
+      const blob = new Blob(parts, { type: 'application/zip' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = prepared.name.replace(/^world-download-/, 'world-');
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const stateNote = prepared.running ? 'Server kept running; autosave was flushed for a clean snapshot.' : 'Server was stopped.';
+      showNotice(`Downloaded world ZIP ${prepared.name} (${formatBytes(prepared.size)}). ${stateNote}`);
+    } catch (error) {
+      if (error.status !== 401) {
+        setBackupError(error.message);
+        showNotice(error.message, true);
+      }
+    } finally {
+      if (prepared && prepared.name) {
+        try {
+          await api(`/api/servers/${encodeURIComponent(server.id)}/world-download/finish`, {
+            method: 'POST',
+            body: { name: prepared.name },
+          });
+        } catch (_) {
+          // The next download or panel start removes old temporary snapshots.
+        }
+      }
+      if (button) button.disabled = false;
+      renderBackupControls();
+    }
+  }
+
+  $('backup-world-download').addEventListener('click', () => downloadWorld($('backup-world-download')));
   $('backup-refresh').addEventListener('click', loadBackups);
   $('backup-prune').addEventListener('click', async () => {
     const server = currentServer();
@@ -1775,7 +1888,7 @@
     }
     const keep = Number($('backup-keep').value);
     const days = Number($('backup-days').value);
-    if (!window.confirm(`Remove automatic backups beyond ${keep} kept and ${days} days? Manual and before-restore backups are kept.`)) return;
+    if (!window.confirm(`Remove automatic backups beyond ${keep} kept and ${days} days? Manual and before-restore backups are kept. This cannot be undone.`)) return;
     const button = $('backup-prune');
     button.disabled = true;
     setBackupError('');
@@ -3854,6 +3967,13 @@
     }
     renderAccount();
     await loadApiKeys();
+    await loadSessions();
+    if (state.user && state.user.role === 'Owner') {
+      await loadAccessTokens();
+    } else {
+      state.accessTokens = [];
+      $('account-access-form').hidden = true;
+    }
   }
 
   function renderAccount() {
@@ -3862,6 +3982,7 @@
     $('account-username').value = account.username;
     $('account-summary').textContent = `${account.username} · ${account.role} · created ${formatTime(account.created_at)} · last seen ${account.last_seen_at ? formatTime(account.last_seen_at) : 'never'}`;
     renderRoleHelp($('account-role-help'), state.roles);
+    $('account-access-form').hidden = !(state.user && state.user.role === 'Owner');
     $('account-current-hint').textContent = account.must_change_password
       ? 'An administrator reset your password. Enter that password and choose a new one.'
       : account.password_set
@@ -3930,6 +4051,95 @@
       item.append(revoke);
       list.append(item);
     }
+  }
+
+  async function loadAccessTokens() {
+    if (!state.user || state.user.role !== 'Owner') return;
+    try {
+      const data = await api('/api/access');
+      state.accessTokens = data.tokens || [];
+    } catch (error) {
+      if (error.status !== 401) showAccountMessage('access', error.message, true);
+      return;
+    }
+    renderAccessTokens();
+  }
+
+  function renderAccessTokens() {
+    const list = $('account-access-list');
+    list.replaceChildren();
+    for (const token of state.accessTokens) {
+      const item = el('li');
+      const info = el('div');
+      info.append(el('strong', '', token.label));
+      info.append(el('div', 'muted', `Created by ${token.created_by} · ${formatTime(token.created_at)} · last used ${token.last_used_at ? formatTime(token.last_used_at) : 'never'} · expires ${token.expires_at ? formatTime(token.expires_at) : 'never'}`));
+      item.append(info);
+      const revoke = el('button', 'btn small', 'Revoke');
+      revoke.type = 'button';
+      revoke.addEventListener('click', async () => {
+        if (!window.confirm(`Revoke remote access token ${token.label}? Phones and tunnels using it must enter another token.`)) return;
+        revoke.disabled = true;
+        try {
+          await api('/api/access/revoke', { method: 'POST', body: { id: token.id } });
+          await loadAccessTokens();
+          showAccountMessage('access', 'Access token revoked.', false);
+        } catch (error) {
+          if (error.status !== 401) showAccountMessage('access', error.message, true);
+          revoke.disabled = false;
+        }
+      });
+      item.append(revoke);
+      list.append(item);
+    }
+  }
+
+  async function loadSessions() {
+    try {
+      const data = await api('/api/sessions');
+      state.sessions = data.sessions || [];
+    } catch (error) {
+      if (error.status !== 401) showAccountMessage('sessions', error.message, true);
+      return;
+    }
+    renderSessions();
+  }
+
+  function renderSessions() {
+    const list = $('account-session-list');
+    list.replaceChildren();
+    for (const session of state.sessions) {
+      const item = el('li');
+      const info = el('div');
+      info.append(el('strong', '', `${session.username} · ${session.role}${session.current ? ' · this session' : ''}`));
+      const device = session.user_agent ? ` · ${session.user_agent}` : '';
+      info.append(el('div', 'muted', `${session.ip || 'local'} · ${session.via || 'Web panel'}${device} · signed in ${formatTime(session.created_at)} · last seen ${formatTime(session.last_seen_at)}`));
+      item.append(info);
+      const revoke = el('button', 'btn small', session.current ? 'Sign out' : 'End session');
+      revoke.type = 'button';
+      revoke.addEventListener('click', async () => {
+        const question = session.current
+          ? 'End your current session? You must sign in again.'
+          : `End the session of ${session.username} from ${session.ip || 'local'}?`;
+        if (!window.confirm(question)) return;
+        revoke.disabled = true;
+        try {
+          await api('/api/sessions/revoke', { method: 'POST', body: { id: session.id } });
+          if (session.current) {
+            showLogin();
+            showLoginError('Your session was ended. Sign in again.');
+            return;
+          }
+          await loadSessions();
+          showAccountMessage('sessions', 'Session ended.', false);
+        } catch (error) {
+          if (error.status !== 401) showAccountMessage('sessions', error.message, true);
+          revoke.disabled = false;
+        }
+      });
+      item.append(revoke);
+      list.append(item);
+    }
+    $('account-sessions-empty').hidden = state.sessions.length > 0;
   }
 
   function auditFilterParams(format) {
@@ -4161,6 +4371,43 @@
       button.disabled = false;
     }
   });
+  $('account-access-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    showAccountMessage('access', '', false);
+    const button = $('account-access-submit');
+    button.disabled = true;
+    try {
+      const expiresValue = $('account-access-expires').value;
+      const expiresAt = expiresValue
+        ? Math.floor(new Date(`${expiresValue}T23:59:59Z`).getTime() / 1000)
+        : null;
+      const data = await api('/api/access/token', {
+        method: 'POST',
+        body: { label: $('account-access-label').value.trim(), expires_at: expiresAt },
+      });
+      $('account-access-token').textContent = data.raw;
+      $('account-access-created').hidden = false;
+      $('account-access-label').value = '';
+      $('account-access-expires').value = '';
+      await loadAccessTokens();
+      showAccountMessage('access', 'Access token created. Copy it now; it is shown once.', false);
+    } catch (error) {
+      if (error.status !== 401) showAccountMessage('access', error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  $('account-access-copy').addEventListener('click', async () => {
+    const text = $('account-access-token').textContent;
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      showAccountMessage('access', 'Token copied.', false);
+    } catch (_) {
+      showAccountMessage('access', 'Select and copy the token text manually.', true);
+    }
+  });
+  $('account-sessions-form').addEventListener('submit', (event) => event.preventDefault());
   $('account-key-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     showAccountMessage('key', '', false);
@@ -4200,7 +4447,7 @@
       });
       state.account = data.account;
       if (state.user) state.user.username = data.account.username;
-      $('who').textContent = `${state.user.username} · ${state.user.role}`;
+      renderWho();
       renderAccount();
       showAccountMessage('name', 'Display name saved.', false);
     } catch (error) {

@@ -453,6 +453,29 @@ impl Scheduler {
         tick
     }
 
+    /// Advances only the automatic backup timers. The web panel worker uses
+    /// this so it can run backups without consuming desktop restart or command
+    /// timers that it does not execute.
+    pub fn advance_backups(&mut self, now: i64, statuses: &[(String, bool)]) -> ScheduleTick {
+        let mut tick = ScheduleTick::default();
+        for (id, running) in statuses {
+            let mut schedules = self.get(id);
+            let before = schedules.backup.clone();
+            if tick_backup(&mut schedules.backup, now, *running) {
+                tick.actions.push(ScheduleAction::Backup {
+                    server_id: id.clone(),
+                    keep: schedules.backup.retention.max(1),
+                    keep_days: schedules.backup.retention_days,
+                });
+            }
+            if schedules.backup != before {
+                self.schedules.insert(id.clone(), schedules);
+                tick.changed = true;
+            }
+        }
+        tick
+    }
+
     /// Records the result of an automatic backup. All LastRun construction is
     /// centralized here so no call site can invent a different shape.
     pub fn record_backup(&mut self, id: &str, at: i64, outcome: RunOutcome, detail: String) {
@@ -834,6 +857,44 @@ mod tests {
         assert_eq!((local.hour(), local.minute()), (4, 30));
         assert!(next > first);
         assert!(!tick_backup(&mut policy, next - 1, true));
+    }
+
+    #[test]
+    fn panel_backup_advance_ignores_restart_and_command_timers() {
+        let mut scheduler = Scheduler::default();
+        let mut schedules = ServerSchedules::default();
+        schedules.backup.interval_minutes = 360;
+        schedules.backup.retention = 6;
+        schedules.backup.next_run = Some(1_000);
+        schedules.restart.mode = RestartMode::EveryHours { hours: 1 };
+        schedules.restart.next_run = Some(1_000);
+        schedules.commands.push(CommandTask {
+            id: 1,
+            command: "say hello".to_string(),
+            mode: CommandMode::EveryMinutes { minutes: 60 },
+            next_run: Some(1_000),
+            last_run: None,
+        });
+        scheduler.insert_loaded("s1".to_string(), schedules);
+
+        let tick = scheduler.advance_backups(1_000, &[("s1".to_string(), true)]);
+        assert!(tick.changed);
+        assert_eq!(
+            tick.actions,
+            vec![ScheduleAction::Backup {
+                server_id: "s1".to_string(),
+                keep: 6,
+                keep_days: 0,
+            }]
+        );
+        let after = scheduler.get("s1");
+        assert_eq!(after.backup.next_run, Some(1_000 + 360 * 60));
+        assert_eq!(after.restart.next_run, Some(1_000));
+        assert_eq!(after.commands[0].next_run, Some(1_000));
+
+        let stopped = scheduler.advance_backups(22_600, &[("s1".to_string(), false)]);
+        assert!(stopped.actions.is_empty());
+        assert_eq!(scheduler.get("s1").backup.next_run, None);
     }
 
     #[test]

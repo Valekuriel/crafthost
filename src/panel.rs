@@ -46,13 +46,40 @@ pub const LEGACY_FILES: [&str; 5] = [
 /// One server-side session for the web panel. The cookie carries the raw token;
 /// only its SHA-256 hash is stored here. Desktop and CLI sessions live in their
 /// own fields and never share a web session.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WebSession {
     pub token_hash: String,
     pub csrf_token: String,
     pub user_id: String,
     pub created_at: i64,
     pub expires_at: i64,
+    /// Stable public id shown in the signed-in sessions list.
+    #[serde(default)]
+    pub id: String,
+    /// Client address or proxy-forwarded address when the session signed in.
+    #[serde(default)]
+    pub ip: String,
+    /// Short browser description, kept only for the sessions list.
+    #[serde(default)]
+    pub user_agent: String,
+    /// Last request time, refreshed at most once a minute.
+    #[serde(default)]
+    pub last_seen_at: i64,
+    /// How the session signed in, for example Password or Desktop app.
+    #[serde(default)]
+    pub via: String,
+}
+
+impl WebSession {
+    /// Stable id safe to show in the signed-in sessions list. Older sessions
+    /// without an id fall back to a short prefix of their token hash.
+    pub fn public_id(&self) -> String {
+        if !self.id.trim().is_empty() {
+            self.id.clone()
+        } else {
+            self.token_hash.chars().take(16).collect()
+        }
+    }
 }
 
 /// A TOTP secret that an account has generated but not yet confirmed with a
@@ -64,6 +91,21 @@ pub struct PendingTotp {
     pub user_id: String,
     pub secret: String,
     pub created_at: i64,
+}
+
+/// A panel-wide gate token for access from another device or a tunnel. Only
+/// the SHA-256 hash is stored; the raw token is shown once when it is created.
+/// Loopback requests do not need a gate token.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AccessToken {
+    pub id: String,
+    pub label: String,
+    pub token_hash: String,
+    pub created_by: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    pub expires_at: Option<i64>,
 }
 
 /// A long-lived API key for read-only web panel access. Only the SHA-256 hash
@@ -120,6 +162,8 @@ pub struct PanelData {
     pub auto_login_tokens: Vec<AutoLoginToken>,
     /// Read-only API keys for the web panel, stored as SHA-256 hashes.
     pub api_keys: Vec<ApiKey>,
+    /// Gate tokens for access from outside this computer.
+    pub access_tokens: Vec<AccessToken>,
     /// Unconfirmed two-factor setup secrets, one per account at most.
     pub totp_pending: Vec<PendingTotp>,
     pub audit: Vec<AuditEntry>,
@@ -139,6 +183,7 @@ impl Default for PanelData {
             web_sessions: Vec::new(),
             auto_login_tokens: Vec::new(),
             api_keys: Vec::new(),
+            access_tokens: Vec::new(),
             totp_pending: Vec::new(),
             audit: Vec::new(),
         }

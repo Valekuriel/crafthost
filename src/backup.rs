@@ -13,6 +13,7 @@ use zip::write::SimpleFileOptions;
 pub const AUTO_BACKUP_PREFIX: &str = "auto-backup-";
 const MANUAL_BACKUP_PREFIX: &str = "backup-";
 const BEFORE_RESTORE_PREFIX: &str = "before-restore-";
+pub const WORLD_DOWNLOAD_PREFIX: &str = "world-download-";
 const MANIFEST_SUFFIX: &str = ".zip.json";
 const SHA_BUFFER: usize = 64 * 1024;
 
@@ -24,6 +25,9 @@ pub enum Reason {
     Manual,
     Scheduled,
     BeforeRestore,
+    /// A temporary world snapshot prepared for a direct download. It is hidden
+    /// from the normal backup list and removed after the transfer.
+    Download,
 }
 
 impl Reason {
@@ -32,6 +36,7 @@ impl Reason {
             Reason::Manual => "Manual",
             Reason::Scheduled => "Scheduled",
             Reason::BeforeRestore => "Before restore",
+            Reason::Download => "World download",
         }
     }
 
@@ -40,6 +45,7 @@ impl Reason {
             Reason::Manual => MANUAL_BACKUP_PREFIX,
             Reason::Scheduled => AUTO_BACKUP_PREFIX,
             Reason::BeforeRestore => BEFORE_RESTORE_PREFIX,
+            Reason::Download => WORLD_DOWNLOAD_PREFIX,
         }
     }
 
@@ -48,6 +54,8 @@ impl Reason {
             Reason::Scheduled
         } else if name.starts_with(BEFORE_RESTORE_PREFIX) {
             Reason::BeforeRestore
+        } else if name.starts_with(WORLD_DOWNLOAD_PREFIX) {
+            Reason::Download
         } else {
             Reason::Manual
         }
@@ -282,6 +290,12 @@ pub fn create(
 ) -> Result<Created> {
     let dir = backups_dir(server_dir);
     fs::create_dir_all(&dir).context("could not create backups folder")?;
+    if reason == Reason::Download {
+        // A previous download may have been cancelled before the browser sent
+        // its finish request. Clear those temporary archives before making a
+        // new snapshot so they never pile up or look like real backups.
+        cleanup_world_downloads(server_dir);
+    }
 
     let level = if level_name.trim().is_empty() {
         "world"
@@ -514,6 +528,9 @@ pub(crate) fn list_archives(dir: &Path) -> Vec<BackupInfo> {
             .as_ref()
             .map(|manifest| manifest.reason)
             .unwrap_or_else(|| Reason::from_name(&name));
+        if reason == Reason::Download {
+            continue;
+        }
         let sha256 = manifest
             .as_ref()
             .map(|manifest| manifest.sha256.clone())
@@ -529,6 +546,25 @@ pub(crate) fn list_archives(dir: &Path) -> Vec<BackupInfo> {
     }
     out.sort_by_key(|backup| std::cmp::Reverse(archive_key(&backup.name)));
     out
+}
+
+/// Removes temporary world-download snapshots left behind by a cancelled
+/// request. Real backups are never touched.
+pub fn cleanup_world_downloads(server_dir: &Path) {
+    let dir = backups_dir(server_dir);
+    let Ok(read) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in read.flatten() {
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if name.starts_with(WORLD_DOWNLOAD_PREFIX) && name.ends_with(".zip") {
+            let _ = delete(&path);
+        }
+    }
 }
 
 /// Deletes the archives the retention rule allows. Scheduled archives younger

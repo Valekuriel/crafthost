@@ -50,6 +50,7 @@ fn reason_color(reason: Reason) -> egui::Color32 {
         Reason::Manual => theme::muted(),
         Reason::Scheduled => theme::blue(),
         Reason::BeforeRestore => theme::accent(),
+        Reason::Download => theme::muted(),
     }
 }
 

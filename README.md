@@ -156,10 +156,25 @@ After editing a unit, run `sudo systemctl daemon-reload` and
     journalctl -u crafthost-panel.service -f
     journalctl -u crafthost-node.service -f
 
-Publish the panel only behind a TLS reverse proxy such as Caddy or nginx. The
-panel has no publicly trusted TLS certificate; it serves loopback HTTPS with a
-self-signed certificate. The proxy must rewrite the upstream `Host` and
-`Origin` headers to the loopback address.
+The panel has no publicly trusted TLS certificate; it serves HTTPS with a
+self-signed certificate and by default listens on loopback only.
+
+Remote access from a phone on the same network or through a reverse proxy or
+tunnel needs a panel access token. Start the panel on `127.0.0.1`, sign in as
+an owner, create a token under **Your account > Remote access tokens**, stop
+the panel, then start it with `--bind <this computer's LAN address>` (for
+example `crafthost-panel --bind 192.168.1.10`). The panel refuses a
+non-loopback bind until an access token exists and refuses wildcard binds.
+External requests without a valid token get a token page or 403; the browser
+exchanges the token once for an HttpOnly, Secure, SameSite cookie.
+
+A reverse proxy or tunnel must keep `Host` and `Origin` as valid host names;
+the panel accepts valid external hosts only when the token gate also passes.
+Larger deployments can keep the panel on loopback and point Caddy or nginx at
+it; the proxy must send the visitor address in `X-Forwarded-For`,
+`X-Real-IP` or `CF-Connecting-IP` so the signed-in sessions list shows each
+device. **Your account > Signed-in sessions** shows who is signed in, from
+which address and how, and lets you end a session.
 
 See [docs/linux-operations.md](docs/linux-operations.md) for the full service
 setup, Caddy and nginx examples, and the upgrade and rollback steps.

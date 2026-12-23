@@ -2307,7 +2307,7 @@ fn backup_restore_and_retention_work_through_the_node_with_audit() {
         .web
         .handle_at(&post("/api/servers/s1/start", &owner, json!({})), 1_002);
     assert_eq!(started.status, 200, "{}", started.body_text());
-    let busy = fx.web.handle_at(
+    let restored = fx.web.handle_at(
         &post(
             "/api/servers/s1/backups/restore",
             &owner,
@@ -2315,23 +2315,12 @@ fn backup_restore_and_retention_work_through_the_node_with_audit() {
         ),
         1_003,
     );
-    assert_eq!(busy.status, 409, "{}", busy.body_text());
-    let stopped = fx
-        .web
-        .handle_at(&post("/api/servers/s1/stop", &owner, json!({})), 1_004);
-    assert_eq!(stopped.status, 200, "{}", stopped.body_text());
-
-    let restored = fx.web.handle_at(
-        &post(
-            "/api/servers/s1/backups/restore",
-            &owner,
-            json!({ "name": name }),
-        ),
-        1_005,
-    );
     assert_eq!(restored.status, 200, "{}", restored.body_text());
     let body = restored.json_value().unwrap();
     assert_eq!(body["worlds"][0], "world");
+    assert_eq!(body["stopped_server"], true);
+    assert_eq!(body["restarted_server"], true);
+    assert_eq!(body["start_error"], Value::Null);
     assert!(!body["progress"].as_array().unwrap().is_empty());
     let before = body["before"].as_str().unwrap().to_string();
     assert!(before.starts_with("before-restore-"), "{before}");
@@ -2340,6 +2329,12 @@ fn backup_restore_and_retention_work_through_the_node_with_audit() {
         fs::read(fx.server_dir.join("world").join("level.dat")).unwrap(),
         b"world"
     );
+    let restart_status = fx
+        .web
+        .handle_at(&get("/api/servers", &owner), 1_004)
+        .json_value()
+        .unwrap();
+    assert_eq!(restart_status["servers"][0]["status"], "running");
     let missing = fx.web.handle_at(
         &post(
             "/api/servers/s1/backups/restore",
@@ -6864,4 +6859,458 @@ fn static_bundle_has_switch_crash_card_and_six_create_targets() {
     assert!(PANEL_JS.contains("reload_loader"));
     assert!(PANEL_CSS.contains(".console-crash"));
     assert!(PANEL_CSS.contains(".switch-report"));
+}
+
+fn external_get(path: &str, cookie: Option<&str>) -> HttpRequest {
+    let mut request = HttpRequest::new("GET", path)
+        .with_header("host", "192.168.1.10:8443")
+        .with_remote_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)));
+    if let Some(cookie) = cookie {
+        request = request.with_header("cookie", cookie);
+    }
+    request
+}
+
+#[test]
+fn external_access_requires_a_hashed_token_and_sessions_show_who_is_signed_in() {
+    let fx = fixture("web-external-access");
+    let now = crate::schedule::unix_now();
+    let owner = login_at(&fx.web, "owner", now);
+    let viewer = login_at(&fx.web, "viewer", now + 1);
+
+    // Without a token an external phone or tunnel gets the gate page or 403.
+    let gate = fx.web.handle_at(&external_get("/", None), now + 2);
+    assert_eq!(gate.status, 403);
+    assert!(gate.body_text().contains("access token"));
+    assert!(gate.body_text().contains("action=\"/access\""));
+    let api_denied = fx
+        .web
+        .handle_at(&external_get("/api/servers", None), now + 2);
+    assert_eq!(api_denied.status, 403);
+    assert!(api_denied.body_text().contains("access token"));
+
+    // Only owners can create tokens, and only the hash is stored.
+    let viewer_create = fx.web.handle_at(
+        &post(
+            "/api/access/token",
+            &viewer,
+            json!({ "label": "Nope", "expires_at": null }),
+        ),
+        now + 3,
+    );
+    assert_eq!(viewer_create.status, 403, "{}", viewer_create.body_text());
+    let empty_label = fx.web.handle_at(
+        &post(
+            "/api/access/token",
+            &owner,
+            json!({ "label": "  ", "expires_at": null }),
+        ),
+        now + 3,
+    );
+    assert_eq!(empty_label.status, 400, "{}", empty_label.body_text());
+    let created = fx.web.handle_at(
+        &post(
+            "/api/access/token",
+            &owner,
+            json!({ "label": "Phone at home", "expires_at": null }),
+        ),
+        now + 4,
+    );
+    assert_eq!(created.status, 201, "{}", created.body_text());
+    let created_body = created.json_value().unwrap();
+    let raw = created_body["raw"].as_str().unwrap().to_string();
+    assert!(raw.starts_with("cpa_"), "{raw}");
+    let token_id = created_body["token"]["id"].as_str().unwrap().to_string();
+    let snapshot = fx.store.snapshot();
+    assert_eq!(snapshot.access_tokens.len(), 1);
+    assert_ne!(snapshot.access_tokens[0].token_hash, raw);
+    assert_eq!(snapshot.access_tokens[0].token_hash, hash_token(&raw));
+    assert_eq!(snapshot.access_tokens[0].label, "Phone at home");
+
+    // A valid token header opens the gate for API clients; the session is
+    // still required for the panel itself.
+    let api_no_session = fx.web.handle_at(
+        &external_get("/api/servers", None).with_header("x-crafthost-access-token", &raw),
+        now + 5,
+    );
+    assert_eq!(api_no_session.status, 401, "{}", api_no_session.body_text());
+    let external_servers = fx.web.handle_at(
+        &external_get("/api/servers", Some(&owner.cookie))
+            .with_header("x-crafthost-access-token", &raw),
+        now + 6,
+    );
+    assert_eq!(
+        external_servers.status,
+        200,
+        "{}",
+        external_servers.body_text()
+    );
+
+    // The browser exchanges the token once for an HttpOnly, Secure cookie.
+    let exchange = fx.web.handle_at(
+        &HttpRequest::new("POST", "/access")
+            .with_header("host", "192.168.1.10:8443")
+            .with_remote_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)))
+            .with_header("content-type", "application/x-www-form-urlencoded")
+            .with_body(format!("token={raw}&next=%2Fschedule")),
+        now + 7,
+    );
+    assert_eq!(exchange.status, 303, "{}", exchange.body_text());
+    assert_eq!(exchange.header("Location"), Some("/schedule"));
+    let set_cookie = exchange.header("Set-Cookie").unwrap();
+    assert!(set_cookie.starts_with(&format!("crafthost_access={raw};")));
+    for flag in ["HttpOnly", "Secure", "SameSite=Strict", "Path=/"] {
+        assert!(set_cookie.contains(flag), "{flag} missing in {set_cookie}");
+    }
+    let access_cookie = set_cookie.split(';').next().unwrap();
+    let combined = format!("{}; {access_cookie}", owner.cookie);
+    let app = fx
+        .web
+        .handle_at(&external_get("/", Some(&combined)), now + 8);
+    assert_eq!(app.status, 200, "{}", app.body_text());
+    assert!(app.body_text().contains("Crafthost Panel"));
+    let session_after = fx
+        .web
+        .handle_at(&external_get("/api/session", Some(&combined)), now + 9);
+    assert_eq!(session_after.status, 200, "{}", session_after.body_text());
+    assert_eq!(
+        session_after.json_value().unwrap()["user"]["username"],
+        "owner"
+    );
+
+    // Wrong and expired tokens are rejected.
+    let wrong = fx.web.handle_at(
+        &HttpRequest::new("POST", "/access")
+            .with_header("host", "192.168.1.10:8443")
+            .with_remote_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)))
+            .with_header("content-type", "application/x-www-form-urlencoded")
+            .with_body("token=cpa_wrong&next=%2F"),
+        now + 10,
+    );
+    assert_eq!(wrong.status, 403);
+    assert!(wrong.header("Set-Cookie").is_none());
+    let expiring = fx.web.handle_at(
+        &post(
+            "/api/access/token",
+            &owner,
+            json!({ "label": "Short tunnel", "expires_at": now + 20 }),
+        ),
+        now + 11,
+    );
+    assert_eq!(expiring.status, 201, "{}", expiring.body_text());
+    let short_raw = expiring.json_value().unwrap()["raw"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let expired_use = fx.web.handle_at(
+        &external_get("/api/servers", Some(&owner.cookie))
+            .with_header("x-crafthost-access-token", &short_raw),
+        now + 40,
+    );
+    assert_eq!(expired_use.status, 403, "{}", expired_use.body_text());
+
+    // The signed-in sessions list shows every account to an owner, only the
+    // own session to the viewer, and lets the owner end the viewer session.
+    let listed = fx.web.handle_at(&get("/api/sessions", &owner), now + 12);
+    assert_eq!(listed.status, 200, "{}", listed.body_text());
+    let sessions = listed.json_value().unwrap()["sessions"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let owner_session = sessions
+        .iter()
+        .find(|session| session["username"] == "owner")
+        .unwrap();
+    let viewer_session = sessions
+        .iter()
+        .find(|session| session["username"] == "viewer")
+        .unwrap();
+    assert_eq!(owner_session["current"], true);
+    assert_eq!(viewer_session["current"], false);
+    assert_eq!(owner_session["ip"], "127.0.0.1");
+    assert_eq!(owner_session["via"], "Password sign-in");
+    assert!(!owner_session["id"].as_str().unwrap().is_empty());
+    let viewer_list = fx
+        .web
+        .handle_at(&get("/api/sessions", &viewer), now + 12)
+        .json_value()
+        .unwrap();
+    assert_eq!(viewer_list["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(viewer_list["sessions"][0]["username"], "viewer");
+    let viewer_revoke_owner = fx.web.handle_at(
+        &post(
+            "/api/sessions/revoke",
+            &viewer,
+            json!({ "id": owner_session["id"] }),
+        ),
+        now + 13,
+    );
+    assert_eq!(
+        viewer_revoke_owner.status,
+        403,
+        "{}",
+        viewer_revoke_owner.body_text()
+    );
+    let revoke = fx.web.handle_at(
+        &post(
+            "/api/sessions/revoke",
+            &owner,
+            json!({ "id": viewer_session["id"] }),
+        ),
+        now + 14,
+    );
+    assert_eq!(revoke.status, 200, "{}", revoke.body_text());
+    assert_eq!(
+        fx.web
+            .handle_at(&get("/api/servers", &viewer), now + 15)
+            .status,
+        401
+    );
+
+    // Revoking the token closes the gate again for a phone that still has the
+    // old cookie.
+    let revoke_token = fx.web.handle_at(
+        &post("/api/access/revoke", &owner, json!({ "id": token_id })),
+        now + 16,
+    );
+    assert_eq!(revoke_token.status, 200, "{}", revoke_token.body_text());
+    let after_revoke = fx
+        .web
+        .handle_at(&external_get("/", Some(&combined)), now + 17);
+    assert_eq!(after_revoke.status, 403);
+    assert!(fx
+        .store
+        .snapshot()
+        .access_tokens
+        .iter()
+        .all(|token| token.id != token_id));
+    let actions = audit_actions(&fx.web);
+    for action in [
+        crate::audit::action::ACCESS_TOKEN_CREATE,
+        crate::audit::action::ACCESS_TOKEN_REVOKE,
+        crate::audit::action::SESSION_REVOKE,
+    ] {
+        assert!(actions.contains(&action.to_string()), "{action}");
+    }
+}
+
+#[test]
+fn world_zip_downloads_a_clean_snapshot_while_running_and_cleans_up() {
+    let fx = fixture("web-world-download");
+    let now = crate::schedule::unix_now();
+    let owner = login_at(&fx.web, "owner", now);
+    let viewer = login_at(&fx.web, "viewer", now + 1);
+    let started = fx
+        .web
+        .handle_at(&post("/api/servers/s1/start", &owner, json!({})), now + 2);
+    assert_eq!(started.status, 200, "{}", started.body_text());
+
+    let denied = fx.web.handle_at(
+        &post("/api/servers/s1/world-download", &viewer, json!({})),
+        now + 3,
+    );
+    assert_eq!(denied.status, 403, "{}", denied.body_text());
+    let prepared = fx.web.handle_at(
+        &post("/api/servers/s1/world-download", &owner, json!({})),
+        now + 4,
+    );
+    assert_eq!(prepared.status, 200, "{}", prepared.body_text());
+    let prepared = prepared.json_value().unwrap();
+    let name = prepared["name"].as_str().unwrap().to_string();
+    assert!(name.starts_with("world-download-"), "{name}");
+    assert_eq!(prepared["running"], true);
+    assert!(prepared["size"].as_u64().unwrap() > 0);
+    let commands = fx.node.commands();
+    for expected in ["save-off", "save-all flush", "save-on"] {
+        assert!(
+            commands.iter().any(|command| command == expected),
+            "{expected} missing in {commands:?}"
+        );
+    }
+    assert_eq!(fx.node.status_value(), Status::Running);
+
+    let mut bytes = Vec::new();
+    let mut offset = 0u64;
+    for _ in 0..100 {
+        let chunk = fx.web.handle_at(
+            &get(
+                &format!("/api/servers/s1/world-download?name={name}&offset={offset}"),
+                &owner,
+            ),
+            now + 5,
+        );
+        assert_eq!(chunk.status, 200, "{}", chunk.body_text());
+        let chunk = chunk.json_value().unwrap();
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(chunk["data"].as_str().unwrap())
+            .unwrap();
+        bytes.extend_from_slice(&data);
+        offset = chunk["offset"].as_u64().unwrap() + data.len() as u64;
+        if chunk["eof"] == true || data.is_empty() {
+            break;
+        }
+    }
+    assert!(bytes.starts_with(b"PK"), "download was not a ZIP");
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut names = Vec::new();
+    for index in 0..archive.len() {
+        names.push(archive.by_index(index).unwrap().name().to_string());
+    }
+    assert!(
+        names.iter().any(|entry| entry == "world/level.dat"),
+        "{names:?}"
+    );
+
+    // Temporary downloads stay out of the normal backup list.
+    let listed = fx
+        .web
+        .handle_at(&get("/api/servers/s1/backups", &owner), now + 6)
+        .json_value()
+        .unwrap();
+    assert!(listed["backups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|backup| !backup["name"]
+            .as_str()
+            .unwrap()
+            .starts_with("world-download-")));
+    let finished = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/world-download/finish",
+            &owner,
+            json!({ "name": name }),
+        ),
+        now + 7,
+    );
+    assert_eq!(finished.status, 200, "{}", finished.body_text());
+    assert!(!fx.server_dir.join("backups").join(&name).exists());
+    let actions = audit_actions(&fx.web);
+    assert!(actions.contains(&crate::audit::action::WORLD_DOWNLOAD.to_string()));
+}
+
+#[test]
+fn web_panel_runs_due_scheduled_backup_and_prunes_by_retention() {
+    let fx = fixture("web-scheduled-backup");
+    let now = crate::schedule::unix_now();
+    let owner = login_at(&fx.web, "owner", now);
+    let started = fx
+        .web
+        .handle_at(&post("/api/servers/s1/start", &owner, json!({})), now + 1);
+    assert_eq!(started.status, 200, "{}", started.body_text());
+    let context = crate::backup::ArchiveContext {
+        server_id: "s1".to_string(),
+        server_name: "Survival".to_string(),
+        minecraft_version: "1.21.4".to_string(),
+        loader: "Paper".to_string(),
+    };
+    let manual = crate::backup::create(
+        &fx.server_dir,
+        &context,
+        "world",
+        false,
+        crate::backup::Reason::Manual,
+    )
+    .unwrap();
+    let manual_name = manual
+        .path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let old_one = crate::backup::create(
+        &fx.server_dir,
+        &context,
+        "world",
+        false,
+        crate::backup::Reason::Scheduled,
+    )
+    .unwrap();
+    let old_two = crate::backup::create(
+        &fx.server_dir,
+        &context,
+        "world",
+        false,
+        crate::backup::Reason::Scheduled,
+    )
+    .unwrap();
+
+    let mut schedule = fx
+        .web
+        .handle_at(&get("/api/servers/s1/schedules", &owner), now + 2)
+        .json_value()
+        .unwrap();
+    schedule["backup"]["interval_minutes"] = json!(360);
+    schedule["backup"]["daily"] = Value::Null;
+    schedule["backup"]["retention"] = json!(1);
+    schedule["backup"]["retention_days"] = json!(0);
+    schedule["restart"]["mode"] = json!("off");
+    schedule["commands"] = json!([]);
+    let saved = fx.web.handle_at(
+        &post("/api/servers/s1/schedules", &owner, schedule),
+        now + 3,
+    );
+    assert_eq!(saved.status, 200, "{}", saved.body_text());
+    let saved = saved.json_value().unwrap();
+    assert_eq!(saved["backup"]["interval_minutes"], 360);
+    assert_eq!(saved["backup"]["retention"], 1);
+    assert_eq!(saved["backup"]["next_run"], Value::Null);
+
+    // The first tick arms the timer while the server is running; the due tick
+    // creates one automatic backup and applies retention.
+    assert_eq!(fx.web.service().run_due_backups(now + 4).unwrap(), 0);
+    let armed = fx
+        .web
+        .handle_at(&get("/api/servers/s1/schedules", &owner), now + 5)
+        .json_value()
+        .unwrap();
+    let due = armed["backup"]["next_run"].as_i64().unwrap();
+    assert_eq!(due, now + 4 + 360 * 60);
+    assert_eq!(fx.web.service().run_due_backups(due).unwrap(), 1);
+
+    let backups = fx
+        .web
+        .handle_at(&get("/api/servers/s1/backups", &owner), now + 6)
+        .json_value()
+        .unwrap();
+    let backups = backups["backups"].as_array().unwrap();
+    let names: Vec<String> = backups
+        .iter()
+        .map(|backup| backup["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        names.iter().any(|name| name == &manual_name),
+        "manual backup must stay: {names:?}"
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|name| name == &old_one.path.file_name().unwrap().to_string_lossy()),
+        "old scheduled backup was not pruned: {names:?}"
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|name| name == &old_two.path.file_name().unwrap().to_string_lossy()),
+        "second old scheduled backup was not pruned: {names:?}"
+    );
+    let scheduled: Vec<&Value> = backups
+        .iter()
+        .filter(|backup| backup["reason"] == "Scheduled")
+        .collect();
+    assert_eq!(scheduled.len(), 1, "{names:?}");
+
+    let after = fx
+        .web
+        .handle_at(&get("/api/servers/s1/schedules", &owner), now + 7)
+        .json_value()
+        .unwrap();
+    assert_eq!(after["backup"]["last_run"]["outcome"], "success");
+    assert_eq!(after["backup"]["next_run"], due + 360 * 60);
+    let detail = after["backup"]["last_run"]["detail"].as_str().unwrap();
+    assert!(detail.contains("Automatic backup saved"), "{detail}");
+    assert!(detail.contains("removed 2 old backups"), "{detail}");
+    let actions = audit_actions(&fx.web);
+    assert!(actions.contains(&crate::audit::action::BACKUP_CREATE.to_string()));
+    assert!(actions.contains(&crate::audit::action::BACKUP_RETENTION.to_string()));
 }

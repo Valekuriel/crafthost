@@ -96,6 +96,10 @@ pub mod action {
     pub const BACKUP_DELETE: &str = "backup_delete";
     pub const BACKUP_RETENTION: &str = "backup_retention";
     pub const BACKUP_DOWNLOAD: &str = "backup_download";
+    pub const WORLD_DOWNLOAD: &str = "world_download";
+    pub const ACCESS_TOKEN_CREATE: &str = "access_token_create";
+    pub const ACCESS_TOKEN_REVOKE: &str = "access_token_revoke";
+    pub const SESSION_REVOKE: &str = "session_revoke";
     pub const CONTENT_INSTALL: &str = "content_install";
     pub const USER_CREATE: &str = "user_create";
     pub const USER_RENAME: &str = "user_rename";
@@ -149,6 +153,10 @@ pub fn action_label(action: &str) -> &str {
         action::BACKUP_DELETE => "Backup delete",
         action::BACKUP_RETENTION => "Backup retention",
         action::BACKUP_DOWNLOAD => "Backup download",
+        action::WORLD_DOWNLOAD => "World download",
+        action::ACCESS_TOKEN_CREATE => "Access token created",
+        action::ACCESS_TOKEN_REVOKE => "Access token revoked",
+        action::SESSION_REVOKE => "Session revoked",
         action::CONTENT_INSTALL => "Content install",
         action::USER_CREATE => "User create",
         action::USER_RENAME => "User rename",

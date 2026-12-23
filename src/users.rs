@@ -1106,6 +1106,7 @@ mod tests {
                 user_id: "u".to_string(),
                 created_at: 1,
                 expires_at: 999,
+                ..Default::default()
             }],
             auto_login_tokens: vec![crate::panel::AutoLoginToken {
                 token_hash: "auto".to_string(),
