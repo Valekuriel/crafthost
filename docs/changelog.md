@@ -5,6 +5,17 @@ Publisher: Valekuriel.
 
 ## Unreleased
 
+- Every server now supports per-server users and roles in the desktop app and
+  web panel: Owner, Admin, Operator and Viewer. Owner manages everything
+  including ownership and deleting the server; Admin adds settings and user
+  management; Operator can start and stop, use commands and files, run backups
+  and run tasks; Viewer can only look. The same limits apply to the desktop app
+  and web panel. Users are invited by account name and role per server, and the
+  member list shows who has access. Invites use a one-time code or `/?invite=`
+  link that expires and is shown once, with no email sent. Role changes and
+  removals ask for confirmation, write an audit entry, and the last owner cannot
+  be removed or demoted. The Tasks view now keeps editing to Admins and Owners
+  while Operators can still run tasks.
 - Every server now has timed tasks in the desktop app's Tasks tab and the web
   panel's Tasks view: a console command, a restart or a backup runs daily at a
   local time or every X minutes. Each task can be switched on and off, shows

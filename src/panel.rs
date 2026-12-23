@@ -246,7 +246,13 @@ impl PanelData {
         let Some(server) = self.config.find(server_id) else {
             return ServerAccess::None;
         };
-        users::server_access(user, &server.id, &server.owner, &self.config.shares)
+        users::server_access(
+            user,
+            &server.id,
+            &server.owner,
+            &self.config.shares,
+            &self.config.members,
+        )
     }
 
     /// Applies the ownership rules shared by local and remote servers:
@@ -297,6 +303,26 @@ impl PanelData {
             true
         });
         changes.pruned_shares = before.saturating_sub(self.config.shares.len());
+        let before_members = self.config.members.len();
+        let mut seen_members: Vec<(String, String)> = Vec::new();
+        self.config.members.retain(|member| {
+            let valid = server_ids.iter().any(|id| id == &member.server_id)
+                && user_ids.iter().any(|id| id == &member.user_id);
+            if !valid {
+                return false;
+            }
+            let key = (member.server_id.clone(), member.user_id.clone());
+            if seen_members.contains(&key) {
+                return false;
+            }
+            seen_members.push(key);
+            true
+        });
+        self.config.invites.retain(|invite| {
+            server_ids.iter().any(|id| id == &invite.server_id)
+                && user_ids.iter().any(|id| id == &invite.user_id)
+        });
+        changes.pruned_shares += before_members.saturating_sub(self.config.members.len());
         if self
             .session
             .as_ref()
@@ -1012,11 +1038,11 @@ mod tests {
             );
             assert_eq!(
                 loaded.server_access("u-alice", server_id),
-                ServerAccess::View
+                ServerAccess::Viewer
             );
             assert_eq!(
                 loaded.server_access("u-bob", server_id),
-                ServerAccess::Control
+                ServerAccess::Admin
             );
             assert_eq!(
                 loaded.server_access("u-unknown", server_id),

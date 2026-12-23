@@ -723,6 +723,11 @@ impl PanelWeb {
                 }
                 return Ok(self.logout(request, now));
             }
+            // Handle after sign-in and CSRF checks below like every other
+            // mutating panel route.
+            "/api/invites/accept" if method != "POST" => {
+                return Ok(method_not_allowed("POST"));
+            }
             _ => {}
         }
         if method != "GET" && method != "POST" {
@@ -767,6 +772,11 @@ impl PanelWeb {
                 403,
                 "Change your password before using the rest of the panel.",
             ));
+        }
+        if request.path == "/api/invites/accept" {
+            let body: AcceptInviteBody = parse_json_body(request)?;
+            let view = self.service.accept_invite(&user.id, &body.code)?;
+            return Ok(HttpResponse::json(200, &view));
         }
         if request.path == "/api/accounts" {
             return match method {
@@ -1589,6 +1599,37 @@ impl PanelWeb {
                     .delete_server(&user.id, &server_id, body.keep_files)?;
                 HttpResponse::json(200, &json!({ "ok": true }))
             }
+            ("GET", Some("members"), None) => {
+                let view = self.service.members(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("members"), Some("invite")) => {
+                let body: InviteMemberBody = parse_json_body(request)?;
+                let role = parse_server_role(&body.role)?;
+                let view = self.service.invite_member(
+                    &user.id,
+                    &server_id,
+                    &body.username,
+                    role,
+                    body.expires_in_minutes,
+                )?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("members"), Some("role")) => {
+                let body: MemberRoleBody = parse_json_body(request)?;
+                let role = parse_server_role(&body.role)?;
+                let view =
+                    self.service
+                        .set_member_role(&user.id, &server_id, &body.user_id, role)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("members"), Some("remove")) => {
+                let body: ShareRemoveBody = parse_json_body(request)?;
+                let view = self
+                    .service
+                    .remove_member(&user.id, &server_id, &body.user_id)?;
+                HttpResponse::json(200, &view)
+            }
             ("GET", Some("sharing"), None) => {
                 let view = self.service.server_sharing(&user.id, &server_id)?;
                 HttpResponse::json(200, &view)
@@ -1628,6 +1669,9 @@ impl PanelWeb {
             ("GET", Some("delete"), None)
             | ("GET", Some("eula"), None)
             | ("GET", Some("sharing"), Some("remove"))
+            | ("GET", Some("members"), Some("invite"))
+            | ("GET", Some("members"), Some("role"))
+            | ("GET", Some("members"), Some("remove"))
             | ("GET", Some("owner"), None)
             | ("GET", Some("name"), None)
             | ("GET", Some("mods"), Some("toggle"))
@@ -2129,6 +2173,30 @@ struct ShareBody {
 #[derive(Deserialize)]
 struct ShareRemoveBody {
     user_id: String,
+}
+
+#[derive(Deserialize)]
+struct InviteMemberBody {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    expires_in_minutes: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct MemberRoleBody {
+    #[serde(default)]
+    user_id: String,
+    #[serde(default)]
+    role: String,
+}
+
+#[derive(Deserialize)]
+struct AcceptInviteBody {
+    #[serde(default)]
+    code: String,
 }
 
 #[derive(Deserialize)]
@@ -2729,6 +2797,12 @@ fn parse_share_level(raw: &str) -> Result<ShareLevel, PanelError> {
             "Choose View or Control as the access level.".to_string(),
         )),
     }
+}
+
+fn parse_server_role(raw: &str) -> Result<crate::users::ServerRole, PanelError> {
+    crate::users::ServerRole::parse(raw).ok_or_else(|| {
+        PanelError::BadRequest("Choose Owner, Admin, Operator or Viewer as the role.".to_string())
+    })
 }
 
 fn role_help() -> Value {

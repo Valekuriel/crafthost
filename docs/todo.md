@@ -17,6 +17,13 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] Per-server users and roles (Owner, Admin, Operator, Viewer) with
+  one-time expiring invite codes/links, role change and removal confirmations,
+  audit entries, and last-owner protection in the desktop app and web panel.
+  Covered by the role matrix tests in `permission_matrix_tests`,
+  `desktop_member_invites_roles_remove_last_owner_and_audit`, and
+  `panel_web::tests::role_tests::server_roles_enforce_and_manage_members_in_web_panel`.
+
 - [x] Per-server timed tasks (command, restart or backup, daily at a time or
   every X minutes) can be listed, switched on and off, edited, deleted and
   run once manually after a confirmation. Each run records its result in the

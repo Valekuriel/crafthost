@@ -1124,3 +1124,10 @@ body.modal-open { overflow: hidden; }
   font: inherit;
 }
 .settings-name-form input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+.member-role-select { min-width: 110px; }
+.members-invite-result { margin-top: 10px; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
+.members-invite-result code { overflow-wrap: anywhere; }
+.role-help-row { margin-top: 6px; }
+#members-invite-name { min-width: 160px; max-width: 220px; }
+.panel-subtitle { margin: 12px 0 4px; font-size: 13px; color: var(--label); }

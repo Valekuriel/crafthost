@@ -108,6 +108,10 @@ pub mod action {
     pub const ROLE_CHANGE: &str = "role_change";
     pub const PASSWORD_SET: &str = "password_set";
     pub const SHARE_CHANGE: &str = "share_change";
+    pub const MEMBER_INVITE: &str = "member_invite";
+    pub const MEMBER_ACCEPT: &str = "member_accept";
+    pub const MEMBER_ROLE: &str = "member_role";
+    pub const MEMBER_REMOVE: &str = "member_remove";
     pub const OWNER_TRANSFER: &str = "owner_transfer";
     pub const SIGN_IN: &str = "sign_in";
     pub const SIGN_OUT: &str = "sign_out";
@@ -166,6 +170,10 @@ pub fn action_label(action: &str) -> &str {
         action::ROLE_CHANGE => "Role change",
         action::PASSWORD_SET => "Password set",
         action::SHARE_CHANGE => "Share change",
+        action::MEMBER_INVITE => "Member invite",
+        action::MEMBER_ACCEPT => "Member joined",
+        action::MEMBER_ROLE => "Member role",
+        action::MEMBER_REMOVE => "Member remove",
         action::OWNER_TRANSFER => "Ownership transfer",
         action::SIGN_IN => "Sign in",
         action::SIGN_OUT => "Sign out",

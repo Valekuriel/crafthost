@@ -38,7 +38,7 @@ use crate::preflight;
 use crate::presets;
 use crate::runtime::{Status, StopOutcome};
 use crate::schedule::{self, ServerSchedules};
-use crate::users::{self, Role, ServerAccess, ShareLevel, UserAccount, UserStore};
+use crate::users::{self, Role, ServerAccess, ServerRole, ShareLevel, UserAccount, UserStore};
 use crate::wizard;
 
 /// Failure from a panel operation, with the HTTP status the web layer uses.
@@ -276,6 +276,75 @@ pub struct SharingView {
     pub users: Vec<ShareCandidate>,
 }
 
+/// One account with access to a server and its per-server role.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct MemberSummary {
+    pub user_id: String,
+    pub username: String,
+    pub role: ServerRole,
+    pub role_label: String,
+    pub is_server_owner: bool,
+    pub last_owner: bool,
+    pub can_change_role: bool,
+    pub can_remove: bool,
+}
+
+/// One pending one-time server invite. The code itself is never listed.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct MemberInviteSummary {
+    pub id: String,
+    pub username: String,
+    pub role: ServerRole,
+    pub role_label: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ServerRoleInfo {
+    pub role: ServerRole,
+    pub label: String,
+    pub description: String,
+    pub can_start_stop: bool,
+    pub can_commands: bool,
+    pub can_files: bool,
+    pub can_settings: bool,
+    pub can_manage_users: bool,
+}
+
+/// Users and roles of one server as shown in the panel.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct MembersView {
+    pub server_id: String,
+    pub server_name: String,
+    pub actor_user_id: String,
+    pub actor_role: ServerRole,
+    pub actor_role_label: String,
+    pub can_manage_users: bool,
+    pub can_manage: bool,
+    pub members: Vec<MemberSummary>,
+    pub invites: Vec<MemberInviteSummary>,
+    pub candidates: Vec<ShareCandidate>,
+    pub roles: Vec<ServerRoleInfo>,
+}
+
+/// Raw invite code and path returned once at creation.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct InviteCreatedView {
+    pub code: String,
+    pub path: String,
+    pub invite: MemberInviteSummary,
+    pub view: MembersView,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct InviteAcceptedView {
+    pub server_id: String,
+    pub server_name: String,
+    pub role: ServerRole,
+    pub role_label: String,
+}
+
 /// One read-only API key row. The hash and raw token never leave the server.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct ApiKeySummary {
@@ -316,6 +385,7 @@ pub struct ServerSummary {
     pub active: bool,
     pub access: String,
     pub can_control: bool,
+    pub can_settings: bool,
     pub can_manage: bool,
     pub error: Option<String>,
     /// Set when start, stop, restart, kill or console actions cannot run on
@@ -741,12 +811,7 @@ fn status_is_running(status: Status) -> bool {
 }
 
 fn access_label(access: ServerAccess) -> &'static str {
-    match access {
-        ServerAccess::None => "none",
-        ServerAccess::View => "view",
-        ServerAccess::Control => "control",
-        ServerAccess::Owner => "owner",
-    }
+    access.label()
 }
 
 fn path_display(path: &Path) -> String {
@@ -1511,7 +1576,13 @@ impl PanelService {
                 .iter()
                 .map(|server| server.id.clone())
                 .collect();
-            users::prune_shares(&mut data.config.shares, &accounts, &server_ids);
+            users::prune_access(
+                &mut data.config.shares,
+                &mut data.config.members,
+                &mut data.config.invites,
+                &accounts,
+                &server_ids,
+            );
             data.users = accounts.users;
             data.web_sessions
                 .retain(|session| session.user_id != target_id);
@@ -1631,6 +1702,612 @@ impl PanelService {
             .find(|user| user.id == target_id)
             .ok_or_else(|| PanelError::NotFound("That account no longer exists.".to_string()))?;
         Ok(Self::account_summary(&data, target))
+    }
+
+    fn members_view(
+        data: &PanelData,
+        actor_id: &str,
+        server_id: &str,
+    ) -> Result<MembersView, PanelError> {
+        let server = data
+            .config
+            .find(server_id)
+            .ok_or_else(|| PanelError::NotFound("That server no longer exists.".to_string()))?;
+        let actor = data
+            .users
+            .iter()
+            .find(|user| user.id == actor_id)
+            .ok_or_else(|| PanelError::NotFound("That account no longer exists.".to_string()))?;
+        let access = data.server_access(actor_id, server_id);
+        let can_manage_users = access.can_manage_users();
+        let owners = users::owner_count(&server.owner, &data.config.members, server_id);
+        let now = crate::schedule::unix_now();
+
+        // Combine the configured server owner, explicit member roles and legacy
+        // shares into one row per account. The highest role wins.
+        let mut rows: Vec<(String, ServerRole, bool)> = Vec::new();
+        if let Some(owner) = data.users.iter().find(|user| user.id == server.owner) {
+            rows.push((owner.id.clone(), ServerRole::Owner, true));
+        }
+        for member in data
+            .config
+            .members
+            .iter()
+            .filter(|member| member.server_id == server_id)
+        {
+            if data.users.iter().any(|user| user.id == member.user_id) {
+                if let Some(row) = rows.iter_mut().find(|row| row.0 == member.user_id) {
+                    if !row.2 {
+                        row.1 = row.1.max(member.role);
+                    }
+                } else {
+                    rows.push((member.user_id.clone(), member.role, false));
+                }
+            }
+        }
+        for share in data
+            .config
+            .shares
+            .iter()
+            .filter(|share| share.server_id == server_id)
+        {
+            let role = share.access.access().role().unwrap_or(ServerRole::Viewer);
+            if data.users.iter().any(|user| user.id == share.user_id) {
+                if let Some(row) = rows.iter_mut().find(|row| row.0 == share.user_id) {
+                    if !row.2 {
+                        row.1 = row.1.max(role);
+                    }
+                } else {
+                    rows.push((share.user_id.clone(), role, false));
+                }
+            }
+        }
+        rows.sort_by(|left, right| {
+            right
+                .2
+                .cmp(&left.2)
+                .then(right.1.cmp(&left.1))
+                .then_with(|| {
+                    let left_name = data
+                        .users
+                        .iter()
+                        .find(|user| user.id == left.0)
+                        .map(|user| user.username.to_lowercase())
+                        .unwrap_or_default();
+                    let right_name = data
+                        .users
+                        .iter()
+                        .find(|user| user.id == right.0)
+                        .map(|user| user.username.to_lowercase())
+                        .unwrap_or_default();
+                    left_name.cmp(&right_name)
+                })
+        });
+        let members: Vec<MemberSummary> = rows
+            .into_iter()
+            .map(|(user_id, role, is_server_owner)| {
+                let username = data
+                    .users
+                    .iter()
+                    .find(|user| user.id == user_id)
+                    .map(|user| user.username.clone())
+                    .unwrap_or_else(|| "Deleted user".to_string());
+                let role_change_probe = match role {
+                    ServerRole::Owner => Some(ServerRole::Admin),
+                    _ => Some(ServerRole::Operator),
+                };
+                let can_change_role = !is_server_owner
+                    && users::can_change_member(
+                        actor_id,
+                        access,
+                        &user_id,
+                        Some(role),
+                        role_change_probe,
+                        is_server_owner,
+                        owners,
+                    )
+                    .is_ok();
+                let can_remove = users::can_change_member(
+                    actor_id,
+                    access,
+                    &user_id,
+                    Some(role),
+                    None,
+                    is_server_owner,
+                    owners,
+                )
+                .is_ok();
+                MemberSummary {
+                    user_id,
+                    username,
+                    role,
+                    role_label: role.label().to_string(),
+                    is_server_owner,
+                    last_owner: role == ServerRole::Owner && owners <= 1,
+                    can_change_role,
+                    can_remove,
+                }
+            })
+            .collect();
+
+        let invites = if can_manage_users {
+            data.config
+                .invites
+                .iter()
+                .filter(|invite| invite.server_id == server_id && invite.expires_at > now)
+                .map(|invite| MemberInviteSummary {
+                    id: invite.id.clone(),
+                    username: invite.username.clone(),
+                    role: invite.role,
+                    role_label: invite.role.label().to_string(),
+                    created_at: invite.created_at,
+                    expires_at: invite.expires_at,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let candidates = data
+            .users
+            .iter()
+            .filter(|user| {
+                user.is_enabled()
+                    && user.role != Role::Owner
+                    && user.id != actor_id
+                    && users::effective_role(
+                        &user.id,
+                        &server.owner,
+                        &data.config.shares,
+                        &data.config.members,
+                        server_id,
+                    )
+                    .is_none()
+            })
+            .map(|user| ShareCandidate {
+                id: user.id.clone(),
+                username: user.username.clone(),
+                role: user.role.label().to_string(),
+            })
+            .collect();
+        let roles = ServerRole::ALL
+            .into_iter()
+            .map(|role| ServerRoleInfo {
+                role,
+                label: role.label().to_string(),
+                description: role.description().to_string(),
+                can_start_stop: role.can_start_stop(),
+                can_commands: role.can_commands(),
+                can_files: role.can_files(),
+                can_settings: role.can_settings(),
+                can_manage_users: role.can_manage_users(),
+            })
+            .collect();
+        let actor_role = access.role().unwrap_or(ServerRole::Viewer);
+        Ok(MembersView {
+            server_id: server.id.clone(),
+            server_name: server.name.clone(),
+            actor_user_id: actor.id.clone(),
+            actor_role,
+            actor_role_label: actor_role.label().to_string(),
+            can_manage_users,
+            can_manage: access.can_manage(),
+            members,
+            invites,
+            candidates,
+            roles,
+        })
+    }
+
+    /// Lists who has access to one server and with which role. Every account
+    /// that can view the server may read this list; management controls stay
+    /// disabled unless the actor is an Admin or Owner on this server.
+    pub fn members(&self, user_id: &str, server_id: &str) -> Result<MembersView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        self.server_view(&data, user_id, server_id)?;
+        Self::members_view(&data, user_id, server_id)
+    }
+
+    /// Creates a one-time expiring invite for one existing account and server
+    /// role. The raw code is returned once; only its hash is stored.
+    pub fn invite_member(
+        &self,
+        actor_id: &str,
+        server_id: &str,
+        username: &str,
+        role: ServerRole,
+        expires_in_minutes: Option<i64>,
+    ) -> Result<InviteCreatedView, PanelError> {
+        let ttl_secs = match expires_in_minutes {
+            Some(minutes) if (5..=10_080).contains(&minutes) => minutes * 60,
+            Some(_) => {
+                return Err(PanelError::BadRequest(
+                    "Invite expiry must be 5 to 10080 minutes.".to_string(),
+                ))
+            }
+            None => users::INVITE_DEFAULT_TTL_SECS,
+        };
+        let now = crate::schedule::unix_now();
+        let mut failure: Option<PanelError> = None;
+        let mut created: Option<(users::ServerInvite, String)> = None;
+        let updated = self.store.update(&mut |data| {
+            let actor = match Self::active_account(data, actor_id) {
+                Ok((_, actor)) => actor,
+                Err(error) => {
+                    failure = Some(error);
+                    return Err("sign in to continue".to_string());
+                }
+            };
+            let server = match data.config.find(server_id).cloned() {
+                Some(server) => server,
+                None => {
+                    failure = Some(PanelError::NotFound(
+                        "That server no longer exists.".to_string(),
+                    ));
+                    return Err("server not found".to_string());
+                }
+            };
+            let access = data.server_access(actor_id, server_id);
+            if let Err(message) = users::can_assign_role(access, role) {
+                failure = Some(if access.can_manage_users() {
+                    PanelError::BadRequest(message)
+                } else {
+                    PanelError::Forbidden(message)
+                });
+                return Err("refused".to_string());
+            }
+            let name = username.trim();
+            if name.is_empty() || name.len() > 64 {
+                failure = Some(PanelError::BadRequest(
+                    "Enter the name of an existing account to invite.".to_string(),
+                ));
+                return Err("invalid name".to_string());
+            }
+            let Some(target) = data
+                .users
+                .iter()
+                .find(|user| user.is_enabled() && user.username.eq_ignore_ascii_case(name))
+                .cloned()
+            else {
+                failure = Some(PanelError::NotFound(
+                    "No enabled account has that name.".to_string(),
+                ));
+                return Err("account not found".to_string());
+            };
+            if target.id == actor_id {
+                failure = Some(PanelError::BadRequest(
+                    "You already have access to this server.".to_string(),
+                ));
+                return Err("self invite".to_string());
+            }
+            if target.id == server.owner {
+                failure = Some(PanelError::BadRequest(
+                    "That account already owns this server.".to_string(),
+                ));
+                return Err("owner".to_string());
+            }
+            if target.role == Role::Owner {
+                failure = Some(PanelError::BadRequest(
+                    "Accounts with the Owner role already have access to every server.".to_string(),
+                ));
+                return Err("global owner".to_string());
+            }
+            if users::effective_role(
+                &target.id,
+                &server.owner,
+                &data.config.shares,
+                &data.config.members,
+                server_id,
+            )
+            .is_some()
+            {
+                failure = Some(PanelError::BadRequest(
+                    "That account already has access. Change the role instead.".to_string(),
+                ));
+                return Err("has access".to_string());
+            }
+            let (invite, code) = match users::create_invite(
+                &mut data.config.invites,
+                server_id,
+                &target,
+                role,
+                &actor.username,
+                now,
+                ttl_secs,
+            ) {
+                Ok(value) => value,
+                Err(message) => {
+                    failure = Some(PanelError::BadRequest(message));
+                    return Err("invite refused".to_string());
+                }
+            };
+            data.audit.push(AuditEntry::new(
+                actor.username.clone(),
+                actor.id.clone(),
+                audit::action::MEMBER_INVITE,
+                server.name.clone(),
+                format!(
+                    "Invited {} as {} (one-time code, expires in {} minutes)",
+                    target.username,
+                    role.label(),
+                    ttl_secs / 60
+                ),
+            ));
+            created = Some((invite, code));
+            Ok(())
+        });
+        let data = match updated {
+            Ok(data) => data,
+            Err(error) => return Err(failure.unwrap_or(PanelError::Internal(error))),
+        };
+        let (invite, code) =
+            created.ok_or_else(|| PanelError::Internal("invite was not created".to_string()))?;
+        let view = Self::members_view(&data, actor_id, server_id)?;
+        Ok(InviteCreatedView {
+            path: format!("/?invite={code}"),
+            invite: MemberInviteSummary {
+                id: invite.id,
+                username: invite.username,
+                role: invite.role,
+                role_label: invite.role.label().to_string(),
+                created_at: invite.created_at,
+                expires_at: invite.expires_at,
+            },
+            code,
+            view,
+        })
+    }
+
+    /// Changes one account's server role. Admins may manage Operators and
+    /// Viewers only; only an Owner may grant Admin or Owner. The last owner
+    /// cannot be demoted. The change is audited.
+    pub fn set_member_role(
+        &self,
+        actor_id: &str,
+        server_id: &str,
+        target_id: &str,
+        role: ServerRole,
+    ) -> Result<MembersView, PanelError> {
+        let now = crate::schedule::unix_now();
+        let mut failure: Option<PanelError> = None;
+        let updated = self.store.update(&mut |data| {
+            let actor = match Self::active_account(data, actor_id) {
+                Ok((_, actor)) => actor,
+                Err(error) => {
+                    failure = Some(error);
+                    return Err("sign in to continue".to_string());
+                }
+            };
+            let server = match data.config.find(server_id).cloned() {
+                Some(server) => server,
+                None => {
+                    failure = Some(PanelError::NotFound(
+                        "That server no longer exists.".to_string(),
+                    ));
+                    return Err("server not found".to_string());
+                }
+            };
+            let Some(target) = data.users.iter().find(|user| user.id == target_id).cloned() else {
+                failure = Some(PanelError::NotFound(
+                    "That account no longer exists.".to_string(),
+                ));
+                return Err("account not found".to_string());
+            };
+            let access = data.server_access(actor_id, server_id);
+            let previous = users::effective_role(
+                target_id,
+                &server.owner,
+                &data.config.shares,
+                &data.config.members,
+                server_id,
+            );
+            let owners = users::owner_count(&server.owner, &data.config.members, server_id);
+            let target_is_owner = server.owner == target_id;
+            if let Err(message) = users::can_change_member(
+                actor_id,
+                access,
+                target_id,
+                previous,
+                Some(role),
+                target_is_owner,
+                owners,
+            ) {
+                failure = Some(if access.can_manage_users() {
+                    PanelError::BadRequest(message)
+                } else {
+                    PanelError::Forbidden(message)
+                });
+                return Err("refused".to_string());
+            }
+            if previous == Some(role) {
+                return Ok(());
+            }
+            users::remove_share(&mut data.config.shares, server_id, target_id);
+            users::set_member_role(
+                &mut data.config.members,
+                server_id,
+                target_id,
+                role,
+                &actor.username,
+                now,
+            );
+            data.audit.push(AuditEntry::new(
+                actor.username.clone(),
+                actor.id.clone(),
+                audit::action::MEMBER_ROLE,
+                server.name.clone(),
+                format!(
+                    "{}: {} -> {}",
+                    target.username,
+                    previous.map(|role| role.label()).unwrap_or("none"),
+                    role.label()
+                ),
+            ));
+            Ok(())
+        });
+        let data = match updated {
+            Ok(data) => data,
+            Err(error) => return Err(failure.unwrap_or(PanelError::Internal(error))),
+        };
+        Self::members_view(&data, actor_id, server_id)
+    }
+
+    /// Removes one account's access to a server. The last owner and the server's
+    /// configured owner cannot be removed. The removal is audited.
+    pub fn remove_member(
+        &self,
+        actor_id: &str,
+        server_id: &str,
+        target_id: &str,
+    ) -> Result<MembersView, PanelError> {
+        let mut failure: Option<PanelError> = None;
+        let updated = self.store.update(&mut |data| {
+            let actor = match Self::active_account(data, actor_id) {
+                Ok((_, actor)) => actor,
+                Err(error) => {
+                    failure = Some(error);
+                    return Err("sign in to continue".to_string());
+                }
+            };
+            let server = match data.config.find(server_id).cloned() {
+                Some(server) => server,
+                None => {
+                    failure = Some(PanelError::NotFound(
+                        "That server no longer exists.".to_string(),
+                    ));
+                    return Err("server not found".to_string());
+                }
+            };
+            let Some(target) = data.users.iter().find(|user| user.id == target_id).cloned() else {
+                failure = Some(PanelError::NotFound(
+                    "That account no longer exists.".to_string(),
+                ));
+                return Err("account not found".to_string());
+            };
+            let access = data.server_access(actor_id, server_id);
+            let previous = users::effective_role(
+                target_id,
+                &server.owner,
+                &data.config.shares,
+                &data.config.members,
+                server_id,
+            );
+            let owners = users::owner_count(&server.owner, &data.config.members, server_id);
+            let target_is_owner = server.owner == target_id;
+            if let Err(message) = users::can_change_member(
+                actor_id,
+                access,
+                target_id,
+                previous,
+                None,
+                target_is_owner,
+                owners,
+            ) {
+                failure = Some(if access.can_manage_users() {
+                    PanelError::BadRequest(message)
+                } else {
+                    PanelError::Forbidden(message)
+                });
+                return Err("refused".to_string());
+            }
+            users::remove_share(&mut data.config.shares, server_id, target_id);
+            users::remove_member(&mut data.config.members, server_id, target_id);
+            data.audit.push(AuditEntry::new(
+                actor.username.clone(),
+                actor.id.clone(),
+                audit::action::MEMBER_REMOVE,
+                server.name.clone(),
+                format!(
+                    "Removed {} ({})",
+                    target.username,
+                    previous.map(|role| role.label()).unwrap_or("no access")
+                ),
+            ));
+            Ok(())
+        });
+        let data = match updated {
+            Ok(data) => data,
+            Err(error) => return Err(failure.unwrap_or(PanelError::Internal(error))),
+        };
+        Self::members_view(&data, actor_id, server_id)
+    }
+
+    /// Accepts a one-time expiring invite code for the signed-in account and
+    /// grants that server role. The invite is consumed once and audited.
+    pub fn accept_invite(
+        &self,
+        actor_id: &str,
+        code: &str,
+    ) -> Result<InviteAcceptedView, PanelError> {
+        let now = crate::schedule::unix_now();
+        let mut failure: Option<PanelError> = None;
+        let mut accepted: Option<(users::ServerInvite, String)> = None;
+        let updated =
+            self.store.update(&mut |data| {
+                let actor = match Self::active_account(data, actor_id) {
+                    Ok((_, actor)) => actor,
+                    Err(error) => {
+                        failure = Some(error);
+                        return Err("sign in to continue".to_string());
+                    }
+                };
+                let trimmed = code.trim();
+                if trimmed.is_empty() || trimmed.len() > 128 {
+                    failure = Some(PanelError::BadRequest(
+                        "Enter your invite code.".to_string(),
+                    ));
+                    return Err("empty code".to_string());
+                }
+                let Some(index) = data.config.invites.iter().position(|invite| {
+                    crate::node::token::hash_matches(&invite.code_hash, trimmed)
+                }) else {
+                    failure = Some(PanelError::BadRequest(
+                        "That invite code is not valid or has expired.".to_string(),
+                    ));
+                    return Err("unknown code".to_string());
+                };
+                let invite = data.config.invites[index].clone();
+                let Some(server) = data.config.find(&invite.server_id).cloned() else {
+                    data.config.invites.remove(index);
+                    failure = Some(PanelError::NotFound(
+                        "That server no longer exists.".to_string(),
+                    ));
+                    return Err("server not found".to_string());
+                };
+                if let Err(message) = users::accept_invite(
+                    &mut data.config.invites,
+                    &mut data.config.members,
+                    &actor,
+                    &server.id,
+                    &server.owner,
+                    trimmed,
+                    now,
+                ) {
+                    failure = Some(PanelError::BadRequest(message));
+                    return Err("invite refused".to_string());
+                }
+                users::remove_share(&mut data.config.shares, &server.id, &actor.id);
+                data.audit.push(AuditEntry::new(
+                    actor.username.clone(),
+                    actor.id.clone(),
+                    audit::action::MEMBER_ACCEPT,
+                    server.name.clone(),
+                    format!("Joined with the {} role", invite.role.label()),
+                ));
+                accepted = Some((invite, server.name));
+                Ok(())
+            });
+        match updated {
+            Ok(_) => {}
+            Err(error) => return Err(failure.unwrap_or(PanelError::Internal(error))),
+        }
+        let (invite, server_name) =
+            accepted.ok_or_else(|| PanelError::Internal("invite was not accepted".to_string()))?;
+        Ok(InviteAcceptedView {
+            server_id: invite.server_id,
+            server_name,
+            role: invite.role,
+            role_label: invite.role.label().to_string(),
+        })
     }
 
     fn sharing_view(data: &PanelData, server_id: &str) -> Result<SharingView, PanelError> {
@@ -2333,6 +3010,16 @@ impl PanelService {
         Ok(())
     }
 
+    fn require_settings(server: &ServerConfig, access: ServerAccess) -> Result<(), PanelError> {
+        if !access.can_settings() {
+            return Err(PanelError::Forbidden(format!(
+                "Your access to {} does not allow changing settings. Ask for the Admin or Owner role.",
+                server.name
+            )));
+        }
+        Ok(())
+    }
+
     fn node_for(&self, server: &ServerConfig) -> Result<Arc<dyn Node>, PanelError> {
         self.nodes.node_for(server).map_err(PanelError::Unavailable)
     }
@@ -2498,6 +3185,7 @@ impl PanelService {
                 active,
                 access: access_label(access).to_string(),
                 can_control: access.can_control(),
+                can_settings: access.can_settings(),
                 can_manage: access.can_manage(),
                 error,
                 action_unavailable_reason,
@@ -2887,7 +3575,7 @@ impl PanelService {
     pub fn accept_eula(&self, user_id: &str, server_id: &str) -> Result<StartupView, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
-        Self::require_control(&server, access)?;
+        Self::require_settings(&server, access)?;
         let node = self.node_for(&server)?;
         let existing = node
             .read_file(&server.dir, Path::new("eula.txt"))
@@ -2969,6 +3657,12 @@ impl PanelService {
                 data.config
                     .shares
                     .retain(|share| share.server_id != server.id);
+                data.config
+                    .members
+                    .retain(|member| member.server_id != server.id);
+                data.config
+                    .invites
+                    .retain(|invite| invite.server_id != server.id);
                 data.backups.remove(&server.id);
                 data.audit.push(AuditEntry::new(
                     user.username.clone(),
@@ -4683,7 +5377,7 @@ impl PanelService {
     ) -> Result<SwitchOptionsView, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, _user, access) = self.server_view(&data, user_id, server_id)?;
-        Self::require_control(&server, access)?;
+        Self::require_settings(&server, access)?;
         let node = self.node_for(&server)?;
         let running = node.status(&server.id).is_active();
         let pro_mode = server.pro_mode;
@@ -4769,7 +5463,7 @@ impl PanelService {
     ) -> Result<SwitchResultView, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
-        Self::require_control(&server, access)?;
+        Self::require_settings(&server, access)?;
         self.ensure_actions_available(&server)?;
         let _lock = self.lock_action(&server.id)?;
         let node = self.node_for(&server)?;
@@ -4951,6 +5645,7 @@ pub struct ServerOverview {
     pub active: bool,
     pub access: String,
     pub can_control: bool,
+    pub can_settings: bool,
     pub can_manage: bool,
     pub port: u16,
     pub motd: String,
@@ -5211,6 +5906,7 @@ pub struct ContentWarningsView {
 pub struct TasksView {
     pub server_id: String,
     pub can_control: bool,
+    pub can_settings: bool,
     pub running: bool,
     pub max_tasks: usize,
     pub tasks: Vec<schedule::ScheduledTask>,
@@ -5481,6 +6177,7 @@ impl PanelService {
             active: status.is_active(),
             access: access_label(access).to_string(),
             can_control: access.can_control(),
+            can_settings: access.can_settings(),
             can_manage: access.can_manage(),
             port: properties.port(),
             motd: properties.get_or("motd", "A Minecraft Server"),
@@ -5754,7 +6451,7 @@ impl PanelService {
     ) -> Result<PropertiesView, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
-        Self::require_control(&server, access)?;
+        Self::require_settings(&server, access)?;
         let node = self.node_for(&server)?;
         let mut properties = Self::read_properties(node.as_ref(), &server);
         if let Some(port) = update.port {
@@ -5950,7 +6647,7 @@ impl PanelService {
     ) -> Result<ServerNameView, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
-        Self::require_control(&server, access)?;
+        Self::require_settings(&server, access)?;
         let name = name.trim().to_string();
         if let Some(problem) = wizard::name_problem(&name) {
             return Err(PanelError::BadRequest(problem));
@@ -5994,7 +6691,7 @@ impl PanelService {
     ) -> Result<StartupView, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
-        Self::require_control(&server, access)?;
+        Self::require_settings(&server, access)?;
         let node = self.node_for(&server)?;
         let current = self.startup_view(node.as_ref(), &server, &data.config.servers);
         let memory_min = update.memory_min_mb.unwrap_or(current.memory_min_mb);
@@ -6128,7 +6825,7 @@ impl PanelService {
         }
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
-        Self::require_control(&server, access)?;
+        Self::require_settings(&server, access)?;
         let node = self.node_for(&server)?;
         let mut last_note = String::new();
         node.install_java(
@@ -7495,7 +8192,7 @@ impl PanelService {
     ) -> Result<ServerSchedules, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
-        Self::require_control(&server, access)?;
+        Self::require_settings(&server, access)?;
         let bad = |message: &str| PanelError::BadRequest(message.to_string());
         if next.backup.interval_minutes > 7 * 24 * 60 {
             return Err(bad("Backup interval cannot be more than 10080 minutes."));
@@ -7617,6 +8314,7 @@ impl PanelService {
         Ok(TasksView {
             server_id: server.id,
             can_control: access.can_control(),
+            can_settings: access.can_settings(),
             running,
             max_tasks: schedule::MAX_TASKS,
             tasks: schedules.tasks,
@@ -7634,7 +8332,7 @@ impl PanelService {
     ) -> Result<TasksView, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
-        Self::require_control(&server, access)?;
+        Self::require_settings(&server, access)?;
         let bad = |message: &str| PanelError::BadRequest(message.to_string());
         if update.tasks.len() > schedule::MAX_TASKS {
             return Err(bad("A server can have at most 20 timed tasks."));
@@ -7691,6 +8389,7 @@ impl PanelService {
         Ok(TasksView {
             server_id: server.id,
             can_control: access.can_control(),
+            can_settings: access.can_settings(),
             running,
             max_tasks: schedule::MAX_TASKS,
             tasks: replacement.tasks,
@@ -8510,7 +9209,7 @@ mod tests {
             .worlds
             .iter()
             .any(|world| world.name == "world" && world.active));
-        assert_eq!(overview.access, "view");
+        assert_eq!(overview.access, "viewer");
         assert!(!overview.can_control);
         let read = service.properties("u-viewer", "s1").unwrap();
         assert_eq!(read.max_players, 20);

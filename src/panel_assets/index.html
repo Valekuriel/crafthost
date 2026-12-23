@@ -330,6 +330,15 @@
               <p id="account-access-error" class="error" role="alert" hidden></p>
               <p id="account-access-success" class="notice" role="status" hidden></p>
             </form>
+            <form id="invite-accept-form" class="account-form">
+              <h3>Server invite code</h3>
+              <p class="muted small">Enter a one-time invite code from a server owner or admin. The code expires and grants the role chosen for your account.</p>
+              <label for="invite-accept-code">Invite code</label>
+              <input id="invite-accept-code" type="text" maxlength="128" autocomplete="off" placeholder="Paste the invite code">
+              <button id="invite-accept-submit" class="btn small primary" type="submit">Accept invite</button>
+              <p id="invite-accept-error" class="error" role="alert" hidden></p>
+              <p id="invite-accept-success" class="notice" role="status" hidden></p>
+            </form>
             <form id="account-sessions-form" class="account-form">
               <h3>Signed-in sessions</h3>
               <p class="muted small">Who is signed in to this web panel right now, from which address and how. Ending a session signs that browser out.</p>
@@ -706,6 +715,32 @@
               <p id="properties-error" class="error" role="alert" hidden></p>
               <div class="form-actions"><button id="properties-save" class="btn small primary" type="submit">Save settings</button></div>
             </form>
+            <div id="members-section" class="panel-section" hidden>
+              <h3 class="panel-title">Users and roles</h3>
+              <p id="members-lead" class="muted small"></p>
+              <table class="dense"><tbody id="members-rows"></tbody></table>
+              <p id="members-empty" class="muted small" hidden>No other accounts have access to this server yet.</p>
+              <div id="members-manage" hidden>
+                <form id="members-invite-form" class="toolbar sharing-form">
+                  <label for="members-invite-name">Invite</label>
+                  <input id="members-invite-name" type="text" list="members-invite-names" maxlength="64" placeholder="Account name" autocomplete="off">
+                  <datalist id="members-invite-names"></datalist>
+                  <select id="members-invite-role" aria-label="Invite role"><option value="viewer">Viewer</option><option value="operator">Operator</option><option value="admin">Admin</option><option value="owner">Owner</option></select>
+                  <select id="members-invite-expiry" aria-label="Invite expiry"><option value="60">1 hour</option><option value="1440" selected>24 hours</option><option value="10080">7 days</option></select>
+                  <button id="members-invite-save" class="btn small primary" type="submit">Create invite</button>
+                </form>
+                <div id="members-invite-result" class="notice members-invite-result" role="status" hidden></div>
+                <div id="members-invites-wrap" hidden>
+                  <h4 class="panel-subtitle">Pending invites</h4>
+                  <ul id="members-invites" class="task-runs"></ul>
+                </div>
+              </div>
+              <p id="members-error" class="error" role="alert" hidden></p>
+              <details class="schedule-legacy">
+                <summary>Roles and permissions</summary>
+                <div id="members-roles-help" class="role-help"></div>
+              </details>
+            </div>
             <div id="sharing-section" class="panel-section" hidden>
               <h3 class="panel-title">Sharing and owner</h3>
               <p id="sharing-owner" class="muted small"></p>

@@ -1,6 +1,7 @@
 (() => {
   'use strict';
 
+
   const state = {
     csrf: '',
     user: null,
@@ -34,6 +35,7 @@
     properties: null,
     startup: null,
     sharing: null,
+    members: null,
     players: null,
     mods: null,
     modsFolder: '',
@@ -307,8 +309,28 @@
       }
       await loadServers();
       await loadNodes();
+      await acceptPendingInvite();
     } catch (_) {
       showLogin();
+    }
+  }
+
+  async function acceptPendingInvite() {
+    if (!state.user || state.user.must_change_password) return;
+    const code = new URLSearchParams(window.location.search).get('invite') || '';
+    if (!code) return;
+    try {
+      const view = await api('/api/invites/accept', { method: 'POST', body: { code } });
+      const cleanUrl = new URL(window.location.href);
+      cleanUrl.searchParams.delete('invite');
+      window.history.replaceState(null, '', `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`);
+      showNotice(`You now have ${view.role_label} access to ${view.server_name}.`);
+      state.selectedId = null;
+      await loadServers();
+      await loadNodes();
+      if (view.server_id) selectServer(view.server_id);
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
     }
   }
 
@@ -336,6 +358,7 @@
       } else {
         await loadServers();
         await loadNodes();
+        await acceptPendingInvite();
       }
     } catch (error) {
       showLoginError(error.message);
@@ -1030,6 +1053,7 @@
     state.properties = null;
     state.startup = null;
     state.sharing = null;
+    state.members = null;
     state.players = null;
     state.mods = null;
     state.modsFolder = '';
@@ -1376,6 +1400,7 @@
     if (tab === 'backups') loadBackups();
     if (tab === 'settings') {
       loadProperties();
+      loadMembers();
       loadSharing();
     }
     if (tab === 'startup') loadStartup();
@@ -3406,6 +3431,241 @@
     }
   });
 
+  // Users, roles and invites
+  function setMembersError(message) {
+    setFieldError('members-error', message || '');
+  }
+
+  function showMembersInviteResult(result) {
+    const box = $('members-invite-result');
+    if (!result) {
+      box.hidden = true;
+      box.replaceChildren();
+      return;
+    }
+    box.replaceChildren();
+    box.append(el('strong', '', `One-time invite for ${result.invite.username} (${result.invite.role_label})`));
+    const codeLine = el('div');
+    codeLine.append(document.createTextNode('Code: '));
+    codeLine.append(el('code', '', result.code));
+    box.append(codeLine);
+    const linkLine = el('div');
+    linkLine.append(document.createTextNode('Link: '));
+    linkLine.append(el('code', '', `${window.location.origin}${result.path}`));
+    box.append(linkLine);
+    box.append(el('div', 'muted small', `The code is shown once and expires ${formatTime(result.invite.expires_at)}. Send it to ${result.invite.username} yourself; no email is sent.`));
+    const copy = el('button', 'btn small', 'Copy code');
+    copy.type = 'button';
+    copy.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(result.code);
+        showNotice('Invite code copied.');
+      } catch (_) {
+        showNotice('Select and copy the invite code manually.', true);
+      }
+    });
+    box.append(copy);
+    box.hidden = false;
+  }
+
+  function renderMembers() {
+    const data = state.members;
+    const server = currentServer();
+    if (!data || !server) return;
+    $('members-section').hidden = false;
+    const manage = !!data.can_manage_users;
+    $('members-lead').textContent = `You are ${data.actor_role_label} on ${data.server_name}. Roles decide who may start or stop the server, use commands and files, change settings, or manage users.`;
+    const rows = $('members-rows');
+    rows.replaceChildren();
+    for (const member of data.members) {
+      const row = el('tr');
+      const nameCell = el('td', '', member.username);
+      nameCell.dataset.label = 'Account';
+      row.append(nameCell);
+      const roleCell = el('td');
+      roleCell.dataset.label = 'Role';
+      if (member.is_server_owner) {
+        roleCell.append(el('span', 'badge', 'Owner'));
+        roleCell.append(el('span', 'muted small', ' Server owner'));
+      } else {
+        const select = document.createElement('select');
+        select.className = 'member-role-select';
+        select.setAttribute('aria-label', `Role for ${member.username}`);
+        for (const role of data.roles) {
+          if (!manage) {
+            if (role.role !== member.role) continue;
+          } else if (data.actor_role !== 'owner' && !['operator', 'viewer'].includes(role.role)) {
+            if (role.role !== member.role) continue;
+          }
+          const option = el('option', '', role.label);
+          option.value = role.role;
+          select.append(option);
+        }
+        select.value = member.role;
+        select.disabled = !manage || !member.can_change_role;
+        if (!member.can_change_role) {
+          select.title = member.last_owner
+            ? 'The last owner cannot be demoted. Make another member an owner first.'
+            : 'Only a server owner can change this role.';
+        }
+        let previousRole = member.role;
+        select.addEventListener('change', async () => {
+          const nextRole = select.value;
+          const nextLabel = (data.roles.find((role) => role.role === nextRole) || {}).label || nextRole;
+          if (!window.confirm(`Change ${member.username}'s role from ${member.role_label} to ${nextLabel} on ${server.name}?`)) {
+            select.value = previousRole;
+            return;
+          }
+          select.disabled = true;
+          setMembersError('');
+          try {
+            state.members = await api(`/api/servers/${encodeURIComponent(server.id)}/members/role`, {
+              method: 'POST',
+              body: { user_id: member.user_id, role: nextRole },
+            });
+            renderMembers();
+            showNotice(`Updated ${member.username}'s role.`);
+            await loadServers();
+          } catch (error) {
+            select.value = previousRole;
+            previousRole = member.role;
+            if (error.status !== 401) setMembersError(error.message);
+            select.disabled = false;
+          }
+        });
+        roleCell.append(select);
+      }
+      row.append(roleCell);
+      const actionCell = el('td');
+      actionCell.dataset.label = 'Action';
+      if (!member.is_server_owner) {
+        const remove = el('button', 'btn small danger', 'Remove');
+        remove.type = 'button';
+        remove.disabled = !manage || !member.can_remove;
+        remove.title = !manage
+          ? 'Only a server owner or admin can remove members.'
+          : member.last_owner
+            ? 'The last owner cannot be removed.'
+            : 'Remove this account from the server.';
+        remove.addEventListener('click', async () => {
+          if (!window.confirm(`Remove ${member.username} (${member.role_label}) from ${server.name}?`)) return;
+          remove.disabled = true;
+          setMembersError('');
+          try {
+            state.members = await api(`/api/servers/${encodeURIComponent(server.id)}/members/remove`, {
+              method: 'POST',
+              body: { user_id: member.user_id },
+            });
+            renderMembers();
+            showNotice(`Removed ${member.username} from ${server.name}.`);
+            await loadServers();
+          } catch (error) {
+            if (error.status !== 401) setMembersError(error.message);
+            remove.disabled = false;
+          }
+        });
+        actionCell.append(remove);
+      }
+      row.append(actionCell);
+      rows.append(row);
+    }
+    $('members-empty').hidden = data.members.length > 0;
+    $('members-manage').hidden = !manage;
+    if (manage) {
+      const names = $('members-invite-names');
+      names.replaceChildren();
+      for (const candidate of data.candidates || []) {
+        const option = document.createElement('option');
+        option.value = candidate.username;
+        option.label = `${candidate.username} (${candidate.role})`;
+        names.append(option);
+      }
+      const roleSelect = $('members-invite-role');
+      const currentRole = roleSelect.value;
+      const allowed = data.actor_role === 'owner' ? ['viewer', 'operator', 'admin', 'owner'] : ['viewer', 'operator'];
+      roleSelect.replaceChildren();
+      for (const role of data.roles) {
+        if (!allowed.includes(role.role)) continue;
+        const option = el('option', '', role.label);
+        option.value = role.role;
+        roleSelect.append(option);
+      }
+      roleSelect.value = allowed.includes(currentRole) ? currentRole : 'viewer';
+      const invitesWrap = $('members-invites-wrap');
+      const invites = data.invites || [];
+      invitesWrap.hidden = invites.length === 0;
+      const list = $('members-invites');
+      list.replaceChildren();
+      for (const invite of invites) {
+        const item = el('li');
+        item.append(el('strong', '', invite.username));
+        item.append(document.createTextNode(` as ${invite.role_label} \u00b7 expires ${formatTime(invite.expires_at)}`));
+        list.append(item);
+      }
+    }
+    const help = $('members-roles-help');
+    help.replaceChildren();
+    for (const role of data.roles) {
+      const item = el('div', 'role-help-row');
+      item.append(el('strong', '', role.label));
+      item.append(document.createTextNode(`: ${role.description}`));
+      const allowed = [];
+      allowed.push(role.can_start_stop ? 'start/stop' : 'no start/stop');
+      allowed.push(role.can_commands ? 'commands' : 'no commands');
+      allowed.push(role.can_files ? 'files' : 'no files');
+      allowed.push(role.can_settings ? 'settings' : 'no settings');
+      allowed.push(role.can_manage_users ? 'users' : 'no users');
+      item.append(el('div', 'muted small', allowed.join(' \u00b7 ')));
+      help.append(item);
+    }
+  }
+
+  async function loadMembers() {
+    const server = currentServer();
+    if (!server) return;
+    try {
+      state.members = await api(`/api/servers/${encodeURIComponent(server.id)}/members`);
+      if (!currentServer() || currentServer().id !== server.id) return;
+      renderMembers();
+      setMembersError('');
+    } catch (error) {
+      $('members-section').hidden = true;
+      if (error.status !== 401) showNotice(error.message, true);
+    }
+  }
+
+  $('members-invite-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const server = currentServer();
+    const username = $('members-invite-name').value.trim();
+    if (!server || !username) {
+      setMembersError('Enter the name of an existing account to invite.');
+      return;
+    }
+    const button = $('members-invite-save');
+    button.disabled = true;
+    setMembersError('');
+    try {
+      const result = await api(`/api/servers/${encodeURIComponent(server.id)}/members/invite`, {
+        method: 'POST',
+        body: {
+          username,
+          role: $('members-invite-role').value,
+          expires_in_minutes: Number($('members-invite-expiry').value),
+        },
+      });
+      state.members = result.view;
+      $('members-invite-name').value = '';
+      renderMembers();
+      showMembersInviteResult(result);
+      showNotice(`Invite created for ${result.invite.username}. The code is shown once.`);
+    } catch (error) {
+      if (error.status !== 401) setMembersError(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  });
+
   // Sharing and ownership
   function renderSharing() {
     const sharing = state.sharing;
@@ -3671,11 +3931,14 @@
     box.replaceChildren();
     if (!data) return;
     const tasks = data.tasks || [];
-    const canControl = !!data.can_control;
+    const canRun = !!data.can_control;
+    const canEdit = !!data.can_settings;
     const running = !!data.running;
-    const disabled = !canControl;
-    const note = !canControl
-      ? 'View only: ask the server owner for control to change or run tasks.'
+    const disabled = !canEdit;
+    const note = !canEdit
+      ? (canRun
+        ? 'Your role can run tasks but cannot change them.'
+        : 'View only: ask the server owner for control to change or run tasks.')
       : (running ? '' : 'Tasks run while the server is running. Start the server to run a task now.');
     $('tasks-note').textContent = note;
     $('tasks-note').hidden = !note;
@@ -3785,8 +4048,9 @@
       const actions = el('div', 'row-actions task-row-actions');
       const run = el('button', 'btn small primary', 'Run now');
       run.type = 'button';
-      run.disabled = disabled || !task.id || task.id === 0;
-      if (!task.id || task.id === 0) run.title = 'Save the task before running it.';
+      run.disabled = !canRun || !task.id || task.id === 0;
+      if (!canRun) run.title = 'Your role cannot run tasks on this server.';
+      else if (!task.id || task.id === 0) run.title = 'Save the task before running it.';
       else if (!running) run.title = 'Start the server before running a task.';
       run.addEventListener('click', async () => {
         if (!window.confirm(`Run "${taskLabel(task)}" now?`)) return;
@@ -4948,6 +5212,41 @@
     }
   });
   $('account-sessions-form').addEventListener('submit', (event) => event.preventDefault());
+  $('invite-accept-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const code = $('invite-accept-code').value.trim();
+    const errorBox = $('invite-accept-error');
+    const successBox = $('invite-accept-success');
+    errorBox.hidden = true;
+    errorBox.textContent = '';
+    successBox.hidden = true;
+    successBox.textContent = '';
+    if (!code) {
+      errorBox.textContent = 'Enter an invite code.';
+      errorBox.hidden = false;
+      return;
+    }
+    const button = $('invite-accept-submit');
+    button.disabled = true;
+    try {
+      const view = await api('/api/invites/accept', { method: 'POST', body: { code } });
+      $('invite-accept-code').value = '';
+      successBox.textContent = `You now have ${view.role_label} access to ${view.server_name}.`;
+      successBox.hidden = false;
+      state.selectedId = null;
+      await loadServers();
+      await loadNodes();
+      if (view.server_id) selectServer(view.server_id);
+      showNotice(`Invite accepted: ${view.role_label} on ${view.server_name}.`);
+    } catch (error) {
+      if (error.status !== 401) {
+        errorBox.textContent = error.message;
+        errorBox.hidden = false;
+      }
+    } finally {
+      button.disabled = false;
+    }
+  });
   $('account-key-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     showAccountMessage('key', '', false);

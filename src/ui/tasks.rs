@@ -24,7 +24,8 @@ impl App {
     pub fn tasks_tab(&mut self, ui: &mut egui::Ui, id: &str) {
         let schedules = self.cfg.schedules(id);
         let node_offline = self.server_node_offline(id);
-        let can_control = self.can_control_server(id) && !node_offline;
+        let can_edit = self.can_settings_server(id) && !node_offline;
+        let can_run = self.can_control_server(id) && !node_offline;
         let running = self.status_of(id) == crate::runtime::Status::Running;
         let now = self.schedule_now;
         let mut tasks = schedules.tasks.clone();
@@ -208,7 +209,7 @@ impl App {
                     if confirm_run == Some(task.id) {
                         if ui
                             .add_enabled(
-                                can_control,
+                                can_run,
                                 egui::Button::new(RichText::new("Confirm run now").size(11.0)),
                             )
                             .clicked()
@@ -221,7 +222,7 @@ impl App {
                         }
                     } else if ui
                         .add_enabled(
-                            can_control,
+                            can_run,
                             egui::Button::new(RichText::new("Run now").size(11.0)),
                         )
                         .clicked()
@@ -231,7 +232,7 @@ impl App {
                     if confirm_delete == Some(task.id) {
                         if ui
                             .add_enabled(
-                                can_control,
+                                can_edit,
                                 egui::Button::new(
                                     RichText::new("Confirm delete").size(11.0).color(theme::red()),
                                 ),
@@ -246,7 +247,7 @@ impl App {
                         }
                     } else if ui
                         .add_enabled(
-                            can_control,
+                            can_edit,
                             egui::Button::new(RichText::new("Delete").size(11.0)),
                         )
                         .clicked()
@@ -265,9 +266,11 @@ impl App {
                     .color(theme::muted()),
                 );
             }
-            if !can_control {
+            if !can_edit {
                 let message = if node_offline {
                     "Node offline - tasks cannot be changed until the node reconnects."
+                } else if self.can_view_server(id) {
+                    "Your role can run tasks but cannot change them."
                 } else {
                     "View only - tasks cannot be changed."
                 };
@@ -275,7 +278,7 @@ impl App {
             }
             if tasks.len() < schedule::MAX_TASKS {
                 if ui
-                    .add_enabled_ui(can_control, |ui| theme::ghost_button(ui, "Add task"))
+                    .add_enabled_ui(can_edit, |ui| theme::ghost_button(ui, "Add task"))
                     .inner
                     .clicked()
                 {
@@ -336,7 +339,7 @@ impl App {
             tasks.retain(|task| task.id != task_id);
             changed = true;
         }
-        if changed && can_control {
+        if changed && can_edit {
             let mut next = schedules.clone();
             next.tasks = tasks;
             self.set_schedules(id, next);

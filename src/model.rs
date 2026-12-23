@@ -313,6 +313,11 @@ pub struct AppConfig {
     /// stored on the server itself; access is derived from the role, ownership
     /// and this list.
     pub shares: Vec<crate::users::ServerShare>,
+    /// Explicit per-server roles (Owner, Admin, Operator, Viewer). Kept next to
+    /// the legacy shares; effective access uses the higher of both.
+    pub members: Vec<crate::users::ServerMember>,
+    /// Pending one-time server invites. Only the code hash is stored.
+    pub invites: Vec<crate::users::ServerInvite>,
     /// Optional executable used by Test join, for owners who want their own
     /// signed-in client. Empty uses Crafthost's provisioned test client. This
     /// is never guessed from another launcher's install folder.

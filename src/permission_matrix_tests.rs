@@ -25,6 +25,10 @@ enum MatrixActor {
     AdminNoShare,
     UserView,
     UserControl,
+    ServerViewer,
+    ServerOperator,
+    ServerAdmin,
+    ServerOwnerMember,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +56,30 @@ enum MatrixAction {
     SetSchedules,
 }
 
+const ALL_ACTIONS: [MatrixAction; 21] = [
+    MatrixAction::StartFileInstall,
+    MatrixAction::StartContentInstall,
+    MatrixAction::SetContentEnabled,
+    MatrixAction::ApplyPreset,
+    MatrixAction::MigrateServer,
+    MatrixAction::StartMultiworldSetup,
+    MatrixAction::StartTunnel,
+    MatrixAction::SetTunnelEnabled,
+    MatrixAction::SetTunnelProvider,
+    MatrixAction::SetTunnelFallback,
+    MatrixAction::SetPlayitTunnel,
+    MatrixAction::SetBedrockPort,
+    MatrixAction::SetPlayitBedrock,
+    MatrixAction::RelinkPlayit,
+    MatrixAction::OpenJoin,
+    MatrixAction::CheckJoinStatus,
+    MatrixAction::LaunchJoin,
+    MatrixAction::StartServerAndJoin,
+    MatrixAction::RetryJoinProvision,
+    MatrixAction::DeleteJoinClient,
+    MatrixAction::SetSchedules,
+];
+
 impl MatrixActor {
     fn id(self) -> &'static str {
         match self {
@@ -59,6 +87,10 @@ impl MatrixActor {
             Self::AdminNoShare => "matrix-admin",
             Self::UserView => "matrix-view",
             Self::UserControl => "matrix-control",
+            Self::ServerViewer => "matrix-role-viewer",
+            Self::ServerOperator => "matrix-role-operator",
+            Self::ServerAdmin => "matrix-role-admin",
+            Self::ServerOwnerMember => "matrix-role-owner",
         }
     }
 
@@ -67,14 +99,44 @@ impl MatrixActor {
             Self::OwnerRole => Role::Owner,
             Self::AdminNoShare => Role::Admin,
             Self::UserView | Self::UserControl => Role::User,
+            Self::ServerViewer
+            | Self::ServerOperator
+            | Self::ServerAdmin
+            | Self::ServerOwnerMember => Role::User,
+        }
+    }
+
+    fn server_role(self) -> Option<users::ServerRole> {
+        match self {
+            Self::ServerViewer => Some(users::ServerRole::Viewer),
+            Self::ServerOperator => Some(users::ServerRole::Operator),
+            Self::ServerAdmin => Some(users::ServerRole::Admin),
+            Self::ServerOwnerMember => Some(users::ServerRole::Owner),
+            _ => None,
         }
     }
 
     fn allows(self, action: MatrixAction) -> bool {
+        let settings = matches!(
+            action,
+            MatrixAction::ApplyPreset
+                | MatrixAction::MigrateServer
+                | MatrixAction::StartMultiworldSetup
+                | MatrixAction::StartTunnel
+                | MatrixAction::SetTunnelEnabled
+                | MatrixAction::SetTunnelProvider
+                | MatrixAction::SetTunnelFallback
+                | MatrixAction::SetPlayitTunnel
+                | MatrixAction::SetBedrockPort
+                | MatrixAction::SetPlayitBedrock
+                | MatrixAction::SetSchedules
+        );
         match self {
             Self::OwnerRole => true,
-            Self::AdminNoShare | Self::UserView => false,
-            Self::UserControl => action != MatrixAction::RelinkPlayit,
+            Self::AdminNoShare | Self::UserView | Self::ServerViewer => false,
+            Self::UserControl | Self::ServerAdmin => action != MatrixAction::RelinkPlayit,
+            Self::ServerOperator => !settings && action != MatrixAction::RelinkPlayit,
+            Self::ServerOwnerMember => action != MatrixAction::RelinkPlayit,
         }
     }
 }
@@ -128,8 +190,20 @@ fn matrix_app(actor: MatrixActor) -> (App, String, PathBuf) {
                     user_id: actor.id().to_string(),
                     access: ShareLevel::Control,
                 }],
-                MatrixActor::OwnerRole | MatrixActor::AdminNoShare => Vec::new(),
+                _ => Vec::new(),
             },
+            members: actor
+                .server_role()
+                .map(|role| {
+                    vec![users::ServerMember {
+                        server_id: matrix_server_id.clone(),
+                        user_id: actor.id().to_string(),
+                        role,
+                        added_at: 0,
+                        added_by: "matrix-test".to_string(),
+                    }]
+                })
+                .unwrap_or_default(),
             ..Default::default()
         },
     );
@@ -175,7 +249,9 @@ fn matrix_app(actor: MatrixActor) -> (App, String, PathBuf) {
 }
 
 fn carries_permission_refusal(text: &str) -> bool {
-    text.contains("view-only") || text.contains("owner-role")
+    text.contains("view-only")
+        || text.contains("owner-role")
+        || text.contains("cannot change settings")
 }
 
 fn exercise(app: &mut App, id: &str, action: MatrixAction) -> bool {
@@ -350,6 +426,34 @@ macro_rules! permission_case {
             check_permission_case($actor, $action);
         }
     };
+}
+
+#[test]
+fn permission_matrix_server_viewer_refuses_every_action() {
+    for action in ALL_ACTIONS {
+        check_permission_case(MatrixActor::ServerViewer, action);
+    }
+}
+
+#[test]
+fn permission_matrix_server_operator_runs_but_cannot_change_settings() {
+    for action in ALL_ACTIONS {
+        check_permission_case(MatrixActor::ServerOperator, action);
+    }
+}
+
+#[test]
+fn permission_matrix_server_admin_changes_settings_but_not_global_relink() {
+    for action in ALL_ACTIONS {
+        check_permission_case(MatrixActor::ServerAdmin, action);
+    }
+}
+
+#[test]
+fn permission_matrix_server_role_owner_allows_server_actions() {
+    for action in ALL_ACTIONS {
+        check_permission_case(MatrixActor::ServerOwnerMember, action);
+    }
 }
 
 // Start file install
@@ -781,3 +885,176 @@ permission_case!(
     MatrixActor::UserControl,
     MatrixAction::SetSchedules
 );
+
+fn member_test_app() -> (App, String) {
+    let (mut app, server_id, _root) = matrix_app(MatrixActor::OwnerRole);
+    for id in ["u-admin", "u-op", "u-view", "u-target", "u-new", "u-exp"] {
+        app.users.users.push(UserAccount {
+            id: id.to_string(),
+            username: id.trim_start_matches("u-").to_string(),
+            role: Role::User,
+            password_hash: String::new(),
+            created_at: 0,
+            disabled: false,
+            totp_secret: String::new(),
+            must_change_password: false,
+            recovery_code_hashes: Vec::new(),
+        });
+    }
+    app.users_ui.audit_entries.clear();
+    (app, server_id)
+}
+
+fn direct_member(app: &mut App, server_id: &str, user_id: &str, role: users::ServerRole) {
+    app.cfg.members.push(users::ServerMember {
+        server_id: server_id.to_string(),
+        user_id: user_id.to_string(),
+        role,
+        added_at: 0,
+        added_by: "test".to_string(),
+    });
+}
+
+fn audit_has(app: &App, action: &str) -> bool {
+    app.users_ui
+        .audit_entries
+        .iter()
+        .any(|entry| entry.action == action)
+}
+
+#[test]
+fn desktop_member_invites_roles_remove_last_owner_and_audit() {
+    let _serial = MATRIX_SERIAL
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let (mut app, server_id) = member_test_app();
+    let server_owner_id = app.cfg.find(&server_id).unwrap().owner.clone();
+
+    // Viewers and operators cannot manage users on the desktop app.
+    direct_member(&mut app, &server_id, "u-view", users::ServerRole::Viewer);
+    direct_member(&mut app, &server_id, "u-op", users::ServerRole::Operator);
+    for actor in ["u-view", "u-op"] {
+        app.session = Some(actor.to_string());
+        assert!(app
+            .invite_server_member(&server_id, "target", users::ServerRole::Viewer, 3600)
+            .is_err());
+        assert!(app
+            .change_server_member_role(&server_id, "u-op", users::ServerRole::Viewer)
+            .is_err());
+        assert!(app.remove_server_member(&server_id, "u-op").is_err());
+    }
+
+    // The Owner invites by name and role; the code works once and is audited.
+    app.session = Some("matrix-owner".to_string());
+    assert!(app
+        .invite_server_member(&server_id, "target", users::ServerRole::Operator, 60)
+        .is_err());
+    let code = app
+        .invite_server_member(&server_id, "target", users::ServerRole::Operator, 3600)
+        .unwrap();
+    assert!(!code.is_empty());
+    assert!(audit_has(&app, audit::action::MEMBER_INVITE));
+    assert!(app
+        .cfg
+        .invites
+        .iter()
+        .all(|invite| invite.code_hash != code));
+    app.session = Some("u-target".to_string());
+    let (server_name, role) = app.accept_server_invite(&code).unwrap();
+    assert_eq!(server_name, "Matrix Server");
+    assert_eq!(role, users::ServerRole::Operator);
+    assert!(app.accept_server_invite(&code).is_err());
+    assert!(audit_has(&app, audit::action::MEMBER_ACCEPT));
+    assert_eq!(
+        users::effective_role(
+            "u-target",
+            &server_owner_id,
+            &app.cfg.shares,
+            &app.cfg.members,
+            &server_id
+        ),
+        Some(users::ServerRole::Operator)
+    );
+
+    // Expired invites are refused.
+    app.session = Some("matrix-owner".to_string());
+    let expired = app
+        .invite_server_member(&server_id, "exp", users::ServerRole::Viewer, 300)
+        .unwrap();
+    for invite in &mut app.cfg.invites {
+        if crate::node::token::hash_matches(&invite.code_hash, &expired) {
+            invite.expires_at = crate::schedule::unix_now() - 1;
+        }
+    }
+    app.session = Some("u-exp".to_string());
+    assert!(app.accept_server_invite(&expired).is_err());
+
+    // Admin manages operators and viewers, but cannot grant Admin or Owner.
+    direct_member(&mut app, &server_id, "u-admin", users::ServerRole::Admin);
+    app.session = Some("u-admin".to_string());
+    assert!(app
+        .invite_server_member(&server_id, "new", users::ServerRole::Admin, 3600)
+        .is_err());
+    assert!(app
+        .invite_server_member(&server_id, "new", users::ServerRole::Owner, 3600)
+        .is_err());
+    let admin_code = app
+        .invite_server_member(&server_id, "new", users::ServerRole::Viewer, 3600)
+        .unwrap();
+    app.session = Some("u-new".to_string());
+    app.accept_server_invite(&admin_code).unwrap();
+    app.session = Some("u-admin".to_string());
+    assert!(app
+        .change_server_member_role(&server_id, "u-target", users::ServerRole::Admin)
+        .is_err());
+    app.change_server_member_role(&server_id, "u-target", users::ServerRole::Viewer)
+        .unwrap();
+    assert!(audit_has(&app, audit::action::MEMBER_ROLE));
+    app.remove_server_member(&server_id, "u-target").unwrap();
+    assert!(audit_has(&app, audit::action::MEMBER_REMOVE));
+    assert!(users::effective_role(
+        "u-target",
+        &server_owner_id,
+        &app.cfg.shares,
+        &app.cfg.members,
+        &server_id
+    )
+    .is_none());
+
+    // The last owner cannot be removed or demoted.
+    app.session = Some("matrix-owner".to_string());
+    let remove_owner = app.remove_server_member(&server_id, &server_owner_id);
+    let remove_error = remove_owner.err().unwrap_or_default();
+    assert!(remove_error.contains("last owner"), "{remove_error:?}");
+    let demote_owner =
+        app.change_server_member_role(&server_id, &server_owner_id, users::ServerRole::Admin);
+    let demote_error = demote_owner.err().unwrap_or_default();
+    assert!(demote_error.contains("last owner"), "{demote_error:?}");
+
+    // Two owners can coexist; an extra owner can be demoted, the server owner
+    // still needs an ownership transfer.
+    let owner_code = app.invite_server_member(&server_id, "new", users::ServerRole::Owner, 3600);
+    assert!(owner_code.is_err());
+    app.session = Some("matrix-owner".to_string());
+    let _ = app.cfg.try_save();
+    app.session = Some("matrix-owner".to_string());
+    let _ = app.remove_server_member(&server_id, "u-new");
+    let owner_code = app
+        .invite_server_member(&server_id, "new", users::ServerRole::Owner, 3600)
+        .unwrap();
+    app.session = Some("u-new".to_string());
+    app.accept_server_invite(&owner_code).unwrap();
+    app.session = Some("matrix-owner".to_string());
+    app.change_server_member_role(&server_id, "u-new", users::ServerRole::Admin)
+        .unwrap();
+    assert_eq!(
+        users::effective_role(
+            "u-new",
+            &server_owner_id,
+            &app.cfg.shares,
+            &app.cfg.members,
+            &server_id
+        ),
+        Some(users::ServerRole::Admin)
+    );
+}

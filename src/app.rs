@@ -53,7 +53,7 @@ use crate::test_join::JoinCheck;
 use crate::theme;
 use crate::tunnel;
 use crate::update;
-use crate::users::{self, Role, ServerAccess, ShareLevel, UserAccount, UserStore};
+use crate::users::{self, Role, ServerAccess, ServerRole, ShareLevel, UserAccount, UserStore};
 use crate::world_import::{self, WorldSource};
 
 type JobWork = Box<dyn FnOnce(&mut dyn FnMut(f32, &str)) -> Result<(), String> + Send>;
@@ -944,6 +944,14 @@ pub struct UsersUi {
     pub share_level: ShareLevel,
     pub transfer_user: Option<String>,
     pub confirm_transfer: Option<String>,
+    pub member_server: Option<String>,
+    pub member_invite_name: String,
+    pub member_invite_role: ServerRole,
+    pub member_invite_minutes: i64,
+    pub member_invite_result: Option<String>,
+    pub confirm_member_role: Option<(String, String, ServerRole)>,
+    pub confirm_member_remove: Option<(String, String)>,
+    pub accept_code: String,
     pub login_username: String,
     pub login_password: String,
     pub login_error: Option<String>,
@@ -2350,9 +2358,24 @@ impl App {
             }
         }
         let server_ids: Vec<String> = self.cfg.servers.iter().map(|s| s.id.clone()).collect();
-        let before_shares = self.cfg.shares.len();
-        users::prune_shares(&mut self.cfg.shares, &self.users, &server_ids);
-        let shares_pruned = before_shares != self.cfg.shares.len();
+        let before_access = (
+            self.cfg.shares.len(),
+            self.cfg.members.len(),
+            self.cfg.invites.len(),
+        );
+        users::prune_access(
+            &mut self.cfg.shares,
+            &mut self.cfg.members,
+            &mut self.cfg.invites,
+            &self.users,
+            &server_ids,
+        );
+        let shares_pruned = before_access
+            != (
+                self.cfg.shares.len(),
+                self.cfg.members.len(),
+                self.cfg.invites.len(),
+            );
 
         // Save ownership changes first so the panel document never contains a
         // temporary account or session state without the matching servers.
@@ -2439,7 +2462,13 @@ impl App {
         let (Some(user), Some(server)) = (self.current_user(), self.cfg.find(id)) else {
             return ServerAccess::None;
         };
-        users::server_access(user, &server.id, &server.owner, &self.cfg.shares)
+        users::server_access(
+            user,
+            &server.id,
+            &server.owner,
+            &self.cfg.shares,
+            &self.cfg.members,
+        )
     }
 
     pub fn can_view_server(&self, id: &str) -> bool {
@@ -2448,6 +2477,14 @@ impl App {
 
     pub fn can_control_server(&self, id: &str) -> bool {
         self.server_access(id).can_control()
+    }
+
+    pub fn can_settings_server(&self, id: &str) -> bool {
+        self.server_access(id).can_settings()
+    }
+
+    pub fn can_manage_users_server(&self, id: &str) -> bool {
+        self.server_access(id).can_manage_users()
     }
 
     pub fn can_manage_server(&self, id: &str) -> bool {
@@ -2619,19 +2656,33 @@ impl App {
             .ok_or_else(|| "Sign in first.".to_string())?;
         let previous_users = self.users.clone();
         let previous_shares = self.cfg.shares.clone();
+        let previous_members = self.cfg.members.clone();
+        let previous_invites = self.cfg.invites.clone();
         let removed = self.users.remove_user(&actor.id, user_id)?;
         let server_ids: Vec<String> = self.cfg.servers.iter().map(|s| s.id.clone()).collect();
-        users::prune_shares(&mut self.cfg.shares, &self.users, &server_ids);
-        let shares_changed = self.cfg.shares != previous_shares;
+        users::prune_access(
+            &mut self.cfg.shares,
+            &mut self.cfg.members,
+            &mut self.cfg.invites,
+            &self.users,
+            &server_ids,
+        );
+        let shares_changed = self.cfg.shares != previous_shares
+            || self.cfg.members != previous_members
+            || self.cfg.invites != previous_invites;
         if let Err(error) = self.save_users() {
             self.users = previous_users;
             self.cfg.shares = previous_shares;
+            self.cfg.members = previous_members;
+            self.cfg.invites = previous_invites;
             return Err(error);
         }
         if shares_changed {
             if let Err(error) = self.cfg.try_save() {
                 self.users = previous_users;
                 self.cfg.shares = previous_shares;
+                self.cfg.members = previous_members;
+                self.cfg.invites = previous_invites;
                 let _ = self.save_users();
                 return Err(format!("could not save sharing: {error}"));
             }
@@ -2833,6 +2884,268 @@ impl App {
             None => format!("Shared with {}: {}", target.username, access.label()),
         };
         self.log_audit(audit::action::SHARE_CHANGE, &server.name, detail);
+        Ok(())
+    }
+
+    /// Creates a one-time expiring invite for an existing account and server
+    /// role. The raw code is returned once and must be handed to that account.
+    pub fn invite_server_member(
+        &mut self,
+        server_id: &str,
+        username: &str,
+        role: ServerRole,
+        ttl_secs: i64,
+    ) -> Result<String, String> {
+        let actor = self
+            .current_user()
+            .cloned()
+            .ok_or_else(|| "Sign in first.".to_string())?;
+        let server = self
+            .cfg
+            .find(server_id)
+            .cloned()
+            .ok_or_else(|| "That server no longer exists.".to_string())?;
+        let access = self.server_access(server_id);
+        users::can_assign_role(access, role)?;
+        if !(users::INVITE_MIN_TTL_SECS..=users::INVITE_MAX_TTL_SECS).contains(&ttl_secs) {
+            return Err("Invite expiry must be 5 to 10080 minutes.".to_string());
+        }
+        let name = username.trim();
+        if name.is_empty() || name.len() > 64 {
+            return Err("Enter the name of an existing account to invite.".to_string());
+        }
+        let target = self
+            .users
+            .users
+            .iter()
+            .find(|user| user.is_enabled() && user.username.eq_ignore_ascii_case(name))
+            .cloned()
+            .ok_or_else(|| "No enabled account has that name.".to_string())?;
+        if target.id == actor.id {
+            return Err("You already have access to this server.".to_string());
+        }
+        if target.id == server.owner {
+            return Err("That account already owns this server.".to_string());
+        }
+        if target.role == Role::Owner {
+            return Err(
+                "Accounts with the Owner role already have access to every server.".to_string(),
+            );
+        }
+        if users::effective_role(
+            &target.id,
+            &server.owner,
+            &self.cfg.shares,
+            &self.cfg.members,
+            server_id,
+        )
+        .is_some()
+        {
+            return Err("That account already has access. Change the role instead.".to_string());
+        }
+        let previous = self.cfg.invites.clone();
+        let (_, code) = users::create_invite(
+            &mut self.cfg.invites,
+            server_id,
+            &target,
+            role,
+            &actor.username,
+            crate::schedule::unix_now(),
+            ttl_secs,
+        )?;
+        if let Err(error) = self.cfg.try_save() {
+            self.cfg.invites = previous;
+            return Err(format!("could not save the invite: {error}"));
+        }
+        self.log_audit(
+            audit::action::MEMBER_INVITE,
+            &server.name,
+            format!(
+                "Invited {} as {} (one-time code, expires in {} minutes)",
+                target.username,
+                role.label(),
+                ttl_secs / 60
+            ),
+        );
+        Ok(code)
+    }
+
+    /// Accepts a one-time invite code for the signed-in account.
+    pub fn accept_server_invite(&mut self, code: &str) -> Result<(String, ServerRole), String> {
+        let actor = self
+            .current_user()
+            .cloned()
+            .ok_or_else(|| "Sign in first.".to_string())?;
+        let trimmed = code.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            return Err("Enter an invite code.".to_string());
+        }
+        let Some(index) = self
+            .cfg
+            .invites
+            .iter()
+            .position(|invite| crate::node::token::hash_matches(&invite.code_hash, trimmed))
+        else {
+            return Err("That invite code is not valid or has expired.".to_string());
+        };
+        let invite = self.cfg.invites[index].clone();
+        let Some(server) = self.cfg.find(&invite.server_id).cloned() else {
+            self.cfg.invites.remove(index);
+            let _ = self.cfg.try_save();
+            return Err("That server no longer exists.".to_string());
+        };
+        let previous_invites = self.cfg.invites.clone();
+        let previous_members = self.cfg.members.clone();
+        let previous_shares = self.cfg.shares.clone();
+        users::accept_invite(
+            &mut self.cfg.invites,
+            &mut self.cfg.members,
+            &actor,
+            &server.id,
+            &server.owner,
+            trimmed,
+            crate::schedule::unix_now(),
+        )?;
+        users::remove_share(&mut self.cfg.shares, &server.id, &actor.id);
+        if let Err(error) = self.cfg.try_save() {
+            self.cfg.invites = previous_invites;
+            self.cfg.members = previous_members;
+            self.cfg.shares = previous_shares;
+            return Err(format!("could not save the invite: {error}"));
+        }
+        self.log_audit(
+            audit::action::MEMBER_ACCEPT,
+            &server.name,
+            format!("Joined with the {} role", invite.role.label()),
+        );
+        Ok((server.name, invite.role))
+    }
+
+    /// Changes one account's server role with the same hierarchy and last-owner
+    /// rules as the web panel. The change is saved and audited.
+    pub fn change_server_member_role(
+        &mut self,
+        server_id: &str,
+        target_id: &str,
+        role: ServerRole,
+    ) -> Result<(), String> {
+        let actor = self
+            .current_user()
+            .cloned()
+            .ok_or_else(|| "Sign in first.".to_string())?;
+        let server = self
+            .cfg
+            .find(server_id)
+            .cloned()
+            .ok_or_else(|| "That server no longer exists.".to_string())?;
+        let target = self
+            .users
+            .find(target_id)
+            .cloned()
+            .ok_or_else(|| "That account no longer exists.".to_string())?;
+        let access = self.server_access(server_id);
+        let previous = users::effective_role(
+            target_id,
+            &server.owner,
+            &self.cfg.shares,
+            &self.cfg.members,
+            server_id,
+        );
+        let owners = users::owner_count(&server.owner, &self.cfg.members, server_id);
+        users::can_change_member(
+            &actor.id,
+            access,
+            target_id,
+            previous,
+            Some(role),
+            server.owner == target_id,
+            owners,
+        )?;
+        if previous == Some(role) {
+            return Ok(());
+        }
+        let previous_shares = self.cfg.shares.clone();
+        let previous_members = self.cfg.members.clone();
+        users::remove_share(&mut self.cfg.shares, server_id, target_id);
+        users::set_member_role(
+            &mut self.cfg.members,
+            server_id,
+            target_id,
+            role,
+            &actor.username,
+            crate::schedule::unix_now(),
+        );
+        if let Err(error) = self.cfg.try_save() {
+            self.cfg.shares = previous_shares;
+            self.cfg.members = previous_members;
+            return Err(format!("could not save the role change: {error}"));
+        }
+        self.log_audit(
+            audit::action::MEMBER_ROLE,
+            &server.name,
+            format!(
+                "{}: {} -> {}",
+                target.username,
+                previous.map(|role| role.label()).unwrap_or("none"),
+                role.label()
+            ),
+        );
+        Ok(())
+    }
+
+    /// Removes one account's access to a server. The last owner cannot be
+    /// removed and every removal is audited.
+    pub fn remove_server_member(&mut self, server_id: &str, target_id: &str) -> Result<(), String> {
+        let actor = self
+            .current_user()
+            .cloned()
+            .ok_or_else(|| "Sign in first.".to_string())?;
+        let server = self
+            .cfg
+            .find(server_id)
+            .cloned()
+            .ok_or_else(|| "That server no longer exists.".to_string())?;
+        let target = self
+            .users
+            .find(target_id)
+            .cloned()
+            .ok_or_else(|| "That account no longer exists.".to_string())?;
+        let access = self.server_access(server_id);
+        let previous = users::effective_role(
+            target_id,
+            &server.owner,
+            &self.cfg.shares,
+            &self.cfg.members,
+            server_id,
+        );
+        let owners = users::owner_count(&server.owner, &self.cfg.members, server_id);
+        users::can_change_member(
+            &actor.id,
+            access,
+            target_id,
+            previous,
+            None,
+            server.owner == target_id,
+            owners,
+        )?;
+        let previous_shares = self.cfg.shares.clone();
+        let previous_members = self.cfg.members.clone();
+        users::remove_share(&mut self.cfg.shares, server_id, target_id);
+        users::remove_member(&mut self.cfg.members, server_id, target_id);
+        if let Err(error) = self.cfg.try_save() {
+            self.cfg.shares = previous_shares;
+            self.cfg.members = previous_members;
+            return Err(format!("could not save the removal: {error}"));
+        }
+        self.log_audit(
+            audit::action::MEMBER_REMOVE,
+            &server.name,
+            format!(
+                "Removed {} ({})",
+                target.username,
+                previous.map(|role| role.label()).unwrap_or("no access")
+            ),
+        );
         Ok(())
     }
 
@@ -5139,8 +5452,8 @@ impl App {
     /// follows the server lifecycle: Stop, Kill, a crash, removal and app exit
     /// all tear it down rather than leaving a public listener behind.
     pub fn start_tunnel(&mut self, id: &str) {
-        if !self.can_control_server(id) {
-            self.toast("You have view-only access to this server.", true);
+        if !self.can_settings_server(id) {
+            self.toast("Your role cannot change settings on this server.", true);
             return;
         }
         self.start_tunnel_internal(id);
@@ -5451,8 +5764,8 @@ impl App {
     }
 
     pub fn set_tunnel_enabled(&mut self, id: &str, enabled: bool) {
-        if !self.can_control_server(id) {
-            self.toast("You have view-only access to this server.", true);
+        if !self.can_settings_server(id) {
+            self.toast("Your role cannot change settings on this server.", true);
             return;
         }
         let (provider, name) = {
@@ -5491,8 +5804,8 @@ impl App {
     }
 
     pub fn set_tunnel_provider(&mut self, id: &str, provider: TunnelProvider) {
-        if !self.can_control_server(id) {
-            self.toast("You have view-only access to this server.", true);
+        if !self.can_settings_server(id) {
+            self.toast("Your role cannot change settings on this server.", true);
             return;
         }
         let (enabled, name) = {
@@ -5528,8 +5841,8 @@ impl App {
     }
 
     pub fn set_tunnel_fallback(&mut self, id: &str, fallback: bool) {
-        if !self.can_control_server(id) {
-            self.toast("You have view-only access to this server.", true);
+        if !self.can_settings_server(id) {
+            self.toast("Your role cannot change settings on this server.", true);
             return;
         }
         let (restart, name) = {
@@ -5568,8 +5881,8 @@ impl App {
     /// provider switch: a free-account paywall on raw TCP can recover by
     /// choosing the Java tunnel without leaving playit.gg.
     pub fn set_playit_tunnel(&mut self, id: &str, tunnel: crate::model::PlayitTunnel) {
-        if !self.can_control_server(id) {
-            self.toast("You have view-only access to this server.", true);
+        if !self.can_settings_server(id) {
+            self.toast("Your role cannot change settings on this server.", true);
             return;
         }
         let (restart, name, label) = {
@@ -5609,8 +5922,8 @@ impl App {
     /// separate from the Minecraft server port and only restarts an active
     /// playit tunnel, never the Minecraft process.
     pub fn set_bedrock_port(&mut self, id: &str, port: u16) {
-        if !self.can_control_server(id) {
-            self.toast("You have view-only access to this server.", true);
+        if !self.can_settings_server(id) {
+            self.toast("Your role cannot change settings on this server.", true);
             return;
         }
         let (restart, name) = {
@@ -5646,8 +5959,8 @@ impl App {
     /// untouched; only an active playit tunnel is restarted to add/remove the
     /// companion.
     pub fn set_playit_bedrock(&mut self, id: &str, enabled: bool) {
-        if !self.can_control_server(id) {
-            self.toast("You have view-only access to this server.", true);
+        if !self.can_settings_server(id) {
+            self.toast("Your role cannot change settings on this server.", true);
             return;
         }
         let (restart, name) = {
@@ -7300,8 +7613,8 @@ impl App {
     /// Downloads a version by id, fetching Mojang's list inside the job when the
     /// panel has not loaded it yet (an imported server needs this).
     pub fn download_version(&mut self, server_id: &str, version: String) {
-        if !self.can_control_server(server_id) {
-            self.toast("You have view-only access to this server.", true);
+        if !self.can_settings_server(server_id) {
+            self.toast("Your role cannot change settings on this server.", true);
             return;
         }
         let software = self
@@ -7445,8 +7758,8 @@ impl App {
     /// pass a complete schedule through this setter; no UI module writes config
     /// directly and no Settings draft owns a copy that could roll it back.
     pub fn save_runtime_config(&mut self, id: &str, cfg: &ServerConfig) {
-        if !self.can_control_server(id) {
-            self.toast("You have view-only access to this server.", true);
+        if !self.can_settings_server(id) {
+            self.toast("Your role cannot change settings on this server.", true);
             return;
         }
         if let Some(reason) = self.server_offline_reason(id) {
@@ -7477,6 +7790,8 @@ impl App {
         self.cfg.servers.retain(|server| server.id != id);
         self.cfg.schedules.remove(id);
         self.cfg.shares.retain(|share| share.server_id != id);
+        self.cfg.members.retain(|member| member.server_id != id);
+        self.cfg.invites.retain(|invite| invite.server_id != id);
         if let Err(error) = self.cfg.try_save() {
             self.cfg = previous;
             return Err(format!(
@@ -7790,8 +8105,8 @@ impl App {
     }
 
     pub fn set_schedules(&mut self, id: &str, schedules: ServerSchedules) {
-        if !self.can_control_server(id) {
-            self.toast("You have view-only access to this server.", true);
+        if !self.can_settings_server(id) {
+            self.toast("Your role cannot change settings on this server.", true);
             return;
         }
         let before = self.cfg.schedules(id);
@@ -8457,8 +8772,8 @@ impl App {
     }
 
     pub fn open_migration(&mut self, id: &str) {
-        if !self.can_control_server(id) {
-            self.toast("You have view-only access to this server.", true);
+        if !self.can_settings_server(id) {
+            self.toast("Your role cannot change settings on this server.", true);
             return;
         }
         let Some(cfg) = self.cfg.find(id).cloned() else {
@@ -8488,8 +8803,8 @@ impl App {
     }
 
     pub fn open_presets(&mut self, id: &str) {
-        if !self.can_control_server(id) {
-            self.toast("You have view-only access to this server.", true);
+        if !self.can_settings_server(id) {
+            self.toast("Your role cannot change settings on this server.", true);
             return;
         }
         if self.cfg.find(id).is_none() {
@@ -8500,8 +8815,8 @@ impl App {
     }
 
     pub fn open_multiworld(&mut self, id: &str) {
-        if !self.can_control_server(id) {
-            self.toast("You have view-only access to this server.", true);
+        if !self.can_settings_server(id) {
+            self.toast("Your role cannot change settings on this server.", true);
             return;
         }
         self.show_multiworld = true;
@@ -9803,8 +10118,8 @@ impl App {
     /// world name/seed and whitelist settings are preserved by the preset.
     /// Returns whether the preset was written; refusals keep the dialog open.
     pub fn apply_preset(&mut self, id: &str, preset: ServerPreset) -> bool {
-        if !self.can_control_server(id) {
-            self.toast("You have view-only access to this server.", true);
+        if !self.can_settings_server(id) {
+            self.toast("Your role cannot change settings on this server.", true);
             return false;
         }
         if self.live_status_of(id).is_active() {
@@ -9871,8 +10186,8 @@ impl App {
     /// Installs Multiverse-Core if needed and queues one `/mv create` command per
     /// new world. The queue is sent only after the server reports ready.
     pub fn start_multiworld_setup(&mut self, id: &str, worlds: Vec<WorldSpec>) {
-        if !self.can_control_server(id) {
-            self.toast("You have view-only access to this server.", true);
+        if !self.can_settings_server(id) {
+            self.toast("Your role cannot change settings on this server.", true);
             return;
         }
         if self.live_status_of(id).is_active() {
@@ -10225,8 +10540,8 @@ impl App {
     /// Starts a safe in-place switch. The old jar is kept beside the new one
     /// and a full pre-switch archive is written before anything is changed.
     pub fn migrate_server(&mut self, id: &str, target_version: String, software: Software) {
-        if !self.can_control_server(id) {
-            self.toast("You have view-only access to this server.", true);
+        if !self.can_settings_server(id) {
+            self.toast("Your role cannot change settings on this server.", true);
             return;
         }
         self.action_error = None;

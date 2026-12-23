@@ -1719,7 +1719,7 @@ fn shares_limit_every_web_operation_and_hide_other_servers() {
     assert_eq!(servers.status, 200);
     let body = servers.json_value().unwrap();
     assert_eq!(body["servers"].as_array().unwrap().len(), 1);
-    assert_eq!(body["servers"][0]["access"], "view");
+    assert_eq!(body["servers"][0]["access"], "viewer");
     assert_eq!(body["servers"][0]["can_control"], false);
 
     let list = fx
@@ -8028,3 +8028,6 @@ fn web_task_worker_runs_due_command_restart_and_backup_with_audit_and_results() 
         .iter()
         .any(|backup| backup["reason"] == "Scheduled"));
 }
+
+#[path = "role_tests.rs"]
+mod role_tests;

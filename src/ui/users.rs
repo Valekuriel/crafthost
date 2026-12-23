@@ -7,7 +7,9 @@ use super::common::{card_header, dialog_auto_focus, help_text};
 use crate::app::App;
 use crate::audit;
 use crate::theme;
-use crate::users::{self, Role, ServerShare, ShareLevel, UserAccount};
+use crate::users::{
+    self, Role, ServerInvite, ServerMember, ServerRole, ServerShare, ShareLevel, UserAccount,
+};
 
 enum UserAction {
     Create {
@@ -33,6 +35,22 @@ enum UserAction {
         user_id: String,
     },
     TransferOwnership {
+        server_id: String,
+        user_id: String,
+    },
+    InviteMember {
+        server_id: String,
+        username: String,
+        role: ServerRole,
+        ttl_secs: i64,
+    },
+    AcceptInvite(String),
+    ChangeMemberRole {
+        server_id: String,
+        user_id: String,
+        role: ServerRole,
+    },
+    RemoveMember {
         server_id: String,
         user_id: String,
     },
@@ -75,10 +93,13 @@ impl App {
         let users = self.users.users.clone();
         let servers = self.cfg.servers.clone();
         let shares = self.cfg.shares.clone();
+        let members = self.cfg.members.clone();
+        let invites = self.cfg.invites.clone();
         let manageable: Vec<_> = servers
             .iter()
             .filter(|server| {
-                users::server_access(&actor, &server.id, &server.owner, &shares).can_manage()
+                users::server_access(&actor, &server.id, &server.owner, &shares, &members)
+                    .can_manage()
             })
             .cloned()
             .collect();
@@ -162,6 +183,18 @@ impl App {
                         );
                         ui.add_space(10.0);
                         own_password_section(ui, state, &actor, &mut action);
+                        ui.add_space(10.0);
+                        members_section(
+                            ui,
+                            state,
+                            &actor,
+                            &users,
+                            &servers,
+                            &shares,
+                            &members,
+                            &invites,
+                            &mut action,
+                        );
                         ui.add_space(10.0);
                         sharing_section(
                             ui,
@@ -309,6 +342,56 @@ impl App {
                         self.users_ui.share_user = None;
                         self.users_ui.notice =
                             Some(format!("Server ownership transferred to {name}."));
+                    }
+                    Err(error) => self.users_ui.error = Some(error),
+                }
+            }
+            UserAction::InviteMember {
+                server_id,
+                username,
+                role,
+                ttl_secs,
+            } => match self.invite_server_member(&server_id, &username, role, ttl_secs) {
+                Ok(code) => {
+                    let name = username.trim().to_string();
+                    let server_name = self
+                        .cfg
+                        .find(&server_id)
+                        .map(|server| server.name.clone())
+                        .unwrap_or_else(|| "server".to_string());
+                    self.users_ui.member_invite_name.clear();
+                    self.users_ui.member_invite_result = Some(format!(
+                        "Invite for {name} as {} on {server_name}. Code (shown once, expires in {} minutes): {code}",
+                        role.label(),
+                        ttl_secs / 60
+                    ));
+                    self.users_ui.notice = Some(format!("Invite created for {name}."));
+                }
+                Err(error) => self.users_ui.error = Some(error),
+            },
+            UserAction::AcceptInvite(code) => match self.accept_server_invite(&code) {
+                Ok((server, role)) => {
+                    self.users_ui.accept_code.clear();
+                    self.users_ui.notice = Some(format!("Joined {server} as {}.", role.label()));
+                }
+                Err(error) => self.users_ui.error = Some(error),
+            },
+            UserAction::ChangeMemberRole {
+                server_id,
+                user_id,
+                role,
+            } => match self.change_server_member_role(&server_id, &user_id, role) {
+                Ok(()) => {
+                    self.users_ui.confirm_member_role = None;
+                    self.users_ui.notice = Some(format!("Member role saved: {}.", role.label()));
+                }
+                Err(error) => self.users_ui.error = Some(error),
+            },
+            UserAction::RemoveMember { server_id, user_id } => {
+                match self.remove_server_member(&server_id, &user_id) {
+                    Ok(()) => {
+                        self.users_ui.confirm_member_remove = None;
+                        self.users_ui.notice = Some("Member removed.".to_string());
                     }
                     Err(error) => self.users_ui.error = Some(error),
                 }
@@ -1167,6 +1250,357 @@ fn own_password_section(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn members_section(
+    ui: &mut egui::Ui,
+    state: &mut crate::app::UsersUi,
+    actor: &UserAccount,
+    users: &[UserAccount],
+    servers: &[crate::model::ServerConfig],
+    shares: &[ServerShare],
+    members: &[ServerMember],
+    invites: &[ServerInvite],
+    action: &mut Option<UserAction>,
+) {
+    theme::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        card_header(
+            ui,
+            "Server users and roles",
+            "Owner, Admin, Operator and Viewer per server",
+            |_| {},
+        );
+        help_text(
+            ui,
+            "Invite an existing account by name and role. The invite is a one-time code that expires; no email is sent. Owner manages everything, Admin adds settings and users, Operator runs the server, commands and files, Viewer can only look.",
+        );
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label(RichText::new("Invite code").size(10.5).color(theme::muted()));
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut state.accept_code)
+                    .hint_text("Paste the one-time code")
+                    .desired_width(220.0),
+            );
+            edit.labelled_by(label.id);
+            if ui
+                .add_enabled(
+                    !state.accept_code.trim().is_empty(),
+                    egui::Button::new(RichText::new("Accept invite").size(11.0)),
+                )
+                .clicked()
+            {
+                *action = Some(UserAction::AcceptInvite(state.accept_code.clone()));
+            }
+        });
+        ui.add_space(8.0);
+
+        let visible_servers: Vec<_> = servers
+            .iter()
+            .filter(|server| {
+                users::server_access(actor, &server.id, &server.owner, shares, members).can_view()
+            })
+            .collect();
+        if visible_servers.is_empty() {
+            ui.label(
+                RichText::new("No server is visible to this account yet.")
+                    .size(11.5)
+                    .color(theme::muted()),
+            );
+            return;
+        }
+        let selected_id = state
+            .member_server
+            .clone()
+            .filter(|id| visible_servers.iter().any(|server| &server.id == id))
+            .unwrap_or_else(|| visible_servers[0].id.clone());
+        let Some(server) = visible_servers.iter().find(|server| server.id == selected_id) else {
+            return;
+        };
+        let access = users::server_access(actor, &server.id, &server.owner, shares, members);
+        let can_manage_users = access.can_manage_users();
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label(RichText::new("Server").size(10.5).color(theme::muted()));
+            let mut picked = server.id.clone();
+            theme::combo_box(
+                ui,
+                egui::ComboBox::from_id_salt("member-server")
+                    .selected_text(server.name.clone())
+                    .width(220.0),
+                |ui| {
+                    for item in &visible_servers {
+                        ui.selectable_value(&mut picked, item.id.clone(), &item.name);
+                    }
+                },
+            )
+            .response
+            .labelled_by(label.id);
+            if picked != server.id {
+                state.member_server = Some(picked);
+                state.member_invite_result = None;
+                state.confirm_member_role = None;
+                state.confirm_member_remove = None;
+            }
+        });
+        ui.add_space(4.0);
+
+        let owners = users::owner_count(&server.owner, members, &server.id);
+        let mut rows: Vec<(&UserAccount, ServerRole, bool)> = Vec::new();
+        if let Some(owner) = users.iter().find(|user| user.id == server.owner) {
+            rows.push((owner, ServerRole::Owner, true));
+        }
+        for member in members.iter().filter(|member| member.server_id == server.id) {
+            if let Some(user) = users.iter().find(|user| user.id == member.user_id) {
+                if !rows.iter().any(|(existing, _, _)| existing.id == user.id) {
+                    rows.push((user, member.role, false));
+                }
+            }
+        }
+        for share in shares.iter().filter(|share| share.server_id == server.id) {
+            if let Some(user) = users.iter().find(|user| user.id == share.user_id) {
+                if !rows.iter().any(|(existing, _, _)| existing.id == user.id) {
+                    if let Some(role) = share.access.access().role() {
+                        rows.push((user, role, false));
+                    }
+                }
+            }
+        }
+        if rows.is_empty() {
+            ui.label(
+                RichText::new("No account has access to this server yet.")
+                    .size(11.0)
+                    .color(theme::muted()),
+            );
+        }
+        for (user, role, is_server_owner) in rows {
+            let last_owner = role == ServerRole::Owner && owners <= 1 && !is_server_owner;
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(190.0, 24.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new(&user.username)
+                                .size(12.0)
+                                .strong()
+                                .color(theme::text_strong()),
+                        );
+                        if is_server_owner {
+                            theme::chip(ui, "Server owner", theme::accent());
+                        }
+                    },
+                );
+                let can_change = users::can_change_member(
+                    &actor.id,
+                    access,
+                    &user.id,
+                    Some(role),
+                    Some(if role == ServerRole::Owner {
+                        ServerRole::Admin
+                    } else {
+                        ServerRole::Viewer
+                    }),
+                    is_server_owner,
+                    owners,
+                );
+                let mut next_role = role;
+                let combo = ui.add_enabled_ui(can_change.is_ok(), |ui| {
+                    theme::combo_box(
+                        ui,
+                        egui::ComboBox::from_id_salt(("member-role", &server.id, &user.id))
+                            .selected_text(role.label())
+                            .width(100.0),
+                        |ui| {
+                            for option in ServerRole::ALL {
+                                if option != role && users::can_assign_role(access, option).is_err() {
+                                    continue;
+                                }
+                                ui.selectable_value(&mut next_role, option, option.label());
+                            }
+                        },
+                    );
+                });
+                if let Err(reason) = &can_change {
+                    combo.response.on_disabled_hover_text(reason);
+                }
+                if next_role != role {
+                    state.confirm_member_role = Some((server.id.clone(), user.id.clone(), next_role));
+                }
+                if let Some((pending_server, pending_user, pending_role)) =
+                    &state.confirm_member_role
+                {
+                    if pending_server == &server.id && pending_user == &user.id {
+                        if actor.id == user.id {
+                            state.confirm_member_role = None;
+                        } else {
+                            ui.label(
+                                RichText::new(format!("Change to {}?", pending_role.label()))
+                                    .size(11.0)
+                                    .color(theme::text()),
+                            );
+                            if ui
+                                .add(egui::Button::new(RichText::new("Confirm").size(11.0)))
+                                .clicked()
+                            {
+                                *action = Some(UserAction::ChangeMemberRole {
+                                    server_id: server.id.clone(),
+                                    user_id: user.id.clone(),
+                                    role: *pending_role,
+                                });
+                            }
+                            if ui.button(RichText::new("Cancel").size(11.0)).clicked() {
+                                state.confirm_member_role = None;
+                            }
+                        }
+                    }
+                }
+                if !is_server_owner {
+                    let can_remove = users::can_change_member(
+                        &actor.id,
+                        access,
+                        &user.id,
+                        Some(role),
+                        None,
+                        is_server_owner,
+                        owners,
+                    );
+                    let remove = ui.add_enabled(
+                        can_remove.is_ok(),
+                        egui::Button::new(RichText::new("Remove").size(11.0)),
+                    );
+                    let remove_clicked = remove.clicked();
+                    if let Err(reason) = &can_remove {
+                        remove.on_disabled_hover_text(reason);
+                    }
+                    if remove_clicked {
+                        state.confirm_member_remove = Some((server.id.clone(), user.id.clone()));
+                    }
+                    if last_owner {
+                        ui.label(
+                            RichText::new("Last owner")
+                                .size(10.0)
+                                .color(theme::muted()),
+                        );
+                    }
+                }
+                if let Some((pending_server, pending_user)) = &state.confirm_member_remove {
+                    if pending_server == &server.id && pending_user == &user.id {
+                        ui.label(
+                            RichText::new(format!("Remove {} from {}?", user.username, server.name))
+                                .size(11.0)
+                                .color(theme::text()),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Confirm remove").size(11.0).color(theme::red()),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            *action = Some(UserAction::RemoveMember {
+                                server_id: server.id.clone(),
+                                user_id: user.id.clone(),
+                            });
+                        }
+                        if ui.button(RichText::new("Cancel").size(11.0)).clicked() {
+                            state.confirm_member_remove = None;
+                        }
+                    }
+                }
+            });
+        }
+
+        let pending: Vec<&ServerInvite> = invites
+            .iter()
+            .filter(|invite| invite.server_id == server.id)
+            .collect();
+        if !pending.is_empty() {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Pending invites")
+                    .size(10.5)
+                    .color(theme::muted()),
+            );
+            for invite in pending {
+                ui.label(
+                    RichText::new(format!(
+                        "{} as {} - expires {}",
+                        invite.username,
+                        invite.role.label(),
+                        crate::schedule::format_time(invite.expires_at)
+                    ))
+                    .size(11.0)
+                    .color(theme::text()),
+                );
+            }
+        }
+        ui.add_space(6.0);
+        if can_manage_users {
+            ui.horizontal_wrapped(|ui| {
+                let name_label =
+                    ui.label(RichText::new("Invite account").size(10.5).color(theme::muted()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.member_invite_name)
+                        .hint_text("Existing account name")
+                        .desired_width(160.0),
+                )
+                .labelled_by(name_label.id);
+                let role_label =
+                    ui.label(RichText::new("Role").size(10.5).color(theme::muted()));
+                theme::combo_box(
+                    ui,
+                    egui::ComboBox::from_id_salt("member-invite-role")
+                        .selected_text(state.member_invite_role.label())
+                        .width(100.0),
+                    |ui| {
+                        for role in ServerRole::ALL {
+                            if users::can_assign_role(access, role).is_ok() {
+                                ui.selectable_value(
+                                    &mut state.member_invite_role,
+                                    role,
+                                    role.label(),
+                                );
+                            }
+                        }
+                    },
+                )
+                .response
+                .labelled_by(role_label.id);
+                let minutes_label =
+                    ui.label(RichText::new("Expires in minutes").size(10.5).color(theme::muted()));
+                ui.add(
+                    egui::DragValue::new(&mut state.member_invite_minutes)
+                        .range(5..=10_080)
+                        .speed(5.0),
+                )
+                .labelled_by(minutes_label.id);
+                let trimmed = state.member_invite_name.trim().to_string();
+                if ui
+                    .add_enabled(
+                        !trimmed.is_empty(),
+                        egui::Button::new(RichText::new("Create invite").size(11.0)),
+                    )
+                    .clicked()
+                {
+                    *action = Some(UserAction::InviteMember {
+                        server_id: server.id.clone(),
+                        username: trimmed,
+                        role: state.member_invite_role,
+                        ttl_secs: state.member_invite_minutes * 60,
+                    });
+                }
+            });
+        }
+        if let Some(result) = &state.member_invite_result {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(result)
+                    .size(11.0)
+                    .color(theme::accent()),
+            );
+        }
+    });
+}
+
 fn sharing_section(
     ui: &mut egui::Ui,
     state: &mut crate::app::UsersUi,
