@@ -1470,6 +1470,16 @@ impl PanelWeb {
                     .delete_entry(&user.id, &server_id, &body.path)?;
                 HttpResponse::json(200, &json!({ "ok": true }))
             }
+            ("POST", Some("files"), Some("extract")) => {
+                let body: ExtractZipBody = parse_json_body(request)?;
+                let view = self.service.extract_zip(
+                    &user.id,
+                    &server_id,
+                    &body.path,
+                    &body.destination,
+                )?;
+                HttpResponse::json(200, &json!({ "ok": true, "extracted": view }))
+            }
             ("GET", Some("files"), None) => {
                 let path = query_param(&request.query, "path")?.unwrap_or_default();
                 let entries = self.service.list_files(&user.id, &server_id, &path)?;
@@ -2366,6 +2376,13 @@ struct RenameEntryBody {
 #[derive(Deserialize)]
 struct DeleteEntryBody {
     path: String,
+}
+
+#[derive(Deserialize)]
+struct ExtractZipBody {
+    path: String,
+    #[serde(default)]
+    destination: String,
 }
 
 #[derive(Deserialize)]

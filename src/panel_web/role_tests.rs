@@ -623,3 +623,357 @@ fn resource_limits_respect_roles_and_show_usage_warnings_in_web_panel() {
     assert_eq!(usage["ram_limit_bytes"], 1024u64 * 1024 * 1024);
     assert_eq!(usage["disk_limit_bytes"], 128u64 * 1024 * 1024);
 }
+
+fn write_role_test_zip(path: &std::path::Path, entries: &[(&str, &[u8])]) {
+    use std::io::Write as _;
+    let mut writer = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    for (name, data) in entries {
+        writer
+            .start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(data).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+#[test]
+fn file_manager_rights_extraction_errors_limits_and_audit_in_web_panel() {
+    let fx = fixture("file-manager");
+    let hash = hash_password("secret-pass").unwrap();
+    fx.store
+        .update(&mut |data| {
+            for (id, username) in [("u-op", "op"), ("u-admin2", "admin2")] {
+                data.users.push(UserAccount {
+                    id: id.to_string(),
+                    username: username.to_string(),
+                    role: Role::User,
+                    password_hash: hash.clone(),
+                    created_at: 1,
+                    disabled: false,
+                    totp_secret: String::new(),
+                    must_change_password: false,
+                    recovery_code_hashes: Vec::new(),
+                });
+            }
+            for (user_id, role) in [
+                ("u-op", crate::users::ServerRole::Operator),
+                ("u-admin2", crate::users::ServerRole::Admin),
+            ] {
+                data.config.members.push(crate::users::ServerMember {
+                    server_id: "s1".to_string(),
+                    user_id: user_id.to_string(),
+                    role,
+                    added_at: 0,
+                    added_by: "test".to_string(),
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+    let owner = login_at(&fx.web, "owner", 1_000);
+    let viewer = login_at(&fx.web, "viewer", 1_000);
+    let operator = login_at(&fx.web, "op", 1_000);
+    let admin = login_at(&fx.web, "admin2", 1_000);
+
+    write_role_test_zip(
+        &fx.server_dir.join("pack.zip"),
+        &[("config.yml", b"motd: Hi\n"), ("mods/example.jar", b"jar")],
+    );
+    std::fs::write(fx.server_dir.join("broken.zip"), b"not a zip archive").unwrap();
+    write_role_test_zip(
+        &fx.server_dir.join("evil.zip"),
+        &[("../escape.txt", b"evil")],
+    );
+    std::fs::write(
+        fx.server_dir.join("plugins").join("big.txt"),
+        vec![b'a'; files::MAX_EDIT_BYTES as usize + 1],
+    )
+    .unwrap();
+
+    // Viewer: view and download only.
+    let viewer_servers = fx
+        .web
+        .handle_at(&get("/api/servers", &viewer), 1_010)
+        .json_value()
+        .unwrap();
+    assert_eq!(viewer_servers["servers"][0]["can_control"], false);
+    assert_eq!(viewer_servers["servers"][0]["can_settings"], false);
+    for (method, path) in [
+        ("GET", "/api/servers/s1/files?path="),
+        ("GET", "/api/servers/s1/file?path=plugins%2Fconfig.yml"),
+        (
+            "GET",
+            "/api/servers/s1/file/download?path=plugins%2Fconfig.yml&offset=0&max=4",
+        ),
+    ] {
+        let response = fx.web.handle_at(&get(path, &viewer), 1_010);
+        assert_eq!(
+            response.status,
+            200,
+            "{method} {path}: {}",
+            response.body_text()
+        );
+    }
+    for (path, body) in [
+        (
+            "/api/servers/s1/file",
+            json!({ "path": "plugins/config.yml", "expected": "motd: Hello\n", "text": "no" }),
+        ),
+        (
+            "/api/servers/s1/file/upload",
+            json!({
+                "path": "plugins/viewer.txt",
+                "upload_id": "0123456789abcdef",
+                "offset": 0,
+                "total": 1,
+                "data": "eA==",
+                "last": true
+            }),
+        ),
+        (
+            "/api/servers/s1/files/mkdir",
+            json!({ "path": "", "name": "viewer-dir" }),
+        ),
+        (
+            "/api/servers/s1/files/rename",
+            json!({ "path": "world", "name": "other" }),
+        ),
+        ("/api/servers/s1/files/delete", json!({ "path": "world" })),
+        (
+            "/api/servers/s1/files/extract",
+            json!({ "path": "pack.zip", "destination": "viewer-out" }),
+        ),
+    ] {
+        let response = fx.web.handle_at(&post(path, &viewer, body), 1_011);
+        assert_eq!(response.status, 403, "{path}: {}", response.body_text());
+    }
+    assert!(fx.server_dir.join("world").is_dir());
+    assert!(!fx.server_dir.join("viewer-out").exists());
+    assert!(!fx.server_dir.join("plugins/viewer.txt").exists());
+
+    // Operator: change, upload, mkdir, rename, extract, but not delete.
+    let edit = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/file",
+            &operator,
+            json!({
+                "path": "plugins/config.yml",
+                "expected": "motd: Hello\n",
+                "text": "motd: Changed\n"
+            }),
+        ),
+        1_020,
+    );
+    assert_eq!(edit.status, 200, "{}", edit.body_text());
+    assert_eq!(edit.json_value().unwrap()["text"], "motd: Changed\n");
+    let upload = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/file/upload",
+            &operator,
+            json!({
+                "path": "plugins/new.bin",
+                "upload_id": "0123456789abcdef",
+                "offset": 0,
+                "total": 5,
+                "data": "aGVsbG8=",
+                "last": true
+            }),
+        ),
+        1_021,
+    );
+    assert_eq!(upload.status, 200, "{}", upload.body_text());
+    assert_eq!(
+        std::fs::read(fx.server_dir.join("plugins/new.bin")).unwrap(),
+        b"hello"
+    );
+    let mkdir = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/files/mkdir",
+            &operator,
+            json!({ "path": "", "name": "configs" }),
+        ),
+        1_022,
+    );
+    assert_eq!(mkdir.status, 200, "{}", mkdir.body_text());
+    let rename = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/files/rename",
+            &operator,
+            json!({ "path": "configs", "name": "settings" }),
+        ),
+        1_023,
+    );
+    assert_eq!(rename.status, 200, "{}", rename.body_text());
+    assert!(fx.server_dir.join("settings").is_dir());
+    let extract = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/files/extract",
+            &operator,
+            json!({ "path": "pack.zip", "destination": "extracted" }),
+        ),
+        1_024,
+    );
+    assert_eq!(extract.status, 200, "{}", extract.body_text());
+    let extracted = extract.json_value().unwrap();
+    assert_eq!(extracted["extracted"]["path"], "extracted");
+    assert_eq!(extracted["extracted"]["entries"], 2);
+    assert_eq!(
+        std::fs::read(fx.server_dir.join("extracted/config.yml")).unwrap(),
+        b"motd: Hi\n"
+    );
+    let refused = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/files/delete",
+            &operator,
+            json!({ "path": "extracted" }),
+        ),
+        1_025,
+    );
+    assert_eq!(refused.status, 403, "{}", refused.body_text());
+    assert!(
+        refused
+            .body_text()
+            .contains("does not allow deleting files"),
+        "{}",
+        refused.body_text()
+    );
+    assert!(fx.server_dir.join("extracted").is_dir());
+
+    // Admin: may delete files and folders recursively.
+    let delete_folder = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/files/delete",
+            &admin,
+            json!({ "path": "extracted" }),
+        ),
+        1_030,
+    );
+    assert_eq!(delete_folder.status, 200, "{}", delete_folder.body_text());
+    assert!(!fx.server_dir.join("extracted").exists());
+    let delete_file = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/files/delete",
+            &admin,
+            json!({ "path": "plugins/new.bin" }),
+        ),
+        1_031,
+    );
+    assert_eq!(delete_file.status, 200, "{}", delete_file.body_text());
+    assert!(!fx.server_dir.join("plugins/new.bin").exists());
+
+    // Corrupt archive, path escapes and size limits give clear errors.
+    let broken = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/files/extract",
+            &owner,
+            json!({ "path": "broken.zip", "destination": "broken-out" }),
+        ),
+        1_040,
+    );
+    assert_eq!(broken.status, 400, "{}", broken.body_text());
+    assert!(
+        broken.body_text().contains("damaged or not a ZIP file"),
+        "{}",
+        broken.body_text()
+    );
+    let evil = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/files/extract",
+            &owner,
+            json!({ "path": "evil.zip", "destination": "evil-out" }),
+        ),
+        1_041,
+    );
+    assert_eq!(evil.status, 400, "{}", evil.body_text());
+    assert!(
+        evil.body_text().contains("outside the server folder"),
+        "{}",
+        evil.body_text()
+    );
+    assert!(!fx.root.path().join("escape.txt").exists());
+    assert!(!fx.server_dir.join("evil-out/escape.txt").exists());
+    for body in [
+        json!({ "path": "../secret.zip", "destination": "out" }),
+        json!({ "path": "pack.zip", "destination": "../escape" }),
+        json!({ "path": "pack.zip", "destination": "/absolute" }),
+        json!({ "path": "pack.zip", "destination": "a/../b" }),
+    ] {
+        let response = fx
+            .web
+            .handle_at(&post("/api/servers/s1/files/extract", &owner, body), 1_042);
+        assert_eq!(response.status, 400, "{}", response.body_text());
+    }
+    assert!(!fx.root.path().join("escape").exists());
+    let too_big_text = fx.web.handle_at(
+        &get("/api/servers/s1/file?path=plugins%2Fbig.txt", &operator),
+        1_043,
+    );
+    assert_eq!(too_big_text.status, 400, "{}", too_big_text.body_text());
+    assert!(
+        too_big_text.body_text().contains("too large to edit here"),
+        "{}",
+        too_big_text.body_text()
+    );
+    assert!(
+        too_big_text.body_text().contains("1024 KiB limit"),
+        "{}",
+        too_big_text.body_text()
+    );
+    let too_big_upload = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/file/upload",
+            &operator,
+            json!({
+                "path": "plugins/huge.bin",
+                "upload_id": "abcdef0123456789",
+                "offset": 0,
+                "total": files::MAX_TRANSFER_BYTES + 1,
+                "data": "eA==",
+                "last": false
+            }),
+        ),
+        1_044,
+    );
+    assert_eq!(too_big_upload.status, 413, "{}", too_big_upload.body_text());
+    assert!(
+        too_big_upload.body_text().contains("64 MiB transfer limit"),
+        "{}",
+        too_big_upload.body_text()
+    );
+
+    // Every change is audited with a relative path, never an absolute folder.
+    let audit = fx.store.load().unwrap().audit;
+    for action in [
+        audit::action::FILE_EDIT,
+        audit::action::FILE_UPLOAD,
+        audit::action::FILE_MKDIR,
+        audit::action::FILE_RENAME,
+        audit::action::FILE_EXTRACT,
+        audit::action::FILE_DELETE,
+    ] {
+        assert!(
+            audit.iter().any(|entry| entry.action == action),
+            "missing audit action {action}"
+        );
+    }
+    let server_text = fx.server_dir.to_string_lossy().to_string();
+    for entry in audit
+        .iter()
+        .filter(|entry| entry.action.starts_with("file_"))
+    {
+        assert!(
+            !entry.detail.contains(&server_text),
+            "audit detail leaks absolute path: {}",
+            entry.detail
+        );
+    }
+    assert!(audit
+        .iter()
+        .any(|entry| entry.action == audit::action::FILE_EXTRACT
+            && entry.detail.contains("pack.zip")
+            && entry.detail.contains("extracted")));
+    assert!(audit
+        .iter()
+        .any(|entry| entry.action == audit::action::FILE_DELETE
+            && entry.detail.contains("extracted")));
+}

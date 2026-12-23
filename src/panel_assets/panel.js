@@ -1589,9 +1589,21 @@
   }
 
   // Files
+  function updateFilesControls() {
+    const server = currentServer();
+    const canChange = !!(server && server.can_control);
+    for (const id of ['files-upload-button', 'files-zip-button', 'files-mkdir']) {
+      $(id).disabled = !canChange;
+    }
+    $('files-limit-hint').textContent = canChange
+      ? 'Text editor: up to 1 MiB · Uploads: up to 64 MiB per file · ZIP extraction: up to 512 MiB'
+      : 'View only: download or open files. Ask for the Operator role to change or upload files.';
+  }
+
   async function loadFiles(path) {
     const server = currentServer();
     if (!server) return;
+    updateFilesControls();
     try {
       const data = await api(`/api/servers/${encodeURIComponent(server.id)}/files?path=${encodeURIComponent(path || '')}`);
       state.filesPath = data.path || '';
@@ -1603,9 +1615,21 @@
     }
   }
 
+  async function extractZip(server, zipPath, destination) {
+    const response = await api(`/api/servers/${encodeURIComponent(server.id)}/files/extract`, {
+      method: 'POST',
+      body: { path: zipPath, destination },
+    });
+    const view = response.extracted || response;
+    const where = view.path ? `/${view.path}` : '/';
+    showNotice(`Extracted ${view.entries} file(s) to ${where}.`);
+    await loadFiles(state.filesPath);
+  }
+
   function renderFiles(entries) {
     const rows = $('file-rows');
     rows.replaceChildren();
+    updateFilesControls();
     for (const entry of entries) {
       const row = el('tr', 'clickable');
       row.addEventListener('click', () => {
@@ -1639,6 +1663,24 @@
       }
       const server = currentServer();
       if (server && server.can_control) {
+        if (!entry.is_dir && /\.zip$/i.test(entry.name)) {
+          const extract = el('button', 'btn small', 'Extract');
+          extract.type = 'button';
+          extract.addEventListener('click', async (clickEvent) => {
+            clickEvent.stopPropagation();
+            const suggested = entry.path.replace(/\.zip$/i, '');
+            const answer = window.prompt(`Extract ${entry.name} to folder (relative to the server folder). Leave empty to extract into the current folder.`, suggested);
+            if (answer === null) return;
+            const destination = answer.trim() === '' ? state.filesPath : answer.trim();
+            try {
+              await extractZip(server, entry.path, destination);
+            } catch (error) {
+              if (error.status !== 401) showNotice(error.message, true);
+              await loadFiles(state.filesPath);
+            }
+          });
+          actions.append(extract);
+        }
         const rename = el('button', 'btn small', 'Rename');
         rename.type = 'button';
         rename.addEventListener('click', async (clickEvent) => {
@@ -1657,13 +1699,17 @@
             if (error.status !== 401) showNotice(error.message, true);
           }
         });
+        actions.append(rename);
+      }
+      if (server && server.can_settings) {
         const remove = el('button', 'btn small danger', 'Delete');
         remove.type = 'button';
-        remove.disabled = entry.is_dir;
-        if (entry.is_dir) remove.title = 'Delete files inside the folder first';
         remove.addEventListener('click', async (clickEvent) => {
           clickEvent.stopPropagation();
-          if (!window.confirm(`Delete ${entry.name}?`)) return;
+          const question = entry.is_dir
+            ? `Delete folder ${entry.name} and all files inside it? This cannot be undone.`
+            : `Delete ${entry.name}? This cannot be undone.`;
+          if (!window.confirm(question)) return;
           try {
             await api(`/api/servers/${encodeURIComponent(server.id)}/files/delete`, {
               method: 'POST',
@@ -1676,7 +1722,7 @@
             if (error.status !== 401) showNotice(error.message, true);
           }
         });
-        actions.append(rename, remove);
+        actions.append(remove);
       }
       row.append(actions);
       rows.append(row);
@@ -1727,12 +1773,50 @@
     const server = currentServer();
     if (!server) return;
     const relative = state.filesPath ? `${state.filesPath}/${file.name}` : file.name;
+    if (file.size > 64 * 1024 * 1024) {
+      showNotice(`That file is larger than the 64 MiB upload limit: ${relative}.`, true);
+      return;
+    }
     try {
       await uploadFileTo(server.id, relative, file);
       showNotice(`Uploaded ${relative}.`);
       await loadFiles(state.filesPath);
     } catch (error) {
       if (error.status !== 401) showNotice(error.message, true);
+    }
+  });
+
+  $('files-zip-button').addEventListener('click', () => $('files-zip-upload').click());
+  $('files-zip-upload').addEventListener('change', async () => {
+    const input = $('files-zip-upload');
+    const file = input.files && input.files[0];
+    input.value = '';
+    if (!file) return;
+    const server = currentServer();
+    if (!server) return;
+    const relative = state.filesPath ? `${state.filesPath}/${file.name}` : file.name;
+    if (!/\.zip$/i.test(file.name)) {
+      showNotice('Choose a .zip archive to upload and extract.', true);
+      return;
+    }
+    if (file.size > 64 * 1024 * 1024) {
+      showNotice(`That ZIP archive is larger than the 64 MiB upload limit: ${relative}.`, true);
+      return;
+    }
+    try {
+      await uploadFileTo(server.id, relative, file);
+      await loadFiles(state.filesPath);
+      const suggested = relative.replace(/\.zip$/i, '');
+      const answer = window.prompt(`Uploaded ${relative}. Extract it to folder (relative to the server folder). Leave empty to extract into the current folder.`, suggested);
+      if (answer === null) {
+        showNotice(`Uploaded ${relative} without extracting it.`);
+        return;
+      }
+      const destination = answer.trim() === '' ? state.filesPath : answer.trim();
+      await extractZip(server, relative, destination);
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+      await loadFiles(state.filesPath);
     }
   });
 
@@ -1792,10 +1876,15 @@
     try {
       const data = await api(`/api/servers/${encodeURIComponent(server.id)}/file?path=${encodeURIComponent(path)}`);
       state.editor = { path: data.path, original: data.text };
+      const canEdit = !!server.can_control;
       $('editor-wrap').hidden = false;
       $('editor-path').textContent = data.path;
       $('editor-text').value = data.text;
-      $('editor-hint').textContent = `${data.text.length} characters · max 1 MiB`;
+      $('editor-text').readOnly = !canEdit;
+      $('editor-save').disabled = !canEdit;
+      $('editor-hint').textContent = canEdit
+        ? `${data.text.length} characters · max 1 MiB`
+        : `${data.text.length} characters · View only`;
     } catch (error) {
       if (error.status !== 401) showNotice(error.message, true);
     }

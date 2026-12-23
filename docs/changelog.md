@@ -5,6 +5,16 @@ Publisher: Valekuriel.
 
 ## Unreleased
 
+- The per-server file manager in the web panel now covers browsing, editing
+  small text files with save and a clear hint for files above the 1 MiB limit,
+  chunked upload and download up to 64 MiB, creating folders, renaming, and
+  deleting files or whole folders after a confirmation. ZIP archives can be
+  uploaded and extracted into a folder, with a clear error for damaged
+  archives, a 512 MiB extraction limit, and protection against entries or
+  destinations outside the server folder. Viewer access remains read-only,
+  Operators can change and upload files but not delete, and Admins and Owners
+  can also delete. Every file change writes an audit entry with paths shown
+  relative to the server folder.
 - Nodes can now be created and edited in the web panel and desktop app with
   name, address, port, access token, total RAM, total disk space and maximum
   server count. Each node shows online/offline status, utilization, free

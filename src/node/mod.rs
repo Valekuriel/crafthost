@@ -298,6 +298,25 @@ pub trait Node: Send + Sync {
         )
     }
 
+    fn extract_zip(
+        &self,
+        root: &Path,
+        relative: &Path,
+        destination: &Path,
+    ) -> Result<crate::files::ZipExtractResult, String> {
+        expect(
+            self.execute(NodeRequest::ExtractZip {
+                root: root.to_path_buf(),
+                relative: relative.to_path_buf(),
+                destination: destination.to_path_buf(),
+            })?,
+            |reply| match reply {
+                NodeReply::Extracted(result) => Some(result),
+                _ => None,
+            },
+        )
+    }
+
     fn install_file(&self, request: InstallFileRequest) -> Result<(), String> {
         expect(self.execute(NodeRequest::InstallFile(request))?, |reply| {
             matches!(reply, NodeReply::Unit).then_some(())

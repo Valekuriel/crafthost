@@ -92,6 +92,11 @@ pub enum WireOperation {
         root: PathBuf,
         relative: PathBuf,
     },
+    ExtractZip {
+        root: PathBuf,
+        relative: PathBuf,
+        destination: PathBuf,
+    },
     InstallFile(crate::node::protocol::InstallFileRequest),
     InstallModrinth(ModrinthInstallRequest),
     FileDownload {
@@ -201,6 +206,15 @@ impl WireOperation {
             Self::DeleteFile { root, relative } => NodeRequest::DeleteFile {
                 root: root.clone(),
                 relative: relative.clone(),
+            },
+            Self::ExtractZip {
+                root,
+                relative,
+                destination,
+            } => NodeRequest::ExtractZip {
+                root: root.clone(),
+                relative: relative.clone(),
+                destination: destination.clone(),
             },
             Self::InstallFile(request) => NodeRequest::InstallFile(request.clone()),
             Self::InstallModrinth(request) => NodeRequest::InstallModrinth(request.clone()),
@@ -402,6 +416,7 @@ pub fn reply_matches(operation: &WireOperation, reply: &NodeReply) -> bool {
             ),
             _ => false,
         },
+        WireOperation::ExtractZip { .. } => matches!(reply, NodeReply::Extracted(_)),
         WireOperation::BackupList { .. } => matches!(reply, NodeReply::Backups(_)),
         WireOperation::BackupCreate(_) => matches!(reply, NodeReply::BackupCreated(_)),
         WireOperation::BackupRestore(_) => matches!(reply, NodeReply::Restored(_)),

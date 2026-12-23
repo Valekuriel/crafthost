@@ -91,6 +91,8 @@ pub mod action {
     pub const FILE_RENAME: &str = "file_rename";
     pub const FILE_UPLOAD: &str = "file_upload";
     pub const FILE_DOWNLOAD: &str = "file_download";
+    pub const FILE_MKDIR: &str = "file_mkdir";
+    pub const FILE_EXTRACT: &str = "file_extract";
     pub const BACKUP_CREATE: &str = "backup_create";
     pub const BACKUP_RESTORE: &str = "backup_restore";
     pub const BACKUP_DELETE: &str = "backup_delete";
@@ -154,6 +156,8 @@ pub fn action_label(action: &str) -> &str {
         action::FILE_RENAME => "File rename",
         action::FILE_UPLOAD => "File upload",
         action::FILE_DOWNLOAD => "File download",
+        action::FILE_MKDIR => "Folder create",
+        action::FILE_EXTRACT => "ZIP extract",
         action::BACKUP_CREATE => "Backup create",
         action::BACKUP_RESTORE => "Backup restore",
         action::BACKUP_DELETE => "Backup delete",

@@ -671,9 +671,12 @@
               <span id="files-path" class="path"></span>
               <button id="files-upload-button" class="btn small" type="button">Upload file</button>
               <input id="files-upload" type="file" hidden>
+              <button id="files-zip-button" class="btn small" type="button">Upload ZIP</button>
+              <input id="files-zip-upload" type="file" accept=".zip,application/zip" hidden>
               <button id="files-mkdir" class="btn small" type="button">New folder</button>
               <button id="files-refresh" class="btn small" type="button">Refresh</button>
             </div>
+            <p id="files-limit-hint" class="muted small"></p>
             <table class="dense">
               <thead><tr><th>Name</th><th>Size</th><th>Modified</th><th></th></tr></thead>
               <tbody id="file-rows"></tbody>

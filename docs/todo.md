@@ -17,6 +17,19 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] Per-server file manager in the web panel: browse folders, open and edit
+  small text files with save and a too-large hint, upload/download with size
+  limits, create folders, rename, delete files and folders recursively only
+  after confirmation, upload and extract ZIP archives into a folder with a
+  clear damaged-archive error and protection against paths outside the server
+  folder. Viewer is read-only, Operator can change/upload, Admin and Owner can
+  also delete; every change writes an audit entry with relative paths. Covered
+  by `files::tests::extracting_zip_archives_validates_paths_and_corrupt_files`,
+  `files::tests::deleting_entries_removes_folders_recursively_but_not_the_root`,
+  `panel_service::tests::file_manager_rights_extraction_and_audit_are_enforced`,
+  `panel_web::tests::role_tests::file_manager_rights_extraction_errors_limits_and_audit_in_web_panel`,
+  `panel_web::tests::file_api_rejects_path_traversal_and_keeps_valid_paths_working`
+  and `panel_web::tests::chunked_file_transfer_checks_paths_limits_and_audit`.
 - [x] Node management: create/edit nodes with name, address, port, access
   token, total RAM, total disk space and maximum servers; per-node connection
   test (reachable, wrong token, timeout, version mismatch); status with

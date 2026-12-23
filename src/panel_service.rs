@@ -446,6 +446,13 @@ pub struct FileContent {
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ExtractView {
+    pub path: String,
+    pub entries: u32,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct BackupView {
     pub name: String,
     pub size: u64,
@@ -3251,6 +3258,16 @@ impl PanelService {
         if !access.can_settings() {
             return Err(PanelError::Forbidden(format!(
                 "Your access to {} does not allow changing settings. Ask for the Admin or Owner role.",
+                server.name
+            )));
+        }
+        Ok(())
+    }
+
+    fn require_delete(server: &ServerConfig, access: ServerAccess) -> Result<(), PanelError> {
+        if !access.can_settings() {
+            return Err(PanelError::Forbidden(format!(
+                "Your access to {} does not allow deleting files. Ask for the Admin or Owner role.",
                 server.name
             )));
         }
@@ -6985,11 +7002,57 @@ impl PanelService {
             .map_err(map_file_error)?;
         self.record_audit(
             &user,
-            audit::action::FILE_UPLOAD,
+            audit::action::FILE_MKDIR,
             &server.name,
             &format!("Created folder {} from the web panel", path_display(&path)),
         )?;
         Ok(path_display(&path))
+    }
+
+    /// Extracts an uploaded ZIP archive into a folder inside the server folder.
+    /// Operator access and above may change files; a damaged archive or an
+    /// entry path outside the server folder is refused by the node.
+    pub fn extract_zip(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        relative: &str,
+        destination: &str,
+    ) -> Result<ExtractView, PanelError> {
+        let relative_path = safe_relative_path(relative)?;
+        if relative_path.as_os_str().is_empty() {
+            return Err(PanelError::BadRequest(
+                "Choose a ZIP file to extract.".to_string(),
+            ));
+        }
+        let destination_path = safe_relative_path(destination)?;
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, user, access) = self.server_view(&data, user_id, server_id)?;
+        Self::require_control(&server, access)?;
+        let node = self.node_for(&server)?;
+        let result = node
+            .extract_zip(&server.dir, &relative_path, &destination_path)
+            .map_err(map_file_error)?;
+        let destination_display = path_display(&result.destination);
+        self.record_audit(
+            &user,
+            audit::action::FILE_EXTRACT,
+            &server.name,
+            &format!(
+                "Extracted {} to {} from the web panel",
+                path_display(&relative_path),
+                if destination_display.is_empty() {
+                    "/".to_string()
+                } else {
+                    destination_display.clone()
+                }
+            ),
+        )?;
+        Ok(ExtractView {
+            path: destination_display,
+            entries: result.entries,
+            bytes: result.bytes,
+        })
     }
 
     /// Renames one file or folder inside the server folder.
@@ -7027,7 +7090,8 @@ impl PanelService {
         Ok(path_display(&path))
     }
 
-    /// Deletes one file inside the server folder.
+    /// Deletes one file or folder inside the server folder. Folders are removed
+    /// recursively; only Admin and Owner access may delete.
     pub fn delete_entry(
         &self,
         user_id: &str,
@@ -7037,12 +7101,12 @@ impl PanelService {
         let relative_path = safe_relative_path(relative)?;
         if relative_path.as_os_str().is_empty() {
             return Err(PanelError::BadRequest(
-                "Choose a file to delete.".to_string(),
+                "Choose a file or folder to delete.".to_string(),
             ));
         }
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
-        Self::require_control(&server, access)?;
+        Self::require_delete(&server, access)?;
         let node = self.node_for(&server)?;
         node.delete_file(&server.dir, &relative_path)
             .map_err(map_file_error)?;
@@ -10059,6 +10123,216 @@ mod tests {
         assert!(audit
             .iter()
             .any(|entry| entry.action == audit::action::FILE_DELETE));
+    }
+
+    #[test]
+    fn file_manager_rights_extraction_and_audit_are_enforced() {
+        use crate::users::{ServerMember, ServerRole};
+        use base64::Engine as _;
+        use std::io::Write as _;
+
+        let (root, service, store) = parity_fixture("file-rights");
+        let server_dir = root.path().join("server");
+        std::fs::write(server_dir.join("plugins/config.yml"), "motd: Hello\n").unwrap();
+        let hash = hash_password("secret-pass").unwrap();
+        store
+            .update(&mut |data| {
+                for username in ["operator", "admin"] {
+                    data.users.push(UserAccount {
+                        id: format!("u-{username}"),
+                        username: username.to_string(),
+                        role: Role::User,
+                        password_hash: hash.clone(),
+                        created_at: 1,
+                        disabled: false,
+                        totp_secret: String::new(),
+                        must_change_password: false,
+                        recovery_code_hashes: Vec::new(),
+                    });
+                }
+                for (user_id, role) in [
+                    ("u-operator", ServerRole::Operator),
+                    ("u-admin", ServerRole::Admin),
+                ] {
+                    data.config.members.push(ServerMember {
+                        server_id: "s1".to_string(),
+                        user_id: user_id.to_string(),
+                        role,
+                        added_at: 0,
+                        added_by: "test".to_string(),
+                    });
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let zip_path = server_dir.join("pack.zip");
+        {
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+            for (name, data) in [
+                ("config.yml", b"motd: Hi\n".as_slice()),
+                ("mods/example.jar", b"jar".as_slice()),
+            ] {
+                writer
+                    .start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                writer.write_all(data).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        std::fs::write(server_dir.join("broken.zip"), b"not a zip").unwrap();
+
+        // Viewer may read and download but cannot change files.
+        assert_eq!(
+            service
+                .read_file("u-viewer", "s1", "plugins/config.yml")
+                .unwrap()
+                .text,
+            "motd: Hello\n"
+        );
+        assert_eq!(
+            service
+                .write_file(
+                    "u-viewer",
+                    "s1",
+                    "plugins/config.yml",
+                    "motd: Hello\n",
+                    "hacked"
+                )
+                .unwrap_err()
+                .status(),
+            403
+        );
+        assert_eq!(
+            service
+                .create_folder("u-viewer", "s1", "", "nope")
+                .unwrap_err()
+                .status(),
+            403
+        );
+        assert_eq!(
+            service
+                .extract_zip("u-viewer", "s1", "pack.zip", "viewer-out")
+                .unwrap_err()
+                .status(),
+            403
+        );
+        assert_eq!(
+            service
+                .delete_entry("u-viewer", "s1", "plugins/config.yml")
+                .unwrap_err()
+                .status(),
+            403
+        );
+
+        // Operator may change, upload, rename, create folders and extract.
+        service
+            .write_file(
+                "u-operator",
+                "s1",
+                "plugins/config.yml",
+                "motd: Hello\n",
+                "motd: Changed\n",
+            )
+            .unwrap();
+        service
+            .upload_file(
+                "u-operator",
+                "s1",
+                "plugins/new.txt",
+                "0123456789abcdef",
+                0,
+                5,
+                &base64::engine::general_purpose::STANDARD.encode(b"hello"),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            service
+                .create_folder("u-operator", "s1", "", "configs")
+                .unwrap(),
+            "configs"
+        );
+        assert_eq!(
+            service
+                .rename_entry("u-operator", "s1", "configs", "settings")
+                .unwrap(),
+            "settings"
+        );
+        let extracted = service
+            .extract_zip("u-operator", "s1", "pack.zip", "extracted")
+            .unwrap();
+        assert_eq!(extracted.path, "extracted");
+        assert_eq!(extracted.entries, 2);
+        assert_eq!(
+            std::fs::read(server_dir.join("extracted/config.yml")).unwrap(),
+            b"motd: Hi\n"
+        );
+        let delete_error = service
+            .delete_entry("u-operator", "s1", "extracted")
+            .unwrap_err();
+        assert_eq!(delete_error.status(), 403);
+        assert!(
+            delete_error
+                .message()
+                .contains("does not allow deleting files"),
+            "{}",
+            delete_error.message()
+        );
+        assert!(server_dir.join("extracted").is_dir());
+        let broken = service
+            .extract_zip("u-operator", "s1", "broken.zip", "broken-out")
+            .unwrap_err();
+        assert_eq!(broken.status(), 400);
+        assert!(
+            broken.message().contains("damaged or not a ZIP file"),
+            "{}",
+            broken.message()
+        );
+
+        // Admin may delete files and whole folders recursively.
+        service.delete_entry("u-admin", "s1", "extracted").unwrap();
+        assert!(!server_dir.join("extracted").exists());
+        service
+            .delete_entry("u-admin", "s1", "plugins/new.txt")
+            .unwrap();
+        assert!(!server_dir.join("plugins/new.txt").exists());
+
+        std::fs::create_dir_all(server_dir.join("old/region")).unwrap();
+        std::fs::write(server_dir.join("old/region/r.mca"), b"r").unwrap();
+        service.delete_entry("u-owner", "s1", "old").unwrap();
+        assert!(!server_dir.join("old").exists());
+
+        let audit = store.snapshot().audit;
+        for action in [
+            audit::action::FILE_EDIT,
+            audit::action::FILE_UPLOAD,
+            audit::action::FILE_MKDIR,
+            audit::action::FILE_RENAME,
+            audit::action::FILE_EXTRACT,
+            audit::action::FILE_DELETE,
+        ] {
+            assert!(
+                audit.iter().any(|entry| entry.action == action),
+                "missing audit action {action}"
+            );
+        }
+        let server_text = server_dir.to_string_lossy().to_string();
+        for entry in audit
+            .iter()
+            .filter(|entry| entry.action.starts_with("file_"))
+        {
+            assert!(
+                !entry.detail.contains(&server_text),
+                "audit detail leaks absolute path: {}",
+                entry.detail
+            );
+        }
+        assert!(audit
+            .iter()
+            .any(|entry| entry.action == audit::action::FILE_EXTRACT
+                && entry.detail.contains("pack.zip")
+                && entry.detail.contains("extracted")));
     }
 
     #[test]

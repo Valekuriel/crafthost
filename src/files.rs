@@ -31,6 +31,21 @@ pub const MAX_TRANSFER_BYTES: u64 = 64 * 1024 * 1024;
 /// body limit and the web panel request limit.
 pub const TRANSFER_CHUNK_BYTES: usize = 512 * 1024;
 
+/// Limits for extracting uploaded ZIP archives. They stop a small crafted
+/// archive from expanding without bound while still fitting modpacks and
+/// worlds.
+pub const MAX_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_EXTRACT_ENTRIES: usize = 20_000;
+
+/// Result of extracting one ZIP archive inside a server folder. `destination`
+/// is relative to the server folder.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ZipExtractResult {
+    pub destination: PathBuf,
+    pub entries: u32,
+    pub bytes: u64,
+}
+
 const INSTALL_TEMP_PREFIX: &str = ".crafthost-install-";
 const UPLOAD_TEMP_PREFIX: &str = ".crafthost-upload-";
 
@@ -891,6 +906,250 @@ pub fn delete_file(root: &Path, relative: &Path) -> Result<(), String> {
     }
     fs::remove_file(&path)
         .map_err(|error| format!("Could not delete {}: {error}", display_path(relative)))
+}
+
+/// Deletes one file or folder inside the server folder. Folders are removed
+/// recursively, but every step stays under the canonical server root and the
+/// root itself cannot be deleted.
+pub fn delete_entry(root: &Path, relative: &Path) -> Result<(), String> {
+    let clean = safe_relative(relative)?;
+    if clean.as_os_str().is_empty() {
+        return Err("The server folder itself cannot be deleted.".to_string());
+    }
+    let root = canonical_root(root)?;
+    resolve_existing(&root, &clean)?;
+    let parent = clean.parent().unwrap_or_else(|| Path::new(""));
+    let name = clean
+        .file_name()
+        .ok_or_else(|| "Choose a file or folder to delete.".to_string())?;
+    let path = resolve_existing(&root, parent)?.join(name);
+    let metadata = fs::symlink_metadata(&path)
+        .map_err(|error| format!("Could not read {}: {error}", display_path(&clean)))?;
+    let result = if metadata.file_type().is_symlink() || metadata.is_file() {
+        fs::remove_file(&path)
+    } else if metadata.is_dir() {
+        fs::remove_dir_all(&path)
+    } else {
+        return Err(format!(
+            "{} is not a file or folder that can be deleted here.",
+            display_path(&clean)
+        ));
+    };
+    result.map_err(|error| format!("Could not delete {}: {error}", display_path(&clean)))
+}
+
+/// Creates the directory chain for a relative path inside `root`, checking each
+/// existing step for symlinks and canonical containment before continuing.
+fn ensure_directory_path(root: &Path, relative: &Path) -> Result<PathBuf, String> {
+    let clean = safe_relative(relative)?;
+    let mut current = root.to_path_buf();
+    for component in clean.components() {
+        let Component::Normal(name) = component else {
+            return Err("That path is outside the server folder.".to_string());
+        };
+        current.push(name);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err("That path is outside the server folder.".to_string());
+                }
+                if !metadata.is_dir() {
+                    return Err(format!("{} is a file, not a folder.", display_path(&clean)));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&current).map_err(|error| {
+                    format!("Could not create folder {}: {error}", display_path(&clean))
+                })?;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Could not open folder {}: {error}",
+                    display_path(&clean)
+                ));
+            }
+        }
+        let canonical = fs::canonicalize(&current)
+            .map_err(|error| format!("Could not open folder {}: {error}", display_path(&clean)))?;
+        if !canonical.starts_with(root) {
+            return Err("That path is outside the server folder.".to_string());
+        }
+    }
+    Ok(current)
+}
+
+/// Validates one ZIP entry name and returns its relative path. Backslashes,
+/// absolute paths, drive prefixes and parent components are refused before the
+/// archive is extracted anywhere.
+fn zip_entry_path(name: &str) -> Result<PathBuf, String> {
+    if name.is_empty() {
+        return Err("The ZIP archive contains an empty path.".to_string());
+    }
+    if name.contains('\\') || name.starts_with('/') || name.contains(':') {
+        return Err(format!(
+            "The ZIP archive contains a path outside the server folder: {name}"
+        ));
+    }
+    let mut path = PathBuf::new();
+    for segment in name.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return Err(format!(
+                "The ZIP archive contains a path outside the server folder: {name}"
+            ));
+        }
+        validate_name(segment).map_err(|error| {
+            format!("The ZIP archive contains an invalid entry name {name}: {error}")
+        })?;
+        path.push(segment);
+    }
+    if path.as_os_str().is_empty() {
+        return Err(format!("The ZIP archive contains an empty path: {name}"));
+    }
+    Ok(path)
+}
+
+/// Extracts an uploaded ZIP archive into `destination` inside the server
+/// folder. Entry names are checked first, symlinks are refused and every
+/// destination folder is re-checked against the canonical root. A damaged or
+/// non-ZIP file gives a clear error before anything is written.
+pub fn extract_zip(
+    root: &Path,
+    archive_relative: &Path,
+    destination: &Path,
+) -> Result<ZipExtractResult, String> {
+    let root = canonical_root(root)?;
+    let archive_relative = safe_relative(archive_relative)?;
+    if archive_relative.as_os_str().is_empty() {
+        return Err("Choose a ZIP file to extract.".to_string());
+    }
+    if !archive_relative
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .ends_with(".zip")
+    {
+        return Err("Only .zip files can be extracted.".to_string());
+    }
+    let archive_path = resolve_existing(&root, &archive_relative)?;
+    let metadata = fs::metadata(&archive_path).map_err(|error| {
+        format!(
+            "Could not read {}: {error}",
+            display_path(&archive_relative)
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "{} is a folder, not a ZIP file.",
+            display_path(&archive_relative)
+        ));
+    }
+    let destination_clean = safe_relative(destination)?;
+    ensure_directory_path(&root, &destination_clean)?;
+    let archive_name = display_path(&archive_relative);
+    let file = fs::File::open(&archive_path)
+        .map_err(|error| format!("Could not open {archive_name}: {error}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|error| {
+        format!("The ZIP archive {archive_name} is damaged or not a ZIP file: {error}")
+    })?;
+    if archive.len() > MAX_EXTRACT_ENTRIES {
+        return Err(format!(
+            "The ZIP archive {archive_name} has too many entries ({} limit).",
+            MAX_EXTRACT_ENTRIES
+        ));
+    }
+    let mut planned_bytes: u64 = 0;
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .map_err(|error| format!("The ZIP archive {archive_name} is damaged: {error}"))?;
+        zip_entry_path(entry.name())?;
+        if entry
+            .unix_mode()
+            .is_some_and(|mode| mode & 0o170000 == 0o120000)
+        {
+            return Err(format!(
+                "The ZIP archive {archive_name} contains a symbolic link: {} Extract refused.",
+                entry.name()
+            ));
+        }
+        planned_bytes = planned_bytes
+            .checked_add(entry.size())
+            .filter(|total| *total <= MAX_EXTRACT_BYTES)
+            .ok_or_else(|| {
+                format!(
+                    "The ZIP archive {archive_name} expands to more than the {} MiB extraction limit.",
+                    MAX_EXTRACT_BYTES / (1024 * 1024)
+                )
+            })?;
+    }
+    let mut entries: u32 = 0;
+    let mut bytes: u64 = 0;
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|error| format!("The ZIP archive {archive_name} is damaged: {error}"))?;
+        let relative = zip_entry_path(entry.name())?;
+        let target_relative = destination_clean.join(&relative);
+        if entry.is_dir() {
+            ensure_directory_path(&root, &target_relative)?;
+            continue;
+        }
+        let parent_rel = target_relative
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let parent = ensure_directory_path(&root, &parent_rel)?;
+        let Some(file_name) = target_relative.file_name() else {
+            return Err(format!(
+                "The ZIP archive {archive_name} contains an invalid entry name: {}",
+                entry.name()
+            ));
+        };
+        let target = parent.join(file_name);
+        if let Ok(existing) = fs::symlink_metadata(&target) {
+            if existing.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to overwrite symbolic link {} while extracting {archive_name}.",
+                    display_path(&target_relative)
+                ));
+            }
+            if existing.is_dir() {
+                return Err(format!(
+                    "{} is a folder and cannot be replaced by a file from {archive_name}.",
+                    display_path(&target_relative)
+                ));
+            }
+        }
+        let mut out = fs::File::create(&target).map_err(|error| {
+            format!(
+                "Could not extract {}: {error}",
+                display_path(&target_relative)
+            )
+        })?;
+        let remaining = MAX_EXTRACT_BYTES.saturating_sub(bytes);
+        let copied =
+            std::io::copy(&mut (&mut entry).take(remaining + 1), &mut out).map_err(|error| {
+                format!(
+                    "Could not extract {} from {archive_name}: {error}",
+                    display_path(&target_relative)
+                )
+            })?;
+        if copied > remaining {
+            return Err(format!(
+                "The ZIP archive {archive_name} expands to more than the {} MiB extraction limit.",
+                MAX_EXTRACT_BYTES / (1024 * 1024)
+            ));
+        }
+        bytes += copied;
+        entries += 1;
+    }
+    Ok(ZipExtractResult {
+        destination: destination_clean,
+        entries,
+        bytes,
+    })
 }
 
 /// Why an install was refused, or what failed while copying it. The variants
@@ -1804,6 +2063,85 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".crafthost-")
         }));
+    }
+
+    fn write_test_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = fs::File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        for (name, data) in entries {
+            writer
+                .start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn extracting_zip_archives_validates_paths_and_corrupt_files() {
+        let (_scratch, root) = scratch("extract");
+        write_test_zip(
+            &root.join("pack.zip"),
+            &[("config.yml", b"motd: Hi\n"), ("mods/example.jar", b"jar")],
+        );
+        let result = extract_zip(&root, Path::new("pack.zip"), Path::new("world")).unwrap();
+        assert_eq!(result.destination, PathBuf::from("world"));
+        assert_eq!(result.entries, 2);
+        assert_eq!(result.bytes, 12);
+        assert_eq!(
+            fs::read(root.join("world/config.yml")).unwrap(),
+            b"motd: Hi\n"
+        );
+        assert_eq!(
+            fs::read(root.join("world/mods/example.jar")).unwrap(),
+            b"jar"
+        );
+
+        fs::write(root.join("broken.zip"), b"not a zip archive").unwrap();
+        let broken = extract_zip(&root, Path::new("broken.zip"), Path::new("out")).unwrap_err();
+        assert!(broken.contains("damaged or not a ZIP file"), "{broken}");
+
+        for (index, name) in [
+            "../escape.txt",
+            "/absolute.txt",
+            "..\\escape.txt",
+            "folder/../../escape.txt",
+            "C:/escape.txt",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let archive_name = format!("evil{index}.zip");
+            write_test_zip(&root.join(&archive_name), &[(name, b"evil")]);
+            let error =
+                extract_zip(&root, Path::new(&archive_name), Path::new("evil-out")).unwrap_err();
+            assert!(
+                error.contains("outside the server folder"),
+                "{name}: {error}"
+            );
+        }
+        assert!(!root.join("escape.txt").exists());
+        assert!(!root.join("absolute.txt").exists());
+        assert!(!root.join("evil-out/escape.txt").exists());
+
+        let not_zip = extract_zip(&root, Path::new("config.yml"), Path::new("out"));
+        assert!(not_zip.is_err());
+    }
+
+    #[test]
+    fn deleting_entries_removes_folders_recursively_but_not_the_root() {
+        let (_scratch, root) = scratch("delete-entry");
+        fs::create_dir_all(root.join("world/region")).unwrap();
+        fs::write(root.join("world/region/r.0.0.mca"), b"region").unwrap();
+        fs::write(root.join("keep.txt"), b"keep").unwrap();
+
+        delete_entry(&root, Path::new("world")).unwrap();
+        assert!(!root.join("world").exists());
+        delete_entry(&root, Path::new("keep.txt")).unwrap();
+        assert!(!root.join("keep.txt").exists());
+        assert!(delete_entry(&root, Path::new("")).is_err());
+        assert!(delete_entry(&root, Path::new("../outside")).is_err());
+        assert!(root.exists());
     }
 
     #[test]

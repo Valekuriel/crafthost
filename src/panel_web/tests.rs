@@ -323,8 +323,13 @@ impl Node for FakeNode {
                 new_name,
             } => files::rename_entry(&root, &relative, &new_name).map(NodeReply::Path),
             NodeRequest::DeleteFile { root, relative } => {
-                files::delete_file(&root, &relative).map(|_| NodeReply::Unit)
+                files::delete_entry(&root, &relative).map(|_| NodeReply::Unit)
             }
+            NodeRequest::ExtractZip {
+                root,
+                relative,
+                destination,
+            } => files::extract_zip(&root, &relative, &destination).map(NodeReply::Extracted),
             NodeRequest::ListBackups { server_dir } => {
                 Ok(NodeReply::Backups(crate::backup::list(&server_dir)))
             }

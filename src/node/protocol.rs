@@ -9,7 +9,7 @@ use crate::backup::{
 };
 use crate::content_install::InstallContentKind;
 use crate::crash::CrashExplanation;
-use crate::files::{FileEntry, InstallDestination};
+use crate::files::{FileEntry, InstallDestination, ZipExtractResult};
 use crate::java_cleanup::CleanupReport;
 use crate::java_runtime::{RuntimeEntry, RuntimeInfo};
 use crate::loader::ServerFlavor;
@@ -283,6 +283,11 @@ pub enum NodeRequest {
         root: PathBuf,
         relative: PathBuf,
     },
+    ExtractZip {
+        root: PathBuf,
+        relative: PathBuf,
+        destination: PathBuf,
+    },
     InstallFile(InstallFileRequest),
     InstallModrinth(ModrinthInstallRequest),
     FileDownload {
@@ -402,6 +407,7 @@ pub enum NodeReply {
     Path(PathBuf),
     FileChunk(FileChunk),
     FileWritten(u64),
+    Extracted(ZipExtractResult),
     Provisioned(ProvisionResult),
     Migrated(Box<Report>),
     Crash(Option<CrashExplanation>),

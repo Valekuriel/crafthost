@@ -279,9 +279,14 @@ impl Node for LocalNode {
                 new_name,
             } => files::rename_entry(&root, &relative, &new_name).map(NodeReply::Path),
             NodeRequest::DeleteFile { root, relative } => {
-                files::delete_file(&root, &relative)?;
+                files::delete_entry(&root, &relative)?;
                 Ok(NodeReply::Unit)
             }
+            NodeRequest::ExtractZip {
+                root,
+                relative,
+                destination,
+            } => files::extract_zip(&root, &relative, &destination).map(NodeReply::Extracted),
             NodeRequest::InstallFile(request) => {
                 let plan = InstallPlan {
                     root: request.root,

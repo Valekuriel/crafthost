@@ -239,6 +239,15 @@ impl RemoteNode {
             NodeRequest::DeleteFile { root, relative } => {
                 Ok(WireOperation::DeleteFile { root, relative })
             }
+            NodeRequest::ExtractZip {
+                root,
+                relative,
+                destination,
+            } => Ok(WireOperation::ExtractZip {
+                root,
+                relative,
+                destination,
+            }),
             NodeRequest::InstallFile(request) => Ok(WireOperation::InstallFile(request)),
             NodeRequest::InstallModrinth(request) => Ok(WireOperation::InstallModrinth(request)),
             NodeRequest::FileDownload {
