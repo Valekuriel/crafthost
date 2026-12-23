@@ -49,6 +49,13 @@
     consoleCanSend: false,
   };
 
+  let createPreflight = null;
+  let createPreflightSeq = 0;
+  let createPreflightTimer = null;
+  let createPreflightBusy = false;
+  let createJavaInstalling = false;
+  let createSubmitBusy = false;
+
   const SERVER_STATUS_ORDER = {
     running: 0,
     starting: 1,
@@ -507,6 +514,7 @@
       select.value = previous;
     }
     updateCreateNodeHint();
+    scheduleCreatePreflight();
   }
 
   // Shows the load of the chosen node and keeps Create disabled with a reason
@@ -538,9 +546,127 @@
     hint.textContent = parts.length
       ? `${label} is online. ${parts.join(' · ')}.`
       : `${label} is online. The node creates the folder and downloads the server jar.`;
-    button.disabled = false;
-    button.title = '';
+    const ready = !!createPreflight && createPreflight.can_create;
+    button.disabled = !ready || createPreflightBusy || createJavaInstalling || createSubmitBusy;
+    if (!createPreflight) button.title = 'Checking the server settings...';
+    else if (!createPreflight.can_create) button.title = 'Fix the checks before creating the server.';
+    else button.title = createPreflightBusy ? 'Checking the server settings...' : '';
     return true;
+  }
+
+  function createFormPayload() {
+    return {
+      node_id: $('create-node').value,
+      name: $('create-name').value,
+      software: $('create-software').value,
+      version: $('create-version').value,
+      port: Number($('create-port').value) || 0,
+      memory_mb: Number($('create-memory').value) || 0,
+      players: Number($('create-players').value) || 20,
+      accept_eula: $('create-eula').checked,
+      folder: $('create-folder').value,
+    };
+  }
+
+  function scheduleCreatePreflight() {
+    clearTimeout(createPreflightTimer);
+    createPreflightTimer = setTimeout(() => runCreatePreflight(), 250);
+  }
+
+  async function runCreatePreflight() {
+    if (!updateCreateNodeHint()) return;
+    const seq = ++createPreflightSeq;
+    createPreflightBusy = true;
+    updateCreateNodeHint();
+    try {
+      const result = await api('/api/servers/preflight', {
+        method: 'POST',
+        body: createFormPayload(),
+      });
+      if (seq !== createPreflightSeq) return;
+      createPreflight = result;
+      renderCreatePreflight(result);
+    } catch (error) {
+      if (seq !== createPreflightSeq) return;
+      createPreflight = null;
+      $('create-review').hidden = true;
+      if (error.status !== 401) setFieldError('create-error', error.message);
+    } finally {
+      if (seq === createPreflightSeq) {
+        createPreflightBusy = false;
+        updateCreateNodeHint();
+      }
+    }
+  }
+
+  function renderCreatePreflight(result) {
+    setFieldError('create-name-error', result.name_error || '');
+    setFieldError('create-version-error', result.version_error || '');
+    const review = $('create-review');
+    review.hidden = false;
+    const list = $('create-checks');
+    list.replaceChildren();
+    for (const finding of result.findings || []) {
+      const item = el('li', `create-check ${finding.severity}`);
+      const badge = el(
+        'span',
+        `check-badge ${finding.severity}`,
+        finding.severity === 'ok' ? 'OK' : finding.severity === 'warning' ? 'Note' : 'Problem'
+      );
+      const body = el('div', 'create-check-body');
+      const head = el('div', 'create-check-head');
+      head.append(el('strong', '', finding.title), el('span', '', finding.detail));
+      body.append(head);
+      if (finding.fix) {
+        const fixButton = el('button', 'btn small', finding.fix.label);
+        fixButton.type = 'button';
+        fixButton.addEventListener('click', () => applyCreateFix(finding.fix, fixButton));
+        body.append(fixButton);
+      }
+      item.append(badge, body);
+      list.append(item);
+    }
+  }
+
+  async function applyCreateFix(fix, button) {
+    setFieldError('create-error', '');
+    const note = $('create-fix-note');
+    note.hidden = true;
+    note.textContent = '';
+    const progress = $('create-progress');
+    if (fix.action === 'use_recommended_ram' && fix.value) {
+      $('create-memory').value = String(fix.value);
+    } else if (fix.action === 'find_free_port' && fix.value) {
+      $('create-port').value = String(fix.value);
+    } else if (fix.action === 'accept_eula') {
+      $('create-eula').checked = true;
+    } else if (fix.action === 'choose_folder') {
+      $('create-folder').focus();
+      $('create-folder').select();
+    } else if (fix.action === 'download_java') {
+      createJavaInstalling = true;
+      button.disabled = true;
+      button.textContent = `Downloading Java ${fix.value}...`;
+      progress.hidden = false;
+      progress.textContent = button.textContent;
+      updateCreateNodeHint();
+      try {
+        await api('/api/servers/preflight/java', {
+          method: 'POST',
+          body: { node_id: $('create-node').value, major: fix.value },
+        });
+      } catch (error) {
+        if (error.status !== 401) setFieldError('create-error', error.message);
+      } finally {
+        createJavaInstalling = false;
+        progress.hidden = true;
+      }
+    } else if (fix.action === 'set_up_tunnel') {
+      note.textContent = 'Open the desktop app to set up playit.gg, then check again.';
+      note.hidden = false;
+      return;
+    }
+    await runCreatePreflight();
   }
 
   $('refresh-nodes').addEventListener('click', loadNodes);
@@ -556,13 +682,29 @@
   });
 
   $('create-node').addEventListener('change', () => updateCreateNodeHint());
+  $('create-node').addEventListener('change', scheduleCreatePreflight);
+  for (const id of [
+    'create-name', 'create-software', 'create-version', 'create-port', 'create-memory',
+    'create-players', 'create-motd', 'create-folder', 'create-eula', 'create-start',
+  ]) {
+    const control = $(id);
+    if (!control) continue;
+    control.addEventListener('input', scheduleCreatePreflight);
+    control.addEventListener('change', scheduleCreatePreflight);
+  }
 
   $('create-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     setFieldError('create-error', '');
     if (!updateCreateNodeHint()) return;
+    if (createSubmitBusy || createJavaInstalling || !createPreflight || !createPreflight.can_create) return;
+    if ($('create-start').checked && !$('create-eula').checked) {
+      setFieldError('create-error', 'Accept the Minecraft EULA to start the server after creation.');
+      return;
+    }
     const button = $('create-submit');
     const progress = $('create-progress');
+    createSubmitBusy = true;
     button.disabled = true;
     progress.hidden = false;
     progress.textContent = 'Creating the server on the node...';
@@ -570,17 +712,9 @@
       const result = await api('/api/servers', {
         method: 'POST',
         body: {
-          node_id: $('create-node').value,
-          name: $('create-name').value,
-          software: $('create-software').value,
-          version: $('create-version').value,
-          port: Number($('create-port').value),
-          memory_mb: Number($('create-memory').value),
-          players: Number($('create-players').value) || 20,
+          ...createFormPayload(),
           motd: $('create-motd').value,
-          accept_eula: $('create-eula').checked,
           start_after: $('create-start').checked,
-          folder: $('create-folder').value,
         },
       });
       const steps = (result.progress || []).join(' · ');
@@ -600,7 +734,9 @@
       progress.hidden = true;
       if (error.status !== 401) setFieldError('create-error', error.message);
     } finally {
+      createSubmitBusy = false;
       updateCreateNodeHint();
+      scheduleCreatePreflight();
     }
   });
 

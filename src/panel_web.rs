@@ -28,8 +28,8 @@ use crate::node::{
 };
 use crate::panel::{self, AutoLoginToken, PanelData, WebSession};
 use crate::panel_service::{
-    FsPanelStore, PanelError, PanelService, PanelStore, PropertiesUpdate, ProvisionInput,
-    ServerNodes, StartupUpdate,
+    FsPanelStore, PanelError, PanelService, PanelStore, PreflightInput, PropertiesUpdate,
+    ProvisionInput, ServerNodes, StartupUpdate,
 };
 use crate::schedule::ServerSchedules;
 use crate::users::ShareLevel;
@@ -873,6 +873,40 @@ impl PanelWeb {
             let body: RemoveNodeBody = parse_json_body(request)?;
             let removed = self.service.remove_node(&user.id, &body.node_id)?;
             return Ok(HttpResponse::json(200, &removed));
+        }
+        if request.path == "/api/servers/preflight" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: PreflightBody = parse_json_body(request)?;
+            let view = self.service.preflight_server(
+                &user.id,
+                PreflightInput {
+                    node_id: body.node_id,
+                    name: body.name,
+                    software: body.software,
+                    version: body.version,
+                    port: body.port,
+                    memory_mb: body.memory_mb,
+                    folder: body.folder,
+                    players: body.players,
+                    accept_eula: body.accept_eula,
+                },
+            )?;
+            return Ok(HttpResponse::json(200, &view));
+        }
+        if request.path == "/api/servers/preflight/java" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: JavaInstallBody = parse_json_body(request)?;
+            let path =
+                self.service
+                    .download_java_for_preflight(&user.id, &body.node_id, body.major)?;
+            return Ok(HttpResponse::json(
+                200,
+                &json!({ "major": body.major, "path": path }),
+            ));
         }
         if request.path == "/api/servers" {
             return match method {
@@ -1932,6 +1966,29 @@ struct RotateNodeBody {
 #[derive(Deserialize)]
 struct RemoveNodeBody {
     node_id: String,
+}
+
+#[derive(Deserialize)]
+struct PreflightBody {
+    #[serde(default)]
+    node_id: String,
+    name: String,
+    software: String,
+    version: String,
+    port: u16,
+    memory_mb: u32,
+    folder: String,
+    #[serde(default)]
+    players: Option<u32>,
+    #[serde(default)]
+    accept_eula: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct JavaInstallBody {
+    #[serde(default)]
+    node_id: String,
+    major: u32,
 }
 
 #[derive(Deserialize)]

@@ -32,6 +32,7 @@ use crate::node::{
     ProvisionRequest, StartRequest, NODE_HEARTBEAT_SECONDS, NODE_HEARTBEAT_TIMEOUT_SECONDS,
 };
 use crate::panel::{self, PanelData};
+use crate::preflight;
 use crate::presets;
 use crate::runtime::{Status, StopOutcome};
 use crate::schedule::{self, ServerSchedules};
@@ -466,6 +467,51 @@ pub struct ProvisionInput {
     pub motd: Option<String>,
     pub accept_eula: Option<bool>,
     pub start_after: Option<bool>,
+}
+
+/// Input for the same pre-creation checks the desktop Server Assistant and
+/// `crafthost create` run. All fields match the web create form.
+#[derive(Clone, Debug)]
+pub struct PreflightInput {
+    pub node_id: String,
+    pub name: String,
+    pub software: String,
+    pub version: String,
+    pub port: u16,
+    pub memory_mb: u32,
+    pub folder: String,
+    pub players: Option<u32>,
+    pub accept_eula: Option<bool>,
+}
+
+/// One clickable fix, with the same label the desktop assistant and CLI use.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct PreflightFixView {
+    pub action: String,
+    pub label: String,
+    pub value: Option<u32>,
+}
+
+/// One preflight row: title, plain-language detail and optional fix.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct PreflightFindingView {
+    pub kind: String,
+    pub title: String,
+    pub severity: String,
+    pub detail: String,
+    pub fix: Option<PreflightFixView>,
+}
+
+/// Result of the web panel preflight checks before creation.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct PreflightView {
+    pub findings: Vec<PreflightFindingView>,
+    pub can_create: bool,
+    pub name_error: Option<String>,
+    pub version_error: Option<String>,
+    pub remote: bool,
+    pub recommended_memory_mb: u32,
+    pub suggested_port: Option<u16>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -3322,6 +3368,243 @@ impl PanelService {
             "Listed node capacity from the web panel",
         )?;
         Ok(out)
+    }
+
+    /// Runs the shared Server Assistant checks on the panel or node side.
+    /// The desktop app and CLI use the same [`preflight::evaluate`] rules, so
+    /// titles, details and fix labels match across all three surfaces.
+    pub fn preflight_server(
+        &self,
+        user_id: &str,
+        input: PreflightInput,
+    ) -> Result<PreflightView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can create a server on a node.".to_string(),
+            ));
+        }
+        let name = input.name.trim().to_string();
+        let name_error = wizard::name_problem(&name);
+        let version = input.version.trim().to_string();
+        let version_error = if version.is_empty() {
+            Some("Choose a Minecraft version.".to_string())
+        } else {
+            None
+        };
+        let flavor = ServerFlavor::from_software(&input.software).ok_or_else(|| {
+            PanelError::BadRequest(format!("Unknown server software: {}.", input.software))
+        })?;
+        let local_id = self.nodes.local_node_id();
+        let requested_node = input.node_id.trim();
+        let node_id = if requested_node.is_empty() {
+            local_id.clone()
+        } else {
+            requested_node.to_string()
+        };
+        let node = self
+            .nodes
+            .node_for_id(&node_id)
+            .map_err(PanelError::Unavailable)?;
+        let local = node_id == local_id || node_id == crate::node::LOCAL_NODE_ID;
+        let remote = !local;
+        let servers = data.config.servers.clone();
+        let stats = node.node_stats();
+        let total_ram_mb = stats
+            .memory_total_bytes
+            .map(|bytes| bytes / (1024 * 1024))
+            .filter(|mb| *mb > 0)
+            .unwrap_or(8192);
+        let folder = PathBuf::from(input.folder.trim());
+        let folder_error = if remote {
+            wizard::node_folder_problem(&folder)
+        } else {
+            wizard::folder_problem(&folder, &servers)
+        };
+        let port_owner = servers
+            .iter()
+            .find(|server| Properties::load(&server.dir).port() == input.port)
+            .map(|server| server.name.clone());
+        let port_free = if remote {
+            true
+        } else {
+            minecraft::port_is_available(input.port)
+        };
+        let disk_free_bytes = if remote {
+            None
+        } else {
+            preflight::disk_free_bytes(&folder)
+        };
+        let required = wizard::required_java(&version);
+        let java_ready = if remote {
+            false
+        } else {
+            let installs = node.scan_java(&servers);
+            let majors: Vec<u32> = installs
+                .iter()
+                .filter_map(|install| install.major())
+                .collect();
+            preflight::java_ready(&majors, required)
+        };
+        let players = input.players.unwrap_or(20).clamp(1, 200);
+        let accept_eula = input.accept_eula.unwrap_or(true);
+        let modded = flavor.needs_loader();
+        let loader_ready = !flavor.needs_loader();
+        let existing_tunnels = servers
+            .iter()
+            .filter(|server| server.tunnel_enabled)
+            .count();
+        let preflight_input = preflight::Input {
+            version: &version,
+            software: flavor,
+            required_java: Some(required),
+            java_ready,
+            java_busy: false,
+            java_error: None,
+            ram_mb: input.memory_mb,
+            total_ram_mb,
+            players,
+            modded,
+            port: input.port,
+            port_owner: port_owner.as_deref(),
+            port_free,
+            folder_error: folder_error.as_deref(),
+            disk_free_bytes,
+            eula_accepted: accept_eula,
+            existing_tunnels,
+            playit_linked: false,
+            playit_agent_installed: false,
+            loader_ready,
+            loader_busy: false,
+            loader_error: None,
+            remote,
+        };
+        let evaluated = preflight::evaluate(&preflight_input);
+        let recommended_memory_mb = wizard::recommend_ram(total_ram_mb, players, modded);
+        let suggested_port = evaluated
+            .iter()
+            .any(|finding| matches!(finding.fix, Some(preflight::Fix::FindFreePort)))
+            .then(|| {
+                let reserved: Vec<u16> = servers
+                    .iter()
+                    .map(|server| Properties::load(&server.dir).port())
+                    .collect();
+                wizard::suggest_port(
+                    input.port.saturating_add(1).max(1024),
+                    &reserved,
+                    minecraft::port_is_available,
+                )
+            });
+        let findings: Vec<PreflightFindingView> = evaluated
+            .iter()
+            .map(|finding| {
+                let kind = match finding.kind {
+                    preflight::CheckKind::Java => "java",
+                    preflight::CheckKind::Memory => "memory",
+                    preflight::CheckKind::Port => "port",
+                    preflight::CheckKind::Folder => "folder",
+                    preflight::CheckKind::Disk => "disk",
+                    preflight::CheckKind::Eula => "eula",
+                    preflight::CheckKind::Tunnel => "tunnel",
+                    preflight::CheckKind::Loader => "loader",
+                };
+                let severity = match finding.severity {
+                    preflight::Severity::Ok => "ok",
+                    preflight::Severity::Warning => "warning",
+                    preflight::Severity::Problem => "problem",
+                };
+                let fix = finding.fix.as_ref().map(|fix| {
+                    let (action, value) = match fix {
+                        preflight::Fix::DownloadJava(major) => ("download_java", Some(*major)),
+                        preflight::Fix::UseRecommendedRam(mb) => ("use_recommended_ram", Some(*mb)),
+                        preflight::Fix::FindFreePort => {
+                            ("find_free_port", suggested_port.map(u32::from))
+                        }
+                        preflight::Fix::ChooseFolder => ("choose_folder", None),
+                        preflight::Fix::AcceptEula => ("accept_eula", None),
+                        preflight::Fix::SetUpTunnel => ("set_up_tunnel", None),
+                        preflight::Fix::ReloadLoader => ("reload_loader", None),
+                    };
+                    PreflightFixView {
+                        action: action.to_string(),
+                        label: fix.label(),
+                        value,
+                    }
+                });
+                PreflightFindingView {
+                    kind: kind.to_string(),
+                    title: finding.title.to_string(),
+                    detail: finding.detail.clone(),
+                    severity: severity.to_string(),
+                    fix,
+                }
+            })
+            .collect();
+        let port_ok = (1024..=65535).contains(&input.port);
+        let preflight_ok = !evaluated.iter().any(|finding| finding.is_problem());
+        let remote_software_ok = crate::node::provision::supported_software(flavor);
+        let can_create = version_error.is_none()
+            && name_error.is_none()
+            && folder_error.is_none()
+            && port_ok
+            && preflight_ok
+            && loader_ready
+            && remote_software_ok;
+        Ok(PreflightView {
+            findings,
+            can_create,
+            name_error,
+            version_error,
+            remote,
+            recommended_memory_mb,
+            suggested_port,
+        })
+    }
+
+    /// Applies the desktop assistant's Download Java fix on the chosen node.
+    /// The returned path is the verified java executable in the shared cache.
+    pub fn download_java_for_preflight(
+        &self,
+        user_id: &str,
+        node_id: &str,
+        major: u32,
+    ) -> Result<String, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can create a server on a node.".to_string(),
+            ));
+        }
+        if ![8, 17, 21, 25].contains(&major) {
+            return Err(PanelError::BadRequest(
+                "Choose Java 8, 17, 21 or 25.".to_string(),
+            ));
+        }
+        let requested = node_id.trim();
+        let node_id = if requested.is_empty() {
+            self.nodes.local_node_id()
+        } else {
+            requested.to_string()
+        };
+        let node = self
+            .nodes
+            .node_for_id(&node_id)
+            .map_err(PanelError::Unavailable)?;
+        let path = node
+            .install_java(
+                InstallJavaRequest {
+                    server: None,
+                    servers: data.config.servers.clone(),
+                    major,
+                    api_base: "https://api.adoptium.net/v3".to_string(),
+                },
+                &AtomicBool::new(false),
+                &mut |_, _| {},
+            )
+            .map_err(PanelError::Unavailable)?;
+        Ok(path.to_string_lossy().into_owned())
     }
 
     /// Creates a server on a chosen node. The node does the folder setup and

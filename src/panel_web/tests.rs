@@ -3924,6 +3924,141 @@ fn full_properties_and_server_creation_options_are_saved() {
 }
 
 #[test]
+fn web_preflight_uses_the_desktop_checks_hints_and_fixes() {
+    assert!(INDEX_HTML.contains("id=\"create-review\""));
+    assert!(INDEX_HTML.contains("Crafthost checked these points before creating the server."));
+    assert!(PANEL_JS.contains("/api/servers/preflight"));
+    let fx = fixture("web-preflight");
+    let owner = login_at(&fx.web, "owner", 4_000);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let folder = fx.root.path().join("preflight-ready");
+    let ready = fx.web.handle_at(
+        &post(
+            "/api/servers/preflight",
+            &owner,
+            json!({
+                "node_id": "",
+                "name": "Preflight Server",
+                "software": "Paper",
+                "version": "1.21.4",
+                "port": port,
+                "memory_mb": 4096,
+                "folder": folder.to_string_lossy(),
+                "players": 10,
+                "accept_eula": true
+            }),
+        ),
+        4_001,
+    );
+    assert_eq!(ready.status, 200, "{}", ready.body_text());
+    let body = ready.json_value().unwrap();
+    assert_eq!(body["can_create"], true, "{}", ready.body_text());
+    let findings = body["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 8);
+    let titles: Vec<&str> = findings
+        .iter()
+        .map(|finding| finding["title"].as_str().unwrap())
+        .collect();
+    for title in [
+        "Java",
+        "Memory",
+        "Port",
+        "Folder",
+        "Disk space",
+        "Minecraft EULA",
+        "Invite tunnel",
+        "Loader",
+    ] {
+        assert!(titles.contains(&title), "missing {title} in {titles:?}");
+    }
+    assert!(findings
+        .iter()
+        .all(|finding| finding["severity"] != "problem"));
+    let port_detail = findings
+        .iter()
+        .find(|finding| finding["kind"] == "port")
+        .unwrap()["detail"]
+        .as_str()
+        .unwrap();
+    assert_eq!(port_detail, format!("Port {port} is free."));
+    assert!(findings
+        .iter()
+        .any(|finding| finding["detail"] == "Paper needs no extra loader."));
+
+    let blocked = fx.web.handle_at(
+        &post(
+            "/api/servers/preflight",
+            &owner,
+            json!({
+                "node_id": "",
+                "name": "",
+                "software": "Paper",
+                "version": "",
+                "port": 25570,
+                "memory_mb": 512,
+                "folder": fx.server_dir.to_string_lossy(),
+                "players": 10,
+                "accept_eula": false
+            }),
+        ),
+        4_002,
+    );
+    assert_eq!(blocked.status, 200, "{}", blocked.body_text());
+    let body = blocked.json_value().unwrap();
+    assert_eq!(body["can_create"], false);
+    assert!(body["name_error"].is_string());
+    assert!(body["version_error"].is_string());
+    let findings = body["findings"].as_array().unwrap();
+    let find = |kind: &str| {
+        findings
+            .iter()
+            .find(|finding| finding["kind"] == kind)
+            .unwrap_or_else(|| panic!("missing {kind} finding"))
+    };
+    let port_finding = find("port");
+    assert_eq!(port_finding["severity"], "problem");
+    assert!(port_finding["detail"]
+        .as_str()
+        .unwrap()
+        .contains("already used by Survival"));
+    assert_eq!(port_finding["fix"]["label"], "Find a free port");
+    assert_eq!(port_finding["fix"]["value"], body["suggested_port"]);
+    let folder_finding = find("folder");
+    assert_eq!(folder_finding["severity"], "problem");
+    assert_eq!(folder_finding["fix"]["label"], "Choose another folder");
+    let memory = find("memory");
+    assert_eq!(memory["severity"], "problem");
+    assert_eq!(memory["fix"]["action"], "use_recommended_ram");
+    assert!(memory["fix"]["value"].as_u64().unwrap() >= 1024);
+    let eula = find("eula");
+    assert_eq!(eula["severity"], "warning");
+    assert_eq!(eula["fix"]["label"], "Accept the Minecraft EULA");
+
+    let viewer = login_at(&fx.web, "viewer", 4_003);
+    let forbidden = fx.web.handle_at(
+        &post(
+            "/api/servers/preflight",
+            &viewer,
+            json!({
+                "node_id": "",
+                "name": "Viewer Server",
+                "software": "Paper",
+                "version": "1.21.4",
+                "port": port,
+                "memory_mb": 4096,
+                "folder": folder.to_string_lossy(),
+                "players": 10,
+                "accept_eula": true
+            }),
+        ),
+        4_004,
+    );
+    assert_eq!(forbidden.status, 403, "{}", forbidden.body_text());
+}
+
+#[test]
 fn about_whats_new_update_check_and_origin_guards_work() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();

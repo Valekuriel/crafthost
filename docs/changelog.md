@@ -35,6 +35,11 @@ Publisher: Valekuriel.
 - `crafthost start` no longer stops with a Windows Firewall decision error
   after it prepares Java. The desktop firewall question stays enabled for a
   desktop start, while a non-interactive start keeps its earlier answer.
+- Creating a server in the web panel now shows the same Checks and fix hints
+  as the desktop Server Assistant before Create server is enabled. The checks
+  refresh as the form changes, and Download Java, Use ... MB, Find a free port,
+  Choose another folder, Accept the Minecraft EULA and Try again work from the
+  panel while playit.gg setup stays in the desktop app.
 
 ## 0.4.5
 

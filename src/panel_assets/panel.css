@@ -223,6 +223,22 @@ table.dense tbody tr.clickable:focus-visible { background: var(--selected); outl
 .create-form input:focus, .create-form select:focus, .retention-controls input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
 .create-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .create-row > div { display: flex; flex-direction: column; gap: 4px; }
+.create-link { color: var(--accent); font-size: 11.5px; text-decoration: underline; }
+.create-review { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); }
+.create-review-head { display: flex; flex-direction: column; gap: 2px; }
+.create-checks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.create-check { display: flex; align-items: flex-start; gap: 6px; padding: 5px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); }
+.create-check-body { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; }
+.create-check-head { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: baseline; }
+.create-check-head strong { color: var(--muted); font-size: 11px; }
+.create-check-head span { font-size: 11.5px; color: var(--text); overflow-wrap: anywhere; }
+.create-check.problem .create-check-head span, .create-check.warning .create-check-head span { color: var(--accent); }
+.create-check.problem .create-check-head span { color: var(--red); }
+.check-badge { flex: 0 0 auto; padding: 1px 5px; border: 1px solid var(--line-strong); border-radius: 4px; font-size: 10px; font-weight: 600; color: var(--muted); }
+.check-badge.warning { color: var(--accent); border-color: var(--accent); }
+.check-badge.problem { color: var(--red); border-color: var(--red); }
+.create-check .btn { width: auto; min-height: 0; }
+#create-fix-note { margin: 0; }
 .retention-controls { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
 .retention-controls label { color: var(--muted); font-size: 11.5px; }
 .retention-controls input { width: 64px; }

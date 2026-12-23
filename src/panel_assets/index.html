@@ -108,6 +108,7 @@
             <p id="create-node-hint" class="muted small" role="status"></p>
             <label for="create-name">Name</label>
             <input id="create-name" type="text" maxlength="48" placeholder="My Minecraft server" required>
+            <p id="create-name-error" class="error" role="alert" hidden></p>
             <label for="create-software">Software</label>
             <select id="create-software">
               <option value="Vanilla">Vanilla</option>
@@ -120,6 +121,7 @@
             </select>
             <label for="create-version">Minecraft version</label>
             <input id="create-version" type="text" maxlength="64" placeholder="e.g. 1.21.4" required>
+            <p id="create-version-error" class="error" role="alert" hidden></p>
             <div class="create-row">
               <div>
                 <label for="create-port">Port</label>
@@ -144,8 +146,17 @@
             <input id="create-folder" type="text" placeholder="/srv/minecraft or C:\\servers\\minecraft" required>
             <p class="muted small">Use a full path on the node, for example /srv/minecraft or C:\servers\minecraft. The folder must be new or empty; the node creates it.</p>
             <label class="check-field"><input id="create-eula" type="checkbox" checked> Accept the Minecraft EULA</label>
+            <a class="create-link" href="https://aka.ms/MinecraftEULA" target="_blank" rel="noopener">Read the Minecraft EULA</a>
             <label class="check-field"><input id="create-start" type="checkbox"> Start the server after creation</label>
-            <button id="create-submit" class="btn small primary" type="submit">Create server</button>
+            <div id="create-review" class="create-review" hidden>
+              <div class="create-review-head">
+                <strong>Checks</strong>
+                <span class="muted small">Crafthost checked these points before creating the server.</span>
+              </div>
+              <ul id="create-checks" class="create-checks" aria-live="polite"></ul>
+              <p id="create-fix-note" class="notice small" role="status" hidden></p>
+            </div>
+            <button id="create-submit" class="btn small primary" type="submit" disabled>Create server</button>
             <p id="create-progress" class="muted small" hidden></p>
             <p id="create-error" class="error" role="alert" hidden></p>
           </form>
