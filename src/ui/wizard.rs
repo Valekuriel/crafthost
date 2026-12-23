@@ -167,26 +167,106 @@ impl App {
             .map(|error| crate::redact::text(&error));
         let can_pick_node = self.can_manage_nodes();
         let node_stats = self.nodes_ui.stats.clone();
-        let node_options: Vec<(String, String, Option<node::NodeStats>)> = {
+        let node_options: Vec<(String, String, Option<node::NodeStats>, String)> = {
             let local_name = if self.node_identity.name.trim().is_empty() {
                 "Local node".to_string()
             } else {
                 self.node_identity.name.clone()
             };
-            let mut options = vec![(
-                String::new(),
-                format!("{local_name} (local)"),
-                node_stats.get(node::LOCAL_NODE_ID).cloned(),
-            )];
+            let ram_needed = u64::from(self.wizard.ram_mb);
+            let min_disk = crate::preflight::MIN_FREE_DISK_MB;
+            let local_stats = node_stats.get(node::LOCAL_NODE_ID).cloned();
+            let local_used_ram: u64 = self
+                .cfg
+                .servers
+                .iter()
+                .filter(|server| server.is_local_node(&self.node_identity.id))
+                .map(|server| u64::from(server.memory_max_mb))
+                .sum();
+            let local_total_ram = local_stats
+                .as_ref()
+                .and_then(|stats| stats.memory_total_bytes)
+                .map(|bytes| bytes / (1024 * 1024));
+            let local_free_ram = local_total_ram.map(|total| total.saturating_sub(local_used_ram));
+            let local_free_disk = local_stats
+                .as_ref()
+                .and_then(|stats| stats.disk_free_bytes)
+                .map(|bytes| bytes / (1024 * 1024));
+            let local_fits = local_free_ram.is_none_or(|free| ram_needed <= free)
+                && local_free_disk.is_none_or(|free| free >= min_disk);
+            let local_detail = format!(
+                "{} | Free RAM {} | Free disk {}",
+                stats_line(local_stats.as_ref()),
+                local_free_ram
+                    .map(|free| format!("{free} MB"))
+                    .unwrap_or_else(|| "n/a".to_string()),
+                local_free_disk
+                    .map(|free| format!("{free} MB"))
+                    .unwrap_or_else(|| "n/a".to_string())
+            );
+            let mut options = Vec::new();
+            if local_fits {
+                options.push((
+                    String::new(),
+                    format!("{local_name} (local)"),
+                    local_stats,
+                    local_detail,
+                ));
+            }
             for record in &self.nodes.nodes {
                 if record.is_disabled() {
                     continue;
                 }
-                options.push((
-                    record.id.clone(),
-                    record.name.clone(),
-                    node_stats.get(&record.id).cloned(),
-                ));
+                let assigned: Vec<&crate::model::ServerConfig> = self
+                    .cfg
+                    .servers
+                    .iter()
+                    .filter(|server| server.node_id.trim() == record.id)
+                    .collect();
+                if record.max_servers > 0 && assigned.len() >= record.max_servers as usize {
+                    continue;
+                }
+                let used_ram: u64 = assigned
+                    .iter()
+                    .map(|server| u64::from(server.memory_max_mb))
+                    .sum();
+                let used_disk: u64 = assigned.iter().map(|server| server.disk_limit_mb).sum();
+                let stats = node_stats.get(&record.id).cloned();
+                let total_ram = if record.total_ram_mb > 0 {
+                    record.total_ram_mb
+                } else {
+                    stats
+                        .as_ref()
+                        .and_then(|stats| stats.memory_total_bytes)
+                        .map(|bytes| bytes / (1024 * 1024))
+                        .unwrap_or(0)
+                };
+                let free_ram = (total_ram > 0).then(|| total_ram.saturating_sub(used_ram));
+                if free_ram.is_some_and(|free| ram_needed > free) {
+                    continue;
+                }
+                let free_disk = if record.total_disk_mb > 0 {
+                    Some(record.total_disk_mb.saturating_sub(used_disk))
+                } else {
+                    stats
+                        .as_ref()
+                        .and_then(|stats| stats.disk_free_bytes)
+                        .map(|bytes| bytes / (1024 * 1024))
+                };
+                if free_disk.is_some_and(|free| free < min_disk) {
+                    continue;
+                }
+                let detail = format!(
+                    "{} | Free RAM {} | Free disk {}",
+                    stats_line(stats.as_ref()),
+                    free_ram
+                        .map(|free| format!("{free} MB"))
+                        .unwrap_or_else(|| "n/a".to_string()),
+                    free_disk
+                        .map(|free| format!("{free} MB"))
+                        .unwrap_or_else(|| "n/a".to_string())
+                );
+                options.push((record.id.clone(), record.name.clone(), stats, detail));
             }
             options
         };
@@ -241,6 +321,7 @@ impl App {
             loader_busy: loader_loading,
             loader_error: loader_error.as_deref(),
             remote: remote_node,
+            node_capacity_error: None,
         };
         let findings = preflight::evaluate(&preflight_input);
 
@@ -290,13 +371,19 @@ impl App {
                         if can_pick_node {
                             ui.add_space(8.0);
                             field_label(ui, "Node");
-                            for (id, name, stats) in &node_options {
+                            for (id, name, _stats, detail) in &node_options {
                                 ui.horizontal(|ui| {
                                     if choice(ui, w.node_id == *id, name) {
                                         w.node_id = id.clone();
                                     }
-                                    note(ui, &stats_line(stats.as_ref()));
+                                    note(ui, detail);
                                 });
+                            }
+                            if node_options.is_empty() {
+                                note(
+                                    ui,
+                                    "No node has enough free capacity for this server. Lower the memory or free capacity on a node.",
+                                );
                             }
                         }
                         ui.add_space(10.0);

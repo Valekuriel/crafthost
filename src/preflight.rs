@@ -117,6 +117,9 @@ pub struct Input<'a> {
     /// True for a server that is created on a remote node. The node checks its
     /// own Java and disk, so the local probes are not used.
     pub remote: bool,
+    /// Configured node capacity problem, when the chosen node cannot take the
+    /// server (RAM, disk or server slots).
+    pub node_capacity_error: Option<&'a str>,
 }
 
 impl Default for Input<'_> {
@@ -145,6 +148,7 @@ impl Default for Input<'_> {
             loader_busy: false,
             loader_error: None,
             remote: false,
+            node_capacity_error: None,
         }
     }
 }
@@ -504,7 +508,7 @@ pub fn check_loader(input: &Input) -> Finding {
 }
 
 pub fn evaluate(input: &Input) -> Vec<Finding> {
-    vec![
+    let mut findings = vec![
         check_java(input),
         check_memory(input),
         check_port(input),
@@ -513,7 +517,17 @@ pub fn evaluate(input: &Input) -> Vec<Finding> {
         check_eula(input),
         check_tunnel(input),
         check_loader(input),
-    ]
+    ];
+    if let Some(error) = input.node_capacity_error {
+        findings.push(Finding {
+            kind: CheckKind::Disk,
+            title: "Node capacity",
+            severity: Severity::Problem,
+            detail: error.to_string(),
+            fix: None,
+        });
+    }
+    findings
 }
 
 /// First blocking finding in check order.

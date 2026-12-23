@@ -82,15 +82,54 @@
         <div id="nodes-section" class="sidebar-section" hidden>
           <div class="sidebar-head">
             <h2 class="section-title">Nodes</h2>
+            <button id="node-add" class="btn small primary" type="button">Add node</button>
             <button id="refresh-nodes" class="btn small" type="button">Refresh</button>
           </div>
           <table class="dense node-table">
             <thead>
-              <tr><th>Node</th><th>Status</th><th>Last heartbeat</th><th>Servers</th><th>Agent</th><th>CPU</th><th>Memory</th><th>Disk free</th><th>Server limits</th><th>Actions</th></tr>
+              <tr><th>Node</th><th>Status</th><th>Port</th><th>Last contact</th><th>Servers</th><th>Running</th><th>Agent</th><th>CPU</th><th>Memory</th><th>Disk free</th><th>Free capacity</th><th>Server limits</th><th>Connection test</th><th>Actions</th></tr>
             </thead>
             <tbody id="node-rows"></tbody>
           </table>
           <p id="node-error" class="error" role="alert" hidden></p>
+          <form id="node-form" class="node-form" hidden>
+            <strong id="node-form-title">Add node</strong>
+            <input id="node-edit-id" type="hidden">
+            <label for="node-name">Name</label>
+            <input id="node-name" type="text" maxlength="80" required>
+            <div class="create-row">
+              <div>
+                <label for="node-address">Address</label>
+                <input id="node-address" type="text" maxlength="255" placeholder="192.168.1.20 or https://node.example" required>
+              </div>
+              <div>
+                <label for="node-port">Port</label>
+                <input id="node-port" type="number" min="1" max="65535" value="38412" required>
+              </div>
+            </div>
+            <label for="node-token">Access token</label>
+            <input id="node-token" type="text" maxlength="256" autocomplete="off" placeholder="Leave empty to generate a token once">
+            <p class="muted small">Empty token generates a fresh token once on add; on edit it keeps the current token.</p>
+            <div class="create-row">
+              <div>
+                <label for="node-total-ram">Total RAM (MB)</label>
+                <input id="node-total-ram" type="number" min="0" value="8192">
+              </div>
+              <div>
+                <label for="node-total-disk">Total disk space (MB)</label>
+                <input id="node-total-disk" type="number" min="0" value="102400">
+              </div>
+              <div>
+                <label for="node-max-servers">Maximum servers</label>
+                <input id="node-max-servers" type="number" min="0" value="4">
+              </div>
+            </div>
+            <div class="inline-form node-form-actions">
+              <button id="node-save" class="btn small primary" type="submit">Save node</button>
+              <button id="node-cancel" class="btn small" type="button" hidden>Cancel</button>
+            </div>
+            <p id="node-form-error" class="error" role="alert" hidden></p>
+          </form>
           <div id="node-token-box" class="notice node-token-box" hidden>
             <strong id="node-token-title"></strong>
             <p id="node-token-note" class="muted small"></p>

@@ -709,6 +709,71 @@ pub fn health_request() -> WireRequest {
 }
 
 /// Extracts the node reply from a successful wire response.
+/// Clear result categories for a manual node connection test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeProbeOutcome {
+    Reachable,
+    WrongToken,
+    Timeout,
+    VersionMismatch,
+    Unreachable,
+}
+
+impl NodeProbeOutcome {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Reachable => "reachable",
+            Self::WrongToken => "wrong_token",
+            Self::Timeout => "timeout",
+            Self::VersionMismatch => "version_mismatch",
+            Self::Unreachable => "unreachable",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Reachable => "Reachable",
+            Self::WrongToken => "Token is wrong",
+            Self::Timeout => "Timed out",
+            Self::VersionMismatch => "Version does not match",
+            Self::Unreachable => "Not reachable",
+        }
+    }
+}
+
+/// Maps transport and protocol errors to one of the four test messages.
+pub fn classify_probe_error(error: &str) -> NodeProbeOutcome {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("protocol version")
+        || lower.contains("version does not match")
+        || lower.contains("unsupported node protocol")
+        || lower.contains("version mismatch")
+    {
+        return NodeProbeOutcome::VersionMismatch;
+    }
+    if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("deadline")
+        || lower.contains("would block")
+        || lower.contains("connection reset")
+        || lower.contains("connection refused")
+        || lower.contains("network is unreachable")
+        || lower.contains("dns")
+    {
+        return NodeProbeOutcome::Timeout;
+    }
+    if lower.contains("token")
+        || lower.contains("unauthorized")
+        || lower.contains("401")
+        || lower.contains("forbidden")
+        || lower.contains("403")
+        || lower.contains("rejected the panel")
+    {
+        return NodeProbeOutcome::WrongToken;
+    }
+    NodeProbeOutcome::Unreachable
+}
+
 pub fn reply_from_wire(response: WireResponse) -> Result<NodeReply, String> {
     if !response.ok {
         return Err(response
@@ -1041,5 +1106,60 @@ mod tests {
         assert!(error.contains("plain HTTP"), "{error}");
         assert!(transport.enroll_targets.lock().unwrap().is_empty());
         assert!(registry.nodes.is_empty());
+    }
+
+    #[test]
+    fn connection_test_errors_map_to_clear_messages() {
+        let cases = [
+            (
+                "request timed out",
+                NodeProbeOutcome::Timeout,
+                "timeout",
+                "Timed out",
+            ),
+            (
+                "connection refused",
+                NodeProbeOutcome::Timeout,
+                "timeout",
+                "Timed out",
+            ),
+            (
+                "the node rejected the panel token",
+                NodeProbeOutcome::WrongToken,
+                "wrong_token",
+                "Token is wrong",
+            ),
+            (
+                "HTTP 401 Unauthorized",
+                NodeProbeOutcome::WrongToken,
+                "wrong_token",
+                "Token is wrong",
+            ),
+            (
+                "node protocol version 2 does not match panel protocol 1",
+                NodeProbeOutcome::VersionMismatch,
+                "version_mismatch",
+                "Version does not match",
+            ),
+            (
+                "version mismatch",
+                NodeProbeOutcome::VersionMismatch,
+                "version_mismatch",
+                "Version does not match",
+            ),
+            (
+                "unexpected reply",
+                NodeProbeOutcome::Unreachable,
+                "unreachable",
+                "Not reachable",
+            ),
+        ];
+        for (error, outcome, code, message) in cases {
+            assert_eq!(classify_probe_error(error), outcome, "{error}");
+            assert_eq!(outcome.code(), code);
+            assert_eq!(outcome.message(), message);
+        }
+        assert_eq!(NodeProbeOutcome::Reachable.code(), "reachable");
+        assert_eq!(NodeProbeOutcome::Reachable.message(), "Reachable");
     }
 }

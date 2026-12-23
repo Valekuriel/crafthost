@@ -17,6 +17,15 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] Node management: create/edit nodes with name, address, port, access
+  token, total RAM, total disk space and maximum servers; per-node connection
+  test (reachable, wrong token, timeout, version mismatch); status with
+  online/offline, utilization, free space, running servers and last contact;
+  capacity-filtered server creation with free space shown; confirmed removal
+  only when no servers remain, with audit entry; Operator blocked, Admin and
+  Owner allowed. Covered by `panel_service::tests::node_management_checks_capacity_connection_outcomes_and_rights`,
+  `panel_web::tests::nodes_create_edit_test_and_remove_with_rights_and_audit_over_http`,
+  and `node::enroll::tests::connection_test_errors_map_to_clear_messages`.
 - [x] Per-server resource limits (RAM, CPU cores, maximum disk space) with
   sensible defaults, validation and warnings for high values, `-Xmx` and
   `-XX:ActiveProcessorCount` in the Java start arguments and start log,

@@ -2280,7 +2280,7 @@ fn chunked_file_transfer_checks_paths_limits_and_audit() {
     for (method, path) in [
         ("POST", "/api/servers/s1/file/download"),
         ("GET", "/api/servers/s1/file/upload"),
-        ("POST", "/api/nodes"),
+        ("GET", "/api/nodes/update"),
         ("GET", "/api/servers/s1/backups/restore"),
         ("GET", "/api/servers/s1/backups/prune"),
     ] {
@@ -5954,6 +5954,191 @@ fn node_list_rotate_and_remove_work_over_http() {
 }
 
 #[test]
+fn nodes_create_edit_test_and_remove_with_rights_and_audit_over_http() {
+    let fx = fixture("web-node-crud");
+    let now = crate::schedule::unix_now();
+    let owner = login_at(&fx.web, "owner", now);
+    fx.store
+        .update(&mut |data| {
+            let hash = hash_password("secret-pass").unwrap();
+            data.users.push(UserAccount {
+                id: "u-admin".to_string(),
+                username: "admin".to_string(),
+                role: Role::Admin,
+                password_hash: hash.clone(),
+                created_at: 1,
+                disabled: false,
+                totp_secret: String::new(),
+                must_change_password: false,
+                recovery_code_hashes: Vec::new(),
+            });
+            data.users.push(UserAccount {
+                id: "u-operator".to_string(),
+                username: "operator".to_string(),
+                role: Role::User,
+                password_hash: hash,
+                created_at: 1,
+                disabled: false,
+                totp_secret: String::new(),
+                must_change_password: false,
+                recovery_code_hashes: Vec::new(),
+            });
+            data.config.shares.push(ServerShare {
+                server_id: "s1".to_string(),
+                user_id: "u-operator".to_string(),
+                access: ShareLevel::Control,
+            });
+            Ok(())
+        })
+        .unwrap();
+    let admin = login_at(&fx.web, "admin", now + 1);
+    let operator = login_at(&fx.web, "operator", now + 2);
+    let payload = json!({
+        "name": "Build box",
+        "address": "https://build.test",
+        "port": 38412,
+        "token": "",
+        "total_ram_mb": 4096,
+        "total_disk_mb": 20000,
+        "max_servers": 1
+    });
+    let denied = fx
+        .web
+        .handle_at(&post("/api/nodes", &operator, payload.clone()), now + 3);
+    assert_eq!(denied.status, 403, "{}", denied.body_text());
+    let created = fx
+        .web
+        .handle_at(&post("/api/nodes", &admin, payload.clone()), now + 4);
+    assert_eq!(created.status, 201, "{}", created.body_text());
+    let created = created.json_value().unwrap();
+    let node_id = created["node_id"].as_str().unwrap().to_string();
+    let token = created["token"].as_str().unwrap().to_string();
+    assert!(!token.is_empty());
+    assert_eq!(created["name"], "Build box");
+    assert_eq!(created["port"], 38412);
+    assert_eq!(created["total_ram_mb"], 4096);
+    assert_eq!(created["total_disk_mb"], 20000);
+    assert_eq!(created["max_servers"], 1);
+    let listed = fx
+        .web
+        .handle_at(&get("/api/nodes", &owner), now + 5)
+        .json_value()
+        .unwrap();
+    let node = listed["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["id"] == node_id.as_str())
+        .unwrap();
+    assert_eq!(node["port"], 38412);
+    assert_eq!(node["total_ram_mb"], 4096);
+    assert_eq!(node["free_ram_mb"], 4096);
+    assert_eq!(node["free_disk_mb"], 20000);
+    assert_eq!(node["assigned_servers"], 0);
+    assert_eq!(node["running_servers"], 0);
+    assert_eq!(node["can_remove"], true);
+    assert_eq!(node["remove_blocked_reason"], Value::Null);
+
+    let update_payload = json!({
+        "node_id": node_id,
+        "name": "Build box 2",
+        "address": "https://build2.test",
+        "port": 38413,
+        "token": "",
+        "total_ram_mb": 8192,
+        "total_disk_mb": 40000,
+        "max_servers": 3
+    });
+    let denied_update = fx.web.handle_at(
+        &post("/api/nodes/update", &operator, update_payload.clone()),
+        now + 6,
+    );
+    assert_eq!(denied_update.status, 403);
+    let updated = fx
+        .web
+        .handle_at(&post("/api/nodes/update", &owner, update_payload), now + 7);
+    assert_eq!(updated.status, 200, "{}", updated.body_text());
+    let updated = updated.json_value().unwrap();
+    assert_eq!(updated["name"], "Build box 2");
+    assert_eq!(updated["port"], 38413);
+    assert_eq!(updated["total_ram_mb"], 8192);
+    assert_eq!(updated["max_servers"], 3);
+    assert!(updated["token"].is_null());
+    let stored = fx
+        .store
+        .snapshot()
+        .nodes
+        .into_iter()
+        .find(|record| record.id == node_id)
+        .unwrap();
+    assert!(
+        stored.verify_token(&token),
+        "empty edit keeps the old token"
+    );
+
+    let denied_test = fx.web.handle_at(
+        &post("/api/nodes/test", &operator, json!({ "node_id": node_id })),
+        now + 8,
+    );
+    assert_eq!(denied_test.status, 403);
+    let tested = fx.web.handle_at(
+        &post("/api/nodes/test", &admin, json!({ "node_id": "local" })),
+        now + 9,
+    );
+    assert_eq!(tested.status, 200, "{}", tested.body_text());
+    let tested = tested.json_value().unwrap();
+    assert_eq!(tested["ok"], true);
+    assert_eq!(tested["result"], "reachable");
+    assert_eq!(tested["message"], "Reachable");
+
+    let mut assigned = ServerConfig::new("Remote", fx.root.path().join("remote"));
+    assigned.id = "s-remote".to_string();
+    assigned.owner = "u-owner".to_string();
+    assigned.node_id = node_id.clone();
+    fx.store
+        .update(&mut |data| {
+            data.config.servers.push(assigned.clone());
+            Ok(())
+        })
+        .unwrap();
+    let blocked = fx.web.handle_at(
+        &post("/api/nodes/remove", &owner, json!({ "node_id": node_id })),
+        now + 10,
+    );
+    assert_eq!(blocked.status, 400, "{}", blocked.body_text());
+    assert!(
+        blocked.body_text().contains("still has 1 server"),
+        "{}",
+        blocked.body_text()
+    );
+    let denied_remove = fx.web.handle_at(
+        &post(
+            "/api/nodes/remove",
+            &operator,
+            json!({ "node_id": node_id }),
+        ),
+        now + 11,
+    );
+    assert_eq!(denied_remove.status, 403);
+    fx.store
+        .update(&mut |data| {
+            data.config.servers.retain(|server| server.id != "s-remote");
+            Ok(())
+        })
+        .unwrap();
+    let removed = fx.web.handle_at(
+        &post("/api/nodes/remove", &owner, json!({ "node_id": node_id })),
+        now + 12,
+    );
+    assert_eq!(removed.status, 200, "{}", removed.body_text());
+    let actions = audit_actions(&fx.web);
+    assert!(actions.contains(&audit::action::NODE_ADD.to_string()));
+    assert!(actions.contains(&audit::action::NODE_EDIT.to_string()));
+    assert!(actions.contains(&audit::action::NODE_TEST.to_string()));
+    assert!(actions.contains(&audit::action::NODE_REMOVE.to_string()));
+}
+
+#[test]
 fn static_bundle_has_content_warnings_and_dependency_controls() {
     let fx = fixture("modrinth-assets");
     let html = fx.web.handle(&HttpRequest::new("GET", "/")).body_text();
@@ -6134,6 +6319,15 @@ fn static_bundle_contains_mod_settings_and_node_action_controls() {
         "<th>Name</th><th>Version</th><th>Source</th><th>Update</th>",
         "id=\"node-token-box\"",
         "id=\"node-token-copy\"",
+        "id=\"node-form\"",
+        "id=\"node-name\"",
+        "id=\"node-address\"",
+        "id=\"node-port\"",
+        "id=\"node-token\"",
+        "id=\"node-total-ram\"",
+        "id=\"node-total-disk\"",
+        "id=\"node-max-servers\"",
+        "<th>Free capacity</th>",
         "id=\"server-name-form\"",
         "id=\"server-name-error\"",
         "id=\"settings-note\"",
@@ -6147,6 +6341,10 @@ fn static_bundle_contains_mod_settings_and_node_action_controls() {
         "/mods/updates",
         "/api/nodes/remove",
         "/api/nodes/rotate",
+        "/api/nodes/update",
+        "/api/nodes/test",
+        "No node has enough free capacity for this server.",
+        "node-edit-id",
         "server-name-form",
         "modContentBlock",
         "Update check unavailable",
@@ -7091,6 +7289,13 @@ fn web_console_shows_crash_card_and_clears_when_running() {
 fn web_create_supports_all_six_software_targets() {
     let fx = fixture("create-six");
     let owner = login_at(&fx.web, "owner", 1);
+    fx.store
+        .update(&mut |data| {
+            data.config.servers[0].memory_max_mb = 1024;
+            data.config.servers[0].memory_min_mb = 512;
+            Ok(())
+        })
+        .unwrap();
     let targets = ["Vanilla", "Paper", "Fabric", "Quilt", "Forge", "NeoForge"];
     for (index, software) in targets.iter().enumerate() {
         let folder = fx
@@ -7106,7 +7311,7 @@ fn web_create_supports_all_six_software_targets() {
                     "software": software,
                     "version": "1.21.4",
                     "port": 25610 + index as u16,
-                    "memory_mb": 2048,
+                    "memory_mb": 1024,
                     "folder": folder.to_string_lossy()
                 }),
             ),

@@ -2901,6 +2901,7 @@ fn cli_preflight_findings(
         loader_busy: false,
         loader_error,
         remote: false,
+        node_capacity_error: None,
     };
     preflight::evaluate(&input)
 }

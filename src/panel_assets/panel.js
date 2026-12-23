@@ -46,6 +46,7 @@
     modUpdates: {},
     modUpdatesFailed: false,
     nodeToken: '',
+    nodeTests: {},
     worlds: null,
     schedules: null,
     tasks: null,
@@ -447,10 +448,14 @@
     $('node-token-note').textContent = '';
   }
 
-  function showNodeToken(rotated) {
+  function showNodeToken(rotated, created = false) {
     state.nodeToken = rotated.token || '';
-    $('node-token-title').textContent = `New token for ${rotated.name}`;
-    $('node-token-note').textContent = `Copy this token now. It is shown once. The old token stops working and the node must reconnect with the new token. Heartbeat every ${rotated.heartbeat_seconds} seconds; timeout after ${rotated.timeout_seconds} seconds.`;
+    $('node-token-title').textContent = created
+      ? `New token for ${rotated.name}`
+      : `New token for ${rotated.name}`;
+    $('node-token-note').textContent = created
+      ? `Copy this token now. It is shown once. Configure it on the node to register. Heartbeat every ${rotated.heartbeat_seconds} seconds; timeout after ${rotated.timeout_seconds} seconds.`
+      : `Copy this token now. It is shown once. The old token stops working and the node must reconnect with the new token. Heartbeat every ${rotated.heartbeat_seconds} seconds; timeout after ${rotated.timeout_seconds} seconds.`;
     $('node-token-value').textContent = state.nodeToken;
     $('node-token-box').hidden = false;
   }
@@ -464,7 +469,7 @@
         method: 'POST',
         body: { node_id: node.id },
       });
-      showNodeToken(rotated);
+      showNodeToken(rotated, false);
       showNotice(`Token rotated for ${node.name}. Copy it now.`);
       await loadNodes();
     } catch (error) {
@@ -474,9 +479,12 @@
   }
 
   async function removeNode(node, button) {
-    const assigned = Number(node.server_count || 0);
-    const extra = assigned > 0 ? ` ${assigned} server${assigned === 1 ? '' : 's'} stay in the list and cannot be controlled until this node returns.` : '';
-    if (!window.confirm(`Remove node ${node.name} from this panel?${extra}`)) return;
+    const assigned = Number(node.assigned_servers || 0);
+    if (assigned > 0) {
+      setNodeError(node.remove_blocked_reason || `Node ${node.name} still has ${assigned} server(s). Remove or move them first.`);
+      return;
+    }
+    if (!window.confirm(`Remove node ${node.name} from this panel? This forgets the node record.`)) return;
     button.disabled = true;
     setNodeError('');
     try {
@@ -485,7 +493,57 @@
         body: { node_id: node.id },
       });
       if (state.nodeToken) hideNodeToken();
+      if ($('node-edit-id').value === node.id) resetNodeForm();
       showNotice(`Node ${node.name} removed.`);
+      await loadNodes();
+    } catch (error) {
+      if (error.status !== 401) setNodeError(error.message);
+      button.disabled = false;
+    }
+  }
+
+  function resetNodeForm() {
+    $('node-form').hidden = true;
+    $('node-form-error').hidden = true;
+    $('node-form-error').textContent = '';
+    $('node-edit-id').value = '';
+    $('node-name').value = '';
+    $('node-address').value = '';
+    $('node-port').value = '38412';
+    $('node-token').value = '';
+    $('node-total-ram').value = '8192';
+    $('node-total-disk').value = '102400';
+    $('node-max-servers').value = '4';
+    $('node-form-title').textContent = 'Add node';
+    $('node-cancel').hidden = true;
+  }
+
+  function openNodeForm(node) {
+    $('node-form').hidden = false;
+    $('node-form-error').hidden = true;
+    $('node-form-error').textContent = '';
+    $('node-edit-id').value = node ? node.id : '';
+    $('node-name').value = node ? node.name : '';
+    $('node-address').value = node ? node.address : '';
+    $('node-port').value = node && Number(node.port) > 0 ? String(node.port) : '38412';
+    $('node-token').value = '';
+    $('node-total-ram').value = node ? String(node.total_ram_mb || 0) : '8192';
+    $('node-total-disk').value = node ? String(node.total_disk_mb || 0) : '102400';
+    $('node-max-servers').value = node ? String(node.max_servers || 0) : '4';
+    $('node-form-title').textContent = node ? `Edit node ${node.name}` : 'Add node';
+    $('node-cancel').hidden = !node;
+    $('node-name').focus();
+  }
+
+  async function testNode(node, button) {
+    button.disabled = true;
+    setNodeError('');
+    try {
+      const result = await api('/api/nodes/test', {
+        method: 'POST',
+        body: { node_id: node.id },
+      });
+      state.nodeTests[node.id] = { ok: !!result.ok, message: result.message || '' };
       await loadNodes();
     } catch (error) {
       if (error.status !== 401) setNodeError(error.message);
@@ -503,6 +561,8 @@
       row.lastElementChild.dataset.label = 'Node';
       row.append(el('td', '', node.status));
       row.lastElementChild.dataset.label = 'Status';
+      row.append(el('td', '', node.local ? '—' : String(node.port || '—')));
+      row.lastElementChild.dataset.label = 'Port';
       const lastSeen = node.last_seen
         ? new Date(node.last_seen * 1000).toLocaleString()
         : 'Never';
@@ -511,7 +571,7 @@
         ? 'n/a'
         : `${Math.round(stats.cpu_percent)}%`;
       row.append(el('td', '', lastSeen));
-      row.lastElementChild.dataset.label = 'Last response';
+      row.lastElementChild.dataset.label = 'Last contact';
       const servers = String(node.server_count || 0);
       row.append(el('td', '', servers));
       row.lastElementChild.dataset.label = 'Servers';
@@ -521,6 +581,8 @@
           ? `Last reported servers before offline: ${(node.servers || []).join(', ') || 'none'}`
           : 'No heartbeat received yet';
       }
+      row.append(el('td', '', String(node.running_servers || 0)));
+      row.lastElementChild.dataset.label = 'Running';
       row.append(el('td', '', node.agent_version || 'unknown'));
       row.lastElementChild.dataset.label = 'Agent';
       const memory = stats.memory_used_bytes === null || stats.memory_used_bytes === undefined
@@ -532,6 +594,23 @@
       row.lastElementChild.dataset.label = 'Memory';
       row.append(el('td', '', formatOptionalBytes(stats.disk_free_bytes)));
       row.lastElementChild.dataset.label = 'Disk free';
+      const freeParts = [];
+      if (node.free_ram_mb !== null && node.free_ram_mb !== undefined) {
+        freeParts.push(`RAM ${formatBytes(Number(node.free_ram_mb) * 1024 * 1024)} free`);
+      } else if (stats.memory_total_bytes !== null && stats.memory_total_bytes !== undefined) {
+        const total = Number(stats.memory_total_bytes);
+        const used = Number(stats.memory_used_bytes || 0);
+        freeParts.push(`RAM ${formatBytes(Math.max(total - used, 0))} free`);
+      }
+      if (node.free_disk_mb !== null && node.free_disk_mb !== undefined) {
+        freeParts.push(`Disk ${formatBytes(Number(node.free_disk_mb) * 1024 * 1024)} free`);
+      }
+      if (node.max_servers) {
+        freeParts.push(`${node.assigned_servers || 0}/${node.max_servers} servers`);
+      }
+      const freeCell = el('td', '', freeParts.join(' · ') || 'n/a');
+      freeCell.dataset.label = 'Free capacity';
+      row.append(freeCell);
       const usage = node.server_usage || {};
       const limitParts = [];
       const percent = (value) => (value === null || value === undefined ? '' : ` (${Math.round(value)}%)`);
@@ -560,8 +639,22 @@
         limitsCell.title = 'Server RAM or disk usage is at or above 85% of the configured limit.';
       }
       row.append(limitsCell);
+      const test = state.nodeTests[node.id];
+      const testCell = el('td', `node-test-result ${test ? (test.ok ? 'ok' : 'failed') : ''}`, test ? test.message : '—');
+      testCell.dataset.label = 'Connection test';
+      row.append(testCell);
       const actions = el('td', 'node-actions');
       actions.dataset.label = 'Actions';
+      const testButton = el('button', 'btn small', 'Test');
+      testButton.type = 'button';
+      testButton.disabled = !!node.local;
+      if (node.local) testButton.title = 'The local node is always reachable.';
+      else testButton.addEventListener('click', () => testNode(node, testButton));
+      const edit = el('button', 'btn small', 'Edit');
+      edit.type = 'button';
+      edit.disabled = !!node.local;
+      if (node.local) edit.title = 'The local node cannot be edited.';
+      else edit.addEventListener('click', () => openNodeForm(node));
       const rotate = el('button', 'btn small', 'Rotate token');
       rotate.type = 'button';
       rotate.disabled = !!node.local;
@@ -569,10 +662,12 @@
       else rotate.addEventListener('click', () => rotateNodeToken(node, rotate));
       const remove = el('button', 'btn small danger', 'Remove');
       remove.type = 'button';
-      remove.disabled = !!node.local;
+      const assigned = Number(node.assigned_servers || 0);
+      remove.disabled = !!node.local || assigned > 0;
       if (node.local) remove.title = 'The local node cannot be removed.';
+      else if (assigned > 0) remove.title = node.remove_blocked_reason || 'Remove or move the servers on this node first.';
       else remove.addEventListener('click', () => removeNode(node, remove));
-      actions.append(rotate, remove);
+      actions.append(testButton, edit, rotate, remove);
       row.append(actions);
       rows.append(row);
     }
@@ -588,16 +683,25 @@
     }
     const select = $('create-node');
     const previous = select.value;
+    const requestedRam = Number($('create-memory')?.value) || 0;
     select.replaceChildren();
     for (const node of state.nodes) {
-      if (node.status === 'disabled') continue;
-      const option = el('option', '', node.local ? `${node.name} (local)` : node.name);
+      if (node.status === 'disabled' || node.status === 'offline') continue;
+      if (node.free_ram_mb !== null && node.free_ram_mb !== undefined && requestedRam > Number(node.free_ram_mb)) continue;
+      if (node.free_disk_mb !== null && node.free_disk_mb !== undefined && Number(node.free_disk_mb) < 2048) continue;
+      if (node.max_servers > 0 && Number(node.assigned_servers || 0) >= Number(node.max_servers)) continue;
+      const free = [];
+      if (node.free_ram_mb !== null && node.free_ram_mb !== undefined) free.push(`${formatBytes(Number(node.free_ram_mb) * 1024 * 1024)} RAM free`);
+      if (node.free_disk_mb !== null && node.free_disk_mb !== undefined) free.push(`${formatBytes(Number(node.free_disk_mb) * 1024 * 1024)} disk free`);
+      const base = node.local ? `${node.name} (local)` : node.name;
+      const option = el('option', '', free.length ? `${base} — ${free.join(', ')}` : base);
       option.value = node.id;
-      option.disabled = node.status === 'offline';
       select.append(option);
     }
     if (previous && Array.from(select.options).some((option) => option.value === previous)) {
       select.value = previous;
+    } else if (select.options.length > 0) {
+      select.selectedIndex = 0;
     }
     updateCreateNodeHint();
     scheduleCreatePreflight();
@@ -613,21 +717,31 @@
     const node = state.nodes.find((item) => item.id === select.value);
     const online = !!node && node.status !== 'offline' && node.status !== 'disabled';
     if (!online) {
-      hint.textContent = 'No node is online. Wait until a node reconnects or open the Nodes tab, then try again.';
+      const anyOnline = state.nodes.some((item) => !item.local && item.status !== 'offline' && item.status !== 'disabled');
+      hint.textContent = anyOnline
+        ? 'No node has enough free capacity for this server. Lower the memory or free capacity on a node.'
+        : 'No node is online. Wait until a node reconnects or open the Nodes tab, then try again.';
       button.disabled = true;
-      button.title = 'No node is online.';
+      button.title = anyOnline ? 'No node has enough free capacity.' : 'No node is online.';
       return false;
     }
     const label = node.local ? `${node.name} (local)` : node.name;
     const stats = node.stats || {};
     const parts = [];
-    if (stats.memory_total_bytes !== null && stats.memory_total_bytes !== undefined) {
+    if (node.free_ram_mb !== null && node.free_ram_mb !== undefined) {
+      parts.push(`Free memory: ${formatBytes(Number(node.free_ram_mb) * 1024 * 1024)}`);
+    } else if (stats.memory_total_bytes !== null && stats.memory_total_bytes !== undefined) {
       const total = Number(stats.memory_total_bytes);
       const used = Number(stats.memory_used_bytes || 0);
       parts.push(`Free memory: ${formatBytes(Math.max(total - used, 0))} of ${formatBytes(total)}`);
     }
-    if (stats.disk_free_bytes !== null && stats.disk_free_bytes !== undefined) {
+    if (node.free_disk_mb !== null && node.free_disk_mb !== undefined) {
+      parts.push(`Free disk: ${formatBytes(Number(node.free_disk_mb) * 1024 * 1024)}`);
+    } else if (stats.disk_free_bytes !== null && stats.disk_free_bytes !== undefined) {
       parts.push(`Disk free: ${formatBytes(stats.disk_free_bytes)}`);
+    }
+    if (node.max_servers) {
+      parts.push(`Servers: ${node.assigned_servers || 0} of ${node.max_servers}`);
     }
     hint.textContent = parts.length
       ? `${label} is online. ${parts.join(' · ')}.`
@@ -764,6 +878,39 @@
   }
 
   $('refresh-nodes').addEventListener('click', loadNodes);
+  $('node-add').addEventListener('click', () => openNodeForm(null));
+  $('node-cancel').addEventListener('click', resetNodeForm);
+  $('node-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const errorBox = $('node-form-error');
+    errorBox.hidden = true;
+    errorBox.textContent = '';
+    const button = $('node-save');
+    button.disabled = true;
+    const editingId = $('node-edit-id').value.trim();
+    const payload = {
+      name: $('node-name').value.trim(),
+      address: $('node-address').value.trim(),
+      port: Number($('node-port').value) || 0,
+      token: $('node-token').value.trim(),
+      total_ram_mb: Number($('node-total-ram').value) || 0,
+      total_disk_mb: Number($('node-total-disk').value) || 0,
+      max_servers: Number($('node-max-servers').value) || 0,
+    };
+    try {
+      const saved = editingId
+        ? await api('/api/nodes/update', { method: 'POST', body: { ...payload, node_id: editingId } })
+        : await api('/api/nodes', { method: 'POST', body: payload });
+      if (saved.token) showNodeToken(saved, true);
+      showNotice(editingId ? `Node ${saved.name} updated.` : `Node ${saved.name} added.`);
+      resetNodeForm();
+      await loadNodes();
+    } catch (error) {
+      errorBox.textContent = error.message;
+      errorBox.hidden = false;
+      button.disabled = false;
+    }
+  });
   $('node-token-close').addEventListener('click', hideNodeToken);
   $('node-token-copy').addEventListener('click', async () => {
     if (!state.nodeToken) return;
@@ -786,6 +933,9 @@
     control.addEventListener('input', scheduleCreatePreflight);
     control.addEventListener('change', scheduleCreatePreflight);
   }
+  $('create-memory').addEventListener('input', () => {
+    if (state.nodesLoaded) renderNodes();
+  });
 
   $('create-form').addEventListener('submit', async (event) => {
     event.preventDefault();

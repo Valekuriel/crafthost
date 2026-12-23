@@ -33,7 +33,15 @@ pub struct NodesUi {
     /// the node record and shows the raw token once.
     pub token_name: String,
     pub token_address: String,
+    pub token_port: String,
+    pub token_secret: String,
+    pub token_total_ram: String,
+    pub token_total_disk: String,
+    pub token_max_servers: String,
+    pub editing_id: Option<String>,
     pub issued_node_token: Option<IssuedNodeToken>,
+    pub test_result: Option<String>,
+    pub pending_remove: Option<String>,
     /// Last capacity sample per node id. The local node uses `LOCAL_NODE_ID`.
     pub stats: HashMap<String, NodeStats>,
     pub stats_at: Option<Instant>,
@@ -49,7 +57,7 @@ pub struct IssuedNodeToken {
 
 enum NodesAction {
     CreateToken,
-    AddToken,
+    SaveNode,
     RotateToken(String),
     RefreshStats,
     AddPairing,
@@ -193,6 +201,8 @@ pub struct NodesDialogData {
     pub records: Vec<NodeRecord>,
     pub issued: Option<IssuedJoinToken>,
     pub stats: HashMap<String, NodeStats>,
+    /// Configured servers assigned to each remote node id.
+    pub assigned: HashMap<String, u32>,
 }
 
 fn labelled_field(
@@ -231,6 +241,20 @@ impl App {
         self.nodes_ui.open = true;
         self.nodes_ui.error = None;
         self.nodes_ui.notice = None;
+        self.nodes_ui.test_result = None;
+        self.nodes_ui.pending_remove = None;
+        if self.nodes_ui.token_port.trim().is_empty() {
+            self.nodes_ui.token_port = "38412".to_string();
+        }
+        if self.nodes_ui.token_total_ram.trim().is_empty() {
+            self.nodes_ui.token_total_ram = "8192".to_string();
+        }
+        if self.nodes_ui.token_total_disk.trim().is_empty() {
+            self.nodes_ui.token_total_disk = "102400".to_string();
+        }
+        if self.nodes_ui.token_max_servers.trim().is_empty() {
+            self.nodes_ui.token_max_servers = "4".to_string();
+        }
         self.refresh_node_stats();
     }
 
@@ -422,6 +446,145 @@ impl App {
         Ok((record, token))
     }
 
+    /// Creates a remote node record with separate address, port, optional
+    /// access token and capacity settings. A generated token is returned once.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_node(
+        &mut self,
+        name: &str,
+        address: &str,
+        port: u16,
+        token: &str,
+        total_ram_mb: u64,
+        total_disk_mb: u64,
+        max_servers: u32,
+    ) -> Result<(NodeRecord, Option<String>), String> {
+        self.require_node_manager()?;
+        let name = name.trim();
+        let address = address.trim();
+        let endpoint = node::endpoint_for(address, port);
+        if !valid_node_address(&endpoint) {
+            return Err(
+                "Enter the node address and a port between 1 and 65535, for example 192.168.1.20 with port 38412."
+                    .to_string(),
+            );
+        }
+        let name = if name.is_empty() {
+            node_name_from_address(&endpoint)
+        } else {
+            name.to_string()
+        };
+        if name.chars().count() > 80 {
+            return Err("The node name can have at most 80 characters.".to_string());
+        }
+        let token = token.trim();
+        if token.len() > 256 || token.chars().any(char::is_control) {
+            return Err("The access token is too long or contains invalid characters.".to_string());
+        }
+        let previous = self.nodes.clone();
+        let id = loop {
+            let candidate = format!("node-{}", &node::token::generate()[..12]);
+            if self.nodes.find(&candidate).is_none() && !self.is_local_node(&candidate) {
+                break candidate;
+            }
+        };
+        let (mut record, generated) = NodeRecord::new_token_node(&id, &name, address);
+        record.port = port;
+        record.total_ram_mb = total_ram_mb;
+        record.total_disk_mb = total_disk_mb;
+        record.max_servers = max_servers;
+        let returned_token = if token.is_empty() {
+            Some(generated)
+        } else {
+            record.token_hash = node::token::hash_token(token);
+            None
+        };
+        self.nodes.add(record.clone())?;
+        if let Err(error) = self.save_node_state() {
+            self.nodes = previous;
+            return Err(error);
+        }
+        self.nodes_ui.issued_node_token = returned_token.as_ref().map(|raw| IssuedNodeToken {
+            node_id: record.id.clone(),
+            name: record.name.clone(),
+            token: raw.clone(),
+        });
+        self.nodes_ui.notice = Some(format!(
+            "Node {} saved at {}:{port}.",
+            record.name, record.address
+        ));
+        self.log_audit(
+            audit::action::NODE_ADD,
+            record.name.clone(),
+            format!("{} at {}:{port}", record.id, record.address),
+        );
+        Ok((record, returned_token))
+    }
+
+    /// Edits one remote node's endpoint, capacity and optional access token.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_node(
+        &mut self,
+        id: &str,
+        name: &str,
+        address: &str,
+        port: u16,
+        token: &str,
+        total_ram_mb: u64,
+        total_disk_mb: u64,
+        max_servers: u32,
+    ) -> Result<NodeRecord, String> {
+        self.require_node_manager()?;
+        if self.is_local_node(id) {
+            return Err("The local node cannot be edited.".to_string());
+        }
+        let name = name.trim();
+        let address = address.trim();
+        if name.is_empty() || name.chars().count() > 80 {
+            return Err("Enter a node name with at most 80 characters.".to_string());
+        }
+        let endpoint = node::endpoint_for(address, port);
+        if !valid_node_address(&endpoint) {
+            return Err("Enter the node address and a port between 1 and 65535.".to_string());
+        }
+        let token = token.trim();
+        if token.len() > 256 || token.chars().any(char::is_control) {
+            return Err("The access token is too long or contains invalid characters.".to_string());
+        }
+        let previous = self.nodes.clone();
+        let record = {
+            let record = self
+                .nodes
+                .find_mut(id)
+                .ok_or_else(|| "That node is no longer in the list.".to_string())?;
+            record.name = name.to_string();
+            record.address = address.to_string();
+            record.port = port;
+            record.total_ram_mb = total_ram_mb;
+            record.total_disk_mb = total_disk_mb;
+            record.max_servers = max_servers;
+            if !token.is_empty() {
+                record.token_hash = node::token::hash_token(token);
+                record.token_expires_at = 0;
+                if !record.is_disabled() {
+                    record.status = NodeStatus::Offline;
+                }
+            }
+            record.clone()
+        };
+        if let Err(error) = self.save_node_state() {
+            self.nodes = previous;
+            return Err(error);
+        }
+        self.nodes_ui.notice = Some(format!("Node {} updated.", record.name));
+        self.log_audit(
+            audit::action::NODE_EDIT,
+            record.name.clone(),
+            format!("{} at {}:{port}", record.id, record.address),
+        );
+        Ok(record)
+    }
+
     /// Replaces the token of one remote node. The old token stops working at
     /// once and the node must register again with the new one. The raw token
     /// is shown once in the dialog; storage keeps only the new hash.
@@ -553,15 +716,30 @@ impl App {
         }
         match self.probe_node_internal(id) {
             Ok(()) => {
-                self.nodes_ui.notice = Some(format!("Node {} is online.", record.name));
+                self.nodes_ui.test_result = Some("Reachable".to_string());
+                self.nodes_ui.notice = Some(format!("Node {} is online (Reachable).", record.name));
                 self.log_audit(
                     audit::action::NODE_TEST,
                     record.name.clone(),
-                    "Connection test passed",
+                    "Connection test passed: Reachable",
                 );
                 Ok(())
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                let outcome = node::classify_probe_error(&error);
+                let message = if outcome == node::NodeProbeOutcome::Unreachable {
+                    format!("Not reachable: {error}")
+                } else {
+                    outcome.message().to_string()
+                };
+                self.nodes_ui.test_result = Some(message.clone());
+                self.log_audit(
+                    audit::action::NODE_TEST,
+                    record.name.clone(),
+                    format!("Connection test failed: {message}"),
+                );
+                Err(message)
+            }
         }
     }
 
@@ -593,6 +771,27 @@ impl App {
         if self.is_local_node(id) {
             return Err("The local node cannot be removed.".to_string());
         }
+        let name = self
+            .nodes
+            .find(id)
+            .map(|record| record.name.clone())
+            .ok_or_else(|| "That node is no longer in the list.".to_string())?;
+        let assigned: Vec<&str> = self
+            .cfg
+            .servers
+            .iter()
+            .filter(|server| {
+                !server.is_local_node(&self.node_identity.id) && server.node_id.trim() == id
+            })
+            .map(|server| server.name.as_str())
+            .collect();
+        if !assigned.is_empty() {
+            return Err(format!(
+                "Node {name} still has {} server(s) ({}). Remove or move them before removing the node.",
+                assigned.len(),
+                assigned.join(", ")
+            ));
+        }
         let previous = self.nodes.clone();
         let removed = self.nodes.remove(id)?;
         if let Err(error) = self.save_node_state() {
@@ -616,11 +815,72 @@ impl App {
                     self.nodes_ui.error = Some(error);
                 }
             }
-            NodesAction::AddToken => {
+            NodesAction::SaveNode => {
+                let editing = self.nodes_ui.editing_id.clone();
                 let name = self.nodes_ui.token_name.clone();
                 let address = self.nodes_ui.token_address.clone();
-                if let Err(error) = self.add_token_node(&name, &address) {
-                    self.nodes_ui.error = Some(error);
+                let port = self.nodes_ui.token_port.trim().parse::<u16>().unwrap_or(0);
+                let token = self.nodes_ui.token_secret.clone();
+                let total_ram = self
+                    .nodes_ui
+                    .token_total_ram
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(0);
+                let total_disk = self
+                    .nodes_ui
+                    .token_total_disk
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(0);
+                let max_servers = self
+                    .nodes_ui
+                    .token_max_servers
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap_or(0);
+                let result = match &editing {
+                    Some(id) => self
+                        .update_node(
+                            id,
+                            &name,
+                            &address,
+                            port,
+                            &token,
+                            total_ram,
+                            total_disk,
+                            max_servers,
+                        )
+                        .map(|record| (record, None)),
+                    None => self.create_node(
+                        &name,
+                        &address,
+                        port,
+                        &token,
+                        total_ram,
+                        total_disk,
+                        max_servers,
+                    ),
+                };
+                match result {
+                    Ok((record, raw_token)) => {
+                        self.nodes_ui.editing_id = None;
+                        self.nodes_ui.token_name.clear();
+                        self.nodes_ui.token_address.clear();
+                        self.nodes_ui.token_port.clear();
+                        self.nodes_ui.token_secret.clear();
+                        self.nodes_ui.token_total_ram.clear();
+                        self.nodes_ui.token_total_disk.clear();
+                        self.nodes_ui.token_max_servers.clear();
+                        if let Some(raw) = raw_token {
+                            self.nodes_ui.issued_node_token = Some(IssuedNodeToken {
+                                node_id: record.id.clone(),
+                                name: record.name.clone(),
+                                token: raw,
+                            });
+                        }
+                    }
+                    Err(error) => self.nodes_ui.error = Some(error),
                 }
             }
             NodesAction::RotateToken(id) => {
@@ -660,6 +920,7 @@ impl App {
                 }
             }
             NodesAction::Remove(id) => {
+                self.nodes_ui.pending_remove = None;
                 if let Err(error) = self.remove_node(&id) {
                     self.nodes_ui.error = Some(error);
                 }
@@ -745,6 +1006,16 @@ impl App {
             records: self.nodes.nodes.clone(),
             issued: self.nodes_ui.issued_join_token.clone(),
             stats: self.nodes_ui.stats.clone(),
+            assigned: {
+                let mut assigned = HashMap::new();
+                for server in &self.cfg.servers {
+                    let node_id = server.node_id.trim();
+                    if !node_id.is_empty() && !server.is_local_node(&self.node_identity.id) {
+                        *assigned.entry(node_id.to_string()).or_insert(0) += 1;
+                    }
+                }
+                assigned
+            },
         }
     }
 
@@ -763,6 +1034,7 @@ impl App {
             records,
             issued,
             stats,
+            assigned,
         } = data;
 
         let mut open = self.nodes_ui.open;
@@ -776,6 +1048,14 @@ impl App {
         let mut join_token = self.nodes_ui.join_token.clone();
         let mut token_name = self.nodes_ui.token_name.clone();
         let mut token_address = self.nodes_ui.token_address.clone();
+        let mut token_port = self.nodes_ui.token_port.clone();
+        let mut token_secret = self.nodes_ui.token_secret.clone();
+        let mut token_total_ram = self.nodes_ui.token_total_ram.clone();
+        let mut token_total_disk = self.nodes_ui.token_total_disk.clone();
+        let mut token_max_servers = self.nodes_ui.token_max_servers.clone();
+        let mut editing_id = self.nodes_ui.editing_id.clone();
+        let test_result = self.nodes_ui.test_result.clone();
+        let mut pending_remove = self.nodes_ui.pending_remove.clone();
         let issued_node_token = self.nodes_ui.issued_node_token.clone();
         let mut copied_token = false;
         let mut action: Option<NodesAction> = None;
@@ -843,6 +1123,35 @@ impl App {
                             .size(11.0)
                             .color(theme::accent()),
                     );
+                }
+                if let Some(result) = &test_result {
+                    ui.label(
+                        RichText::new(format!("Connection test: {result}"))
+                            .size(11.0)
+                            .color(theme::accent()),
+                    );
+                }
+                if let Some(id) = pending_remove.clone() {
+                    let name = records
+                        .iter()
+                        .find(|record| record.id == id)
+                        .map(|record| record.name.clone())
+                        .unwrap_or_else(|| id.clone());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Remove node {name}? Its record is forgotten on this computer."
+                            ))
+                            .size(11.0)
+                            .color(theme::red()),
+                        );
+                        if theme::primary_button(ui, "Confirm remove").clicked() {
+                            action = Some(NodesAction::Remove(id.clone()));
+                        }
+                        if theme::ghost_button(ui, "Cancel").clicked() {
+                            pending_remove = None;
+                        }
+                    });
                 }
                 ui.add_space(6.0);
 
@@ -981,6 +1290,19 @@ impl App {
                                                     .size(10.5)
                                                     .color(theme::muted()),
                                             );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Endpoint {} | {} MB RAM, {} MB disk, max {} servers | assigned {} | reported {}",
+                                                    record.endpoint(),
+                                                    record.total_ram_mb,
+                                                    record.total_disk_mb,
+                                                    record.max_servers,
+                                                    assigned.get(&record.id).copied().unwrap_or(0),
+                                                    record.server_count
+                                                ))
+                                                .size(10.5)
+                                                .color(theme::muted()),
+                                            );
                                             let load_line = if record.is_disabled() {
                                                 "Capacity unavailable (node disabled)".to_string()
                                             } else if shown_status == NodeStatus::Offline {
@@ -1015,10 +1337,33 @@ impl App {
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
                                                 ui.add_enabled_ui(can_manage, |ui| {
-                                                    if theme::ghost_button(ui, "Remove").clicked() {
-                                                        action = Some(NodesAction::Remove(
-                                                            record.id.clone(),
-                                                        ));
+                                                    let servers_here = assigned
+                                                        .get(&record.id)
+                                                        .copied()
+                                                        .unwrap_or(0);
+                                                    ui.add_enabled_ui(servers_here == 0, |ui| {
+                                                        if theme::ghost_button(ui, "Remove").clicked() {
+                                                            pending_remove =
+                                                                Some(record.id.clone());
+                                                        }
+                                                    });
+                                                    if theme::ghost_button(ui, "Edit").clicked() {
+                                                        token_name = record.name.clone();
+                                                        token_address = record.address.clone();
+                                                        token_port = if record.port > 0 {
+                                                            record.port.to_string()
+                                                        } else {
+                                                            String::new()
+                                                        };
+                                                        token_secret.clear();
+                                                        token_total_ram =
+                                                            record.total_ram_mb.to_string();
+                                                        token_total_disk =
+                                                            record.total_disk_mb.to_string();
+                                                        token_max_servers =
+                                                            record.max_servers.to_string();
+                                                        editing_id = Some(record.id.clone());
+                                                        pending_remove = None;
                                                     }
                                                     if theme::ghost_button(ui, "Rotate token").clicked() {
                                                         action = Some(NodesAction::RotateToken(
@@ -1069,10 +1414,18 @@ impl App {
                             "Test checks the connection. Disable keeps the record but stops using the node. Reconnect retries an offline node. Remove forgets it on this computer.",
                         );
                         ui.add_space(10.0);
-                        ui.label(RichText::new("Add node by token").size(13.0).strong());
+                        ui.label(
+                            RichText::new(if editing_id.is_some() {
+                                "Edit node"
+                            } else {
+                                "Add node by token"
+                            })
+                            .size(13.0)
+                            .strong(),
+                        );
                         ui.label(
                             RichText::new(
-                                "Enter the node address with its port. This panel creates the node and shows a fresh token once. Configure the same token on the node; the node uses it to register and send heartbeats over the panel's existing HTTP port.",
+                                "Enter name, address, port and optional access token. Empty access token creates a fresh token once on add and keeps the current token on edit.",
                             )
                             .size(10.5)
                             .color(theme::muted()),
@@ -1081,15 +1434,52 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.add_enabled_ui(can_manage, |ui| {
                                 labelled_field(ui, "New node name", &mut token_name, 180.0);
-                                labelled_field(ui, "Address and port", &mut token_address, 220.0);
+                                labelled_field(ui, "Address", &mut token_address, 180.0);
+                                labelled_field(ui, "Port", &mut token_port, 55.0);
+                                labelled_field(ui, "Access token", &mut token_secret, 160.0);
                             });
-                            let can_add_token =
-                                can_manage && valid_node_address(token_address.trim());
-                            ui.add_enabled_ui(can_add_token, |ui| {
-                                if theme::primary_button(ui, "Add with token").clicked() {
-                                    action = Some(NodesAction::AddToken);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_enabled_ui(can_manage, |ui| {
+                                labelled_field(ui, "Total RAM (MB)", &mut token_total_ram, 100.0);
+                                labelled_field(
+                                    ui,
+                                    "Total disk space (MB)",
+                                    &mut token_total_disk,
+                                    110.0,
+                                );
+                                labelled_field(
+                                    ui,
+                                    "Maximum servers",
+                                    &mut token_max_servers,
+                                    70.0,
+                                );
+                            });
+                            let parsed_port = token_port.trim().parse::<u16>().unwrap_or(0);
+                            let endpoint = node::endpoint_for(token_address.trim(), parsed_port);
+                            let can_save = can_manage
+                                && !token_name.trim().is_empty()
+                                && valid_node_address(&endpoint);
+                            ui.add_enabled_ui(can_save, |ui| {
+                                let label = if editing_id.is_some() {
+                                    "Save node"
+                                } else {
+                                    "Add with token"
+                                };
+                                if theme::primary_button(ui, label).clicked() {
+                                    action = Some(NodesAction::SaveNode);
                                 }
                             });
+                            if editing_id.is_some() && theme::ghost_button(ui, "Cancel edit").clicked() {
+                                editing_id = None;
+                                token_name.clear();
+                                token_address.clear();
+                                token_port.clear();
+                                token_secret.clear();
+                                token_total_ram.clear();
+                                token_total_disk.clear();
+                                token_max_servers.clear();
+                            }
                         });
                         if let Some(issued) = &issued_node_token {
                             ui.add_space(4.0);
@@ -1255,6 +1645,14 @@ impl App {
         self.nodes_ui.join_token = join_token;
         self.nodes_ui.token_name = token_name;
         self.nodes_ui.token_address = token_address;
+        self.nodes_ui.token_port = token_port;
+        self.nodes_ui.token_secret = token_secret;
+        self.nodes_ui.token_total_ram = token_total_ram;
+        self.nodes_ui.token_total_disk = token_total_disk;
+        self.nodes_ui.token_max_servers = token_max_servers;
+        self.nodes_ui.editing_id = editing_id;
+        self.nodes_ui.test_result = test_result;
+        self.nodes_ui.pending_remove = pending_remove;
         if copied_token {
             self.nodes_ui.notice = Some("Node token copied.".to_string());
         }

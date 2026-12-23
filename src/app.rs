@@ -3822,7 +3822,7 @@ impl App {
         }
         let panel_token = self.panel_token()?;
         let target = node::NodeTarget {
-            address: record.address.clone(),
+            address: record.endpoint(),
             certificate_fingerprint: record.certificate_fingerprint.clone(),
         };
         let result = self.node_transport.call(
@@ -4025,7 +4025,7 @@ impl App {
             let mut results = Vec::with_capacity(due_records.len());
             for record in due_records {
                 let target = node::NodeTarget {
-                    address: record.address.clone(),
+                    address: record.endpoint(),
                     certificate_fingerprint: record.certificate_fingerprint.clone(),
                 };
                 let outcome = transport

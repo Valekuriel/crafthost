@@ -1088,11 +1088,32 @@ impl PanelWeb {
             return Ok(self.submit_feedback(&user.id, request, now));
         }
         if request.path == "/api/nodes" {
-            if method != "GET" {
-                return Ok(method_not_allowed("GET"));
+            if method == "GET" {
+                let nodes = self.service.list_nodes(&user.id)?;
+                return Ok(HttpResponse::json(200, &json!({ "nodes": nodes })));
             }
-            let nodes = self.service.list_nodes(&user.id)?;
-            return Ok(HttpResponse::json(200, &json!({ "nodes": nodes })));
+            if method == "POST" {
+                let body: NodeInputBody = parse_json_body(request)?;
+                let saved = self.service.create_node(&user.id, body.into_input())?;
+                return Ok(HttpResponse::json(201, &saved));
+            }
+            return Ok(method_not_allowed("GET, POST"));
+        }
+        if request.path == "/api/nodes/update" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: NodeInputBody = parse_json_body(request)?;
+            let saved = self.service.update_node(&user.id, body.into_input())?;
+            return Ok(HttpResponse::json(200, &saved));
+        }
+        if request.path == "/api/nodes/test" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: NodeTestBody = parse_json_body(request)?;
+            let result = self.service.test_node_connection(&user.id, &body.node_id)?;
+            return Ok(HttpResponse::json(200, &result));
         }
         if request.path == "/api/nodes/rotate" {
             if method != "POST" {
@@ -2412,6 +2433,46 @@ struct SwitchBody {
 }
 
 #[derive(Deserialize)]
+struct NodeInputBody {
+    #[serde(default)]
+    node_id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    address: String,
+    #[serde(default)]
+    port: u16,
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    total_ram_mb: u64,
+    #[serde(default)]
+    total_disk_mb: u64,
+    #[serde(default)]
+    max_servers: u32,
+}
+
+impl NodeInputBody {
+    fn into_input(self) -> crate::panel_service::NodeInput {
+        crate::panel_service::NodeInput {
+            node_id: self.node_id,
+            name: self.name,
+            address: self.address,
+            port: self.port,
+            token: self.token,
+            total_ram_mb: self.total_ram_mb,
+            total_disk_mb: self.total_disk_mb,
+            max_servers: self.max_servers,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct NodeTestBody {
+    node_id: String,
+}
+
+#[derive(Deserialize)]
 struct RotateNodeBody {
     node_id: String,
 }
@@ -3249,7 +3310,7 @@ impl ServerNodes for PanelNodeRouter {
             return Err(format!("The node {} only sends heartbeats.", record.name));
         }
         let target = crate::node::enroll::NodeTarget {
-            address: record.address.clone(),
+            address: record.endpoint(),
             certificate_fingerprint: record.certificate_fingerprint.clone(),
         };
         let remote = RemoteNode::new(
@@ -3305,7 +3366,7 @@ impl ServerNodes for PanelNodeRouter {
             }
         }
         let target = crate::node::enroll::NodeTarget {
-            address: record.address.clone(),
+            address: record.endpoint(),
             certificate_fingerprint: record.certificate_fingerprint.clone(),
         };
         Ok(Arc::new(RemoteNode::new(
@@ -3352,7 +3413,7 @@ impl ServerNodes for PanelNodeRouter {
             }
         }
         let target = crate::node::enroll::NodeTarget {
-            address: record.address.clone(),
+            address: record.endpoint(),
             certificate_fingerprint: record.certificate_fingerprint.clone(),
         };
         Ok(Arc::new(RemoteNode::new(

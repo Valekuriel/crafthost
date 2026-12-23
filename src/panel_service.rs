@@ -592,6 +592,209 @@ pub struct NodeView {
     pub servers: Vec<String>,
     /// Consumption of the servers on this node against their configured limits.
     pub server_usage: NodeServerUsageView,
+    /// Endpoint port configured for this node.
+    pub port: u16,
+    /// Configured capacity values. Zero means not configured.
+    pub total_ram_mb: u64,
+    pub total_disk_mb: u64,
+    pub max_servers: u32,
+    /// Servers assigned to this node in the central server list.
+    pub assigned_servers: u32,
+    /// Assigned servers whose process currently reports running.
+    pub running_servers: u32,
+    pub used_ram_mb: u64,
+    pub used_disk_mb: u64,
+    /// Capacity still free for new servers. None when the node did not report
+    /// enough information to calculate it.
+    pub free_ram_mb: Option<u64>,
+    pub free_disk_mb: Option<u64>,
+    pub can_remove: bool,
+    pub remove_blocked_reason: Option<String>,
+}
+
+/// Input for creating or editing a remote node from the web panel.
+#[derive(Clone, Debug, Default)]
+pub struct NodeInput {
+    pub node_id: String,
+    pub name: String,
+    pub address: String,
+    pub port: u16,
+    /// Optional raw access token. Empty keeps the current token on edit and
+    /// generates a fresh token on create.
+    pub token: String,
+    pub total_ram_mb: u64,
+    pub total_disk_mb: u64,
+    pub max_servers: u32,
+}
+
+/// Saved node settings. The raw token is present only when the server
+/// generated a fresh one during creation.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct SavedNodeView {
+    pub node_id: String,
+    pub name: String,
+    pub address: String,
+    pub port: u16,
+    pub total_ram_mb: u64,
+    pub total_disk_mb: u64,
+    pub max_servers: u32,
+    pub token: Option<String>,
+    pub heartbeat_seconds: u32,
+    pub timeout_seconds: i64,
+}
+
+/// Result of a manual node connection test.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct NodeConnectionTestView {
+    pub node_id: String,
+    pub name: String,
+    pub result: String,
+    pub ok: bool,
+    pub message: String,
+    pub agent_version: String,
+    pub protocol_version: u32,
+    pub last_contact: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NodeCapacityNumbers {
+    total_ram_mb: u64,
+    total_disk_mb: u64,
+    max_servers: u32,
+    assigned_servers: u32,
+    used_ram_mb: u64,
+    used_disk_mb: u64,
+    free_ram_mb: Option<u64>,
+    free_disk_mb: Option<u64>,
+}
+
+fn server_belongs_to_node(server: &ServerConfig, node_id: &str, local_id: &str) -> bool {
+    let assigned = server.node_id.trim();
+    assigned == node_id || (node_id == local_id && assigned.is_empty())
+}
+
+fn node_capacity_numbers(
+    record: Option<&crate::node::NodeRecord>,
+    stats: &NodeStats,
+    servers: &[ServerConfig],
+    node_id: &str,
+    local_id: &str,
+) -> NodeCapacityNumbers {
+    let assigned: Vec<&ServerConfig> = servers
+        .iter()
+        .filter(|server| server_belongs_to_node(server, node_id, local_id))
+        .collect();
+    let used_ram_mb: u64 = assigned
+        .iter()
+        .map(|server| u64::from(server.memory_max_mb))
+        .sum();
+    let used_disk_mb: u64 = assigned.iter().map(|server| server.disk_limit_mb).sum();
+    let live_ram_mb = stats
+        .memory_total_bytes
+        .map(|bytes| bytes / (1024 * 1024))
+        .unwrap_or(0);
+    let live_free_disk_mb = stats.disk_free_bytes.map(|bytes| bytes / (1024 * 1024));
+    let total_ram_mb = record
+        .map(|record| record.total_ram_mb)
+        .filter(|value| *value > 0)
+        .unwrap_or(live_ram_mb);
+    let total_disk_mb = record
+        .map(|record| record.total_disk_mb)
+        .filter(|value| *value > 0)
+        .unwrap_or(0);
+    let free_ram_mb = (total_ram_mb > 0).then(|| total_ram_mb.saturating_sub(used_ram_mb));
+    let free_disk_mb = if total_disk_mb > 0 {
+        Some(total_disk_mb.saturating_sub(used_disk_mb))
+    } else {
+        live_free_disk_mb
+    };
+    NodeCapacityNumbers {
+        total_ram_mb,
+        total_disk_mb,
+        max_servers: record.map(|record| record.max_servers).unwrap_or(0),
+        assigned_servers: assigned.len() as u32,
+        used_ram_mb,
+        used_disk_mb,
+        free_ram_mb,
+        free_disk_mb,
+    }
+}
+
+fn node_capacity_problem(
+    name: &str,
+    capacity: &NodeCapacityNumbers,
+    memory_mb: u32,
+) -> Option<String> {
+    if capacity.max_servers > 0 && capacity.assigned_servers >= capacity.max_servers {
+        return Some(format!(
+            "Node {name} already has its maximum of {} servers.",
+            capacity.max_servers
+        ));
+    }
+    if let Some(free) = capacity.free_ram_mb {
+        if u64::from(memory_mb) > free {
+            return Some(format!(
+                "Node {name} has only {free} MB free RAM; {memory_mb} MB is needed."
+            ));
+        }
+    }
+    if let Some(free) = capacity.free_disk_mb {
+        if free < crate::preflight::MIN_FREE_DISK_MB {
+            return Some(format!(
+                "Node {name} has only {free} MB free disk; at least {} MB is needed.",
+                crate::preflight::MIN_FREE_DISK_MB
+            ));
+        }
+    }
+    None
+}
+
+fn validate_node_input(input: &NodeInput) -> Result<(String, String, String), PanelError> {
+    let name = input.name.trim().to_string();
+    if name.is_empty() || name.chars().count() > 80 {
+        return Err(PanelError::BadRequest(
+            "Enter a node name with at most 80 characters.".to_string(),
+        ));
+    }
+    let address = input.address.trim().to_string();
+    if address.is_empty()
+        || address.len() > 255
+        || address
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(PanelError::BadRequest(
+            "Enter the node address without spaces, for example 192.168.1.20 or https://node.example."
+                .to_string(),
+        ));
+    }
+    if input.port == 0 && !crate::node::address_has_port(&address) {
+        return Err(PanelError::BadRequest(
+            "Enter a port between 1 and 65535.".to_string(),
+        ));
+    }
+    if input.total_ram_mb > 4_194_304 {
+        return Err(PanelError::BadRequest(
+            "Total RAM can be at most 4194304 MB.".to_string(),
+        ));
+    }
+    if input.total_disk_mb > 1_073_741_824 {
+        return Err(PanelError::BadRequest(
+            "Total disk space can be at most 1073741824 MB.".to_string(),
+        ));
+    }
+    if input.max_servers > 10_000 {
+        return Err(PanelError::BadRequest(
+            "Maximum servers can be at most 10000.".to_string(),
+        ));
+    }
+    let token = input.token.trim().to_string();
+    if token.len() > 256 || token.chars().any(char::is_control) {
+        return Err(PanelError::BadRequest(
+            "The access token is too long or contains invalid characters.".to_string(),
+        ));
+    }
+    Ok((name, address, token))
 }
 
 /// Raw token returned once after a panel token rotation.
@@ -4822,6 +5025,272 @@ impl PanelService {
         })
     }
 
+    /// Creates a remote node record with its endpoint, configured capacity and
+    /// an optional access token. A generated token is returned once.
+    pub fn create_node(
+        &self,
+        user_id: &str,
+        input: NodeInput,
+    ) -> Result<SavedNodeView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can add a node.".to_string(),
+            ));
+        }
+        let (name, address, token) = validate_node_input(&input)?;
+        let id = loop {
+            let candidate = format!("node-{}", &crate::node::token::generate()[..12]);
+            if !data.nodes.iter().any(|record| record.id == candidate) {
+                break candidate;
+            }
+        };
+        let (mut record, generated) = crate::node::NodeRecord::new_token_node(&id, &name, &address);
+        record.port = input.port;
+        record.total_ram_mb = input.total_ram_mb;
+        record.total_disk_mb = input.total_disk_mb;
+        record.max_servers = input.max_servers;
+        let returned_token = if token.is_empty() {
+            Some(generated)
+        } else {
+            record.token_hash = crate::node::token::hash_token(&token);
+            None
+        };
+        self.store
+            .update(&mut |data| {
+                data.nodes.push(record.clone());
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        self.record_audit(
+            &user,
+            audit::action::NODE_ADD,
+            &name,
+            &format!("{} at {}:{}", record.id, address, input.port),
+        )?;
+        Ok(SavedNodeView {
+            node_id: record.id,
+            name,
+            address,
+            port: input.port,
+            total_ram_mb: input.total_ram_mb,
+            total_disk_mb: input.total_disk_mb,
+            max_servers: input.max_servers,
+            token: returned_token,
+            heartbeat_seconds: NODE_HEARTBEAT_SECONDS,
+            timeout_seconds: NODE_HEARTBEAT_TIMEOUT_SECONDS,
+        })
+    }
+
+    /// Edits one remote node's endpoint, capacity and optional access token.
+    pub fn update_node(
+        &self,
+        user_id: &str,
+        input: NodeInput,
+    ) -> Result<SavedNodeView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can edit a node.".to_string(),
+            ));
+        }
+        let node_id = input.node_id.trim();
+        if node_id.is_empty()
+            || node_id == self.nodes.local_node_id()
+            || node_id == crate::node::LOCAL_NODE_ID
+        {
+            return Err(PanelError::BadRequest(
+                "The local node cannot be edited.".to_string(),
+            ));
+        }
+        let (name, address, token) = validate_node_input(&input)?;
+        if !data.nodes.iter().any(|record| record.id == node_id) {
+            return Err(PanelError::NotFound(
+                "That node is no longer in the list.".to_string(),
+            ));
+        }
+        let token_changed = !token.is_empty();
+        self.store
+            .update(&mut |data| {
+                let record = data
+                    .nodes
+                    .iter_mut()
+                    .find(|record| record.id == node_id)
+                    .ok_or_else(|| "That node is no longer in the list.".to_string())?;
+                record.name = name.clone();
+                record.address = address.clone();
+                record.port = input.port;
+                record.total_ram_mb = input.total_ram_mb;
+                record.total_disk_mb = input.total_disk_mb;
+                record.max_servers = input.max_servers;
+                if token_changed {
+                    record.token_hash = crate::node::token::hash_token(&token);
+                    record.token_expires_at = 0;
+                    if !record.is_disabled() {
+                        record.status = NodeStatus::Offline;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        self.record_audit(
+            &user,
+            audit::action::NODE_EDIT,
+            &name,
+            &format!(
+                "Updated {}:{} ({} MB RAM, {} MB disk, max {} servers){}",
+                address,
+                input.port,
+                input.total_ram_mb,
+                input.total_disk_mb,
+                input.max_servers,
+                if token_changed {
+                    ", token replaced"
+                } else {
+                    ""
+                }
+            ),
+        )?;
+        Ok(SavedNodeView {
+            node_id: node_id.to_string(),
+            name,
+            address,
+            port: input.port,
+            total_ram_mb: input.total_ram_mb,
+            total_disk_mb: input.total_disk_mb,
+            max_servers: input.max_servers,
+            token: None,
+            heartbeat_seconds: NODE_HEARTBEAT_SECONDS,
+            timeout_seconds: NODE_HEARTBEAT_TIMEOUT_SECONDS,
+        })
+    }
+
+    /// Tests one node connection and returns a clear result category.
+    pub fn test_node_connection(
+        &self,
+        user_id: &str,
+        node_id: &str,
+    ) -> Result<NodeConnectionTestView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can test a node.".to_string(),
+            ));
+        }
+        let node_id = node_id.trim();
+        let local_id = self.nodes.local_node_id();
+        let now = schedule::unix_now();
+        if node_id.is_empty() || node_id == local_id || node_id == crate::node::LOCAL_NODE_ID {
+            let info = self.nodes.probe_node(&local_id).ok();
+            self.record_audit(
+                &user,
+                audit::action::NODE_TEST,
+                "Local node",
+                "Connection test from the web panel: Reachable",
+            )?;
+            return Ok(NodeConnectionTestView {
+                node_id: local_id.clone(),
+                name: "Local node".to_string(),
+                result: "reachable".to_string(),
+                ok: true,
+                message: "Reachable".to_string(),
+                agent_version: info
+                    .as_ref()
+                    .map(|info| info.agent_version.clone())
+                    .unwrap_or_else(|| crate::version::VERSION.to_string()),
+                protocol_version: info
+                    .map(|info| info.protocol_version)
+                    .unwrap_or(crate::node::PROTOCOL_VERSION),
+                last_contact: now,
+            });
+        }
+        let name = data
+            .nodes
+            .iter()
+            .find(|record| record.id == node_id)
+            .map(|record| record.name.clone())
+            .ok_or_else(|| {
+                PanelError::NotFound("That node is no longer in the list.".to_string())
+            })?;
+        if data
+            .nodes
+            .iter()
+            .any(|record| record.id == node_id && record.is_disabled())
+        {
+            return Err(PanelError::BadRequest("This node is disabled.".to_string()));
+        }
+        let mut agent_version = String::new();
+        let mut protocol_version = 0u32;
+        let (outcome, detail) = match self.nodes.probe_node(node_id) {
+            Ok(info) => {
+                agent_version = info.agent_version.clone();
+                protocol_version = info.protocol_version;
+                if info.protocol_version != crate::node::PROTOCOL_VERSION {
+                    (
+                        crate::node::NodeProbeOutcome::VersionMismatch,
+                        format!(
+                            "node protocol {} does not match panel protocol {}",
+                            info.protocol_version,
+                            crate::node::PROTOCOL_VERSION
+                        ),
+                    )
+                } else {
+                    (crate::node::NodeProbeOutcome::Reachable, String::new())
+                }
+            }
+            Err(error) => {
+                let outcome = crate::node::classify_probe_error(&error);
+                (outcome, error)
+            }
+        };
+        let message = if outcome == crate::node::NodeProbeOutcome::Unreachable {
+            format!("Not reachable: {detail}")
+        } else {
+            outcome.message().to_string()
+        };
+        if outcome == crate::node::NodeProbeOutcome::Reachable {
+            self.store
+                .update(&mut |data| {
+                    if let Some(record) = data.nodes.iter_mut().find(|record| record.id == node_id)
+                    {
+                        record.mark_seen(now);
+                        if !agent_version.trim().is_empty() {
+                            record.agent_version = agent_version.clone();
+                        }
+                        record.protocol_version = protocol_version;
+                    }
+                    Ok(())
+                })
+                .map_err(PanelError::Internal)?;
+        }
+        self.record_audit(
+            &user,
+            audit::action::NODE_TEST,
+            &name,
+            &format!("Connection test from the web panel: {message}"),
+        )?;
+        let last_contact = self
+            .store
+            .load()
+            .ok()
+            .and_then(|data| data.nodes.into_iter().find(|record| record.id == node_id))
+            .map(|record| record.last_seen)
+            .unwrap_or(0);
+        Ok(NodeConnectionTestView {
+            node_id: node_id.to_string(),
+            name,
+            result: outcome.code().to_string(),
+            ok: outcome == crate::node::NodeProbeOutcome::Reachable,
+            message,
+            agent_version,
+            protocol_version,
+            last_contact,
+        })
+    }
+
     /// Removes one remote node record. The local node cannot be removed.
     pub fn remove_node(&self, user_id: &str, node_id: &str) -> Result<RemovedNodeView, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
@@ -4848,6 +5317,21 @@ impl PanelService {
             .ok_or_else(|| {
                 PanelError::NotFound("That node is no longer in the list.".to_string())
             })?;
+        let local_id = self.nodes.local_node_id();
+        let assigned: Vec<&ServerConfig> = data
+            .config
+            .servers
+            .iter()
+            .filter(|server| server_belongs_to_node(server, node_id, &local_id))
+            .collect();
+        if !assigned.is_empty() {
+            let names: Vec<&str> = assigned.iter().map(|server| server.name.as_str()).collect();
+            return Err(PanelError::BadRequest(format!(
+                "Node {name} still has {} server(s) ({}). Remove or move them before removing the node.",
+                assigned.len(),
+                names.join(", ")
+            )));
+        }
         self.store
             .update(&mut |data| {
                 data.nodes.retain(|record| record.id != node_id);
@@ -4920,6 +5404,30 @@ impl PanelService {
         let local_node = self.nodes.node_for_id(&local_id).ok();
         let local_usage =
             self.node_server_usage(local_node.as_deref(), &data.config.servers, &local_id);
+        let local_capacity = node_capacity_numbers(
+            None,
+            &local_stats,
+            &data.config.servers,
+            &local_id,
+            &local_id,
+        );
+        let local_running = local_node
+            .as_ref()
+            .map(|node| {
+                data.config
+                    .servers
+                    .iter()
+                    .filter(|server| server_belongs_to_node(server, &local_id, &local_id))
+                    .filter(|server| {
+                        matches!(
+                            node.status(&server.id),
+                            crate::runtime::Status::Running
+                                | crate::runtime::Status::RunningUntracked
+                        )
+                    })
+                    .count() as u32
+            })
+            .unwrap_or(0);
         out.push(NodeView {
             id: local_id.clone(),
             name: local_name,
@@ -4936,6 +5444,18 @@ impl PanelService {
             server_count: local_servers.len() as u32,
             servers: local_servers,
             server_usage: local_usage,
+            port: 0,
+            total_ram_mb: local_capacity.total_ram_mb,
+            total_disk_mb: local_capacity.total_disk_mb,
+            max_servers: 0,
+            assigned_servers: local_capacity.assigned_servers,
+            running_servers: local_running,
+            used_ram_mb: local_capacity.used_ram_mb,
+            used_disk_mb: local_capacity.used_disk_mb,
+            free_ram_mb: local_capacity.free_ram_mb,
+            free_disk_mb: local_capacity.free_disk_mb,
+            can_remove: false,
+            remove_blocked_reason: Some("The local node cannot be removed.".to_string()),
         });
         for record in &data.nodes {
             let mut live_node: Option<Arc<dyn Node>> = None;
@@ -4974,6 +5494,39 @@ impl PanelService {
                 servers = server_names(&record.id);
             }
             let server_count = record.server_count.max(servers.len() as u32);
+            let capacity = node_capacity_numbers(
+                Some(record),
+                &stats,
+                &data.config.servers,
+                &record.id,
+                &local_id,
+            );
+            let running_servers = live_node
+                .as_ref()
+                .map(|node| {
+                    data.config
+                        .servers
+                        .iter()
+                        .filter(|server| server_belongs_to_node(server, &record.id, &local_id))
+                        .filter(|server| {
+                            matches!(
+                                node.status(&server.id),
+                                crate::runtime::Status::Running
+                                    | crate::runtime::Status::RunningUntracked
+                            )
+                        })
+                        .count() as u32
+                })
+                .unwrap_or(0);
+            let can_remove = capacity.assigned_servers == 0;
+            let remove_blocked_reason = if can_remove {
+                None
+            } else {
+                Some(format!(
+                    "Node {} still has {} server(s). Remove or move them first before removing the node.",
+                    record.name, capacity.assigned_servers
+                ))
+            };
             out.push(NodeView {
                 id: record.id.clone(),
                 name: record.name.clone(),
@@ -4986,6 +5539,18 @@ impl PanelService {
                 server_count,
                 servers,
                 server_usage,
+                port: record.port,
+                total_ram_mb: capacity.total_ram_mb,
+                total_disk_mb: capacity.total_disk_mb,
+                max_servers: capacity.max_servers,
+                assigned_servers: capacity.assigned_servers,
+                running_servers,
+                used_ram_mb: capacity.used_ram_mb,
+                used_disk_mb: capacity.used_disk_mb,
+                free_ram_mb: capacity.free_ram_mb,
+                free_disk_mb: capacity.free_disk_mb,
+                can_remove,
+                remove_blocked_reason,
             });
         }
         self.record_audit(
@@ -5038,6 +5603,20 @@ impl PanelService {
         let remote = !local;
         let servers = data.config.servers.clone();
         let stats = node.node_stats();
+        let record_ref = data.nodes.iter().find(|record| record.id == node_id);
+        let node_name = record_ref
+            .map(|record| record.name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| {
+                let name = node.identity().name;
+                if name.trim().is_empty() {
+                    "Local node".to_string()
+                } else {
+                    name
+                }
+            });
+        let capacity = node_capacity_numbers(record_ref, &stats, &servers, &node_id, &local_id);
+        let capacity_error = node_capacity_problem(&node_name, &capacity, input.memory_mb);
         let total_ram_mb = stats
             .memory_total_bytes
             .map(|bytes| bytes / (1024 * 1024))
@@ -5115,6 +5694,7 @@ impl PanelService {
             loader_busy,
             loader_error: loader_error_text.as_deref(),
             remote,
+            node_capacity_error: capacity_error.as_deref(),
         };
         let evaluated = preflight::evaluate(&preflight_input);
         let recommended_memory_mb = wizard::recommend_ram(total_ram_mb, players, modded);
@@ -5310,6 +5890,22 @@ impl PanelService {
             .nodes
             .node_for_id(&node_id)
             .map_err(PanelError::Unavailable)?;
+        let stats = node.node_stats();
+        let record_ref = data.nodes.iter().find(|record| record.id == node_id);
+        let node_name = record_ref
+            .map(|record| record.name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| "Local node".to_string());
+        let capacity = node_capacity_numbers(
+            record_ref,
+            &stats,
+            &data.config.servers,
+            &node_id,
+            &local_id,
+        );
+        if let Some(problem) = node_capacity_problem(&node_name, &capacity, input.memory_mb) {
+            return Err(PanelError::BadRequest(problem));
+        }
         let server_id = crate::model::new_id();
         let players = input.players.unwrap_or(20).clamp(1, 200);
         let motd = input
@@ -9788,6 +10384,235 @@ mod tests {
             service.node_health.probe_backoff("node-1"),
             std::time::Duration::from_secs(2)
         );
+    }
+
+    #[test]
+    fn node_management_checks_capacity_connection_outcomes_and_rights() {
+        let root = ParityScratch::new("node-capacity");
+        let make_user = |id: &str, username: &str, role: Role| UserAccount {
+            id: id.to_string(),
+            username: username.to_string(),
+            role,
+            password_hash: hash_password("secret-pass").unwrap(),
+            created_at: 1,
+            disabled: false,
+            totp_secret: String::new(),
+            must_change_password: false,
+            recovery_code_hashes: Vec::new(),
+        };
+        let data = PanelData {
+            users: vec![
+                panel_owner(),
+                make_user("u-admin", "admin", Role::Admin),
+                make_user("u-operator", "operator", Role::User),
+            ],
+            nodes: vec![crate::node::NodeRecord {
+                id: "node-1".to_string(),
+                name: "Build box".to_string(),
+                address: "https://build.test".to_string(),
+                port: 38412,
+                total_ram_mb: 4000,
+                total_disk_mb: 20000,
+                max_servers: 1,
+                ..Default::default()
+            }],
+            config: AppConfig::default(),
+            ..Default::default()
+        };
+        let store = Arc::new(MemoryPanelStore::new(data));
+        let ctx = egui::Context::default();
+        let local: Arc<dyn Node> = Arc::new(crate::node::LocalNode::new(
+            &ctx,
+            crate::node::NodeIdentity::local_default(),
+            root.path().join("state"),
+        ));
+        let nodes = Arc::new(HealthProbeNodes {
+            local,
+            replies: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            probes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let service = PanelService::new(store.clone(), nodes.clone());
+
+        let create_input = NodeInput {
+            node_id: String::new(),
+            name: "Second".to_string(),
+            address: "https://second.test".to_string(),
+            port: 38413,
+            token: String::new(),
+            total_ram_mb: 1000,
+            total_disk_mb: 0,
+            max_servers: 0,
+        };
+        let denied = service
+            .create_node("u-operator", create_input.clone())
+            .unwrap_err();
+        assert_eq!(denied.status(), 403);
+        let created = service.create_node("u-admin", create_input).unwrap();
+        let second_id = created.node_id.clone();
+        assert!(created.token.is_some());
+        let update_input = NodeInput {
+            node_id: second_id.clone(),
+            name: "Second edited".to_string(),
+            address: "https://second.test:38413".to_string(),
+            port: 0,
+            token: String::new(),
+            total_ram_mb: 1000,
+            total_disk_mb: 0,
+            max_servers: 0,
+        };
+        let denied_update = service
+            .update_node("u-operator", update_input.clone())
+            .unwrap_err();
+        assert_eq!(denied_update.status(), 403);
+        let updated = service.update_node("u-owner", update_input).unwrap();
+        assert_eq!(updated.name, "Second edited");
+        assert!(updated.token.is_none());
+        let denied_test = service
+            .test_node_connection("u-operator", &second_id)
+            .unwrap_err();
+        assert_eq!(denied_test.status(), 403);
+        let denied_remove = service.remove_node("u-operator", &second_id).unwrap_err();
+        assert_eq!(denied_remove.status(), 403);
+
+        let preflight = |memory_mb: u32| PreflightInput {
+            node_id: "node-1".to_string(),
+            name: "Remote Server".to_string(),
+            software: "Paper".to_string(),
+            version: "1.21.4".to_string(),
+            port: 25590,
+            memory_mb,
+            folder: "/srv/remote-server".to_string(),
+            players: Some(20),
+            accept_eula: Some(true),
+        };
+        let ok = service
+            .preflight_server("u-owner", preflight(2048))
+            .unwrap();
+        assert!(ok.can_create, "{:?}", ok.findings);
+
+        let mut assigned = ServerConfig::new("Remote", root.path().join("remote"));
+        assigned.id = "s-remote".to_string();
+        assigned.owner = "u-owner".to_string();
+        assigned.node_id = "node-1".to_string();
+        assigned.memory_max_mb = 2048;
+        store
+            .update(&mut |data| {
+                data.config.servers.push(assigned.clone());
+                Ok(())
+            })
+            .unwrap();
+        let maxed = service
+            .preflight_server("u-owner", preflight(2048))
+            .unwrap();
+        assert!(!maxed.can_create);
+        let capacity = maxed
+            .findings
+            .iter()
+            .find(|finding| finding.title == "Node capacity")
+            .expect("node capacity finding");
+        assert!(
+            capacity.detail.contains("maximum of 1 servers"),
+            "{}",
+            capacity.detail
+        );
+
+        let update_build = NodeInput {
+            node_id: "node-1".to_string(),
+            name: "Build box".to_string(),
+            address: "https://build.test".to_string(),
+            port: 38412,
+            token: String::new(),
+            total_ram_mb: 4000,
+            total_disk_mb: 20000,
+            max_servers: 2,
+        };
+        service.update_node("u-admin", update_build).unwrap();
+        let too_much_ram = service
+            .preflight_server("u-owner", preflight(2048))
+            .unwrap();
+        assert!(!too_much_ram.can_create);
+        assert!(
+            too_much_ram
+                .findings
+                .iter()
+                .any(|finding| finding.title == "Node capacity"
+                    && finding.detail.contains("only 1952 MB free RAM")),
+            "{:?}",
+            too_much_ram.findings
+        );
+        let fits = service
+            .preflight_server("u-owner", preflight(1024))
+            .unwrap();
+        assert!(fits.can_create, "{:?}", fits.findings);
+
+        let views = service.list_nodes("u-owner").unwrap();
+        let view = views.iter().find(|view| view.id == "node-1").unwrap();
+        assert_eq!(view.assigned_servers, 1);
+        assert_eq!(view.max_servers, 2);
+        assert_eq!(view.free_ram_mb, Some(1952));
+        assert_eq!(view.free_disk_mb, Some(9760));
+        assert!(!view.can_remove);
+        assert!(view
+            .remove_blocked_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("still has 1 server")));
+
+        nodes.replies.lock().unwrap().extend([
+            Err("request timed out".to_string()),
+            Err("the node rejected the panel token".to_string()),
+            Err("node protocol version 2 does not match panel protocol 1".to_string()),
+            Ok(NodeHealthInfo {
+                agent_version: "0.4.5".to_string(),
+                protocol_version: 99,
+            }),
+            Ok(NodeHealthInfo {
+                agent_version: "0.4.5".to_string(),
+                protocol_version: crate::node::PROTOCOL_VERSION,
+            }),
+        ]);
+        let timeout = service.test_node_connection("u-owner", "node-1").unwrap();
+        assert_eq!(timeout.result, "timeout");
+        assert_eq!(timeout.message, "Timed out");
+        let wrong = service.test_node_connection("u-owner", "node-1").unwrap();
+        assert_eq!(wrong.result, "wrong_token");
+        assert_eq!(wrong.message, "Token is wrong");
+        let mismatch = service.test_node_connection("u-owner", "node-1").unwrap();
+        assert_eq!(mismatch.result, "version_mismatch");
+        assert_eq!(mismatch.message, "Version does not match");
+        let protocol = service.test_node_connection("u-owner", "node-1").unwrap();
+        assert_eq!(protocol.result, "version_mismatch");
+        let reachable = service.test_node_connection("u-admin", "node-1").unwrap();
+        assert_eq!(reachable.result, "reachable");
+        assert_eq!(reachable.message, "Reachable");
+        assert!(reachable.last_contact > 0);
+
+        let blocked = service.remove_node("u-owner", "node-1").unwrap_err();
+        assert_eq!(blocked.status(), 400);
+        assert!(blocked.message().contains("still has 1 server"));
+        store
+            .update(&mut |data| {
+                data.config.servers.retain(|server| server.id != "s-remote");
+                Ok(())
+            })
+            .unwrap();
+        service.remove_node("u-owner", "node-1").unwrap();
+        let actions: Vec<String> = store
+            .snapshot()
+            .audit
+            .iter()
+            .map(|entry| entry.action.clone())
+            .collect();
+        for expected in [
+            audit::action::NODE_ADD,
+            audit::action::NODE_EDIT,
+            audit::action::NODE_TEST,
+            audit::action::NODE_REMOVE,
+        ] {
+            assert!(
+                actions.contains(&expected.to_string()),
+                "missing {expected}"
+            );
+        }
     }
 
     #[test]

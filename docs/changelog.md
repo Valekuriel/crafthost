@@ -5,6 +5,15 @@ Publisher: Valekuriel.
 
 ## Unreleased
 
+- Nodes can now be created and edited in the web panel and desktop app with
+  name, address, port, access token, total RAM, total disk space and maximum
+  server count. Each node shows online/offline status, utilization, free
+  capacity, running servers and last contact, and a connection test reports
+  whether it is reachable, the token is wrong, it timed out, or the version
+  does not match. Server creation offers only nodes with enough free capacity
+  and shows their free space. Removing a node asks for confirmation, is blocked
+  while servers are assigned, and writes an audit entry. Operators cannot
+  manage nodes; Admins and Owners can.
 - Every server now has configurable resource limits in the desktop app and web
   panel: RAM limit, CPU cores and maximum disk space. New servers start with
   2 CPU cores and 10 GB disk space, while existing servers keep unlimited

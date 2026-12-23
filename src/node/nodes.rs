@@ -50,6 +50,14 @@ pub struct NodeRecord {
     pub id: String,
     pub name: String,
     pub address: String,
+    /// Endpoint port. Zero keeps the port written inside `address` for older
+    /// records; a non-zero value is combined with `address` when it has no port.
+    pub port: u16,
+    /// Configured machine capacity in MB. Zero means not configured.
+    pub total_ram_mb: u64,
+    pub total_disk_mb: u64,
+    /// Maximum number of servers this node may host. Zero means no limit.
+    pub max_servers: u32,
     pub certificate_fingerprint: String,
     pub agent_version: String,
     pub protocol_version: u32,
@@ -83,6 +91,12 @@ impl NodeRecord {
             ..Self::default()
         };
         (record, token)
+    }
+
+    /// Full HTTPS endpoint used for probes and server actions. Older records
+    /// store the port in `address`; new records may keep it in `port`.
+    pub fn endpoint(&self) -> String {
+        endpoint_for(&self.address, self.port)
     }
 
     pub fn is_disabled(&self) -> bool {
@@ -184,6 +198,46 @@ impl NodeRecord {
 #[serde(default)]
 pub struct NodeRegistry {
     pub nodes: Vec<NodeRecord>,
+}
+
+/// True when the address already carries an explicit port after its host.
+pub fn address_has_port(address: &str) -> bool {
+    let rest = address
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(address);
+    let host_port = rest.split('/').next().unwrap_or_default();
+    if let Some((host, port)) = host_port.rsplit_once(':') {
+        !host.trim().is_empty() && port.parse::<u16>().is_ok_and(|port| port != 0)
+    } else {
+        false
+    }
+}
+
+/// Combines an address and a separate port. A zero port or an address that
+/// already contains a port is returned unchanged.
+pub fn endpoint_for(address: &str, port: u16) -> String {
+    let address = address.trim();
+    if port == 0 || address_has_port(address) {
+        return address.to_string();
+    }
+    let (scheme, rest) = match address.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, address),
+    };
+    let (host, path) = match rest.split_once('/') {
+        Some((host, path)) => (host, format!("/{path}")),
+        None => (rest, String::new()),
+    };
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    match scheme {
+        Some(scheme) => format!("{scheme}://{host}:{port}{path}"),
+        None => format!("{host}:{port}{path}"),
+    }
 }
 
 impl NodeRegistry {
@@ -310,6 +364,23 @@ mod tests {
         assert!(!loaded.nodes[0].verify_token("wrong"));
         assert_eq!(loaded.nodes[0].token_hash, hash_token(token.as_str()));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn node_endpoint_combines_address_and_port() {
+        assert_eq!(
+            endpoint_for("https://node.example", 38412),
+            "https://node.example:38412"
+        );
+        assert_eq!(endpoint_for("192.168.1.20", 38412), "192.168.1.20:38412");
+        assert_eq!(
+            endpoint_for("https://node.example:38412", 0),
+            "https://node.example:38412"
+        );
+        assert_eq!(
+            endpoint_for("https://node.example:38412", 9999),
+            "https://node.example:38412"
+        );
     }
 
     #[test]

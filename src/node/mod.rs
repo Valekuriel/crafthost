@@ -36,12 +36,12 @@ pub use agent_loop::{
 };
 pub use client::LoopbackClient;
 pub use enroll::{
-    accept_node_offer, accept_panel_enrollment, enroll_node_to_panel, enroll_panel_to_node,
-    finish_node_outbound_enrollment, health_request, panel_enrollment_request, reply_from_wire,
-    save_node_enrollment, test_request, verify_node_response_token, EnrolledNode,
-    EnrollmentRequest, EnrollmentResponse, IssuedJoinToken, JoinTokens, NodeAccess,
-    NodeEnrollmentResult, NodeTarget, NodeTransport, TlsNodeTransport, DEFAULT_JOIN_TTL_SECS,
-    JOIN_TOKENS_FILE, NODE_ACCESS_FILE,
+    accept_node_offer, accept_panel_enrollment, classify_probe_error, enroll_node_to_panel,
+    enroll_panel_to_node, finish_node_outbound_enrollment, health_request,
+    panel_enrollment_request, reply_from_wire, save_node_enrollment, test_request,
+    verify_node_response_token, EnrolledNode, EnrollmentRequest, EnrollmentResponse,
+    IssuedJoinToken, JoinTokens, NodeAccess, NodeEnrollmentResult, NodeProbeOutcome, NodeTarget,
+    NodeTransport, TlsNodeTransport, DEFAULT_JOIN_TTL_SECS, JOIN_TOKENS_FILE, NODE_ACCESS_FILE,
 };
 pub use heartbeat::{
     HeartbeatError, NodeHeartbeatRequest, NodeHeartbeatResponse, NodeOfflineRequest,
@@ -51,8 +51,8 @@ pub use heartbeat::{
 pub use identity::{load_or_create as ensure_identity, NodeIdentity};
 pub use local::LocalNode;
 pub use nodes::{
-    NodeRecord, NodeRegistry, NodeStatus, LOCAL_NODE_ID, NODES_FILE, NODE_HEARTBEAT_SECONDS,
-    NODE_HEARTBEAT_TIMEOUT_SECONDS,
+    address_has_port, endpoint_for, NodeRecord, NodeRegistry, NodeStatus, LOCAL_NODE_ID,
+    NODES_FILE, NODE_HEARTBEAT_SECONDS, NODE_HEARTBEAT_TIMEOUT_SECONDS,
 };
 pub use pairing::{
     accept_panel_pairing, enroll_panel_with_pairing, format_pairing_code, generate_pairing_code,
