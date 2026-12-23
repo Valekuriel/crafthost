@@ -1072,10 +1072,28 @@ pub struct UpdateUi {
     /// Set only after a mandatory download failed and the user chose to keep
     /// working. It lasts for this session; the next launch blocks again.
     pub mandatory_continue: bool,
+    /// True while a mandatory update is being downloaded and installed without
+    /// blocking the rest of the window. The app blocks only after a failure.
+    pub mandatory_auto: bool,
+    /// Set before one automatic mandatory install attempt, so a failed helper
+    /// does not launch again on every frame.
+    pub mandatory_install_attempted: bool,
+    /// Version whose verified file a portable copy has downloaded and marked
+    /// done. A portable copy never replaces itself.
+    pub portable_done: String,
+    /// Next automatic background check. Startup runs its own check first.
+    pub background_check_at: Option<Instant>,
+    /// Test seam for installed versus portable. Production reads the running
+    /// executable and PATH.
+    pub install_method_override: Option<update::InstallMethod>,
     /// The app-level settings window owns Crafthost's own updates. The global
     /// top bar opens it on every screen, never a server's Settings tab.
     pub settings_open: bool,
 }
+
+/// Minimum gap between automatic checks while the app stays open. Startup
+/// always checks once before this timer starts.
+const BACKGROUND_UPDATE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 impl Default for UpdateUi {
     fn default() -> Self {
@@ -1098,6 +1116,11 @@ impl Default for UpdateUi {
             notified_version: String::new(),
             pending_on_exit: false,
             mandatory_continue: false,
+            mandatory_auto: false,
+            mandatory_install_attempted: false,
+            portable_done: preferences.portable_done_version,
+            background_check_at: None,
+            install_method_override: None,
             settings_open: false,
         }
     }
@@ -4349,12 +4372,52 @@ impl App {
         self.ctx.request_repaint();
     }
 
+    /// Installed versus portable for this process. Tests can inject it so no
+    /// test depends on where the test executable happens to live.
+    pub fn update_install_method(&self) -> update::InstallMethod {
+        self.update
+            .install_method_override
+            .unwrap_or_else(update::install_method)
+    }
+
+    pub fn update_strategy(&self) -> update::InstallStrategy {
+        update::install_strategy(update::current_kind(), self.update_install_method())
+    }
+
+    /// Portable update downloaded: record the version as done and tell the
+    /// user the exact file path. The portable program itself stays untouched.
+    fn mark_portable_update_done(&mut self, manifest: &update::UpdateManifest, path: &Path) {
+        let version = manifest.version.clone();
+        self.update.portable_done = version.clone();
+        self.update.ready = Some(path.to_path_buf());
+        self.update.ready_manifest = Some(manifest.clone());
+        self.update.mandatory_auto = false;
+        self.update.mandatory_install_attempted = false;
+        self.update.error = None;
+        self.update.error_title.clear();
+        let preferences = update::Preferences {
+            skipped_version: self.update.skipped.clone(),
+            last_success_version: self.update.last_success.clone(),
+            portable_done_version: self.update.portable_done.clone(),
+        };
+        let message = format!(
+            "Update {version} downloaded to {}. Crafthost marked it as done. Replace your portable copy with this file when convenient.",
+            path.display()
+        );
+        self.update.notice = Some(match update::save_preferences(&preferences) {
+            Ok(()) => message,
+            Err(error) => format!("{message} The done marker could not be saved: {error}"),
+        });
+        self.ctx.request_repaint();
+    }
+
     pub fn record_update_success(&mut self, version: &str) {
         self.update.last_success = version.to_string();
         self.update.pending_on_exit = false;
         let preferences = update::Preferences {
             skipped_version: self.update.skipped.clone(),
             last_success_version: version.to_string(),
+            portable_done_version: self.update.portable_done.clone(),
         };
         self.update.notice = Some(if let Err(error) = update::save_preferences(&preferences) {
             format!("Crafthost updated to {version}, but the notice could not be saved: {error}")
@@ -4377,6 +4440,7 @@ impl App {
         self.update.check_was_manual = manual;
         self.update.checked = true;
         self.update.auto_check_pending = false;
+        self.update.background_check_at = None;
         self.update.error = None;
         self.update.error_title.clear();
         crate::applog::info(&format!("update check started (manual={manual})"));
@@ -4458,6 +4522,7 @@ impl App {
         let preferences = update::Preferences {
             skipped_version: self.update.skipped.clone(),
             last_success_version: self.update.last_success.clone(),
+            portable_done_version: self.update.portable_done.clone(),
         };
         if let Err(error) = update::save_preferences(&preferences) {
             self.toast(
@@ -4515,16 +4580,15 @@ impl App {
         blockers
     }
 
-    /// Installing an update never stops a server. The update helper waits for
-    /// this process to exit, replaces the exe, and relaunches; detached servers
-    /// keep running and reattach on the next start.
+    /// Installing an update never stops a server. Installed copies use the
+    /// helper or system installer; portable copies only mark the downloaded
+    /// file as done. Detached servers keep running and reattach on next start.
     pub fn request_update_install(&mut self) {
         if self.update.ready.is_none() {
             return;
         }
-        let system_installer =
-            update::current_kind().is_some_and(update::kind_uses_system_installer);
-        if !system_installer && !self.update_blockers().is_empty() {
+        let strategy = self.update_strategy();
+        if strategy == update::InstallStrategy::SelfReplace && !self.update_blockers().is_empty() {
             self.toast(
                 format!(
                     "Wait for {} to finish before installing the app update.",
@@ -4541,12 +4605,22 @@ impl App {
         if self.update.ready.is_none() {
             return;
         }
-        if update::current_kind().is_some_and(update::kind_uses_system_installer) {
-            self.toast(
-                "Open the verified package with the system installer; it cannot be applied on exit.",
-                false,
-            );
-            return;
+        match self.update_strategy() {
+            update::InstallStrategy::SystemInstaller => {
+                self.toast(
+                    "Open the verified package with the system installer; it cannot be applied on exit.",
+                    false,
+                );
+                return;
+            }
+            update::InstallStrategy::DownloadOnly => {
+                self.toast(
+                    "This portable copy does not replace itself. The downloaded update file is marked as done in Crafthost settings.",
+                    false,
+                );
+                return;
+            }
+            update::InstallStrategy::SelfReplace => {}
         }
         if !self.update_blockers().is_empty() {
             self.toast(
@@ -4590,9 +4664,9 @@ impl App {
             );
             return false;
         }
-        let system_installer =
-            update::current_kind().is_some_and(update::kind_uses_system_installer);
-        if !system_installer {
+        let strategy = self.update_strategy();
+        let system_installer = strategy == update::InstallStrategy::SystemInstaller;
+        if strategy == update::InstallStrategy::SelfReplace {
             if !self.can_close() {
                 self.toast(
                     "A background job is still running; Crafthost will update only after it can close safely.",
@@ -4619,6 +4693,10 @@ impl App {
             self.toast("Download a verified update before installing it.", true);
             return false;
         };
+        if strategy == update::InstallStrategy::DownloadOnly {
+            self.mark_portable_update_done(&manifest, &staged);
+            return false;
+        }
         if let Err(error) = update::verify_staged(&manifest) {
             self.update.ready = None;
             self.update.ready_manifest = None;
@@ -4650,7 +4728,10 @@ impl App {
                         .and_then(|kind| update::install_command(kind, &staged))
                         .map(|command| format!(" Run: {command}"))
                         .unwrap_or_default();
-                    self.toast(format!("{error}{hint}"), true);
+                    let message = format!("{error}{hint}");
+                    self.update.error = Some(message.clone());
+                    self.update.error_title = "Update install failed".to_string();
+                    self.toast(message, true);
                     false
                 }
             };
@@ -4658,6 +4739,8 @@ impl App {
         let target = match update::self_update_target() {
             Ok(path) => path,
             Err(error) => {
+                self.update.error = Some(error.clone());
+                self.update.error_title = "Update install failed".to_string();
                 self.toast(error, true);
                 return false;
             }
@@ -4671,7 +4754,9 @@ impl App {
             std::process::id(),
         ) {
             crate::applog::info(&format!("update install failed: {error}"));
-            self.toast(format!("Could not start the update helper: {error}"), true);
+            self.update.error = Some(error.clone());
+            self.update.error_title = "Update install failed".to_string();
+            self.toast(error, true);
             return false;
         }
         crate::applog::info(&format!(
@@ -4707,6 +4792,7 @@ impl App {
             if let Some(result) = self.update.check.take() {
                 let manual = self.update.check_was_manual;
                 self.update.checked = true;
+                self.update.background_check_at = Some(Instant::now() + BACKGROUND_UPDATE_INTERVAL);
                 match result {
                     Ok(check) => {
                         crate::applog::info(&update::describe_check(
@@ -4719,6 +4805,8 @@ impl App {
                         self.update.latest_manifest = Some(check.manifest.clone());
                         if check.newer {
                             let version = check.manifest.version.clone();
+                            let portable_done = self.update.portable_done == version
+                                && self.update_strategy() == update::InstallStrategy::DownloadOnly;
                             if self.update.ready_manifest.as_ref() != Some(&check.manifest) {
                                 self.update.ready = None;
                                 self.update.ready_manifest = None;
@@ -4730,7 +4818,28 @@ impl App {
                                 }
                             }
                             self.update.found = Some(check.manifest.clone());
-                            if (manual || self.update.skipped != version)
+                            if check.manifest.mandatory
+                                && !portable_done
+                                && !self.update.mandatory_continue
+                            {
+                                // A mandatory update first installs itself. The
+                                // blocking screen appears only when that fails.
+                                self.update.mandatory_auto = true;
+                                self.update.mandatory_install_attempted = false;
+                                if self.update.ready.is_none() && self.update.download.is_none() {
+                                    self.begin_update_download();
+                                }
+                                if self.update.notified_version != version {
+                                    self.update.notified_version = version.clone();
+                                    self.toast(
+                                        format!(
+                                            "Crafthost {version} is a mandatory update. Crafthost is installing it now."
+                                        ),
+                                        false,
+                                    );
+                                }
+                            } else if !portable_done
+                                && (manual || self.update.skipped != version)
                                 && self.update.notified_version != version
                             {
                                 self.update.notified_version = version.clone();
@@ -4779,21 +4888,85 @@ impl App {
                 if let Some(error) = error {
                     self.update.error = Some(error.clone());
                     self.update.error_title = "Update download failed".to_string();
+                    self.update.mandatory_auto = false;
+                    self.update.mandatory_install_attempted = false;
                     self.toast(format!("Update download failed: {error}"), true);
                 } else if let Ok(path) = update::verify_staged(&download.manifest) {
-                    self.update.ready = Some(path);
-                    self.update.ready_manifest = Some(download.manifest.clone());
                     self.update.error = None;
                     self.update.error_title.clear();
-                    self.toast(message, false);
+                    if self.update_strategy() == update::InstallStrategy::DownloadOnly {
+                        self.mark_portable_update_done(&download.manifest, &path);
+                    } else {
+                        self.update.ready = Some(path);
+                        self.update.ready_manifest = Some(download.manifest.clone());
+                        self.toast(message, false);
+                    }
                 } else {
                     let error =
                         "The downloaded update disappeared before it could be staged.".to_string();
                     self.update.error = Some(error.clone());
                     self.update.error_title = "Update download failed".to_string();
+                    self.update.mandatory_auto = false;
+                    self.update.mandatory_install_attempted = false;
                     self.toast(error, true);
                 }
             }
+        }
+    }
+
+    /// Move a mandatory update forward without blocking: download, then install
+    /// when no job is in flight. A failure leaves `update.error` set, and the
+    /// mandatory screen then owns the window until the user retries or
+    /// postpones it for this session.
+    fn drive_mandatory_update(&mut self) {
+        let Some(manifest) = self.update.found.clone() else {
+            return;
+        };
+        if !manifest.mandatory
+            || self.update.mandatory_continue
+            || self.update.error.is_some()
+            || !self.update.mandatory_auto
+        {
+            return;
+        }
+        let strategy = self.update_strategy();
+        if strategy == update::InstallStrategy::DownloadOnly
+            && self.update.portable_done == manifest.version
+        {
+            self.update.mandatory_auto = false;
+            return;
+        }
+        if self.update.download.is_some() {
+            return;
+        }
+        if self.update.ready.is_none() {
+            self.begin_update_download();
+            return;
+        }
+        if self.update.ready_manifest.as_ref() != Some(&manifest) {
+            return;
+        }
+        if self.update.mandatory_install_attempted {
+            return;
+        }
+        if strategy == update::InstallStrategy::SelfReplace
+            && (!self.update_blockers().is_empty() || !self.can_close())
+        {
+            // Wait for the active job instead of failing the mandatory update.
+            return;
+        }
+        self.update.mandatory_install_attempted = true;
+        let closed = self.perform_update();
+        if self.update.error.is_some() {
+            self.update.mandatory_auto = false;
+        } else if strategy == update::InstallStrategy::SystemInstaller {
+            // The installer is open. Let the user finish it and reopen the app;
+            // blocking the old window would only hide the package manager.
+            self.update.mandatory_continue = true;
+            self.update.mandatory_auto = false;
+        } else if !closed {
+            // A job was still closing; try again after it is safe to close.
+            self.update.mandatory_install_attempted = false;
         }
     }
 
@@ -13398,10 +13571,17 @@ impl App {
         if let Some(notice) = self.update.notice.take() {
             self.toast(notice, false);
         }
-        if self.update.auto_check_pending {
+        let background_check_due = !self.update.auto_check_pending
+            && !self.update.check.running()
+            && self
+                .update
+                .background_check_at
+                .is_some_and(|at| Instant::now() >= at);
+        if self.update.auto_check_pending || background_check_due {
             self.check_for_updates(false);
         }
         self.poll_update();
+        self.drive_mandatory_update();
         self.poll_feedback();
         self.poll_join_versions();
         self.poll_installed_clients();

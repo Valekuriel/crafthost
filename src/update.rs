@@ -5,10 +5,12 @@
 //! never accepts an unverified build. A downloaded build is staged, checked
 //! again, and only then offered for installation.
 //!
-//! Windows and AppImage installs replace their own file through a helper mode
-//! of the new executable. Debian and RPM installs open the verified package in
-//! the system installer instead; Crafthost never runs a package manager as
-//! root. The running executable is never overwritten with a partial download.
+//! Installed Windows copies and AppImages replace their own file through a
+//! helper mode of the new executable. Installed Debian and RPM packages open
+//! the verified package in the system installer instead; Crafthost never runs
+//! a package manager as root. Portable copies only download the verified file
+//! and report its exact path. The running executable is never overwritten with
+//! a partial download.
 
 use std::ffi::OsString;
 use std::fs;
@@ -140,6 +142,25 @@ impl UpdateKind {
     }
 }
 
+/// How this copy of Crafthost is installed. Installed copies live in a PATH
+/// folder; portable copies sit in a folder the user chose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallMethod {
+    Installed,
+    Portable,
+}
+
+/// What the updater does with a verified package for this install.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallStrategy {
+    /// Replace the running executable and restart it.
+    SelfReplace,
+    /// Hand the verified package to the system or Android installer.
+    SystemInstaller,
+    /// Portable copy: keep the downloaded file and mark the update done.
+    DownloadOnly,
+}
+
 /// One downloadable package in the update feed.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct UpdateAsset {
@@ -175,6 +196,9 @@ pub struct Preferences {
     pub skipped_version: String,
     /// Set only after a helper relaunches the new executable successfully.
     pub last_success_version: String,
+    /// Version whose verified file a portable copy already downloaded. A
+    /// portable copy never replaces itself, so this marks that download done.
+    pub portable_done_version: String,
 }
 
 pub fn parse_version(raw: &str) -> Result<Version, String> {
@@ -348,6 +372,134 @@ fn linux_kind(
     None
 }
 
+/// Split a PATH-style value into folders. Windows uses semicolons and quotes;
+/// Linux uses colons. Empty entries are ignored.
+fn path_entries(path_value: &str) -> Vec<PathBuf> {
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    path_value
+        .split(separator)
+        .filter_map(|raw| {
+            let trimmed = raw.trim().trim_matches('"').trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(trimmed))
+            }
+        })
+        .collect()
+}
+
+fn normalized_path_text(path: &Path) -> String {
+    let mut text = path.to_string_lossy().replace('\\', "/");
+    if let Some(rest) = text.strip_prefix("//?/") {
+        text = rest.to_string();
+    }
+    while text.len() > 1 && text.ends_with('/') {
+        text.pop();
+    }
+    if cfg!(windows) {
+        text = text.to_ascii_lowercase();
+    }
+    text
+}
+
+/// Compare two folders. Windows ignores case, slash direction and a trailing
+/// separator. Both sides are canonicalized when they exist, so a symlink in a
+/// PATH folder still matches the real program location.
+fn same_path(left: &Path, right: &Path) -> bool {
+    if normalized_path_text(left) == normalized_path_text(right) {
+        return true;
+    }
+    match (fs::canonicalize(left), fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => normalized_path_text(&left) == normalized_path_text(&right),
+        _ => false,
+    }
+}
+
+/// True when the executable sits directly in one of the supplied PATH folders.
+/// An unrelated `crafthost` elsewhere on PATH never makes a portable copy look
+/// installed.
+pub fn executable_is_in_path(exe: &Path, path_value: &str) -> bool {
+    let Some(parent) = exe.parent() else {
+        return false;
+    };
+    path_entries(path_value)
+        .iter()
+        .any(|folder| same_path(parent, folder))
+}
+
+/// Decide installed versus portable from the running file, the PATH value and
+/// the explicit `portable.txt` marker. The inputs are separate so the decision
+/// is testable without touching the real environment.
+pub fn install_method_for(exe: &Path, path_value: &str, portable_marker: bool) -> InstallMethod {
+    if portable_marker {
+        InstallMethod::Portable
+    } else if executable_is_in_path(exe, path_value) {
+        InstallMethod::Installed
+    } else {
+        InstallMethod::Portable
+    }
+}
+
+/// PATH as this process sees it. Windows also reads the stored user PATH,
+/// because a fresh install or update may not be visible to the current shell
+/// environment yet.
+fn runtime_path_value() -> String {
+    let mut parts = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        parts.push(path.to_string_lossy().into_owned());
+    }
+    #[cfg(windows)]
+    if let Some(stored) = crate::cli::stored_user_path_text() {
+        parts.push(stored);
+    }
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    parts.join(&separator.to_string())
+}
+
+/// How the running copy is installed. Android is always an installed package;
+/// AppImages replace themselves whatever folder they live in.
+pub fn install_method() -> InstallMethod {
+    let kind = current_kind();
+    if kind == Some(UpdateKind::Apk) {
+        return InstallMethod::Installed;
+    }
+    if kind == Some(UpdateKind::AppImage) {
+        return InstallMethod::Portable;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return InstallMethod::Portable;
+    };
+    install_method_for(&exe, &runtime_path_value(), crate::cli::cli_path_portable())
+}
+
+/// What the updater must do for one package type and install method.
+pub fn install_strategy(kind: Option<UpdateKind>, method: InstallMethod) -> InstallStrategy {
+    match kind {
+        Some(UpdateKind::Apk) => InstallStrategy::SystemInstaller,
+        Some(UpdateKind::AppImage) => InstallStrategy::SelfReplace,
+        Some(UpdateKind::Deb | UpdateKind::Rpm) => {
+            if method == InstallMethod::Installed {
+                InstallStrategy::SystemInstaller
+            } else {
+                InstallStrategy::DownloadOnly
+            }
+        }
+        Some(UpdateKind::Windows) => {
+            if method == InstallMethod::Installed {
+                InstallStrategy::SelfReplace
+            } else {
+                InstallStrategy::DownloadOnly
+            }
+        }
+        None => InstallStrategy::DownloadOnly,
+    }
+}
+
+pub fn current_install_strategy() -> InstallStrategy {
+    install_strategy(current_kind(), install_method())
+}
+
 pub fn current_kind() -> Option<UpdateKind> {
     #[cfg(windows)]
     {
@@ -509,6 +661,11 @@ fn appimage_path() -> Option<PathBuf> {
 /// The file a self-replacing install must replace.
 pub fn self_update_target() -> Result<PathBuf, String> {
     match current_kind() {
+        Some(UpdateKind::Windows)
+            if install_strategy(current_kind(), install_method()) == InstallStrategy::DownloadOnly =>
+        {
+            Err("This is a portable copy. Crafthost downloads the verified update file instead of replacing this program.".to_string())
+        }
         Some(UpdateKind::Windows) => {
             std::env::current_exe().map_err(|error| format!("Could not locate the running Crafthost executable: {error}"))
         }
@@ -523,6 +680,41 @@ pub fn self_update_target() -> Result<PathBuf, String> {
         None => Err(
             "Crafthost cannot tell which package type this Linux install uses.".to_string(),
         ),
+    }
+}
+
+/// Plain-language write failure for update staging and replacing. A missing
+/// permission names the path and tells the user what to check.
+pub(crate) fn update_write_error(action: &str, path: &Path, error: &std::io::Error) -> String {
+    if crate::platform::is_not_writable(error) {
+        format!(
+            "Crafthost could not {action} {}: permission denied. Check that your user can write to that folder and close other copies of Crafthost, then try again.",
+            path.display()
+        )
+    } else {
+        format!("Crafthost could not {action} {}: {error}.", path.display())
+    }
+}
+
+/// ReplaceFileW reports access errors as text. Turn those into the same clear
+/// permission message as the other update write paths.
+#[cfg(windows)]
+fn replace_failure(target: &Path, error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    let denied = lower.contains("access is denied")
+        || lower.contains("zugriff verweigert")
+        || lower.contains("permission denied")
+        || lower.contains("(os error 5)");
+    if denied {
+        format!(
+            "Crafthost could not replace {}: permission denied. Check that your user can write to that folder and close other copies of Crafthost, then try again.",
+            target.display()
+        )
+    } else {
+        format!(
+            "Could not replace the running Crafthost executable at {}: {error}",
+            target.display()
+        )
     }
 }
 
@@ -809,8 +1001,9 @@ pub fn cleanup_stale() {
     // already valid at this point, so both are disposable.
     #[cfg(windows)]
     if let Ok(exe) = std::env::current_exe() {
+        // Keep the `.old` backup from the last successful swap. Only a stale
+        // `.new` sibling is incomplete and safe to remove.
         let _ = fs::remove_file(temporary_target_path(&exe));
-        let _ = fs::remove_file(backup_path(&exe));
         if let Some(dir) = exe.parent() {
             cleanup_release_files(dir, &exe);
         }
@@ -827,12 +1020,28 @@ pub fn cleanup_stale() {
     }
     // A staged update from an earlier session has no pending install any more.
     // Remove saved packages and partial downloads so the folder stays clean.
+    // A portable copy keeps the verified file it already marked as done.
     let dir = updates_dir();
+    let keep_portable = if current_install_strategy() == InstallStrategy::DownloadOnly {
+        let preferences = load_preferences();
+        if preferences.portable_done_version.is_empty() {
+            None
+        } else {
+            current_kind().and_then(|kind| {
+                staged_path_for_kind(kind, &preferences.portable_done_version, &dir).ok()
+            })
+        }
+    } else {
+        None
+    };
     let Ok(entries) = fs::read_dir(&dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        if keep_portable.as_deref() == Some(path.as_path()) {
+            continue;
+        }
         if path
             .file_name()
             .and_then(|name| name.to_str())
@@ -901,7 +1110,7 @@ fn download_asset_to(
         .parent()
         .ok_or_else(|| "The update has no target folder.".to_string())?;
     fs::create_dir_all(dir)
-        .map_err(|error| format!("Could not create {}: {error}", dir.display()))?;
+        .map_err(|error| update_write_error("create the update folder", dir, &error))?;
     if verify_asset(staged, asset).is_ok() {
         progress(1.0, "Using the already verified update");
         return Ok(staged.to_path_buf());
@@ -932,11 +1141,12 @@ fn download_asset_to(
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&part, fs::Permissions::from_mode(0o755))
-                .map_err(|error| format!("Could not make the update executable: {error}"))?;
+            fs::set_permissions(&part, fs::Permissions::from_mode(0o755)).map_err(|error| {
+                update_write_error("make the update executable at", &part, &error)
+            })?;
         }
         fs::rename(&part, staged)
-            .map_err(|error| format!("Could not stage the update: {error}"))?;
+            .map_err(|error| update_write_error("write the update file to", staged, &error))?;
         if kind == UpdateKind::Windows {
             cleanup_release_files(dir, staged);
         }
@@ -987,20 +1197,19 @@ pub fn download_update(
     download_asset_to(&asset, &manifest.version, &staged, kind, cancel, progress)
 }
 
-/// Start the staged executable in helper mode. It waits for this process to
-/// exit, verifies a copied sibling, installs it under the new release name,
-/// removes the old executable, and launches the new file with
-/// `--crafthost-updated <version>`.
-pub fn launch_helper(
+/// Build the helper command without starting it. The new executable starts in
+/// helper mode, waits for the old process, swaps the file and relaunches with
+/// `--crafthost-updated <version>`. Tests inspect this exact argument list
+/// without launching a process.
+pub fn helper_command(
+    kind: UpdateKind,
     staged: &Path,
     target: &Path,
     version: &str,
     sha256: &str,
     size: u64,
     parent_pid: u32,
-) -> Result<(), String> {
-    let kind = current_kind()
-        .ok_or_else(|| "Crafthost cannot tell which package type this install uses.".to_string())?;
+) -> Result<Command, String> {
     if !kind.replaces_itself() {
         return Err(format!(
             "This {} uses the system installer and does not replace its own file.",
@@ -1017,7 +1226,6 @@ pub fn launch_helper(
     if !target.is_file() {
         return Err("could not locate the running Crafthost executable".to_string());
     }
-    let _ = fs::remove_file(helper_error_path());
     let mut command = Command::new(staged);
     command
         .arg(HELPER_FLAG)
@@ -1035,13 +1243,45 @@ pub fn launch_helper(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
+    Ok(command)
+}
+
+/// Plain-language message when the helper cannot start, including the common
+/// permission case on a read-only or protected folder.
+fn helper_start_error(staged: &Path, error: &std::io::Error) -> String {
+    if crate::platform::is_not_writable(error) {
+        format!(
+            "Could not start the update helper from {}: permission denied. Check the folder and file permissions, then try again.",
+            staged.display()
+        )
+    } else {
+        format!(
+            "Could not start the update helper from {}: {error}",
+            staged.display()
+        )
+    }
+}
+
+/// Start the staged executable in helper mode.
+pub fn launch_helper(
+    staged: &Path,
+    target: &Path,
+    version: &str,
+    sha256: &str,
+    size: u64,
+    parent_pid: u32,
+) -> Result<(), String> {
+    let kind = current_kind()
+        .ok_or_else(|| "Crafthost cannot tell which package type this install uses.".to_string())?;
+    let mut command = helper_command(kind, staged, target, version, sha256, size, parent_pid)?;
+    let _ = fs::remove_file(helper_error_path());
     command
         .spawn()
-        .map_err(|error| format!("could not start the update helper: {error}"))?;
+        .map_err(|error| helper_start_error(staged, &error))?;
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn backup_path(target: &Path) -> PathBuf {
     let name = target
         .file_name()
@@ -1109,9 +1349,26 @@ fn wait_for_parent(pid: u32, timeout: Duration) -> Result<(), String> {
     Err("Crafthost did not exit in time; the update was not installed.".to_string())
 }
 
-/// Swap the verified AppImage into the launch path with one atomic rename. The
-/// new file is already complete and executable, so the launch path never shows
-/// a partial file.
+/// Keep the old AppImage as a backup, then swap the verified new file into the
+/// launch path with one atomic rename. The new file is already complete and
+/// executable, so the launch path never shows a partial file.
+#[cfg(target_os = "linux")]
+fn replace_appimage_files(target: &Path, staged: &Path) -> Result<(), String> {
+    let backup = backup_path(target);
+    let _ = fs::remove_file(&backup);
+    fs::copy(target, &backup)
+        .map_err(|error| update_write_error("back up the old AppImage at", &backup, &error))?;
+    if let Err(error) = fs::rename(staged, target) {
+        let _ = fs::remove_file(&backup);
+        return Err(update_write_error(
+            "replace the AppImage at",
+            target,
+            &error,
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn apply_appimage_helper(
     target: &Path,
@@ -1135,11 +1392,10 @@ fn apply_appimage_helper(
     wait_for_parent(parent_pid, Duration::from_secs(30))?;
     verify_file_parts(staged, sha256, size)?;
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(staged, fs::Permissions::from_mode(0o755))
-        .map_err(|error| format!("Could not make the new AppImage executable: {error}"))?;
-    fs::rename(staged, target).map_err(|error| {
-        format!("Could not replace the AppImage atomically: {error}. The old file was kept.")
+    fs::set_permissions(staged, fs::Permissions::from_mode(0o755)).map_err(|error| {
+        update_write_error("make the new AppImage executable at", staged, &error)
     })?;
+    replace_appimage_files(target, staged)?;
     Command::new(target)
         .arg(UPDATED_FLAG)
         .arg(version)
@@ -1199,9 +1455,7 @@ fn replace_executable_retry(
             }
         }
     }
-    Err(format!(
-        "could not replace the running Crafthost executable: {last_error}"
-    ))
+    Err(replace_failure(target, &last_error))
 }
 
 #[cfg(windows)]
@@ -1236,8 +1490,9 @@ fn apply_update_helper(
     let replace = (|| -> Result<(), String> {
         // Never expose a partially copied executable at the launch path:
         // copy and verify a sibling, then swap or rename it into place.
-        fs::copy(staged, &temporary)
-            .map_err(|error| format!("could not copy the verified update into place: {error}"))?;
+        fs::copy(staged, &temporary).map_err(|error| {
+            update_write_error("copy the verified update to", &temporary, &error)
+        })?;
         verify_file_parts(&temporary, sha256, size)?;
         if installed == target {
             replace_executable_retry(target, &temporary, &backup)?;
@@ -1246,11 +1501,13 @@ fn apply_update_helper(
             // expose a partial executable. Remove only a leftover from an
             // earlier attempt after the verified copy is ready.
             if installed.exists() {
-                fs::remove_file(&installed)
-                    .map_err(|error| format!("could not remove the old update file: {error}"))?;
+                fs::remove_file(&installed).map_err(|error| {
+                    update_write_error("remove the old update file at", &installed, &error)
+                })?;
             }
-            fs::rename(&temporary, &installed)
-                .map_err(|error| format!("could not install the verified update: {error}"))?;
+            fs::rename(&temporary, &installed).map_err(|error| {
+                update_write_error("install the verified update at", &installed, &error)
+            })?;
         }
         let mut relaunch = Command::new(&installed);
         relaunch
@@ -1288,7 +1545,8 @@ fn apply_update_helper(
         }
         return Err(error);
     }
-    let _ = fs::remove_file(backup);
+    // Keep the previous executable as `crafthost.exe.old` next to the new one.
+    // A later update replaces that one backup, so at most one old build stays.
     let _ = fs::remove_file(staged);
     if let Some(previous) = previous {
         let _ = fs::remove_file(previous);
@@ -1962,6 +2220,260 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"new executable");
         assert_eq!(fs::read(&backup).unwrap(), b"old executable");
         assert!(!replacement.exists(), "the sibling is consumed by the swap");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_search_matches_the_install_folder_and_ignores_case_and_quotes() {
+        let installed = Path::new(r"C:\Users\me\AppData\Local\Crafthost\crafthost.exe");
+        let path = r#"C:\Windows;C:\Tools;"C:\Users\ME\AppData\Local\Crafthost\""#;
+        assert!(
+            executable_is_in_path(installed, path),
+            "the installed folder on PATH must be recognised"
+        );
+        assert_eq!(
+            install_method_for(installed, path, false),
+            InstallMethod::Installed
+        );
+        let portable = Path::new(r"D:\Games\Crafthost\crafthost.exe");
+        assert!(!executable_is_in_path(portable, path));
+        assert_eq!(
+            install_method_for(portable, path, false),
+            InstallMethod::Portable
+        );
+        assert_eq!(
+            install_method_for(installed, path, true),
+            InstallMethod::Portable,
+            "portable.txt always opts out of installed behaviour"
+        );
+        assert!(
+            !executable_is_in_path(installed, r"C:\Users\me\AppData\Local\Other"),
+            "a sibling folder must not count as the install folder"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_path_search_matches_install_folders_and_not_portable_downloads() {
+        let installed = Path::new("/usr/bin/crafthost");
+        let path = "/usr/local/bin:/usr/bin:/bin";
+        assert!(executable_is_in_path(installed, path));
+        assert_eq!(
+            install_method_for(installed, path, false),
+            InstallMethod::Installed
+        );
+        let local = Path::new("/usr/local/bin/crafthost");
+        assert!(executable_is_in_path(local, path));
+        let portable = Path::new("/home/alex/Downloads/Crafthost/crafthost");
+        assert!(!executable_is_in_path(portable, path));
+        assert_eq!(
+            install_method_for(portable, path, false),
+            InstallMethod::Portable
+        );
+        assert_eq!(
+            install_method_for(installed, path, true),
+            InstallMethod::Portable
+        );
+    }
+
+    #[test]
+    fn path_comparison_handles_trailing_slashes_and_canonical_paths() {
+        let dir = scratch("path-compare");
+        assert!(same_path(&dir, &dir));
+        let with_slash = PathBuf::from(format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR));
+        assert!(same_path(&dir, &with_slash));
+        let other = scratch("path-compare-other");
+        assert!(!same_path(&dir, &other));
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(other);
+    }
+
+    #[test]
+    fn install_strategy_separates_installed_and_portable_copies() {
+        assert_eq!(
+            install_strategy(Some(UpdateKind::Windows), InstallMethod::Installed),
+            InstallStrategy::SelfReplace
+        );
+        assert_eq!(
+            install_strategy(Some(UpdateKind::Windows), InstallMethod::Portable),
+            InstallStrategy::DownloadOnly
+        );
+        for kind in [UpdateKind::Deb, UpdateKind::Rpm] {
+            assert_eq!(
+                install_strategy(Some(kind), InstallMethod::Installed),
+                InstallStrategy::SystemInstaller
+            );
+            assert_eq!(
+                install_strategy(Some(kind), InstallMethod::Portable),
+                InstallStrategy::DownloadOnly
+            );
+        }
+        assert_eq!(
+            install_strategy(Some(UpdateKind::AppImage), InstallMethod::Portable),
+            InstallStrategy::SelfReplace,
+            "an AppImage always replaces itself"
+        );
+        assert_eq!(
+            install_strategy(Some(UpdateKind::Apk), InstallMethod::Portable),
+            InstallStrategy::SystemInstaller,
+            "Android hands the APK to the package installer"
+        );
+    }
+
+    #[test]
+    fn helper_command_has_the_exact_arguments_for_the_staged_build() {
+        let dir = scratch("helper-command");
+        let staged = dir.join("crafthost-9.9.9-windows-x64.exe");
+        let target = dir.join("crafthost.exe");
+        fs::write(&staged, b"new build").unwrap();
+        fs::write(&target, b"old build").unwrap();
+        let hash = "a".repeat(64);
+
+        let command = helper_command(
+            UpdateKind::Windows,
+            &staged,
+            &target,
+            "9.9.9",
+            &hash,
+            123,
+            4242,
+        )
+        .expect("valid helper command");
+        assert_eq!(command.get_program(), staged.as_os_str());
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                HELPER_FLAG.to_string(),
+                target.to_string_lossy().into_owned(),
+                staged.to_string_lossy().into_owned(),
+                "9.9.9".to_string(),
+                hash,
+                "123".to_string(),
+                "4242".to_string(),
+            ]
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn helper_command_refuses_invalid_requests_before_starting_a_process() {
+        let dir = scratch("helper-invalid");
+        let staged = dir.join("staged.exe");
+        let target = dir.join("crafthost.exe");
+        fs::write(&staged, b"new build").unwrap();
+        fs::write(&target, b"old build").unwrap();
+        let hash = "b".repeat(64);
+
+        let error =
+            helper_command(UpdateKind::Deb, &staged, &target, "9.9.9", &hash, 10, 1).unwrap_err();
+        assert!(error.contains("system installer"), "{error}");
+
+        assert!(helper_command(
+            UpdateKind::Windows,
+            &staged,
+            &target,
+            "not-a-version",
+            &hash,
+            10,
+            1
+        )
+        .is_err());
+        assert!(helper_command(
+            UpdateKind::Windows,
+            &staged,
+            &target,
+            "9.9.9",
+            "short",
+            10,
+            1
+        )
+        .is_err());
+        assert!(
+            helper_command(UpdateKind::Windows, &staged, &target, "9.9.9", &hash, 0, 1).is_err()
+        );
+        let missing = dir.join("missing.exe");
+        let error = helper_command(
+            UpdateKind::Windows,
+            &missing,
+            &target,
+            "9.9.9",
+            &hash,
+            10,
+            1,
+        )
+        .unwrap_err();
+        assert!(error.contains("missing"), "{error}");
+        let error = helper_command(
+            UpdateKind::Windows,
+            &staged,
+            &missing,
+            "9.9.9",
+            &hash,
+            10,
+            1,
+        )
+        .unwrap_err();
+        assert!(error.contains("running Crafthost executable"), "{error}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn helper_start_and_write_errors_explain_permission_problems() {
+        let staged = Path::new("/opt/crafthost/crafthost-9.9.9-windows-x64.exe");
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let started = helper_start_error(staged, &denied);
+        assert!(started.contains("permission denied"), "{started}");
+        assert!(started.contains(&staged.display().to_string()), "{started}");
+        let other = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
+        let missing = helper_start_error(staged, &other);
+        assert!(missing.contains("gone"), "{missing}");
+
+        let path = Path::new("/usr/local/bin/crafthost");
+        let write = update_write_error("replace the update at", path, &denied);
+        assert!(write.contains("permission denied"), "{write}");
+        assert!(write.contains("Check that your user can write"), "{write}");
+        let full = update_write_error(
+            "write the update file to",
+            path,
+            &std::io::Error::other("disk full"),
+        );
+        assert!(full.contains("disk full"), "{full}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replace_failure_explains_windows_access_denied() {
+        let target = Path::new(r"C:\Program Files\Crafthost\crafthost.exe");
+        let message = replace_failure(target, "Access is denied. (os error 5)");
+        assert!(message.contains("permission denied"), "{message}");
+        assert!(message.contains(&target.display().to_string()), "{message}");
+        let other = replace_failure(target, "The process cannot access the file");
+        assert!(
+            other.contains("could not") || other.contains("Could not"),
+            "{other}"
+        );
+        assert!(other.contains("process cannot access"), "{other}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn appimage_replacement_keeps_the_old_file_as_backup() {
+        let dir = scratch("appimage-backup");
+        let target = dir.join("Crafthost.AppImage");
+        let staged = dir.join(".Crafthost.AppImage.new");
+        fs::write(&target, b"old appimage").unwrap();
+        fs::write(&staged, b"new appimage").unwrap();
+
+        replace_appimage_files(&target, &staged).unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"new appimage");
+        assert_eq!(fs::read(backup_path(&target)).unwrap(), b"old appimage");
+        assert!(!staged.exists(), "the verified new file becomes the target");
         let _ = fs::remove_dir_all(dir);
     }
 }

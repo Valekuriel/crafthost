@@ -524,12 +524,30 @@ function Get-AmberAt([int]$x, [int]$y) {
     }
 }
 
+# Some cold boots show an Android "isn't responding" dialog for the launcher.
+# It dims the app and blocks taps, so dismiss it with Wait before probing.
+function Clear-SystemAnr {
+    $dump = Invoke-Adb -Arguments @("shell", "dumpsys", "window") -TimeoutSeconds 10
+    if ($dump.TimedOut) {
+        return $false
+    }
+    $text = ($dump.Output -join "`n")
+    if ($text -notmatch 'mCurrentFocus=.*Application Not Responding') {
+        return $false
+    }
+    Write-Log "System ANR dialog is in front; tapping Wait."
+    Tap 334 1273 "Wait in system ANR dialog"
+    Start-Sleep -Seconds 1
+    return $true
+}
+
 function Wait-AmberAt([int]$x, [int]$y, [int]$timeoutSeconds, [string]$what) {
     $deadline = (Get-Date).AddSeconds($timeoutSeconds)
     while ((Get-Date) -lt $deadline) {
         if (Get-AmberAt $x $y) {
             return $true
         }
+        $null = Clear-SystemAnr
         Start-Sleep -Milliseconds 1200
     }
     Write-Log "Did not see $what at ($x,$y) within $timeoutSeconds s."
@@ -695,7 +713,7 @@ try {
     # Step 2: start 0.4.3 and accept the terms dialog.
     Write-Log "Step 2: start Crafthost 0.4.3 and open Crafthost settings"
     Start-CrafthostApp
-    if (Wait-AmberAt $tapTermsAccept[0] $tapTermsAccept[1] 40 "the Accept button of the terms dialog") {
+    if (Wait-AmberAt $tapTermsAccept[0] $tapTermsAccept[1] 90 "the Accept button of the terms dialog") {
         Tap $tapTermsAccept[0] $tapTermsAccept[1] "Accept terms"
         Start-Sleep -Seconds 3
     } else {
@@ -740,29 +758,41 @@ try {
         } elseif ($top -match 'com\.android\.vending/') {
             if (((Get-Date) - $vendingHandledAt).TotalSeconds -gt 8) {
                 Write-Log "Google Play Protect scan dialog is in front; choosing install without scanning."
-                Tap $tapPlayProtectMore[0] $tapPlayProtectMore[1] "More details in Play Protect dialog"
-                Start-Sleep -Seconds 1
-                Tap $tapPlayProtectInstallAnyway[0] $tapPlayProtectInstallAnyway[1] "Install without scanning"
-                Start-Sleep -Seconds 4
+                # Let the dialog finish its entrance animation before tapping it.
+                Start-Sleep -Seconds 2
+                if ((Get-TopActivity) -match 'com\.android\.vending/') {
+                    Tap $tapPlayProtectMore[0] $tapPlayProtectMore[1] "More details in Play Protect dialog"
+                    Start-Sleep -Seconds 1
+                    Tap $tapPlayProtectInstallAnyway[0] $tapPlayProtectInstallAnyway[1] "Install without scanning"
+                    Start-Sleep -Seconds 4
+                }
                 $vendingHandledAt = Get-Date
             }
         } elseif ($top -match 'packageinstaller/') {
-            if (-not $installerDialogHandled) {
-                Write-Log "Android package installer is in front; confirming Update."
+            $sinceInstallerHandled = ((Get-Date) - $installerHandlerAt).TotalSeconds
+            if (-not $installerDialogHandled -or $sinceInstallerHandled -gt 12) {
+                if ($installerDialogHandled) {
+                    Write-Log "Android package installer is still in front; confirming Update again."
+                } else {
+                    Write-Log "Android package installer is in front; confirming Update."
+                }
                 Start-Sleep -Seconds 1
                 Tap $tapInstallerUpdate[0] $tapInstallerUpdate[1] "Update in Android package installer"
                 Start-Sleep -Seconds 3
                 $installerDialogHandled = $true
                 $installerHandlerAt = Get-Date
-            } elseif (((Get-Date) - $installerHandlerAt).TotalSeconds -gt 45) {
-                Write-Log "Android package installer is still in front; checking the version again."
-                $installerHandlerAt = Get-Date
             }
         } elseif ($top -match 'com\.crafthost\.android/\.MainActivity') {
-            # Still in the app: tap the download / Open installer position every cycle.
-            # During the download this spot is empty (Cancel download sits to the right).
-            Tap $tapUpdateButton[0] $tapUpdateButton[1] "Download update / Open installer"
-            Start-Sleep -Seconds 4
+            if (-not $installerDialogHandled) {
+                # Still in the app before the installer opened: tap the download / Open installer
+                # position every cycle. During the download this spot is empty (Cancel sits right).
+                Tap $tapUpdateButton[0] $tapUpdateButton[1] "Download update / Open installer"
+                Start-Sleep -Seconds 4
+            } else {
+                # The installer confirmation was already sent; wait for the package swap
+                # instead of opening a second installer dialog over the running install.
+                Start-Sleep -Seconds 2
+            }
         } else {
             Write-Log "Current activity while waiting for the update: $top"
             Start-Sleep -Seconds 2

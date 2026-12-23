@@ -3557,10 +3557,31 @@ pub fn verify_cli_path() -> Result<String, String> {
     verify_cli_path_at(&exe, &stored)
 }
 
+/// The folder where the Windows installer puts the normal copy. Only this
+/// folder is added to PATH on first start without an explicit `mode install`.
+/// A copy in any other folder stays portable and leaves PATH unchanged.
+#[cfg(windows)]
+fn is_standard_install_folder(folder: &Path) -> bool {
+    dirs::data_local_dir().is_some_and(|base| {
+        path_equal(
+            &base.join("Crafthost").to_string_lossy(),
+            &folder.to_string_lossy(),
+        )
+    })
+}
+
+/// Stored Windows user PATH for update detection. `None` when the registry
+/// cannot be read, so detection falls back to this process's PATH.
+#[cfg(windows)]
+pub(crate) fn stored_user_path_text() -> Option<String> {
+    read_user_path().ok()
+}
+
 /// First-start and post-update repair. It runs on every desktop start: it
 /// checks the stable launcher, de-duplicates and cleans the stored user PATH,
 /// writes only when something changed, and confirms the registry kept it.
-/// A portable copy is never touched.
+/// A portable copy is never touched. A folder that is neither on PATH nor the
+/// standard installer folder is portable, so it also stays out of PATH.
 pub fn ensure_cli_path_on_start() -> Result<bool, String> {
     if cli_path_portable() {
         return Ok(false);
@@ -3568,13 +3589,24 @@ pub fn ensure_cli_path_on_start() -> Result<bool, String> {
     #[cfg(windows)]
     {
         let result = (|| -> Result<bool, String> {
+            let current = std::env::current_exe()
+                .map_err(|error| format!("could not find the program file: {error}"))?;
+            let current_folder = current
+                .parent()
+                .ok_or_else(|| "could not find the program folder.".to_string())?;
+            let stored = read_user_path().map_err(failure_text)?;
+            let already_in_path = normalized_path_entries(&stored)
+                .iter()
+                .any(|entry| path_equal(entry, &current_folder.to_string_lossy()));
+            if !already_in_path && !is_standard_install_folder(current_folder) {
+                return Ok(false);
+            }
             let exe = ensure_installed_exe()?;
             let folder = exe
                 .parent()
                 .ok_or_else(|| "could not find the program folder.".to_string())?
                 .to_string_lossy()
                 .into_owned();
-            let stored = read_user_path().map_err(failure_text)?;
             let (updated, changed) = path_with_folder(&stored, &folder);
             if updated.chars().count() > MAX_USER_PATH_CHARS {
                 return Err(format!(
@@ -3621,10 +3653,13 @@ pub fn cli_path_status() -> CliPathStatus {
         }
         match read_user_path() {
             Ok(path) => {
-                if !normalized_path_entries(&path)
+                let in_path = normalized_path_entries(&path)
                     .iter()
-                    .any(|entry| path_equal(entry, &folder))
-                {
+                    .any(|entry| path_equal(entry, &folder));
+                if !in_path && !is_standard_install_folder(Path::new(&folder)) {
+                    return CliPathStatus::Portable;
+                }
+                if !in_path {
                     return CliPathStatus::NotInPath {
                         error: last_path_error(),
                     };
@@ -3838,6 +3873,14 @@ fn mode_install(out: &mut dyn Write) -> Result<(), Failure> {
     if changed {
         write_user_path(&updated)?;
     }
+    // An explicit install removes the portable marker, so the copy stays on
+    // PATH after the next start.
+    for marker in ["portable.txt", "crafthost-portable.txt"] {
+        let path = folder.join(marker);
+        if path.is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
     let version =
         verify_cli_path().unwrap_or_else(|_| format!("Crafthost {}", crate::version::VERSION));
     let _ = writeln!(out, "{} is in the user PATH.", folder.display());
@@ -3860,12 +3903,35 @@ fn mode_portable(path: Option<&Path>, out: &mut dyn Write) -> Result<(), Failure
     let mut entries = normalized_path_entries(&read_user_path()?);
     let before = entries.len();
     entries.retain(|entry| !path_equal(entry, &folder_text));
+    // Mark this copy portable when the command targets the running file. The
+    // marker keeps PATH unchanged on later starts, even in the installer folder.
+    let current_folder = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    if path.is_none()
+        || current_folder
+            .as_deref()
+            .is_some_and(|current| path_equal(&current.to_string_lossy(), &folder_text))
+    {
+        fs::write(
+            folder.join("portable.txt"),
+            "Portable copy: Crafthost keeps PATH unchanged.\n",
+        )
+        .map_err(|error| {
+            Failure::new(format!(
+                "could not write {}: {error}",
+                folder.join("portable.txt").display()
+            ))
+        })?;
+    }
     if entries.len() == before {
         let _ = writeln!(out, "{} is not in the user PATH.", folder.display());
+        let _ = writeln!(out, "Marked this copy as portable.");
         return Ok(());
     }
     write_user_path(&join_path(&entries))?;
     let _ = writeln!(out, "Removed {} from the user PATH.", folder.display());
+    let _ = writeln!(out, "Marked this copy as portable.");
     let _ = writeln!(out, "Open a new terminal for the change to take effect.");
     Ok(())
 }

@@ -108,11 +108,15 @@ matching `Open CLI` button, which opens a separate terminal running that same
 menu. Long commands print background progress and can be interrupted with
 Ctrl+C.
 
-`mode install` adds the executable's folder to the Windows user PATH;
-`mode portable` removes it again. Neither asks you to edit PATH by hand. On
-Linux, change PATH in your shell profile instead. `completions` writes the
-shell-specific script and, for bash, zsh and PowerShell, adds one marked block
-that sources it. Open a new terminal after installing completion.
+`mode install` adds the executable's folder to the Windows user PATH and
+removes the portable marker; `mode portable` removes the folder from PATH and
+writes `portable.txt` beside the executable so later starts leave PATH alone.
+Neither asks you to edit PATH by hand. On first start, Crafthost adds only the
+normal installer folder (`%LOCALAPPDATA%\Crafthost`) or a folder that is
+already on PATH; a copy in any other folder stays portable. On Linux, change
+PATH in your shell profile instead. `completions` writes the shell-specific
+script and, for bash, zsh and PowerShell, adds one marked block that sources
+it. Open a new terminal after installing completion.
 
 Linux support
 --------------
@@ -337,9 +341,17 @@ routes `/download/windows-x64`, `/download/linux-deb`, `/download/linux-rpm`,
 The check uses the Crafthost site's release manifest at
 `https://crafthost.freebuff.site/updates.json` with a short timeout and a
 16 KiB response cap. The live endpoint serves the published release, and the
-checks below prove the client path against a loopback server. A missing endpoint, offline network or malformed response
-only shows an informational message; it never blocks the app or prevents a
-manual retry.
+checks below prove the client path against a loopback server. One check runs
+at startup and a background check repeats every six hours while the app stays
+open. A missing endpoint, offline network or malformed response only shows an
+informational message; it never blocks the app or prevents a manual retry.
+
+The updater decides installed versus portable from the running file. A copy
+whose folder is on PATH (for example `%LOCALAPPDATA%\Crafthost`,
+`/usr/bin` or `/usr/local/bin`) is installed. A copy in a freely chosen folder,
+or any copy with `portable.txt` beside it, is portable. Windows ignores case,
+quotes and trailing separators in PATH entries and compares canonical paths;
+Linux compares the executable's folder with the `PATH` entries.
 
 The manifest is exactly:
 
@@ -380,17 +392,23 @@ selects its own entry and rejects the feed if that entry is missing. The
 download is written to a `.part` file, checked, and only then renamed to the
 staged name. A failed or cancelled download removes the part file.
 
-Windows keeps its existing helper flow: it waits for the old process, verifies
-the staged EXE again, installs it under the new release name and relaunches it.
-An AppImage downloads the new file next to the old one, verifies the SHA-256,
-and a helper replaces the old file with one atomic rename, then relaunches it.
-The launch path never contains a partly written file. A .deb or .rpm download is
-verified in the same way; **Open installer** hands it to the desktop's system
-installer and the card also shows the exact copyable command (`sudo apt install`,
-`sudo dnf install --nogpgcheck`, or `sudo zypper install --allow-unsigned-rpm`). Crafthost
-never calls a package manager as root. A helper failure is recorded for the next
-launch instead of being silent. The Windows self-replace and the AppImage
-helper are mock-tested here; a real release install still needs a real run.
+Installed copies install updates themselves. On Windows, the helper waits for
+the old process, verifies the staged EXE again, swaps it into place with the
+old file kept as `crafthost.exe.old`, and relaunches it. An AppImage downloads
+the new file next to the old one, verifies the SHA-256, keeps the old file as a
+`.old` backup, and a helper replaces the target with one atomic rename, then
+relaunches it. The launch path never contains a partly written file. An
+installed .deb or .rpm package uses the existing system installer route:
+**Open installer** hands the verified package to the desktop's system
+installer and the card also shows the exact copyable command (`sudo apt
+install`, `sudo dnf install --nogpgcheck`, or `sudo zypper install
+--allow-unsigned-rpm`). Crafthost never calls a package manager as root. A
+portable copy downloads and verifies the file, names its exact path in the app,
+and stores the version as done in `update-state.json`; it does not replace
+itself. Permission failures and write errors name the path and what to check.
+A helper failure is recorded for the next launch instead of being silent. The
+Windows self-replace and the AppImage helper are mock-tested here; a real
+release install still needs a real run.
 
 If any server is running, **Install and restart** first names every affected
 server and asks. **Update on exit** is the safe choice: the verified update is
@@ -400,8 +418,13 @@ seconds until it exits before replacing the executable; if one does not finish
 stopping, the update is cancelled instead of killing it. The app refuses to
 install while a Java/runtime or software install, restore, migration, backup,
 file/catalog install, playit.gg claim, or tunnel connection is still in flight.
-A skipped version is stored in `update-state.json` and is not offered
-automatically again; manual checks still show it. After a successful relaunch,
+A mandatory update starts its download and install without blocking the normal
+window first. The blocking **Mandatory update** screen appears only when the
+download or install fails; the user can retry or continue for this session. A
+portable mandatory copy downloads the verified file, names the path and marks
+it done without blocking. A skipped version is stored in `update-state.json`
+and is not offered automatically again; manual checks still show it. After a
+successful relaunch,
 Crafthost settings shows **Updated to** the new version, and a short **What's
 new** window lists the changes for that version once. Its content is compiled
 into the app (no network call and no HTML); the last version the user ran is

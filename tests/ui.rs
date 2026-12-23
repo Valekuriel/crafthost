@@ -19744,6 +19744,54 @@ fn update_download_verifies_hash_and_exposes_a_ready_staged_file() {
     server.join().unwrap();
 }
 
+#[test]
+fn portable_mandatory_update_downloads_to_a_named_path_and_marks_it_done() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.update.install_method_override = Some(update::InstallMethod::Portable);
+    let bytes = b"portable update bytes";
+    let (url, server) = serve_update(bytes.to_vec(), "application/octet-stream");
+    let mut manifest = update_test_manifest("9.9.9", &url, bytes);
+    manifest.mandatory = true;
+    // Place the manifest directly and exercise the normal download completion
+    // path: a portable copy downloads the verified file and marks it done.
+    app.update.found = Some(manifest);
+    app.update.mandatory_auto = true;
+    app.begin_update_download();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.update.portable_done != "9.9.9" {
+        app.tick(&ctx);
+        assert!(
+            Instant::now() < deadline,
+            "portable update did not finish: {:?}",
+            app.update.error
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    app.tick(&ctx);
+    let path = app.update.ready.clone().expect("verified portable file");
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(update::load_preferences().portable_done_version, "9.9.9");
+    assert!(
+        app.toasts
+            .iter()
+            .any(|toast| toast.text.contains(&path.display().to_string())),
+        "the user must see where the portable update was saved: {:?}",
+        app.toasts
+            .iter()
+            .map(|toast| &toast.text)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        app.update.portable_done == "9.9.9" && app.update.error.is_none(),
+        "a portable download is marked done and never treated as an install failure"
+    );
+    server.join().unwrap();
+}
+
 #[cfg(windows)]
 #[test]
 fn update_on_exit_with_a_running_server_keeps_it_running() {
@@ -19759,6 +19807,7 @@ fn update_on_exit_with_a_running_server_keeps_it_running() {
     let runtime = Runtime::new(&ctx);
     runtime.shared.lock().status = Status::Running;
     app.runtimes.insert("update-running".to_string(), runtime);
+    app.update.install_method_override = Some(update::InstallMethod::Installed);
     app.update.ready = Some(update::staged_path("9.9.9"));
 
     app.request_update_on_exit();
@@ -19806,6 +19855,7 @@ fn update_install_is_refused_while_a_runtime_job_is_mid_flight() {
     app.update.found = Some(manifest.clone());
     app.update.ready = Some(ready);
     app.update.ready_manifest = Some(manifest);
+    app.update.install_method_override = Some(update::InstallMethod::Installed);
     let job = running_job(
         Some("update-blocked"),
         Some(&dir),

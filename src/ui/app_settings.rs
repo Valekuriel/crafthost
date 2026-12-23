@@ -1080,14 +1080,23 @@ impl App {
             .latest_manifest
             .clone()
             .or_else(|| self.update.found.clone());
-        let system_installer = install_kind.is_some_and(crate::update::kind_uses_system_installer);
+        let strategy = self.update_strategy();
+        let system_installer = strategy == crate::update::InstallStrategy::SystemInstaller;
+        let portable = strategy == crate::update::InstallStrategy::DownloadOnly;
         let install_command = self.update.ready.as_ref().and_then(|path| {
-            install_kind.and_then(|kind| crate::update::install_command(kind, path))
+            system_installer
+                .then(|| install_kind.and_then(|kind| crate::update::install_command(kind, path)))
+                .flatten()
         });
         let current = crate::update::current_version().to_string();
         let checking = self.update.check.running();
         let found = self.update.found.clone();
-        let ready = self.update.ready.is_some();
+        let ready_path = self.update.ready.clone();
+        let ready = ready_path.is_some();
+        let portable_done = portable
+            && found
+                .as_ref()
+                .is_some_and(|manifest| self.update.portable_done == manifest.version);
         let mandatory = found.as_ref().is_some_and(|manifest| manifest.mandatory);
         let skipped = !mandatory
             && found
@@ -1230,7 +1239,24 @@ impl App {
                 );
             } else if let Some(manifest) = &found {
                 ui.label(
-                    RichText::new(if ready && install_kind == Some(crate::update::UpdateKind::Apk) {
+                    RichText::new(if ready && portable {
+                        match (&ready_path, portable_done) {
+                            (Some(path), true) => format!(
+                                "Version {} is downloaded and verified at {}. Crafthost marked this update as done. Replace this portable copy with the downloaded file when convenient.",
+                                manifest.version,
+                                path.display()
+                            ),
+                            (Some(path), false) => format!(
+                                "Version {} is downloaded and verified at {}.",
+                                manifest.version,
+                                path.display()
+                            ),
+                            (None, _) => format!(
+                                "Version {} is available from the Crafthost site.",
+                                manifest.version
+                            ),
+                        }
+                    } else if ready && install_kind == Some(crate::update::UpdateKind::Apk) {
                         format!(
                             "Version {} is downloaded and SHA-256 verified. Open it with the Android installer.",
                             manifest.version
@@ -1313,6 +1339,14 @@ impl App {
                     .size(10.5)
                     .color(theme::muted()),
                 );
+            } else if portable {
+                ui.label(
+                    RichText::new(
+                        "Portable copy: Crafthost downloads the verified update file to its own updates folder and shows the exact path. It does not replace this copy automatically. Copy the downloaded file over your portable program when convenient.",
+                    )
+                    .size(10.5)
+                    .color(theme::muted()),
+                );
             } else if system_installer {
                 ui.label(
                     RichText::new(
@@ -1343,7 +1377,15 @@ impl App {
             if found.is_some() {
                 ui.add_space(2.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ready && system_installer {
+                    if portable {
+                        if ready {
+                            theme::chip(ui, "Downloaded", theme::accent());
+                        } else if self.update.download.is_none()
+                            && theme::primary_button(ui, "Download update").clicked()
+                        {
+                            download = true;
+                        }
+                    } else if ready && system_installer {
                         if theme::primary_button(ui, "Open installer").clicked() {
                             install = true;
                         }
@@ -1369,7 +1411,7 @@ impl App {
                         skip = Some(true);
                     }
                 });
-                if !system_installer {
+                if !system_installer && !portable {
                     help_text(
                         ui,
                         "Install and restart restarts Crafthost and keeps running servers running. Update on exit waits until you close the app. Skip this version hides automatic offers; manual checks still show it.",
@@ -1396,7 +1438,9 @@ impl App {
                 });
             }
             ui.label(
-                RichText::new(if install_kind == Some(crate::update::UpdateKind::Apk) {
+                RichText::new(if portable {
+                    "The update comes from the Crafthost site. Crafthost verifies the download's SHA-256 and keeps the file for you. A portable copy never replaces itself."
+                } else if install_kind == Some(crate::update::UpdateKind::Apk) {
                     "The APK comes from the Crafthost site. Crafthost verifies its SHA-256 and hands it to the Android package installer."
                 } else if system_installer {
                     "The package comes from the Crafthost site. Crafthost verifies its SHA-256 and hands it to your system installer. It never runs the package manager as root. If no installer appears, the exact command is shown above."
@@ -1445,6 +1489,17 @@ impl App {
         if !manifest.mandatory || self.update.mandatory_continue {
             return false;
         }
+        let strategy = self.update_strategy();
+        if strategy == crate::update::InstallStrategy::DownloadOnly
+            && self.update.portable_done == manifest.version
+        {
+            return false;
+        }
+        // An automatic attempt must not block the normal window. Only a failed
+        // download or install brings this screen forward.
+        if self.update.mandatory_auto && self.update.error.is_none() {
+            return false;
+        }
         crate::ui::title_bar::show(ctx, |_| {});
         let progress = self.update.download.as_ref().and_then(|download| {
             download
@@ -1454,8 +1509,8 @@ impl App {
                 .map(|guard| (guard.fraction, guard.message.clone()))
         });
         let ready = self.update.ready.is_some();
-        let failed =
-            self.update.error.is_some() && self.update.error_title == "Update download failed";
+        let failed = self.update.error.is_some();
+        let download_failed = self.update.error_title == "Update download failed";
         let mut update_now = false;
         let mut retry = false;
         let mut keep_working = false;
@@ -1509,14 +1564,24 @@ impl App {
                             } else if failed {
                                 ui.label(
                                     RichText::new(format!(
-                                        "The download failed: {}",
+                                        "{}: {}",
+                                        if download_failed {
+                                            "The download failed"
+                                        } else {
+                                            "The update could not be installed"
+                                        },
                                         self.update.error.as_deref().unwrap_or("unknown error")
                                     ))
                                     .size(11.0)
                                     .color(theme::red()),
                                 );
                                 ui.add_space(8.0);
-                                if theme::primary_button(ui, "Retry download").clicked() {
+                                let retry_label = if download_failed {
+                                    "Retry download"
+                                } else {
+                                    "Retry update"
+                                };
+                                if theme::primary_button(ui, retry_label).clicked() {
                                     retry = true;
                                 }
                                 if theme::ghost_button(ui, "Continue for this session").clicked() {
@@ -1541,11 +1606,25 @@ impl App {
                 });
             });
         if retry {
-            self.begin_update_download();
+            self.update.error = None;
+            self.update.error_title.clear();
+            self.update.mandatory_auto = true;
+            self.update.mandatory_install_attempted = false;
+            if self.update.ready.is_none() {
+                self.begin_update_download();
+            }
         }
         if update_now {
+            self.update.mandatory_auto = true;
+            self.update.mandatory_install_attempted = false;
             if self.update.ready.is_some() {
                 self.request_update_install();
+                if self.update.error.is_none()
+                    && self.update_strategy() == crate::update::InstallStrategy::SystemInstaller
+                {
+                    self.update.mandatory_continue = true;
+                    self.update.mandatory_auto = false;
+                }
             } else {
                 self.begin_update_download();
             }
