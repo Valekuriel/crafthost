@@ -9,9 +9,9 @@ Android is really ready, then runs the complete test:
 
 1. Installs the old Crafthost 0.4.3 APK from dist (fresh app data).
 2. Starts the app, opens Hub -> Settings -> Updates, starts the in-app update
-   to 0.4.6 and finishes the Android package installer dialogs.
+   to 0.4.7 and finishes the Android package installer dialogs.
 3. Checks with "dumpsys package com.crafthost.android" that versionName is
-   0.4.6 and versionCode is 406, then starts the app as 0.4.6.
+   0.4.7 and versionCode is 407, then starts the app as 0.4.7.
 4. Creates a Paper server in the app and checks that the server page opens
    instead of a "Read-only file system" error.
 
@@ -42,10 +42,10 @@ back to the old 0.4.3 APK when it differs, so the update test never installs
 the new build directly.
 
 .PARAMETER ExpectedVersion
-Version that the in-app update must install. Defaults to 0.4.6.
+Version that the in-app update must install. Defaults to 0.4.7.
 
 .PARAMETER ExpectedVersionCode
-versionCode that the in-app update must install. Defaults to 406.
+versionCode that the in-app update must install. Defaults to 407.
 
 .PARAMETER SkipServerTest
 Stops after the in-app update test.
@@ -62,8 +62,8 @@ param(
     [string]$Sdk = "C:\Users\Joris\AppData\Local\Android\Sdk",
     [string]$OldApkPath = "",
     [string]$LatestApkPath = "",
-    [string]$ExpectedVersion = "0.4.6",
-    [int]$ExpectedVersionCode = 406,
+    [string]$ExpectedVersion = "0.4.7",
+    [int]$ExpectedVersionCode = 407,
     [int]$BootTimeoutSeconds = 360,
     [int]$AdbTimeoutSeconds = 20,
     [int]$InstallTimeoutSeconds = 240,
@@ -909,7 +909,7 @@ try {
         Fail "The in-app update to $ExpectedVersion (versionCode $ExpectedVersionCode) was not installed within $UpdateTimeoutSeconds s (installed version: $shown)."
     }
 
-    # Step 4: close the installer, start the app again and check that 0.4.6 runs.
+    # Step 4: close the installer, start the app again and check that 0.4.7 runs.
     Write-Log "Step 4: start the updated app"
     $top = Get-TopActivity
     if ($top -notmatch 'com\.crafthost\.android/\.MainActivity') {

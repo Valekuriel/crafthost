@@ -199,8 +199,17 @@ It does not publish a release. Each package installs the same single binary at
 `/usr/bin/crafthost`, a desktop entry and a 256 px icon. The AppImage also adds
 its menu entry and icon to `$XDG_DATA_HOME` on first run.
 
-What's new in 0.4.6
+What's new in 0.4.7
 -------------------
+
+This is a mandatory update.
+
+- Android: in-app updates now install the new APK through Android's own package installer with progress, clear errors and one system confirmation. The headless emulator test covers the update from 0.4.3 to 0.4.7.
+- Windows and Linux: mandatory updates now install in place for copies found on PATH. The app replaces its own executable, restarts and keeps the verified file. Portable copies stay manual and show where the verified file is.
+- Nodes can be paired with a short single-use code entered in the app or web panel, with no listener opened on the node.
+- The website is fully in English with its own landing, download, guides, roadmap, feedback and admin pages, and the roadmap shows the current release.
+
+The 0.4.6 notes below are included in this release.
 
 On Android, creating a server no longer fails with a read-only file system error. New servers go into the app's own writable storage folder, existing configs with a relative or unwritable server folder are moved there at startup, and an unwritable folder now shows a clear message with the path and next step. This release also includes the per-server file manager in the web panel, node management, resource limits, server roles and invites, timed tasks, Modrinth mods and plugins, scheduled backups and restore, live console commands from player lists, and the console-mode Windows executable.
 

@@ -1,7 +1,27 @@
 # Changelog
 
-Release notes for Crafthost 0.4.6, containing only the changes since 0.4.5.
+Release notes for Crafthost 0.4.7, containing only the changes since 0.4.6.
 Publisher: Valekuriel.
+
+## 0.4.7
+
+This is a mandatory update.
+
+- Android: in-app updates now install the new APK through Android's own
+  package installer without extra taps in the app. After the download and the
+  SHA-256 check the app writes the verified APK to its cache, checks the install
+  permission, opens a PackageInstaller session and shows progress and a plain
+  message for every failure (signature conflict, invalid APK, blocked install,
+  timeout, closed dialog). Covered by the headless emulator test from 0.4.3 to
+  0.4.6 (`scripts/android-emulator-test.ps1`).
+- Windows and Linux: mandatory updates now install in place for copies found on
+  PATH. The app replaces its own executable, restarts and keeps the verified
+  file. Portable copies stay manual and say where the verified file is.
+- Nodes can be paired with a short single-use code entered in the app or web
+  panel, with no listener opened on the node.
+- The website is fully in English with its own landing, download, guides,
+  roadmap, feedback and admin pages, and the roadmap shows the current release.
+- This is a mandatory update.
 
 ## 0.4.6
 
