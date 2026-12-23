@@ -1,9 +1,20 @@
 # Changelog
 
-Release notes for Crafthost 0.4.5, containing only the changes since 0.4.4.
+Release notes for Crafthost 0.4.6, containing only the changes since 0.4.5.
 Publisher: Valekuriel.
 
-## Unreleased
+## 0.4.6
+
+- Android: creating a server no longer fails with `Read-only file system (os
+  error 30)`. The default server folder is now inside the writable private
+  app folder (`MainActivity.dataDir`), backups, files, the Java runtime,
+  world imports and temporary downloads also use the app storage. Existing
+  configs with a relative or unwritable server folder (for example
+  `./Crafthost servers`) are moved into the app folder at startup and the
+  config is saved; a folder that cannot be written now reports the path and
+  what to do in plain language. Covered by
+  `model::tests::android_relative_and_external_server_dirs_are_moved_into_the_app_folder`
+  and `platform::tests::write_error_explains_an_unwritable_folder_without_a_raw_os_error`.
 
 - The per-server file manager in the web panel now covers browsing, editing
   small text files with save and a clear hint for files above the 1 MiB limit,

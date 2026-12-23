@@ -192,8 +192,12 @@ It does not publish a release. Each package installs the same single binary at
 `/usr/bin/crafthost`, a desktop entry and a 256 px icon. The AppImage also adds
 its menu entry and icon to `$XDG_DATA_HOME` on first run.
 
-What's new in 0.4.5
+What's new in 0.4.6
 -------------------
+
+On Android, creating a server no longer fails with a read-only file system error. New servers go into the app's own writable storage folder, existing configs with a relative or unwritable server folder are moved there at startup, and an unwritable folder now shows a clear message with the path and next step. This release also includes the per-server file manager in the web panel, node management, resource limits, server roles and invites, timed tasks, Modrinth mods and plugins, scheduled backups and restore, live console commands from player lists, and the console-mode Windows executable.
+
+The 0.4.5 notes below are included in this release.
 
 Web panel player lists now reach a running server as live console commands: whitelist adds and removals use `whitelist add`/`whitelist remove` in online mode, offline-mode whitelist edits write the offline UUID and send `whitelist reload`, and operator and ban changes use `op`/`deop`, `ban`/`pardon` and `ban-ip`/`pardon-ip`.
 

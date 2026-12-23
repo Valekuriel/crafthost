@@ -238,8 +238,7 @@ pub fn install_file(
     check_archive(source)?;
 
     let folder = kind.server_folder(root, world)?;
-    fs::create_dir_all(&folder)
-        .map_err(|error| format!("Could not create {}: {error}", folder.display()))?;
+    fs::create_dir_all(&folder).map_err(|error| crate::platform::write_error(&folder, &error))?;
     let target = folder.join(&name);
     if target.is_dir() {
         return Err(format!("{} is a folder, not a file.", target.display()));

@@ -388,10 +388,7 @@ impl Wizard {
 }
 
 pub fn default_base() -> PathBuf {
-    dirs::document_dir()
-        .or_else(dirs::home_dir)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Crafthost servers")
+    crate::platform::default_servers_dir()
 }
 
 pub fn default_folder(base: &Path, name: &str) -> PathBuf {

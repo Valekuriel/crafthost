@@ -7364,7 +7364,7 @@ impl App {
                     progress(1.0, &format!("Installed {}", result.file_name));
                     return Ok(());
                 }
-                let temp_root = std::env::temp_dir().join(format!(
+                let temp_root = crate::platform::temp_dir().join(format!(
                     "crafthost-content-{}-{}",
                     std::process::id(),
                     std::time::SystemTime::now()
@@ -7509,7 +7509,7 @@ impl App {
                     progress(1.0, &format!("Installed {}", result.file_name));
                     return Ok(());
                 }
-                let temp_root = std::env::temp_dir().join(format!(
+                let temp_root = crate::platform::temp_dir().join(format!(
                     "crafthost-modpack-{}-{}",
                     std::process::id(),
                     std::time::SystemTime::now()
@@ -11819,7 +11819,7 @@ impl App {
                 let mut folder = CreateFolderGuard::new(work_dir.clone(), existed, worker_cleanup);
                 progress(0.02, "Creating the server folder");
                 fs::create_dir_all(&work_dir)
-                    .map_err(|error| format!("could not create {}: {error}", work_dir.display()))?;
+                    .map_err(|error| crate::platform::write_error(&work_dir, &error))?;
                 if worker_cancel.load(Ordering::SeqCst) {
                     return Err("Server creation was cancelled; nothing was added.".to_string());
                 }
@@ -13979,10 +13979,7 @@ impl App {
     /// setup and a Guided setup entry; this form stays available for power
     /// users, proxies and the world-import flow.
     pub fn open_new_server(&mut self) {
-        let base = dirs::document_dir()
-            .or_else(dirs::home_dir)
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("Crafthost servers");
+        let base = crate::platform::default_servers_dir();
         let requested = if self.new.name.trim().is_empty() {
             "My Minecraft server".to_string()
         } else {
@@ -14256,10 +14253,7 @@ impl App {
         if name.is_empty() || name.eq_ignore_ascii_case("world") {
             name = "My Minecraft world".to_string();
         }
-        let base = dirs::document_dir()
-            .or_else(dirs::home_dir)
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("Crafthost servers");
+        let base = crate::platform::default_servers_dir();
         let reserved: Vec<u16> = self
             .cfg
             .servers
@@ -15805,11 +15799,7 @@ fn shorten(text: &str, max: usize) -> String {
 
 /// Absolute path helper used by the new-server dialog.
 pub fn suggested_dir(name: &str) -> PathBuf {
-    dirs::document_dir()
-        .or_else(dirs::home_dir)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Crafthost servers")
-        .join(sanitize(name))
+    crate::platform::default_servers_dir().join(sanitize(name))
 }
 
 #[cfg(test)]

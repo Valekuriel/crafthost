@@ -1015,10 +1015,12 @@ pub fn prepare(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
+    fs::create_dir_all(parent)
+        .map_err(|error| anyhow::anyhow!(crate::platform::write_error(parent, &error)))?;
     let staging = parent.join(format!(".crafthost-create-{}", config.id));
     let _ = fs::remove_dir_all(&staging);
-    fs::create_dir(&staging)?;
+    fs::create_dir(&staging)
+        .map_err(|error| anyhow::anyhow!(crate::platform::write_error(&staging, &error)))?;
     let mut prepared = Prepared {
         staging: staging.clone(),
         config: config.clone(),

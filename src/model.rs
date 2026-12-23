@@ -410,17 +410,77 @@ pub(crate) fn migrate_legacy_backup_fields(text: &str, config: &mut AppConfig) {
     }
 }
 
+/// On Android the only reliably writable place is the app's private data
+/// folder. A config from an older build can still point at a relative folder
+/// such as `./Crafthost servers` or an external folder that the app cannot
+/// write. Move every local server with such a path into the app server folder
+/// and return true when anything changed.
+pub fn repair_unwritable_server_dirs(
+    config: &mut AppConfig,
+    app_data_dir: &Path,
+    servers_dir: &Path,
+    android: bool,
+) -> bool {
+    if !android {
+        return false;
+    }
+    let is_local = |server: &ServerConfig| {
+        let node = server.node_id.trim();
+        node.is_empty() || node == crate::node::LOCAL_NODE_ID
+    };
+    let is_usable = |dir: &Path| dir.is_absolute() && dir.starts_with(app_data_dir);
+    let mut used: Vec<String> = config
+        .servers
+        .iter()
+        .filter(|server| is_local(server) && is_usable(&server.dir))
+        .map(|server| server.dir.to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let mut changed = false;
+    for server in config.servers.iter_mut() {
+        if !is_local(server) || is_usable(&server.dir) {
+            continue;
+        }
+        let old_name = server
+            .dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| server.name.clone());
+        let stem = crate::wizard::folder_name(&old_name);
+        let mut candidate = servers_dir.join(&stem);
+        let mut number = 2;
+        while used.contains(&candidate.to_string_lossy().to_ascii_lowercase()) {
+            candidate = servers_dir.join(format!("{stem}-{number}"));
+            number += 1;
+        }
+        used.push(candidate.to_string_lossy().to_ascii_lowercase());
+        server.dir = candidate;
+        changed = true;
+    }
+    changed
+}
+
 impl AppConfig {
     /// Loads the settings section of the central panel store. A legacy
     /// `config.json` and its side files are migrated on this first read.
     pub fn load() -> Self {
-        match crate::panel::load_config_from(&data_dir()) {
+        let mut config = match crate::panel::load_config_from(&data_dir()) {
             Ok(config) => config,
             Err(error) => {
                 crate::applog::info(&format!("Could not load panel settings: {error}"));
                 Self::default()
             }
+        };
+        let data = data_dir();
+        let servers = crate::platform::default_servers_dir();
+        if repair_unwritable_server_dirs(&mut config, &data, &servers, cfg!(target_os = "android"))
+        {
+            if let Err(error) = crate::panel::save_config_to(&data, &config) {
+                crate::applog::info(&format!("Could not save repaired server folders: {error}"));
+            }
         }
+        config
     }
 
     pub fn save(&self) {
@@ -610,6 +670,95 @@ mod tests {
         let json = serde_json::to_string(&config).unwrap();
         let restored: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.curseforge_api_key, "local-test-key");
+    }
+
+    #[test]
+    fn android_relative_and_external_server_dirs_are_moved_into_the_app_folder() {
+        let data = if cfg!(windows) {
+            PathBuf::from(r"C:\data\user\0\com.crafthost.android\files\crafthost")
+        } else {
+            PathBuf::from("/data/user/0/com.crafthost.android/files/crafthost")
+        };
+        let servers = data.join("servers");
+        let kept = servers.join("kept");
+        let relative = PathBuf::from(".")
+            .join("Crafthost servers")
+            .join("My Minecraft server");
+        let external = if cfg!(windows) {
+            PathBuf::from(r"C:\storage\emulated\0\Crafthost servers\external")
+        } else {
+            PathBuf::from("/storage/emulated/0/Crafthost servers/external")
+        };
+        let mut config = AppConfig {
+            servers: vec![
+                ServerConfig {
+                    id: "old".to_string(),
+                    name: "My Minecraft server".to_string(),
+                    dir: relative.clone(),
+                    ..Default::default()
+                },
+                ServerConfig {
+                    id: "same".to_string(),
+                    name: "Same name".to_string(),
+                    dir: relative.clone(),
+                    ..Default::default()
+                },
+                ServerConfig {
+                    id: "external".to_string(),
+                    name: "External".to_string(),
+                    dir: external,
+                    ..Default::default()
+                },
+                ServerConfig {
+                    id: "kept".to_string(),
+                    name: "Kept".to_string(),
+                    dir: kept.clone(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(
+            repair_unwritable_server_dirs(&mut config, &data, &servers, true),
+            "the relative and external paths must be repaired"
+        );
+        assert_eq!(
+            config.servers[0].dir,
+            servers.join("My-Minecraft-server"),
+            "a relative default folder must land in the app server folder"
+        );
+        assert_eq!(
+            config.servers[1].dir,
+            servers.join("My-Minecraft-server-2"),
+            "a second server with the same folder name must not collide"
+        );
+        assert_eq!(config.servers[2].dir, servers.join("external"));
+        assert_eq!(config.servers[3].dir, kept, "an app folder stays unchanged");
+        assert!(
+            !repair_unwritable_server_dirs(&mut config, &data, &servers, true),
+            "a second repair pass must find nothing left to change"
+        );
+
+        let desktop_relative = PathBuf::from(".").join("Crafthost servers").join("desktop");
+        let mut desktop = AppConfig {
+            servers: vec![ServerConfig {
+                id: "desktop".to_string(),
+                name: "Desktop".to_string(),
+                dir: desktop_relative.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(!repair_unwritable_server_dirs(
+            &mut desktop,
+            &data,
+            &servers,
+            false
+        ));
+        assert_eq!(
+            desktop.servers[0].dir, desktop_relative,
+            "desktop configs keep their stored paths"
+        );
     }
 
     #[test]

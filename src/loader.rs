@@ -1091,14 +1091,15 @@ pub fn prepare(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).with_context(|| format!("could not create {}", parent.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|error| anyhow::anyhow!(crate::platform::write_error(parent, &error)))?;
     let staging = parent.join(format!(".crafthost-create-{}", plan.config.id));
     if staging.exists() {
         fs::remove_dir_all(&staging)
             .with_context(|| format!("could not clear stale staging {}", staging.display()))?;
     }
     fs::create_dir(&staging)
-        .with_context(|| format!("could not create staging {}", staging.display()))?;
+        .map_err(|error| anyhow::anyhow!(crate::platform::write_error(&staging, &error)))?;
     let mut prepared = Prepared {
         staging: staging.clone(),
         config: plan.config.clone(),

@@ -4,7 +4,7 @@
 //! them stays here or in the small `sys` module selected below, so the rest of
 //! the app does not carry platform `if` chains.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(windows)]
@@ -40,9 +40,89 @@ pub fn install_shutdown_handler() -> bool {
 /// app name only through this module, so Linux uses `$XDG_DATA_HOME/crafthost`
 /// (normally `~/.local/share/crafthost`) and Windows keeps `%APPDATA%\\Crafthost`.
 pub fn app_data_dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        // The private app data folder from MainActivity.dataDir. Android has
+        // no writable home or documents folder for the app.
+        if let Ok(dir) = crate::android::data_dir() {
+            return PathBuf::from(dir);
+        }
+    }
     dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(app_folder_name())
+}
+
+/// Default folder for new Minecraft servers. On Windows and Linux this is
+/// `Documents/Crafthost servers`. On Android it lives in the writable private
+/// app folder, next to the folders the document picker creates.
+pub fn default_servers_dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        crate::model::data_dir().join("servers")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        dirs::document_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Crafthost servers")
+    }
+}
+
+/// Scratch folder for downloads and staging. Android has no shared writable
+/// `/tmp`, so the app uses a folder inside its own data folder there.
+pub fn temp_dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        let dir = crate::model::data_dir().join("tmp");
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        std::env::temp_dir()
+    }
+}
+
+/// True when an I/O error means the target path cannot be written (read-only
+/// file system or missing permission).
+pub fn is_not_writable(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+    ) {
+        return true;
+    }
+    // EROFS is 30 on Linux and Android; Windows access denied is 5.
+    if matches!(error.raw_os_error(), Some(30) | Some(5)) {
+        return true;
+    }
+    let text = error.to_string();
+    text.contains("Read-only file system") || text.contains("os error 30")
+}
+
+/// Plain-language message for a folder that cannot be created or written.
+/// It names the path and tells the user what to do instead of showing a raw
+/// `os error 30`.
+pub fn write_error(path: &Path, error: &std::io::Error) -> String {
+    if is_not_writable(error) {
+        #[cfg(target_os = "android")]
+        let advice = format!(
+            "Choose a folder inside the app storage, for example {}.",
+            default_servers_dir().display()
+        );
+        #[cfg(not(target_os = "android"))]
+        let advice =
+            "Choose another folder, for example under Documents, or check its permissions."
+                .to_string();
+        format!(
+            "The folder {} is not writable. {advice} Then try again.",
+            path.display()
+        )
+    } else {
+        format!("Could not create {}: {error}", path.display())
+    }
 }
 
 fn app_folder_name() -> &'static str {
@@ -394,6 +474,34 @@ pub mod resources {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_error_explains_an_unwritable_folder_without_a_raw_os_error() {
+        let path =
+            PathBuf::from("/data/user/0/com.crafthost.android/files/crafthost/servers/my-server");
+        let error = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Read-only file system (os error 30)",
+        );
+        let message = write_error(&path, &error);
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains("not writable"), "{message}");
+        assert!(!message.contains("os error 30"), "{message}");
+        assert!(
+            message.contains("Choose") || message.contains("App"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn default_servers_dir_matches_the_platform_storage() {
+        let dir = default_servers_dir();
+        if cfg!(target_os = "android") {
+            assert!(dir.starts_with(crate::model::data_dir()));
+        } else {
+            assert!(dir.ends_with("Crafthost servers"));
+        }
+    }
 
     #[test]
     fn platform_paths_have_no_duplicate_app_folder() {

@@ -4,7 +4,7 @@ Checked the Rust sources for 0.4.2: no `TODO` or `FIXME` markers are open.
 Real work that cannot be finished in a small cleanup goes here with the file
 and the reason.
 
-Changes since 0.4.4 for the next release notes are kept in
+Changes since 0.4.5 for the next release notes are kept in
 [changelog.md](changelog.md). Publisher: Valekuriel.
 
 ## Open
@@ -17,6 +17,15 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] Android default server folder and stored paths: the default server
+  folder is now inside the private app folder (`MainActivity.dataDir`), backups,
+  files, Java runtime, world imports and temporary downloads use the app
+  storage, relative or unwritable stored server folders are moved into the app
+  folder at startup and saved, and an unwritable folder shows a clear message
+  with the path and next step instead of a raw `os error 30`. Covered by
+  `model::tests::android_relative_and_external_server_dirs_are_moved_into_the_app_folder`,
+  `platform::tests::write_error_explains_an_unwritable_folder_without_a_raw_os_error`
+  and `platform::tests::default_servers_dir_matches_the_platform_storage`.
 - [x] Per-server file manager in the web panel: browse folders, open and edit
   small text files with save and a too-large hint, upload/download with size
   limits, create folders, rename, delete files and folders recursively only

@@ -223,7 +223,7 @@ pub fn install_mrpack(
     let index = parse_index(&index_text)?;
     let plan = server_plan(&index)?;
 
-    let staging = std::env::temp_dir().join(format!(
+    let staging = crate::platform::temp_dir().join(format!(
         "crafthost-mrpack-{}-{}.tmp",
         std::process::id(),
         SystemTime::now()
