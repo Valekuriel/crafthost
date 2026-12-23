@@ -121,7 +121,7 @@ pub fn write_error(path: &Path, error: &std::io::Error) -> String {
             path.display()
         )
     } else {
-        format!("Could not create {}: {error}", path.display())
+        format!("could not create {}: {error}", path.display())
     }
 }
 
