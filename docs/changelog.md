@@ -5,6 +5,17 @@ Publisher: Valekuriel.
 
 ## Unreleased
 
+- Every server now has timed tasks in the desktop app's Tasks tab and the web
+  panel's Tasks view: a console command, a restart or a backup runs daily at a
+  local time or every X minutes. Each task can be switched on and off, shows
+  its last and next run, and can be listed, edited, deleted and run once by
+  hand after a confirmation. Every execution lands in the audit log and in a
+  short recent-runs result list with its outcome. The web panel worker also
+  runs due tasks while the panel is open, under the same permissions as other
+  server actions.
+- Modrinth search results use the real update date field for the last-update
+  hint, and the web panel notice no longer clears nested dependency and
+  version messages while browsing Modrinth.
 - Mods and plugins from Modrinth can be browsed and installed directly in the
   desktop app and the web panel. Search results show name, description,
   downloads, last update and the matching file for the server's loader and

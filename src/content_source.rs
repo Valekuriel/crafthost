@@ -227,7 +227,9 @@ pub struct ProjectHit {
     #[serde(default)]
     pub latest_version: String,
     /// ISO timestamp of the last Modrinth update, shown as recency.
-    #[serde(default)]
+    /// Modrinth's search API calls this field `date_modified`; test fixtures
+    /// and older responses use `date_updated`.
+    #[serde(default, alias = "date_modified")]
     pub date_updated: String,
     #[serde(default)]
     pub versions: Vec<String>,
@@ -1102,6 +1104,13 @@ mod tests {
         assert_eq!(page.hits.len(), 1);
         assert_eq!(page.hits[0].title, "Test Project");
         assert_eq!(page.hits[0].downloads_label(), "12.3k");
+    }
+
+    #[test]
+    fn real_modrinth_date_modified_field_is_kept_as_updated_recency() {
+        let text = r#"{"hits":[{"project_id":"p1","slug":"test-plugin","title":"Test Plugin","date_modified":"2026-12-22T19:12:27Z"}],"offset":0,"limit":20,"total_hits":1}"#;
+        let page = parse_search(text).unwrap();
+        assert_eq!(page.hits[0].date_updated, "2026-12-22T19:12:27Z");
     }
 
     fn project(server_side: Option<&str>) -> ProjectHit {

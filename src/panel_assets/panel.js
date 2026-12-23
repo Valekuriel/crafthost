@@ -46,6 +46,7 @@
     nodeToken: '',
     worlds: null,
     schedules: null,
+    tasks: null,
     restore: null,
     worldDownload: null,
     join: null,
@@ -208,14 +209,14 @@
   }
 
   function showNotice(message, isError = false) {
-    for (const notice of document.querySelectorAll('.notice:not(#node-token-box)')) {
+    for (const notice of document.querySelectorAll('.notice:not(#node-token-box):not(.modrinth-notice)')) {
       notice.textContent = message;
       notice.className = isError ? 'notice error' : 'notice';
       notice.hidden = false;
     }
     if (state.noticeTimer) clearTimeout(state.noticeTimer);
     state.noticeTimer = setTimeout(() => {
-      for (const notice of document.querySelectorAll('.notice:not(#node-token-box)')) notice.hidden = true;
+      for (const notice of document.querySelectorAll('.notice:not(#node-token-box):not(.modrinth-notice)')) notice.hidden = true;
     }, isError ? 7000 : 3500);
   }
 
@@ -1043,6 +1044,7 @@
     $('modrinth-status').hidden = true;
     state.worlds = null;
     state.schedules = null;
+    state.tasks = null;
     state.join = null;
     state.consoleStatus = '';
     state.consoleCanSend = false;
@@ -1378,7 +1380,7 @@
     }
     if (tab === 'startup') loadStartup();
     if (tab === 'worlds') loadWorlds();
-    if (tab === 'schedules') loadSchedules();
+    if (tab === 'schedules') { loadTasks(); loadSchedules(); }
     if (tab === 'join') loadJoin();
     if (tab === 'switch') loadSwitch();
   }
@@ -3615,6 +3617,283 @@
   }
 
   $('worlds-refresh').addEventListener('click', loadWorlds);
+
+  // Tasks
+  function taskKindLabel(kind) {
+    return { command: 'Command', restart: 'Restart', backup: 'Backup' }[kind] || kind;
+  }
+
+  function taskLabel(task) {
+    if (task.kind === 'command') return `Command: ${(task.command || '').trim() || '(no command)'}`;
+    if (task.kind === 'restart') return 'Restart server';
+    return 'Backup';
+  }
+
+  function taskOutcomeLabel(outcome) {
+    return {
+      success: 'Succeeded',
+      warning: 'Succeeded with warnings',
+      failed: 'Failed',
+      aborted: 'Aborted',
+      requested: 'Outcome unavailable',
+      unknown: 'Outcome unknown',
+    }[outcome] || outcome;
+  }
+
+  function formatTaskTime(at) {
+    if (!at) return '\u2014';
+    const date = new Date(at * 1000);
+    if (Number.isNaN(date.getTime())) return String(at);
+    return date.toLocaleString();
+  }
+
+  function setTasksError(message) {
+    setFieldError('tasks-error', message || '');
+  }
+
+  function renderTaskRuns(runs) {
+    const list = $('task-runs-list');
+    list.replaceChildren();
+    const entries = runs || [];
+    for (const run of entries.slice().reverse()) {
+      const item = el('li', 'task-run-item');
+      const badgeClass = run.outcome === 'success' ? 'running' : (run.outcome === 'failed' ? 'error' : 'stopped');
+      item.append(el('span', `badge ${badgeClass}`, taskOutcomeLabel(run.outcome)));
+      item.append(document.createTextNode(` ${run.label}${run.manual ? ' (manual)' : ''} \u00b7 ${formatTaskTime(run.at)} \u2014 ${run.detail || ''}`));
+      list.append(item);
+    }
+    $('task-runs-empty').hidden = entries.length > 0;
+  }
+
+  function renderTasks() {
+    const data = state.tasks;
+    const box = $('tasks-list');
+    box.replaceChildren();
+    if (!data) return;
+    const tasks = data.tasks || [];
+    const canControl = !!data.can_control;
+    const running = !!data.running;
+    const disabled = !canControl;
+    const note = !canControl
+      ? 'View only: ask the server owner for control to change or run tasks.'
+      : (running ? '' : 'Tasks run while the server is running. Start the server to run a task now.');
+    $('tasks-note').textContent = note;
+    $('tasks-note').hidden = !note;
+    tasks.forEach((task, index) => {
+      const row = el('div', 'task-row');
+      row.dataset.index = String(index);
+      const head = el('div', 'task-row-head');
+      head.append(el('strong', '', taskLabel(task)));
+      head.append(el('span', `badge ${task.enabled === false ? 'stopped' : 'running'}`, task.enabled === false ? 'Off' : 'On'));
+      row.append(head);
+
+      const controls = el('div', 'task-controls');
+      const enabledLabel = el('label', 'check-field task-enabled-label');
+      const enabled = document.createElement('input');
+      enabled.type = 'checkbox';
+      enabled.className = 'task-enabled';
+      enabled.checked = task.enabled !== false;
+      enabled.disabled = disabled;
+      enabled.addEventListener('change', async () => {
+        task.enabled = enabled.checked;
+        await saveTasks({ notice: '' });
+      });
+      enabledLabel.append(enabled, document.createTextNode(' Enabled'));
+      controls.append(enabledLabel);
+
+      const kind = document.createElement('select');
+      kind.className = 'task-kind';
+      kind.setAttribute('aria-label', 'Task kind');
+      kind.disabled = disabled;
+      for (const [value, label] of [['command', 'Command'], ['restart', 'Restart'], ['backup', 'Backup']]) {
+        const option = el('option', '', label);
+        option.value = value;
+        kind.append(option);
+      }
+      kind.value = task.kind || 'command';
+      kind.addEventListener('change', () => {
+        task.kind = kind.value;
+        if (task.kind !== 'command') task.command = '';
+        renderTasks();
+      });
+      controls.append(kind);
+
+      if ((task.kind || 'command') === 'command') {
+        const command = el('input', 'task-command');
+        command.type = 'text';
+        command.maxLength = 1000;
+        command.placeholder = 'say Restarting soon';
+        command.setAttribute('aria-label', 'Task command');
+        command.value = task.command || '';
+        command.disabled = disabled;
+        command.addEventListener('input', () => { task.command = command.value; });
+        controls.append(command);
+      }
+
+      const schedule = task.schedule || { every_minutes: { minutes: 60 } };
+      const isDaily = !!schedule.daily;
+      const mode = document.createElement('select');
+      mode.className = 'task-mode';
+      mode.setAttribute('aria-label', 'Task timing');
+      mode.disabled = disabled;
+      for (const [value, label] of [['every_minutes', 'Every N minutes'], ['daily', 'Daily at']]) {
+        const option = el('option', '', label);
+        option.value = value;
+        mode.append(option);
+      }
+      mode.value = isDaily ? 'daily' : 'every_minutes';
+      mode.addEventListener('change', () => {
+        task.schedule = mode.value === 'daily'
+          ? { daily: { hour: 4, minute: 0 } }
+          : { every_minutes: { minutes: 60 } };
+        renderTasks();
+      });
+      controls.append(mode);
+
+      if (isDaily) {
+        const daily = schedule.daily;
+        const hour = el('input', 'task-hour');
+        hour.type = 'number'; hour.min = '0'; hour.max = '23'; hour.value = daily.hour;
+        hour.setAttribute('aria-label', 'Task hour'); hour.disabled = disabled;
+        hour.addEventListener('input', () => { task.schedule.daily.hour = Number(hour.value); });
+        const minute = el('input', 'task-minute');
+        minute.type = 'number'; minute.min = '0'; minute.max = '59'; minute.value = daily.minute;
+        minute.setAttribute('aria-label', 'Task minute'); minute.disabled = disabled;
+        minute.addEventListener('input', () => { task.schedule.daily.minute = Number(minute.value); });
+        controls.append(el('span', 'task-time-sep', 'at'), hour, el('span', 'task-time-sep', ':'), minute);
+      } else {
+        const minutes = el('input', 'task-minutes');
+        minutes.type = 'number'; minutes.min = '1'; minutes.max = '10080';
+        minutes.value = schedule.every_minutes ? schedule.every_minutes.minutes : 60;
+        minutes.setAttribute('aria-label', 'Task interval in minutes'); minutes.disabled = disabled;
+        minutes.addEventListener('input', () => { task.schedule.every_minutes.minutes = Number(minutes.value); });
+        controls.append(minutes, el('span', 'task-time-sep', 'minutes'));
+      }
+      row.append(controls);
+
+      const next = task.enabled === false
+        ? 'Disabled'
+        : (task.next_run ? `${formatTaskTime(task.next_run)}` : (running ? 'Armed on the next scheduler tick' : 'Armed when the server is running'));
+      const last = task.last_run
+        ? `${formatTaskTime(task.last_run.at)} \u00b7 ${taskOutcomeLabel(task.last_run.outcome)}: ${task.last_run.detail || ''}`
+        : 'No runs yet';
+      const timing = el('div', 'task-row-timing muted small');
+      timing.append(el('span', '', `Next run: ${next}`));
+      timing.append(el('span', '', `Last run: ${last}`));
+      row.append(timing);
+
+      const actions = el('div', 'row-actions task-row-actions');
+      const run = el('button', 'btn small primary', 'Run now');
+      run.type = 'button';
+      run.disabled = disabled || !task.id || task.id === 0;
+      if (!task.id || task.id === 0) run.title = 'Save the task before running it.';
+      else if (!running) run.title = 'Start the server before running a task.';
+      run.addEventListener('click', async () => {
+        if (!window.confirm(`Run "${taskLabel(task)}" now?`)) return;
+        run.disabled = true;
+        setTasksError('');
+        try {
+          const result = await api(`/api/servers/${encodeURIComponent(currentServer().id)}/tasks/run`, {
+            method: 'POST',
+            body: { task_id: task.id },
+          });
+          const past = result.run || {};
+          showNotice(`Task run: ${taskOutcomeLabel(past.outcome)} - ${past.detail || ''}`, past.outcome === 'failed');
+          await loadTasks();
+        } catch (error) {
+          if (error.status !== 401) setTasksError(error.message);
+          run.disabled = false;
+        }
+      });
+      const remove = el('button', 'btn small danger', 'Delete');
+      remove.type = 'button';
+      remove.disabled = disabled;
+      remove.addEventListener('click', async () => {
+        if (!window.confirm(`Delete task "${taskLabel(task)}"?`)) return;
+        remove.disabled = true;
+        setTasksError('');
+        const indexNow = (state.tasks.tasks || []).findIndex((item) => item === task);
+        if (indexNow >= 0) state.tasks.tasks.splice(indexNow, 1);
+        if (!task.id) {
+          renderTasks();
+          return;
+        }
+        await saveTasks({ notice: 'Task deleted.' });
+      });
+      actions.append(run, remove);
+      row.append(actions);
+      box.append(row);
+    });
+    $('tasks-empty').hidden = tasks.length > 0;
+    $('task-add').disabled = disabled || tasks.length >= (data.max_tasks || 20);
+    $('tasks-save').disabled = disabled;
+  }
+
+  function fillTasks(data) {
+    state.tasks = { task_runs: data.recent_runs || [], ...data };
+    renderTasks();
+    renderTaskRuns(state.tasks.task_runs);
+  }
+
+  async function loadTasks() {
+    const server = currentServer();
+    if (!server) return;
+    try {
+      const data = await api(`/api/servers/${encodeURIComponent(server.id)}/tasks`);
+      if (!currentServer() || currentServer().id !== server.id) return;
+      fillTasks(data);
+      setTasksError('');
+    } catch (error) {
+      if (error.status !== 401) setTasksError(error.message);
+    }
+  }
+
+  async function saveTasks(options) {
+    const server = currentServer();
+    if (!server || !state.tasks) return;
+    const opts = options || {};
+    const tasks = (state.tasks.tasks || []).map((task) => ({
+      id: task.id || 0,
+      kind: task.kind || 'command',
+      command: task.command || '',
+      schedule: task.schedule,
+      enabled: task.enabled !== false,
+    }));
+    $('tasks-save').disabled = true;
+    setTasksError('');
+    try {
+      const data = await api(`/api/servers/${encodeURIComponent(server.id)}/tasks`, {
+        method: 'POST',
+        body: { tasks },
+      });
+      fillTasks(data);
+      if (opts.notice) showNotice(opts.notice);
+    } catch (error) {
+      if (error.status !== 401) {
+        setTasksError(error.message);
+        showNotice(error.message, true);
+      }
+      renderTasks();
+    }
+  }
+
+  $('tasks-refresh').addEventListener('click', loadTasks);
+  $('task-add').addEventListener('click', () => {
+    if (!state.tasks) return;
+    state.tasks.tasks = state.tasks.tasks || [];
+    if (state.tasks.tasks.length >= (state.tasks.max_tasks || 20)) return;
+    state.tasks.tasks.push({
+      id: 0,
+      kind: 'command',
+      command: '',
+      schedule: { every_minutes: { minutes: 60 } },
+      enabled: true,
+      next_run: null,
+      last_run: null,
+    });
+    renderTasks();
+  });
+  $('tasks-save').addEventListener('click', () => saveTasks({ notice: 'Tasks saved.' }));
 
   // Schedules
   function commandModeOf(mode) {

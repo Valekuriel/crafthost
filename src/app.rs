@@ -76,6 +76,7 @@ pub enum Tab {
     Mods,
     Files,
     Backups,
+    Tasks,
     Settings,
     Join,
 }
@@ -199,6 +200,10 @@ pub struct ServerUi {
     /// Disk and node values shown by the Settings tab. Refreshed outside the
     /// draw path, so the tab does not scan folders or query the node per frame.
     pub settings_cache: SettingsCache,
+    /// Task waiting for a delete confirmation in the Tasks tab.
+    pub confirm_task_delete: Option<u64>,
+    /// Task waiting for a manual-run confirmation in the Tasks tab.
+    pub confirm_task_run: Option<u64>,
 }
 
 /// Snapshot of the Settings tab inputs that need disk or node access.
@@ -243,6 +248,8 @@ impl Default for ServerUi {
             files: FilesState::default(),
             catalog: CatalogUi::default(),
             settings_cache: SettingsCache::default(),
+            confirm_task_delete: None,
+            confirm_task_run: None,
         }
     }
 }
@@ -1817,6 +1824,8 @@ pub struct App {
     /// the wall clock; fake-clock tests set `schedule_clock_fixed`.
     pub schedule_now: i64,
     pub schedule_clock_fixed: bool,
+    /// Backup jobs started by a timed task, waiting for their result.
+    pub pending_task_backups: HashMap<String, Vec<(u64, bool)>>,
     /// Anonymous instance heartbeat. Only `App::new` starts its worker; the CLI,
     /// the terminal UI and headless tests keep the idle controller.
     pub heartbeat: crate::heartbeat::Heartbeat,
@@ -2274,6 +2283,7 @@ impl App {
             now: 0.0,
             schedule_now: now,
             schedule_clock_fixed: false,
+            pending_task_backups: HashMap::new(),
             heartbeat: crate::heartbeat::Heartbeat::idle(),
             theme_applied: false,
         };
@@ -5982,25 +5992,26 @@ impl App {
     }
 
     /// Console writes from schedules and other automatic work do not carry a
-    /// user permission check.
-    fn send_command_as_system(&mut self, id: &str, command: &str) {
+    /// user permission check. Returns whether the console accepted the line.
+    fn send_command_as_system(&mut self, id: &str, command: &str) -> bool {
         if self.server_is_remote(id) {
             if let Ok(node) = self.node_for_server(id) {
                 let runtime = self.runtime(id);
                 runtime.set_remote(true);
-                let _ = node.send(id, command);
+                let sent = node.send(id, command);
                 self.refresh_remote_server(id);
+                return sent;
             }
-            return;
+            return false;
         }
         // A duplicate config for a running folder has no process of its own.
         // The visible console must write to the runtime that owns the JVM.
         let runtime_id = self.runtime_id_for_live_server(id);
         if !self.runtimes.contains_key(&runtime_id) {
-            return;
+            return false;
         }
         self.sync_node_runtime(&runtime_id);
-        let _ = self.node.send(&runtime_id, command);
+        self.node.send(&runtime_id, command)
     }
 
     /// Sends a Players-tab command to the runtime that owns the folder. Configs
@@ -8149,19 +8160,7 @@ impl App {
                     // Use the runtime that owns this folder: a duplicate config
                     // can be selected while another entry runs the JVM. A
                     // remote server sends the command through its node client.
-                    let sent = if self.server_is_remote(&server_id) {
-                        self.node_for_server(&server_id)
-                            .map(|node| node.send(&server_id, &command))
-                            .unwrap_or(false)
-                    } else {
-                        let runtime_id = self.runtime_id_for_live_server(&server_id);
-                        if self.runtimes.contains_key(&runtime_id) {
-                            self.sync_node_runtime(&runtime_id);
-                            self.node.send(&runtime_id, &command)
-                        } else {
-                            false
-                        }
-                    };
+                    let sent = self.send_command_as_system(&server_id, &command);
                     let (outcome, detail) = if sent {
                         (
                             schedule::RunOutcome::Success,
@@ -8177,7 +8176,165 @@ impl App {
                     };
                     self.record_command_schedule(&server_id, task_id, outcome, detail);
                 }
+                schedule::ScheduleAction::Task {
+                    server_id,
+                    task_id,
+                    kind,
+                    command,
+                    keep,
+                    keep_days,
+                } => {
+                    self.perform_task(&server_id, task_id, kind, &command, keep, keep_days, false);
+                }
             }
+        }
+    }
+
+    /// Runs one task action from the scheduler or from Run now. Command and
+    /// restart outcomes are recorded immediately; a backup records its result
+    /// when the background job finishes.
+    #[allow(clippy::too_many_arguments)]
+    fn perform_task(
+        &mut self,
+        id: &str,
+        task_id: u64,
+        kind: schedule::TaskKind,
+        command: &str,
+        keep: u32,
+        keep_days: u32,
+        manual: bool,
+    ) {
+        match kind {
+            schedule::TaskKind::Command => {
+                let sent = self.send_command_as_system(id, command);
+                let (outcome, detail) = if sent {
+                    (
+                        schedule::RunOutcome::Success,
+                        format!("Command sent: {command}"),
+                    )
+                } else {
+                    (
+                        schedule::RunOutcome::Failed,
+                        format!(
+                            "Not sent: {command} (the server did not accept console input)"
+                        ),
+                    )
+                };
+                self.record_task_run(id, task_id, outcome, detail, manual);
+            }
+            schedule::TaskKind::Restart => {
+                let result = if manual {
+                    self.restart_server_checked(id, false)
+                } else {
+                    self.restart_server_checked(id, true)
+                };
+                let (outcome, detail) = match result {
+                    schedule::RestartResult::Completed => (
+                        schedule::RunOutcome::Success,
+                        "Restart requested; relaunch not observed".to_string(),
+                    ),
+                    schedule::RestartResult::AbortedNotRunning => (
+                        schedule::RunOutcome::Aborted,
+                        "Restart aborted: server was not Running".to_string(),
+                    ),
+                    schedule::RestartResult::Failed(reason) => {
+                        (schedule::RunOutcome::Failed, reason)
+                    }
+                };
+                self.record_task_run(id, task_id, outcome, detail, manual);
+            }
+            schedule::TaskKind::Backup => match self.start_backup(id, true, keep, keep_days) {
+                Ok(()) => {
+                    self.pending_task_backups
+                        .entry(id.to_string())
+                        .or_default()
+                        .push((task_id, manual));
+                }
+                Err(reason) => {
+                    self.record_task_run(
+                        id,
+                        task_id,
+                        schedule::RunOutcome::Aborted,
+                        format!("Backup skipped: {reason}"),
+                        manual,
+                    );
+                }
+            },
+        }
+    }
+
+    /// Runs one task once by hand from the desktop Tasks tab. The UI asks for
+    /// confirmation before calling this.
+    pub fn run_task_now(&mut self, id: &str, task_id: u64) -> Result<String, String> {
+        if !self.can_control_server(id) {
+            return Err("You have view-only access to this server.".to_string());
+        }
+        if let Some(reason) = self.server_offline_reason(id) {
+            return Err(reason);
+        }
+        let Some(task) = self
+            .cfg
+            .schedules(id)
+            .tasks
+            .into_iter()
+            .find(|task| task.id == task_id)
+        else {
+            return Err("That task no longer exists.".to_string());
+        };
+        let running = self.schedule_status_of(id) == Status::Running;
+        if task.kind != schedule::TaskKind::Backup && !running {
+            return Err("Start the server before running this task.".to_string());
+        }
+        if task.kind == schedule::TaskKind::Command && task.command.trim().is_empty() {
+            return Err("Enter a command for this task first.".to_string());
+        }
+        let keep = self.cfg.schedules(id).backup.retention.max(1);
+        let keep_days = self.cfg.schedules(id).backup.retention_days;
+        let message = match task.kind {
+            schedule::TaskKind::Command => format!("Command sent: {}", task.command.trim()),
+            schedule::TaskKind::Restart => "Restart requested".to_string(),
+            schedule::TaskKind::Backup => {
+                "Backup started; the result appears in the run list.".to_string()
+            }
+        };
+        self.perform_task(id, task_id, task.kind, task.command.trim(), keep, keep_days, true);
+        Ok(message)
+    }
+
+    fn record_task_run(
+        &mut self,
+        id: &str,
+        task_id: u64,
+        outcome: schedule::RunOutcome,
+        detail: String,
+        manual: bool,
+    ) {
+        let label = self
+            .cfg
+            .schedules(id)
+            .tasks
+            .iter()
+            .find(|task| task.id == task_id)
+            .map(|task| schedule::task_label(task.kind, &task.command))
+            .unwrap_or_else(|| "Task".to_string());
+        self.cfg
+            .schedules
+            .record_task(id, task_id, self.schedule_now, outcome, detail.clone(), manual);
+        self.cfg.save();
+        let target = self
+            .cfg
+            .find(id)
+            .map(|server| server.name.clone())
+            .unwrap_or_else(|| id.to_string());
+        let detail = format!(
+            "{label}{}: {} - {detail}",
+            if manual { " (manual)" } else { "" },
+            outcome.label()
+        );
+        if manual {
+            self.log_audit(audit::action::TASK_RUN, target, detail);
+        } else {
+            self.log_audit_as("Scheduler", "system", audit::action::TASK_RUN, target, detail);
         }
     }
 
@@ -12473,6 +12630,31 @@ impl App {
                                 self.record_backup_outcome(&server_id, outcome);
                             }
                         }
+                        let pending = self
+                            .pending_task_backups
+                            .remove(&server_id)
+                            .unwrap_or_default();
+                        for (task_id, manual) in pending {
+                            let task_outcome = match &outcome {
+                                Some(result) if result.cleanup_error.is_some() => {
+                                    schedule::RunOutcome::Warning
+                                }
+                                Some(_) => schedule::RunOutcome::Success,
+                                None => schedule::RunOutcome::Failed,
+                            };
+                            let task_detail = if message.trim().is_empty() {
+                                "Backup finished".to_string()
+                            } else {
+                                message.clone()
+                            };
+                            self.record_task_run(
+                                &server_id,
+                                task_id,
+                                task_outcome,
+                                task_detail,
+                                manual,
+                            );
+                        }
                         let detail = if message.trim().is_empty() {
                             "done".to_string()
                         } else {
@@ -13923,6 +14105,7 @@ impl App {
             }
             Tab::Files => self.files_tab(ui, &id),
             Tab::Backups => self.backups_tab(ui, &id),
+            Tab::Tasks => self.tasks_tab(ui, &id),
             // The browse tab owns the full height so its result grid can
             // scroll and load the next page without nesting scroll areas.
             Tab::Mods => self.mods_tab(ui, &id),
@@ -13940,6 +14123,7 @@ impl App {
             (Tab::Mods, "Mods & Plugins"),
             (Tab::Files, "Files"),
             (Tab::Backups, "Backups"),
+            (Tab::Tasks, "Tasks"),
             (Tab::Settings, "Settings"),
         ];
         if can_control {

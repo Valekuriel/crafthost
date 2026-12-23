@@ -101,6 +101,7 @@ pub mod action {
     pub const ACCESS_TOKEN_REVOKE: &str = "access_token_revoke";
     pub const SESSION_REVOKE: &str = "session_revoke";
     pub const CONTENT_INSTALL: &str = "content_install";
+    pub const TASK_RUN: &str = "task_run";
     pub const USER_CREATE: &str = "user_create";
     pub const USER_RENAME: &str = "user_rename";
     pub const USER_DELETE: &str = "user_delete";
@@ -158,6 +159,7 @@ pub fn action_label(action: &str) -> &str {
         action::ACCESS_TOKEN_REVOKE => "Access token revoked",
         action::SESSION_REVOKE => "Session revoked",
         action::CONTENT_INSTALL => "Content install",
+        action::TASK_RUN => "Task run",
         action::USER_CREATE => "User create",
         action::USER_RENAME => "User rename",
         action::USER_DELETE => "User delete",

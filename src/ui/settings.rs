@@ -317,6 +317,8 @@ impl App {
                     backup: schedules.backup,
                     restart,
                     commands: schedules.commands,
+                    tasks: schedules.tasks,
+                    task_runs: schedules.task_runs,
                 },
             );
         }
@@ -525,6 +527,8 @@ impl App {
                     backup: schedules.backup,
                     restart: schedules.restart,
                     commands: tasks,
+                    tasks: schedules.tasks,
+                    task_runs: schedules.task_runs,
                 },
             );
         }

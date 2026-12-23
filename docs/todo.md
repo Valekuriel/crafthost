@@ -17,6 +17,15 @@ Changes since 0.4.4 for the next release notes are kept in
 
 ## Done
 
+- [x] Per-server timed tasks (command, restart or backup, daily at a time or
+  every X minutes) can be listed, switched on and off, edited, deleted and
+  run once manually after a confirmation. Each run records its result in the
+  audit log and a short recent-runs list. Covered by `schedule::tests` for
+  arming, missed runs, timer preservation and the history cap, plus
+  `panel_web::tests::web_tasks_crud_permissions_and_manual_runs_are_audited`
+  and
+  `panel_web::tests::web_task_worker_runs_due_command_restart_and_backup_with_audit_and_results`.
+
 - [x] Mods and plugins from Modrinth install in the desktop app and web panel
   with filtered search, exact loader/version checks, offered required
   dependencies, an automatic before-install backup, installed list with update

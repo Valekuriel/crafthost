@@ -234,12 +234,119 @@ impl Default for CommandTask {
 /// owner enforce the same limit.
 pub const MAX_COMMAND_TASKS: usize = 8;
 
+/// What one timed task does when it is due.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    #[default]
+    Command,
+    Restart,
+    Backup,
+}
+
+impl TaskKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskKind::Command => "Command",
+            TaskKind::Restart => "Restart",
+            TaskKind::Backup => "Backup",
+        }
+    }
+}
+
+/// When one timed task runs: every N minutes or daily at a local time.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskSchedule {
+    EveryMinutes { minutes: u32 },
+    Daily { hour: u8, minute: u8 },
+}
+
+impl Default for TaskSchedule {
+    fn default() -> Self {
+        Self::EveryMinutes { minutes: 60 }
+    }
+}
+
+/// One user-visible task on a server timer. `next_run` and `last_run` are
+/// owned by the scheduler so the UI cannot invent either value.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ScheduledTask {
+    pub id: u64,
+    pub kind: TaskKind,
+    /// Console command for `TaskKind::Command`; empty for other kinds.
+    pub command: String,
+    pub schedule: TaskSchedule,
+    pub enabled: bool,
+    pub next_run: Option<i64>,
+    pub last_run: Option<LastRun>,
+}
+
+impl Default for ScheduledTask {
+    fn default() -> Self {
+        Self {
+            id: 1,
+            kind: TaskKind::Command,
+            command: String::new(),
+            schedule: TaskSchedule::default(),
+            enabled: true,
+            next_run: None,
+            last_run: None,
+        }
+    }
+}
+
+/// One recorded task execution shown in the short recent-runs list.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TaskRun {
+    pub task_id: u64,
+    pub kind: TaskKind,
+    pub label: String,
+    pub at: i64,
+    pub outcome: RunOutcome,
+    pub detail: String,
+    /// True when the run was started by hand with Run now.
+    pub manual: bool,
+}
+
+impl Default for TaskRun {
+    fn default() -> Self {
+        Self {
+            task_id: 0,
+            kind: TaskKind::Command,
+            label: String::new(),
+            at: 0,
+            outcome: RunOutcome::Unknown,
+            detail: String::new(),
+            manual: false,
+        }
+    }
+}
+
+/// The short result list keeps only the newest entries.
+pub const MAX_TASK_RUNS: usize = 10;
+/// A server keeps at most this many timed tasks.
+pub const MAX_TASKS: usize = 20;
+
+/// A short English label for a task in lists and audit details.
+pub fn task_label(kind: TaskKind, command: &str) -> String {
+    match kind {
+        TaskKind::Command => format!("Command: {}", command.trim()),
+        TaskKind::Restart => "Restart server".to_string(),
+        TaskKind::Backup => "Backup".to_string(),
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct ServerSchedules {
     pub backup: BackupPolicy,
     pub restart: RestartPolicy,
     pub commands: Vec<CommandTask>,
+    pub tasks: Vec<ScheduledTask>,
+    pub task_runs: Vec<TaskRun>,
 }
 
 /// Owns the persisted schedule map and every transition it can make. App code
@@ -270,6 +377,15 @@ pub enum ScheduleAction {
         server_id: String,
         task_id: u64,
         command: String,
+    },
+    /// One due entry from the server's task list.
+    Task {
+        server_id: String,
+        task_id: u64,
+        kind: TaskKind,
+        command: String,
+        keep: u32,
+        keep_days: u32,
     },
 }
 
@@ -334,6 +450,7 @@ impl Scheduler {
             schedule.backup.next_run.is_some()
                 || schedule.restart.next_run.is_some()
                 || schedule.commands.iter().any(|task| task.next_run.is_some())
+                || schedule.tasks.iter().any(|task| task.next_run.is_some())
         })
     }
 
@@ -363,6 +480,23 @@ impl Scheduler {
                     task.next_run = None;
                     changed = true;
                 }
+            }
+            for task in &mut schedule.tasks {
+                let armed = task.enabled
+                    && (task.kind != TaskKind::Command || !task.command.trim().is_empty());
+                if !armed && task.next_run.is_some() {
+                    task.next_run = None;
+                    changed = true;
+                }
+                if armed && timer_state(task.next_run, now, false) == TimerState::Missed {
+                    task.next_run = None;
+                    changed = true;
+                }
+            }
+            if schedule.task_runs.len() > MAX_TASK_RUNS {
+                let extra = schedule.task_runs.len() - MAX_TASK_RUNS;
+                schedule.task_runs.drain(0..extra);
+                changed = true;
             }
             if let Some(last) = &mut schedule.restart.last_run {
                 if last.outcome == RunOutcome::Requested {
@@ -409,6 +543,47 @@ impl Scheduler {
             }
             task.last_run = old.last_run.clone();
         }
+        next.tasks.truncate(MAX_TASKS);
+        let mut max_id = next
+            .tasks
+            .iter()
+            .map(|task| task.id)
+            .chain(previous.tasks.iter().map(|task| task.id))
+            .max()
+            .unwrap_or(0);
+        let mut seen: Vec<u64> = Vec::new();
+        for task in &mut next.tasks {
+            if task.id == 0 || seen.contains(&task.id) {
+                max_id += 1;
+                task.id = max_id;
+            }
+            seen.push(task.id);
+            match previous.tasks.iter().find(|old| old.id == task.id) {
+                Some(old) => {
+                    // The timer is owned by the scheduler: an unchanged task
+                    // keeps its stored next run, and any change to what it
+                    // does, its timing or its enabled switch disarms it.
+                    let unchanged = old.kind == task.kind
+                        && old.command == task.command
+                        && old.schedule == task.schedule
+                        && old.enabled == task.enabled;
+                    task.next_run = if unchanged { old.next_run } else { None };
+                    task.last_run = old.last_run.clone();
+                }
+                None => {
+                    task.next_run = None;
+                    task.last_run = None;
+                }
+            }
+            let armed = task.enabled
+                && (task.kind != TaskKind::Command || !task.command.trim().is_empty());
+            if !armed {
+                task.next_run = None;
+            }
+        }
+        // The recent-runs list is owned by the scheduler; a policy edit never
+        // rewrites or invents results.
+        next.task_runs = previous.task_runs;
         self.schedules.insert(id.to_string(), next);
     }
 
@@ -443,6 +618,18 @@ impl Scheduler {
                     server_id: id.clone(),
                     task_id,
                     command,
+                });
+            }
+            let keep = schedules.backup.retention.max(1);
+            let keep_days = schedules.backup.retention_days;
+            for (task_id, kind, command) in tick_tasks(&mut schedules.tasks, now, *running) {
+                tick.actions.push(ScheduleAction::Task {
+                    server_id: id.clone(),
+                    task_id,
+                    kind,
+                    command,
+                    keep,
+                    keep_days,
                 });
             }
             if schedules != before {
@@ -517,6 +704,72 @@ impl Scheduler {
             return;
         };
         task.last_run = Some(last_run(at, outcome, detail));
+    }
+
+    /// Advances only the unified task list. The web panel worker calls this so
+    /// command, restart and backup tasks run while the panel is open without
+    /// consuming the older desktop-only restart and command timers.
+    pub fn advance_tasks(&mut self, now: i64, statuses: &[(String, bool)]) -> ScheduleTick {
+        let mut tick = ScheduleTick::default();
+        for (id, running) in statuses {
+            let mut schedules = self.get(id);
+            let before = schedules.tasks.clone();
+            let keep = schedules.backup.retention.max(1);
+            let keep_days = schedules.backup.retention_days;
+            for (task_id, kind, command) in tick_tasks(&mut schedules.tasks, now, *running) {
+                tick.actions.push(ScheduleAction::Task {
+                    server_id: id.clone(),
+                    task_id,
+                    kind,
+                    command,
+                    keep,
+                    keep_days,
+                });
+            }
+            if schedules.tasks != before {
+                self.schedules.insert(id.clone(), schedules);
+                tick.changed = true;
+            }
+        }
+        tick
+    }
+
+    /// Records one task execution on its task and in the short recent-runs
+    /// list. Manual runs keep the armed timer unchanged; both scheduled and
+    /// manual runs land in the same result list.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_task(
+        &mut self,
+        id: &str,
+        task_id: u64,
+        at: i64,
+        outcome: RunOutcome,
+        detail: String,
+        manual: bool,
+    ) {
+        let Some(schedule) = self.schedules.get_mut(id) else {
+            return;
+        };
+        let Some(task) = schedule.tasks.iter_mut().find(|task| task.id == task_id) else {
+            return;
+        };
+        let run = last_run(at, outcome, detail.clone());
+        task.last_run = Some(run);
+        let label = task_label(task.kind, &task.command);
+        let kind = task.kind;
+        schedule.task_runs.push(TaskRun {
+            task_id,
+            kind,
+            label,
+            at,
+            outcome,
+            detail,
+            manual,
+        });
+        if schedule.task_runs.len() > MAX_TASK_RUNS {
+            let extra = schedule.task_runs.len() - MAX_TASK_RUNS;
+            schedule.task_runs.drain(0..extra);
+        }
     }
 }
 
@@ -706,6 +959,52 @@ pub fn tick_restart(policy: &mut RestartPolicy, now: i64, running: bool) -> Vec<
         }
     }
     actions
+}
+
+/// The next future run for one timed task. Every-minutes schedules count from
+/// now; daily schedules keep the configured local wall time.
+pub fn next_task_time(schedule: &TaskSchedule, now: i64) -> i64 {
+    match schedule {
+        TaskSchedule::EveryMinutes { minutes } => {
+            now + i64::from((*minutes).max(1)) * 60
+        }
+        TaskSchedule::Daily { hour, minute } => next_daily(now, *hour, *minute),
+    }
+}
+
+/// Advances every unified task once. Disabled tasks and command tasks with an
+/// empty command stay unarmed. A due task is advanced before it is returned,
+/// so it cannot fire twice; a moment missed while stopped arms fresh on the
+/// next Running transition.
+pub fn tick_tasks(
+    tasks: &mut [ScheduledTask],
+    now: i64,
+    running: bool,
+) -> Vec<(u64, TaskKind, String)> {
+    let mut due = Vec::new();
+    for task in tasks.iter_mut() {
+        let armed = task.enabled
+            && (task.kind != TaskKind::Command || !task.command.trim().is_empty());
+        if !armed {
+            task.next_run = None;
+            continue;
+        }
+        let interval = (next_task_time(&task.schedule, now) - now).max(60);
+        match timer_state(task.next_run, now, running) {
+            TimerState::Unarmed => {
+                if running {
+                    task.next_run = Some(now + interval);
+                }
+            }
+            TimerState::Waiting => {}
+            TimerState::Due => {
+                task.next_run = Some(now + interval);
+                due.push((task.id, task.kind, task.command.trim().to_string()));
+            }
+            TimerState::Missed => task.next_run = None,
+        }
+    }
+    due
 }
 
 /// The next future run for one timed command. Every-minutes schedules count
@@ -1180,6 +1479,7 @@ mod tests {
                     detail: "Not sent: save-all".to_string(),
                 }),
             }],
+            ..Default::default()
         };
         let json = serde_json::to_string(&schedules).unwrap();
         let restored: ServerSchedules = serde_json::from_str(&json).unwrap();
@@ -1216,6 +1516,7 @@ mod tests {
                     ..Default::default()
                 },
                 commands: Vec::new(),
+                ..Default::default()
             },
         );
         scheduler.insert_loaded(
@@ -1232,6 +1533,7 @@ mod tests {
                     ..Default::default()
                 },
                 commands: Vec::new(),
+                ..Default::default()
             },
         );
 
@@ -1293,6 +1595,7 @@ mod tests {
                 ..Default::default()
             },
             commands: Vec::new(),
+            ..Default::default()
         };
         scheduler.insert_loaded("s".to_string(), original.clone());
 
@@ -1359,6 +1662,7 @@ mod tests {
                     ..Default::default()
                 },
                 commands: Vec::new(),
+                ..Default::default()
             },
         );
 
@@ -1485,6 +1789,7 @@ mod tests {
                     ..Default::default()
                 },
                 commands: Vec::new(),
+                ..Default::default()
             },
         );
 
@@ -1500,5 +1805,245 @@ mod tests {
         let fresh = scheduler.get("s");
         assert_eq!(fresh.backup.next_run, Some(now + 15 * 60));
         assert_eq!(fresh.restart.next_run, Some(now + 3_600));
+    }
+
+    fn task_fixture(kind: TaskKind, command: &str, schedule: TaskSchedule) -> ScheduledTask {
+        ScheduledTask {
+            id: 7,
+            kind,
+            command: command.to_string(),
+            schedule,
+            enabled: true,
+            next_run: None,
+            last_run: None,
+        }
+    }
+
+    #[test]
+    fn task_tick_arms_every_minutes_daily_and_fires_exactly_once() {
+        let now = 1_000_000;
+        let mut tasks = vec![
+            task_fixture(
+                TaskKind::Command,
+                "say hello",
+                TaskSchedule::EveryMinutes { minutes: 15 },
+            ),
+            task_fixture(
+                TaskKind::Restart,
+                "",
+                TaskSchedule::Daily { hour: 4, minute: 30 },
+            ),
+            task_fixture(TaskKind::Backup, "", TaskSchedule::EveryMinutes { minutes: 60 }),
+        ];
+        tasks[1].id = 8;
+        tasks[2].id = 9;
+
+        assert!(tick_tasks(&mut tasks, now, false).is_empty());
+        assert!(tasks.iter().all(|task| task.next_run.is_none()));
+
+        assert!(tick_tasks(&mut tasks, now, true).is_empty());
+        assert_eq!(tasks[0].next_run, Some(now + 15 * 60));
+        let daily = tasks[1].next_run.unwrap();
+        assert!(daily > now);
+        assert_eq!(tasks[2].next_run, Some(now + 60 * 60));
+
+        let due = tick_tasks(&mut tasks, now + 15 * 60, true);
+        assert_eq!(
+            due,
+            vec![(7, TaskKind::Command, "say hello".to_string())]
+        );
+        assert_eq!(tasks[0].next_run, Some(now + 30 * 60));
+        assert!(tick_tasks(&mut tasks, now + 15 * 60, true).is_empty());
+
+        let daily_due = tick_tasks(&mut tasks, daily, true);
+        assert!(
+            daily_due
+                .iter()
+                .any(|(id, kind, command)| *id == 8 && *kind == TaskKind::Restart && command.is_empty()),
+            "the daily restart fires at its local time: {daily_due:?}"
+        );
+        assert!(tasks[1].next_run.unwrap() > daily);
+    }
+
+    #[test]
+    fn task_tick_skips_disabled_and_empty_command_and_drops_missed_time() {
+        let now = 2_000_000;
+        let mut tasks = vec![
+            task_fixture(
+                TaskKind::Command,
+                "save-all",
+                TaskSchedule::EveryMinutes { minutes: 5 },
+            ),
+            task_fixture(
+                TaskKind::Backup,
+                "",
+                TaskSchedule::EveryMinutes { minutes: 5 },
+            ),
+        ];
+        tasks[0].enabled = false;
+        tasks[0].next_run = Some(now - 600);
+        tasks[1].id = 8;
+        tasks[1].next_run = Some(now - 600);
+
+        let due = tick_tasks(&mut tasks, now, false);
+        assert!(due.is_empty(), "a stopped server does not catch up");
+        assert_eq!(tasks[0].next_run, None, "disabled is disarmed");
+        assert_eq!(tasks[1].next_run, None, "missed time is dropped");
+
+        tasks[1].next_run = Some(now);
+        let due = tick_tasks(&mut tasks, now, true);
+        assert_eq!(due, vec![(8, TaskKind::Backup, String::new())]);
+        assert_eq!(tasks[1].next_run, Some(now + 5 * 60));
+
+        tasks[1].enabled = false;
+        tasks[1].next_run = Some(now + 300);
+        assert!(tick_tasks(&mut tasks, now + 300, true).is_empty());
+        assert_eq!(tasks[1].next_run, None, "turning off disarms");
+
+        let mut blank = vec![task_fixture(
+            TaskKind::Command,
+            "   ",
+            TaskSchedule::EveryMinutes { minutes: 5 },
+        )];
+        assert!(tick_tasks(&mut blank, now, true).is_empty());
+        assert_eq!(blank[0].next_run, None);
+    }
+
+    #[test]
+    fn task_replace_requires_explicit_disarm_and_keeps_history_and_ids() {
+        let now = 3_000_000;
+        let mut scheduler = Scheduler::default();
+        let original = ServerSchedules {
+            tasks: vec![task_fixture(
+                TaskKind::Command,
+                "say tick",
+                TaskSchedule::EveryMinutes { minutes: 10 },
+            )],
+            ..Default::default()
+        };
+        scheduler.insert_loaded("s".to_string(), original.clone());
+        let statuses = vec![("s".to_string(), true)];
+        scheduler.advance_tasks(now, &statuses);
+        scheduler.record_task(
+            "s",
+            7,
+            now,
+            RunOutcome::Success,
+            "Command sent: say tick".to_string(),
+            false,
+        );
+        let armed = scheduler.get("s");
+        let next_run = armed.tasks[0].next_run;
+        assert_eq!(next_run, Some(now + 10 * 60));
+
+        scheduler.replace("s", armed.clone());
+        assert_eq!(scheduler.get("s").tasks[0].next_run, next_run);
+        assert_eq!(scheduler.get("s").task_runs.len(), 1);
+
+        let mut edited = armed.clone();
+        edited.tasks[0].schedule = TaskSchedule::EveryMinutes { minutes: 20 };
+        scheduler.replace("s", edited);
+        let updated = scheduler.get("s");
+        assert_eq!(updated.tasks[0].next_run, None, "changed timing disarms");
+        assert_eq!(updated.tasks[0].last_run.as_ref().unwrap().outcome, RunOutcome::Success);
+        assert_eq!(updated.task_runs.len(), 1, "history belongs to the scheduler");
+
+        let mut disabled = armed;
+        disabled.tasks[0].enabled = false;
+        scheduler.replace("s", disabled);
+        assert_eq!(scheduler.get("s").tasks[0].next_run, None);
+
+        let mut added = scheduler.get("s");
+        added.tasks[0].enabled = true;
+        added.tasks.push(ScheduledTask {
+            id: 0,
+            kind: TaskKind::Backup,
+            command: String::new(),
+            schedule: TaskSchedule::EveryMinutes { minutes: 30 },
+            enabled: true,
+            next_run: None,
+            last_run: None,
+        });
+        scheduler.replace("s", added);
+        let stored = scheduler.get("s");
+        assert_eq!(stored.tasks[0].id, 7);
+        assert!(stored.tasks[1].id > 7, "new tasks get a fresh id");
+        assert_eq!(stored.task_runs.len(), 1);
+    }
+
+    #[test]
+    fn task_record_keeps_last_run_and_caps_short_history() {
+        let mut scheduler = Scheduler::default();
+        scheduler.insert_loaded(
+            "s".to_string(),
+            ServerSchedules {
+                tasks: vec![task_fixture(
+                    TaskKind::Command,
+                    "save-all",
+                    TaskSchedule::EveryMinutes { minutes: 5 },
+                )],
+                ..Default::default()
+            },
+        );
+        for index in 0..(MAX_TASK_RUNS + 3) {
+            scheduler.record_task(
+                "s",
+                7,
+                100 + index as i64,
+                RunOutcome::Failed,
+                format!("run {index}"),
+                index % 2 == 1,
+            );
+        }
+        let stored = scheduler.get("s");
+        assert_eq!(stored.task_runs.len(), MAX_TASK_RUNS);
+        assert_eq!(stored.task_runs[0].at, 103);
+        assert_eq!(
+            stored.task_runs.last().unwrap().at,
+            100 + (MAX_TASK_RUNS + 2) as i64
+        );
+        assert_eq!(stored.task_runs.last().unwrap().label, "Command: save-all");
+        assert!(!stored.task_runs.last().unwrap().manual);
+        let last = stored.tasks[0].last_run.as_ref().unwrap();
+        assert_eq!(last.outcome, RunOutcome::Failed);
+        assert_eq!(last.detail, format!("run {}", MAX_TASK_RUNS + 2));
+    }
+
+    #[test]
+    fn scheduler_advance_tasks_returns_task_action_and_does_not_consume_old_timers() {
+        let now = 4_000_000;
+        let mut scheduler = Scheduler::default();
+        scheduler.insert_loaded(
+            "s".to_string(),
+            ServerSchedules {
+                tasks: vec![task_fixture(
+                    TaskKind::Backup,
+                    "",
+                    TaskSchedule::EveryMinutes { minutes: 30 },
+                )],
+                ..Default::default()
+            },
+        );
+        let statuses = vec![("s".to_string(), true)];
+        let armed = scheduler.advance_tasks(now, &statuses);
+        assert!(armed.actions.is_empty());
+        assert!(armed.changed, "arming the timer is persisted");
+        let next = scheduler.get("s").tasks[0].next_run.unwrap();
+        assert_eq!(next, now + 30 * 60);
+
+        let policy = BackupPolicy::default();
+        let tick = scheduler.advance_tasks(next, &statuses);
+        assert!(tick.changed);
+        assert_eq!(
+            tick.actions,
+            vec![ScheduleAction::Task {
+                server_id: "s".to_string(),
+                task_id: 7,
+                kind: TaskKind::Backup,
+                command: String::new(),
+                keep: policy.retention.max(1),
+                keep_days: policy.retention_days,
+            }]
+        );
     }
 }

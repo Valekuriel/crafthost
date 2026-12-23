@@ -450,6 +450,8 @@ impl App {
                     backup: backup_policy,
                     restart: schedules.restart,
                     commands: schedules.commands,
+                    tasks: schedules.tasks,
+                    task_runs: schedules.task_runs,
                 },
             );
         }

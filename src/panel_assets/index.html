@@ -407,7 +407,7 @@
             <button class="tab" data-tab="settings" type="button">Settings</button>
             <button class="tab" data-tab="startup" type="button">Startup</button>
             <button class="tab" data-tab="worlds" type="button">Worlds</button>
-            <button class="tab" data-tab="schedules" type="button">Schedules</button>
+            <button class="tab" data-tab="schedules" type="button">Tasks</button>
             <button class="tab" data-tab="join" type="button">Test join</button>
           </nav>
 
@@ -559,7 +559,7 @@
               <p class="muted small">These warnings were collected when the server last started.</p>
               <ul id="mods-warnings-list" class="warnings-list"></ul>
             </div>
-            <table class="dense">
+            <table class="dense mods-table">
               <thead><tr><th>Name</th><th>Version</th><th>Source</th><th>Update</th><th>Status</th><th>Size</th><th>Modified</th><th></th></tr></thead>
               <tbody id="mods-rows"></tbody>
             </table>
@@ -780,6 +780,26 @@
 
           <section id="schedules-panel" class="panel" hidden>
             <div class="toolbar">
+              <strong>Tasks</strong>
+              <button id="tasks-refresh" class="btn small" type="button">Refresh</button>
+            </div>
+            <p class="muted small">Timed tasks run while the server is running and the desktop app or this panel is open. Switch a task on or off, run it once by hand, or delete it. Every execution lands in the audit log and the recent runs list.</p>
+            <p id="tasks-note" class="muted small" role="status" hidden></p>
+            <p id="tasks-error" class="error" role="alert" hidden></p>
+            <div id="tasks-list" class="task-list"></div>
+            <p id="tasks-empty" class="muted small" hidden>No tasks yet. Add a timed command, restart or backup.</p>
+            <div class="toolbar task-actions">
+              <button id="task-add" class="btn small" type="button">Add task</button>
+              <button id="tasks-save" class="btn small primary" type="button">Save tasks</button>
+            </div>
+            <div class="panel-section">
+              <h3 class="panel-title">Recent task runs</h3>
+              <ul id="task-runs-list" class="task-runs"></ul>
+              <p id="task-runs-empty" class="muted small" hidden>No task runs yet.</p>
+            </div>
+            <details class="schedule-legacy">
+              <summary>Advanced schedules (backup retention, old timers)</summary>
+            <div class="toolbar">
               <strong>Schedules</strong>
               <button id="schedules-refresh" class="btn small" type="button">Refresh</button>
             </div>
@@ -818,6 +838,7 @@
               <p id="schedules-error" class="error" role="alert" hidden></p>
               <div class="form-actions"><button id="schedules-save" class="btn small primary" type="submit">Save schedules</button></div>
             </form>
+            </details>
           </section>
 
           <section id="join-panel" class="panel" hidden>

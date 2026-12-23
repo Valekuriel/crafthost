@@ -5206,6 +5206,25 @@ pub struct ContentWarningsView {
     pub warnings: Vec<crate::content_check::ContentWarning>,
 }
 
+/// Per-server task list with the short recent-runs result list.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct TasksView {
+    pub server_id: String,
+    pub can_control: bool,
+    pub running: bool,
+    pub max_tasks: usize,
+    pub tasks: Vec<schedule::ScheduledTask>,
+    pub recent_runs: Vec<schedule::TaskRun>,
+}
+
+/// Replacement task list sent by the panel. Timers and history stay owned by
+/// the scheduler; only kind, command, timing and the enabled switch are read.
+#[derive(Clone, Debug, Deserialize)]
+pub struct TasksUpdate {
+    #[serde(default)]
+    pub tasks: Vec<schedule::ScheduledTask>,
+}
+
 /// Release notes for one version as shown in the panel's What's new dialog.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct ReleaseNotesView {
@@ -7584,6 +7603,393 @@ impl PanelService {
             "Edited schedules from the web panel",
         )?;
         Ok(replacement)
+    }
+
+    /// Lists a server's timed tasks and the short recent-runs result list.
+    pub fn tasks(&self, user_id: &str, server_id: &str) -> Result<TasksView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, _user, access) = self.server_view(&data, user_id, server_id)?;
+        let running = self
+            .node_for(&server)
+            .ok()
+            .is_some_and(|node| node.status(&server.id) == Status::Running);
+        let schedules = data.config.schedules(server_id);
+        Ok(TasksView {
+            server_id: server.id,
+            can_control: access.can_control(),
+            running,
+            max_tasks: schedule::MAX_TASKS,
+            tasks: schedules.tasks,
+            recent_runs: schedules.task_runs,
+        })
+    }
+
+    /// Validates and replaces a server's task list. Timers and history are
+    /// owned by the shared scheduler; this call never invents a next run.
+    pub fn update_tasks(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        update: TasksUpdate,
+    ) -> Result<TasksView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, user, access) = self.server_view(&data, user_id, server_id)?;
+        Self::require_control(&server, access)?;
+        let bad = |message: &str| PanelError::BadRequest(message.to_string());
+        if update.tasks.len() > schedule::MAX_TASKS {
+            return Err(bad("A server can have at most 20 timed tasks."));
+        }
+        let mut tasks = update.tasks;
+        for task in &mut tasks {
+            match &task.schedule {
+                schedule::TaskSchedule::EveryMinutes { minutes } => {
+                    if *minutes == 0 || *minutes > 10_080 {
+                        return Err(bad("Task interval must be 1 to 10080 minutes."));
+                    }
+                }
+                schedule::TaskSchedule::Daily { hour, minute } => {
+                    if *hour > 23 || *minute > 59 {
+                        return Err(bad("Task time must be a valid hour and minute."));
+                    }
+                }
+            }
+            if task.kind == schedule::TaskKind::Command {
+                task.command = task.command.trim().to_string();
+                if task.command.is_empty()
+                    || task.command.len() > 1000
+                    || task.command.chars().any(|c| c.is_control())
+                {
+                    return Err(bad(
+                        "A command task needs 1 to 1000 characters without a line break.",
+                    ));
+                }
+            } else {
+                task.command.clear();
+            }
+        }
+        let mut next = data.config.schedules(server_id);
+        next.tasks = tasks;
+        let mut schedules = data.config.schedules.clone();
+        schedules.replace(server_id, next);
+        let replacement = schedules.get(server_id);
+        self.store
+            .update(&mut |data| {
+                data.config.schedules = schedules.clone();
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        self.record_audit(
+            &user,
+            audit::action::CONFIG_CHANGE,
+            &server.name,
+            "Edited tasks from the web panel",
+        )?;
+        let running = self
+            .node_for(&server)
+            .ok()
+            .is_some_and(|node| node.status(&server.id) == Status::Running);
+        Ok(TasksView {
+            server_id: server.id,
+            can_control: access.can_control(),
+            running,
+            max_tasks: schedule::MAX_TASKS,
+            tasks: replacement.tasks,
+            recent_runs: replacement.task_runs,
+        })
+    }
+
+    /// Runs one task once by hand from the panel after the UI confirmation.
+    /// The timer stays unchanged; the result lands in the audit log and the
+    /// recent-runs list.
+    pub fn run_task_now(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        task_id: u64,
+    ) -> Result<schedule::TaskRun, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, user, access) = self.server_view(&data, user_id, server_id)?;
+        Self::require_control(&server, access)?;
+        self.ensure_actions_available(&server)?;
+        let task = data
+            .config
+            .schedules(server_id)
+            .tasks
+            .into_iter()
+            .find(|task| task.id == task_id)
+            .ok_or_else(|| PanelError::NotFound("That task no longer exists.".to_string()))?;
+        if task.kind == schedule::TaskKind::Command && task.command.trim().is_empty() {
+            return Err(PanelError::BadRequest(
+                "Enter a command for this task first.".to_string(),
+            ));
+        }
+        let node = self.node_for(&server)?;
+        if node.status(&server.id) != Status::Running {
+            return Err(PanelError::Conflict(format!(
+                "{} is not running. Start it before running a task.",
+                server.name
+            )));
+        }
+        let now = schedule::unix_now();
+        let (outcome, detail) = self.execute_task(&server, node.as_ref(), &task);
+        self.record_task_result(&server, &task, now, outcome, detail, true, &user.username, &user.id)
+    }
+
+    /// Runs a task action on the node and returns the observed outcome.
+    fn execute_task(
+        &self,
+        server: &ServerConfig,
+        node: &dyn Node,
+        task: &schedule::ScheduledTask,
+    ) -> (schedule::RunOutcome, String) {
+        match task.kind {
+            schedule::TaskKind::Command => {
+                let _lock = match self.lock_action(&server.id) {
+                    Ok(lock) => lock,
+                    Err(error) => {
+                        return (
+                            schedule::RunOutcome::Aborted,
+                            format!("Command skipped: {}", error.message()),
+                        )
+                    }
+                };
+                if node.status(&server.id) != Status::Running {
+                    return (
+                        schedule::RunOutcome::Aborted,
+                        "Command skipped: the server is not running".to_string(),
+                    );
+                }
+                let command = task.command.trim().to_string();
+                if node.send(&server.id, &command) {
+                    (
+                        schedule::RunOutcome::Success,
+                        format!("Command sent: {command}"),
+                    )
+                } else {
+                    (
+                        schedule::RunOutcome::Failed,
+                        format!(
+                            "Not sent: {command} (the server did not accept console input)"
+                        ),
+                    )
+                }
+            }
+            schedule::TaskKind::Restart => {
+                let _lock = match self.lock_action(&server.id) {
+                    Ok(lock) => lock,
+                    Err(error) => {
+                        return (
+                            schedule::RunOutcome::Aborted,
+                            format!("Restart skipped: {}", error.message()),
+                        )
+                    }
+                };
+                if node.status(&server.id) != Status::Running {
+                    return (
+                        schedule::RunOutcome::Aborted,
+                        "Restart skipped: the server is not running".to_string(),
+                    );
+                }
+                match self.restart_for_task(server, node) {
+                    Ok(()) => (
+                        schedule::RunOutcome::Success,
+                        "Restart requested; relaunch not observed".to_string(),
+                    ),
+                    Err(reason) => (schedule::RunOutcome::Failed, reason),
+                }
+            }
+            schedule::TaskKind::Backup => {
+                if node.status(&server.id) != Status::Running {
+                    return (
+                        schedule::RunOutcome::Aborted,
+                        "Backup skipped: the server is not running".to_string(),
+                    );
+                }
+                let policy = self
+                    .store
+                    .load()
+                    .map(|data| data.config.schedules(&server.id).backup)
+                    .unwrap_or_default();
+                let (outcome, detail, _removed) = self.execute_scheduled_backup(
+                    server,
+                    policy.retention.max(1),
+                    policy.retention_days,
+                );
+                (outcome, detail)
+            }
+        }
+    }
+
+    /// Stops a running server and starts it again with the normal launch
+    /// settings. Used only by a timed or manual restart task.
+    fn restart_for_task(&self, server: &ServerConfig, node: &dyn Node) -> Result<(), String> {
+        match node.stop(&server.id) {
+            StopOutcome::Sent | StopOutcome::NotRunning => {}
+            StopOutcome::Failed(error) => return Err(format!("Restart failed: {error}")),
+        }
+        for _ in 0..80 {
+            if !node.status(&server.id).is_active() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if node.status(&server.id).is_active() {
+            return Err("Restart failed: the server is still stopping".to_string());
+        }
+        let properties = Self::read_properties(node, server);
+        let (java, java_major) = Self::resolve_java(node, server)?;
+        let request = StartRequest {
+            config: server.clone(),
+            java,
+            java_major,
+            port: properties.port(),
+        };
+        node.start(request)?;
+        self.refresh_content_warnings(server, node);
+        Ok(())
+    }
+
+    /// Saves one task result in the short history and the audit log.
+    #[allow(clippy::too_many_arguments)]
+    fn record_task_result(
+        &self,
+        server: &ServerConfig,
+        task: &schedule::ScheduledTask,
+        at: i64,
+        outcome: schedule::RunOutcome,
+        detail: String,
+        manual: bool,
+        actor: &str,
+        actor_id: &str,
+    ) -> Result<schedule::TaskRun, PanelError> {
+        let label = schedule::task_label(task.kind, &task.command);
+        let audit_detail = format!(
+            "{label}{}: {} - {detail}",
+            if manual { " (manual)" } else { "" },
+            outcome.label()
+        );
+        let entry = AuditEntry::new(
+            actor.to_string(),
+            actor_id.to_string(),
+            audit::action::TASK_RUN,
+            server.name.clone(),
+            audit_detail,
+        );
+        let mut recorded = schedule::TaskRun::default();
+        self.store
+            .update(&mut |data| {
+                data.config.schedules.record_task(
+                    &server.id,
+                    task.id,
+                    at,
+                    outcome,
+                    detail.clone(),
+                    manual,
+                );
+                if let Some(last) = data
+                    .config
+                    .schedules(&server.id)
+                    .task_runs
+                    .last()
+                    .cloned()
+                {
+                    recorded = last;
+                }
+                data.audit.push(entry.clone());
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        Ok(recorded)
+    }
+
+    /// Runs due tasks from the unified task list while the panel is open.
+    /// Command, restart and backup tasks all execute here and record their
+    /// result in the audit log and recent-runs list. Returns the number of due
+    /// tasks that were executed.
+    pub fn run_due_tasks(&self, now: i64) -> Result<usize, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let mut statuses = Vec::new();
+        for server in &data.config.servers {
+            let running = self
+                .node_for(server)
+                .ok()
+                .is_some_and(|node| node.status(&server.id) == Status::Running);
+            statuses.push((server.id.clone(), running));
+        }
+        let mut schedules = data.config.schedules.clone();
+        let tick = schedules.advance_tasks(now, &statuses);
+        if tick.changed {
+            self.store
+                .update(&mut |data| {
+                    data.config.schedules = schedules.clone();
+                    Ok(())
+                })
+                .map_err(PanelError::Internal)?;
+        }
+        let mut count = 0;
+        for action in tick.actions {
+            let schedule::ScheduleAction::Task {
+                server_id,
+                task_id,
+                kind,
+                ..
+            } = action
+            else {
+                continue;
+            };
+            let Ok(data) = self.store.load() else {
+                continue;
+            };
+            let Some(server) = data.config.find(&server_id).cloned() else {
+                continue;
+            };
+            let Some(task) = data
+                .config
+                .schedules(&server_id)
+                .tasks
+                .into_iter()
+                .find(|task| task.id == task_id)
+            else {
+                continue;
+            };
+            let node = match self.node_for(&server) {
+                Ok(node) => node,
+                Err(error) => {
+                    let _ = self.record_task_result(
+                        &server,
+                        &task,
+                        now,
+                        schedule::RunOutcome::Failed,
+                        format!("Task failed: {}", error.message()),
+                        false,
+                        "Scheduler",
+                        "system",
+                    );
+                    count += 1;
+                    continue;
+                }
+            };
+            let (outcome, detail) = if task.kind == kind {
+                self.execute_task(&server, node.as_ref(), &task)
+            } else {
+                (
+                    schedule::RunOutcome::Aborted,
+                    "Task skipped: the task changed while it was due".to_string(),
+                )
+            };
+            let _ = self.record_task_result(
+                &server,
+                &task,
+                now,
+                outcome,
+                detail,
+                false,
+                "Scheduler",
+                "system",
+            );
+            count += 1;
+        }
+        Ok(count)
     }
 
     /// Reports the local server address and performs a read-only status ping

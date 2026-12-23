@@ -1395,6 +1395,24 @@ impl PanelWeb {
                 let view = self.service.update_schedules(&user.id, &server_id, body)?;
                 HttpResponse::json(200, &view)
             }
+            ("GET", Some("tasks"), None) => {
+                let view = self.service.tasks(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("tasks"), None) => {
+                let body: TasksBody = parse_json_body(request)?;
+                let view = self.service.update_tasks(
+                    &user.id,
+                    &server_id,
+                    crate::panel_service::TasksUpdate { tasks: body.tasks },
+                )?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("tasks"), Some("run")) => {
+                let body: TaskRunBody = parse_json_body(request)?;
+                let run = self.service.run_task_now(&user.id, &server_id, body.task_id)?;
+                HttpResponse::json(200, &json!({ "ok": true, "run": run }))
+            }
             ("GET", Some("join"), None) => {
                 let view = self.service.join_info(&user.id, &server_id)?;
                 HttpResponse::json(200, &view)
@@ -1610,8 +1628,9 @@ impl PanelWeb {
             | ("GET", Some("sharing"), Some("remove"))
             | ("GET", Some("owner"), None)
             | ("GET", Some("name"), None)
-            | ("GET", Some("mods"), Some("toggle"))
+            |             ("GET", Some("mods"), Some("toggle"))
             | ("GET", Some("mods"), Some("delete"))
+            | ("GET", Some("tasks"), Some("run"))
             | ("GET", Some("modrinth"), Some("install")) => method_not_allowed("POST"),
             ("POST", Some("modrinth"), Some("search"))
             | ("POST", Some("modrinth"), Some("versions"))
@@ -2177,6 +2196,17 @@ struct WriteFileBody {
 #[derive(Deserialize)]
 struct DeleteBackupBody {
     name: String,
+}
+
+#[derive(Deserialize)]
+struct TasksBody {
+    #[serde(default)]
+    tasks: Vec<schedule::ScheduledTask>,
+}
+
+#[derive(Deserialize)]
+struct TaskRunBody {
+    task_id: u64,
 }
 
 #[derive(Deserialize)]
@@ -3421,9 +3451,9 @@ impl PanelServer {
                     if scheduler_stop.load(Ordering::SeqCst) {
                         break;
                     }
-                    let _ = scheduler_web
-                        .service()
-                        .run_due_backups(schedule::unix_now());
+                    let now = schedule::unix_now();
+                    let _ = scheduler_web.service().run_due_backups(now);
+                    let _ = scheduler_web.service().run_due_tasks(now);
                 }
             })
             .map_err(|error| format!("could not start the panel schedule thread: {error}"))?;

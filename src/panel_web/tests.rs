@@ -7675,3 +7675,326 @@ fn web_panel_runs_due_scheduled_backup_and_prunes_by_retention() {
     assert!(actions.contains(&crate::audit::action::BACKUP_CREATE.to_string()));
     assert!(actions.contains(&crate::audit::action::BACKUP_RETENTION.to_string()));
 }
+
+#[test]
+fn web_tasks_crud_permissions_and_manual_runs_are_audited() {
+    let fx = fixture("tasks-manual");
+    let owner = login_at(&fx.web, "owner", 1_000);
+    let viewer = login_at(&fx.web, "viewer", 1_000);
+
+    let initial = fx
+        .web
+        .handle_at(&get("/api/servers/s1/tasks", &owner), 1_001);
+    assert_eq!(initial.status, 200, "{}", initial.body_text());
+    let initial = initial.json_value().unwrap();
+    assert_eq!(initial["can_control"], true);
+    assert_eq!(initial["running"], false);
+    assert_eq!(initial["max_tasks"], 20);
+    assert_eq!(initial["tasks"], json!([]));
+    assert_eq!(initial["recent_runs"], json!([]));
+
+    let viewer_view = fx
+        .web
+        .handle_at(&get("/api/servers/s1/tasks", &viewer), 1_001)
+        .json_value()
+        .unwrap();
+    assert_eq!(viewer_view["can_control"], false);
+    let denied = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/tasks",
+            &viewer,
+            json!({ "tasks": [{
+                "kind": "command",
+                "command": "say nope",
+                "schedule": {"every_minutes": {"minutes": 10}},
+                "enabled": true
+            }] }),
+        ),
+        1_002,
+    );
+    assert_eq!(denied.status, 403);
+
+    for bad in [
+        json!({ "tasks": [{
+            "kind": "command",
+            "command": "   ",
+            "schedule": {"every_minutes": {"minutes": 10}},
+            "enabled": true
+        }] }),
+        json!({ "tasks": [{
+            "kind": "backup",
+            "command": "",
+            "schedule": {"every_minutes": {"minutes": 0}},
+            "enabled": true
+        }] }),
+        json!({ "tasks": [{
+            "kind": "restart",
+            "command": "",
+            "schedule": {"daily": {"hour": 24, "minute": 0}},
+            "enabled": true
+        }] }),
+    ] {
+        let response = fx
+            .web
+            .handle_at(&post("/api/servers/s1/tasks", &owner, bad), 1_003);
+        assert_eq!(response.status, 400, "{}", response.body_text());
+    }
+
+    let created = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/tasks",
+            &owner,
+            json!({ "tasks": [
+                {"kind": "command", "command": "  say task-hello  ", "schedule": {"every_minutes": {"minutes": 15}}, "enabled": true},
+                {"kind": "restart", "command": "ignored", "schedule": {"daily": {"hour": 4, "minute": 30}}, "enabled": true},
+                {"kind": "backup", "command": "", "schedule": {"every_minutes": {"minutes": 60}}, "enabled": true},
+                {"kind": "command", "command": "say off", "schedule": {"every_minutes": {"minutes": 5}}, "enabled": false}
+            ] }),
+        ),
+        1_004,
+    );
+    assert_eq!(created.status, 200, "{}", created.body_text());
+    let created = created.json_value().unwrap();
+    let tasks = created["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 4);
+    let ids: Vec<u64> = tasks.iter().map(|task| task["id"].as_u64().unwrap()).collect();
+    assert!(ids.iter().all(|id| *id > 0));
+    let mut unique = ids.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), 4, "new tasks get unique ids");
+    assert_eq!(tasks[0]["command"], "say task-hello");
+    assert_eq!(tasks[1]["command"], "");
+    assert!(tasks.iter().all(|task| task["next_run"].is_null()));
+    let command_id = ids[0];
+    let backup_id = ids[2];
+    let restart_id = ids[1];
+
+    let stopped = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/tasks/run",
+            &owner,
+            json!({ "task_id": command_id }),
+        ),
+        1_005,
+    );
+    assert_eq!(stopped.status, 409, "{}", stopped.body_text());
+    assert!(fx.node.commands().is_empty(), "a stopped server gets no command");
+    assert!(!audit_actions(&fx.web).contains(&crate::audit::action::TASK_RUN.to_string()));
+
+    set_node_status(&fx, Status::Running);
+    let ran = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/tasks/run",
+            &owner,
+            json!({ "task_id": command_id }),
+        ),
+        1_006,
+    );
+    assert_eq!(ran.status, 200, "{}", ran.body_text());
+    let ran = ran.json_value().unwrap();
+    assert_eq!(ran["ok"], true);
+    assert_eq!(ran["run"]["outcome"], "success");
+    assert_eq!(ran["run"]["manual"], true);
+    assert_eq!(ran["run"]["task_id"], command_id);
+    assert_eq!(ran["run"]["label"], "Command: say task-hello");
+    assert!(ran["run"]["detail"].as_str().unwrap().contains("Command sent: say task-hello"));
+    assert_eq!(fx.node.commands(), vec!["say task-hello".to_string()]);
+
+    let backup_run = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/tasks/run",
+            &owner,
+            json!({ "task_id": backup_id }),
+        ),
+        1_007,
+    );
+    assert_eq!(backup_run.status, 200, "{}", backup_run.body_text());
+    let backup_run = backup_run.json_value().unwrap();
+    assert_eq!(backup_run["run"]["outcome"], "success");
+    assert_eq!(backup_run["run"]["label"], "Backup");
+    assert!(backup_run["run"]["manual"].as_bool().unwrap());
+
+    let starts_before = fx.node.start_count();
+    let restart_run = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/tasks/run",
+            &owner,
+            json!({ "task_id": restart_id }),
+        ),
+        1_008,
+    );
+    assert_eq!(restart_run.status, 200, "{}", restart_run.body_text());
+    let restart_run = restart_run.json_value().unwrap();
+    assert_eq!(restart_run["run"]["outcome"], "success");
+    assert_eq!(restart_run["run"]["label"], "Restart server");
+    assert!(restart_run["run"]["detail"].as_str().unwrap().contains("Restart requested"));
+    assert_eq!(fx.node.status_value(), Status::Running);
+    assert!(fx.node.start_count() > starts_before, "restart starts the server again");
+
+    let data = fx.web.store().load().unwrap();
+    let task_entries: Vec<_> = data
+        .audit
+        .iter()
+        .filter(|entry| entry.action == crate::audit::action::TASK_RUN)
+        .collect();
+    assert_eq!(task_entries.len(), 3, "one audit entry per manual run");
+    assert!(task_entries.iter().all(|entry| entry.actor == "owner"));
+    assert!(task_entries.iter().all(|entry| entry.actor_id == "u-owner"));
+    assert!(task_entries.iter().all(|entry| entry.detail.contains("(manual)")));
+    assert!(task_entries
+        .iter()
+        .any(|entry| entry.detail.contains("Restart server (manual): Succeeded")));
+    assert!(task_entries
+        .iter()
+        .any(|entry| entry.detail.contains("Command: say task-hello (manual): Succeeded")));
+
+    let after = fx
+        .web
+        .handle_at(&get("/api/servers/s1/tasks", &owner), 1_009)
+        .json_value()
+        .unwrap();
+    let runs = after["recent_runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 3);
+    assert!(runs.iter().all(|run| run["manual"] == true));
+    assert!(runs.iter().all(|run| run["outcome"] == "success"));
+    assert_eq!(after["tasks"][0]["last_run"]["outcome"], "success");
+
+    // Editing keeps ids and the recent-runs list; deleting removes the task
+    // but scheduled history stays in the results list.
+    let mut edited = after.clone();
+    edited["tasks"][0]["command"] = json!("say task-changed");
+    edited["tasks"].as_array_mut().unwrap().pop();
+    let saved = fx
+        .web
+        .handle_at(&post("/api/servers/s1/tasks", &owner, edited), 1_010);
+    assert_eq!(saved.status, 200, "{}", saved.body_text());
+    let saved = saved.json_value().unwrap();
+    assert_eq!(saved["tasks"].as_array().unwrap().len(), 3);
+    assert_eq!(saved["tasks"][0]["id"], command_id);
+    assert_eq!(saved["tasks"][0]["command"], "say task-changed");
+    assert_eq!(saved["recent_runs"].as_array().unwrap().len(), 3);
+
+    let cleared = fx
+        .web
+        .handle_at(&post("/api/servers/s1/tasks", &owner, json!({ "tasks": [] })), 1_011);
+    assert_eq!(cleared.status, 200, "{}", cleared.body_text());
+    let cleared = cleared.json_value().unwrap();
+    assert_eq!(cleared["tasks"], json!([]));
+    assert_eq!(cleared["recent_runs"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn web_task_worker_runs_due_command_restart_and_backup_with_audit_and_results() {
+    let fx = fixture("tasks-worker");
+    let owner = login_at(&fx.web, "owner", 1_000);
+    set_node_status(&fx, Status::Running);
+    let now = 5_000_000;
+
+    let created = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/tasks",
+            &owner,
+            json!({ "tasks": [
+                {"kind": "command", "command": "say worker-hello", "schedule": {"every_minutes": {"minutes": 5}}, "enabled": true},
+                {"kind": "restart", "command": "", "schedule": {"every_minutes": {"minutes": 20}}, "enabled": true},
+                {"kind": "backup", "command": "", "schedule": {"every_minutes": {"minutes": 30}}, "enabled": true},
+                {"kind": "command", "command": "say never", "schedule": {"every_minutes": {"minutes": 1}}, "enabled": false}
+            ] }),
+        ),
+        1_001,
+    );
+    assert_eq!(created.status, 200, "{}", created.body_text());
+
+    // The first tick only arms the timers while the server is running.
+    assert_eq!(fx.web.service().run_due_tasks(now).unwrap(), 0);
+    let armed = fx
+        .web
+        .handle_at(&get("/api/servers/s1/tasks", &owner), 1_002)
+        .json_value()
+        .unwrap();
+    assert_eq!(armed["tasks"][0]["next_run"], json!(now + 300));
+    assert_eq!(armed["tasks"][1]["next_run"], json!(now + 1_200));
+    assert_eq!(armed["tasks"][2]["next_run"], json!(now + 1_800));
+    assert_eq!(armed["tasks"][3]["next_run"], Value::Null, "disabled stays unarmed");
+    assert_eq!(armed["recent_runs"], json!([]));
+
+    assert_eq!(fx.web.service().run_due_tasks(now + 300).unwrap(), 1);
+    assert_eq!(fx.web.service().run_due_tasks(now + 600).unwrap(), 1);
+    assert_eq!(fx.web.service().run_due_tasks(now + 900).unwrap(), 1);
+    let starts_before_restart = fx.node.start_count();
+    assert_eq!(fx.web.service().run_due_tasks(now + 1_200).unwrap(), 2);
+    assert!(fx.node.start_count() > starts_before_restart, "due restart relaunches");
+    assert_eq!(fx.node.status_value(), Status::Running);
+    assert_eq!(fx.web.service().run_due_tasks(now + 1_500).unwrap(), 1);
+    assert_eq!(fx.web.service().run_due_tasks(now + 1_800).unwrap(), 2);
+
+    let commands = fx.node.commands();
+    let worker_commands = commands
+        .iter()
+        .filter(|command| command.as_str() == "say worker-hello")
+        .count();
+    assert_eq!(worker_commands, 6, "six command task runs: {commands:?}");
+    assert!(!commands.iter().any(|command| command == "say never"));
+
+    let after = fx
+        .web
+        .handle_at(&get("/api/servers/s1/tasks", &owner), 1_003)
+        .json_value()
+        .unwrap();
+    assert_eq!(after["tasks"][0]["next_run"], json!(now + 2_100));
+    assert_eq!(after["tasks"][1]["next_run"], json!(now + 2_400));
+    assert_eq!(after["tasks"][2]["next_run"], json!(now + 3_600));
+    assert_eq!(after["tasks"][3]["next_run"], Value::Null);
+    assert_eq!(after["tasks"][0]["last_run"]["outcome"], "success");
+    assert_eq!(after["tasks"][1]["last_run"]["outcome"], "success");
+    assert_eq!(after["tasks"][2]["last_run"]["outcome"], "success");
+    assert!(after["tasks"][3]["last_run"].is_null());
+    let runs = after["recent_runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 8, "short result list keeps recent runs");
+    assert!(runs.iter().all(|run| run["manual"] == false));
+    assert!(runs.iter().all(|run| run["outcome"] == "success"));
+    assert!(runs.iter().any(|run| run["label"] == "Command: say worker-hello"));
+    assert!(runs.iter().any(|run| run["label"] == "Restart server"));
+    assert!(runs.iter().any(|run| run["label"] == "Backup"));
+    let last = runs.last().unwrap();
+    assert_eq!(last["label"], "Backup");
+    assert!(last["detail"].as_str().unwrap().contains("Automatic backup saved"));
+
+    let data = fx.web.store().load().unwrap();
+    let task_entries: Vec<_> = data
+        .audit
+        .iter()
+        .filter(|entry| entry.action == crate::audit::action::TASK_RUN)
+        .collect();
+    assert_eq!(task_entries.len(), 8, "one audit entry per scheduled run");
+    assert!(task_entries
+        .iter()
+        .all(|entry| entry.actor == "Scheduler" && entry.actor_id == "system"));
+    assert!(task_entries
+        .iter()
+        .all(|entry| !entry.detail.contains("(manual)")));
+    assert!(task_entries
+        .iter()
+        .all(|entry| entry.detail.contains(": Succeeded - ")));
+    assert!(task_entries
+        .iter()
+        .any(|entry| entry.detail.starts_with("Restart server: Succeeded")));
+    assert!(task_entries
+        .iter()
+        .any(|entry| entry.detail.starts_with("Backup: Succeeded")));
+    assert!(task_entries
+        .iter()
+        .any(|entry| entry.detail.starts_with("Command: say worker-hello: Succeeded")));
+
+    let backups = fx
+        .web
+        .handle_at(&get("/api/servers/s1/backups", &owner), 1_004)
+        .json_value()
+        .unwrap();
+    assert!(backups["backups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|backup| backup["reason"] == "Scheduled"));
+}
