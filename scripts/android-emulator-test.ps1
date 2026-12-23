@@ -542,7 +542,7 @@ function Get-AmberAt([int]$x, [int]$y) {
 # The settings page got longer in 0.4.6 and the update button moved, so the
 # script finds the solid amber button instead of relying on one fixed coordinate.
 # The PNG is deleted at once; no screenshot stays on disk.
-function Find-AmberButton {
+function Find-AmberButton([int]$x0 = 40, [int]$y0 = 800, [int]$x1 = 500, [int]$y1 = 1440) {
     $stamp = [Guid]::NewGuid().ToString("N")
     $png = Join-Path $env:TEMP "crafthost-scan-$stamp.png"
     $err = Join-Path $env:TEMP "crafthost-scan-$stamp.err"
@@ -559,10 +559,10 @@ function Find-AmberButton {
         }
         $bmp = New-Object System.Drawing.Bitmap($png)
         try {
-            for ($y = 800; $y -le 1440; $y += 3) {
+            for ($y = $y0; $y -le $y1; $y += 3) {
                 $runStart = -1
                 $runLast = -1
-                for ($x = 40; $x -le 500; $x += 3) {
+                for ($x = $x0; $x -le $x1; $x += 3) {
                     $p = $bmp.GetPixel($x, $y)
                     $amber = ($p.R -gt 165 -and $p.G -gt 115 -and $p.B -lt 130 -and (($p.R - $p.B) -gt 55))
                     if ($amber) {
@@ -827,6 +827,7 @@ try {
     $installerHandlerAt = Get-Date
     $vendingHandledAt = Get-Date
     $settingsHandledAt = Get-Date
+    $autoTapAt = (Get-Date).AddSeconds(-10)
     $updateDone = $false
     $lastStatus = Get-Date
     while (-not $updateDone -and (Get-Date) -lt $updateDeadline) {
@@ -886,6 +887,22 @@ try {
                 }
                 Tap $tapUpdateButton[0] $tapUpdateButton[1] "Download update / Install update"
                 Start-Sleep -Seconds 4
+            } elseif ($AutoUpdate.IsPresent) {
+                # Older APKs show a mandatory update screen with one Update now
+                # button (0.4.3 needs one tap to download and a second to install)
+                # instead of starting by itself. Tap the amber button when it shows.
+                if (((Get-Date) - $autoTapAt).TotalSeconds -gt 6) {
+                    $found = Find-AmberButton 200 250 880 800
+                    if ($found) {
+                        Tap $found[0] $found[1] "Update now on the mandatory update screen"
+                        $autoTapAt = Get-Date
+                        Start-Sleep -Seconds 4
+                    } else {
+                        Start-Sleep -Seconds 2
+                    }
+                } else {
+                    Start-Sleep -Seconds 2
+                }
             } else {
                 # The installer confirmation was already sent; wait for the package swap
                 # instead of opening a second installer dialog over the running install.

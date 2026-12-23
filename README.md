@@ -36,7 +36,7 @@ Android emulator test
 
 `scripts/android-emulator-test.ps1` runs the headless Android emulator test.
 It installs the old 0.4.3 APK from `dist/crafthost-0.4.3-android.apk`, checks
-the in-app update to 0.4.6 (`versionCode 406`) and creates a Paper server in
+the in-app update to 0.4.7 (`versionCode 407`) and creates a Paper server in
 the app folder. `dist/crafthost-latest-android.apk` is kept on the old 0.4.3
 APK for this test. See [docs/android-emulator-test.md](docs/android-emulator-test.md).
 

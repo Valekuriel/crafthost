@@ -3,9 +3,9 @@
 The Android emulator test runs headless and proves two things on the AVD
 `Medium_Phone_API_37.0`:
 
-1. The in-app update installs Crafthost 0.4.6 over an installed 0.4.3 APK
+1. The in-app update installs Crafthost 0.4.7 over an installed 0.4.3 APK
    (the old APK stays available at `dist\crafthost-0.4.3-android.apk`).
-2. Crafthost 0.4.6 creates a Paper server in the private app folder without a
+2. Crafthost 0.4.7 creates a Paper server in the private app folder without a
    `Read-only file system (os error 30)` error.
 
 The test starter is `scripts\android-emulator-test.ps1`. It starts the
@@ -51,7 +51,7 @@ same folder.
 5. Finishes the Android package installer dialogs (install unknown apps when
    needed, Update this app?, Google Play Protect "Install without scanning")
    and checks `dumpsys package com.crafthost.android` for
-   `versionName=0.4.6` and `versionCode=406`.
+   `versionName=0.4.7` and `versionCode=407`.
 6. Starts the updated app, closes the What's new panel when it appears and
    checks that the main screen is visible.
 7. Taps Create a server, chooses Paper, unchecks Start the server automatically,
@@ -105,16 +105,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\android-emulator-tes
 # Only run the in-app update test, without the Paper server test
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\android-emulator-test.ps1 -SkipServerTest
 
-# Mandatory update flow without touching Hub, Settings, Check for updates or
-# the update button (only the Android confirmation is handled), e.g. against
-# a local feed with mandatory=true
+# Mandatory update flow without touching Hub, Settings or Check for updates.
+# On an old 0.4.3 APK the script taps the Update now button on the mandatory
+# screen (once to download, once to install); newer APKs start by themselves.
+# Only the Android confirmation dialogs are handled.
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\android-emulator-test.ps1 -AutoUpdate -OldApkPath C:\Users\Joris\AppData\Local\Temp\crafthost-oldtest-0.4.5.apk
 
 # Other AVD, SDK folder, APK paths or expected update version
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\android-emulator-test.ps1 `
   -Avd Another_AVD -Sdk D:\Android\Sdk `
   -OldApkPath path\to\crafthost-0.4.3-android.apk `
-  -ExpectedVersion 0.4.6 -ExpectedVersionCode 406
+  -ExpectedVersion 0.4.7 -ExpectedVersionCode 407
 ```
 
 The old `-Headless` and `-ForceInstall` switches are still accepted but no
@@ -216,6 +217,13 @@ test taps fixed coordinates for this screen size.
 
 On 23 December 2026 the script ran repeatedly on the warm emulator and logged
 `TEST PASSED` each time:
+
+- Release 0.4.7 mandatory update, 23:35-23:37: old 0.4.3 (`versionCode=403`)
+  against the live mandatory feed, `-AutoUpdate` mode with the new Update now
+  button scan: tap 1 downloaded and verified the 0.4.7 APK, tap 2 opened the
+  Android package installer, Play Protect was handled by the script, installed
+  0.4.7 (`versionCode=407`) at 23:36:36, app started as 0.4.7, Paper server
+  created in the app folder, `TEST PASSED` at 23:37:13.
 
 - Default live feed run 1 (21:24-21:28): old 0.4.3 (`versionCode=403`) -> in-app
   update to 0.4.6 (`versionCode=406`), app start, Paper 26.3 server created in
