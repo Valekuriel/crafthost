@@ -84,6 +84,50 @@ pub fn install_apk(path: &Path) -> Result<(), String> {
     })
 }
 
+/// Progress and result reported by the Android PackageInstaller session.
+pub struct AndroidInstallStatus {
+    pub state: String,
+    pub progress: u8,
+    pub message: String,
+}
+
+/// Poll the Android install state. `None` means no install was started yet.
+pub fn install_status() -> Result<Option<AndroidInstallStatus>, String> {
+    with_context(|env, _context| {
+        let result = env
+            .call_static_method(
+                jni_str!("com/crafthost/android/MainActivity"),
+                jni_str!("installStatus"),
+                jni_sig!("()Ljava/lang/String;"),
+                &[],
+            )
+            .map_err(|error| format!("Android install status failed: {error}"))?;
+        let object = result
+            .l()
+            .map_err(|error| format!("Android install status failed: {error}"))?;
+        if object.as_raw().is_null() {
+            return Ok(None);
+        }
+        let text = env
+            .cast_local::<JString>(object)
+            .map_err(|error| format!("Android install status failed: {error}"))?;
+        let raw = text.to_string();
+        let mut parts = raw.splitn(3, '\n');
+        let state = parts.next().unwrap_or_default().to_string();
+        let progress = parts
+            .next()
+            .and_then(|value| value.parse::<u8>().ok())
+            .unwrap_or(0)
+            .min(100);
+        let message = parts.next().unwrap_or_default().to_string();
+        Ok(Some(AndroidInstallStatus {
+            state,
+            progress,
+            message,
+        }))
+    })
+}
+
 /// Start the Android document picker for one file. `extensions` is a
 /// comma-separated list such as `zip` or `png,jpg`. The call returns at once;
 /// the picked private copy is read later through [`take_pick_result`].

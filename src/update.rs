@@ -558,7 +558,7 @@ pub fn describe_check(manifest: &UpdateManifest, newer: bool, kind: Option<Updat
 /// it alone; a system package needs the package manager and one fresh start.
 pub fn install_next_step(kind: UpdateKind) -> &'static str {
     if kind == UpdateKind::Apk {
-        "Finish the install in the Android installer, then open Crafthost again. This window keeps the old version until then."
+        "Finish the update in the Android dialog if Android asks for one confirmation, then open Crafthost again. This window keeps the old version until then."
     } else if kind_uses_system_installer(kind) {
         "Finish the install in the package manager, then close and reopen Crafthost. This window keeps the old version until then; your servers keep running."
     } else {
@@ -1985,6 +1985,9 @@ mod tests {
             assert!(next.contains("replaces its own file"), "{next}");
             assert!(next.contains("restarts"), "{next}");
         }
+        let android = install_next_step(UpdateKind::Apk);
+        assert!(android.contains("Android dialog"), "{android}");
+        assert!(android.contains("open Crafthost again"), "{android}");
     }
 
     #[test]

@@ -62,6 +62,40 @@ same folder.
 The test ends with `TEST PASSED` or `TEST FAILED: <reason>` in the log. The
 headless emulator is stopped at the end unless `-KeepEmulator` is passed.
 
+## In-app update flow on Android
+
+Tapping **Download update** (or the mandatory update starting by itself)
+downloads the verified APK, then hands it to Android's own package installer
+through `PackageInstaller` (`UpdateInstaller.java`):
+
+1. The APK is copied to `cacheDir/updates/update.apk` with progress.
+2. Crafthost checks `REQUEST_INSTALL_PACKAGES` (`canRequestPackageInstalls`).
+   If Android has not allowed installs from Crafthost yet, the app shows a
+   clear message, opens **Install unknown apps** once, and does not loop.
+3. The app opens a `MODE_FULL_INSTALL` session, writes the APK, requests no
+   user action (`setRequireUserAction(USER_ACTION_NOT_REQUIRED)` on Android
+   12+ with the `UPDATE_PACKAGES_WITHOUT_USER_ACTION` permission), and commits
+   with an explicit `PendingIntent` to `UpdateStatusReceiver`.
+4. The callback shows progress and maps every failure to a plain sentence
+   (signature conflict, invalid APK, incompatible package, storage, blocked,
+   aborted, timeout). The old `ACTION_VIEW` installer intent stays as fallback.
+
+The installed app keeps `targetSdk = 28` on purpose. Android 10+ blocks
+executing managed Java from app-private storage for apps with `targetSdk >=
+29`, and Crafthost runs its Minecraft server Java that way. Because the
+installed APK targets SDK 28, Android 14+ still returns
+`STATUS_PENDING_USER_ACTION` and shows its own confirmation dialog once; the
+app immediately opens that confirmation intent. Zero-click silent install
+needs an installed APK with a recent targetSdk, which conflicts with the
+managed Java execution Crafthost needs. If the user closes the confirmation
+dialog (Cancel or a tap outside it), Android can return to the app without a
+session status callback on some versions (seen on API 37). The app therefore
+checks 3.5 s after its window regains focus while still `confirming` whether
+the version changed; if not, it reports: "The Android update dialog was closed
+without installing the update. Tap Install update to try again." While the
+package installer or Play Protect is in front, Crafthost has no window focus
+and the real status callback decides, so no false failure appears.
+
 ## Options
 
 ```powershell
@@ -70,6 +104,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\android-emulator-tes
 
 # Only run the in-app update test, without the Paper server test
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\android-emulator-test.ps1 -SkipServerTest
+
+# Mandatory update flow without touching Hub, Settings, Check for updates or
+# the update button (only the Android confirmation is handled), e.g. against
+# a local feed with mandatory=true
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\android-emulator-test.ps1 -AutoUpdate -OldApkPath C:\Users\Joris\AppData\Local\Temp\crafthost-oldtest-0.4.5.apk
 
 # Other AVD, SDK folder, APK paths or expected update version
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\android-emulator-test.ps1 `
@@ -81,6 +120,30 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\android-emulator-tes
 The old `-Headless` and `-ForceInstall` switches are still accepted but no
 longer change anything: the test is always headless and always installs the old
 APK fresh.
+
+### Robustness fixes found while testing
+
+- **Cold-boot launcher ANR:** a Pixel Launcher "isn't responding" dialog can
+dim the Terms dialog and swallow taps. `Clear-SystemAnr` taps Wait and
+`Wait-AmberAt` re-probes until the Accept button is really clear.
+- **Hub Settings tile:** the compact 0.4.3 Hub places Settings at `(222,1256)`;
+  0.4.6+ has a taller Hub at `(222,1277)`. The script picks by installed
+  `versionCode`.
+- **Long 0.4.6+ settings page:** 0.4.6 scrolls the Updates card below the first
+  screen, so for `versionCode >= 406` the script scrolls, taps Check for
+  updates, and finds the solid amber action button with `Find-AmberButton`
+instead of relying on one fixed coordinate. The compact 0.4.3 page keeps the
+  original single-screen flow.
+- **Play Protect and false failures:** Android may pause and resume the app
+  while Play Protect is in front. The dismissal fallback only fires when the
+  Crafthost window actually has focus again after `confirming`, so Play Protect
+  never triggers a false "dialog closed" message.
+- **Local feed checks:** `adb reverse tcp:8765 tcp:8765` plus
+  `python -m http.server 8765 --bind 127.0.0.1 --directory <feed folder>` was
+  used with a temporary 0.4.5 test APK (same Java code, local feed URL) to
+  verify normal update, mandatory auto-start, missing permission, signature
+  mismatch, and dismissed dialog. These temporary feeds and APKs are not part
+  of the repository.
 
 ## Update feed
 
@@ -149,19 +212,42 @@ test taps fixed coordinates for this screen size.
   single pixel probe (the amber Start server button). The server folder path
   is visible in the New Minecraft server dialog before Create server.
 
-## Last verified run
+## Last verified runs
 
-On 23 December 2026 the script ran headless from a cold boot and logged
-`TEST PASSED`:
+On 23 December 2026 the script ran repeatedly on the warm emulator and logged
+`TEST PASSED` each time:
 
-- Android ready after the package service checks (`sys.boot_completed=1`,
-  `pm path android`, `cmd package list packages`).
-- Old APK installed: `versionName=0.4.3 versionCode=403`.
-- In-app update installed: `versionName=0.4.6 versionCode=406`.
-- App started as 0.4.6; Paper 26.3 server created in
+- Default live feed run 1 (21:24-21:28): old 0.4.3 (`versionCode=403`) -> in-app
+  update to 0.4.6 (`versionCode=406`), app start, Paper 26.3 server created in
   `/data/user/0/com.crafthost.android/files/crafthost/servers/my-minecraft-server`
   and the server page opened (no `Read-only file system` error).
-- Log: `C:\Users\Joris\AppData\Local\Crafthost\android-emulator-test\launcher.log`.
+- Default live feed run 2 (21:28:16-21:30:17): same full flow, in-app update
+  installed 0.4.6 at 21:29:20, app start, Paper server created, `TEST PASSED`
+  at 21:30:17.
+- New Java code normal flow with local 0.4.5 test APK and local normal feed:
+  `CrafthostUpdate: update install requested`, `package installer status=-1`
+  (`STATUS_PENDING_USER_ACTION`), then `status=0
+  detail=INSTALL_SUCCEEDED: Session installed`; installed 0.4.6 and created
+  the Paper server.
+- Mandatory flow with `-AutoUpdate` and mandatory feed: after accepting terms
+  no Hub/Settings/Check/Update taps; install started by itself at
+  21:21:06, confirmation at 21:21:10, installed 0.4.6, server created;
+  `TEST PASSED` at 21:22:12. No false "dialog closed" log during Play Protect.
+- Missing permission (`appops set com.crafthost.android
+  REQUEST_INSTALL_PACKAGES deny`): logcat `REQUEST_INSTALL_PACKAGES permission
+  is missing` and `Android has not allowed installs from Crafthost yet...`;
+  Android Settings opened once, back showed the error banner, no loop.
+- Re-signed APK (different key): logcat `status=5
+  INSTALL_FAILED_UPDATE_INCOMPATIBLE ... signatures do not match`; the app
+  showed "Android could not update Crafthost because this APK is signed with a
+  different key than the installed app..."; no retry loop.
+- Dismissed dialog (tap outside): logcat `update dialog was closed without
+  installing the update` after focus returned; app showed "The Android update
+  dialog was closed without installing the update. Tap Install update to try
+  again.", no crash and no retry loop.
+- Logs: `C:\Users\Joris\AppData\Local\Crafthost\android-emulator-test\launcher.log`,
+  plus `%TEMP%\emu-default-final1.log`, `emu-default-final2.log`,
+  `emu-new-normal.log`, `emu-new-mandatory.log`.
 
 ## Network and safety
 

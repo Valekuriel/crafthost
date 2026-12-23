@@ -71,6 +71,7 @@ param(
     [int]$UpdateTimeoutSeconds = 240,
     [int]$ServerTimeoutSeconds = 180,
     [switch]$SkipServerTest,
+    [switch]$AutoUpdate,
     [switch]$KeepEmulator,
     [switch]$Headless,
     [switch]$ForceInstall
@@ -92,9 +93,21 @@ $screenWidth = 1080
 $screenHeight = 2400
 $tapTermsAccept = @(79, 1466)
 $tapHub = @(322, 68)
-$tapHubSettings = @(222, 1256)
+# Center of the Settings tile in the Hub modal (the box spans y=1258..1296).
+# y=1256 was 2 px above that box and missed whenever the modal opened a
+# little later, leaving the Hub modal open so every later tap did nothing.
+# Compact 0.4.3 Hub puts Settings at y=1256; 0.4.6+ uses a taller Hub
+# where Settings is the third row at y=1277. The script picks by versionCode.
+$tapHubSettingsOld = @(222, 1256)
+$tapHubSettings = @(222, 1277)
 $tapCheckForUpdates = @(905, 1165)
+# Version 0.4.6 and newer have a longer settings page: the Updates card is below
+# the first screen, so the script scrolls the settings dialog before tapping.
+$tapCheckForUpdatesScrolled = @(905, 1180)
 $tapUpdateButton = @(149, 1382)
+# In the scrolled long settings page the Download/Install update button sits at
+# the top of the Updates card after scrolling to the bottom.
+$tapUpdateButtonScrolled = @(163, 1065)
 $tapUnknownSourcesToggle = @(995, 439)
 $tapInstallerUpdate = @(920, 1304)
 $tapPlayProtectMore = @(540, 1296)
@@ -524,6 +537,61 @@ function Get-AmberAt([int]$x, [int]$y) {
     }
 }
 
+# Captures the screen to a temporary PNG and returns the center of the first
+# wide amber button in the settings dialog area (x 40..500, y 800..1440).
+# The settings page got longer in 0.4.6 and the update button moved, so the
+# script finds the solid amber button instead of relying on one fixed coordinate.
+# The PNG is deleted at once; no screenshot stays on disk.
+function Find-AmberButton {
+    $stamp = [Guid]::NewGuid().ToString("N")
+    $png = Join-Path $env:TEMP "crafthost-scan-$stamp.png"
+    $err = Join-Path $env:TEMP "crafthost-scan-$stamp.err"
+    try {
+        $proc = Start-Process -FilePath $adb -ArgumentList ((@("-s", $script:serial, "exec-out", "screencap", "-p") | ForEach-Object { Quote-Arg $_ }) -join " ") `
+            -PassThru -WindowStyle Hidden -RedirectStandardOutput $png -RedirectStandardError $err
+        $null = $proc.Handle
+        if (-not $proc.WaitForExit(20000)) {
+            try { $proc.Kill() } catch { }
+            return $null
+        }
+        if (-not (Test-Path -LiteralPath $png) -or (Get-Item -LiteralPath $png).Length -lt 1000) {
+            return $null
+        }
+        $bmp = New-Object System.Drawing.Bitmap($png)
+        try {
+            for ($y = 800; $y -le 1440; $y += 3) {
+                $runStart = -1
+                $runLast = -1
+                for ($x = 40; $x -le 500; $x += 3) {
+                    $p = $bmp.GetPixel($x, $y)
+                    $amber = ($p.R -gt 165 -and $p.G -gt 115 -and $p.B -lt 130 -and (($p.R - $p.B) -gt 55))
+                    if ($amber) {
+                        if ($runStart -lt 0) {
+                            $runStart = $x
+                        } elseif (($x - $runLast) -gt 9) {
+                            if (($runLast - $runStart) -ge 96) {
+                                return @([int](($runStart + $runLast) / 2), [int]$y)
+                            }
+                            $runStart = $x
+                        }
+                        $runLast = $x
+                    }
+                }
+                if ($runStart -ge 0 -and (($runLast - $runStart) -ge 96)) {
+                    return @([int](($runStart + $runLast) / 2), [int]$y)
+                }
+            }
+            return $null
+        } finally {
+            $bmp.Dispose()
+        }
+    } catch {
+        return $null
+    } finally {
+        Remove-Item -LiteralPath $png, $err -Force -ErrorAction SilentlyContinue
+    }
+}
+
 # Some cold boots show an Android "isn't responding" dialog for the launcher.
 # It dims the app and blocks taps, so dismiss it with Wait before probing.
 function Clear-SystemAnr {
@@ -720,12 +788,36 @@ try {
         Write-Log "No terms dialog was visible; continuing (terms may already be accepted)."
     }
 
-    Tap $tapHub[0] $tapHub[1] "Hub button in the title bar"
-    Start-Sleep -Seconds 2
-    Tap $tapHubSettings[0] $tapHubSettings[1] "Settings tile in the Hub"
-    Start-Sleep -Seconds 2
-    Tap $tapCheckForUpdates[0] $tapCheckForUpdates[1] "Check for updates"
-    Start-Sleep -Seconds 10
+    if ($AutoUpdate.IsPresent) {
+        Write-Log "Auto update mode: no taps on Hub, Settings, Check for updates or the update button. Waiting for the mandatory update to start by itself."
+    } else {
+        Tap $tapHub[0] $tapHub[1] "Hub button in the title bar"
+        Start-Sleep -Seconds 2
+        $settingsTap = if ($oldVersion.Code -ge 406) { $tapHubSettings } else { $tapHubSettingsOld }
+        Tap $settingsTap[0] $settingsTap[1] "Settings tile in the Hub"
+        Start-Sleep -Seconds 2
+        if ($oldVersion.Code -ge 406) {
+            # The 0.4.6+ settings dialog is longer: scroll to the Updates card,
+            # check for the update, then find the amber action button.
+            $null = Invoke-Adb -Arguments @("shell", "input", "swipe", "540", "1550", "540", "850", "400") -TimeoutSeconds 20
+            Start-Sleep -Seconds 2
+            Tap $tapCheckForUpdates[0] $tapCheckForUpdates[1] "Check for updates"
+            Tap $tapCheckForUpdatesScrolled[0] $tapCheckForUpdatesScrolled[1] "Check for updates (scrolled settings)"
+            Start-Sleep -Seconds 10
+            $null = Invoke-Adb -Arguments @("shell", "input", "swipe", "540", "1550", "540", "850", "400") -TimeoutSeconds 20
+            Start-Sleep -Seconds 2
+            $found = Find-AmberButton
+            if ($found) {
+                $tapUpdateButton = $found
+                Write-Log "Found the Update button at ($($tapUpdateButton[0]),$($tapUpdateButton[1]))."
+            }
+        } else {
+            # The compact 0.4.3 settings page fits on one screen.
+            Tap $tapCheckForUpdates[0] $tapCheckForUpdates[1] "Check for updates"
+            Start-Sleep -Seconds 10
+            $tapUpdateButton = @(149, 1382)
+        }
+    }
 
     # Step 3: download the update, open the Android installer and finish it.
     Write-Log "Step 3: trigger the in-app update to $ExpectedVersion (versionCode $ExpectedVersionCode)"
@@ -783,10 +875,16 @@ try {
                 $installerHandlerAt = Get-Date
             }
         } elseif ($top -match 'com\.crafthost\.android/\.MainActivity') {
-            if (-not $installerDialogHandled) {
-                # Still in the app before the installer opened: tap the download / Open installer
-                # position every cycle. During the download this spot is empty (Cancel sits right).
-                Tap $tapUpdateButton[0] $tapUpdateButton[1] "Download update / Open installer"
+            if (-not $installerDialogHandled -and -not $AutoUpdate.IsPresent) {
+                # Still in the app before the installer opened: find the amber
+                # Download / Install update button and tap it. The layout gets
+                # longer or shorter while the update card changes state, so a
+                # fresh scan is safer than one fixed coordinate.
+                $found = Find-AmberButton
+                if ($found) {
+                    $tapUpdateButton = $found
+                }
+                Tap $tapUpdateButton[0] $tapUpdateButton[1] "Download update / Install update"
                 Start-Sleep -Seconds 4
             } else {
                 # The installer confirmation was already sent; wait for the package swap

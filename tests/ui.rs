@@ -20659,6 +20659,7 @@ fn crafthost_settings_is_available_without_creating_a_server() {
 
     let ctx = settled_ctx();
     let mut app = make_app(&ctx, Vec::new());
+    app.update.install_method_override = Some(update::InstallMethod::Installed);
     app.update.checked = true;
     app.update.found = Some(update_test_manifest(
         "9.9.9",

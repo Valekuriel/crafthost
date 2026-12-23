@@ -408,7 +408,14 @@ and stores the version as done in `update-state.json`; it does not replace
 itself. Permission failures and write errors name the path and what to check.
 A helper failure is recorded for the next launch instead of being silent. The
 Windows self-replace and the AppImage helper are mock-tested here; a real
-release install still needs a real run.
+release install still needs a real run. On Android the verified APK goes to
+Android's own package installer through `PackageInstaller` with progress and
+plain error messages (missing "Install unknown apps" permission opens that
+setting once; a different signing key or dismissed dialog stops with a clear
+message and no retry loop). The installed app keeps `targetSdk = 28` so its
+managed Java runtime can still start; because of that Android shows one
+system confirmation before installing, while the old installer intent stays as
+fallback.
 
 If any server is running, **Install and restart** first names every affected
 server and asks. **Update on exit** is the safe choice: the verified update is

@@ -1090,6 +1090,7 @@ impl App {
         });
         let current = crate::update::current_version().to_string();
         let checking = self.update.check.running();
+        let install_progress = self.update.install_progress.clone();
         let found = self.update.found.clone();
         let ready_path = self.update.ready.clone();
         let ready = ready_path.is_some();
@@ -1258,7 +1259,7 @@ impl App {
                         }
                     } else if ready && install_kind == Some(crate::update::UpdateKind::Apk) {
                         format!(
-                            "Version {} is downloaded and SHA-256 verified. Open it with the Android installer.",
+                            "Version {} is downloaded and SHA-256 verified. Android is installing it or will ask for one confirmation.",
                             manifest.version
                         )
                     } else if ready && system_installer {
@@ -1331,10 +1332,29 @@ impl App {
                 }
             }
 
+            if let Some(install) = &install_progress {
+                ui.add_space(4.0);
+                ui.add(
+                    egui::ProgressBar::new(install.fraction)
+                        .desired_height(7.0)
+                        .fill(theme::accent()),
+                );
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(&install.message)
+                            .size(10.5)
+                            .color(theme::muted()),
+                    );
+                });
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(150));
+            }
+
             if install_kind == Some(crate::update::UpdateKind::Apk) {
                 ui.label(
                     RichText::new(
-                        "Android may ask once to allow installs from Crafthost. Finish the install in the Android installer, then open Crafthost again to run the new version.",
+                        "Crafthost hands the verified APK to Android's package installer. Android updates in place without a tap when its rules allow it, and otherwise asks once to confirm the update. Android may also ask once to allow installs from Crafthost. After the install, open Crafthost again to run the new version; if Android asks for a permission or rejects the update, the exact reason appears above.",
                     )
                     .size(10.5)
                     .color(theme::muted()),
@@ -1386,7 +1406,18 @@ impl App {
                             download = true;
                         }
                     } else if ready && system_installer {
-                        if theme::primary_button(ui, "Open installer").clicked() {
+                        if let Some(install) = &install_progress {
+                            theme::chip(ui, &install.message, theme::accent());
+                        } else if theme::primary_button(
+                            ui,
+                            if install_kind == Some(crate::update::UpdateKind::Apk) {
+                                "Install update"
+                            } else {
+                                "Open installer"
+                            },
+                        )
+                        .clicked()
+                        {
                             install = true;
                         }
                     } else if ready {
@@ -1441,7 +1472,7 @@ impl App {
                 RichText::new(if portable {
                     "The update comes from the Crafthost site. Crafthost verifies the download's SHA-256 and keeps the file for you. A portable copy never replaces itself."
                 } else if install_kind == Some(crate::update::UpdateKind::Apk) {
-                    "The APK comes from the Crafthost site. Crafthost verifies its SHA-256 and hands it to the Android package installer."
+                    "The APK comes from the Crafthost site. Crafthost verifies its SHA-256 and uses Android's own package installer, with the standard Android installer as fallback."
                 } else if system_installer {
                     "The package comes from the Crafthost site. Crafthost verifies its SHA-256 and hands it to your system installer. It never runs the package manager as root. If no installer appears, the exact command is shown above."
                 } else {

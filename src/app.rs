@@ -1083,6 +1083,11 @@ pub struct UpdateUi {
     pub portable_done: String,
     /// Next automatic background check. Startup runs its own check first.
     pub background_check_at: Option<Instant>,
+    /// Android package installer progress while an APK install is running.
+    pub install_progress: Option<UpdateInstallUi>,
+    /// Last Android install state and message already handled, so a failure
+    /// message is processed once instead of on every frame.
+    pub install_status_key: String,
     /// Test seam for installed versus portable. Production reads the running
     /// executable and PATH.
     pub install_method_override: Option<update::InstallMethod>,
@@ -1120,10 +1125,19 @@ impl Default for UpdateUi {
             mandatory_install_attempted: false,
             portable_done: preferences.portable_done_version,
             background_check_at: None,
+            install_progress: None,
+            install_status_key: String::new(),
             install_method_override: None,
             settings_open: false,
         }
     }
+}
+
+/// Progress shown while Android prepares and installs an update APK.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UpdateInstallUi {
+    pub fraction: f32,
+    pub message: String,
 }
 
 /// A tunnel SSH launch running off the UI thread. Keeping the
@@ -4584,7 +4598,7 @@ impl App {
     /// helper or system installer; portable copies only mark the downloaded
     /// file as done. Detached servers keep running and reattach on next start.
     pub fn request_update_install(&mut self) {
-        if self.update.ready.is_none() {
+        if self.update.ready.is_none() || self.update.install_progress.is_some() {
             return;
         }
         let strategy = self.update_strategy();
@@ -4710,20 +4724,45 @@ impl App {
         }
         if system_installer {
             let kind = update::current_kind();
+            let android_apk = kind == Some(update::UpdateKind::Apk);
+            if android_apk {
+                // Starting a new attempt clears the previous install error; the
+                // PackageInstaller result arrives later through poll_update.
+                self.update.error = None;
+                self.update.error_title.clear();
+                self.update.install_status_key.clear();
+                self.update.install_progress = Some(UpdateInstallUi {
+                    fraction: 0.0,
+                    message: "Starting the Android update...".to_string(),
+                });
+            }
             return match update::open_package_installer(&staged) {
                 Ok(()) => {
                     crate::applog::info(&format!(
-                        "update install: handed {} to the system installer",
-                        staged.display()
+                        "update install: handed {} to the {}",
+                        staged.display(),
+                        if android_apk {
+                            "Android package installer"
+                        } else {
+                            "system installer"
+                        }
                     ));
-                    let next = kind
-                        .map(update::install_next_step)
-                        .unwrap_or("Then open Crafthost again to run the new version.");
-                    self.toast(format!("The system installer is opening. {next}"), false);
+                    if android_apk {
+                        self.toast(
+                            "Android is installing the verified update now. If Android asks, confirm the update once.",
+                            false,
+                        );
+                    } else {
+                        let next = kind
+                            .map(update::install_next_step)
+                            .unwrap_or("Then open Crafthost again to run the new version.");
+                        self.toast(format!("The system installer is opening. {next}"), false);
+                    }
                     false
                 }
                 Err(error) => {
                     crate::applog::info(&format!("update install failed: {error}"));
+                    self.update.install_progress = None;
                     let hint = kind
                         .and_then(|kind| update::install_command(kind, &staged))
                         .map(|command| format!(" Run: {command}"))
@@ -4787,7 +4826,59 @@ impl App {
         self.perform_update()
     }
 
+    /// Poll the Android PackageInstaller session. Other platforms have no
+    /// asynchronous install state to poll.
+    #[cfg(target_os = "android")]
+    fn poll_android_install(&mut self) {
+        let Ok(Some(status)) = crate::android::install_status() else {
+            return;
+        };
+        let key = format!("{}|{}", status.state, status.message);
+        let fraction = f32::from(status.progress) / 100.0;
+        match status.state.as_str() {
+            "preparing" | "installing" | "confirming" => {
+                self.update.install_progress = Some(UpdateInstallUi {
+                    fraction,
+                    message: status.message,
+                });
+                self.ctx
+                    .request_repaint_after(std::time::Duration::from_millis(150));
+            }
+            "success" => {
+                self.update.install_progress = Some(UpdateInstallUi {
+                    fraction: 1.0,
+                    message: status.message.clone(),
+                });
+                if self.update.install_status_key != key {
+                    self.update.install_status_key = key;
+                    crate::applog::info(&format!("update install finished: {}", status.message));
+                    if let Some(manifest) = self.update.ready_manifest.clone() {
+                        self.record_update_success(&manifest.version);
+                    }
+                }
+            }
+            "failed" => {
+                self.update.install_progress = None;
+                if self.update.install_status_key != key {
+                    self.update.install_status_key = key;
+                    crate::applog::info(&format!("update install failed: {}", status.message));
+                    self.update.error = Some(status.message.clone());
+                    self.update.error_title = "Update install failed".to_string();
+                    self.update.mandatory_auto = false;
+                    self.toast(status.message, true);
+                }
+            }
+            _ => {
+                self.update.install_progress = None;
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn poll_android_install(&mut self) {}
+
     fn poll_update(&mut self) {
+        self.poll_android_install();
         if !self.update.check.running() {
             if let Some(result) = self.update.check.take() {
                 let manual = self.update.check_was_manual;
@@ -4960,10 +5051,18 @@ impl App {
         if self.update.error.is_some() {
             self.update.mandatory_auto = false;
         } else if strategy == update::InstallStrategy::SystemInstaller {
-            // The installer is open. Let the user finish it and reopen the app;
-            // blocking the old window would only hide the package manager.
-            self.update.mandatory_continue = true;
-            self.update.mandatory_auto = false;
+            if update::current_kind() == Some(update::UpdateKind::Apk) {
+                // PackageInstaller runs asynchronously. The mandatory screen
+                // stays hidden while it works and comes back if it fails or
+                // the confirmation dialog is dismissed.
+                self.ctx
+                    .request_repaint_after(std::time::Duration::from_millis(150));
+            } else {
+                // The installer is open. Let the user finish it and reopen the app;
+                // blocking the old window would only hide the package manager.
+                self.update.mandatory_continue = true;
+                self.update.mandatory_auto = false;
+            }
         } else if !closed {
             // A job was still closing; try again after it is safe to close.
             self.update.mandatory_install_attempted = false;

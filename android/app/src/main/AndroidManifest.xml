@@ -3,6 +3,9 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Normal permission (Android 12+): lets PackageInstaller skip its confirmation
+         when the installed APK targets a recent SDK. Otherwise Android asks once. -->
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
 
     <application
         android:allowBackup="false"
@@ -34,5 +37,9 @@
             android:authorities="com.crafthost.android.updates"
             android:exported="false"
             android:grantUriPermissions="true" />
+
+        <receiver
+            android:name=".UpdateStatusReceiver"
+            android:exported="false" />
     </application>
 </manifest>

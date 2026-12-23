@@ -1,20 +1,13 @@
 package com.crafthost.android;
 
 import android.app.NativeActivity;
-import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
-import android.os.Build;
 import android.os.Bundle;
-import android.provider.Settings;
 import android.widget.Toast;
 
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.lang.ref.WeakReference;
 
 /**
@@ -28,6 +21,12 @@ public class MainActivity extends NativeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         instance = new WeakReference<>(this);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        UpdateInstaller.onHostResume(this);
     }
 
     @Override
@@ -49,6 +48,12 @@ public class MainActivity extends NativeActivity {
     private static MainActivity currentActivity() {
         WeakReference<MainActivity> ref = instance;
         return ref == null ? null : ref.get();
+    }
+
+    /** True only while the Crafthost window itself has input focus. */
+    public static boolean hostHasWindowFocus() {
+        MainActivity activity = currentActivity();
+        return activity != null && activity.hasWindowFocus();
     }
 
     /** Height of the system status bar in density-independent points. */
@@ -100,57 +105,13 @@ public class MainActivity extends NativeActivity {
         }
     }
 
-    /** Copy the verified APK into cache and open the Android package installer. */
+    /** Copy the verified APK into cache and install it with PackageInstaller. */
     public static void installApk(final Context context, final String path) {
-        new Thread(() -> {
-            try {
-                File source = new File(path);
-                File folder = new File(context.getCacheDir(), "updates");
-                if (!folder.exists() && !folder.mkdirs()) {
-                    throw new IllegalStateException("could not create the update cache folder");
-                }
-                File target = new File(folder, "update.apk");
-                try (InputStream in = new FileInputStream(source);
-                     OutputStream out = new FileOutputStream(target)) {
-                    byte[] buffer = new byte[8192];
-                    int count;
-                    while ((count = in.read(buffer)) > 0) {
-                        out.write(buffer, 0, count);
-                    }
-                }
-                android.os.Handler handler = new android.os.Handler(context.getMainLooper());
-                handler.post(() -> {
-                    try {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                                && !context.getPackageManager().canRequestPackageInstalls()) {
-                            Intent allow = new Intent(
-                                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                                    Uri.parse("package:" + context.getPackageName()));
-                            allow.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                            context.startActivity(allow);
-                            Toast.makeText(
-                                    context,
-                                    "Allow installs from Crafthost, then tap Open installer again.",
-                                    Toast.LENGTH_LONG).show();
-                            return;
-                        }
-                        Uri uri = Uri.parse("content://com.crafthost.android.updates/update.apk");
-                        Intent intent = new Intent(Intent.ACTION_VIEW);
-                        intent.setDataAndType(uri, "application/vnd.android.package-archive");
-                        intent.setClipData(ClipData.newRawUri("update", uri));
-                        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                        context.startActivity(intent);
-                    } catch (Exception error) {
-                        Toast.makeText(context, "Could not open the Android installer: " + error.getMessage(), Toast.LENGTH_LONG).show();
-                    }
-                });
-            } catch (Exception error) {
-                android.os.Handler handler = new android.os.Handler(context.getMainLooper());
-                handler.post(() -> Toast.makeText(
-                        context,
-                        "Could not prepare the Android installer: " + error.getMessage(),
-                        Toast.LENGTH_LONG).show());
-            }
-        }).start();
+        UpdateInstaller.installApk(context, path);
+    }
+
+    /** Current install state as "state\nprogress\nmessage", or null. */
+    public static String installStatus() {
+        return UpdateInstaller.installStatus();
     }
 }
