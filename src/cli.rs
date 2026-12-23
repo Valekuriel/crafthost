@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use crate::app::App;
 use crate::audit::{self, AuditEntry};
 use crate::loader::ServerFlavor;
+use crate::migration::{self, Software};
 use crate::minecraft::Properties;
 use crate::model::{AppConfig, ServerConfig};
 use crate::preflight;
@@ -48,6 +49,8 @@ Commands:
   create [options]                  Create a server; without options it asks
                                     the same questions as the Assistant
   backup <server>                   Back up a server's world (stops it first)
+  switch <server> [options]         Switch server software and/or Minecraft
+                                    version after a safety backup
   login [user]                      Sign in for command-line commands
   logout                            Forget the command-line sign-in
   mode install                      Add the program folder to the Windows PATH
@@ -104,6 +107,16 @@ Create options:
   --pro-mode                        Leave the jar and launch command to you
   --accept-eula                     Accept the Minecraft EULA now
 
+Switch options:
+  --software <s>                    paper, vanilla, fabric, quilt, forge or
+                                    neoforge (default: keep the current one)
+  --version <v>                     Minecraft version (default: keep the
+                                    current one)
+  --accept-loader-replacement       Allow replacing an imported or unknown
+                                    server jar
+  --accept-downgrade                Allow switching to an older Minecraft
+                                    version despite the world warning
+
 Options:
   --help                            Show this help (also after a command)
   --version                         Show the Crafthost version
@@ -125,6 +138,7 @@ pub enum Command {
     },
     Create(CreateOptions),
     Backup(String),
+    Switch(SwitchOptions),
     Login(Option<String>),
     Logout,
     ModeInstall,
@@ -169,6 +183,17 @@ pub struct CreateOptions {
     pub guided: bool,
 }
 
+/// One `switch` run. `software` and `version` are both optional; a missing
+/// value keeps the server's current value.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SwitchOptions {
+    pub server: String,
+    pub software: Option<String>,
+    pub version: Option<String>,
+    pub accept_loader_replacement: bool,
+    pub accept_downgrade: bool,
+}
+
 /// Optional live-probe overrides for `create`. Tests use them to run the same
 /// preflight checks without touching a real port, disk or Java download. All
 /// fields `None` means "probe this computer".
@@ -180,6 +205,8 @@ pub struct CreateProbes {
     pub java_download_error: Option<String>,
     pub port_free: Option<bool>,
     pub playit_ready: Option<bool>,
+    /// Tests use a local version list so `switch` can run without Mojang.
+    pub switch_versions: Option<Vec<crate::minecraft::VersionEntry>>,
 }
 
 #[derive(Debug)]
@@ -388,6 +415,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, Failure> {
         "stop" => Ok(Command::Stop(one_server(args, "stop")?)),
         "restart" => Ok(Command::Restart(one_server(args, "restart")?)),
         "backup" => Ok(Command::Backup(one_server(args, "backup")?)),
+        "switch" => parse_switch(&args[1..]).map(Command::Switch),
         "logs" => {
             let Some(server) = args.get(1) else {
                 return Err(usage(
@@ -499,6 +527,90 @@ fn one_server(args: &[String], name: &str) -> Result<String, Failure> {
     }
     expect_no_extra(args, 2, name)?;
     Ok(server.clone())
+}
+
+fn parse_switch(args: &[String]) -> Result<SwitchOptions, Failure> {
+    let mut options = SwitchOptions::default();
+    let mut server: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        match arg {
+            "--accept-loader-replacement" => {
+                options.accept_loader_replacement = true;
+                index += 1;
+                continue;
+            }
+            "--accept-downgrade" => {
+                options.accept_downgrade = true;
+                index += 1;
+                continue;
+            }
+            "--software" | "--version" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(usage(
+                        format!("{arg} needs a value."),
+                        "Use: crafthost switch <server> [--software <s>] [--version <v>]",
+                    ));
+                };
+                if value.starts_with("--") {
+                    return Err(usage(
+                        format!("{arg} needs a value."),
+                        "Use: crafthost switch <server> [--software <s>] [--version <v>]",
+                    ));
+                }
+                let value = value.trim();
+                if value.is_empty() {
+                    return Err(usage(
+                        format!("{arg} needs a value."),
+                        "Use: crafthost switch <server> [--software <s>] [--version <v>]",
+                    ));
+                }
+                if arg == "--software" {
+                    if !Software::is_supported_software(value) {
+                        return Err(usage(
+                            format!("unsupported software: {value}"),
+                            "Use vanilla, paper, fabric, quilt, forge or neoforge.",
+                        ));
+                    }
+                    options.software = Some(value.to_string());
+                } else {
+                    options.version = Some(value.to_string());
+                }
+                index += 2;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(usage(
+                    format!("unknown option for switch: {flag}"),
+                    "Use: crafthost switch <server> [--software <s>] [--version <v>] [--accept-loader-replacement] [--accept-downgrade]",
+                ));
+            }
+            name => {
+                if server.is_some() {
+                    return Err(usage(
+                        format!("unexpected argument for switch: {name}"),
+                        "Use: crafthost switch <server> [--software <s>] [--version <v>]",
+                    ));
+                }
+                server = Some(name.trim().to_string());
+                index += 1;
+            }
+        }
+    }
+    let server = server.filter(|name| !name.is_empty()).ok_or_else(|| {
+        usage(
+            "switch needs a server name.",
+            "Use: crafthost switch <server> [--software <s>] [--version <v>]",
+        )
+    })?;
+    if options.software.is_none() && options.version.is_none() {
+        return Err(usage(
+            "switch needs --software or --version.",
+            "Use: crafthost switch <server> --software <s> --version <v>",
+        ));
+    }
+    options.server = server;
+    Ok(options)
 }
 
 fn parse_create(args: &[String]) -> Result<CreateOptions, Failure> {
@@ -974,6 +1086,11 @@ fn execute(
             let id = resolve_visible_server(&app, &name)?;
             require_control(&app, &id)?;
             backup_and_wait(&mut app, &id, out)
+        }
+        Command::Switch(options) => {
+            let mut app = cli_app(config, identity_dir)?;
+            app.cli_poll();
+            switch_server(&mut app, options, probes, out)
         }
         Command::Login(username) => {
             let dir = identity_dir
@@ -1775,6 +1892,319 @@ fn restart_and_wait(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), 
         format!("{name} did not stop for the restart within 60 seconds."),
         format!("Run crafthost status \"{name}\" for its current state."),
     ))
+}
+
+fn switch_server(
+    app: &mut App,
+    options: SwitchOptions,
+    probes: &CreateProbes,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
+    let id = resolve_visible_server(app, &options.server)?;
+    require_control(app, &id)?;
+    let name = cfg_name(app, &id)?;
+    if let Some(failure) = offline_node_failure(app, &id, &name) {
+        return Err(failure);
+    }
+    if app.server_is_remote(&id) {
+        return Err(Failure::hint(
+            format!("{name} is on a remote node; switching its software needs local files."),
+            "Run the switch on the node computer, or switch it in the desktop app there.",
+        ));
+    }
+    let cfg = app
+        .cfg
+        .find(&id)
+        .cloned()
+        .ok_or_else(|| Failure::new("that server is no longer configured."))?;
+    if app.live_status_of(&id).is_active() {
+        return Err(Failure::hint(
+            format!("{name} is running. Stop it before switching its software."),
+            format!("Run: crafthost stop \"{name}\""),
+        ));
+    }
+    if app.pro_mode_in_effect(&id) {
+        return Err(Failure::hint(
+            format!("{name} uses Pro mode, which keeps its jar and launch under your control."),
+            "Turn Pro mode off in the desktop app before switching it.",
+        ));
+    }
+    let supported_source = Software::is_supported_software(&cfg.software);
+    if !supported_source && !options.accept_loader_replacement {
+        return Err(Failure::hint(
+            format!(
+                "{name} uses an imported or unknown server jar ({}).",
+                if cfg.software.is_empty() {
+                    "unknown software"
+                } else {
+                    &cfg.software
+                }
+            ),
+            "Pass --accept-loader-replacement to confirm replacing the server jar.",
+        ));
+    }
+    let target_software = match &options.software {
+        Some(label) => Software::from_label(label),
+        None if supported_source => Software::from_label(&cfg.software),
+        None => {
+            return Err(Failure::hint(
+                format!("{name} does not use one of the six switch targets."),
+                "Pass --software with vanilla, paper, fabric, quilt, forge or neoforge.",
+            ))
+        }
+    };
+    let target_version = options
+        .version
+        .clone()
+        .unwrap_or_else(|| cfg.version.clone());
+    if target_version.trim().is_empty() {
+        return Err(Failure::hint(
+            format!("{name} has no Minecraft version recorded."),
+            "Pass --version with a Minecraft version, for example --version 1.21.4.",
+        ));
+    }
+    if target_version.trim() == cfg.version.trim()
+        && target_software
+            .label()
+            .eq_ignore_ascii_case(cfg.software.trim())
+    {
+        return Err(Failure::hint(
+            format!(
+                "{name} already uses {} for Minecraft {}.",
+                target_software.label(),
+                target_version
+            ),
+            "Pass a different --software or --version.",
+        ));
+    }
+
+    let versions = match &probes.switch_versions {
+        Some(versions) => versions.clone(),
+        None => {
+            let _ = writeln!(out, "Loading the Minecraft version list...");
+            let _ = out.flush();
+            crate::minecraft::fetch_versions().map_err(|error| {
+                Failure::hint(
+                    format!("could not load the Minecraft version list: {error:#}"),
+                    "Check the internet connection, then try the switch again.",
+                )
+            })?
+        }
+    };
+    let Some(entry) = versions
+        .iter()
+        .find(|entry| entry.id == target_version)
+        .cloned()
+    else {
+        let newest = versions
+            .first()
+            .map(|entry| entry.id.clone())
+            .unwrap_or_else(|| "1.21.4".to_string());
+        return Err(Failure::hint(
+            format!("Minecraft {target_version} is not in the live version list."),
+            format!("Use --version with a version from the list, for example {newest}."),
+        ));
+    };
+    app.version_list = versions;
+    if let Some(warning) =
+        migration::downgrade_warning(world_import::world_version(&cfg.dir).as_deref(), &entry.id)
+    {
+        if !options.accept_downgrade {
+            return Err(Failure::hint(
+                warning,
+                "Pass --accept-downgrade if you understand the risk and want to switch anyway.",
+            ));
+        }
+    }
+
+    if target_software.needs_java_installer() {
+        let required = crate::loader::required_java_for_game(&entry.id);
+        if app.java_for(&cfg, Some(required)).is_none() {
+            if let Some(error) = &probes.java_download_error {
+                return Err(Failure::hint(
+                    format!(
+                        "{} needs Java {required} for its installer, but it could not be prepared: {error}",
+                        target_software.label()
+                    ),
+                    "Install that Java runtime in the desktop app, then try the switch again.",
+                ));
+            }
+            let _ = writeln!(
+                out,
+                "Java {required} is needed for {}. Preparing Java {required}...",
+                target_software.label()
+            );
+            let _ = out.flush();
+            app.selected = Some(id.clone());
+            app.install_java(required);
+            let deadline = Instant::now() + Duration::from_secs(15 * 60);
+            let mut seen = HashMap::new();
+            loop {
+                app.cli_poll();
+                print_jobs(app, &mut seen, out);
+                if let Some(error) = app.java_setup.error.clone() {
+                    return Err(Failure::hint(
+                        format!("could not prepare Java {required}: {error}"),
+                        "Install Java in the desktop app, then try the switch again.",
+                    ));
+                }
+                if app.java_setup.done || app.java_setup.installed.is_some() {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(Failure::hint(
+                        format!("preparing Java {required} did not finish within 15 minutes."),
+                        "Check the internet connection, then try the switch again.",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+
+    app.selected = Some(id.clone());
+    app.migration.acknowledge_loader = options.accept_loader_replacement;
+    app.migration.acknowledge_downgrade = options.accept_downgrade;
+    let _ = writeln!(
+        out,
+        "Switching {} from {} {} to {} {}...",
+        name,
+        if cfg.software.is_empty() {
+            "unknown"
+        } else {
+            &cfg.software
+        },
+        if cfg.version.is_empty() {
+            "unknown"
+        } else {
+            &cfg.version
+        },
+        target_software.label(),
+        target_version
+    );
+    let _ = out.flush();
+    app.migrate_server(&id, target_version.clone(), target_software);
+    let Some((progress, _label)) = app.jobs.iter().rev().find_map(|job| {
+        if !job.finished && matches!(&job.kind, crate::app::JobKind::Migration { .. }) {
+            Some((job.progress.clone(), job.label.clone()))
+        } else {
+            None
+        }
+    }) else {
+        let detail = app
+            .toasts
+            .iter()
+            .rev()
+            .find(|toast| toast.error)
+            .map(|toast| toast.text.clone())
+            .or_else(|| app.action_error.clone())
+            .unwrap_or_else(|| "the switch could not start.".to_string());
+        return Err(Failure::hint(
+            detail,
+            "Check that the server is stopped, not in Pro mode, and no other job is running for it.",
+        ));
+    };
+    let deadline = Instant::now() + Duration::from_secs(20 * 60);
+    let mut seen = HashMap::new();
+    loop {
+        app.cli_poll();
+        print_jobs(app, &mut seen, out);
+        let (done, error) = {
+            let Ok(guard) = progress.lock() else {
+                return Err(Failure::new("the switch progress was lost."));
+            };
+            (guard.done, guard.error.clone())
+        };
+        if done {
+            if let Some(error) = error {
+                if error.starts_with("Switch cancelled") {
+                    return Err(Failure::new(error));
+                }
+                return Err(Failure::hint(
+                    format!("the switch of {name} failed: {error}"),
+                    format!(
+                        "The safety backup is in {}. Check that the server is stopped and the internet connection works, then try again.",
+                        cfg.dir.join("backups").display()
+                    ),
+                ));
+            }
+            let report = app.switch_report.clone().or_else(|| {
+                migration::load_report(&migration::report_path(&crate::model::data_dir(), &id))
+            });
+            let Some(report) = report else {
+                return Err(Failure::new(
+                    "the switch finished, but its report could not be read.",
+                ));
+            };
+            print_switch_report(out, &name, &report)?;
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(Failure::hint(
+                format!("the switch of {name} did not finish within 20 minutes."),
+                "Check the internet connection, then try again from the desktop app.",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn print_switch_report(
+    out: &mut dyn Write,
+    name: &str,
+    report: &migration::Report,
+) -> Result<(), Failure> {
+    let _ = writeln!(
+        out,
+        "Switched {name} to {} (Minecraft {}).",
+        report.software.label(),
+        report.target_version
+    );
+    let _ = writeln!(out, "Safety backup: {}", report.backup.display());
+    if let Some(previous) = &report.previous_jar {
+        let _ = writeln!(out, "Previous jar: {}", previous.display());
+    }
+    if let Some(build) = &report.loader_build {
+        let _ = writeln!(out, "Loader build: {build}");
+    }
+    if let Some(warning) = &report.downgrade_warning {
+        let _ = writeln!(out, "Warning: {warning}");
+    }
+    let count = |action: migration::ContentAction| {
+        report
+            .content
+            .iter()
+            .filter(|outcome| outcome.action == action)
+            .count()
+    };
+    let _ = writeln!(
+        out,
+        "Content: {} changed - {} kept - {} disabled - {} skipped",
+        count(migration::ContentAction::Moved),
+        count(migration::ContentAction::Kept),
+        count(migration::ContentAction::Disabled),
+        count(migration::ContentAction::Skipped)
+    );
+    for outcome in &report.content {
+        let extra = outcome
+            .new_file
+            .as_ref()
+            .map(|new_file| format!(" New file: {new_file}."))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "  [{}] {} ({}) - {}{}",
+            outcome.action.label().to_uppercase(),
+            outcome.file,
+            outcome.project,
+            outcome.reason,
+            extra
+        );
+    }
+    for note in &report.notes {
+        let _ = writeln!(out, "Note: {note}");
+    }
+    Ok(())
 }
 
 fn backup_and_wait(app: &mut App, id: &str, out: &mut dyn Write) -> Result<(), Failure> {
@@ -3797,7 +4227,7 @@ const BASH_COMPLETION: &str = r#"_crafthost() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    commands="list status start stop restart logs create backup login logout mode node gui open completions tui help"
+    commands="list status start stop restart logs create backup switch login logout mode node gui open completions tui help"
     case "$prev" in
         mode) COMPREPLY=( $(compgen -W "install portable --path" -- "$cur") ); return 0;;
         completions) COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "$cur") ); return 0;;
@@ -3812,6 +4242,7 @@ const BASH_COMPLETION: &str = r#"_crafthost() {
     case "${COMP_WORDS[1]}" in
         logs) COMPREPLY=( $(compgen -W "--follow" -- "$cur") );;
         create) COMPREPLY=( $(compgen -W "--name --software --version --port --ram --dir --world --pro-mode --accept-eula" -- "$cur") );;
+        switch) COMPREPLY=( $(compgen -W "--software --version --accept-loader-replacement --accept-downgrade" -- "$cur") );;
         mode) COMPREPLY=( $(compgen -W "install portable --path" -- "$cur") );;
         node)
             case "${COMP_WORDS[2]}" in
@@ -3836,6 +4267,7 @@ _crafthost() {
         'logs:Show server logs'
         'create:Create a server'
         'backup:Back up a server'
+        'switch:Switch server software or version'
         'login:Sign in for command-line commands'
         'logout:Forget the command-line sign-in'
         'mode:Install or remove the PATH entry'
@@ -3855,6 +4287,7 @@ _crafthost() {
                 node) _arguments '--panel[panel URL]:url:' '--token[node token]:token:' '--token-file[token file]:file:_files' '--name[node name]:name:' '1: :((serve pair))' '--port[port]:port:' '--bind[bind address]:address:' '--address[panel address]:url:' '--help[show help]';;
                 completions) _values 'shell' bash zsh fish powershell;;
                 create) _arguments '--name[server name]:name:' '--software[server software]:software:(paper vanilla fabric quilt forge neoforge)' '--version[Minecraft version]:version:' '--port[server port]:port:' '--ram[maximum memory]:size:' '--dir[server folder]:folder:_directories' '--world[new world or import path]:world:' '--pro-mode[leave jar and launch to you]' '--accept-eula[accept the Minecraft EULA]';;
+                switch) _arguments '--software[server software]:software:(paper vanilla fabric quilt forge neoforge)' '--version[Minecraft version]:version:' '--accept-loader-replacement[allow replacing an imported jar]' '--accept-downgrade[allow an older Minecraft version]';;
                 logs) _arguments '--follow[follow new log lines]';;
             esac;;
     esac
@@ -3871,6 +4304,7 @@ complete -c crafthost -n '__fish_use_subcommand' -a restart -d 'Restart a runnin
 complete -c crafthost -n '__fish_use_subcommand' -a logs -d 'Show server logs'
 complete -c crafthost -n '__fish_use_subcommand' -a create -d 'Create a server'
 complete -c crafthost -n '__fish_use_subcommand' -a backup -d 'Back up a server'
+complete -c crafthost -n '__fish_use_subcommand' -a switch -d 'Switch server software or version'
 complete -c crafthost -n '__fish_use_subcommand' -a login -d 'Sign in for command-line commands'
 complete -c crafthost -n '__fish_use_subcommand' -a logout -d 'Forget the command-line sign-in'
 complete -c crafthost -n '__fish_use_subcommand' -a mode -d 'Change the Windows PATH mode'
@@ -3899,12 +4333,16 @@ complete -c crafthost -n '__fish_seen_subcommand_from create' -l dir -d 'Server 
 complete -c crafthost -n '__fish_seen_subcommand_from create' -l world -d 'New world or import path'
 complete -c crafthost -n '__fish_seen_subcommand_from create' -l pro-mode -d 'Leave jar and launch to you'
 complete -c crafthost -n '__fish_seen_subcommand_from create' -l accept-eula -d 'Accept the Minecraft EULA'
+complete -c crafthost -n '__fish_seen_subcommand_from switch' -l software -a 'paper vanilla fabric quilt forge neoforge'
+complete -c crafthost -n '__fish_seen_subcommand_from switch' -l version -d 'Minecraft version'
+complete -c crafthost -n '__fish_seen_subcommand_from switch' -l accept-loader-replacement -d 'Allow replacing an imported jar'
+complete -c crafthost -n '__fish_seen_subcommand_from switch' -l accept-downgrade -d 'Allow an older Minecraft version'
 complete -c crafthost -n '__fish_seen_subcommand_from logs' -l follow -d 'Follow new log lines'
 "#;
 
 const POWERSHELL_COMPLETION: &str = r#"Register-ArgumentCompleter -Native -CommandName crafthost -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    $commands = @('list', 'status', 'start', 'stop', 'restart', 'logs', 'create', 'backup', 'login', 'logout', 'mode', 'node', 'gui', 'open', 'completions', 'tui', 'help')
+    $commands = @('list', 'status', 'start', 'stop', 'restart', 'logs', 'create', 'backup', 'switch', 'login', 'logout', 'mode', 'node', 'gui', 'open', 'completions', 'tui', 'help')
     $words = $commandAst.ToString().Split(' ')
     $choices = if ($words.Count -le 1) { $commands } else {
         switch ($words[1]) {
@@ -3912,6 +4350,7 @@ const POWERSHELL_COMPLETION: &str = r#"Register-ArgumentCompleter -Native -Comma
             'completions' { @('bash', 'zsh', 'fish', 'powershell') }
             'node' { @('serve', 'pair', '--panel', '--token', '--token-file', '--name', '--port', '--bind', '--address', '--help') }
             'create' { @('--name', '--software', '--version', '--port', '--ram', '--dir', '--world', '--pro-mode', '--accept-eula') }
+            'switch' { @('--software', '--version', '--accept-loader-replacement', '--accept-downgrade') }
             'logs' { @('--follow') }
             default { @() }
         }
@@ -4127,6 +4566,7 @@ mod tests {
             "logs",
             "create",
             "backup",
+            "switch",
             "login",
             "logout",
             "mode",
@@ -4168,6 +4608,8 @@ mod tests {
             "token-file",
             "bind",
             "address",
+            "accept-loader-replacement",
+            "accept-downgrade",
         ] {
             assert!(
                 BASH_COMPLETION.contains(&format!("--{option}")),
@@ -4244,6 +4686,26 @@ mod tests {
                 path: Some(PathBuf::from("C:/Tools"))
             }
         );
+        assert_eq!(
+            parse(&[
+                "switch",
+                "Alpha",
+                "--software",
+                "fabric",
+                "--version",
+                "1.21.4",
+                "--accept-loader-replacement",
+                "--accept-downgrade"
+            ])
+            .unwrap(),
+            Command::Switch(SwitchOptions {
+                server: "Alpha".to_string(),
+                software: Some("fabric".to_string()),
+                version: Some("1.21.4".to_string()),
+                accept_loader_replacement: true,
+                accept_downgrade: true,
+            })
+        );
     }
 
     #[test]
@@ -4260,6 +4722,9 @@ mod tests {
         assert!(parse(&["status"]).is_err());
         assert!(parse(&["create", "x", "--software", "spigot"]).is_err());
         assert!(parse(&["create", "--software", "paper"]).is_err());
+        assert!(parse(&["switch", "x"]).is_err());
+        assert!(parse(&["switch", "x", "--software", "spigot"]).is_err());
+        assert!(parse(&["switch", "x", "--version", "1.21.5", "--wat"]).is_err());
         assert!(parse(&["logs", "x", "--wat"]).is_err());
         assert_eq!(parse(&["--version"]).unwrap(), Command::Version);
         for command in [

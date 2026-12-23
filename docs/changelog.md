@@ -5,6 +5,26 @@ Publisher: Valekuriel.
 
 ## Unreleased
 
+- Switching a server between Vanilla, Paper, Fabric, Quilt, Forge and NeoForge
+  or to another Minecraft version now keeps worlds, player data,
+  `server.properties`, whitelist, OPs, permissions and resource packs. A full
+  safety backup is written to `backups/pre-migration-...zip` before any file
+  changes and its path is shown in the progress, the report and the CLI.
+- The content check looks up every plugin and mod on Modrinth to find an exact
+  build for the target loader and Minecraft version. A matching build is
+  downloaded automatically and the old file is kept under `plugins-disabled/`
+  or `mods-disabled/`; files without a matching or known project are disabled
+  there, and files that still apply stay active. Every file is listed in the
+  switch report as changed, kept, disabled or skipped, with the reason.
+- A running switch can be cancelled without damage while the backup, the
+  Modrinth checks, the downloads or the loader installer are running. The
+  progress window has a Cancel switch button, temporary files are removed and
+  the server files stay unchanged. Only the short final apply step cannot be
+  cancelled, and the window says so.
+- `crafthost switch <server> [--software <s>] [--version <v>]` runs the same
+  switch from the CLI after a safety backup and prints the backup path and the
+  per-file report. `--accept-loader-replacement` and `--accept-downgrade`
+  confirm replacing an imported jar or switching to an older version.
 - Quilt and NeoForge now work like Fabric and Forge in one-click creation: the
   Server Assistant and New Server dialog list the Minecraft versions the loader
   publishes, pick the newest stable loader build automatically (Quilt betas are

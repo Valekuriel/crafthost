@@ -1,12 +1,103 @@
+use std::sync::atomic::Ordering;
+
 use egui::{Align2, RichText};
 
-use crate::app::App;
-use crate::migration::{ContentAction, Report};
+use crate::app::{App, JobKind};
+use crate::migration::{self, ContentAction, Report};
 use crate::theme;
 
 use super::common::dialog_auto_focus;
 
 impl App {
+    /// Shows the running switch with its backup/download/check progress and a
+    /// safe Cancel action until the short final apply step begins.
+    pub fn switch_progress_dialog(&mut self, ctx: &egui::Context) {
+        let Some((label, fraction, message, cancel)) = self.jobs.iter().find_map(|job| {
+            if job.finished {
+                return None;
+            }
+            let JobKind::Migration { cancel, .. } = &job.kind else {
+                return None;
+            };
+            let guard = job.progress.lock().ok()?;
+            Some((
+                job.label.clone(),
+                guard.fraction,
+                guard.message.clone(),
+                cancel.clone(),
+            ))
+        }) else {
+            return;
+        };
+        let mut clicked_cancel = false;
+        egui::Window::new("Switching server")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(theme::dialog_width(ctx, 540.0))
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_width(theme::dialog_content_width(ui, 520.0));
+                ui.label(RichText::new(&label).size(13.0).strong());
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(if message.is_empty() {
+                        "Preparing the switch..."
+                    } else {
+                        &message
+                    })
+                    .size(11.0)
+                    .color(theme::muted()),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
+                        .desired_height(8.0)
+                        .fill(theme::accent()),
+                );
+                ui.add_space(6.0);
+                let cancelling = cancel.load(Ordering::SeqCst);
+                if fraction < migration::COMMIT_FRACTION && !cancelling {
+                    ui.label(
+                        RichText::new(
+                            "Cancel is safe while checking and downloading: the server files stay \
+                             unchanged, and the safety backup stays. The last short apply step cannot \
+                             be cancelled.",
+                        )
+                        .size(10.5)
+                        .color(theme::muted()),
+                    );
+                    let response = theme::ghost_button(ui, "Cancel switch");
+                    dialog_auto_focus(ctx, "switch-progress-cancel", &response);
+                    if response.clicked() {
+                        clicked_cancel = true;
+                    }
+                } else if cancelling {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Cancelling the switch without changing the server...")
+                                .size(10.5)
+                                .color(theme::accent()),
+                        );
+                    });
+                } else {
+                    ui.label(
+                        RichText::new("Applying the prepared files. This last step finishes the switch.")
+                            .size(10.5)
+                            .color(theme::muted()),
+                    );
+                }
+            });
+        if clicked_cancel {
+            cancel.store(true, Ordering::SeqCst);
+            self.toast(
+                "Cancelling the switch; the server files stay unchanged.",
+                false,
+            );
+            ctx.request_repaint();
+        }
+    }
+
     /// The saved switch report. It is opened after a switch and from the Setup
     /// card later, so the owner can read what happened after the moment passes.
     pub fn switch_report_dialog(&mut self, ctx: &egui::Context) {
@@ -74,16 +165,9 @@ fn report_body(ui: &mut egui::Ui, report: &Report) {
     );
     ui.add_space(4.0);
     ui.label(
-        RichText::new(format!(
-            "Safety backup: {}",
-            report
-                .backup
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_else(|| report.backup.display().to_string())
-        ))
-        .size(10.5)
-        .color(theme::muted()),
+        RichText::new(format!("Safety backup: {}", report.backup.display()))
+            .size(10.5)
+            .color(theme::muted()),
     );
     if let Some(build) = &report.loader_build {
         ui.label(
@@ -127,7 +211,7 @@ fn report_body(ui: &mut egui::Ui, report: &Report) {
     ui.add_space(4.0);
     ui.label(
         RichText::new(format!(
-            "Content: {moved} moved - {kept} kept - {disabled} disabled - {skipped} skipped"
+            "Content: {moved} changed - {kept} kept - {disabled} disabled - {skipped} skipped"
         ))
         .size(11.5)
         .color(theme::accent()),

@@ -2,7 +2,8 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1037,4 +1038,200 @@ fn same_device_pairing_connects_through_the_outbound_agent_without_a_listener() 
     assert_eq!(online.status, crafthost::node::NodeStatus::Online);
     assert!(online.certificate_fingerprint.is_empty());
     drop(panel);
+}
+
+/// Serves one Mojang-style version document and one small valid server jar
+/// over loopback, so the CLI switch runs the complete download/swap path
+/// without touching the real network.
+fn tiny_switch_server() -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let jar_url = format!("http://{address}/server.jar");
+    let metadata = format!("{{\"downloads\":{{\"server\":{{\"url\":\"{jar_url}\"}}}}}}");
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        writer
+            .start_file(
+                "META-INF/MANIFEST.MF",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+        writer.write_all(&vec![b'x'; 4096]).unwrap();
+        writer.finish().unwrap();
+    }
+    let jar = cursor.into_inner();
+    let handle = std::thread::spawn(move || {
+        for stream in listener.incoming().take(2) {
+            let mut stream = stream.unwrap();
+            let mut request = [0u8; 4096];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..read]);
+            let (content_type, body) = if request.starts_with("GET /meta ") {
+                ("application/json", metadata.as_bytes().to_vec())
+            } else {
+                ("application/java-archive", jar.clone())
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+        }
+    });
+    (format!("http://{address}/meta"), handle)
+}
+
+#[test]
+fn switch_cli_replaces_software_keeps_assets_and_prints_the_backup() {
+    let scratch = Scratch::new();
+    let dir = scratch.0.join("switchable");
+    fs::create_dir_all(dir.join("world/region")).unwrap();
+    fs::write(dir.join("world/level.dat"), b"world level").unwrap();
+    fs::write(dir.join("world/region/r.0.0.mca"), b"region").unwrap();
+    fs::create_dir_all(dir.join("plugins")).unwrap();
+    fs::write(dir.join("plugins/OldPlugin.jar"), b"plugin").unwrap();
+    fs::create_dir_all(dir.join("resourcepacks")).unwrap();
+    fs::write(dir.join("resourcepacks/pack.zip"), b"pack").unwrap();
+    fs::write(
+        dir.join("server.properties"),
+        "level-name=world\nmotd=Keep me\n",
+    )
+    .unwrap();
+    fs::write(dir.join("eula.txt"), "eula=true\n").unwrap();
+    fs::write(dir.join("whitelist.json"), "[{\"name\":\"Alice\"}]").unwrap();
+    fs::write(dir.join("ops.json"), "[{\"name\":\"Alice\"}]").unwrap();
+    fs::write(dir.join("permissions.yml"), "keep: true\n").unwrap();
+    fs::write(dir.join("server.jar"), b"old paper jar").unwrap();
+
+    let mut switchable = server("Switchable", &dir, 25580);
+    switchable.id = "cli-switch".to_string();
+    switchable.software = "Paper".to_string();
+    switchable.version = "1.21.4".to_string();
+    switchable.jar = "server.jar".to_string();
+    // `server()` writes a default file; put the custom settings back so the
+    // test proves the switch keeps them.
+    fs::write(
+        dir.join("server.properties"),
+        "level-name=world\nmotd=Keep me\n",
+    )
+    .unwrap();
+    let config = AppConfig {
+        servers: vec![switchable],
+        ..Default::default()
+    };
+    let (metadata_url, http) = tiny_switch_server();
+    let probes = crafthost::cli::CreateProbes {
+        switch_versions: Some(vec![crafthost::minecraft::VersionEntry {
+            id: "1.21.5".to_string(),
+            kind: "release".to_string(),
+            url: metadata_url,
+        }]),
+        ..Default::default()
+    };
+    let (code, out, err) = run_probes(
+        &[
+            "switch",
+            "Switchable",
+            "--software",
+            "vanilla",
+            "--version",
+            "1.21.5",
+        ],
+        config,
+        probes,
+    );
+    http.join().unwrap();
+    assert_eq!(code, 0, "out: {out}\nerr: {err}");
+    assert!(
+        out.contains("Switched Switchable to Vanilla (Minecraft 1.21.5)."),
+        "{out}"
+    );
+    assert!(out.contains("Safety backup:"), "{out}");
+    assert!(out.contains("pre-migration-"), "{out}");
+    assert!(
+        out.contains("Content: 0 changed - 0 kept - 1 disabled - 0 skipped"),
+        "{out}"
+    );
+    assert!(
+        out.contains("OldPlugin.jar") && out.contains("No Modrinth project record was found"),
+        "{out}"
+    );
+    assert!(out.contains("Vanilla does not load plugins"), "{out}");
+    assert_eq!(
+        fs::read(dir.join("world/level.dat")).unwrap(),
+        b"world level"
+    );
+    assert_eq!(
+        fs::read(dir.join("world/region/r.0.0.mca")).unwrap(),
+        b"region"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("server.properties")).unwrap(),
+        "level-name=world\nmotd=Keep me\n"
+    );
+    assert!(dir.join("whitelist.json").is_file());
+    assert!(dir.join("ops.json").is_file());
+    assert!(dir.join("permissions.yml").is_file());
+    assert!(dir.join("resourcepacks/pack.zip").is_file());
+    assert!(dir.join("plugins-disabled/OldPlugin.jar").is_file());
+    assert!(!dir.join("plugins/OldPlugin.jar").exists());
+    assert_eq!(
+        fs::read(dir.join("server.jar.previous-1.21.4")).unwrap(),
+        b"old paper jar"
+    );
+    assert!(fs::metadata(dir.join("server.jar")).unwrap().len() > 4096);
+    let backups: Vec<_> = fs::read_dir(dir.join("backups"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    assert!(backups[0].starts_with("pre-migration-"));
+    assert!(!dir.read_dir().unwrap().flatten().any(|entry| entry
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".crafthost-switch")));
+}
+
+#[test]
+fn switch_cli_refuses_unknown_or_same_target_before_any_network_call() {
+    let scratch = Scratch::new();
+    let dir = scratch.0.join("same");
+    let mut same = server("Same", &dir, 25581);
+    same.software = "Paper".to_string();
+    same.version = "1.21.4".to_string();
+    let (code, _, err) = run(
+        &[
+            "switch",
+            "Same",
+            "--software",
+            "paper",
+            "--version",
+            "1.21.4",
+        ],
+        AppConfig {
+            servers: vec![same],
+            ..Default::default()
+        },
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("already uses Paper"), "{err}");
+
+    let dir = scratch.0.join("imported");
+    let mut imported = server("Imported", &dir, 25582);
+    imported.software = "Imported".to_string();
+    imported.version = "1.21.4".to_string();
+    let (code, _, err) = run(
+        &["switch", "Imported", "--version", "1.21.5"],
+        AppConfig {
+            servers: vec![imported],
+            ..Default::default()
+        },
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("--accept-loader-replacement"), "{err}");
 }

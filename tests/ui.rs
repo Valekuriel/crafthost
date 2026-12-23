@@ -10074,6 +10074,7 @@ fn delete_server_removes_files_backups_tunnel_jobs_and_config() {
             version: "1.21.4".to_string(),
             software: "Paper".to_string(),
             jar: "server.jar".to_string(),
+            cancel: Default::default(),
             report: Default::default(),
         },
     ));
@@ -10238,6 +10239,7 @@ fn delete_cancels_and_awaits_real_folder_workers() {
             version: "1.21.4".to_string(),
             software: "Paper".to_string(),
             jar: "server.jar".to_string(),
+            cancel: Default::default(),
             report: Default::default(),
         },
     );
@@ -14319,6 +14321,7 @@ fn migration_dialog_offers_a_target_and_poll_updates_the_config() {
             version: "1.21.5".to_string(),
             software: "Paper".to_string(),
             jar: "server.jar".to_string(),
+            cancel: Default::default(),
             report: Default::default(),
         },
     );
@@ -14433,8 +14436,17 @@ fn switch_dialog_and_saved_report_are_readable() {
     snapshot(&mut harness, "40-switch-report");
     assert!(harness.query_by_label("Switch report").is_some());
     assert!(
-        harness.query_by_label("MOVED").is_some(),
-        "the report must name a moved file"
+        harness
+            .query_by_label(&format!(
+                "Safety backup: {}",
+                dir.join("switch-backup.zip").display()
+            ))
+            .is_some(),
+        "the report must show where the safety backup is"
+    );
+    assert!(
+        harness.query_by_label("CHANGED").is_some(),
+        "the report must name a changed file"
     );
     assert!(
         harness.query_by_label("OldPlugin.jar").is_some(),
@@ -14470,6 +14482,99 @@ fn switch_dialog_and_saved_report_are_readable() {
         .toasts
         .iter()
         .any(|toast| toast.error && toast.text.contains("Stop the server")));
+}
+
+#[test]
+fn switch_progress_dialog_cancels_safely_and_hides_cancel_during_apply() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("switch-progress");
+    let cfg = server_config("switch-progress", "Switch Progress", &dir);
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let job_cancel = cancel.clone();
+    let job = running_job(
+        Some("switch-progress"),
+        Some(&dir),
+        JobKind::Migration {
+            server_id: "switch-progress".to_string(),
+            version: "1.21.5".to_string(),
+            software: "Vanilla".to_string(),
+            jar: "server.jar".to_string(),
+            cancel: job_cancel,
+            report: Default::default(),
+        },
+    );
+    {
+        let mut progress = job.progress.lock().unwrap();
+        progress.fraction = 0.45;
+        progress.message = "Downloading the Vanilla server".to_string();
+    }
+    app.jobs.push(job);
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Switching server").is_some());
+    assert!(harness.query_by_label("Cancel switch").is_some());
+    harness.get_by_label("Cancel switch").click();
+    harness.run_steps(2);
+    assert!(
+        cancel.load(Ordering::SeqCst),
+        "Cancel must set the job flag"
+    );
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.text.contains("server files stay unchanged")),
+        "Cancel should explain that the server stays unchanged"
+    );
+    assert!(harness
+        .query_by_label("Cancelling the switch without changing the server...")
+        .is_some());
+
+    // Finish the synthetic job as a safe cancellation so poll_jobs cleans it.
+    {
+        let job = harness.state_mut().jobs.last_mut().unwrap();
+        let mut progress = job.progress.lock().unwrap();
+        progress.done = true;
+        progress.error = Some("Switch cancelled. Nothing was changed.".to_string());
+    }
+    wait_for_jobs(&mut harness, 3_000);
+    assert!(
+        harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| !toast.error && toast.text.contains("Switch cancelled")),
+        "a cancelled switch is reported as information, not a crash"
+    );
+
+    // During the short apply step the Cancel button is gone and the dialog says so.
+    let job = running_job(
+        Some("switch-progress"),
+        Some(&dir),
+        JobKind::Migration {
+            server_id: "switch-progress".to_string(),
+            version: "1.21.5".to_string(),
+            software: "Vanilla".to_string(),
+            jar: "server.jar".to_string(),
+            cancel: Default::default(),
+            report: Default::default(),
+        },
+    );
+    {
+        let mut progress = job.progress.lock().unwrap();
+        progress.fraction = crafthost::migration::COMMIT_FRACTION;
+        progress.message = "Applying the new server software and content (final step)".to_string();
+    }
+    harness.state_mut().jobs.push(job);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Cancel switch").is_none());
+    assert!(harness
+        .query_by_label("Applying the prepared files. This last step finishes the switch.")
+        .is_some());
 }
 
 #[test]
@@ -14735,6 +14840,7 @@ fn properties_save_is_blocked_during_a_background_job() {
             version: "1.21.4".to_string(),
             software: "Vanilla".to_string(),
             jar: "server.jar".to_string(),
+            cancel: Default::default(),
             report: Default::default(),
         },
     ));
@@ -14781,6 +14887,7 @@ fn migration_is_refused_while_a_migration_job_is_running() {
             version: "1.21.5".to_string(),
             software: "Paper".to_string(),
             jar: "server.jar".to_string(),
+            cancel: Default::default(),
             report: Default::default(),
         },
     );
@@ -20849,6 +20956,7 @@ fn pro_toggle_is_disabled_while_a_background_job_is_running() {
             version: "1.21.4".to_string(),
             software: "Paper".to_string(),
             jar: "server.jar".to_string(),
+            cancel: Default::default(),
             report: Default::default(),
         },
     ));
@@ -20891,6 +20999,7 @@ fn completed_migration_does_not_adopt_into_an_unsaved_pro_draft() {
             version: "1.21.9".to_string(),
             software: "Paper".to_string(),
             jar: "server.jar".to_string(),
+            cancel: Default::default(),
             report: Default::default(),
         },
     );

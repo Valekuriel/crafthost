@@ -189,6 +189,7 @@ impl App {
 
     pub fn setup_dialogs(&mut self, ctx: &egui::Context) {
         self.migration_dialog(ctx);
+        self.switch_progress_dialog(ctx);
         self.switch_report_dialog(ctx);
         self.presets_dialog(ctx);
         self.multiworld_dialog(ctx);
@@ -245,12 +246,12 @@ impl App {
                 );
                 ui.add_space(3.0);
                 ui.label(
-                    RichText::new(
+                    RichText::new(format!(
                         "Everything in the server folder is kept: worlds and player data, plugins, \
                          mods, resource packs, whitelist/ops and configuration. A safety backup \
-                         of the folder is written before the software changes. The world is never \
-                         regenerated.",
-                    )
+                         is written to {} before any file changes. The world is never regenerated.",
+                        cfg.dir.join("backups").display()
+                    ))
                     .size(11.5)
                     .color(theme::muted()),
                 );

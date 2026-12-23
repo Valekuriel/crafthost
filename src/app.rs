@@ -1388,6 +1388,8 @@ pub enum JobKind {
         /// The exact jar file the job replaced, so a late settings edit cannot
         /// leave the saved config pointing at a different file.
         jar: String,
+        /// Cancels the backup, lookup, download or installer stage safely.
+        cancel: Arc<AtomicBool>,
         /// The finished report, kept in memory so a disk-write failure cannot
         /// make the UI adopt a stale report from an earlier switch.
         report: Arc<Mutex<Option<migration::Report>>>,
@@ -6800,6 +6802,7 @@ impl App {
             | JobKind::Provision { cancel, .. }
             | JobKind::CatalogInstall { cancel, .. }
             | JobKind::ContentInstall { cancel, .. }
+            | JobKind::Migration { cancel, .. }
             | JobKind::Multiworld { cancel, .. } => cancel.clone(),
             _ => Arc::new(AtomicBool::new(false)),
         };
@@ -10009,6 +10012,8 @@ impl App {
         let server_id = id.to_string();
         let report_path = migration::report_path(&app_data, &server_id);
         let report_slot = Arc::new(Mutex::new(None));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
         self.log_audit(
             audit::action::CONFIG_CHANGE,
             &cfg.name,
@@ -10028,6 +10033,7 @@ impl App {
                 version: entry.id.clone(),
                 software: software.label().to_string(),
                 jar: jar.clone(),
+                cancel,
                 report: report_slot.clone(),
             },
             Box::new(move |progress| {
@@ -10038,13 +10044,14 @@ impl App {
                     app_data: &app_data,
                     server_id: &server_id,
                 };
-                let report = migration::migrate(
+                let report = migration::migrate_cancellable(
                     &dir,
                     &jar,
                     &source_version,
                     &entry,
                     software,
                     &context,
+                    worker_cancel,
                     progress,
                 )
                 .map_err(|err| format!("{err:#}"))?;
@@ -10060,15 +10067,11 @@ impl App {
                     );
                 }
                 let note = format!(
-                    "{} worlds, {} players, {} content files checked; backup {}",
+                    "{} worlds, {} players, {} content files checked; backup at {}",
                     report.assets.worlds.len(),
                     report.assets.players,
                     report.content.len(),
-                    report
-                        .backup
-                        .file_name()
-                        .map(|name| name.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "saved".to_string())
+                    report.backup.display()
                 );
                 progress(1.0, &note);
                 Ok(())
@@ -11708,6 +11711,8 @@ impl App {
                     let mut cancelled_create = false;
                     let mut cancelled_cleanup_error = false;
                     let mut create_error: Option<String> = None;
+                    let cancelled_migration = matches!(&kind, JobKind::Migration { .. })
+                        && err.starts_with("Switch cancelled");
                     if let JobKind::Restore { archive_name, .. } = &kind {
                         if err.starts_with("background job panicked") {
                             err.push_str(
@@ -11919,6 +11924,8 @@ impl App {
                             format!("{label}: creation cancelled; nothing was added."),
                             false,
                         );
+                    } else if cancelled_migration {
+                        self.toast(err, false);
                     } else {
                         let advice = match &kind {
                             JobKind::ServerDownload { initial: true, .. } => {
@@ -12206,6 +12213,7 @@ impl App {
                         software,
                         jar,
                         report: report_slot,
+                        ..
                     } => {
                         let report = report_slot
                             .lock()

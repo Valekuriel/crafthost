@@ -954,7 +954,7 @@ pub fn human_bytes(bytes: u64) -> String {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct VersionEntry {
     pub id: String,
     pub kind: String,
