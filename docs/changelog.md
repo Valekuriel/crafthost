@@ -13,17 +13,24 @@ Publisher: Valekuriel.
 - Restoring a backup from the web panel now stops a running server, saves the
   current world as a before-restore copy, restores the chosen archive and
   starts the server again. The report says whether the server was stopped and
-  restarted, and shows a start error if it could not be started again.
+  restarted, and shows a start error if it could not be started again. The
+  Backups view now confirms a restore in a dialog that explains each step,
+  shows progress while it runs and presents the result as a report with the
+  undo copy name and any start error.
 - The Backups view can download the current world as a ZIP while the server
   keeps running. The panel pauses autosaving, flushes the world, builds a
-  clean snapshot, and removes the temporary ZIP after the download.
+  clean snapshot, and removes the temporary ZIP after the download. The
+  Backups view shows the running download with a progress bar and lets you
+  cancel it; the temporary ZIP is removed when you cancel.
 - The web panel can be reached from a phone on the same network or through a
   tunnel with an access token created under Your account. External requests
   without a valid token get a token page or 403; tokens are stored hashed,
   expire when set, are audited and can be revoked. `crafthost-panel --bind
   <LAN address>` listens on one specific address only when a token exists.
   Your account also lists signed-in sessions with address, source and time,
-  and lets owners and admins end sessions.
+  and lets owners and admins end sessions. The token page now loads its
+  stylesheet under the panel CSP and accepts the browser form submission
+  from the same origin.
 - Switching a server between Vanilla, Paper, Fabric, Quilt, Forge and NeoForge
   or to another Minecraft version now keeps worlds, player data,
   `server.properties`, whitelist, OPs, permissions and resource packs. A full

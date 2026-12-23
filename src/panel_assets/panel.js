@@ -46,6 +46,8 @@
     nodeToken: '',
     worlds: null,
     schedules: null,
+    restore: null,
+    worldDownload: null,
     join: null,
     actionPending: {},
     consoleStatus: '',
@@ -238,6 +240,12 @@
     state.sessionInfo = null;
     state.accessTokens = [];
     state.sessions = [];
+    state.restore = null;
+    state.worldDownload = null;
+    $('restore-modal').hidden = true;
+    document.body.classList.remove('modal-open');
+    $('backup-world-status').hidden = true;
+    $('backup-world-download').disabled = false;
     state.accounts = [];
     state.account = null;
     state.totpSetup = null;
@@ -1730,32 +1738,9 @@
         restore.type = 'button';
         restore.disabled = !!restoreBlock;
         if (restoreBlock) restore.title = restoreBlock;
-        restore.addEventListener('click', async () => {
+        restore.addEventListener('click', () => {
           if (restoreBlock) return;
-          if (!window.confirm(`Restore backup ${backup.name}? If the server is running it is stopped first, the current world is saved as a before-restore copy, then this backup is restored and the server is started again.`)) return;
-          restore.disabled = true;
-          setBackupError('');
-          try {
-            const result = await api(`/api/servers/${encodeURIComponent(server.id)}/backups/restore`, {
-              method: 'POST',
-              body: { name: backup.name },
-            });
-            const worlds = (result.worlds || []).join(', ');
-            const before = result.before ? ` Undo copy: ${result.before}.` : '';
-            const stopped = result.stopped_server ? ' Server stopped before restore.' : '';
-            const restarted = result.restarted_server ? ' Server started again.' : '';
-            const startError = result.start_error ? ` Start failed: ${result.start_error}.` : '';
-            const steps = (result.progress || []).join(' · ');
-            showNotice(`Restored ${backup.name}${worlds ? ` (${worlds})` : ''}.${stopped}${restarted}${startError}${before}${steps ? ` ${steps}` : ''}`);
-            await loadServers();
-            await loadBackups();
-          } catch (error) {
-            if (error.status !== 401) {
-              setBackupError(error.message);
-              showNotice(error.message, true);
-            }
-            restore.disabled = false;
-          }
+          openRestoreDialog(backup);
         });
         const remove = el('button', 'btn small danger', 'Delete');
         remove.type = 'button';
@@ -1822,39 +1807,224 @@
     }
   }
 
-  async function downloadWorld(button) {
+  function renderRestoreReport(backup, result) {
+    $('restore-confirm-view').hidden = true;
+    $('restore-progress').hidden = true;
+    $('restore-report').hidden = false;
+    const worlds = (result.worlds || []).join(', ');
+    let serverLine = 'Already stopped';
+    if (result.stopped_server) {
+      serverLine = result.restarted_server ? 'Stopped and started again' : 'Stopped';
+      if (!result.restarted_server && !result.start_error) serverLine = 'Stopped, not restarted';
+    }
+    const startLine = result.start_error
+      ? `Failed: ${result.start_error}`
+      : (result.restarted_server ? 'Started again' : 'Not needed');
+    renderStats($('restore-report-grid'), [
+      ['Result', result.start_error ? 'Restored with a start error' : 'Restored'],
+      ['Server', serverLine],
+      ['Worlds', worlds || '—'],
+      ['Undo copy', result.before || 'None'],
+      ['Start', startLine],
+    ]);
+    const log = $('restore-report-progress');
+    log.replaceChildren();
+    for (const step of result.progress || []) log.append(el('li', '', step));
+    log.hidden = log.children.length === 0;
+    $('restore-title').textContent = 'Restore report';
+    $('restore-lead').textContent = `${backup.name} · ${formatBackupTime(backup.created)} · ${formatBytes(backup.size)}`;
+    $('restore-confirm').hidden = true;
+    $('restore-cancel').hidden = true;
+    $('restore-done').hidden = false;
+    $('restore-x').hidden = false;
+    $('restore-done').focus();
+  }
+
+  function showRestoreError(message) {
+    $('restore-progress').hidden = true;
+    $('restore-error').textContent = message;
+    $('restore-error').hidden = !message;
+    $('restore-confirm-view').hidden = true;
+    $('restore-report').hidden = true;
+    $('restore-confirm').hidden = false;
+    $('restore-confirm').disabled = false;
+    $('restore-confirm').textContent = 'Try again';
+    $('restore-confirm').hidden = false;
+    $('restore-cancel').hidden = false;
+    $('restore-cancel').textContent = 'Close';
+    $('restore-done').hidden = true;
+    $('restore-x').hidden = false;
+    $('restore-cancel').focus();
+  }
+
+  function openRestoreDialog(backup) {
     const server = currentServer();
     if (!server) return;
+    state.restore = { backup, serverId: server.id, busy: false };
+    $('restore-title').textContent = 'Restore backup';
+    $('restore-lead').textContent = `${backup.name} · ${formatBackupTime(backup.created)} · ${formatBytes(backup.size)}`;
+    $('restore-confirm-view').hidden = false;
+    $('restore-progress').hidden = true;
+    $('restore-report').hidden = true;
+    $('restore-error').hidden = true;
+    $('restore-error').textContent = '';
+    $('restore-confirm').textContent = 'Restore backup';
+    $('restore-confirm').hidden = false;
+    $('restore-confirm').disabled = false;
+    $('restore-cancel').textContent = 'Cancel';
+    $('restore-cancel').hidden = false;
+    $('restore-cancel').disabled = false;
+    $('restore-done').hidden = true;
+    $('restore-x').hidden = false;
+    $('restore-modal').hidden = false;
+    document.body.classList.add('modal-open');
+    $('restore-confirm').focus();
+  }
+
+  function closeRestoreDialog() {
+    if (state.restore && state.restore.busy) return;
+    $('restore-modal').hidden = true;
+    document.body.classList.remove('modal-open');
+    state.restore = null;
+  }
+
+  $('restore-confirm').addEventListener('click', async () => {
+    const current = state.restore;
+    if (!current || current.busy) return;
+    const server = current.serverId;
+    const backup = current.backup;
+    current.busy = true;
+    setBackupError('');
+    $('restore-confirm').disabled = true;
+    $('restore-confirm').hidden = true;
+    $('restore-cancel').hidden = true;
+    $('restore-x').hidden = true;
+    $('restore-confirm-view').hidden = true;
+    $('restore-report').hidden = true;
+    $('restore-error').hidden = true;
+    $('restore-progress').hidden = false;
+    $('restore-progress-text').textContent = `Restoring ${backup.name}…`;
+    try {
+      const result = await api(`/api/servers/${encodeURIComponent(server)}/backups/restore`, {
+        method: 'POST',
+        body: { name: backup.name },
+      });
+      if (!state.restore) return;
+      state.restore.busy = false;
+      renderRestoreReport(backup, result);
+      const worlds = (result.worlds || []).join(', ');
+      const stopped = result.stopped_server ? ' Server stopped before restore.' : '';
+      const restarted = result.restarted_server ? ' Server started again.' : '';
+      const startError = result.start_error ? ` Start failed: ${result.start_error}.` : '';
+      const before = result.before ? ` Undo copy: ${result.before}.` : '';
+      showNotice(`Restored ${backup.name}${worlds ? ` (${worlds})` : ''}.${stopped}${restarted}${startError}${before}`);
+      await loadServers();
+      if (state.restore) await loadBackups();
+    } catch (error) {
+      if (!state.restore) return;
+      state.restore.busy = false;
+      if (error.status !== 401) {
+        showRestoreError(error.message);
+        setBackupError(error.message);
+      }
+    }
+  });
+  $('restore-cancel').addEventListener('click', () => closeRestoreDialog());
+  $('restore-done').addEventListener('click', () => {
+    closeRestoreDialog();
+    loadBackups();
+  });
+  $('restore-x').addEventListener('click', () => closeRestoreDialog());
+  $('restore-modal').addEventListener('click', (event) => {
+    if (event.target === $('restore-modal')) closeRestoreDialog();
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !$('restore-modal').hidden) closeRestoreDialog();
+  });
+
+  function setWorldDownloadStatus(text, percent, running) {
+    const box = $('backup-world-status');
+    if (!text) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    box.dataset.state = running ? 'running' : 'done';
+    $('backup-world-text').textContent = text;
+    const bar = $('backup-world-progress');
+    if (percent === null || percent === undefined) {
+      bar.hidden = true;
+      bar.removeAttribute('value');
+    } else {
+      bar.hidden = false;
+      bar.value = Math.max(0, Math.min(100, percent));
+    }
+    const cancel = $('backup-world-cancel');
+    cancel.hidden = !running;
+    cancel.disabled = false;
+    cancel.textContent = 'Cancel';
+  }
+
+  async function downloadWorld(button) {
+    const server = currentServer();
+    if (!server || state.worldDownload) return;
     const blockReason = backupWriteBlock(server);
     if (blockReason) {
       setBackupError(blockReason);
       return;
     }
+    state.worldDownload = { cancelled: false, serverId: server.id, phase: 'prepare' };
     if (button) button.disabled = true;
     let prepared = null;
+    let cancelled = false;
     try {
       setBackupError('');
+      setWorldDownloadStatus(`Preparing world ZIP for ${server.name}…`, null, true);
       prepared = await api(`/api/servers/${encodeURIComponent(server.id)}/world-download`, { method: 'POST', body: {} });
-      const parts = [];
-      let offset = 0;
-      for (;;) {
-        const chunk = await api(`/api/servers/${encodeURIComponent(server.id)}/world-download?name=${encodeURIComponent(prepared.name)}&offset=${offset}`);
-        const bytes = base64ToBytes(chunk.data);
-        parts.push(bytes);
-        offset = chunk.offset + bytes.length;
-        if (chunk.eof || bytes.length === 0) break;
+      if (state.worldDownload.cancelled) {
+        cancelled = true;
+      } else {
+        state.worldDownload.phase = 'download';
+        const parts = [];
+        let offset = 0;
+        let total = 0;
+        const cleanNote = prepared.running
+          ? 'Server kept running; autosave was flushed for a clean snapshot.'
+          : 'Server was stopped.';
+        setWorldDownloadStatus(`Downloading ${prepared.name} · ${cleanNote}`, 0, true);
+        for (;;) {
+          if (state.worldDownload.cancelled) { cancelled = true; break; }
+          const chunk = await api(`/api/servers/${encodeURIComponent(server.id)}/world-download?name=${encodeURIComponent(prepared.name)}&offset=${offset}`);
+          if (state.worldDownload.cancelled) { cancelled = true; break; }
+          const bytes = base64ToBytes(chunk.data);
+          parts.push(bytes);
+          total = chunk.total;
+          offset = chunk.offset + bytes.length;
+          const percent = total > 0 ? (offset / total) * 100 : 100;
+          setWorldDownloadStatus(
+            `Downloading world ZIP · ${Math.min(100, percent).toFixed(0)}% (${formatBytes(offset)} of ${formatBytes(total)})`,
+            percent,
+            true,
+          );
+          if (chunk.eof || bytes.length === 0) break;
+        }
+        if (!cancelled) {
+          const blob = new Blob(parts, { type: 'application/zip' });
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = prepared.name.replace(/^world-download-/, 'world-');
+          document.body.append(link);
+          link.click();
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          setWorldDownloadStatus(`World ZIP ready: ${prepared.name.replace(/^world-download-/, 'world-')} (${formatBytes(total)}).`, 100, false);
+          showNotice(`Downloaded world ZIP ${prepared.name} (${formatBytes(total)}). ${cleanNote}`);
+        }
       }
-      const blob = new Blob(parts, { type: 'application/zip' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = prepared.name.replace(/^world-download-/, 'world-');
-      document.body.append(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      const stateNote = prepared.running ? 'Server kept running; autosave was flushed for a clean snapshot.' : 'Server was stopped.';
-      showNotice(`Downloaded world ZIP ${prepared.name} (${formatBytes(prepared.size)}). ${stateNote}`);
+      if (cancelled) {
+        showNotice('World ZIP download cancelled. The temporary snapshot was removed.');
+      }
     } catch (error) {
       if (error.status !== 401) {
         setBackupError(error.message);
@@ -1862,6 +2032,7 @@
       }
     } finally {
       if (prepared && prepared.name) {
+        setWorldDownloadStatus('Removing temporary snapshot…', null, false);
         try {
           await api(`/api/servers/${encodeURIComponent(server.id)}/world-download/finish`, {
             method: 'POST',
@@ -1871,12 +2042,20 @@
           // The next download or panel start removes old temporary snapshots.
         }
       }
+      state.worldDownload = null;
+      setWorldDownloadStatus('', null, false);
       if (button) button.disabled = false;
       renderBackupControls();
     }
   }
 
   $('backup-world-download').addEventListener('click', () => downloadWorld($('backup-world-download')));
+  $('backup-world-cancel').addEventListener('click', () => {
+    if (!state.worldDownload) return;
+    state.worldDownload.cancelled = true;
+    $('backup-world-text').textContent = 'Cancelling download and removing the temporary ZIP…';
+    $('backup-world-cancel').disabled = true;
+  });
   $('backup-refresh').addEventListener('click', loadBackups);
   $('backup-prune').addEventListener('click', async () => {
     const server = currentServer();

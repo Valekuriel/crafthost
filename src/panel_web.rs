@@ -55,7 +55,7 @@ pub const FEEDBACK_MAX_PER_WINDOW: u32 = 5;
 pub const FEEDBACK_WINDOW_SECS: i64 = 3600;
 /// Lifetime of a one-time sign-in token issued by the desktop app.
 pub const AUTO_LOGIN_TTL_SECS: i64 = 60;
-const AUTO_LOGIN_ERROR_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Crafthost Panel</title></head><body style=\"background:#201f1d;color:#e7e1d6;font-family:Segoe UI,system-ui,sans-serif;padding:32px\"><h1 style=\"color:#f5efe4\">Sign-in link not valid</h1><p>This automatic sign-in link is invalid, already used, or has expired.</p><p><a style=\"color:#d9a441\" href=\"/\">Go to the panel sign-in</a></p></body></html>";
+const AUTO_LOGIN_ERROR_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Crafthost Panel</title><link rel=\"stylesheet\" href=\"/access.css\"></head><body><main><p class=\"eyebrow\">Panel sign-in</p><h1>Sign-in link not valid</h1><p class=\"lead\">This automatic sign-in link is invalid, already used, or has expired.</p><p><a class=\"button-link\" href=\"/\">Go to the panel sign-in</a></p></main></body></html>";
 const MAX_HEADERS: usize = 100;
 const MAX_CONNECTIONS: usize = 64;
 const ACCEPT_PAUSE: Duration = Duration::from_millis(25);
@@ -64,6 +64,7 @@ const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-
 
 const INDEX_HTML: &str = include_str!("panel_assets/index.html");
 const PANEL_CSS: &str = include_str!("panel_assets/panel.css");
+const ACCESS_CSS: &str = include_str!("panel_assets/access.css");
 const PANEL_JS: &str = include_str!("panel_assets/panel.js");
 const PANEL_HERO: &[u8] = include_bytes!("panel_assets/hero.jpg");
 
@@ -606,6 +607,12 @@ impl PanelWeb {
         let method = request.method.as_str();
         if path == "/access" {
             return self.access_page(request, now);
+        }
+        if path == "/access.css" {
+            if method != "GET" {
+                return method_not_allowed("GET");
+            }
+            return HttpResponse::text(200, "text/css; charset=utf-8", ACCESS_CSS);
         }
         if external && !is_node_protocol_path(path) && !self.external_access_allowed(request, now) {
             if path == "/api" || path.starts_with("/api/") {
@@ -2522,28 +2529,41 @@ fn request_host_allowed(request: &HttpRequest, external: bool) -> bool {
 /// tunnel may use a valid http(s) origin; the access-token cookie and CSRF
 /// token still guard state-changing calls.
 fn request_origin_allowed(request: &HttpRequest, external: bool) -> bool {
+    let mut null_origin = false;
     if let Some(origin) = request.header("origin") {
         let lower = origin.trim().to_ascii_lowercase();
-        let rest = lower
-            .strip_prefix("https://")
-            .or_else(|| lower.strip_prefix("http://"));
-        let Some(rest) = rest else {
-            return false;
-        };
-        let authority = rest.split('/').next().unwrap_or("");
-        if external {
-            if !external_authority(authority) {
+        if lower == "null" {
+            null_origin = true;
+        } else {
+            let rest = lower
+                .strip_prefix("https://")
+                .or_else(|| lower.strip_prefix("http://"));
+            let Some(rest) = rest else {
+                return false;
+            };
+            let authority = rest.split('/').next().unwrap_or("");
+            if external {
+                if !external_authority(authority) {
+                    return false;
+                }
+            } else if !loopback_authority(authority) {
                 return false;
             }
-        } else if !loopback_authority(authority) {
-            return false;
         }
     }
-    if let Some(site) = request.header("sec-fetch-site") {
-        let site = site.trim().to_ascii_lowercase();
+    let site = request
+        .header("sec-fetch-site")
+        .map(|value| value.trim().to_ascii_lowercase());
+    if let Some(site) = &site {
         if !matches!(site.as_str(), "same-origin" | "none") {
             return false;
         }
+    }
+    // A form on a page with Referrer-Policy: no-referrer sends Origin: null.
+    // Browsers mark that same-origin navigation with Sec-Fetch-Site, so it is
+    // safe to accept only when the request is not cross-site.
+    if null_origin && !matches!(site.as_deref(), Some("same-origin" | "none")) {
+        return false;
     }
     true
 }
@@ -2633,12 +2653,12 @@ fn access_gate_page(status: u16, error: &str, next: &str) -> HttpResponse {
         )
     };
     let html = format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Crafthost Panel - Access token</title><style>body{{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:#201f1d;color:#e7e1d6;font:14px/1.5 'Segoe UI',system-ui,sans-serif;box-sizing:border-box}}main{{width:min(400px,100%);padding:24px;background:#252320;border:1px solid #39352e;border-radius:6px}}h1{{margin:0 0 8px;color:#f5efe4;font-size:20px}}.lead{{margin:0 0 14px;color:#a09788;font-size:13px}}.error{{margin:0 0 12px;color:#cf7b68;font-size:13px}}form{{display:flex;flex-direction:column;gap:8px}}label{{color:#baae9a;font-size:12px}}input{{width:100%;padding:9px 10px;background:#181715;color:#e7e1d6;border:1px solid #39352e;border-radius:4px;font:inherit;box-sizing:border-box}}button{{margin-top:8px;padding:8px 12px;background:#d9a441;color:#181510;border:1px solid #d9a441;border-radius:4px;font:inherit;font-weight:650;cursor:pointer}}small{{display:block;margin-top:12px;color:#a09788;font-size:12px}}</style></head><body><main><h1>Crafthost Panel</h1><p class=\"lead\">This panel is reachable from other devices only with an access token. Enter the token you created under Your account.</p>{}<form method=\"post\" action=\"/access\"><input type=\"hidden\" name=\"next\" value=\"{}\"><label for=\"access-token\">Access token</label><input id=\"access-token\" name=\"token\" type=\"password\" autocomplete=\"off\" maxlength=\"256\" required autofocus><button type=\"submit\">Continue</button></form><small>{} </small></main></body></html>",
-                error_html,
-        html_escape(next),
-        "After the token is accepted, sign in with your account."
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Crafthost Panel - Access token</title><link rel=\"stylesheet\" href=\"/access.css\"></head><body><main><div class=\"brand-row\"><span class=\"brand-mark\" aria-hidden=\"true\">C</span><div><p class=\"eyebrow\">Remote access</p><h1>Crafthost Panel</h1></div></div><p class=\"lead\">This panel is reachable from other devices only with an access token. Enter the token you created under Your account.</p>{}<form method=\"post\" action=\"/access\"><input type=\"hidden\" name=\"next\" value=\"{}\"><label for=\"access-token\">Access token</label><input id=\"access-token\" name=\"token\" type=\"password\" autocomplete=\"off\" maxlength=\"256\" required autofocus><button type=\"submit\">Continue</button></form><small class=\"small\">After the token is accepted, sign in with your account.</small></main></body></html>",
+        error_html,
+        html_escape(next)
     );
     HttpResponse::text(status, "text/html; charset=utf-8", &html)
+        .with_header("Referrer-Policy", "same-origin")
 }
 
 fn form_value(body: &str, key: &str) -> Option<String> {

@@ -5814,6 +5814,40 @@ fn installed_mods_show_source_and_fallback_update_hint_when_modrinth_is_offline(
 }
 
 #[test]
+fn static_bundle_has_restore_dialog_and_world_download_controls() {
+    for marker in [
+        "id=\"restore-modal\"",
+        "id=\"restore-confirm-view\"",
+        "id=\"restore-progress\"",
+        "id=\"restore-report\"",
+        "id=\"backup-world-status\"",
+        "id=\"backup-world-cancel\"",
+        "<table class=\"dense backup-table\">",
+    ] {
+        assert!(INDEX_HTML.contains(marker), "missing HTML marker {marker}");
+    }
+    for marker in [
+        "function openRestoreDialog(backup)",
+        "function renderRestoreReport(backup, result)",
+        "function setWorldDownloadStatus(text, percent, running)",
+        "state.worldDownload.cancelled = true;",
+        "/world-download/finish",
+    ] {
+        assert!(PANEL_JS.contains(marker), "missing JS marker {marker}");
+    }
+    for marker in [
+        ".backup-table td:nth-child(2), .backup-table td:nth-child(3), .backup-table td:nth-child(4)",
+        ".world-download-status",
+        ".restore-dialog",
+        ".restore-steps",
+        ".restore-progress-log",
+    ] {
+        assert!(PANEL_CSS.contains(marker), "missing CSS marker {marker}");
+    }
+    assert!(ACCESS_CSS.contains(".brand-mark"));
+}
+
+#[test]
 fn static_bundle_contains_mod_settings_and_node_action_controls() {
     for marker in [
         "id=\"mods-action-note\"",
@@ -6883,6 +6917,31 @@ fn external_access_requires_a_hashed_token_and_sessions_show_who_is_signed_in() 
     assert_eq!(gate.status, 403);
     assert!(gate.body_text().contains("access token"));
     assert!(gate.body_text().contains("action=\"/access\""));
+    assert!(gate.body_text().contains("href=\"/access.css\""));
+    assert!(
+        !gate.body_text().contains("<style"),
+        "the gate must use the external stylesheet allowed by CSP"
+    );
+    assert_eq!(gate.header("Referrer-Policy"), Some("same-origin"));
+    let gate_css = fx
+        .web
+        .handle_at(&external_get("/access.css", None), now + 2);
+    assert_eq!(gate_css.status, 200, "{}", gate_css.body_text());
+    assert_eq!(gate_css.content_type, "text/css; charset=utf-8");
+    assert!(
+        gate_css.body_text().contains(".brand-mark"),
+        "{}",
+        gate_css.body_text()
+    );
+    let gate_css_post = fx.web.handle_at(
+        &HttpRequest::new("POST", "/access.css")
+            .with_header("host", "192.168.1.10:8443")
+            .with_remote_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)))
+            .with_header("content-type", "application/x-www-form-urlencoded")
+            .with_body("token=x"),
+        now + 2,
+    );
+    assert_eq!(gate_css_post.status, 405);
     let api_denied = fx
         .web
         .handle_at(&external_get("/api/servers", None), now + 2);
@@ -6963,6 +7022,36 @@ fn external_access_requires_a_hashed_token_and_sessions_show_who_is_signed_in() 
         assert!(set_cookie.contains(flag), "{flag} missing in {set_cookie}");
     }
     let access_cookie = set_cookie.split(';').next().unwrap();
+    // Browsers send Origin: null for the form because the gate never sends a
+    // referrer. A same-origin fetch keeps Sec-Fetch-Site, so it must pass.
+    let null_origin = fx.web.handle_at(
+        &HttpRequest::new("POST", "/access")
+            .with_header("host", "192.168.1.10:8443")
+            .with_remote_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)))
+            .with_header("origin", "null")
+            .with_header("sec-fetch-site", "same-origin")
+            .with_header("content-type", "application/x-www-form-urlencoded")
+            .with_body(format!("token={raw}&next=%2F")),
+        now + 7,
+    );
+    assert_eq!(null_origin.status, 303, "{}", null_origin.body_text());
+    assert!(null_origin.header("Set-Cookie").is_some());
+    let null_cross_site = fx.web.handle_at(
+        &HttpRequest::new("POST", "/access")
+            .with_header("host", "192.168.1.10:8443")
+            .with_remote_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)))
+            .with_header("origin", "null")
+            .with_header("sec-fetch-site", "cross-site")
+            .with_header("content-type", "application/x-www-form-urlencoded")
+            .with_body(format!("token={raw}&next=%2F")),
+        now + 7,
+    );
+    assert_eq!(
+        null_cross_site.status,
+        403,
+        "{}",
+        null_cross_site.body_text()
+    );
     let combined = format!("{}; {access_cookie}", owner.cookie);
     let app = fx
         .web
