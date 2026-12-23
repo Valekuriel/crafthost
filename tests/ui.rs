@@ -9875,31 +9875,6 @@ fn automatic_backup_policy_saves_runs_and_prunes() {
         .expect("the automatic run outcome must be persisted");
     assert_eq!(last.outcome, crafthost::schedule::RunOutcome::Success);
 
-    let mut restored = App::with_config(&egui::Context::default(), AppConfig::load());
-    restored.schedule_clock_fixed = true;
-    restored.schedule_now = next - 1;
-    restored.tick(&egui::Context::default());
-    let restored_policy = restored.cfg.schedules("automatic-backups").backup;
-    assert_eq!(restored_policy.interval_minutes, 60);
-    assert_eq!(restored_policy.retention, 2);
-    assert_eq!(
-        restored_policy.next_run,
-        Some(next),
-        "a future next run must survive reconstruction and a stopped tick"
-    );
-    assert_eq!(
-        restored_policy.last_run.as_ref().map(|run| run.outcome),
-        Some(crafthost::schedule::RunOutcome::Success),
-        "interval, retention, next run and outcome must survive app reconstruction"
-    );
-    restored.schedule_now = next + 1;
-    restored.tick(&egui::Context::default());
-    assert_eq!(
-        restored.cfg.schedules("automatic-backups").backup.next_run,
-        None,
-        "a due time missed while stopped must clear instead of catching up"
-    );
-
     // A short stop keeps a still-future timer. Starting and stopping are not
     // backup-ready states, so once the due time is missed the timer is cleared
     // and a later Running transition arms fresh instead of catching up.
@@ -9947,6 +9922,34 @@ fn automatic_backup_policy_saves_runs_and_prunes() {
         .next_run
         .expect("Running must schedule a fresh backup after a stop");
     assert!(rescheduled > harness.state().schedule_now);
+
+    // Check reconstruction last. This second App ticks the shared config file,
+    // and its watcher notification must not arrive while the harness above is
+    // still asserting its in-memory timer.
+    let mut restored = App::with_config(&egui::Context::default(), AppConfig::load());
+    restored.schedule_clock_fixed = true;
+    restored.schedule_now = rescheduled - 1;
+    restored.tick(&egui::Context::default());
+    let restored_policy = restored.cfg.schedules("automatic-backups").backup;
+    assert_eq!(restored_policy.interval_minutes, 60);
+    assert_eq!(restored_policy.retention, 2);
+    assert_eq!(
+        restored_policy.next_run,
+        Some(rescheduled),
+        "a future next run must survive reconstruction and a stopped tick"
+    );
+    assert_eq!(
+        restored_policy.last_run.as_ref().map(|run| run.outcome),
+        Some(crafthost::schedule::RunOutcome::Success),
+        "interval, retention, next run and outcome must survive app reconstruction"
+    );
+    restored.schedule_now = rescheduled + 1;
+    restored.tick(&egui::Context::default());
+    assert_eq!(
+        restored.cfg.schedules("automatic-backups").backup.next_run,
+        None,
+        "a due time missed while stopped must clear instead of catching up"
+    );
 }
 
 #[test]
