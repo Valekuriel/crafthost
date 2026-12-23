@@ -2463,10 +2463,10 @@ fn ensure_java(
                 "Check the internet connection, then run create again.",
             ));
         }
-        let installed = app.java_setup.done
-            || app.java_setup.installed.is_some()
-            || preflight::java_ready(&[], required);
-        if installed {
+        // Wait for the job to finish and write its manifest. The cache folder
+        // appears while the archive is unpacked, so a folder check alone can
+        // return too early and leave a half-installed runtime behind.
+        if app.java_setup.done || app.java_setup.installed.is_some() {
             return Ok(());
         }
         if Instant::now() >= deadline {

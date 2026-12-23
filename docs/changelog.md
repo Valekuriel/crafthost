@@ -29,6 +29,12 @@ Publisher: Valekuriel.
   actionable hints for --port, --ram, --dir and --accept-eula, creates the
   server through the same NewServerForm path as the desktop app, and picks a
   free default folder when the usual name is already in use.
+- `crafthost create` now waits for the Java download job to finish and write its
+  manifest before it continues. Before, it could see the half-unpacked shared
+  cache and exit early, so the next `start` downloaded Java a second time.
+- `crafthost start` no longer stops with a Windows Firewall decision error
+  after it prepares Java. The desktop firewall question stays enabled for a
+  desktop start, while a non-interactive start keeps its earlier answer.
 
 ## 0.4.5
 

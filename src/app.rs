@@ -1615,6 +1615,10 @@ pub struct App {
     /// Start asked for Java and should retry once the background install/copy
     /// has placed the verified runtime in this server's folder.
     pub pending_java_start: Option<String>,
+    /// Whether the retry after `pending_java_start` should ask the desktop
+    /// firewall question. The CLI starts with ask_firewall=false and must keep
+    /// that choice after Java is ready.
+    pub pending_java_start_ask_firewall: bool,
     /// Set after the user asks to remove a server-folder runtime; the Settings
     /// card shows the warning inline before anything is deleted.
     pub java_remove_confirm: Option<String>,
@@ -2145,6 +2149,7 @@ impl App {
             java_setup: JavaSetupState::default(),
             java_cleanup: JavaCleanupUi::default(),
             pending_java_start: None,
+            pending_java_start_ask_firewall: false,
             java_remove_confirm: None,
             java_remove_cache_confirm: None,
             java_api_base: "https://api.adoptium.net/v3".to_string(),
@@ -4843,6 +4848,7 @@ impl App {
                     return;
                 }
                 self.pending_java_start = Some(id.to_string());
+                self.pending_java_start_ask_firewall = ask_firewall;
                 self.begin_java_install(desired, Some(id.to_string()));
                 self.toast(
                     format!(
@@ -4890,6 +4896,7 @@ impl App {
                         return;
                     }
                     self.pending_java_start = Some(id.to_string());
+                    self.pending_java_start_ask_firewall = ask_firewall;
                     self.begin_java_install(required, Some(id.to_string()));
                     self.toast(
                         format!(
@@ -5686,6 +5693,7 @@ impl App {
             self.stop_tunnel(id);
             if self.pending_java_start.as_deref() == Some(id) {
                 self.pending_java_start = None;
+                self.pending_java_start_ask_firewall = false;
             }
             if let Some(ui) = self.server_ui.get_mut(id) {
                 ui.restart_at = None;
@@ -5726,6 +5734,7 @@ impl App {
         self.stop_tunnel(id);
         if self.pending_java_start.as_deref() == Some(id) {
             self.pending_java_start = None;
+            self.pending_java_start_ask_firewall = false;
         }
         // An explicit Stop cancels any pending (re)start.
         if let Some(ui) = self.server_ui.get_mut(id) {
@@ -7594,6 +7603,9 @@ impl App {
             .pending_java_start
             .take()
             .filter(|pending| pending != id);
+        if self.pending_java_start.is_none() {
+            self.pending_java_start_ask_firewall = false;
+        }
         if self.selected.as_deref() == Some(id) {
             self.selected = self.cfg.servers.first().map(|server| server.id.clone());
         }
@@ -11861,6 +11873,7 @@ impl App {
                         self.java_setup.done = false;
                         self.java_setup.open = true;
                         self.pending_java_start = None;
+                        self.pending_java_start_ask_firewall = false;
                     }
                     if let JobKind::InstallFile {
                         server_id,
@@ -12162,11 +12175,13 @@ impl App {
                         if self.pending_java_start.as_deref() == target.as_deref()
                             && self.java_setup.installed.is_some()
                         {
+                            let ask_firewall = self.pending_java_start_ask_firewall;
                             self.pending_java_start = None;
+                            self.pending_java_start_ask_firewall = false;
                             self.java_setup.open = false;
                             if let Some(id) = target {
                                 if self.cfg.find(&id).is_some() {
-                                    self.start_server(&id);
+                                    self.start_server_with_firewall(&id, ask_firewall);
                                 }
                             }
                         }
