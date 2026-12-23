@@ -6617,31 +6617,22 @@ fn mods_browse_tab_shows_a_dense_list_and_offers_the_nearest_build() {
         .is_some());
     assert!(
         harness
-            .get_all_by_label("Multiverse-Core has no build for Minecraft 26.4 - the nearest is 26.3 (build 5.4.1). It is older than this server.")
+            .get_all_by_label("Cannot install this build: Not compatible with Minecraft 26.4: this build is for Minecraft 26.3. No file will be placed.")
             .next()
             .is_some(),
-        "the detail view must name the nearest build and the version difference"
+        "the detail view must explain why the nearest build does not fit"
     );
     assert!(harness
         .query_by_label("Change the server version in Settings")
         .is_some());
     snapshot_only(&mut harness, "mods_browse_detail");
+    // The install button is disabled for a mismatched build and places no file.
     harness
         .get_by_label("Install Multiverse-Core-5.4.1.jar")
         .click();
     harness.run_steps(2);
-    let installed_file = dir.join("plugins/Multiverse-Core-5.4.1.jar");
-    wait_until(&mut harness, Duration::from_secs(8), |harness| {
-        !harness.state().jobs.is_empty() || installed_file.is_file()
-    });
-    wait_for_jobs(&mut harness, 8000);
-    assert!(installed_file.is_file());
-    let records =
-        crafthost::content_install::metadata_path(&crafthost::model::data_dir(), "mods-browse");
-    assert!(
-        records.is_file(),
-        "the installed source record must survive a restart"
-    );
+    assert!(harness.state().jobs.is_empty());
+    assert!(!dir.join("plugins/Multiverse-Core-5.4.1.jar").exists());
     harness.get_by_label("Back to results").click();
     wait_until(&mut harness, Duration::from_secs(8), |harness| {
         harness
