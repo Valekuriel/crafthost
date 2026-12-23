@@ -2562,10 +2562,7 @@ fn request_origin_allowed(request: &HttpRequest, external: bool) -> bool {
     // A form on a page with Referrer-Policy: no-referrer sends Origin: null.
     // Browsers mark that same-origin navigation with Sec-Fetch-Site, so it is
     // safe to accept only when the request is not cross-site.
-    if null_origin && !matches!(site.as_deref(), Some("same-origin" | "none")) {
-        return false;
-    }
-    true
+    !null_origin || matches!(site.as_deref(), Some("same-origin" | "none"))
 }
 
 fn forwarded_ip(request: &HttpRequest) -> Option<IpAddr> {
