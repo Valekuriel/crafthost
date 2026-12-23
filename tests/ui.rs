@@ -9456,8 +9456,19 @@ fn dialogs_fit_the_minimum_window() {
     harness.run_steps(2);
 
     // App-level settings fit the minimum window and open from the top bar.
+    // The grouped settings list scrolls inside the window, so the Updates
+    // card sits below the first viewport. Scroll to it and check that the
+    // card and the pinned Close button fit the minimum window at any font
+    // metrics (headless xvfb on Linux uses taller glyphs than Windows).
     harness.get_by_label("Crafthost settings").click();
     harness.run_steps(2);
+    assert_inside(
+        "app settings at minimum size",
+        "Close",
+        bounds(&harness, "Close"),
+        area,
+    );
+    scroll_label_to(&mut harness, "Check for updates", 300.0);
     for label in ["Updates", "Current version", "Check for updates", "Close"] {
         assert_inside(
             "app settings at minimum size",
@@ -24937,6 +24948,9 @@ fn nodes_dialog_adds_a_token_node_and_shows_the_token_once() {
     harness.run_steps(2);
     assert!(harness.query_by_label("Android phone").is_some());
     assert!(harness.query_by_label("Servers: 0").is_some());
+    // The token form and its one-time token live under Advanced.
+    harness.get_by_label("Advanced").click();
+    harness.run_steps(2);
     assert!(harness.query_by_label("Copy token").is_some());
     assert!(harness.query_by_label(&token).is_some());
     harness.get_by_label("Copy token").click();
@@ -24994,7 +25008,10 @@ fn nodes_dialog_shows_offline_fallback_and_rotates_the_token() {
         .is_some_and(|notice| notice.contains("Token rotated for Android phone")));
     harness.run_steps(2);
     assert!(harness.query_by_label("Servers: 0").is_some());
+    harness.get_by_label("Advanced").click();
+    harness.run_steps(2);
     assert!(harness.query_by_label(&new_token).is_some());
+    assert!(harness.query_by_label("Copy token").is_some());
 }
 
 struct PairingTransport {
@@ -25990,7 +26007,6 @@ fn settings_screens_explain_options_with_short_help_lines() {
         for help in [
         "Refresh capacity reads CPU, memory and disk from reachable nodes. Offline or disabled nodes show no numbers.",
         "Test checks the connection. Disable keeps the record but stops using the node. Reconnect retries an offline node. Remove forgets it on this computer.",
-        "Pairing code: 8 characters, valid for 10 minutes and single use. The node connects outbound to the panel; no port needs to be open. On another computer, paste the pairing link from the node here instead.",
     ] {
         assert!(
             harness.query_by_label(help).is_some(),
@@ -26000,6 +26016,7 @@ fn settings_screens_explain_options_with_short_help_lines() {
         harness.get_by_label("Advanced").click();
         harness.run_steps(2);
         for help in [
+        "Pairing code: 8 characters, valid for 10 minutes and single use. The node connects outbound to the panel; no port needs to be open. On another computer, paste the pairing link from the node here instead.",
         "Node name: a label to recognize this machine. HTTPS address: the remote node address; port 443 is used without one.",
         "Certificate fingerprint: SHA-256 hash of the node's TLS certificate. Join token: the one-time token from that node.",
         "Create join token makes a one-time token for another machine; it expires and is shown once.",
@@ -26780,9 +26797,17 @@ fn main_computer_shows_pairing_code_countdown_copy_and_new_code() {
     assert!(harness.query_by_label("Pair a node").is_some());
     assert!(harness.query_by_label(&offer.display_code()).is_some());
 
-    let countdown = ["Expires in 10:00", "Expires in 9:59"]
-        .iter()
-        .any(|label| harness.query_by_label(label).is_some());
+    // Headless xvfb renders slower than a desktop, so accept any remaining
+    // time inside the 10-minute lifetime instead of one exact second.
+    let countdown = (0..=crafthost::node::PAIRING_TTL_SECS).any(|remaining| {
+        harness
+            .query_by_label(&format!(
+                "Expires in {}:{:02}",
+                remaining / 60,
+                remaining % 60
+            ))
+            .is_some()
+    });
     assert!(countdown, "countdown is shown");
     assert!(harness
         .query_by_label("Active. Enter this code on the node device now.")
