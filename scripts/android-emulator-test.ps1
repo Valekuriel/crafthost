@@ -1,63 +1,124 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-Starts the Android test emulator and installs the latest Crafthost APK only once.
+Runs the headless Crafthost Android emulator test.
 
 .DESCRIPTION
-On the first run (no marker file) the script starts the AVD, waits until Android
-is booted, installs dist\crafthost-latest-android.apk with "adb install -r",
-writes a marker file under %LOCALAPPDATA%\Crafthost\android-emulator-test and
-starts the app.
+Starts the AVD (headless, cold boot, no window and no focus), waits until
+Android is really ready, then runs the complete test:
 
-On later runs it only starts the emulator, waits for boot and starts the app.
-It never reinstalls the APK, so in-app updates can be tested. Use -ForceInstall
-to install the APK again on purpose.
+1. Installs the old Crafthost 0.4.3 APK from dist (fresh app data).
+2. Starts the app, opens Hub -> Settings -> Updates, starts the in-app update
+   to 0.4.6 and finishes the Android package installer dialogs.
+3. Checks with "dumpsys package com.crafthost.android" that versionName is
+   0.4.6 and versionCode is 406, then starts the app as 0.4.6.
+4. Creates a Paper server in the app and checks that the server page opens
+   instead of a "Read-only file system" error.
 
-The starter never waits for window focus, key presses or a visible window. It
-prints timestamped progress lines, writes the same lines to launcher.log in the
-marker folder, and uses a timeout for every step. If an emulator for this AVD
-is left over from an earlier run and does not answer on adb, the script stops
-only that AVD's emulator and qemu processes and starts fresh.
+The script is headless: it starts the emulator with -no-window and cold boot
+(-no-snapshot). A saved emulator snapshot can crash system_server, which breaks
+the package service with "Broken pipe (32)" right after boot.
 
-.PARAMETER ForceInstall
-Install the APK again even when the marker file exists.
+Boot is only treated as finished when sys.boot_completed is 1 and both
+"pm path android" and "cmd package list packages" answer cleanly. "adb install"
+is retried with pauses on Broken pipe or package service errors.
 
-.PARAMETER ApkPath
-APK to install. Defaults to dist\crafthost-latest-android.apk next to the repo.
+Every step is written with a timestamp to launcher.log in
+%LOCALAPPDATA%\Crafthost\android-emulator-test. The script never opens a
+window, never takes focus, sets no ports and keeps no screenshots.
 
-.PARAMETER Headless
-Start the emulator with -no-window and without a visible emulator window.
+.PARAMETER Avd
+AVD name. Defaults to Medium_Phone_API_37.0.
+
+.PARAMETER Sdk
+Android SDK folder.
+
+.PARAMETER OldApkPath
+Old APK installed first. Defaults to dist\crafthost-0.4.3-android.apk.
+
+.PARAMETER LatestApkPath
+Convenience copy at dist\crafthost-latest-android.apk. The script points it
+back to the old 0.4.3 APK when it differs, so the update test never installs
+the new build directly.
+
+.PARAMETER ExpectedVersion
+Version that the in-app update must install. Defaults to 0.4.6.
+
+.PARAMETER ExpectedVersionCode
+versionCode that the in-app update must install. Defaults to 406.
+
+.PARAMETER SkipServerTest
+Stops after the in-app update test.
+
+.PARAMETER KeepEmulator
+Leaves the headless emulator running after the test.
+
+.EXAMPLE
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\android-emulator-test.ps1
 #>
 [CmdletBinding()]
 param(
     [string]$Avd = "Medium_Phone_API_37.0",
     [string]$Sdk = "C:\Users\Joris\AppData\Local\Android\Sdk",
-    [string]$ApkPath = "",
-    [switch]$ForceInstall,
-    [switch]$Headless,
-    [int]$BootTimeoutSeconds = 300,
-    [int]$AdbTimeoutSeconds = 10,
+    [string]$OldApkPath = "",
+    [string]$LatestApkPath = "",
+    [string]$ExpectedVersion = "0.4.6",
+    [int]$ExpectedVersionCode = 406,
+    [int]$BootTimeoutSeconds = 360,
+    [int]$AdbTimeoutSeconds = 20,
     [int]$InstallTimeoutSeconds = 240,
-    [int]$LaunchTimeoutSeconds = 60
+    [int]$LaunchTimeoutSeconds = 90,
+    [int]$UpdateTimeoutSeconds = 240,
+    [int]$ServerTimeoutSeconds = 180,
+    [switch]$SkipServerTest,
+    [switch]$KeepEmulator,
+    [switch]$Headless,
+    [switch]$ForceInstall
 )
 
 $ErrorActionPreference = "Stop"
 $packageName = "com.crafthost.android"
 $activityName = "$packageName/.MainActivity"
 $repoRoot = Split-Path -Parent $PSScriptRoot
-if ([string]::IsNullOrWhiteSpace($ApkPath)) {
-    $ApkPath = Join-Path $repoRoot "dist\crafthost-latest-android.apk"
+if ([string]::IsNullOrWhiteSpace($OldApkPath)) {
+    $OldApkPath = Join-Path $repoRoot "dist\crafthost-0.4.3-android.apk"
+}
+if ([string]::IsNullOrWhiteSpace($LatestApkPath)) {
+    $LatestApkPath = Join-Path $repoRoot "dist\crafthost-latest-android.apk"
 }
 
+# Physical pixel coordinates for the test AVD (1080x2400, density 420).
+$screenWidth = 1080
+$screenHeight = 2400
+$tapTermsAccept = @(79, 1466)
+$tapHub = @(322, 68)
+$tapHubSettings = @(222, 1256)
+$tapCheckForUpdates = @(905, 1165)
+$tapUpdateButton = @(149, 1382)
+$tapUnknownSourcesToggle = @(995, 439)
+$tapInstallerUpdate = @(920, 1304)
+$tapPlayProtectMore = @(540, 1296)
+$tapPlayProtectInstallAnyway = @(540, 1339)
+$tapWhatsNewClose = @(144, 1526)
+$tapCreateServer = @(146, 404)
+$tapSoftwareDropdown = @(173, 1108)
+$tapPaperOption = @(89, 1138)
+$tapStartAutomatically = @(44, 1606)
+$tapCreateConfirm = @(100, 1721)
+$probeStartServerButton = @(77, 270)
+
 $markerDir = Join-Path $env:LOCALAPPDATA "Crafthost\android-emulator-test"
-$markerFile = Join-Path $markerDir "installed.marker"
 $logFile = Join-Path $markerDir "launcher.log"
 $emulatorOutLog = Join-Path $markerDir "emulator.out.log"
 $emulatorErrLog = Join-Path $markerDir "emulator.err.log"
-
 if (-not (Test-Path -LiteralPath $markerDir)) {
     New-Item -ItemType Directory -Force -Path $markerDir | Out-Null
 }
+try { Add-Type -AssemblyName System.Drawing } catch { }
+
+$script:serial = $null
+$script:startedEmulator = $false
+$script:emulatorProcess = $null
 
 function Write-Log([string]$message) {
     $line = "[{0}] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $message
@@ -132,8 +193,22 @@ if (-not (Test-Path -LiteralPath $adb)) {
 if (-not (Test-Path -LiteralPath $emulator)) {
     Fail "The Android emulator was not found at $emulator. Check the Android SDK folder or pass -Sdk."
 }
-if (-not (Test-Path -LiteralPath $ApkPath)) {
-    Fail "APK not found at $ApkPath. Put the newest Android APK at dist\crafthost-latest-android.apk (or pass -ApkPath) and try again."
+if (-not (Test-Path -LiteralPath $OldApkPath)) {
+    Fail "Old APK not found at $OldApkPath. The test needs the Crafthost 0.4.3 APK in dist."
+}
+
+function Invoke-Adb {
+    param(
+        [string[]]$Arguments = @(),
+        [int]$TimeoutSeconds = $AdbTimeoutSeconds,
+        [switch]$NoSerial
+    )
+    $full = @()
+    if (-not $NoSerial -and $script:serial) {
+        $full += @("-s", $script:serial)
+    }
+    $full += $Arguments
+    return Invoke-Native -Exe $adb -Arguments $full -TimeoutSeconds $TimeoutSeconds
 }
 
 function Get-AvdProcessIds {
@@ -169,7 +244,7 @@ function Stop-AvdProcesses([string]$reason) {
 }
 
 function Get-AdbDevices([int]$timeoutSeconds = 10) {
-    $result = Invoke-Native -Exe $adb -Arguments @("devices") -TimeoutSeconds $timeoutSeconds
+    $result = Invoke-Adb -Arguments @("devices") -TimeoutSeconds $timeoutSeconds -NoSerial
     if ($result.TimedOut) {
         return [pscustomobject]@{ TimedOut = $true; ReadySerials = @(); AnySerials = @(); Text = "" }
     }
@@ -193,21 +268,21 @@ function Get-AdbDevices([int]$timeoutSeconds = 10) {
 
 function Start-AdbServer {
     Write-Log "Starting adb server..."
-    $null = Invoke-Native -Exe $adb -Arguments @("start-server") -TimeoutSeconds $AdbTimeoutSeconds
+    $null = Invoke-Adb -Arguments @("start-server") -TimeoutSeconds $AdbTimeoutSeconds -NoSerial
     # A stale adb server can block. Stop all adb processes once and retry.
-    $check = Invoke-Native -Exe $adb -Arguments @("version") -TimeoutSeconds $AdbTimeoutSeconds
+    $check = Invoke-Adb -Arguments @("version") -TimeoutSeconds $AdbTimeoutSeconds -NoSerial
     if ($check.TimedOut -or $check.ExitCode -ne 0) {
         Write-Log "adb did not answer; restarting adb server..."
-        $null = Invoke-Native -Exe $adb -Arguments @("kill-server") -TimeoutSeconds 10
+        $null = Invoke-Adb -Arguments @("kill-server") -TimeoutSeconds 10 -NoSerial
         Get-Process -Name "adb" -ErrorAction SilentlyContinue | ForEach-Object {
             try { Stop-Process -Id $_.Id -Force -ErrorAction Stop } catch { }
         }
         Start-Sleep -Seconds 1
-        $retry = Invoke-Native -Exe $adb -Arguments @("start-server") -TimeoutSeconds $AdbTimeoutSeconds
+        $retry = Invoke-Adb -Arguments @("start-server") -TimeoutSeconds $AdbTimeoutSeconds -NoSerial
         if ($retry.TimedOut) {
             Fail "adb start-server did not answer within $AdbTimeoutSeconds seconds. Close other Android tools and try again."
         }
-        $check = Invoke-Native -Exe $adb -Arguments @("version") -TimeoutSeconds $AdbTimeoutSeconds
+        $check = Invoke-Adb -Arguments @("version") -TimeoutSeconds $AdbTimeoutSeconds -NoSerial
         if ($check.TimedOut -or $check.ExitCode -ne 0) {
             Fail ("adb still does not answer after a restart. " + (($retry.Output + $check.Output) -join " ").Trim())
         }
@@ -215,12 +290,72 @@ function Start-AdbServer {
     Write-Log "adb server is ready."
 }
 
-function Test-DeviceBooted([string]$serial) {
+# True only when Android is fully up: boot_completed=1 and the package service
+# answers both "pm path android" and "cmd package list packages" cleanly.
+function Test-AndroidReady([string]$serial) {
     $prop = Invoke-Native -Exe $adb -Arguments @("-s", $serial, "shell", "getprop", "sys.boot_completed") -TimeoutSeconds $AdbTimeoutSeconds
-    if ($prop.TimedOut) {
+    if ($prop.TimedOut -or (($prop.Output -join "").Trim() -ne "1")) {
         return $false
     }
-    return (($prop.Output -join "").Trim() -eq "1")
+    $pm = Invoke-Native -Exe $adb -Arguments @("-s", $serial, "shell", "pm", "path", "android") -TimeoutSeconds $AdbTimeoutSeconds
+    $pmText = ($pm.Output -join "`n")
+    if ($pm.TimedOut -or $pm.ExitCode -ne 0 -or $pmText -notmatch '(?m)^package:') {
+        return $false
+    }
+    $list = Invoke-Native -Exe $adb -Arguments @("-s", $serial, "shell", "cmd", "package", "list", "packages") -TimeoutSeconds $AdbTimeoutSeconds
+    $listText = ($list.Output -join "`n")
+    if ($list.TimedOut -or $list.ExitCode -ne 0 -or $listText -notmatch '(?m)^package:android\s*$') {
+        return $false
+    }
+    return $true
+}
+
+function Get-AndroidReadinessDetail([string]$serial) {
+    $prop = Invoke-Native -Exe $adb -Arguments @("-s", $serial, "shell", "getprop", "sys.boot_completed") -TimeoutSeconds 8
+    $boot = if ($prop.TimedOut) { "timeout" } else { ($prop.Output -join "").Trim() }
+    if ($boot -ne "1") { return "sys.boot_completed=$boot" }
+    $pm = Invoke-Native -Exe $adb -Arguments @("-s", $serial, "shell", "pm", "path", "android") -TimeoutSeconds 8
+    $pmText = (($pm.Output -join " ").Trim())
+    if ($pm.TimedOut) { $pmText = "timeout" }
+    if ($pm.ExitCode -ne 0 -or $pmText -notmatch '^package:') {
+        return "package service not ready (pm path android: $pmText)"
+    }
+    $list = Invoke-Native -Exe $adb -Arguments @("-s", $serial, "shell", "cmd", "package", "list", "packages") -TimeoutSeconds 8
+    $listText = (($list.Output -join " ").Trim())
+    if ($list.TimedOut) { $listText = "timeout" }
+    if ($list.ExitCode -ne 0 -or $listText -notmatch 'package:android') {
+        if ($listText.Length -gt 120) { $listText = $listText.Substring(0, 120) }
+        return "package list not ready (cmd package list packages: $listText)"
+    }
+    return "unknown"
+}
+
+# Waits until the package service answers cleanly. Returns $true when ready.
+function Wait-AndroidReady([string]$serial, [int]$timeoutSeconds, [string]$context) {
+    $deadline = (Get-Date).AddSeconds($timeoutSeconds)
+    $lastLog = Get-Date
+    $lastDetail = "not checked"
+    while ((Get-Date) -lt $deadline) {
+        if ($script:startedEmulator -and $script:emulatorProcess -and $script:emulatorProcess.HasExited) {
+            Write-EmulatorLogTail
+            Fail "The emulator exited with code $($script:emulatorProcess.ExitCode) while waiting for Android ($context). See $emulatorOutLog."
+        }
+        if ($script:startedEmulator -and @(Get-AvdProcessIds).Count -eq 0) {
+            Write-EmulatorLogTail
+            Fail "The emulator processes stopped while waiting for Android ($context). See $emulatorOutLog."
+        }
+        if (Test-AndroidReady $serial) {
+            return $true
+        }
+        $lastDetail = Get-AndroidReadinessDetail $serial
+        if (((Get-Date) - $lastLog).TotalSeconds -ge 10) {
+            Write-Log "Waiting for Android ($context): $lastDetail"
+            $lastLog = Get-Date
+        }
+        Start-Sleep -Milliseconds 1500
+    }
+    Write-Log "Android did not become ready within $timeoutSeconds s ($context): $lastDetail"
+    return $false
 }
 
 function Write-EmulatorLogTail {
@@ -234,6 +369,190 @@ function Write-EmulatorLogTail {
     }
 }
 
+function Get-PackageVersion {
+    $result = Invoke-Adb -Arguments @("shell", "dumpsys", "package", $packageName) -TimeoutSeconds 30
+    if ($result.TimedOut) {
+        return $null
+    }
+    $text = ($result.Output -join "`n")
+    $codeMatch = [regex]::Match($text, 'versionCode=(\d+)')
+    if (-not $codeMatch.Success) {
+        return $null
+    }
+    $nameMatch = [regex]::Match($text, 'versionName=([^\s]+)')
+    return [pscustomobject]@{
+        Code = [int]$codeMatch.Groups[1].Value
+        Name = if ($nameMatch.Success) { $nameMatch.Groups[1].Value } else { "" }
+    }
+}
+
+function Get-TopActivity {
+    $result = Invoke-Adb -Arguments @("shell", "dumpsys", "activity", "activities") -TimeoutSeconds 25
+    if ($result.TimedOut) {
+        return ""
+    }
+    $text = ($result.Output -join "`n")
+    $match = [regex]::Match($text, 'topResumedActivity=ActivityRecord\{\S+\s+\S+\s+([^\s}]+)')
+    if ($match.Success) {
+        return $match.Groups[1].Value
+    }
+    return ""
+}
+
+function Wait-TopActivity([string]$pattern, [int]$timeoutSeconds, [string]$what) {
+    $deadline = (Get-Date).AddSeconds($timeoutSeconds)
+    $last = ""
+    while ((Get-Date) -lt $deadline) {
+        $top = Get-TopActivity
+        if ($top) { $last = $top }
+        if ($top -and ($top -match $pattern)) {
+            return $true
+        }
+        Start-Sleep -Milliseconds 800
+    }
+    Write-Log "Timed out waiting for $what; current activity: $last"
+    return $false
+}
+
+function Tap([int]$x, [int]$y, [string]$what) {
+    $result = Invoke-Adb -Arguments @("shell", "input", "tap", "$x", "$y") -TimeoutSeconds 25
+    if ($result.TimedOut) {
+        Write-Log "Tap on $what ($x,$y) timed out."
+    } else {
+        Write-Log "Tap: $what ($x,$y)"
+    }
+    Start-Sleep -Milliseconds 400
+}
+
+function Send-Key([string]$key, [string]$what) {
+    $null = Invoke-Adb -Arguments @("shell", "input", "keyevent", $key) -TimeoutSeconds 20
+    Write-Log "Key: $what"
+    Start-Sleep -Milliseconds 500
+}
+
+function Uninstall-App {
+    for ($attempt = 1; $attempt -le 4; $attempt++) {
+        $result = Invoke-Adb -Arguments @("uninstall", $packageName) -TimeoutSeconds 90
+        $text = (($result.Output -join " ").Trim())
+        if ($result.TimedOut) {
+            Write-Log "adb uninstall timed out (attempt $attempt); waiting for Android and retrying..."
+        } elseif ($text -match '(?i)Success') {
+            Write-Log "Removed the old app installation."
+            return
+        } elseif ($text -match '(?i)DELETE_FAILED_INTERNAL_ERROR|not installed|Unknown package') {
+            Write-Log "No old app installation to remove ($text)."
+            return
+        } else {
+            Write-Log "adb uninstall attempt $attempt failed: $text"
+        }
+        if (-not (Wait-AndroidReady $script:serial $BootTimeoutSeconds "before uninstall")) {
+            Fail "Android package service did not answer before uninstall."
+        }
+        Start-Sleep -Seconds (3 * $attempt)
+    }
+    Write-Log "Warning: adb uninstall did not report Success; continuing and checking the installed package."
+}
+
+# Installs one APK and retries with pauses when the package service is still
+# broken or busy (Broken pipe, can't find service, device offline).
+function Install-Apk([string]$path, [string]$label) {
+    $attempts = 6
+    for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+        if (-not (Wait-AndroidReady $script:serial $BootTimeoutSeconds "before installing $label")) {
+            Fail "Android package service did not answer before installing $label."
+        }
+        Write-Log "adb install $label (attempt $attempt/$attempts)..."
+        $result = Invoke-Adb -Arguments @("install", "-r", $path) -TimeoutSeconds $InstallTimeoutSeconds
+        $text = (($result.Output -join "`n").Trim())
+        if (-not $result.TimedOut -and $result.ExitCode -eq 0 -and $text -notmatch '(?i)Failure') {
+            Write-Log "Install finished: $label"
+            return
+        }
+        $transient = $result.TimedOut -or ($text -match '(?i)Broken pipe|Failure calling service package|Can.t find service: package|device offline|error: closed|protocol fault|Connection reset|failed to write|device still authorizing')
+        Write-Log "Install attempt $attempt failed (exit=$($result.ExitCode), timedOut=$($result.TimedOut)): $text"
+        if (-not $transient) {
+            Fail "adb install failed for $label. $text"
+        }
+        if ($attempt -lt $attempts) {
+            $pause = 5 * $attempt
+            Write-Log "Package service problem; waiting $pause s and checking Android again before the next attempt."
+            Start-Sleep -Seconds $pause
+        }
+    }
+    Fail "adb install for $label failed after $attempts attempts on broken pipe / package service errors."
+}
+
+function Test-AmberPixel([string]$pngPath, [int]$x, [int]$y) {
+    try {
+        $bmp = New-Object System.Drawing.Bitmap($pngPath)
+        try {
+            $pixel = $bmp.GetPixel($x, $y)
+            return ($pixel.R -gt 165 -and $pixel.G -gt 115 -and $pixel.B -lt 130 -and (($pixel.R - $pixel.B) -gt 55))
+        } finally {
+            $bmp.Dispose()
+        }
+    } catch {
+        return $false
+    }
+}
+
+# Reads one screen pixel through a temporary PNG. The PNG is deleted at once;
+# no screenshot stays on disk and no window is opened.
+function Get-AmberAt([int]$x, [int]$y) {
+    $stamp = [Guid]::NewGuid().ToString("N")
+    $png = Join-Path $env:TEMP "crafthost-probe-$stamp.png"
+    $err = Join-Path $env:TEMP "crafthost-probe-$stamp.err"
+    try {
+        $proc = Start-Process -FilePath $adb -ArgumentList ((@("-s", $script:serial, "exec-out", "screencap", "-p") | ForEach-Object { Quote-Arg $_ }) -join " ") `
+            -PassThru -WindowStyle Hidden -RedirectStandardOutput $png -RedirectStandardError $err
+        $null = $proc.Handle
+        if (-not $proc.WaitForExit(20000)) {
+            try { $proc.Kill() } catch { }
+            return $false
+        }
+        if (-not (Test-Path -LiteralPath $png)) {
+            return $false
+        }
+        if ((Get-Item -LiteralPath $png).Length -lt 1000) {
+            return $false
+        }
+        return Test-AmberPixel $png $x $y
+    } catch {
+        return $false
+    } finally {
+        Remove-Item -LiteralPath $png, $err -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Wait-AmberAt([int]$x, [int]$y, [int]$timeoutSeconds, [string]$what) {
+    $deadline = (Get-Date).AddSeconds($timeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        if (Get-AmberAt $x $y) {
+            return $true
+        }
+        Start-Sleep -Milliseconds 1200
+    }
+    Write-Log "Did not see $what at ($x,$y) within $timeoutSeconds s."
+    return $false
+}
+
+function Start-CrafthostApp {
+    $null = Invoke-Adb -Arguments @("shell", "am", "force-stop", $packageName) -TimeoutSeconds 20
+    Start-Sleep -Milliseconds 800
+    $launch = Invoke-Adb -Arguments @("shell", "am", "start", "-n", $activityName) -TimeoutSeconds 30
+    $text = ($launch.Output -join "`n")
+    if ($launch.TimedOut -or $launch.ExitCode -ne 0 -or $text -match '(?i)Error|does not exist') {
+        Fail "Could not start $packageName. $text"
+    }
+    if (-not (Wait-TopActivity 'com\.crafthost\.android/\.MainActivity' $LaunchTimeoutSeconds "Crafthost main activity")) {
+        Fail "Crafthost did not come to the front within $LaunchTimeoutSeconds s after launch."
+    }
+    Write-Log "Crafthost main activity is in front."
+}
+
+# --- Main test -------------------------------------------------------------
+
+$exitCode = 0
 try {
     $avdList = Invoke-Native -Exe $emulator -Arguments @("-list-avds") -TimeoutSeconds 20
     if ($avdList.TimedOut -or $avdList.ExitCode -ne 0) {
@@ -253,209 +572,292 @@ try {
             "Emulator check: $detail")
     }
 
-    Write-Log "Android test setup"
-    Write-Log "AVD: $Avd"
-    Write-Log "APK: $ApkPath"
+    Write-Log "Crafthost Android emulator test"
+    Write-Log "AVD: $Avd (headless, cold boot: -no-window -no-snapshot)"
+    Write-Log "Old APK: $OldApkPath"
+    Write-Log "Expected update: $ExpectedVersion (versionCode $ExpectedVersionCode)"
     Write-Log "Log: $logFile"
+
+    # Keep dist\crafthost-latest-android.apk on the old 0.4.3 build for the update test.
+    if (Test-Path -LiteralPath $LatestApkPath) {
+        $oldSize = (Get-Item -LiteralPath $OldApkPath).Length
+        $latestSize = (Get-Item -LiteralPath $LatestApkPath).Length
+        if ($oldSize -ne $latestSize) {
+            Copy-Item -LiteralPath $OldApkPath -Destination $LatestApkPath -Force
+            Write-Log "Pointed $LatestApkPath back to the old 0.4.3 APK for the update test."
+        } else {
+            Write-Log "$LatestApkPath already matches the old 0.4.3 APK."
+        }
+    } elseif (Test-Path -LiteralPath (Split-Path -Parent $LatestApkPath)) {
+        Copy-Item -LiteralPath $OldApkPath -Destination $LatestApkPath -Force
+        Write-Log "Created $LatestApkPath from the old 0.4.3 APK for the update test."
+    }
 
     Start-AdbServer
 
     # Reuse a healthy emulator for this AVD, clean up a stuck one.
-    $serial = $null
-    $startedEmulator = $false
     $existingIds = @(Get-AvdProcessIds)
     if ($existingIds.Count -gt 0) {
-        Write-Log "Emulator processes for AVD $Avd already exist: $($existingIds -join ', '). Checking if they answer..."
-        $graceUntil = (Get-Date).AddSeconds(15)
+        Write-Log "Emulator processes for AVD $Avd already exist: $($existingIds -join ', '). Checking if Android is ready..."
+        $graceUntil = (Get-Date).AddSeconds(45)
         do {
             $state = Get-AdbDevices 8
             if (-not $state.TimedOut) {
                 foreach ($candidate in $state.ReadySerials) {
-                    if (Test-DeviceBooted $candidate) {
-                        $serial = $candidate
+                    if (Test-AndroidReady $candidate) {
+                        $script:serial = $candidate
                         break
                     }
                 }
             }
-            if ($serial) { break }
-            Start-Sleep -Seconds 1
+            if ($script:serial) { break }
+            Start-Sleep -Seconds 2
         } while ((Get-Date) -lt $graceUntil)
-        if ($serial) {
-            Write-Log "Existing emulator $serial is booted. Reusing it."
+        if ($script:serial) {
+            Write-Log "Existing emulator $($script:serial) is booted and the package service answers. Reusing it."
         } else {
-            Write-Log "Existing emulator is not responding on adb (stuck or crashed). Cleaning it up..."
+            Write-Log "Existing emulator is not ready (stuck, broken snapshot or still broken package service). Cleaning it up..."
             Stop-AvdProcesses "stale emulator from an earlier run"
             Start-AdbServer
         }
     }
 
-    if (-not $serial) {
-        Write-Log "Starting emulator for AVD $Avd ..."
-        $emulatorArgs = @("-avd", $Avd, "-no-boot-anim", "-no-audio", "-gpu", "swiftshader", "-crash-report-mode", "disabled")
-        if ($Headless) {
-            $emulatorArgs += @("-no-window", "-no-snapshot-save")
-        }
+    if (-not $script:serial) {
+        Write-Log "Starting emulator for AVD $Avd (cold boot, no window)..."
+        # -no-snapshot avoids a saved snapshot that can crash system_server and
+        # leaves the package service broken with "Broken pipe (32)".
+        $emulatorArgs = @("-avd", $Avd, "-no-window", "-no-boot-anim", "-no-audio", "-gpu", "swiftshader", "-crash-report-mode", "disabled", "-no-snapshot")
         Remove-Item -LiteralPath $emulatorOutLog, $emulatorErrLog -Force -ErrorAction SilentlyContinue
-        $emulatorProcess = Start-Process -FilePath $emulator -ArgumentList (($emulatorArgs | ForEach-Object { Quote-Arg $_ }) -join " ") `
-            -PassThru -RedirectStandardOutput $emulatorOutLog -RedirectStandardError $emulatorErrLog `
-            -WindowStyle $(if ($Headless) { "Hidden" } else { "Minimized" })
-        $startedEmulator = $true
-        Write-Log "Emulator process started (PID $($emulatorProcess.Id)). The starter does not depend on window focus."
-    }
+        $script:emulatorProcess = Start-Process -FilePath $emulator -ArgumentList (($emulatorArgs | ForEach-Object { Quote-Arg $_ }) -join " ") `
+            -PassThru -RedirectStandardOutput $emulatorOutLog -RedirectStandardError $emulatorErrLog -WindowStyle Hidden
+        $script:startedEmulator = $true
+        Write-Log "Emulator process started (PID $($script:emulatorProcess.Id)), hidden, no window."
 
-    if (-not $serial) {
-        Write-Log "Waiting for Android to finish booting (timeout $BootTimeoutSeconds s)..."
-        $bootDeadline = (Get-Date).AddSeconds($BootTimeoutSeconds)
-        $lastStatusLog = Get-Date
-        $lastState = "no device yet"
-        while (-not $serial -and (Get-Date) -lt $bootDeadline) {
-            if ($startedEmulator) {
-                if ($emulatorProcess.HasExited) {
-                    Write-Log "Emulator process exited with code $($emulatorProcess.ExitCode) before boot finished."
-                    Write-EmulatorLogTail
-                    Fail "The emulator exited before Android finished booting (exit code $($emulatorProcess.ExitCode)). Check the AVD, the Android SDK and the hypervisor. See $emulatorOutLog."
-                }
-                if (@(Get-AvdProcessIds).Count -eq 0) {
-                    Write-Log "Emulator processes are gone before boot finished."
-                    Write-EmulatorLogTail
-                    Fail "The emulator stopped before Android finished booting. See $emulatorOutLog."
-                }
+        $waitDeadline = (Get-Date).AddSeconds($BootTimeoutSeconds)
+        $lastWaitLog = Get-Date
+        while (-not $script:serial -and (Get-Date) -lt $waitDeadline) {
+            if ($script:emulatorProcess.HasExited) {
+                Write-EmulatorLogTail
+                Fail "The emulator exited with code $($script:emulatorProcess.ExitCode) before Android was ready. See $emulatorOutLog."
             }
+            if (@(Get-AvdProcessIds).Count -eq 0) {
+                Write-EmulatorLogTail
+                Fail "The emulator processes stopped before Android was ready. See $emulatorOutLog."
+            }
+            $wait = Invoke-Adb -Arguments @("wait-for-device") -TimeoutSeconds 15 -NoSerial
             $state = Get-AdbDevices 8
-            if ($state.TimedOut) {
-                $lastState = "adb devices timed out"
-                $null = Invoke-Native -Exe $adb -Arguments @("start-server") -TimeoutSeconds $AdbTimeoutSeconds
-            } elseif ($state.AnySerials.Count -eq 0) {
-                $lastState = "no device yet"
-            } else {
+            if (-not $state.TimedOut) {
                 foreach ($candidate in $state.ReadySerials) {
-                    if (Test-DeviceBooted $candidate) {
-                        $serial = $candidate
+                    Write-Log "Device $candidate is online; waiting for boot and the package service..."
+                    if (Wait-AndroidReady $candidate $BootTimeoutSeconds "after cold boot") {
+                        $script:serial = $candidate
                         break
                     }
-                }
-                if (-not $serial) {
-                    $lastState = "device $($state.AnySerials -join ', ') online, boot not complete"
+                    Fail "Android device $candidate did not become ready within $BootTimeoutSeconds s after cold boot."
                 }
             }
-            if ($serial) { break }
-            if (((Get-Date) - $lastStatusLog).TotalSeconds -ge 10) {
-                $elapsed = [int]([TimeSpan]((Get-Date) - $bootDeadline.AddSeconds(-$BootTimeoutSeconds))).TotalSeconds
-                Write-Log "Still booting... ${elapsed}s elapsed, $lastState"
-                $lastStatusLog = Get-Date
+            if (-not $script:serial -and ((Get-Date) - $lastWaitLog).TotalSeconds -ge 10) {
+                $detail = if ($state.AnySerials.Count -gt 0) {
+                    "device $($state.AnySerials -join ', ') online, not ready"
+                } else {
+                    "no online device yet"
+                }
+                Write-Log "Waiting for emulator: $detail"
+                $lastWaitLog = Get-Date
             }
-            Start-Sleep -Milliseconds 1000
+            Start-Sleep -Seconds 1
         }
-        if (-not $serial) {
-            if ($startedEmulator) {
-                Write-EmulatorLogTail
-                Stop-AvdProcesses "boot timeout after $BootTimeoutSeconds s"
-            }
-            $hint = if ($Headless) {
-                "Try without -Headless to see the emulator window."
-            } else {
-                "Check the emulator window and the emulator logs in $markerDir."
-            }
-            Fail "The emulator did not finish booting within $BootTimeoutSeconds seconds ($lastState). $hint"
+        if (-not $script:serial) {
+            Write-EmulatorLogTail
+            Stop-AvdProcesses "boot timeout after $BootTimeoutSeconds s"
+            Fail "The emulator did not become ready within $BootTimeoutSeconds seconds. See $emulatorOutLog."
         }
-        Write-Log "Android boot finished on $serial."
+        Write-Log "Android is ready on $($script:serial): boot completed and package service answers."
     }
 
-    $installed = Invoke-Native -Exe $adb -Arguments @("-s", $serial, "shell", "pm", "path", $packageName) -TimeoutSeconds 20
-    $appInstalled = (-not $installed.TimedOut) -and [bool](($installed.Output -join "`n") -match '(?m)^package:')
-    $markerPresent = Test-Path -LiteralPath $markerFile
-    $install = $ForceInstall.IsPresent -or -not $markerPresent -or -not $appInstalled
-    if ($install) {
-        if ($ForceInstall.IsPresent) {
-            Write-Log "Installing app (requested with -ForceInstall, timeout $InstallTimeoutSeconds s)..."
-        } elseif (-not $appInstalled) {
-            Write-Log "Installing app (app is not installed on this AVD, timeout $InstallTimeoutSeconds s)..."
-        } else {
-            Write-Log "Installing app (first time only, timeout $InstallTimeoutSeconds s)..."
-        }
-        $installResult = Invoke-Native -Exe $adb -Arguments @("-s", $serial, "install", "-r", $ApkPath) -TimeoutSeconds $InstallTimeoutSeconds
-        if ($installResult.TimedOut) {
-            Fail "adb install did not finish within $InstallTimeoutSeconds seconds. Check the emulator and try again."
-        }
-        $installText = ($installResult.Output -join [Environment]::NewLine)
-        if ($installResult.ExitCode -ne 0 -or $installText -match '(?i)Failure') {
-            Fail ("adb install failed with exit code $($installResult.ExitCode)." + [Environment]::NewLine + $installText)
-        }
-        $stamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-        @(
-            "installed=$stamp"
-            "avd=$Avd"
-            "device=$serial"
-            "apk=$ApkPath"
-        ) | Set-Content -LiteralPath $markerFile -Encoding ASCII
-        Write-Log "Installed. Marker written to $markerFile"
+    # Step 1: fresh install of 0.4.3.
+    Write-Log "Step 1: install old APK $OldApkPath"
+    Uninstall-App
+    Install-Apk $OldApkPath "old 0.4.3 APK"
+    $oldVersion = Get-PackageVersion
+    if (-not $oldVersion) {
+        Fail "The old APK was installed but dumpsys package shows no version for $packageName."
+    }
+    Write-Log "Installed app version: versionName=$($oldVersion.Name) versionCode=$($oldVersion.Code)"
+    if ($oldVersion.Code -ge $ExpectedVersionCode) {
+        Fail "The installed old APK already is versionCode $($oldVersion.Code); the in-app update test needs an older build."
+    }
+    # Allow the package installer for this app without a manual Settings trip.
+    # If the grant does not apply, the Settings screen is handled below anyway.
+    $appops = Invoke-Adb -Arguments @("shell", "appops", "set", $packageName, "REQUEST_INSTALL_PACKAGES", "allow") -TimeoutSeconds 20
+    Write-Log "Allowed REQUEST_INSTALL_PACKAGES for the update installer (exit=$($appops.ExitCode))."
+
+    # Step 2: start 0.4.3 and accept the terms dialog.
+    Write-Log "Step 2: start Crafthost 0.4.3 and open Crafthost settings"
+    Start-CrafthostApp
+    if (Wait-AmberAt $tapTermsAccept[0] $tapTermsAccept[1] 40 "the Accept button of the terms dialog") {
+        Tap $tapTermsAccept[0] $tapTermsAccept[1] "Accept terms"
+        Start-Sleep -Seconds 3
     } else {
-        Write-Log "App already installed; skipping install (marker found). Use -ForceInstall to install the APK again."
+        Write-Log "No terms dialog was visible; continuing (terms may already be accepted)."
     }
 
-    # Only the resumed activity is checked. The window focus is never required,
-    # because the emulator window may stay in the background.
-    function Test-AppResumed {
-        $activity = Invoke-Native -Exe $adb -Arguments @("-s", $serial, "shell", "dumpsys", "activity", "activities") -TimeoutSeconds 15
-        if ($activity.TimedOut) {
-            return $false
+    Tap $tapHub[0] $tapHub[1] "Hub button in the title bar"
+    Start-Sleep -Seconds 2
+    Tap $tapHubSettings[0] $tapHubSettings[1] "Settings tile in the Hub"
+    Start-Sleep -Seconds 2
+    Tap $tapCheckForUpdates[0] $tapCheckForUpdates[1] "Check for updates"
+    Start-Sleep -Seconds 10
+
+    # Step 3: download the update, open the Android installer and finish it.
+    Write-Log "Step 3: trigger the in-app update to $ExpectedVersion (versionCode $ExpectedVersionCode)"
+    $updateDeadline = (Get-Date).AddSeconds($UpdateTimeoutSeconds)
+    $updateCycle = 0
+    $installerDialogHandled = $false
+    $installerHandlerAt = Get-Date
+    $vendingHandledAt = Get-Date
+    $settingsHandledAt = Get-Date
+    $updateDone = $false
+    $lastStatus = Get-Date
+    while (-not $updateDone -and (Get-Date) -lt $updateDeadline) {
+        $version = Get-PackageVersion
+        if ($version -and $version.Code -eq $ExpectedVersionCode -and $version.Name -eq $ExpectedVersion) {
+            $updateDone = $true
+            Write-Log "In-app update installed: versionName=$($version.Name) versionCode=$($version.Code)"
+            break
         }
-        $activityText = $activity.Output -join "`n"
-        return [bool]($activityText -match '(?m)topResumedActivity=.*com\.crafthost\.android/\.MainActivity')
-    }
-
-    function Wait-AppResumed([int]$seconds) {
-        $until = (Get-Date).AddSeconds($seconds)
-        while ((Get-Date) -lt $until) {
-            if (Test-AppResumed) {
-                return $true
-            }
-            Start-Sleep -Milliseconds 500
-        }
-        return $false
-    }
-
-    Write-Log "Starting app..."
-    $launchOutput = @()
-    if (-not (Test-AppResumed)) {
-        $attempts = 2
-        $perAttempt = [Math]::Max(10, [int]($LaunchTimeoutSeconds / $attempts))
-        for ($attempt = 0; $attempt -lt $attempts; $attempt++) {
-            if ($attempt -gt 0) {
-                # A stale task from an earlier boot can block the first launch.
-                Write-Log "App not resumed yet; retrying after force-stop..."
-                $null = Invoke-Native -Exe $adb -Arguments @("-s", $serial, "shell", "am", "force-stop", $packageName) -TimeoutSeconds 15
+        $top = Get-TopActivity
+        if ($top -match 'com\.android\.settings/') {
+            if (((Get-Date) - $settingsHandledAt).TotalSeconds -gt 6) {
+                Write-Log "Android Settings (install unknown apps) is in front; allowing installs from Crafthost."
+                Start-Sleep -Seconds 2
+                Tap $tapUnknownSourcesToggle[0] $tapUnknownSourcesToggle[1] "Allow from this source"
                 Start-Sleep -Seconds 1
+                Send-Key "4" "Back from Android Settings to Crafthost"
+                Start-Sleep -Seconds 2
+                $settingsHandledAt = Get-Date
             }
-            $launch = Invoke-Native -Exe $adb -Arguments @("-s", $serial, "shell", "am", "start", "-n", $activityName) -TimeoutSeconds 20
-            $launchOutput = $launch.Output
-            if ($launch.TimedOut) {
-                Write-Log "am start timed out; trying again..."
+        } elseif ($top -match 'com\.android\.vending/') {
+            if (((Get-Date) - $vendingHandledAt).TotalSeconds -gt 8) {
+                Write-Log "Google Play Protect scan dialog is in front; choosing install without scanning."
+                Tap $tapPlayProtectMore[0] $tapPlayProtectMore[1] "More details in Play Protect dialog"
+                Start-Sleep -Seconds 1
+                Tap $tapPlayProtectInstallAnyway[0] $tapPlayProtectInstallAnyway[1] "Install without scanning"
+                Start-Sleep -Seconds 4
+                $vendingHandledAt = Get-Date
+            }
+        } elseif ($top -match 'packageinstaller/') {
+            if (-not $installerDialogHandled) {
+                Write-Log "Android package installer is in front; confirming Update."
+                Start-Sleep -Seconds 1
+                Tap $tapInstallerUpdate[0] $tapInstallerUpdate[1] "Update in Android package installer"
+                Start-Sleep -Seconds 3
+                $installerDialogHandled = $true
+                $installerHandlerAt = Get-Date
+            } elseif (((Get-Date) - $installerHandlerAt).TotalSeconds -gt 45) {
+                Write-Log "Android package installer is still in front; checking the version again."
+                $installerHandlerAt = Get-Date
+            }
+        } elseif ($top -match 'com\.crafthost\.android/\.MainActivity') {
+            # Still in the app: tap the download / Open installer position every cycle.
+            # During the download this spot is empty (Cancel download sits to the right).
+            Tap $tapUpdateButton[0] $tapUpdateButton[1] "Download update / Open installer"
+            Start-Sleep -Seconds 4
+        } else {
+            Write-Log "Current activity while waiting for the update: $top"
+            Start-Sleep -Seconds 2
+        }
+        $updateCycle++
+        if (((Get-Date) - $lastStatus).TotalSeconds -ge 15) {
+            $v = Get-PackageVersion
+            $shown = if ($v) { "$($v.Name) ($($v.Code))" } else { "unknown" }
+            Write-Log "Update in progress: current activity=$top, installed version=$shown"
+            $lastStatus = Get-Date
+        }
+    }
+    if (-not $updateDone) {
+        $v = Get-PackageVersion
+        $shown = if ($v) { "$($v.Name) ($($v.Code))" } else { "unknown" }
+        Fail "The in-app update to $ExpectedVersion (versionCode $ExpectedVersionCode) was not installed within $UpdateTimeoutSeconds s (installed version: $shown)."
+    }
+
+    # Step 4: close the installer, start the app again and check that 0.4.6 runs.
+    Write-Log "Step 4: start the updated app"
+    $top = Get-TopActivity
+    if ($top -notmatch 'com\.crafthost\.android/\.MainActivity') {
+        Send-Key "4" "Back from installer"
+        Start-Sleep -Seconds 2
+    }
+    Start-CrafthostApp
+    $uiDeadline = (Get-Date).AddSeconds(45)
+    $uiReady = $false
+    $closedWhatsNew = $false
+    while ((Get-Date) -lt $uiDeadline) {
+        if (Get-AmberAt $tapWhatsNewClose[0] $tapWhatsNewClose[1]) {
+            if (-not $closedWhatsNew) {
+                Tap $tapWhatsNewClose[0] $tapWhatsNewClose[1] "Close What's new"
+                $closedWhatsNew = $true
+                Start-Sleep -Seconds 2
                 continue
             }
-            $launchText = ($launch.Output -join "`n")
-            if ($launch.ExitCode -ne 0 -or $launchText -match '(?i)Error|does not exist') {
-                Fail ("Could not start $packageName." + [Environment]::NewLine + ($launch.Output -join [Environment]::NewLine))
-            }
-            if (Wait-AppResumed $perAttempt) {
-                break
-            }
         }
+        if (Get-AmberAt $tapCreateServer[0] $tapCreateServer[1]) {
+            $uiReady = $true
+            break
+        }
+        Start-Sleep -Milliseconds 1200
     }
-    if (-not (Test-AppResumed)) {
-        Fail ("Crafthost did not come to the front screen within $LaunchTimeoutSeconds seconds after launch." +
-            [Environment]::NewLine + ($launchOutput -join [Environment]::NewLine))
+    if (-not $uiReady) {
+        Fail "The updated app did not show its main screen within 45 s after launch."
+    }
+    $newVersion = Get-PackageVersion
+    if (-not $newVersion -or $newVersion.Code -ne $ExpectedVersionCode -or $newVersion.Name -ne $ExpectedVersion) {
+        Fail "The app did not report versionName $ExpectedVersion / versionCode $ExpectedVersionCode after the update."
+    }
+    Write-Log "Crafthost started as $($newVersion.Name) (versionCode $($newVersion.Code)) and its main screen is visible."
+
+    if (-not $SkipServerTest) {
+        # Step 5: create a Paper server and check that the server page opens.
+        Write-Log "Step 5: create a Paper server in the app folder"
+        Tap $tapCreateServer[0] $tapCreateServer[1] "Create a server"
+        Start-Sleep -Seconds 3
+        Tap $tapSoftwareDropdown[0] $tapSoftwareDropdown[1] "Server software dropdown"
+        Start-Sleep -Seconds 1.5
+        Tap $tapPaperOption[0] $tapPaperOption[1] "Paper in the server software list"
+        Start-Sleep -Seconds 10
+        Tap $tapStartAutomatically[0] $tapStartAutomatically[1] "Start the server automatically (uncheck)"
+        Start-Sleep -Seconds 1
+        Tap $tapCreateConfirm[0] $tapCreateConfirm[1] "Create server button"
+        Write-Log "Waiting for server creation to finish (downloads the Paper jar)..."
+        if (-not (Wait-AmberAt $probeStartServerButton[0] $probeStartServerButton[1] $ServerTimeoutSeconds "the server page with the Start server button")) {
+            Fail "Server creation did not reach the server page within $ServerTimeoutSeconds s (likely an error dialog or a failed Paper download; see the app)."
+        }
+        Write-Log "Server created and the server page is visible. No Read-only file system error."
+    } else {
+        Write-Log "Server test skipped (-SkipServerTest)."
     }
 
-    Write-Log "App started."
-    Write-Log "Emulator $serial is ready."
-    if ($Headless) {
-        Write-Log "Running headless (-no-window)."
-    } else {
-        Write-Log "The emulator window may be behind other windows. Click it to test the app; the starter does not need focus."
-    }
+    Write-Log "TEST PASSED"
 } catch {
-    Write-Log "ERROR: $($_.Exception.Message)"
-    exit 1
+    $exitCode = 1
+    Write-Log "TEST FAILED: $($_.Exception.Message)"
+} finally {
+    if (-not $KeepEmulator.IsPresent) {
+        try {
+            if ($script:serial) {
+                Write-Log "Stopping the headless emulator."
+                $null = Invoke-Native -Exe $adb -Arguments @("-s", $script:serial, "emu", "kill") -TimeoutSeconds 20
+                Start-Sleep -Seconds 3
+            }
+        } catch { }
+        try {
+            $left = @(Get-AvdProcessIds)
+            if ($left.Count -gt 0) {
+                Stop-AvdProcesses "cleanup after the test"
+            }
+        } catch { }
+    } else {
+        Write-Log "Emulator left running (-KeepEmulator)."
+    }
 }
-exit 0
+exit $exitCode

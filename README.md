@@ -34,10 +34,11 @@ run`); on Windows they keep a console window attached for logs.
 Android emulator test
 ---------------------
 
-The Android test APK is at `dist/crafthost-latest-android.apk`. Start the test
-emulator with `scripts/android-emulator-test.ps1`; the first run installs the
-APK once, later runs only start the emulator so in-app updates can be tested.
-See [docs/android-emulator-test.md](docs/android-emulator-test.md).
+`scripts/android-emulator-test.ps1` runs the headless Android emulator test.
+It installs the old 0.4.3 APK from `dist/crafthost-0.4.3-android.apk`, checks
+the in-app update to 0.4.6 (`versionCode 406`) and creates a Paper server in
+the app folder. `dist/crafthost-latest-android.apk` is kept on the old 0.4.3
+APK for this test. See [docs/android-emulator-test.md](docs/android-emulator-test.md).
 
 Command line and SSH
 --------------------
