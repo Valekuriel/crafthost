@@ -597,14 +597,17 @@ impl PanelWeb {
             return HttpResponse::error(413, "The request body is too large.");
         }
         let external = request_is_external(request);
-        if !request_host_allowed(request, external) {
+        let path = request.path.as_str();
+        let method = request.method.as_str();
+        // Node protocol calls carry their own token or one-time pairing code
+        // and no browser cookies. A node on the emulator reaches the host
+        // through 10.0.2.2, which arrives on loopback with that Host header.
+        if !request_host_allowed(request, external || is_node_protocol_path(path)) {
             return HttpResponse::error(403, "Invalid Host header.");
         }
         if !request_origin_allowed(request, external) {
             return HttpResponse::error(403, "Cross-origin requests are not allowed.");
         }
-        let path = request.path.as_str();
-        let method = request.method.as_str();
         if path == "/access" {
             return self.access_page(request, now);
         }
@@ -681,6 +684,14 @@ impl PanelWeb {
     fn route_api(&self, request: &HttpRequest, now: i64) -> Result<HttpResponse, PanelError> {
         let method = request.method.as_str();
         match request.path.as_str() {
+            crate::node::NODE_PAIR_PATH => {
+                if method != "POST" {
+                    return Ok(method_not_allowed("POST"));
+                }
+                let body: crate::node::PairNodeRequest = parse_json_body(request)?;
+                let response = self.service.pair_node(&body, now)?;
+                return Ok(HttpResponse::json(200, &response));
+            }
             crate::node::NODE_REGISTER_PATH => {
                 if method != "POST" {
                     return Ok(method_not_allowed("POST"));
@@ -2799,6 +2810,7 @@ fn is_node_protocol_path(path: &str) -> bool {
         crate::node::NODE_REGISTER_PATH
             | crate::node::NODE_HEARTBEAT_PATH
             | crate::node::NODE_OFFLINE_PATH
+            | crate::node::NODE_PAIR_PATH
     )
 }
 
@@ -3571,46 +3583,57 @@ impl PanelServer {
         tls_config: Arc<rustls::ServerConfig>,
         web: Arc<PanelWeb>,
         addr: SocketAddr,
+        background: bool,
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let loop_stop = Arc::clone(&stop);
-        let health_web = Arc::clone(&web);
-        let health_stop = Arc::clone(&stop);
-        let health_thread = thread::Builder::new()
-            .name("crafthost-panel-health".to_string())
-            .spawn(move || {
-                while !health_stop.load(Ordering::SeqCst) {
-                    let _ = health_web.service().refresh_node_health();
-                    for _ in 0..10 {
-                        if health_stop.load(Ordering::SeqCst) {
-                            break;
+        let mut health_thread = None;
+        let mut scheduler_thread = None;
+        if background {
+            let health_web = Arc::clone(&web);
+            let health_stop = Arc::clone(&stop);
+            health_thread = Some(
+                thread::Builder::new()
+                    .name("crafthost-panel-health".to_string())
+                    .spawn(move || {
+                        while !health_stop.load(Ordering::SeqCst) {
+                            let _ = health_web.service().refresh_node_health();
+                            for _ in 0..10 {
+                                if health_stop.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(100));
+                            }
                         }
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                }
-            })
-            .map_err(|error| format!("could not start the panel health thread: {error}"))?;
-        let scheduler_web = Arc::clone(&web);
-        let scheduler_stop = Arc::clone(&stop);
-        let scheduler_thread = thread::Builder::new()
-            .name("crafthost-panel-scheduler".to_string())
-            .spawn(move || {
-                while !scheduler_stop.load(Ordering::SeqCst) {
-                    for _ in 0..50 {
-                        if scheduler_stop.load(Ordering::SeqCst) {
-                            break;
+                    })
+                    .map_err(|error| format!("could not start the panel health thread: {error}"))?,
+            );
+            let scheduler_web = Arc::clone(&web);
+            let scheduler_stop = Arc::clone(&stop);
+            scheduler_thread = Some(
+                thread::Builder::new()
+                    .name("crafthost-panel-scheduler".to_string())
+                    .spawn(move || {
+                        while !scheduler_stop.load(Ordering::SeqCst) {
+                            for _ in 0..50 {
+                                if scheduler_stop.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(100));
+                            }
+                            if scheduler_stop.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            let now = schedule::unix_now();
+                            let _ = scheduler_web.service().run_due_backups(now);
+                            let _ = scheduler_web.service().run_due_tasks(now);
                         }
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                    if scheduler_stop.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let now = schedule::unix_now();
-                    let _ = scheduler_web.service().run_due_backups(now);
-                    let _ = scheduler_web.service().run_due_tasks(now);
-                }
-            })
-            .map_err(|error| format!("could not start the panel schedule thread: {error}"))?;
+                    })
+                    .map_err(|error| {
+                        format!("could not start the panel schedule thread: {error}")
+                    })?,
+            );
+        }
         let thread = thread::Builder::new()
             .name("crafthost-panel".to_string())
             .spawn(move || accept_loop(listener, tls_config, web, loop_stop))
@@ -3619,8 +3642,8 @@ impl PanelServer {
             addr,
             stop,
             thread: Some(thread),
-            health_thread: Some(health_thread),
-            scheduler_thread: Some(scheduler_thread),
+            health_thread,
+            scheduler_thread,
         })
     }
 }
@@ -3655,7 +3678,7 @@ fn start_panel_with_port(
     port: u16,
     allow_ephemeral: bool,
 ) -> Result<PanelServer, String> {
-    start_panel_on(data_dir, port, allow_ephemeral, None)
+    start_panel_on(data_dir, port, allow_ephemeral, None, false, true)
 }
 
 fn start_panel_on(
@@ -3663,6 +3686,8 @@ fn start_panel_on(
     port: u16,
     allow_ephemeral: bool,
     bind: Option<IpAddr>,
+    pairing_gateway: bool,
+    background: bool,
 ) -> Result<PanelServer, String> {
     if !allow_ephemeral {
         validate_port(port)?;
@@ -3686,7 +3711,7 @@ fn start_panel_on(
             .access_tokens
             .iter()
             .any(|token| token.expires_at.is_none_or(|expiry| expiry > now));
-        if !has_token {
+        if !has_token && !pairing_gateway {
             return Err(
                 "Remote access needs an access token. Start the panel on 127.0.0.1, create a token under Your account, then start again with --bind."
                     .to_string(),
@@ -3721,13 +3746,28 @@ fn start_panel_on(
     if bound.ip().is_loopback() {
         ensure_loopback(bound.ip())?;
     }
-    PanelServer::start_on(listener, tls_config, web, bound)
+    PanelServer::start_on(listener, tls_config, web, bound, background)
 }
 
 /// Starts the HTTPS web panel on `127.0.0.1:<port>`. The separate
 /// `crafthost-panel` binary calls this after an explicit owner start.
 pub fn start_panel(data_dir: PathBuf, port: u16) -> Result<PanelServer, String> {
     start_panel_with_port(data_dir, port, false)
+}
+
+/// Starts one listener of the node pairing gateway on a specific address.
+/// Only the token/code-gated node protocol routes are reachable without a
+/// panel access token; every browser route still requires one. The gateway
+/// runs without health or scheduler threads so a second listener never
+/// starts duplicate scheduled work.
+pub fn start_pairing_gateway(
+    data_dir: PathBuf,
+    bind: IpAddr,
+    port: u16,
+) -> Result<PanelServer, String> {
+    // Port 0 is only used by loopback tests; production uses the fixed pairing
+    // port through `PairingGateway::start`.
+    start_panel_on(data_dir, port, port == 0, Some(bind), true, false)
 }
 
 /// Starts the HTTPS web panel on a specific bind address. A non-loopback
@@ -3738,7 +3778,7 @@ pub fn start_panel_with_bind(
     port: u16,
     bind: Option<IpAddr>,
 ) -> Result<PanelServer, String> {
-    start_panel_on(data_dir, port, false, bind)
+    start_panel_on(data_dir, port, false, bind, false, true)
 }
 
 /// Starts the HTTPS web panel on a free loopback port chosen by the OS. The

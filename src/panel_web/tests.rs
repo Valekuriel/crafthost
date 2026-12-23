@@ -5244,7 +5244,7 @@ fn real_https_panel_round_trip_covers_start_stop_console_players_and_backups() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = super::PanelServer::start_on(listener, tls_config, web, addr).unwrap();
+    let server = super::PanelServer::start_on(listener, tls_config, web, addr, true).unwrap();
     server
         .wait_ready(std::time::Duration::from_secs(3))
         .unwrap();
@@ -6577,7 +6577,7 @@ fn live_real_server_round_trip_through_the_web_panel() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = super::PanelServer::start_on(listener, tls_config, web, addr).unwrap();
+    let server = super::PanelServer::start_on(listener, tls_config, web, addr, true).unwrap();
     server
         .wait_ready(std::time::Duration::from_secs(3))
         .unwrap();

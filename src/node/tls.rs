@@ -7,7 +7,7 @@
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::net::{IpAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -422,11 +422,24 @@ pub fn request_http(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> Result<HttpResponse, String> {
+    request_http_with_timeout(endpoint, method, path, headers, body, TLS_IO_TIMEOUT)
+}
+
+/// Like [`request_http`], but with a caller-chosen connect and read timeout.
+/// Pairing tries a few candidate addresses and must not wait 15 seconds on a
+/// route that does not exist.
+pub fn request_http_with_timeout(
+    endpoint: &Endpoint,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    timeout: Duration,
+) -> Result<HttpResponse, String> {
     let raw = encode_http_request_with_host(method, &endpoint.authority(), path, headers, body);
-    let stream = TcpStream::connect(endpoint.authority())
-        .map_err(|error| format!("could not connect to {}: {error}", endpoint.address()))?;
-    let _ = stream.set_read_timeout(Some(TLS_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(TLS_IO_TIMEOUT));
+    let stream = connect_endpoint(endpoint, timeout)?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
     let raw_response = if endpoint.scheme == "https" {
         let config = client_config(&endpoint.fingerprint)?;
         let server_name = ServerName::try_from(endpoint.host.clone())
@@ -442,6 +455,25 @@ pub fn request_http(
         return Err("plain HTTP is refused for a remote node address".to_string());
     };
     parse_http_response(&raw_response)
+}
+
+fn connect_endpoint(endpoint: &Endpoint, timeout: Duration) -> Result<TcpStream, String> {
+    let mut last_error = format!("no address for {}", endpoint.authority());
+    let addrs: Vec<SocketAddr> = endpoint
+        .authority()
+        .to_socket_addrs()
+        .map_err(|error| format!("could not resolve {}: {error}", endpoint.authority()))?
+        .collect();
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = error.to_string(),
+        }
+    }
+    Err(format!(
+        "could not connect to {}: {last_error}",
+        endpoint.address()
+    ))
 }
 
 impl Endpoint {

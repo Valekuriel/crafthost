@@ -25,6 +25,13 @@ use crate::node::token::{hash_matches, hash_token, NodeToken};
 use crate::node::wire::PROTOCOL_VERSION;
 
 pub const PAIRING_FILE: &str = "node_pairing.json";
+/// Panel-side codes created by the main computer. Only the newest 64 hashes
+/// are kept; raw codes are never written to disk.
+pub const PANEL_PAIRING_FILE: &str = "panel_pairing.json";
+/// One HTTPS listener on the main computer serves the node endpoints and the
+/// pairing exchange. Nodes only connect outbound to it and open no port.
+pub const PAIR_GATEWAY_PORT: u16 = 38413;
+pub const NODE_PAIR_PATH: &str = "/api/nodes/pair";
 pub const PAIRING_CODE_LEN: usize = 8;
 pub const PAIRING_TTL_SECS: i64 = 10 * 60;
 pub const PAIRING_MAX_FAILURES: u32 = 5;
@@ -37,6 +44,8 @@ const PAIRING_LINK_PREFIX: &str = "crafthost-pair:";
 const PAIRING_LINK_VERSION: u8 = 1;
 const INVALID_CODE: &str = "That pairing code is not valid or has expired.";
 const USED_CODE: &str = "This pairing code was already used. Create a new code on the node.";
+const PANEL_USED_CODE: &str =
+    "This pairing code was already used. Create a new code on the main computer.";
 const LOCKED: &str = "Too many pairing attempts. Wait 5 minutes and try again.";
 
 /// Formats and normalizes a pairing code. Input is case-insensitive and may
@@ -432,6 +441,230 @@ impl PairingOffers {
             }
         }
     }
+}
+
+/// One pairing code created by the main computer (panel). Only the SHA-256
+/// hash of the short code is persisted. `used_at` marks a redeemed code so a
+/// second device cannot reuse it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelPairingCode {
+    pub code_hash: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub used_at: Option<i64>,
+}
+
+impl PanelPairingCode {
+    pub fn is_used(&self) -> bool {
+        self.used_at.is_some()
+    }
+
+    pub fn is_expired(&self, now: i64) -> bool {
+        now >= self.expires_at
+    }
+
+    pub fn remaining_secs(&self, now: i64) -> i64 {
+        self.expires_at.saturating_sub(now).max(0)
+    }
+}
+
+/// A fresh panel pairing code and its expiry. The raw code is returned once
+/// and never stored.
+#[derive(Clone, PartialEq, Eq)]
+pub struct IssuedPanelPairing {
+    pub code: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+impl fmt::Debug for IssuedPanelPairing {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("IssuedPanelPairing")
+            .field("code", &"<redacted>")
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl IssuedPanelPairing {
+    pub fn display_code(&self) -> String {
+        format_pairing_code(&self.code)
+    }
+
+    pub fn remaining_secs(&self, now: i64) -> i64 {
+        self.expires_at.saturating_sub(now).max(0)
+    }
+
+    pub fn is_expired(&self, now: i64) -> bool {
+        now >= self.expires_at
+    }
+}
+
+/// Status of a panel pairing code as shown on the main computer. `Active`
+/// carries the remaining seconds. `Missing` means the code was replaced by a
+/// newer one or is unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelPairingStatus {
+    Active { remaining_secs: i64 },
+    Used,
+    Expired,
+    Missing,
+}
+
+/// Panel-side list of short pairing codes, persisted in `panel_pairing.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelPairingCodes {
+    pub codes: Vec<PanelPairingCode>,
+}
+
+impl PanelPairingCodes {
+    pub fn load(dir: &Path) -> Result<Self, String> {
+        let path = dir.join(PANEL_PAIRING_FILE);
+        match fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|error| format!("could not read {}: {error}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(format!("could not read {}: {error}", path.display())),
+        }
+    }
+
+    pub fn save(&self, dir: &Path) -> Result<(), String> {
+        crate::node::nodes::write_json(&dir.join(PANEL_PAIRING_FILE), self)
+    }
+
+    /// Creates a new code. Unused older codes stop working at once, so
+    /// `New code` really replaces the previous code. The raw code is returned
+    /// once; storage keeps only hashes.
+    pub fn issue(&mut self, now: i64, ttl_secs: i64) -> Result<IssuedPanelPairing, String> {
+        if ttl_secs <= 0 || ttl_secs > PAIRING_TTL_SECS {
+            return Err(format!(
+                "the pairing code lifetime must be between 1 and {PAIRING_TTL_SECS} seconds"
+            ));
+        }
+        for code in &mut self.codes {
+            if code.used_at.is_none() && code.expires_at > now {
+                code.expires_at = now;
+            }
+        }
+        let code = generate_pairing_code();
+        let entry = PanelPairingCode {
+            code_hash: pairing_code_hash(&code)?,
+            created_at: now,
+            expires_at: now.saturating_add(ttl_secs),
+            used_at: None,
+        };
+        self.codes.push(entry);
+        if self.codes.len() > 64 {
+            let excess = self.codes.len() - 64;
+            self.codes.drain(0..excess);
+        }
+        Ok(IssuedPanelPairing {
+            code,
+            created_at: now,
+            expires_at: now.saturating_add(ttl_secs),
+        })
+    }
+
+    fn matching_index(&self, code: &str) -> Option<usize> {
+        let normalized = normalize_pairing_code(code)?;
+        self.codes
+            .iter()
+            .position(|entry| hash_matches(&entry.code_hash, &normalized))
+    }
+
+    /// Reports the code state without consuming it.
+    pub fn status(&self, code: &str, now: i64) -> PanelPairingStatus {
+        let Some(index) = self.matching_index(code) else {
+            return PanelPairingStatus::Missing;
+        };
+        let entry = &self.codes[index];
+        if entry.is_used() {
+            return PanelPairingStatus::Used;
+        }
+        if entry.is_expired(now) {
+            return PanelPairingStatus::Expired;
+        }
+        PanelPairingStatus::Active {
+            remaining_secs: entry.remaining_secs(now),
+        }
+    }
+
+    /// Ends one unused code early, for example when the owner closes the
+    /// pairing dialog. Used codes keep their used timestamp.
+    pub fn expire(&mut self, code: &str, now: i64) {
+        if let Some(index) = self.matching_index(code) {
+            let entry = &mut self.codes[index];
+            if entry.used_at.is_none() && entry.expires_at > now {
+                entry.expires_at = now;
+            }
+        }
+    }
+
+    /// Checks a code without consuming it. Returns the clear message for a
+    /// wrong, expired or already used code.
+    pub fn check(&self, code: &str, now: i64) -> Result<PanelPairingCode, String> {
+        let index = self
+            .matching_index(code)
+            .ok_or_else(|| INVALID_CODE.to_string())?;
+        let entry = &self.codes[index];
+        if entry.is_used() {
+            return Err(PANEL_USED_CODE.to_string());
+        }
+        if entry.is_expired(now) {
+            return Err(INVALID_CODE.to_string());
+        }
+        Ok(entry.clone())
+    }
+
+    /// Consumes a code once. The caller saves the list only after the node
+    /// record was stored, so a failed pairing does not burn the code.
+    pub fn redeem(&mut self, code: &str, now: i64) -> Result<PanelPairingCode, String> {
+        let index = self
+            .matching_index(code)
+            .ok_or_else(|| INVALID_CODE.to_string())?;
+        let entry = &self.codes[index];
+        if entry.is_used() {
+            return Err(PANEL_USED_CODE.to_string());
+        }
+        if entry.is_expired(now) {
+            return Err(INVALID_CODE.to_string());
+        }
+        self.codes[index].used_at = Some(now);
+        Ok(self.codes[index].clone())
+    }
+}
+
+/// Request sent by a node that enters a pairing code from the main computer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairNodeRequest {
+    pub code: String,
+    /// Stable node identity reported by the node for diagnostics and audit.
+    #[serde(default)]
+    pub node_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub agent_version: String,
+    /// Panel URL the node reached; kept as the label on the node record.
+    #[serde(default)]
+    pub panel_url: String,
+}
+
+/// Successful pairing answer. The long-lived node token is returned once and
+/// stored only as a SHA-256 hash on the panel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairNodeResponse {
+    pub ok: bool,
+    pub node_id: String,
+    pub name: String,
+    pub token: String,
+    pub heartbeat_seconds: u32,
+    pub timeout_seconds: i64,
 }
 
 /// Small in-memory brute-force guard for the pairing field. After five wrong
@@ -1186,5 +1419,67 @@ mod tests {
         let text = fs::read_to_string(dir.join(PAIRING_FILE)).unwrap();
         assert!(!text.contains(&issued.code));
         let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod panel_pairing_tests {
+    use super::*;
+
+    #[test]
+    fn panel_code_is_created_readable_short_lived_and_single_use() {
+        let now = 1_700_000_000;
+        let mut codes = PanelPairingCodes::default();
+        let issued = codes.issue(now, PAIRING_TTL_SECS).unwrap();
+        assert_eq!(issued.display_code().len(), 9, "ABCD-EFGH");
+        assert!(issued.display_code().contains('-'));
+        assert_eq!(issued.remaining_secs(now), PAIRING_TTL_SECS);
+        assert_eq!(
+            codes.status(&issued.code, now),
+            PanelPairingStatus::Active {
+                remaining_secs: PAIRING_TTL_SECS
+            }
+        );
+        assert!(codes.check(&issued.code, now).is_ok());
+        let redeemed = codes.redeem(&issued.code, now).unwrap();
+        assert!(redeemed.is_used());
+        assert_eq!(codes.status(&issued.code, now), PanelPairingStatus::Used);
+        assert_eq!(
+            codes.redeem(&issued.code, now).unwrap_err(),
+            PANEL_USED_CODE
+        );
+        assert_eq!(codes.check(&issued.code, now).unwrap_err(), PANEL_USED_CODE);
+        assert_eq!(codes.check("AAAA-BBBB", now).unwrap_err(), INVALID_CODE);
+    }
+
+    #[test]
+    fn panel_code_expires_and_a_new_code_replaces_old_unused_codes() {
+        let now = 1_700_000_000;
+        let mut codes = PanelPairingCodes::default();
+        let first = codes.issue(now, 60).unwrap();
+        assert_eq!(
+            codes.status(&first.code, now + 30),
+            PanelPairingStatus::Active { remaining_secs: 30 }
+        );
+        assert_eq!(
+            codes.status(&first.code, now + 60),
+            PanelPairingStatus::Expired
+        );
+        assert!(codes.redeem(&first.code, now + 60).is_err());
+        let second = codes.issue(now, PAIRING_TTL_SECS).unwrap();
+        let third = codes.issue(now, PAIRING_TTL_SECS).unwrap();
+        assert_ne!(second.code, third.code);
+        assert!(
+            codes.check(&second.code, now).is_err(),
+            "new code invalidates older unused codes"
+        );
+        assert!(codes.check(&third.code, now).is_ok());
+        codes.expire(&third.code, now + 1);
+        assert_eq!(
+            codes.status(&third.code, now + 1),
+            PanelPairingStatus::Expired
+        );
+        assert!(codes.issue(now, 0).is_err());
+        assert!(codes.issue(now, PAIRING_TTL_SECS + 1).is_err());
     }
 }

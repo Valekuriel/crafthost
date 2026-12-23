@@ -26,8 +26,31 @@ connects out to the panel over HTTPS and sends a heartbeat every 30 seconds.
 
 ## 1. Create the node in the panel
 
+### Pairing code (recommended)
+
+1. Open Crafthost on the main computer and sign in as an owner or admin.
+2. Open **Settings > Nodes > Open Nodes > Pair a node** and click
+   **Create pairing code**. A short code such as `ABCD-EFGH` appears with a
+   10-minute countdown and a progress bar. **New code** replaces it at once.
+3. On the device that becomes the node, open **Connect as node**: in the
+   Android app or the desktop app under **Settings > Node** (or the Hub entry
+   **Connect as node**). Enter the code and a device name, then click
+   **Connect**.
+
+The node finds the main computer on the local network (UDP discovery on port
+38413, plus the emulator host alias `10.0.2.2`), redeems the code over pinned
+TLS on the pairing gateway and saves `node_agent.json` plus the node token.
+The desktop app starts the outbound agent right away; the node appears in the
+node list with name, platform and load. The code works once, expires after 10
+minutes, and a wrong, used or expired code shows a clear message. While a code
+is active the main computer listens on HTTPS port 38413 on `127.0.0.1` and its
+LAN address; the node still opens **no** port and only connects outbound. The
+gateway stops when Crafthost closes.
+
+### Manual token setup (Advanced)
+
 1. Open Crafthost on the panel computer and sign in as an owner or admin.
-2. Open **Settings > Nodes > Open Nodes**.
+2. Open **Settings > Nodes > Open Nodes** and expand **Advanced**.
 3. In **Add node by token**, enter a name such as `Android phone` and the
    node's address with port, for example `192.168.1.20:38412`. This is only a
    label; no port is opened.
@@ -196,13 +219,14 @@ sudo systemctl enable --now crafthost-node.service
 journalctl -u crafthost-node.service -f
 ```
 
-## Pairing code without an open port
+## Pairing code without an open port (CLI)
 
 `crafthost node pair` creates a one-time 8-character code (or pairing link)
-that adds this node under **Nodes > Pairing code** in the desktop app. The
-derived node token is stored in `node_token` in the data folder; no port is
-opened and no listener has to run on the node. After entering the code, start
-the outbound agent on the node:
+from the command line. Enter it on the main computer under **Nodes > Advanced >
+Add remote node > Pairing code**; the older direction also works with **Pair a
+node** in the desktop app when the code is shown on the panel. The code is
+valid for 10 minutes and works once; no port is opened on the node. Start the
+outbound agent on the node afterwards:
 
 ```sh
 crafthost node pair

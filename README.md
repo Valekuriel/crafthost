@@ -94,11 +94,13 @@ panel URL with `--panel` (default `https://127.0.0.1:8443`) and the token with
 `--token`, `CRAFTHOST_NODE_TOKEN` or a token file. See
 [docs/node-agent.md](docs/node-agent.md). `node serve` is the legacy HTTPS
 listener on `127.0.0.1:38412`; `node pair` prints a short-lived pairing code,
-stores the derived node token in `node_token` and opens no socket. Enter the
-code under **Nodes > Pairing code**, then run `crafthost node --panel <panel
-URL>` on the node so it connects outbound; on the same computer use the panel
-URL shown by the app or `https://127.0.0.1:8443`. On a shared machine, sign out
-with `crafthost logout`.
+stores the derived node token in `node_token` and opens no socket. In the app,
+**Settings > Nodes > Open Nodes > Pair a node** creates a 10-minute single-use
+code that the Android app or a second computer enters under **Connect as node**
+(**Settings > Node** or the Hub). The desktop gateway listens on HTTPS port
+38413 on loopback and the LAN address while a code is active; the node opens no
+port and connects outbound. The older manual forms are under **Advanced**.
+On a shared machine, sign out with `crafthost logout`.
 
 `crafthost tui` opens the arrow-key menu with the server list, start/stop, live
 logs, backups and the entry `Open desktop`. The desktop title bar has the

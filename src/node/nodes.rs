@@ -60,6 +60,10 @@ pub struct NodeRecord {
     pub max_servers: u32,
     pub certificate_fingerprint: String,
     pub agent_version: String,
+    /// Platform label reported at pairing or registration, for example
+    /// `Windows`, `Linux` or `Android`. Empty for older records.
+    #[serde(default)]
+    pub platform: String,
     pub protocol_version: u32,
     pub last_seen: i64,
     pub status: NodeStatus,

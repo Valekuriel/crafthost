@@ -1601,6 +1601,12 @@ pub struct App {
     pub nodes: node::NodeRegistry,
     pub join_tokens: node::JoinTokens,
     pub nodes_ui: crate::ui::nodes::NodesUi,
+    /// Pairing gateway while this main computer shows a node pairing code.
+    /// Dropping it stops the HTTPS listeners and the discovery responder.
+    pub node_gateway: Option<node::PairingGateway>,
+    /// In-process outbound agent after this device paired as a node.
+    pub node_agent: Option<node::RunningPairingAgent>,
+    pub node_connect: crate::ui::node_connect::NodeConnectUi,
     pub node_transport: Arc<dyn node::NodeTransport>,
     /// Last contact health for remote nodes, shared with every remote client.
     pub node_health: Arc<node::NodeHealth>,
@@ -2021,6 +2027,7 @@ impl App {
         };
         let mut app = Self::with_node(ctx, AppConfig::load(), node, identity, node_server);
         app.load_identity();
+        app.resume_node_agent();
         let updated = update::updated_notice();
         // Read the stored version before the running one replaces it, so the
         // first start after an update can show the new release notes.
@@ -2166,6 +2173,9 @@ impl App {
             nodes,
             join_tokens,
             nodes_ui: crate::ui::nodes::NodesUi::default(),
+            node_gateway: None,
+            node_agent: None,
+            node_connect: crate::ui::node_connect::NodeConnectUi::default(),
             node_transport: Arc::new(node::TlsNodeTransport),
             node_health: Arc::new(node::NodeHealth::default()),
             node_health_job: Async::new(),
@@ -13396,6 +13406,7 @@ impl App {
         self.poll_join_versions();
         self.poll_installed_clients();
         self.poll_nodes_dialog();
+        self.poll_node_connect();
         self.poll_settings_cache();
         if self.join.installed_scan.running() {
             // A background scan has no event handle. Keep frames coming until

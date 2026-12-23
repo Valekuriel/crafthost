@@ -195,6 +195,11 @@ impl App {
                     vec![
                         ("desktop", "Servers", "Open your Minecraft server list."),
                         (
+                            "node",
+                            "Connect as node",
+                            "Use this device as a node for your main Crafthost computer.",
+                        ),
+                        (
                             "settings",
                             "Settings",
                             "Appearance, updates, accounts and feedback.",
@@ -221,6 +226,11 @@ impl App {
                             "cli",
                             "CLI",
                             "Open a terminal with the Crafthost console interface.",
+                        ),
+                        (
+                            "node",
+                            "Connect as node",
+                            "Use this computer as a node for your main Crafthost computer.",
                         ),
                         (
                             "settings",
@@ -344,6 +354,9 @@ impl App {
                     self.cfg.start_mode = "cli".to_string();
                     self.cfg.save();
                     self.open_cli_terminal();
+                }
+                "node" => {
+                    self.open_node_connect();
                 }
                 "settings" => {
                     self.update.settings_open = true;

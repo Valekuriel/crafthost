@@ -23,6 +23,10 @@ pub struct NodeRegisterRequest {
     pub name: String,
     #[serde(default)]
     pub agent_version: String,
+    /// Human platform label such as `Windows`, `Linux` or `Android`. Older
+    /// nodes leave it empty.
+    #[serde(default)]
+    pub platform: String,
 }
 
 impl NodeRegisterRequest {
@@ -31,7 +35,13 @@ impl NodeRegisterRequest {
             token: token.to_string(),
             name: name.to_string(),
             agent_version: agent_version.to_string(),
+            platform: crate::node::platform_label().to_string(),
         }
+    }
+
+    pub fn with_platform(mut self, platform: &str) -> Self {
+        self.platform = platform.trim().chars().take(32).collect();
+        self
     }
 }
 

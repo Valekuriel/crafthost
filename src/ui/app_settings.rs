@@ -105,6 +105,9 @@ impl App {
                         gap(ui);
                         section_title(ui, "Devices & downloads");
                         self.downloads_card(ui);
+                        gap(ui);
+                        section_title(ui, "Node");
+                        self.node_connect_card(ui);
                         if !android {
                             gap(ui);
                             section_title(ui, "Network & nodes");

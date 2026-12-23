@@ -24878,19 +24878,25 @@ fn nodes_screen_shows_local_node_and_remote_actions() {
     assert!(harness.query_by_label("Test").is_some());
     assert!(harness.query_by_label("Disable").is_some());
     assert!(harness.query_by_label("Remove").is_some());
-    // The simple pairing path is visible; the manual fields start collapsed.
+    // The simple pairing path is visible; the manual fields start collapsed
+    // under Advanced.
     assert!(harness
         .query_by_label("A node is another machine that hosts Crafthost servers and that this app manages with it.")
         .is_some());
-    assert!(harness.query_by_label("Pairing code").is_some());
-    assert!(harness.query_by_label("Add node").is_some());
-    assert!(harness.query_by_label("Add remote node").is_some());
+    assert!(harness.query_by_label("Pair a node").is_some());
+    assert!(harness.query_by_label("Create pairing code").is_some());
     assert!(harness.query_by_label("Advanced").is_some());
+    assert!(harness.query_by_label("Pairing code").is_none());
+    assert!(harness.query_by_label("Add node").is_none());
+    assert!(harness.query_by_label("Add remote node").is_none());
     assert!(harness.query_by_label("Create join token").is_none());
     assert!(harness.query_by_label("Certificate fingerprint").is_none());
     harness.get_by_label("Advanced").click();
     harness.run_steps(2);
     assert!(harness.query_by_label("Manual setup").is_some());
+    assert!(harness.query_by_label("Add remote node").is_some());
+    assert!(harness.query_by_label("Pairing code").is_some());
+    assert!(harness.query_by_label("Add manual node").is_some());
     assert!(harness.query_by_label("Create join token").is_some());
     assert!(harness.query_by_label("Node name").is_some());
     assert!(harness.query_by_label("HTTPS address").is_some());
@@ -26757,4 +26763,79 @@ fn enter_accepts_terms_and_nested_notes_return_focus_to_settings() {
         Some(chip),
         "closing the notes returns focus to the settings chip"
     );
+}
+
+#[test]
+fn main_computer_shows_pairing_code_countdown_copy_and_new_code() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![]);
+    app.identity_persisted = false;
+    app.open_nodes();
+    assert!(app.create_node_pairing_code().is_ok());
+    let offer = app.nodes_ui.pairing_offer.clone().expect("offer stored");
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Pair a node").is_some());
+    assert!(harness.query_by_label(&offer.display_code()).is_some());
+
+    let countdown = ["Expires in 10:00", "Expires in 9:59"]
+        .iter()
+        .any(|label| harness.query_by_label(label).is_some());
+    assert!(countdown, "countdown is shown");
+    assert!(harness
+        .query_by_label("Active. Enter this code on the node device now.")
+        .is_some());
+    harness.get_by_label("Copy code").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Pairing code copied.").is_some());
+    harness.get_by_label("New code").click();
+    harness.run_steps(2);
+    let newest = harness
+        .state()
+        .nodes_ui
+        .pairing_offer
+        .clone()
+        .expect("new code");
+    assert_ne!(newest.code, offer.code);
+    assert!(harness.query_by_label(&newest.display_code()).is_some());
+}
+
+#[test]
+fn connect_as_node_screen_has_code_field_and_clear_wrong_code_message() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![]);
+    app.identity_persisted = false;
+    app.open_node_connect();
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Connect as node").is_some());
+    assert!(harness.query_by_label("Pairing code").is_some());
+    assert!(harness.query_by_label("Device name").is_some());
+    assert!(harness.query_by_label("Connect").is_some());
+    harness.state_mut().node_connect.code = "nope".to_string();
+    harness.run_steps(2);
+    harness.get_by_label("Connect").click();
+    harness.run_steps(2);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        harness.state_mut().poll_node_connect();
+        if harness.state().node_connect.error.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let error = harness
+        .state()
+        .node_connect
+        .error
+        .clone()
+        .expect("wrong code message");
+    assert!(error.contains("8 characters"), "{error}");
+    harness.run_steps(2);
+    assert!(harness.state().node_connect.open);
+    assert!(harness.state().node_agent.is_none());
 }

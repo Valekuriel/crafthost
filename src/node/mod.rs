@@ -9,12 +9,15 @@ pub mod agent;
 pub mod agent_loop;
 pub mod cleanup;
 pub mod client;
+pub mod connect;
 pub mod content;
+pub mod discovery;
 pub mod enroll;
 pub mod heartbeat;
 pub mod identity;
 pub mod local;
 pub mod nodes;
+pub mod pair_gateway;
 pub mod pairing;
 pub mod protocol;
 pub mod provision;
@@ -35,6 +38,11 @@ pub use agent_loop::{
     ENV_NODE_TOKEN,
 };
 pub use client::LoopbackClient;
+pub use connect::{
+    default_device_name, pair_with_code, pair_with_offers, save_pairing_result,
+    start_pairing_agent, NodeAgentSettings, NodePairingResult, RunningPairingAgent,
+};
+pub use discovery::{discover_panels, ordered_urls, DiscoveryReply, DiscoveryResponder};
 pub use enroll::{
     accept_node_offer, accept_panel_enrollment, classify_probe_error, enroll_node_to_panel,
     enroll_panel_to_node, finish_node_outbound_enrollment, health_request,
@@ -54,11 +62,14 @@ pub use nodes::{
     address_has_port, endpoint_for, NodeRecord, NodeRegistry, NodeStatus, LOCAL_NODE_ID,
     NODES_FILE, NODE_HEARTBEAT_SECONDS, NODE_HEARTBEAT_TIMEOUT_SECONDS,
 };
+pub use pair_gateway::PairingGateway;
 pub use pairing::{
     accept_panel_pairing, enroll_panel_with_pairing, format_pairing_code, generate_pairing_code,
     normalize_pairing_code, pairing_join_token, register_pairing_token_node, IssuedPairing,
-    PairingInput, PairingLimiter, PairingOffer, PairingOffers, PAIRING_FILE, PAIRING_LOCK_SECS,
-    PAIRING_MAX_FAILURES, PAIRING_TTL_SECS,
+    IssuedPanelPairing, PairNodeRequest, PairNodeResponse, PairingInput, PairingLimiter,
+    PairingOffer, PairingOffers, PanelPairingCode, PanelPairingCodes, PanelPairingStatus,
+    NODE_PAIR_PATH, PAIRING_FILE, PAIRING_LOCK_SECS, PAIRING_MAX_FAILURES, PAIRING_TTL_SECS,
+    PAIR_GATEWAY_PORT, PANEL_PAIRING_FILE,
 };
 pub use protocol::{
     BackupCreateRequest, BackupPruneRequest, BackupRestoreRequest, CleanupJavaRequest, ConsoleLine,
@@ -92,6 +103,21 @@ use crate::minecraft::JavaInstall;
 use crate::model::ServerConfig;
 use crate::runtime::{Runtime, Status, StopOutcome};
 use crate::schedule::{RestartResult, RunOutcome, ScheduleAction, Scheduler, ServerSchedules};
+
+/// Human-readable platform label for node lists and pairing requests.
+pub fn platform_label() -> &'static str {
+    if cfg!(target_os = "android") {
+        "Android"
+    } else if cfg!(windows) {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(target_os = "linux") {
+        "Linux"
+    } else {
+        "Unknown"
+    }
+}
 
 /// The single control interface used by every server-running code path.
 ///

@@ -592,6 +592,9 @@ pub struct NodeView {
     /// Last successful health answer (unix seconds).
     pub last_seen: i64,
     pub agent_version: String,
+    /// Platform label such as `Windows`, `Linux` or `Android`.
+    #[serde(default)]
+    pub platform: String,
     pub stats: NodeStatsView,
     /// Number of servers reported by the node heartbeat.
     pub server_count: u32,
@@ -1139,6 +1142,8 @@ pub struct PanelService {
     data_dir: Option<PathBuf>,
     /// One in-flight server action per server id, shared by request threads.
     busy_servers: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Serializes pairing-code redemption so one code cannot be used twice.
+    pairing_lock: Arc<Mutex<()>>,
     /// Content warnings collected at the last server start, keyed by server id.
     content_warnings: Arc<Mutex<std::collections::HashMap<String, ContentWarningsView>>>,
 }
@@ -1168,6 +1173,7 @@ impl PanelService {
             switch_versions: None,
             data_dir: None,
             busy_servers: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            pairing_lock: Arc::new(Mutex::new(())),
             content_warnings: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
     }
@@ -4899,6 +4905,9 @@ impl PanelService {
                         if !agent_version.is_empty() {
                             record.agent_version = agent_version.clone();
                         }
+                        if !request.platform.trim().is_empty() {
+                            record.platform = request.platform.trim().chars().take(32).collect();
+                        }
                         if record.name.trim().is_empty() && !requested_name.is_empty() {
                             record.name = requested_name.clone();
                         }
@@ -4988,6 +4997,109 @@ impl PanelService {
             })
             .map_err(PanelError::Internal)?;
         Ok(NodeOfflineResponse { ok: true, node_id })
+    }
+
+    /// Pairs a node that entered a short code from the main computer. The code
+    /// is single use and short lived; success creates a token-only node record
+    /// (name, platform, token hash) and returns the raw token once. No
+    /// connection to the node is made, so the node opens no port and connects
+    /// outbound with its heartbeat afterwards.
+    pub fn pair_node(
+        &self,
+        request: &crate::node::PairNodeRequest,
+        now: i64,
+    ) -> Result<crate::node::PairNodeResponse, PanelError> {
+        let _guard = self
+            .pairing_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let dir = self
+            .data_dir
+            .as_ref()
+            .ok_or_else(|| PanelError::Internal("Pairing storage is unavailable.".to_string()))?;
+        let mut codes = crate::node::PanelPairingCodes::load(dir).map_err(PanelError::Internal)?;
+        codes
+            .redeem(&request.code, now)
+            .map_err(PanelError::BadRequest)?;
+        let platform: String = {
+            let trimmed = request.platform.trim();
+            if trimmed.is_empty() {
+                "Unknown".to_string()
+            } else {
+                trimmed.chars().take(32).collect()
+            }
+        };
+        let name: String = {
+            let trimmed = request.name.trim();
+            if trimmed.is_empty() {
+                format!("{platform} node")
+            } else if trimmed.chars().count() > 64 {
+                return Err(PanelError::BadRequest(
+                    "The node name must be 64 characters or less.".to_string(),
+                ));
+            } else {
+                trimmed.chars().collect()
+            }
+        };
+        if name.chars().any(char::is_control) {
+            return Err(PanelError::BadRequest(
+                "The node name contains invalid characters.".to_string(),
+            ));
+        }
+        let agent_version: String = request
+            .agent_version
+            .trim()
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(64)
+            .collect();
+        let address: String = {
+            let trimmed = request.panel_url.trim();
+            if trimmed.is_empty() {
+                "Outbound HTTPS".to_string()
+            } else {
+                trimmed.chars().take(255).collect()
+            }
+        };
+        let mut token = String::new();
+        let mut node_id = String::new();
+        self.store
+            .update(&mut |data| {
+                node_id = loop {
+                    let candidate = format!("node-{}", &crate::node::token::generate()[..12]);
+                    if data.nodes.iter().all(|record| record.id != candidate)
+                        && candidate != crate::node::LOCAL_NODE_ID
+                    {
+                        break candidate;
+                    }
+                };
+                token = crate::node::token::generate();
+                let record = crate::node::nodes::NodeRecord {
+                    id: node_id.clone(),
+                    name: name.clone(),
+                    address: address.clone(),
+                    certificate_fingerprint: String::new(),
+                    agent_version: agent_version.clone(),
+                    platform: platform.clone(),
+                    protocol_version: crate::node::PROTOCOL_VERSION,
+                    last_seen: 0,
+                    status: NodeStatus::Unknown,
+                    token_hash: crate::node::token::hash_token(&token),
+                    ..Default::default()
+                };
+                data.nodes.push(record);
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        codes.save(dir).map_err(PanelError::Internal)?;
+        Ok(crate::node::PairNodeResponse {
+            ok: true,
+            node_id,
+            name,
+            token,
+            heartbeat_seconds: NODE_HEARTBEAT_SECONDS,
+            timeout_seconds: NODE_HEARTBEAT_TIMEOUT_SECONDS,
+        })
     }
 
     /// Rotates one node token. The old token stops working at once; the node
@@ -5457,6 +5569,7 @@ impl PanelService {
             } else {
                 local_agent
             },
+            platform: crate::node::platform_label().to_string(),
             stats: local_stats.into(),
             server_count: local_servers.len() as u32,
             servers: local_servers,
@@ -5552,6 +5665,11 @@ impl PanelService {
                 address: record.address.clone(),
                 last_seen: record.last_seen,
                 agent_version: record.agent_version.clone(),
+                platform: if record.platform.trim().is_empty() {
+                    "Unknown".to_string()
+                } else {
+                    record.platform.clone()
+                },
                 stats: stats.into(),
                 server_count,
                 servers,

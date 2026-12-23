@@ -45,6 +45,11 @@ pub struct NodesUi {
     /// Last capacity sample per node id. The local node uses `LOCAL_NODE_ID`.
     pub stats: HashMap<String, NodeStats>,
     pub stats_at: Option<Instant>,
+    /// Pairing code shown to the owner on this main computer. The raw code
+    /// lives only in memory and in the storage file as a hash.
+    pub pairing_offer: Option<node::IssuedPanelPairing>,
+    pub pairing_status: Option<node::PanelPairingStatus>,
+    pub pairing_poll_at: Option<Instant>,
 }
 
 /// Raw token shown once after adding a simple token node.
@@ -56,6 +61,7 @@ pub struct IssuedNodeToken {
 }
 
 enum NodesAction {
+    CreatePairingCode,
     CreateToken,
     SaveNode,
     RotateToken(String),
@@ -320,6 +326,52 @@ impl App {
 
     fn is_local_node(&self, id: &str) -> bool {
         id == node::LOCAL_NODE_ID || id == self.node_identity.id
+    }
+
+    /// Stops the pairing gateway and expires the unused code when the owner
+    /// closes the Nodes dialog. No pairing listener stays open after close.
+    pub fn stop_node_pairing(&mut self) {
+        self.node_gateway = None;
+        let Some(offer) = self.nodes_ui.pairing_offer.take() else {
+            self.nodes_ui.pairing_status = None;
+            return;
+        };
+        let dir = crate::model::data_dir();
+        let now = schedule::unix_now();
+        if let Ok(mut codes) = node::PanelPairingCodes::load(&dir) {
+            codes.expire(&offer.code, now);
+            let _ = codes.save(&dir);
+        }
+        self.nodes_ui.pairing_status = None;
+        self.nodes_ui.pairing_poll_at = None;
+    }
+
+    /// Creates a short single-use pairing code on this main computer and,
+    /// when identity is persisted, starts the pairing gateway (loopback plus
+    /// LAN HTTPS on the fixed pairing port and the UDP discovery responder).
+    /// Unused older codes stop working at once. Only hashes are stored.
+    pub fn create_node_pairing_code(&mut self) -> Result<node::IssuedPanelPairing, String> {
+        self.require_node_manager()?;
+        let dir = crate::model::data_dir();
+        if self.identity_persisted && self.node_gateway.is_none() {
+            self.node_gateway = Some(node::PairingGateway::start(
+                dir.clone(),
+                node::PAIR_GATEWAY_PORT,
+            )?);
+        }
+        let now = schedule::unix_now();
+        let mut codes = node::PanelPairingCodes::load(&dir)?;
+        let issued = codes.issue(now, node::PAIRING_TTL_SECS)?;
+        codes.save(&dir)?;
+        self.nodes_ui.pairing_offer = Some(issued.clone());
+        self.nodes_ui.pairing_status = Some(node::PanelPairingStatus::Active {
+            remaining_secs: issued.remaining_secs(now),
+        });
+        self.nodes_ui.pairing_poll_at = Some(Instant::now());
+        self.nodes_ui.notice = Some(
+            "Pairing code created. Enter it on the other device under Connect as node.".to_string(),
+        );
+        Ok(issued)
     }
 
     /// Creates a one-time join token. The raw value is returned once and kept
@@ -810,6 +862,11 @@ impl App {
     fn apply_nodes_action(&mut self, action: NodesAction) {
         self.nodes_ui.error = None;
         match action {
+            NodesAction::CreatePairingCode => {
+                if let Err(error) = self.create_node_pairing_code() {
+                    self.nodes_ui.error = Some(error);
+                }
+            }
             NodesAction::CreateToken => {
                 if let Err(error) = self.create_join_token() {
                     self.nodes_ui.error = Some(error);
@@ -995,6 +1052,40 @@ impl App {
         {
             self.refresh_node_stats();
         }
+        if let Some(offer) = self.nodes_ui.pairing_offer.clone() {
+            if self
+                .nodes_ui
+                .pairing_poll_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(400))
+            {
+                self.nodes_ui.pairing_poll_at = Some(Instant::now());
+                let now = schedule::unix_now();
+                let status = node::PanelPairingCodes::load(&crate::model::data_dir())
+                    .map(|codes| codes.status(&offer.code, now))
+                    .unwrap_or(node::PanelPairingStatus::Missing);
+                let previous = self.nodes_ui.pairing_status;
+                self.nodes_ui.pairing_status = Some(status);
+                if matches!(
+                    status,
+                    node::PanelPairingStatus::Used
+                        | node::PanelPairingStatus::Expired
+                        | node::PanelPairingStatus::Missing
+                ) {
+                    // The code can no longer pair anything: stop the gateway
+                    // so no pairing listener stays open. New code restarts it.
+                    self.node_gateway = None;
+                }
+                if matches!(status, node::PanelPairingStatus::Used)
+                    && !matches!(previous, Some(node::PanelPairingStatus::Used))
+                {
+                    self.nodes_ui.notice = Some(
+                        "A device paired with this code. It is listed below and connects outbound."
+                            .to_string(),
+                    );
+                    self.refresh_node_stats();
+                }
+            }
+        }
     }
 
     /// Collects the values the Nodes dialog shows before the window is drawn.
@@ -1058,6 +1149,17 @@ impl App {
         let mut pending_remove = self.nodes_ui.pending_remove.clone();
         let issued_node_token = self.nodes_ui.issued_node_token.clone();
         let mut copied_token = false;
+        let mut copied_code = false;
+        let pairing_offer = self.nodes_ui.pairing_offer.clone();
+        let pairing_status = self.nodes_ui.pairing_status;
+        if pairing_offer.is_some()
+            && matches!(
+                pairing_status,
+                Some(node::PanelPairingStatus::Active { .. })
+            )
+        {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
         let mut action: Option<NodesAction> = None;
 
         egui::Window::new("Nodes")
@@ -1167,6 +1269,116 @@ impl App {
                             .inner_margin(10)
                             .show(ui, |ui| {
                                 ui.set_width(theme::dialog_content_width(ui, 700.0));
+                                ui.label(
+                                    RichText::new("Pair a node")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(theme::text_strong()),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Create a code on this computer, then open Connect as node in the Android app or the desktop app on the other computer and enter it. The code is valid for 10 minutes and works once. No port is opened on the node.",
+                                    )
+                                    .size(10.5)
+                                    .color(theme::muted()),
+                                );
+                                match &pairing_offer {
+                                    Some(offer) => {
+                                        let now = schedule::unix_now();
+                                        let status = pairing_status.unwrap_or(
+                                            node::PanelPairingStatus::Active {
+                                                remaining_secs: offer.remaining_secs(now),
+                                            },
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(offer.display_code())
+                                                        .monospace()
+                                                        .size(22.0)
+                                                        .strong()
+                                                        .color(theme::text_strong()),
+                                                )
+                                                .selectable(true),
+                                            );
+                                            if theme::ghost_button(ui, "Copy code").clicked() {
+                                                ui.ctx().copy_text(offer.display_code());
+                                                copied_code = true;
+                                            }
+                                        });
+                                        match status {
+                                            node::PanelPairingStatus::Active { remaining_secs } => {
+                                                let total = (offer.expires_at - offer.created_at).max(1) as f32;
+                                                let fraction = (remaining_secs as f32 / total).clamp(0.0, 1.0);
+                                                ui.add(
+                                                    egui::ProgressBar::new(fraction)
+                                                        .desired_width(320.0)
+                                                        .text(format!(
+                                                            "Expires in {}:{:02}",
+                                                            remaining_secs / 60,
+                                                            remaining_secs % 60
+                                                        )),
+                                                );
+                                                ui.label(
+                                                    RichText::new("Active. Enter this code on the node device now.")
+                                                        .size(10.5)
+                                                        .color(theme::accent()),
+                                                );
+                                            }
+                                            node::PanelPairingStatus::Used => {
+                                                ui.label(
+                                                    RichText::new("Code used. The node is listed below and connects outbound.")
+                                                        .size(10.5)
+                                                        .color(theme::accent()),
+                                                );
+                                            }
+                                            node::PanelPairingStatus::Expired => {
+                                                ui.label(
+                                                    RichText::new("Code expired. Create a new code.")
+                                                        .size(10.5)
+                                                        .color(theme::red()),
+                                                );
+                                            }
+                                            node::PanelPairingStatus::Missing => {
+                                                ui.label(
+                                                    RichText::new("Code replaced. Only the newest code works.")
+                                                        .size(10.5)
+                                                        .color(theme::muted()),
+                                                );
+                                            }
+                                        }
+                                        ui.horizontal(|ui| {
+                                            ui.add_enabled_ui(can_manage, |ui| {
+                                                if theme::primary_button(ui, "New code").clicked() {
+                                                    action = Some(NodesAction::CreatePairingCode);
+                                                }
+                                            });
+                                        });
+                                    }
+                                    None => {
+                                        ui.label(
+                                            RichText::new("No pairing code yet. Create one when the node device is ready.")
+                                                .size(10.5)
+                                                .color(theme::muted()),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.add_enabled_ui(can_manage, |ui| {
+                                                if theme::primary_button(ui, "Create pairing code").clicked() {
+                                                    action = Some(NodesAction::CreatePairingCode);
+                                                }
+                                            });
+                                        });
+                                    }
+                                }
+                            });
+
+                        ui.add_space(6.0);
+                        egui::Frame::new()
+                            .fill(theme::card_color())
+                            .corner_radius(egui::CornerRadius::ZERO)
+                            .inner_margin(10)
+                            .show(ui, |ui| {
+                                ui.set_width(theme::dialog_content_width(ui, 700.0));
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(&local_name)
@@ -1261,6 +1473,18 @@ impl App {
                                                 RichText::new(&record.address)
                                                     .size(10.5)
                                                     .color(theme::muted()),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Platform {}",
+                                                    if record.platform.trim().is_empty() {
+                                                        "Unknown"
+                                                    } else {
+                                                        &record.platform
+                                                    }
+                                                ))
+                                                .size(10.5)
+                                                .color(theme::muted()),
                                             );
                                             ui.label(
                                                 RichText::new(format!(
@@ -1414,6 +1638,9 @@ impl App {
                             "Test checks the connection. Disable keeps the record but stops using the node. Reconnect retries an offline node. Remove forgets it on this computer.",
                         );
                         ui.add_space(10.0);
+                        egui::CollapsingHeader::new("Advanced")
+                            .default_open(false)
+                            .show(ui, |ui| {
                         ui.label(
                             RichText::new(if editing_id.is_some() {
                                 "Edit node"
@@ -1540,10 +1767,8 @@ impl App {
                             ui,
                             "Pairing code: 8 characters, valid for 10 minutes and single use. The node connects outbound to the panel; no port needs to be open. On another computer, paste the pairing link from the node here instead.",
                         );
-                        ui.add_space(6.0);
-                        egui::CollapsingHeader::new("Advanced")
-                            .default_open(false)
-                            .show(ui, |ui| {
+                        ui.add_space(10.0);
+                        ui.separator();
                                 ui.label(RichText::new("Manual setup").size(12.5).strong());
                                 ui.label(
                                     RichText::new(
@@ -1617,7 +1842,7 @@ impl App {
                                     && !new_fingerprint.trim().is_empty()
                                     && !join_token.trim().is_empty();
                                 ui.add_enabled_ui(can_add, |ui| {
-                                    if theme::primary_button(ui, "Add node").clicked() {
+                                    if theme::primary_button(ui, "Add manual node").clicked() {
                                         action = Some(NodesAction::Add);
                                     }
                                 });
@@ -1636,6 +1861,9 @@ impl App {
             open = false;
         }
         self.nodes_ui.open = open;
+        if !open {
+            self.stop_node_pairing();
+        }
         self.nodes_ui.error = error.take();
         self.nodes_ui.notice = notice.take();
         self.nodes_ui.pairing_code = pairing_code;
@@ -1655,6 +1883,9 @@ impl App {
         self.nodes_ui.pending_remove = pending_remove;
         if copied_token {
             self.nodes_ui.notice = Some("Node token copied.".to_string());
+        }
+        if copied_code {
+            self.nodes_ui.notice = Some("Pairing code copied.".to_string());
         }
         if let Some(action) = action {
             self.apply_nodes_action(action);
