@@ -26998,13 +26998,13 @@ fn winter_theme_is_forced_and_has_no_appearance_choice() {
         vec![server_config("winter-theme", "Winter SMP", &dir)],
     );
     app.update.settings_open = true;
-    let mut harness = harness(app);
-    harness.run_steps(2);
-    harness.get_by_label("Winter theme is active until 5 January.");
-    assert!(harness.query_by_label("Amber").is_none());
-    assert!(harness.query_by_label("Classic").is_none());
+    let mut settings = harness(app);
+    settings.run_steps(2);
+    settings.get_by_label("Winter theme is active until 5 January.");
+    assert!(settings.query_by_label("Amber").is_none());
+    assert!(settings.query_by_label("Classic").is_none());
     if show {
-        snapshot_only(&mut harness, "winter-03-settings");
+        snapshot_only(&mut settings, "winter-03-settings");
     }
     theme::set_winter_override(Some(false));
 }
