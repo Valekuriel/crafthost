@@ -18,8 +18,9 @@ val versionParts = cargoVersion.split(".").map {
 require(versionParts.size == 3) { "Expected major.minor.patch in ../Cargo.toml: $cargoVersion" }
 // Android versionCode scheme: minor * 100 + major * 10 + patch, so 0.4.5
 // becomes 405 (4 * 100 + 0 * 10 + 5). It follows 0.4.4 (404) without a jump.
-// Release build counter lives in src/version.rs (e.g. 0.4.7+2 -> 2). It is
-// added to the version code so a same-version update installs over the old APK.
+// Release build counter lives in src/version.rs (e.g. 0.4.7+2 -> 2). Counter 1
+// was the first 0.4.7 build with versionCode 407, so each counter above 1 adds
+// one to the version code (0.4.7+2 -> 408) and the same-version update installs.
 val versionRs = File(rootProject.projectDir, "../src/version.rs").readText()
 val buildCounter = Regex("""(?m)^pub const BUILD: u32 = (\d+);""")
     .find(versionRs)
@@ -28,7 +29,8 @@ val buildCounter = Regex("""(?m)^pub const BUILD: u32 = (\d+);""")
     ?.toIntOrNull()
     ?: 0
 val androidVersionCode =
-    versionParts[1] * 100 + versionParts[0] * 10 + versionParts[2] + buildCounter
+    versionParts[1] * 100 + versionParts[0] * 10 + versionParts[2] +
+        (buildCounter - 1).coerceAtLeast(0)
 
 android {
     namespace = "com.crafthost.android"
