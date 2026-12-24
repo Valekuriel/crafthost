@@ -210,10 +210,20 @@ test taps fixed coordinates for this screen size.
 - **No root access:** the Play Store system image does not allow `adb root`
   or `run-as` for the release-signed app. The test therefore checks the
   installed version through `dumpsys package` and the UI result through a
-  single pixel probe (the amber Start server button). The server folder path
+  single pixel probe (the accent Start server button: amber, or frost blue in the winter theme). The server folder path
   is visible in the New Minecraft server dialog before Create server.
 
 ## Last verified runs
+
+On 24 December 2026 the script ran fully automatically without manual taps
+against the live feed and logged `TEST PASSED`:
+
+- Release 0.4.7+2 normal update, 14:02-14:06: old 0.4.3 (`versionCode=403`)
+  -> Hub, Settings and Check for updates tapped by the script -> update to
+  0.4.7+2 downloaded and verified -> Android package installer confirmed ->
+  Play Protect handled by the script -> installed 0.4.7 (`versionCode=408`)
+  at 14:05:14, app started with the frost-blue winter theme, Paper server
+  created in the app folder, `TEST PASSED` at 14:06:10.
 
 On 23 December 2026 the script ran repeatedly on the warm emulator and logged
 `TEST PASSED` each time:
