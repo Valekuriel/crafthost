@@ -1,10 +1,14 @@
 # Changelog
 
-Release notes for Crafthost 0.4.7, containing only the changes since 0.4.6.
+Release notes for Crafthost 0.4.7+2, containing only the changes since 0.4.6.
 Publisher: Valekuriel.
 
-## Unreleased
+## 0.4.7+2
 
+This is a normal update for 0.4.7, not a mandatory one. The app shows version 0.4.7; the build counter is 2 and Android versionCode is 408.
+
+- Forced winter theme from 24 December 2026 through 5 January 2027: warm dark grey surfaces with a frost-blue accent (#9fc7e8) and ice-white text (#e8f2fb), with quiet snow behind the start areas. App, web panel and Android use the same theme. The appearance choice is hidden during these days; the normal theme returns on 6 January. Reduced motion or a low-RAM Android device turns the snow off, while the theme stays.
+- The update check now compares an optional numeric `build` field, so the same version with a higher build counter is offered as an update. `/updates.json` carries `build: 2`; the app still shows 0.4.7.
 - Switching the loader (Fabric, Quilt, Forge, NeoForge) at the same
   Minecraft version now checks every active plugin and mod on Modrinth for the
   new loader instead of keeping the old files. A matching build is downloaded

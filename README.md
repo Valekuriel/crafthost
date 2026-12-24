@@ -36,7 +36,7 @@ Android emulator test
 
 `scripts/android-emulator-test.ps1` runs the headless Android emulator test.
 It installs the old 0.4.3 APK from `dist/crafthost-0.4.3-android.apk`, checks
-the in-app update to 0.4.7 (`versionCode 407`) and creates a Paper server in
+the in-app update to 0.4.7+2 (`versionCode 408`) and creates a Paper server in
 the app folder. `dist/crafthost-latest-android.apk` is kept on the old 0.4.3
 APK for this test. See [docs/android-emulator-test.md](docs/android-emulator-test.md).
 
@@ -199,17 +199,18 @@ It does not publish a release. Each package installs the same single binary at
 `/usr/bin/crafthost`, a desktop entry and a 256 px icon. The AppImage also adds
 its menu entry and icon to `$XDG_DATA_HOME` on first run.
 
-What's new in 0.4.7
--------------------
+What's new in 0.4.7+2
+---------------------
 
-This is a mandatory update.
+This is a normal update for 0.4.7, not a mandatory one. The app shows version 0.4.7; the build counter in the update feed and Android versionCode is 408.
 
-- Android: in-app updates now install the new APK through Android's own package installer with progress, clear errors and one system confirmation. The headless emulator test covers the update from 0.4.3 to 0.4.7.
-- Windows and Linux: mandatory updates now install in place for copies found on PATH. The app replaces its own executable, restarts and keeps the verified file. Portable copies stay manual and show where the verified file is.
-- Nodes can be paired with a short single-use code entered in the app or web panel, with no listener opened on the node.
-- The website is fully in English with its own landing, download, guides, roadmap, feedback and admin pages, and the roadmap shows the current release.
+- Forced winter theme from 24 December 2026 through 5 January 2027: warm dark grey surfaces with a frost-blue accent (#9fc7e8) and ice-white text (#e8f2fb), with quiet snow behind the start areas. App, web panel and Android use the same theme. The appearance choice is hidden during these days; the normal theme returns on 6 January. Reduced motion turns the snow off.
+- The updater now notices a higher build counter for the same version (0.4.7+2 over 0.4.7+1), and `/updates.json` carries the optional numeric `build` field.
+- Switching the loader now checks active plugins and mods for the new loader and moves incompatible files to `plugins-disabled/` or `mods-disabled/` with a report.
+- App settings show the installation type and can move Crafthost between installed (on PATH) and portable (own folder).
+- Manual node setup takes the panel address and node token and starts the outbound agent right away.
 
-The 0.4.6 notes below are included in this release.
+The 0.4.7 and 0.4.6 notes below are included in this release.
 
 On Android, creating a server no longer fails with a read-only file system error. New servers go into the app's own writable storage folder, existing configs with a relative or unwritable server folder are moved there at startup, and an unwritable folder now shows a clear message with the path and next step. This release also includes the per-server file manager in the web panel, node management, resource limits, server roles and invites, timed tasks, Modrinth mods and plugins, scheduled backups and restore, live console commands from player lists, and the console-mode Windows executable.
 
@@ -392,7 +393,9 @@ The manifest is exactly:
 ```
 
 `version` is real SemVer after an optional leading `v`; a pre-release is lower
-than its release and build metadata does not make a version newer. `size` is
+than its release. Build metadata (`+build`) does not make a version newer; the
+optional numeric `build` field does, so the same version with a higher build
+counter is offered as an update. `size` is
 required, must be at most 64 MiB and must match the downloaded file. `sha256`
 is required and must match the file byte-for-byte. `download_url` must be HTTPS
 (loopback HTTP is accepted only by tests). The top-level fields are the Windows

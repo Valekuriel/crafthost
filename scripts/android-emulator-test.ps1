@@ -9,9 +9,9 @@ Android is really ready, then runs the complete test:
 
 1. Installs the old Crafthost 0.4.3 APK from dist (fresh app data).
 2. Starts the app, opens Hub -> Settings -> Updates, starts the in-app update
-   to 0.4.7 and finishes the Android package installer dialogs.
+   to 0.4.7+2 and finishes the Android package installer dialogs.
 3. Checks with "dumpsys package com.crafthost.android" that versionName is
-   0.4.7 and versionCode is 407, then starts the app as 0.4.7.
+   0.4.7 and versionCode is 408, then starts the app as 0.4.7 (winter theme).
 4. Creates a Paper server in the app and checks that the server page opens
    instead of a "Read-only file system" error.
 
@@ -45,7 +45,7 @@ the new build directly.
 Version that the in-app update must install. Defaults to 0.4.7.
 
 .PARAMETER ExpectedVersionCode
-versionCode that the in-app update must install. Defaults to 407.
+versionCode that the in-app update must install. Defaults to 408.
 
 .PARAMETER SkipServerTest
 Stops after the in-app update test.
@@ -63,7 +63,7 @@ param(
     [string]$OldApkPath = "",
     [string]$LatestApkPath = "",
     [string]$ExpectedVersion = "0.4.7",
-    [int]$ExpectedVersionCode = 407,
+    [int]$ExpectedVersionCode = 408,
     [int]$BootTimeoutSeconds = 360,
     [int]$AdbTimeoutSeconds = 20,
     [int]$InstallTimeoutSeconds = 240,
@@ -500,7 +500,9 @@ function Test-AmberPixel([string]$pngPath, [int]$x, [int]$y) {
         $bmp = New-Object System.Drawing.Bitmap($pngPath)
         try {
             $pixel = $bmp.GetPixel($x, $y)
-            return ($pixel.R -gt 165 -and $pixel.G -gt 115 -and $pixel.B -lt 130 -and (($pixel.R - $pixel.B) -gt 55))
+            $amber = ($pixel.R -gt 165 -and $pixel.G -gt 115 -and $pixel.B -lt 130 -and (($pixel.R - $pixel.B) -gt 55))
+            $frost = ($pixel.R -gt 120 -and $pixel.R -lt 200 -and $pixel.G -gt 160 -and $pixel.G -lt 230 -and $pixel.B -gt 195 -and (($pixel.B - $pixel.R) -gt 35))
+            return ($amber -or $frost)
         } finally {
             $bmp.Dispose()
         }
@@ -565,7 +567,8 @@ function Find-AmberButton([int]$x0 = 40, [int]$y0 = 800, [int]$x1 = 500, [int]$y
                 for ($x = $x0; $x -le $x1; $x += 3) {
                     $p = $bmp.GetPixel($x, $y)
                     $amber = ($p.R -gt 165 -and $p.G -gt 115 -and $p.B -lt 130 -and (($p.R - $p.B) -gt 55))
-                    if ($amber) {
+                    $frost = ($p.R -gt 120 -and $p.R -lt 200 -and $p.G -gt 160 -and $p.G -lt 230 -and $p.B -gt 195 -and (($p.B - $p.R) -gt 35))
+                    if ($amber -or $frost) {
                         if ($runStart -lt 0) {
                             $runStart = $x
                         } elseif (($x - $runLast) -gt 9) {
@@ -939,7 +942,7 @@ try {
         Fail "The in-app update to $ExpectedVersion (versionCode $ExpectedVersionCode) was not installed within $UpdateTimeoutSeconds s (installed version: $shown)."
     }
 
-    # Step 4: close the installer, start the app again and check that 0.4.7 runs.
+    # Step 4: close the installer, start the app again and check that 0.4.7+2 runs.
     Write-Log "Step 4: start the updated app"
     $top = Get-TopActivity
     if ($top -notmatch 'com\.crafthost\.android/\.MainActivity') {

@@ -52,7 +52,28 @@ pub fn native_options() -> eframe::NativeOptions {
 /// in the executable resource covers Explorer, the taskbar and Alt-Tab even
 /// before the window exists.
 pub fn icon() -> IconData {
-    decode_png(ICON_PNG)
+    let mut icon = decode_png(ICON_PNG);
+    if crate::theme::winter_active() {
+        recolor_amber_to_frost(&mut icon.rgba);
+    }
+    icon
+}
+
+/// Swaps the warm amber tile pixels of the window icon for the winter frost
+/// blue while the winter theme is active. Dark rails and transparency stay.
+fn recolor_amber_to_frost(rgba: &mut [u8]) {
+    for pixel in rgba.chunks_exact_mut(4) {
+        if pixel[3] == 0 {
+            continue;
+        }
+        let red = pixel[0] as u32;
+        let blue = pixel[2] as u32;
+        if red > blue + 20 && red > 60 {
+            pixel[0] = ((red * 159) / 217).min(255) as u8;
+            pixel[1] = ((red * 199) / 217).min(255) as u8;
+            pixel[2] = ((red * 232) / 217).min(255) as u8;
+        }
+    }
 }
 
 fn decode_png(bytes: &[u8]) -> IconData {
@@ -108,6 +129,7 @@ mod tests {
 
     #[test]
     fn the_window_icon_is_a_full_size_rgba_image() {
+        crate::theme::set_winter_override(Some(false));
         let icon = icon();
         assert_eq!(icon.width, 256);
         assert_eq!(icon.height, 256);
@@ -177,6 +199,7 @@ mod tests {
 
     #[test]
     fn the_window_icon_matches_the_256px_executable_entry() {
+        crate::theme::set_winter_override(Some(false));
         let window_icon = icon();
         let executable_icon = decode_png(ico_entry(ICON_ICO, 256));
         assert_eq!(window_icon.width, executable_icon.width);

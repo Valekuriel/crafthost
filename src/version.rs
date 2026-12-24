@@ -6,6 +6,22 @@
 /// Bare application version, e.g. `1.2.3`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Release build counter for the current version, e.g. `0.4.7+2`. The app keeps
+/// showing the bare version; the updater uses the counter to notice a newer
+/// build of the same version. The Android Gradle build reads this value from
+/// `src/version.rs` and adds it to its version code.
+pub const BUILD: u32 = 2;
+
+/// Full release label with the build counter, e.g. `0.4.7+2`.
+pub fn build_label() -> String {
+    format!("{VERSION}+{BUILD}")
+}
+
+/// The running release as the updater compares it: package version and build.
+pub fn current_build() -> u32 {
+    BUILD
+}
+
 /// Public project page. Modrinth asks API clients to identify themselves with
 /// the app name and a place where the owner can be reached.
 pub const PROJECT_URL: &str = "https://github.com/Valekuriel/crafthost";

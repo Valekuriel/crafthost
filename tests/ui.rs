@@ -432,6 +432,9 @@ fn server_config(id: &str, name: &str, dir: &Path) -> ServerConfig {
 }
 
 fn make_app(ctx: &egui::Context, servers: Vec<ServerConfig>) -> App {
+    // Snapshot baselines and colour tests use the stored scheme, not the
+    // seasonal winter theme. Winter tests set the override themselves.
+    crafthost::theme::set_winter_override(Some(false));
     let has_servers = !servers.is_empty();
     let mut app = App::with_config(
         ctx,
@@ -19532,6 +19535,7 @@ fn update_test_manifest(
     };
     crafthost::update::UpdateManifest {
         version: version.to_string(),
+        build: 0,
         download_url: url.to_string(),
         sha256: asset.sha256.clone(),
         size: asset.size,
@@ -26962,4 +26966,45 @@ fn connect_as_node_offers_manual_setup_with_token() {
     assert!(harness.query_by_label("Main computer address").is_some());
     assert!(harness.query_by_label("Node token").is_some());
     assert!(harness.query_by_label("Connect with token").is_some());
+}
+
+#[test]
+fn winter_theme_is_forced_and_has_no_appearance_choice() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let show = std::env::var_os("CRAFTHOST_WINTER_SHOTS").is_some();
+    let ctx = egui::Context::default();
+    theme::set_winter_override(Some(true));
+    let app = make_app(&ctx, Vec::new());
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert_eq!(theme::scheme(), theme::ColorScheme::Winter);
+    assert_eq!(theme::accent(), theme::WINTER.accent);
+    if show {
+        snapshot_only(&mut harness, "winter-01-empty-state");
+    }
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    if show {
+        snapshot_only(&mut harness, "winter-02-new-server-dialog");
+    }
+    harness.press_key(egui::Key::Escape);
+    harness.run_steps(2);
+    drop(harness);
+
+    let dir = server_dir("winter-theme");
+    let app = make_app(
+        &ctx,
+        vec![server_config("winter-theme", "Winter SMP", &dir)],
+    );
+    app.update.settings_open = true;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label("Winter theme is active until 5 January.");
+    assert!(harness.query_by_label("Amber").is_none());
+    assert!(harness.query_by_label("Classic").is_none());
+    if show {
+        snapshot_only(&mut harness, "winter-03-settings");
+    }
+    theme::set_winter_override(Some(false));
 }

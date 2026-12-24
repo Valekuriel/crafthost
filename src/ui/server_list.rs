@@ -577,6 +577,7 @@ fn new_server_tile(ui: &mut egui::Ui) -> bool {
 
 impl App {
     pub fn server_list(&mut self, ui: &mut egui::Ui) {
+        crate::ui::winter::paint_background(ui);
         let mut open_new = false;
         let mut open_assistant = false;
         let servers: Vec<ServerConfig> = self

@@ -64,6 +64,20 @@ public class MainActivity extends NativeActivity {
     }
 
     /** Private app data folder inside the Android app sandbox. */
+    public static boolean prefersReducedMotion(Context context) {
+        try {
+            android.content.ContentResolver resolver = context.getContentResolver();
+            float scale = android.provider.Settings.Global.getFloat(
+                resolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1.0f);
+            if (scale == 0.0f) return true;
+            android.app.ActivityManager manager =
+                (android.app.ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+            return manager != null && manager.isLowRamDevice();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static String dataDir(Context context) {
         File dir = new File(context.getFilesDir(), "crafthost");
         if (!dir.exists()) {

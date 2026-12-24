@@ -29,6 +29,7 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::bg()))
             .show(ctx, |ui| {
+                crate::ui::winter::paint_background(ui);
                 theme::scroll_area(
                     ui,
                     egui::ScrollArea::vertical().auto_shrink([false, false]),

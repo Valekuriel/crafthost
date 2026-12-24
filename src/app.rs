@@ -2125,7 +2125,7 @@ impl App {
         node_identity: NodeIdentity,
         node_server: Option<node::NodeServer>,
     ) -> Self {
-        theme::set_scheme(cfg.color_scheme);
+        theme::set_scheme(theme::effective_scheme(cfg.color_scheme));
         theme::install(ctx);
         minecraft::cleanup_stale_java_staging();
 
@@ -14254,6 +14254,7 @@ impl App {
     }
 
     fn empty_state(&mut self, ui: &mut egui::Ui) {
+        crate::ui::winter::paint_background(ui);
         ui.add_space(28.0);
         ui.vertical_centered(|ui| {
             let (tile, _) =
@@ -15321,6 +15322,17 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Keeps the forced winter scheme in sync while the app stays open past
+    /// midnight, and restores the stored scheme when the window ends.
+    fn sync_seasonal_theme(&mut self, ctx: &egui::Context) {
+        let desired = theme::effective_scheme(self.cfg.color_scheme);
+        if theme::scheme() != desired {
+            theme::set_scheme(desired);
+            theme::install(ctx);
+            ctx.request_repaint();
+        }
+    }
+
     fn properties_stamp(dir: &Path) -> Option<(Option<SystemTime>, u64)> {
         let metadata = fs::metadata(dir.join("server.properties")).ok()?;
         Some((metadata.modified().ok(), metadata.len()))
@@ -15436,6 +15448,7 @@ impl App {
 
     /// Draws one complete frame: background work first, then the window layout.
     pub fn frame(&mut self, ctx: &egui::Context) {
+        self.sync_seasonal_theme(ctx);
         if !self.theme_applied {
             // The context can differ from the one the app was built with (headless harness).
             theme::install(ctx);

@@ -45,6 +45,7 @@ const UPDATED_FLAG: &str = "--crafthost-updated";
 /// ```json
 /// {
 ///   "version": "9.9.9",
+///   "build": 2,
 ///   "download_url": "https://crafthost.freebuff.site/downloads/Crafthost-9.9.9-windows-x64.exe",
 ///   "sha256": "64 lowercase or uppercase hex characters",
 ///   "size": 12345678,
@@ -59,6 +60,11 @@ const UPDATED_FLAG: &str = "--crafthost-updated";
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct UpdateManifest {
     pub version: String,
+    /// Build counter of the same version. A higher number is a newer update
+    /// even when `version` is unchanged (for example 0.4.7 build 2 over
+    /// 0.4.7 build 1). Missing means 0 for older feeds.
+    #[serde(default)]
+    pub build: u32,
     /// Windows executable. Kept at the top level so existing feeds and the
     /// Windows updater need no change.
     pub download_url: String,
@@ -226,6 +232,24 @@ pub fn compare_versions(current: &str, candidate: &str) -> Result<bool, String> 
     Ok(candidate.cmp_precedence(&current) == std::cmp::Ordering::Greater)
 }
 
+/// True when the feed offers a newer release than the running build. A higher
+/// version wins; at the same version a higher build counter is an update.
+/// A feed without a build counter (0) never replaces a running counted build.
+pub fn compare_release(
+    current_version: &str,
+    current_build: u32,
+    candidate_version: &str,
+    candidate_build: u32,
+) -> Result<bool, String> {
+    let current = parse_version(current_version)?;
+    let candidate = parse_version(candidate_version)?;
+    match candidate.cmp_precedence(&current) {
+        std::cmp::Ordering::Greater => Ok(true),
+        std::cmp::Ordering::Less => Ok(false),
+        std::cmp::Ordering::Equal => Ok(candidate_build > current_build),
+    }
+}
+
 fn valid_http_url(url: &str) -> bool {
     let url = url.trim();
     if url.len() > 2048 || url.chars().any(char::is_whitespace) {
@@ -323,7 +347,12 @@ pub fn check(manifest_url: &str) -> Result<UpdateCheck, String> {
     let manifest: UpdateManifest = serde_json::from_str(&text)
         .map_err(|error| format!("the Crafthost update manifest is not valid JSON: {error}"))?;
     validate_manifest(&manifest)?;
-    let newer = compare_versions(CURRENT_VERSION, &manifest.version)?;
+    let newer = compare_release(
+        CURRENT_VERSION,
+        crate::version::current_build(),
+        &manifest.version,
+        manifest.build,
+    )?;
     Ok(UpdateCheck { manifest, newer })
 }
 
@@ -1666,6 +1695,7 @@ mod tests {
         };
         UpdateManifest {
             version: version.to_string(),
+            build: 0,
             download_url: url,
             sha256: asset.sha256.clone(),
             size: asset.size,
@@ -1786,6 +1816,7 @@ mod tests {
         };
         UpdateManifest {
             version: version.into(),
+            build: 0,
             download_url: format!("https://example.com/crafthost-{version}-windows-x64.exe"),
             sha256: hash.clone(),
             size: 10,
@@ -1944,6 +1975,7 @@ mod tests {
         };
         let manifest = UpdateManifest {
             version: "9.9.9".into(),
+            build: 0,
             download_url: "https://example.com/Crafthost-9.9.9.exe".into(),
             sha256: hash.clone(),
             size: 1,
@@ -2026,6 +2058,27 @@ mod tests {
         assert!(parse_version("not-a-version").is_err());
         assert!(parse_version("0.1").is_err());
         assert!(parse_version("v").is_err());
+    }
+
+    #[test]
+    fn same_version_updates_only_with_a_higher_build_counter() {
+        assert_eq!(compare_release("0.4.7", 2, "0.4.7", 3), Ok(true));
+        assert_eq!(compare_release("0.4.7", 2, "0.4.7", 2), Ok(false));
+        assert_eq!(compare_release("0.4.7", 2, "0.4.7", 1), Ok(false));
+        assert_eq!(compare_release("0.4.7", 2, "0.4.7", 0), Ok(false));
+        assert_eq!(compare_release("0.4.7", 2, "0.4.8", 0), Ok(true));
+        assert_eq!(compare_release("0.4.7", 2, "0.4.6", 9), Ok(false));
+        assert_eq!(compare_release("0.4.7", 1, "0.4.7", 2), Ok(true));
+    }
+
+    #[test]
+    fn manifest_parses_the_build_counter_and_defaults_to_zero() {
+        let json = r#"{"version":"0.4.7","build":2,"download_url":"https://example.com/a.exe","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":1}"#;
+        let manifest: UpdateManifest = serde_json::from_str(json).unwrap();
+        assert_eq!(manifest.build, 2);
+        let legacy = r#"{"version":"0.4.7","download_url":"https://example.com/a.exe","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":1}"#;
+        let manifest: UpdateManifest = serde_json::from_str(legacy).unwrap();
+        assert_eq!(manifest.build, 0);
     }
 
     #[test]

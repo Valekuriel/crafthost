@@ -68,6 +68,101 @@ const ACCESS_CSS: &str = include_str!("panel_assets/access.css");
 const PANEL_JS: &str = include_str!("panel_assets/panel.js");
 const PANEL_HERO: &[u8] = include_bytes!("panel_assets/hero.jpg");
 
+/// Winter overrides for the panel stylesheet. Served only inside the winter
+/// window and instead of the warm accent values, so amber never reaches the
+/// browser then. Frost blue #9fc7e8 replaces #d9a441; the surfaces stay warm
+/// dark grey. The quiet snow uses two radial-gradient layers, no files.
+const WINTER_PANEL_CSS: &str = r#"
+:root {
+  --sidebar: #1c1b19;
+  --bg: #232120;
+  --panel: #282726;
+  --card: #2d2c2b;
+  --card-hover: #353433;
+  --selected: #2a3748;
+  --input: #191817;
+  --line: #42464e;
+  --line-strong: #5c6776;
+  --text: #e2e8ee;
+  --strong: #e8f2fb;
+  --muted: #9aa4ae;
+  --label: #b7c1cb;
+  --accent: #9fc7e8;
+  --accent-hover: #b9d8f2;
+  --accent-dim: #2f455a;
+  --on-accent: #101820;
+  --red: #d98b7a;
+  --red-dim: #3d2f2c;
+  --blue: #a8c6dd;
+}
+.library-status.online i { box-shadow: 0 0 8px rgba(159, 199, 232, 0.75); }
+.chip-blue { border-color: #3e5a73; }
+@keyframes winter-snow {
+  from { background-position: 0 -180px, 70px -120px; }
+  to { background-position: 30px 620px, 90px 560px; }
+}
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: 0.5;
+  background-image:
+    radial-gradient(1.5px 1.5px at 24px 30px, rgba(232, 242, 251, 0.85) 50%, transparent 51%),
+    radial-gradient(1px 1px at 82px 96px, rgba(232, 242, 251, 0.6) 50%, transparent 51%);
+  background-size: 160px 190px, 240px 230px;
+  animation: winter-snow 26s linear infinite;
+}
+main, .app, .admin-shell, .feedback-shell { position: relative; z-index: 1; }
+@media (prefers-reduced-motion: reduce) {
+  body::before { display: none; }
+}
+"#;
+
+/// The panel stylesheet for the current date: frost-blue winter overrides
+/// replace the amber values inside the winter window.
+fn themed_panel_css(base: &str, winter: bool) -> String {
+    if !winter {
+        return base.to_string();
+    }
+    let warm = "--accent: #d9a441;";
+    if !base.contains(warm) {
+        return format!(
+            "{base}
+{WINTER_PANEL_CSS}"
+        );
+    }
+    let without_amber = base
+        .replace("--sidebar: #1c1b19;", "")
+        .replace("--accent: #d9a441;", "")
+        .replace("--accent-hover: #e8b553;", "")
+        .replace("--accent-dim: #3b301e;", "")
+        .replace("--on-accent: #181510;", "")
+        .replace("rgba(217, 164, 65, 0.8)", "rgba(159, 199, 232, 0.8)")
+        .replace("#5a4728", "#3e5a73");
+    format!(
+        "{without_amber}
+{WINTER_PANEL_CSS}"
+    )
+}
+
+fn themed_access_css(base: &str, winter: bool) -> String {
+    if !winter {
+        return base.to_string();
+    }
+    let without_amber = base
+        .replace("--accent: #d9a441;", "--accent: #9fc7e8;")
+        .replace(
+            "--accent-dim: rgba(217, 164, 65, 0.14);",
+            "--accent-dim: rgba(159, 199, 232, 0.14);",
+        );
+    format!(
+        "{without_amber}
+{WINTER_PANEL_CSS}"
+    )
+}
+
 // ------------------------------------------------------------------ requests
 
 /// One HTTP request independent of any socket. Tests build these directly and
@@ -615,7 +710,11 @@ impl PanelWeb {
             if method != "GET" {
                 return method_not_allowed("GET");
             }
-            return HttpResponse::text(200, "text/css; charset=utf-8", ACCESS_CSS);
+            return HttpResponse::text(
+                200,
+                "text/css; charset=utf-8",
+                &themed_access_css(ACCESS_CSS, crate::theme::winter_active()),
+            );
         }
         if external && !is_node_protocol_path(path) && !self.external_access_allowed(request, now) {
             if path == "/api" || path.starts_with("/api/") {
@@ -637,7 +736,11 @@ impl PanelWeb {
             if method != "GET" {
                 return method_not_allowed("GET");
             }
-            return HttpResponse::text(200, "text/css; charset=utf-8", PANEL_CSS);
+            return HttpResponse::text(
+                200,
+                "text/css; charset=utf-8",
+                &themed_panel_css(PANEL_CSS, crate::theme::winter_active()),
+            );
         }
         if path == "/assets/panel.js" {
             if method != "GET" {

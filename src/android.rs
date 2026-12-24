@@ -46,6 +46,24 @@ pub fn safe_top_points() -> Result<f32, String> {
     })
 }
 
+/// True when Android asks for reduced motion (animator scale 0) or reports a
+/// low-RAM device. The winter snow stays off then.
+pub fn prefers_reduced_motion() -> Result<bool, String> {
+    with_context(|env, context| {
+        let value = env
+            .call_static_method(
+                jni_str!("com/crafthost/android/MainActivity"),
+                jni_str!("prefersReducedMotion"),
+                jni_sig!("(Landroid/content/Context;)Z"),
+                &[JValue::Object(context)],
+            )
+            .map_err(|error| format!("Android motion setting failed: {error}"))?;
+        value
+            .z()
+            .map_err(|error| format!("Android motion setting failed: {error}"))
+    })
+}
+
 /// Private app data folder inside the app sandbox.
 pub fn data_dir() -> Result<String, String> {
     with_context(|env, context| {

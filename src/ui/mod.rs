@@ -24,4 +24,5 @@ pub mod switch;
 pub mod tasks;
 pub mod title_bar;
 pub mod users;
+pub mod winter;
 pub mod wizard;

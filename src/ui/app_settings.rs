@@ -484,6 +484,27 @@ impl App {
     /// App-wide colour scheme. Both schemes use the same layout and widget
     /// sizes; only the palette table changes, for the desktop and terminal UI.
     fn appearance_card(&mut self, ui: &mut egui::Ui) {
+        if theme::winter_active() {
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                card_header(
+                    ui,
+                    "Appearance",
+                    "Colour scheme for the desktop app and terminal UI",
+                    |_| {},
+                );
+                ui.label(
+                    RichText::new("Winter theme is active until 5 January.")
+                        .size(11.5)
+                        .color(theme::text_strong()),
+                );
+                help_text(
+                    ui,
+                    "The frost-blue theme is fixed for the winter days. Your own colour scheme returns on 6 January.",
+                );
+            });
+            return;
+        }
         let mut chosen = self.cfg.color_scheme;
         let mut changed = false;
         theme::card().show(ui, |ui| {

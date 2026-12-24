@@ -97,6 +97,34 @@ pub const CLASSIC: Palette = Palette {
     scroll_handle_hover: Color32::from_rgb(104, 196, 92),
 };
 
+/// Forced winter scheme from 24 December 2026 through 5 January 2027: warm
+/// dark grey surfaces with a frost-blue and ice-white accent. No amber.
+pub const WINTER: Palette = Palette {
+    sidebar: Color32::from_rgb(28, 27, 25),
+    bg: Color32::from_rgb(35, 33, 32),
+    panel: Color32::from_rgb(40, 39, 38),
+    card: Color32::from_rgb(45, 44, 43),
+    card_hover: Color32::from_rgb(53, 52, 51),
+    card_selected: Color32::from_rgb(42, 55, 72),
+    input: Color32::from_rgb(25, 24, 23),
+    line: Color32::from_rgb(66, 70, 78),
+    line_strong: Color32::from_rgb(92, 103, 118),
+    text: Color32::from_rgb(226, 232, 238),
+    text_strong: Color32::from_rgb(232, 242, 251),
+    muted: Color32::from_rgb(154, 164, 174),
+    label_muted: Color32::from_rgb(183, 193, 203),
+    accent: Color32::from_rgb(159, 199, 232),
+    accent_hover: Color32::from_rgb(185, 216, 242),
+    accent_dim: Color32::from_rgb(47, 69, 90),
+    on_accent: Color32::from_rgb(16, 24, 32),
+    red: Color32::from_rgb(217, 139, 122),
+    red_dim: Color32::from_rgb(61, 47, 44),
+    blue: Color32::from_rgb(168, 198, 221),
+    scroll_track: Color32::from_rgb(35, 33, 32),
+    scroll_handle: Color32::from_rgb(98, 108, 120),
+    scroll_handle_hover: Color32::from_rgb(159, 199, 232),
+};
+
 /// The persisted appearance choice. Amber is the default for old configs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -104,6 +132,9 @@ pub enum ColorScheme {
     #[default]
     Amber,
     Classic,
+    /// Forced seasonal winter look. Never offered in the settings picker; it
+    /// is active only inside the winter window and is never saved to config.
+    Winter,
 }
 
 impl ColorScheme {
@@ -113,6 +144,7 @@ impl ColorScheme {
         match self {
             Self::Amber => "Amber",
             Self::Classic => "Classic",
+            Self::Winter => "Winter",
         }
     }
 
@@ -120,12 +152,100 @@ impl ColorScheme {
         match self {
             Self::Amber => &AMBER,
             Self::Classic => &CLASSIC,
+            Self::Winter => &WINTER,
         }
     }
 }
 
 thread_local! {
     static ACTIVE: Cell<ColorScheme> = const { Cell::new(ColorScheme::Amber) };
+    static WINTER_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// First and last day of the forced winter theme, local time, inclusive.
+pub const WINTER_FIRST: (i32, u32, u32) = (2026, 12, 24);
+pub const WINTER_LAST: (i32, u32, u32) = (2027, 1, 5);
+
+/// True on a calendar date inside the winter window.
+pub fn winter_active_on(date: chrono::NaiveDate) -> bool {
+    use chrono::NaiveDate;
+    let (Some(first), Some(last)) = (
+        NaiveDate::from_ymd_opt(WINTER_FIRST.0, WINTER_FIRST.1, WINTER_FIRST.2),
+        NaiveDate::from_ymd_opt(WINTER_LAST.0, WINTER_LAST.1, WINTER_LAST.2),
+    ) else {
+        return false;
+    };
+    date >= first && date <= last
+}
+
+/// Test and preview seam: `Some(true)` forces the winter theme, `Some(false)`
+/// disables it, `None` uses the real local date. Production never calls this.
+pub fn set_winter_override(value: Option<bool>) {
+    WINTER_OVERRIDE.with(|cell| cell.set(value));
+}
+
+/// True from 24 December 2026 through 5 January 2027 (inclusive, local time).
+pub fn winter_active() -> bool {
+    WINTER_OVERRIDE
+        .with(Cell::get)
+        .unwrap_or_else(|| winter_active_on(chrono::Local::now().date_naive()))
+}
+
+/// The scheme the app should show: Winter while the seasonal window is active,
+/// otherwise the user's stored choice. A stored Winter value outside the window
+/// falls back to Amber so the app never keeps the seasonal look by accident.
+pub fn effective_scheme(configured: ColorScheme) -> ColorScheme {
+    if winter_active() {
+        ColorScheme::Winter
+    } else if configured == ColorScheme::Winter {
+        ColorScheme::Amber
+    } else {
+        configured
+    }
+}
+
+/// True when the system asks for reduced motion or the device is low on
+/// resources. The start-area snow stays off then; the theme itself stays.
+pub fn reduced_motion() -> bool {
+    if let Ok(value) = std::env::var("CRAFTHOST_REDUCE_MOTION") {
+        let value = value.trim().to_ascii_lowercase();
+        if matches!(value.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+    }
+    platform_reduced_motion()
+}
+
+#[cfg(windows)]
+fn platform_reduced_motion() -> bool {
+    // SPI_GETCLIENTAREAANIMATION: the Windows "Show animations" setting.
+    const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+    let mut animations_enabled: i32 = 1;
+    let ok = unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            &mut animations_enabled as *mut i32 as *mut std::ffi::c_void,
+            0,
+        )
+    };
+    ok != 0 && animations_enabled == 0
+}
+
+#[cfg(target_os = "android")]
+fn platform_reduced_motion() -> bool {
+    crate::android::prefers_reduced_motion().unwrap_or(false)
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
+fn platform_reduced_motion() -> bool {
+    false
+}
+
+/// The start-area snow runs only inside the winter window and only when the
+/// system does not ask for reduced motion.
+pub fn winter_snow_enabled() -> bool {
+    winter_active() && !reduced_motion()
 }
 
 pub fn set_scheme(scheme: ColorScheme) {
@@ -232,6 +352,16 @@ const TUI_AMBER: TuiPalette = TuiPalette {
     selected: "\x1b[48;2;55;47;33m",
 };
 
+const TUI_WINTER: TuiPalette = TuiPalette {
+    accent: "\x1b[38;2;159;199;232m",
+    accent_dim: "\x1b[38;2;47;69;90m",
+    text: "\x1b[38;2;226;232;238m",
+    strong: "\x1b[38;2;232;242;251m",
+    muted: "\x1b[38;2;154;164;174m",
+    red: "\x1b[38;2;217;139;122m",
+    selected: "\x1b[48;2;42;55;72m",
+};
+
 const TUI_CLASSIC: TuiPalette = TuiPalette {
     accent: "\x1b[38;2;104;196;92m",
     accent_dim: "\x1b[38;2;45;74;44m",
@@ -246,6 +376,7 @@ pub fn tui() -> TuiPalette {
     match scheme() {
         ColorScheme::Amber => TUI_AMBER,
         ColorScheme::Classic => TUI_CLASSIC,
+        ColorScheme::Winter => TUI_WINTER,
     }
 }
 
@@ -843,5 +974,104 @@ mod tests {
         assert!(handles
             .iter()
             .any(|rect| (rect.height() - SCROLL_WIDTH).abs() < 0.1));
+    }
+    #[test]
+    fn winter_window_covers_24_december_through_5_january_only() {
+        use chrono::NaiveDate;
+        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        assert!(!winter_active_on(day(2026, 12, 23)));
+        assert!(winter_active_on(day(2026, 12, 24)));
+        assert!(winter_active_on(day(2026, 12, 31)));
+        assert!(winter_active_on(day(2027, 1, 1)));
+        assert!(winter_active_on(day(2027, 1, 5)));
+        assert!(!winter_active_on(day(2027, 1, 6)));
+        assert!(!winter_active_on(day(2027, 12, 24)));
+    }
+
+    #[test]
+    fn winter_palette_is_frost_blue_without_amber() {
+        assert_eq!(WINTER.accent, Color32::from_rgb(159, 199, 232));
+        assert_eq!(WINTER.text_strong, Color32::from_rgb(232, 242, 251));
+        let amber = AMBER.accent;
+        for colour in [
+            WINTER.sidebar,
+            WINTER.bg,
+            WINTER.panel,
+            WINTER.card,
+            WINTER.card_hover,
+            WINTER.card_selected,
+            WINTER.input,
+            WINTER.line,
+            WINTER.line_strong,
+            WINTER.text,
+            WINTER.text_strong,
+            WINTER.muted,
+            WINTER.label_muted,
+            WINTER.accent,
+            WINTER.accent_hover,
+            WINTER.accent_dim,
+            WINTER.on_accent,
+            WINTER.red,
+            WINTER.red_dim,
+            WINTER.blue,
+            WINTER.scroll_track,
+            WINTER.scroll_handle,
+            WINTER.scroll_handle_hover,
+        ] {
+            assert_ne!(colour, amber);
+            assert_ne!(colour, AMBER.accent_hover);
+            assert_ne!(colour, AMBER.scroll_handle_hover);
+            assert_ne!(colour, AMBER.accent_dim);
+        }
+    }
+
+    #[test]
+    fn effective_scheme_forces_winter_and_returns_to_the_saved_choice() {
+        set_winter_override(Some(true));
+        assert_eq!(effective_scheme(ColorScheme::Amber), ColorScheme::Winter);
+        assert_eq!(effective_scheme(ColorScheme::Classic), ColorScheme::Winter);
+        set_winter_override(Some(false));
+        assert_eq!(effective_scheme(ColorScheme::Amber), ColorScheme::Amber);
+        assert_eq!(effective_scheme(ColorScheme::Classic), ColorScheme::Classic);
+        assert_eq!(effective_scheme(ColorScheme::Winter), ColorScheme::Amber);
+        set_winter_override(None);
+    }
+
+    #[test]
+    fn winter_palette_meets_text_contrast() {
+        fn luminance(colour: Color32) -> f64 {
+            let channel = |value: u8| {
+                let value = value as f64 / 255.0;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(colour.r())
+                + 0.7152 * channel(colour.g())
+                + 0.0722 * channel(colour.b())
+        }
+        fn contrast(a: Color32, b: Color32) -> f64 {
+            let (la, lb) = (luminance(a), luminance(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        }
+        for surface in [WINTER.bg, WINTER.panel, WINTER.card] {
+            for text in [
+                WINTER.text,
+                WINTER.text_strong,
+                WINTER.muted,
+                WINTER.label_muted,
+                WINTER.accent,
+            ] {
+                assert!(
+                    contrast(text, surface) >= 4.5,
+                    "contrast {text:?} on {surface:?}"
+                );
+            }
+        }
+        assert!(contrast(WINTER.on_accent, WINTER.accent) >= 4.5);
+        assert!(contrast(WINTER.text, WINTER.accent_dim) >= 4.5);
+        assert!(contrast(WINTER.text, WINTER.card_selected) >= 4.5);
     }
 }

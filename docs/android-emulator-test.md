@@ -3,7 +3,7 @@
 The Android emulator test runs headless and proves two things on the AVD
 `Medium_Phone_API_37.0`:
 
-1. The in-app update installs Crafthost 0.4.7 over an installed 0.4.3 APK
+1. The in-app update installs Crafthost 0.4.7+2 over an installed 0.4.3 APK
    (the old APK stays available at `dist\crafthost-0.4.3-android.apk`).
 2. Crafthost 0.4.7 creates a Paper server in the private app folder without a
    `Read-only file system (os error 30)` error.
@@ -51,7 +51,7 @@ same folder.
 5. Finishes the Android package installer dialogs (install unknown apps when
    needed, Update this app?, Google Play Protect "Install without scanning")
    and checks `dumpsys package com.crafthost.android` for
-   `versionName=0.4.7` and `versionCode=407`.
+   `versionName=0.4.7` and `versionCode=408`.
 6. Starts the updated app, closes the What's new panel when it appears and
    checks that the main screen is visible.
 7. Taps Create a server, chooses Paper, unchecks Start the server automatically,
@@ -115,7 +115,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\android-emulator-tes
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\android-emulator-test.ps1 `
   -Avd Another_AVD -Sdk D:\Android\Sdk `
   -OldApkPath path\to\crafthost-0.4.3-android.apk `
-  -ExpectedVersion 0.4.7 -ExpectedVersionCode 407
+  -ExpectedVersion 0.4.7 -ExpectedVersionCode 408
 ```
 
 The old `-Headless` and `-ForceInstall` switches are still accepted but no

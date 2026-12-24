@@ -657,6 +657,8 @@ fn fixture_options(
     modrinth_base: Option<&str>,
     update_manifest: Option<&str>,
 ) -> Fixture {
+    // Panel colour assertions use the stored scheme; winter has its own test.
+    crate::theme::set_winter_override(Some(false));
     let root = Scratch::new(name);
     let server_dir = root.path().join("server");
     fs::create_dir_all(server_dir.join("world")).unwrap();
@@ -848,6 +850,28 @@ fn audit_actions(web: &PanelWeb) -> Vec<String> {
         .into_iter()
         .map(|entry| entry.action)
         .collect()
+}
+
+#[test]
+fn winter_theme_replaces_the_amber_accent_in_the_panel_stylesheets() {
+    let fx = fixture("winter-css");
+    crate::theme::set_winter_override(Some(true));
+    let css = fx.web.handle(&HttpRequest::new("GET", "/assets/panel.css"));
+    let text = css.body_text();
+    assert_eq!(css.status, 200);
+    assert!(text.contains("--accent: #9fc7e8"), "{text:.200}");
+    assert!(text.contains("--strong: #e8f2fb"));
+    assert!(
+        !text.contains("#d9a441"),
+        "amber must not reach the browser in winter"
+    );
+    assert!(!text.contains("217, 164, 65"));
+    assert!(text.contains("@keyframes winter-snow"));
+    let access = fx.web.handle(&HttpRequest::new("GET", "/access.css"));
+    let access_text = access.body_text();
+    assert!(access_text.contains("--accent: #9fc7e8"));
+    assert!(!access_text.contains("#d9a441"));
+    crate::theme::set_winter_override(Some(false));
 }
 
 #[test]

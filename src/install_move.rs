@@ -283,6 +283,16 @@ fn home_folder() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn exe_folder_for(host: Host, exe: &Path) -> Option<PathBuf> {
+    if host == Host::Windows {
+        let text = exe.to_string_lossy();
+        let index = text.rfind(['/', '\\'])?;
+        Some(PathBuf::from(&text[..index.max(1)]))
+    } else {
+        exe.parent().map(Path::to_path_buf)
+    }
+}
+
 /// Pure move plan. `dest_folder` is only used for `ToPortable`.
 pub fn plan_target_host(
     host: Host,
@@ -310,10 +320,8 @@ pub fn plan_target_host(
         }
         _ => return Err("Moving the installation is not available for this copy.".to_string()),
     };
-    let source_folder = exe
-        .parent()
-        .ok_or_else(|| "could not find the program folder.".to_string())?
-        .to_path_buf();
+    let source_folder = exe_folder_for(host, exe)
+        .ok_or_else(|| "could not find the program folder.".to_string())?;
     let name = target_exe_name(kind);
     match mode {
         MoveMode::ToInstalled => {
