@@ -84,13 +84,22 @@ chmod 755 "$DEBROOT/DEBIAN/postinst" "$DEBROOT/DEBIAN/postrm"
 dpkg-deb --build --root-owner-group "$DEBROOT" "$DIST/crafthost_${VERSION}_amd64.deb"
 
 # Fedora and openSUSE. rpmbuild adds the shared-library requirements itself.
+# RPM does not allow a hyphen in Version. A beta like 0.4.8-beta.1 becomes
+# Version 0.4.8 and Release 0.beta.1.1, which rpm orders below the stable
+# 0.4.8-1 package. The published file keeps the full version name.
+RPM_VERSION="${VERSION%%-*}"
+if [ "$RPM_VERSION" != "$VERSION" ]; then
+    RPM_RELEASE="0.${VERSION#*-}.1"
+else
+    RPM_RELEASE="1"
+fi
 RPMTOP="$BUILD/rpm"
 mkdir -p "$RPMTOP/SPECS" "$RPMTOP/BUILD" "$RPMTOP/BUILDROOT" "$RPMTOP/RPMS" "$RPMTOP/SRPMS"
 cat > "$RPMTOP/SPECS/crafthost.spec" <<EOF
 %global debug_package %{nil}
 Name: crafthost
-Version: $VERSION
-Release: 1
+Version: $RPM_VERSION
+Release: $RPM_RELEASE
 Summary: Native desktop Minecraft server manager
 License: Proprietary
 URL: https://github.com/Valekuriel/crafthost
