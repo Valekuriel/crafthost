@@ -21,6 +21,11 @@ Publisher: Valekuriel.
   loose copy moves to `~/.local/bin` only when that folder is already on PATH;
   deb and rpm packages and AppImages are not moved and say why. Moving is
   not available for the Android app.
+- Manual node setup is simpler. **Connect as node > Set up by hand** takes
+  the panel address and node token and starts the outbound agent right away,
+  with a short guide in the Nodes dialog. `crafthost node --panel <url>
+  --token <token>` saves the token for later starts. No port or firewall rule
+  is needed; the dialog says so.
 
 ## 0.4.7
 

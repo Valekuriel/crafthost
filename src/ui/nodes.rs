@@ -1540,7 +1540,7 @@ impl App {
                                                         .to_string()
                                                 }
                                             } else if shown_status == NodeStatus::Unknown {
-                                                "Node has not connected yet. Copy the token and start `crafthost node` on that machine."
+                                                "Node has not connected yet. On that device open Crafthost settings > Connect as node > Set up by hand and enter the panel address and node token."
                                                     .to_string()
                                             } else {
                                                 let shown_stats = stats.get(&record.id).cloned().or_else(|| {
@@ -1652,7 +1652,7 @@ impl App {
                         );
                         ui.label(
                             RichText::new(
-                                "Enter name, address, port and optional access token. Empty access token creates a fresh token once on add and keeps the current token on edit.",
+                                "Optional: add a node by hand. A name is enough. Address and port are only labels in the list; no port is opened or needed. Leave access token empty to create a new token once.",
                             )
                             .size(10.5)
                             .color(theme::muted()),
@@ -1737,6 +1737,29 @@ impl App {
                                         .color(theme::muted()),
                                 );
                             });
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Connect the node:").size(10.5).strong());
+                            ui.label(
+                                RichText::new(
+                                    "1. On the node device open Crafthost settings > Connect as node > Set up by hand and paste the copied token.",
+                                )
+                                .size(10.5)
+                                .color(theme::muted()),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "2. Enter the main computer address: https://127.0.0.1:8443 on this same computer, or the https:// address of the main computer. Click Connect with token.",
+                                )
+                                .size(10.5)
+                                .color(theme::muted()),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Or in a terminal on the node: `crafthost node --panel <main computer address> --token <token>`. The agent opens no port, so no firewall rule is needed.",
+                                )
+                                .size(10.5)
+                                .color(theme::muted()),
+                            );
                         }
                         help_text(
                             ui,
@@ -1772,7 +1795,7 @@ impl App {
                                 ui.label(RichText::new("Manual setup").size(12.5).strong());
                                 ui.label(
                                     RichText::new(
-                                        "Create a one-time join token here. Configure the same token on the node, then enter the node's HTTPS address and certificate fingerprint. Plain HTTP is refused for a remote address.",
+                                        "Legacy: only for an older node listener that has its own HTTPS address and certificate. For a normal node, use Add node by token above.",
                                     )
                                     .size(10.5)
                                     .color(theme::muted()),

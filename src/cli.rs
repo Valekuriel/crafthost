@@ -1150,9 +1150,23 @@ fn run_node_agent(
         .map_err(|error| {
             Failure::hint(
                 error,
-                "Copy the node token from the Nodes dialog in Crafthost into a token file, set CRAFTHOST_NODE_TOKEN, or pass --token.",
+                "Copy the node token from the Nodes dialog in Crafthost and pass it once with --token (it is saved for the next start), set CRAFTHOST_NODE_TOKEN, or put it into the token file.",
             )
         })?;
+    if (token.is_some() || env_token.is_some()) && token_file.is_none() {
+        if let Err(error) = crate::node::NodeToken::store(&dir, &resolved.token) {
+            crate::applog::info(&format!(
+                "Could not save the node token for the next start: {}",
+                crate::redact::text(&error)
+            ));
+        } else {
+            let _ = writeln!(
+                out,
+                "Saved the node token to {} for the next start.",
+                dir.join(crate::node::NODE_TOKEN_FILE).display()
+            );
+        }
+    }
     let node_name = match name.map(str::trim).filter(|name| !name.is_empty()) {
         Some(name) => name.to_string(),
         None => {

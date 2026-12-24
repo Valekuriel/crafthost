@@ -39,7 +39,7 @@ pub use agent_loop::{
 };
 pub use client::LoopbackClient;
 pub use connect::{
-    default_device_name, pair_with_code, pair_with_offers, save_pairing_result,
+    connect_manual, default_device_name, pair_with_code, pair_with_offers, save_pairing_result,
     start_pairing_agent, NodeAgentSettings, NodePairingResult, RunningPairingAgent,
 };
 pub use discovery::{discover_panels, ordered_urls, DiscoveryReply, DiscoveryResponder};
@@ -84,7 +84,7 @@ pub use tls::{
     certificate_fingerprint, client_config, fingerprint_matches, normalize_fingerprint,
     server_config, validate_endpoint, validate_remote_endpoint, Endpoint, TlsIdentity,
 };
-pub use token::NodeToken;
+pub use token::{NodeToken, NODE_TOKEN_FILE};
 pub use wire::{
     WireOperation, WireRequest, WireResponse, ENROLL_PATH, NODE_TOKEN_HEADER, PANEL_TOKEN_HEADER,
     PROTOCOL_VERSION, RPC_PATH,

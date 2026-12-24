@@ -26942,3 +26942,24 @@ fn connect_as_node_screen_has_code_field_and_clear_wrong_code_message() {
     assert!(harness.state().node_connect.open);
     assert!(harness.state().node_agent.is_none());
 }
+
+#[test]
+fn connect_as_node_offers_manual_setup_with_token() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![]);
+    app.identity_persisted = false;
+    app.open_node_connect();
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("Set up by hand").is_some(),
+        "the connect dialog must offer manual setup"
+    );
+    harness.get_by_label("Set up by hand").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Main computer address").is_some());
+    assert!(harness.query_by_label("Node token").is_some());
+    assert!(harness.query_by_label("Connect with token").is_some());
+}

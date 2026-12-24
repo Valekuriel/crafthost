@@ -15,6 +15,9 @@ pub struct NodeConnectUi {
     pub open: bool,
     pub code: String,
     pub name: String,
+    /// Manual setup: panel address and node token typed from the main computer.
+    pub manual_panel_url: String,
+    pub manual_token: String,
     pub error: Option<String>,
     pub notice: Option<String>,
     pub pair_task: Async<node::NodePairingResult>,
@@ -172,6 +175,42 @@ impl App {
         }
     }
 
+    /// Connects with the typed panel address and node token, starts the
+    /// outbound agent and keeps the connection for later starts.
+    pub fn connect_node_with_token(&mut self) {
+        self.node_connect.error = None;
+        self.node_connect.notice = None;
+        let dir = crate::model::data_dir();
+        match node::connect_manual(
+            &self.node_connect.manual_panel_url,
+            &self.node_connect.manual_token,
+            &self.node_connect.name,
+            &dir,
+        ) {
+            Ok(connected) => {
+                self.node_agent = None;
+                match node::start_pairing_agent(&connected.settings, &dir) {
+                    Ok(agent) => {
+                        self.node_agent = Some(agent);
+                        self.node_connect.paired = Some(connected.settings.clone());
+                        self.node_connect.manual_token.clear();
+                        self.node_connect.notice = Some(format!(
+                            "Connected as {} to {}. This device now reports its load to the main computer.",
+                            connected.name, connected.panel_url
+                        ));
+                    }
+                    Err(error) => {
+                        self.node_connect.paired = Some(connected.settings.clone());
+                        self.node_connect.error = Some(format!(
+                            "Connected, but the node agent could not start: {error}"
+                        ));
+                    }
+                }
+            }
+            Err(error) => self.node_connect.error = Some(error),
+        }
+    }
+
     /// The "Connect as node" dialog with code field, device name and clear
     /// wrong/expired/used messages.
     pub fn node_connect_dialog(&mut self, ctx: &egui::Context) {
@@ -185,7 +224,10 @@ impl App {
         let mut open = self.node_connect.open;
         let mut code = self.node_connect.code.clone();
         let mut name = self.node_connect.name.clone();
+        let mut manual_panel_url = self.node_connect.manual_panel_url.clone();
+        let mut manual_token = self.node_connect.manual_token.clone();
         let mut connect_clicked = false;
+        let mut manual_connect_clicked = false;
         let mut close_clicked = false;
         let error = self.node_connect.error.clone();
         let notice = self.node_connect.notice.clone();
@@ -280,6 +322,44 @@ impl App {
                         );
                     }
                 });
+                ui.add_space(8.0);
+                ui.separator();
+                egui::CollapsingHeader::new("Set up by hand")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                "Use this when the main computer is not found by code. On the main computer open Settings > Nodes > Add node by token, copy the token and copy the panel address. No port or firewall rule is needed: this device connects out to the main computer.",
+                            )
+                            .size(10.5)
+                            .color(theme::muted()),
+                        );
+                        ui.add_space(4.0);
+                        labelled_field(
+                            ui,
+                            "Main computer address",
+                            &mut manual_panel_url,
+                            280.0,
+                        );
+                        ui.label(
+                            RichText::new(
+                                "For example https://127.0.0.1:8443 on this same computer, or the https:// address of the main computer.",
+                            )
+                            .size(10.0)
+                            .color(theme::muted()),
+                        );
+                        ui.add_space(4.0);
+                        labelled_field(ui, "Node token", &mut manual_token, 280.0);
+                        ui.add_space(6.0);
+                        let can_manual = !running
+                            && !manual_panel_url.trim().is_empty()
+                            && !manual_token.trim().is_empty();
+                        ui.add_enabled_ui(can_manual, |ui| {
+                            if theme::primary_button(ui, "Connect with token").clicked() {
+                                manual_connect_clicked = true;
+                            }
+                        });
+                    });
             });
 
         if close_clicked {
@@ -288,6 +368,11 @@ impl App {
         self.node_connect.open = open;
         self.node_connect.code = code;
         self.node_connect.name = name;
+        self.node_connect.manual_panel_url = manual_panel_url;
+        self.node_connect.manual_token = manual_token;
+        if manual_connect_clicked {
+            self.connect_node_with_token();
+        }
         if connect_clicked && !self.node_connect.pair_task.running() {
             self.node_connect.error = None;
             self.node_connect.notice = None;

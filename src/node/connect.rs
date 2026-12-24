@@ -48,7 +48,7 @@ impl NodeAgentSettings {
         };
         let settings: Self = serde_json::from_str(&text)
             .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-        if settings.panel_url.trim().is_empty() || settings.panel_fingerprint.trim().is_empty() {
+        if settings.panel_url.trim().is_empty() {
             return Err(format!("{} is incomplete", path.display()));
         }
         Ok(Some(settings))
@@ -224,6 +224,67 @@ struct ErrorBody {
     error: Option<String>,
 }
 
+/// Connects this device to a main computer with a panel address and node
+/// token typed by hand. No discovery or pairing gateway is used. A loopback
+/// HTTPS address pins the local panel certificate; a remote HTTPS address uses
+/// the normal system trust store. The token is saved for later starts.
+pub fn connect_manual(
+    panel_url: &str,
+    token: &str,
+    name: &str,
+    dir: &Path,
+) -> Result<NodePairingResult, String> {
+    let url = panel_url.trim().trim_end_matches('/').to_string();
+    if url.is_empty() {
+        return Err(
+            "Enter the address of the main computer, for example https://127.0.0.1:8443."
+                .to_string(),
+        );
+    }
+    let lower = url.to_ascii_lowercase();
+    let is_https = lower.starts_with("https://");
+    let is_loopback_http = lower.starts_with("http://127.0.0.1:")
+        || lower.starts_with("http://localhost:")
+        || lower.starts_with("http://[::1]:");
+    if !is_https && !is_loopback_http {
+        return Err(
+            "Use the https:// address of the main computer. Plain http is only allowed on this computer (127.0.0.1)."
+                .to_string(),
+        );
+    }
+    let token = token.trim();
+    if !valid_token(token) {
+        return Err(
+            "That node token is not valid. Copy the 64-character token from the Nodes dialog on the main computer."
+                .to_string(),
+        );
+    }
+    let identity = crate::node::ensure_identity(dir)
+        .map_err(|error| format!("could not load the node identity: {error}"))?;
+    let platform = crate::node::platform_label().to_string();
+    let name = name.trim();
+    let name: String = if name.is_empty() {
+        default_device_name()
+    } else {
+        name.chars().take(64).collect()
+    };
+    let fingerprint = crate::node::loopback_panel_fingerprint(&url, dir)?.unwrap_or_default();
+    let settings = NodeAgentSettings {
+        panel_url: url.clone(),
+        panel_fingerprint: fingerprint,
+        name: name.clone(),
+        node_id: identity.id,
+    };
+    save_pairing_result(dir, token, &settings)?;
+    Ok(NodePairingResult {
+        panel_url: url,
+        node_id: settings.node_id.clone(),
+        name,
+        platform,
+        settings,
+    })
+}
+
 /// Stores the long-lived node token and the panel settings after pairing.
 pub fn save_pairing_result(
     dir: &Path,
@@ -271,8 +332,9 @@ pub fn start_pairing_agent(
     let token = resolve_token(None, None, None, data_dir)
         .map_err(|error| format!("could not load the node token: {error}"))?;
     let config = AgentConfig::new(&settings.panel_url, &token.token, &settings.name);
-    let transport =
-        HttpAgentTransport::with_panel_fingerprint(Some(settings.panel_fingerprint.clone()));
+    let pin = (!settings.panel_fingerprint.trim().is_empty())
+        .then(|| settings.panel_fingerprint.clone());
+    let transport = HttpAgentTransport::with_panel_fingerprint(pin);
     let backend = SystemBackend::new(data_dir);
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);

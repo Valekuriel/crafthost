@@ -388,3 +388,55 @@ impl IdentityTestExt for LoopbackClient {
             .to_string()
     }
 }
+
+#[test]
+fn manual_connect_saves_token_and_pins_local_panel_certificate() {
+    let dir = scratch("manual-connect");
+    fs::write(dir.join("panel_tls_cert.der"), b"local-panel-cert").unwrap();
+    let token = "a".repeat(64);
+    let result =
+        crate::node::connect_manual("https://127.0.0.1:8443/", &token, "  ", &dir).unwrap();
+    assert_eq!(result.panel_url, "https://127.0.0.1:8443");
+    assert_eq!(
+        result.settings.panel_fingerprint,
+        crate::minecraft::sha256_hex(b"local-panel-cert")
+    );
+    assert!(!result.name.is_empty());
+    let saved = crate::node::NodeAgentSettings::load(&dir)
+        .unwrap()
+        .expect("saved settings");
+    assert_eq!(saved.panel_url, result.panel_url);
+    assert_eq!(saved.node_id, result.node_id);
+    assert_eq!(
+        NodeToken::load_or_create(&dir).unwrap().as_str(),
+        token,
+        "the typed node token is kept for the next start"
+    );
+}
+
+#[test]
+fn manual_connect_uses_system_trust_for_remote_https_and_rejects_bad_input() {
+    let dir = scratch("manual-connect-remote");
+    let token = "b".repeat(64);
+    let result =
+        crate::node::connect_manual("https://panel.example.org/", &token, "Laptop", &dir).unwrap();
+    assert!(
+        result.settings.panel_fingerprint.is_empty(),
+        "a remote https panel with a public certificate must use the system trust store"
+    );
+    assert_eq!(result.name, "Laptop");
+    assert!(crate::node::NodeAgentSettings::load(&dir)
+        .unwrap()
+        .unwrap()
+        .panel_fingerprint
+        .is_empty());
+    assert!(crate::node::connect_manual("", &token, "", &dir)
+        .unwrap_err()
+        .contains("address"));
+    assert!(crate::node::connect_manual("http://192.168.1.5:8443", &token, "", &dir)
+        .unwrap_err()
+        .contains("https"));
+    assert!(crate::node::connect_manual("https://panel.example.org", "short", "", &dir)
+        .unwrap_err()
+        .contains("64"));
+}

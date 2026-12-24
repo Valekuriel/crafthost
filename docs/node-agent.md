@@ -57,75 +57,41 @@ gateway stops when Crafthost closes.
 4. Click **Add with token** and then **Copy token**. The token is shown once;
    the panel stores only its SHA-256 hash.
 
-## 2. Give the token to the node
+## 2. Connect the node (recommended: in the app)
 
-Use one of these three ways. The token must be 64 hex characters. Never put
-the token in a shell history or a log on a shared machine if you can avoid it.
+On the device that becomes the node, open **Connect as node** (Android app, or
+desktop **Settings > Node**), expand **Set up by hand**, enter the main
+computer address and paste the node token, then click **Connect with token**.
 
-### Token file (recommended)
+- Same computer as the panel: address `https://127.0.0.1:8443`.
+- Another computer: the panel's reachable `https://` address (TLS reverse
+  proxy or tunnel). Remote HTTPS uses the system trust store.
+- No port is opened on the node and no firewall rule is added.
 
-Linux:
+The app saves `node_agent.json` and the node token in the data folder, starts
+the outbound agent right away and resumes it at the next app start.
 
-```sh
-install -d -m 700 "$HOME/.local/share/crafthost"
-printf '%s\n' 'PASTE_NODE_TOKEN_HERE' > "$HOME/.local/share/crafthost/node_token"
-chmod 600 "$HOME/.local/share/crafthost/node_token"
-```
+## 3. Or start the agent from a terminal
 
-Windows PowerShell:
-
-```powershell
-New-Item -ItemType Directory -Force "$env:APPDATA\Crafthost" | Out-Null
-Set-Content -NoNewline "$env:APPDATA\Crafthost\node_token" "PASTE_NODE_TOKEN_HERE"
-```
-
-The default token file is `node_token` in the Crafthost data folder. Use
-`--token-file <path>` to choose another location.
-
-### Environment variable
-
-Linux:
-
-```sh
-export CRAFTHOST_NODE_TOKEN='PASTE_NODE_TOKEN_HERE'
-crafthost node --panel https://panel.example.org
-```
-
-Windows PowerShell:
-
-```powershell
-$env:CRAFTHOST_NODE_TOKEN = 'PASTE_NODE_TOKEN_HERE'
-crafthost node --panel https://panel.example.org
-```
-
-### Argument
+One command is enough:
 
 ```sh
 crafthost node --panel https://panel.example.org --token PASTE_NODE_TOKEN_HERE
 ```
 
-An argument can be visible in the process list. Prefer the token file or the
-environment for long-running use.
-
-## 3. Start the agent
-
-Linux:
+`--token` is saved to `node_token` in the data folder, so later starts only
+need:
 
 ```sh
-crafthost node --panel https://panel.example.org --token-file "$HOME/.local/share/crafthost/node_token"
+crafthost node --panel https://panel.example.org
 ```
 
-Windows PowerShell:
-
-```powershell
-& "$env:APPDATA\Crafthost\crafthost.exe" node --panel https://panel.example.org --token-file "$env:APPDATA\Crafthost\node_token"
-```
-
-On the same computer as the panel:
-
-```sh
-crafthost node --panel https://127.0.0.1:8443 --token-file "$HOME/.local/share/crafthost/node_token"
-```
+On the same computer as the panel use `--panel https://127.0.0.1:8443`.
+Instead of `--token` you can set `CRAFTHOST_NODE_TOKEN` or put the token into
+the token file (`~/.local/share/crafthost/node_token` on Linux,
+`%APPDATA%\Crafthost
+ode_token` on Windows) and pass `--token-file <path>`
+for another location.
 
 Useful options:
 
@@ -171,8 +137,10 @@ a heartbeat.
 
 1. In the desktop Nodes dialog, click **Rotate token** on the remote node.
 2. Copy the new token with **Copy token**. It is shown once.
-3. Replace the token in the node's token file or environment.
-4. Restart the agent on the node.
+3. On the node, run `crafthost node --panel <panel URL> --token <new token>`
+   once (saves the token), open **Set up by hand** in the app and connect
+   again, or update the token file or environment.
+4. Restart the agent on the node if it runs from a terminal.
 
 The old token stops working at once. An agent that still uses it gets HTTP 401
 with a clear console message and keeps retrying with backoff; the panel keeps
