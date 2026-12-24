@@ -143,16 +143,22 @@ impl App {
 }
 
 fn report_body(ui: &mut egui::Ui, report: &Report) {
-    ui.label(
-        RichText::new(format!(
+    let heading = match &report.source_software {
+        Some(source) if *source != report.software => format!(
+            "{} {} to {} {}",
+            source.label(),
+            report.source_version,
+            report.software.label(),
+            report.target_version
+        ),
+        _ => format!(
             "{} to Minecraft {} ({})",
             report.source_version,
             report.target_version,
             report.software.label()
-        ))
-        .size(15.0)
-        .strong(),
-    );
+        ),
+    };
+    ui.label(RichText::new(heading).size(15.0).strong());
     ui.label(
         RichText::new(format!(
             "{} - {} - {} checked",
@@ -211,11 +217,20 @@ fn report_body(ui: &mut egui::Ui, report: &Report) {
     ui.add_space(4.0);
     ui.label(
         RichText::new(format!(
-            "Content: {moved} changed - {kept} kept - {disabled} disabled - {skipped} skipped"
+            "Content: {moved} replaced with a matching build - {kept} kept - {disabled} moved to the disabled folder - {skipped} skipped"
         ))
         .size(11.5)
         .color(theme::accent()),
     );
+    if disabled > 0 {
+        ui.label(
+            RichText::new(
+                "Disabled files are kept in plugins-disabled/ or mods-disabled/ and are not deleted. The safety backup above has the original state.",
+            )
+            .size(10.5)
+            .color(theme::muted()),
+        );
+    }
 
     ui.add_space(6.0);
     ui.separator();

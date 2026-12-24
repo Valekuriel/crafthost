@@ -2656,9 +2656,12 @@
     }
     const summary = report.summary || {};
     $('switch-report-summary').textContent =
-      `Content: ${summary.changed || 0} changed - ${summary.kept || 0} kept - ${summary.disabled || 0} disabled - ${summary.skipped || 0} skipped`;
+      `Content: ${summary.changed || 0} replaced with a matching build - ${summary.kept || 0} kept - ${summary.disabled || 0} moved to the disabled folder (not deleted) - ${summary.skipped || 0} skipped`;
     $('switch-report-backup').textContent = `Safety backup: ${report.backup || ''}`;
     const details = [];
+    if (report.source_software && report.source_software !== report.software) {
+      details.push(`Loader changed from ${report.source_software} ${report.source_version || ''} to ${report.software} ${report.target_version || ''}`.trim());
+    }
     if (report.previous_jar) details.push(`Previous jar: ${report.previous_jar}`);
     if (report.loader_build) details.push(`Loader build: ${report.loader_build}`);
     $('switch-report-loader').textContent = details.join(' · ');

@@ -964,6 +964,7 @@ pub struct SwitchReportView {
     pub source_version: String,
     pub target_version: String,
     pub software: String,
+    pub source_software: Option<String>,
     pub backup: String,
     pub previous_jar: Option<String>,
     pub target_jar: String,
@@ -1019,6 +1020,9 @@ fn switch_report_view(report: &Report) -> SwitchReportView {
         source_version: report.source_version.clone(),
         target_version: report.target_version.clone(),
         software: report.software.label().to_string(),
+        source_software: report
+            .source_software
+            .map(|source| source.label().to_string()),
         backup: report.backup.to_string_lossy().into_owned(),
         previous_jar: report
             .previous_jar
@@ -6331,6 +6335,7 @@ impl PanelService {
             dir: server.dir.clone(),
             jar_name: jar,
             source_version: server.version.clone(),
+            source_software: parse_switch_software(&server.software),
             target_version: entry,
             software: target_software,
             java,

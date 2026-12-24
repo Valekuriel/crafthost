@@ -225,6 +225,10 @@ pub struct Report {
     pub source_version: String,
     pub target_version: String,
     pub software: Software,
+    /// Software the server used before the switch. Old reports without this
+    /// field fall back to showing only the target software.
+    #[serde(default)]
+    pub source_software: Option<Software>,
     pub backup: PathBuf,
     pub previous_jar: Option<PathBuf>,
     pub assets: Assets,
@@ -414,21 +418,45 @@ fn find_record<'a>(records: &'a [InstallRecord], file_name: &str) -> Option<&'a 
         .find(|record| record.file_name.eq_ignore_ascii_case(file_name))
 }
 
+/// True when the target loader runs files built for the source loader without
+/// a separate build. Quilt loads Fabric mods; no other cross-loader pair is
+/// assumed here, because Forge, NeoForge and Fabric mods are not compatible.
+pub fn loader_accepts(source: Option<&Software>, target: &Software) -> bool {
+    matches!((source, target), (Some(Software::Fabric), Software::Quilt))
+}
+
+fn same_loader(source: Option<&Software>, target: &Software) -> bool {
+    source.is_some_and(|source| source.flavor() == target.flavor())
+}
+
+/// Moves the file to the matching disabled folder. The file is kept there and
+/// never deleted, so the switch can be undone and the owner can inspect it.
+fn disabled_note(family: ContentFamily) -> String {
+    format!(
+        "The old file was moved to {}/ and not deleted.",
+        family.disabled_folder()
+    )
+}
+
 /// The pure content rule. It is deliberately independent of the filesystem and
-/// the network so the plugin/mod, same-family, matching-build and no-build cases
-/// can be tested without a server.
+/// the network so the plugin/mod, same-family, loader-change, matching-build
+/// and no-build cases can be tested without a server.
 pub fn decide_content(
     file: &ContentFile,
+    source: Option<&Software>,
+    source_version: &str,
     target: &Software,
     target_version: &str,
-    source_version: &str,
     lookup: ContentLookup,
 ) -> ContentDecision {
     let same_family = file.family == target.family();
+    let same_version = source_version.trim() == target_version.trim();
+    let loader_kept = same_loader(source, target);
+    let loader_compatible = loader_accepts(source, target);
     match lookup {
         ContentLookup::NotNeeded => ContentDecision::Keep {
             reason: format!(
-                "Same {} family and Minecraft version; the file still applies.",
+                "Same {} family, loader and Minecraft version; the file still applies.",
                 file.family.label()
             ),
         },
@@ -451,43 +479,78 @@ pub fn decide_content(
                 target_version
             ),
         },
-        ContentLookup::NoMatch => ContentDecision::Disable {
-            reason: if same_family {
-                format!(
-                    "No {} build for {} {} was found on Modrinth; the old file was disabled.",
-                    target.family().label(),
-                    target.label(),
-                    target_version
-                )
-            } else {
-                format!(
-                    "No {} build for {} {} was found on Modrinth. A {} cannot load on {}; the old file was disabled.",
-                    target.family().label(),
-                    target.label(),
-                    target_version,
-                    file.family.label(),
-                    target.label()
-                )
-            },
-        },
-        ContentLookup::Unavailable(error) => ContentDecision::Disable {
-            reason: format!(
-                "Could not check Modrinth for a {} build: {error}. The old file was disabled to be safe.",
-                target.family().label()
-            ),
-        },
-        ContentLookup::UnknownProject => {
-            if same_family && source_version.trim() == target_version.trim() {
+        ContentLookup::NoMatch => {
+            if same_family && same_version && loader_compatible {
                 ContentDecision::Keep {
                     reason: format!(
-                        "Same {} family and Minecraft version; no project record was needed.",
-                        file.family.label()
+                        "No separate {} build was found on Modrinth, but {} loads {} files; the existing file stays active.",
+                        target.label(),
+                        target.label(),
+                        source.copied().map(Software::label).unwrap_or("the old loader")
+                    ),
+                }
+            } else if same_family {
+                ContentDecision::Disable {
+                    reason: format!(
+                        "No {} build for {} {} was found on Modrinth. {}",
+                        target.family().label(),
+                        target.label(),
+                        target_version,
+                        disabled_note(file.family)
                     ),
                 }
             } else {
                 ContentDecision::Disable {
-                    reason: "No Modrinth project record was found, so a target build could not be checked without guessing. The old file was disabled."
-                        .to_string(),
+                    reason: format!(
+                        "No {} build for {} {} was found on Modrinth. A {} cannot load on {}. {}",
+                        target.family().label(),
+                        target.label(),
+                        target_version,
+                        file.family.label(),
+                        target.label(),
+                        disabled_note(file.family)
+                    ),
+                }
+            }
+        }
+        ContentLookup::Unavailable(error) => ContentDecision::Disable {
+            reason: format!(
+                "Could not check Modrinth for a {} build: {error}. {} It was disabled to be safe.",
+                target.family().label(),
+                disabled_note(file.family)
+            ),
+        },
+        ContentLookup::UnknownProject => {
+            if same_family && same_version && loader_kept {
+                ContentDecision::Keep {
+                    reason: format!(
+                        "Same {} family, loader and Minecraft version; no project record was needed.",
+                        file.family.label()
+                    ),
+                }
+            } else if same_family && same_version && loader_compatible {
+                ContentDecision::Keep {
+                    reason: format!(
+                        "{} loads {} files; no project record was needed for the same Minecraft version.",
+                        target.label(),
+                        source.copied().map(Software::label).unwrap_or("the old loader")
+                    ),
+                }
+            } else if same_family {
+                ContentDecision::Disable {
+                    reason: format!(
+                        "The loader changed. No Modrinth project record was found, so a {} build could not be checked without guessing. {}",
+                        target.label(),
+                        disabled_note(file.family)
+                    ),
+                }
+            } else {
+                ContentDecision::Disable {
+                    reason: format!(
+                        "No Modrinth project record was found, so a {} build could not be checked without guessing. {}",
+                        target.family().label(),
+                        disabled_note(file.family)
+                    ),
                 }
             }
         }
@@ -496,12 +559,16 @@ pub fn decide_content(
 
 /// Reads the same project's versions and accepts only an exact target loader
 /// and game-version match. A nearest older or newer build is not installed.
+/// A loader change always queries Modrinth, even at the same Minecraft
+/// version, so Forge mods are not left in a Fabric folder or the other way
+/// round.
 pub fn lookup_content(
     file: &ContentFile,
     record: Option<&InstallRecord>,
+    source: Option<&Software>,
+    source_version: &str,
     target: &Software,
     target_version: &str,
-    source_version: &str,
     modrinth_base: &str,
 ) -> ContentLookup {
     let Some(record) = record else {
@@ -510,7 +577,10 @@ pub fn lookup_content(
     if record.slug.trim().is_empty() {
         return ContentLookup::UnknownProject;
     }
-    if file.family == target.family() && source_version.trim() == target_version.trim() {
+    if file.family == target.family()
+        && source_version.trim() == target_version.trim()
+        && same_loader(source, target)
+    {
         return ContentLookup::NotNeeded;
     }
     let versions = match content_source::project_versions(modrinth_base, &record.slug) {
@@ -1280,6 +1350,7 @@ pub fn migrate(
     dir: &Path,
     jar_name: &str,
     source_version: &str,
+    source_software: Option<Software>,
     entry: &VersionEntry,
     software: Software,
     context: &SwitchContext,
@@ -1290,6 +1361,7 @@ pub fn migrate(
         dir,
         jar_name,
         source_version,
+        source_software,
         entry,
         software,
         context,
@@ -1307,6 +1379,7 @@ pub fn migrate_cancellable(
     dir: &Path,
     jar_name: &str,
     source_version: &str,
+    source_software: Option<Software>,
     entry: &VersionEntry,
     software: Software,
     context: &SwitchContext,
@@ -1345,13 +1418,21 @@ pub fn migrate_cancellable(
         let lookup = lookup_content(
             file,
             record.as_ref(),
+            source_software.as_ref(),
+            source_version,
             &software,
             &entry.id,
-            source_version,
             context.modrinth_base,
         );
         ensure_not_cancelled(cancel.as_ref(), Some(&backup))?;
-        let decision = decide_content(file, &software, &entry.id, source_version, lookup);
+        let decision = decide_content(
+            file,
+            source_software.as_ref(),
+            source_version,
+            &software,
+            &entry.id,
+            lookup,
+        );
         plans.push((file.clone(), record, decision));
         progress(
             0.10 + 0.14 * ((index + 1) as f32 / content_files.len().max(1) as f32),
@@ -1421,6 +1502,26 @@ pub fn migrate_cancellable(
     if content_files.is_empty() {
         notes.push("No active plugins or mods were found.".to_string());
     }
+    if let Some(source) = source_software {
+        if source.flavor() != software.flavor() {
+            notes.push(format!(
+                "Loader changed from {} to {}; matching builds were checked for {} and incompatible files were moved to the disabled folder.",
+                source.label(),
+                software.label(),
+                software.label()
+            ));
+        }
+    }
+    let disabled = content
+        .iter()
+        .filter(|outcome| outcome.action == ContentAction::Disabled)
+        .count();
+    if disabled > 0 {
+        notes.push(format!(
+            "{disabled} file(s) were disabled for the new loader and moved to plugins-disabled/ or mods-disabled/. Nothing was deleted; the safety backup is at {}.",
+            backup.display()
+        ));
+    }
     if content.iter().any(|outcome| {
         outcome.action == ContentAction::Disabled
             && outcome.reason.contains("Could not check Modrinth")
@@ -1436,6 +1537,7 @@ pub fn migrate_cancellable(
         source_version: source_version.to_string(),
         target_version: entry.id.clone(),
         software,
+        source_software,
         backup,
         previous_jar: installed.previous_jar,
         assets: after,
@@ -1585,10 +1687,92 @@ mod tests {
         let file = content_file(ContentFamily::Mods, "Example.jar");
         let decision = decide_content(
             &file,
+            Some(&Software::Quilt),
+            "1.21.4",
             &Software::Quilt,
             "1.21.4",
-            "1.21.4",
             ContentLookup::NotNeeded,
+        );
+        assert!(matches!(decision, ContentDecision::Keep { .. }));
+    }
+
+    #[test]
+    fn a_loader_change_disables_unmatched_mods_at_the_same_version() {
+        let file = content_file(ContentFamily::Mods, "FabricMod.jar");
+        for target in [Software::Forge, Software::NeoForge] {
+            let decision = decide_content(
+                &file,
+                Some(&Software::Fabric),
+                "1.21.4",
+                &target,
+                "1.21.4",
+                ContentLookup::UnknownProject,
+            );
+            match decision {
+                ContentDecision::Disable { reason } => {
+                    assert!(reason.contains("loader changed"), "{reason}");
+                    assert!(reason.contains("mods-disabled/"), "{reason}");
+                    assert!(reason.contains("not deleted"), "{reason}");
+                }
+                other => panic!("expected a disable, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn quilt_keeps_a_fabric_mod_without_a_separate_quilt_build() {
+        let file = content_file(ContentFamily::Mods, "FabricMod.jar");
+        let decision = decide_content(
+            &file,
+            Some(&Software::Fabric),
+            "1.21.4",
+            &Software::Quilt,
+            "1.21.4",
+            ContentLookup::NoMatch,
+        );
+        match decision {
+            ContentDecision::Keep { reason } => {
+                assert!(reason.contains("Quilt loads Fabric files"), "{reason}");
+            }
+            other => panic!("expected a keep, got {other:?}"),
+        }
+        // A newer Minecraft version still needs a matching build; the loader
+        // compatibility is not a free pass around the game version check.
+        let decision = decide_content(
+            &file,
+            Some(&Software::Fabric),
+            "1.21.3",
+            &Software::Quilt,
+            "1.21.4",
+            ContentLookup::NoMatch,
+        );
+        assert!(matches!(decision, ContentDecision::Disable { .. }));
+    }
+
+    #[test]
+    fn quilt_mods_do_not_stay_in_a_fabric_server() {
+        let file = content_file(ContentFamily::Mods, "QuiltMod.jar");
+        let decision = decide_content(
+            &file,
+            Some(&Software::Quilt),
+            "1.21.4",
+            &Software::Fabric,
+            "1.21.4",
+            ContentLookup::UnknownProject,
+        );
+        assert!(matches!(decision, ContentDecision::Disable { .. }));
+    }
+
+    #[test]
+    fn same_loader_same_version_keeps_an_unrecorded_file() {
+        let file = content_file(ContentFamily::Mods, "Mod.jar");
+        let decision = decide_content(
+            &file,
+            Some(&Software::Fabric),
+            "1.21.4",
+            &Software::Fabric,
+            "1.21.4",
+            ContentLookup::UnknownProject,
         );
         assert!(matches!(decision, ContentDecision::Keep { .. }));
     }
@@ -1598,8 +1782,9 @@ mod tests {
         let file = content_file(ContentFamily::Plugins, "Plugin.jar");
         let decision = decide_content(
             &file,
-            &Software::Fabric,
+            Some(&Software::Fabric),
             "1.21.4",
+            &Software::Fabric,
             "1.21.4",
             ContentLookup::Match {
                 version: Box::new(version("v2", "1.21.4", "fabric")),
@@ -1626,8 +1811,9 @@ mod tests {
         let file = content_file(ContentFamily::Plugins, "Plugin.jar");
         let decision = decide_content(
             &file,
-            &Software::Forge,
+            Some(&Software::Paper),
             "1.21.4",
+            &Software::Forge,
             "1.21.4",
             ContentLookup::NoMatch,
         );
@@ -1645,8 +1831,9 @@ mod tests {
         let file = content_file(ContentFamily::Mods, "Example.jar");
         let decision = decide_content(
             &file,
-            &Software::Fabric,
+            Some(&Software::Fabric),
             "1.21.4",
+            &Software::Fabric,
             "1.21.4",
             ContentLookup::Unavailable("network down".to_string()),
         );
@@ -1664,8 +1851,9 @@ mod tests {
         let file = content_file(ContentFamily::Plugins, "Plugin.jar");
         let decision = decide_content(
             &file,
-            &Software::NeoForge,
+            Some(&Software::Paper),
             "1.21.4",
+            &Software::NeoForge,
             "1.21.4",
             ContentLookup::UnknownProject,
         );
@@ -1688,6 +1876,7 @@ mod tests {
             source_version: "1.21.4".to_string(),
             target_version: "1.21.5".to_string(),
             software: Software::Fabric,
+            source_software: None,
             backup: dir.join("backup.zip"),
             previous_jar: None,
             assets: Assets::default(),
@@ -1801,6 +1990,7 @@ mod tests {
             &dir,
             "server.jar",
             "26.3",
+            None,
             &entry,
             Software::Vanilla,
             &context,
@@ -1849,6 +2039,7 @@ mod tests {
             &dir,
             "server.jar",
             "26.3",
+            None,
             &entry,
             Software::Paper,
             &context,
@@ -1908,6 +2099,7 @@ mod tests {
             &dir,
             "server.jar",
             "26.3",
+            None,
             &entry,
             Software::Vanilla,
             &context,

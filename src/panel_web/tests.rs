@@ -491,6 +491,7 @@ impl Node for FakeNode {
                     source_version: request.source_version.clone(),
                     target_version: request.target_version.id.clone(),
                     software: request.software,
+                    source_software: request.source_software,
                     backup,
                     previous_jar: Some(
                         request

@@ -3,6 +3,17 @@
 Release notes for Crafthost 0.4.7, containing only the changes since 0.4.6.
 Publisher: Valekuriel.
 
+## Unreleased
+
+- Switching the loader (Fabric, Quilt, Forge, NeoForge) at the same
+  Minecraft version now checks every active plugin and mod on Modrinth for the
+  new loader instead of keeping the old files. A matching build is downloaded
+  and replaces the old file. Incompatible or unknown files are moved to
+  `plugins-disabled/` or `mods-disabled/` and are never deleted; the safety
+  backup is written first. Quilt keeps Fabric mods when it has no separate
+  Quilt build for the same Minecraft version. The switch report now names the
+  old and new loader and explains where disabled files went.
+
 ## 0.4.7
 
 This is a mandatory update.

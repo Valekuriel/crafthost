@@ -100,6 +100,10 @@ pub struct MigrateRequest {
     pub dir: PathBuf,
     pub jar_name: String,
     pub source_version: String,
+    /// Software the server used before the switch. Missing in older requests,
+    /// which then treat the source loader as unknown and check content safely.
+    #[serde(default)]
+    pub source_software: Option<Software>,
     pub target_version: VersionEntry,
     pub software: Software,
     pub java: Option<String>,

@@ -353,6 +353,7 @@ impl Node for LocalNode {
                     &request.dir,
                     &request.jar_name,
                     &request.source_version,
+                    request.source_software,
                     &request.target_version,
                     request.software,
                     &context,

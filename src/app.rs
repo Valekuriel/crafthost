@@ -10921,6 +10921,11 @@ impl App {
             None
         };
         let source_version = cfg.version.clone();
+        let source_software = if Software::is_supported_software(&cfg.software) {
+            Some(Software::from_label(&cfg.software))
+        } else {
+            None
+        };
         // Vanilla and Paper use the canonical server.jar. Loader targets ignore
         // this name and read the launcher jar from their own staged install. An
         // args-file Forge/NeoForge server may not have a configured jar.
@@ -10981,6 +10986,7 @@ impl App {
                     &dir,
                     &jar,
                     &source_version,
+                    source_software,
                     &entry,
                     software,
                     &context,

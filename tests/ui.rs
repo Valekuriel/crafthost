@@ -14390,6 +14390,7 @@ fn switch_dialog_and_saved_report_are_readable() {
         source_version: "1.21.4".to_string(),
         target_version: "1.21.5".to_string(),
         software: crafthost::migration::Software::Fabric,
+        source_software: Some(crafthost::migration::Software::Paper),
         backup: dir.join("switch-backup.zip"),
         previous_jar: Some(dir.join("server.jar.previous-1.21.4")),
         assets: crafthost::migration::inspect(&dir),
