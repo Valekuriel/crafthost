@@ -102,6 +102,10 @@ impl App {
                         gap(ui);
                         section_title(ui, "Updates");
                         self.update_card(ui);
+                        if !android {
+                            gap(ui);
+                            self.installation_card(ui);
+                        }
                         gap(ui);
                         section_title(ui, "Devices & downloads");
                         self.downloads_card(ui);
@@ -1066,6 +1070,107 @@ impl App {
             if let Err(error) = (self.panel_url_opener)(&url) {
                 self.toast(error, true);
             }
+        }
+    }
+
+    /// Installed (on PATH) versus portable, with a one-click move to the
+    /// other type. The copy, PATH change and restart are automatic; only the
+    /// portable destination folder is chosen by the user.
+    fn installation_card(&mut self, ui: &mut egui::Ui) {
+        use crate::install_move::{self, MoveMode};
+        use crate::update::InstallMethod;
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let method = self.update_install_method();
+        let support = install_move::support_with(method, &exe);
+        let mut move_to_installed = false;
+        let mut pick_portable = false;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            card_header(
+                ui,
+                "Installation type",
+                "Installed on PATH or portable in its own folder",
+                |_| {},
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("This copy")
+                        .size(11.0)
+                        .color(theme::muted()),
+                );
+                theme::chip(
+                    ui,
+                    match support.method {
+                        InstallMethod::Installed => "Installed (on PATH)",
+                        InstallMethod::Portable => "Portable (own folder)",
+                    },
+                    theme::accent(),
+                );
+                if let Some(kind) = support.kind {
+                    theme::chip(ui, kind.package_label(), theme::muted());
+                }
+            });
+            ui.label(
+                RichText::new(format!("Running from: {}", exe.display()))
+                    .size(10.5)
+                    .color(theme::muted()),
+            );
+            ui.add_space(4.0);
+            if let Some(mode) = support.direction {
+                ui.label(
+                    RichText::new(match mode {
+                        MoveMode::ToInstalled => {
+                            "Move to installed copies this app to the standard Crafthost folder, adds that folder to your user PATH and starts the new copy. The old copy is removed after it closes."
+                        }
+                        MoveMode::ToPortable => {
+                            "Move to portable copies this app to a folder you choose, marks it portable and removes the old folder from PATH. The old copy is removed after it closes."
+                        }
+                    })
+                    .size(10.5)
+                    .color(theme::muted()),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| match mode {
+                    MoveMode::ToInstalled => {
+                        if theme::primary_button(ui, "Move to installed").clicked() {
+                            move_to_installed = true;
+                        }
+                    }
+                    MoveMode::ToPortable => {
+                        if theme::primary_button(ui, "Move to portable...").clicked() {
+                            pick_portable = true;
+                        }
+                    }
+                });
+            } else if let Some(reason) = &support.reason {
+                ui.label(
+                    RichText::new(reason)
+                        .size(10.5)
+                        .color(theme::muted()),
+                );
+            }
+            if let Some(error) = &self.update.install_move_error {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("The move failed: {error}"))
+                        .size(10.5)
+                        .color(theme::red()),
+                );
+            }
+        });
+        if pick_portable {
+            if let Some(folder) = self.pick_folder_for(
+                crate::rfd::FileDialog::new()
+                    .set_title("Choose a folder for the portable Crafthost copy"),
+                false,
+                crate::rfd::PickAction::InstallMoveFolder,
+            ) {
+                self.finish_install_move(Some(folder));
+            }
+        } else if move_to_installed {
+            self.finish_install_move(None);
         }
     }
 

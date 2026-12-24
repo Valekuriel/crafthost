@@ -3695,6 +3695,65 @@ pub fn repair_cli_path() -> Result<String, String> {
     }
 }
 
+/// Add one folder to the Windows user PATH and confirm the registry kept it.
+/// Used by the installation move; on other systems this is a no-op because the
+/// shared user bin folder stays on PATH.
+pub fn add_folder_to_user_path(folder: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let current = read_user_path().map_err(failure_text)?;
+        let folder_text = folder.to_string_lossy();
+        let (updated, changed) = path_with_folder(&current, &folder_text);
+        if updated.chars().count() > MAX_USER_PATH_CHARS {
+            return Err(format!(
+                "the user PATH would be {} characters, above the safe limit. Remove an old entry in Windows Settings, then try again.",
+                updated.chars().count()
+            ));
+        }
+        if changed {
+            write_user_path(&updated).map_err(failure_text)?;
+        }
+        let after = read_user_path().map_err(failure_text)?;
+        if !normalized_path_entries(&after)
+            .iter()
+            .any(|entry| path_equal(entry, &folder_text))
+        {
+            return Err(format!(
+                "Windows did not keep {} in the user PATH.",
+                folder.display()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = folder;
+        Ok(())
+    }
+}
+
+/// Remove one folder from the Windows user PATH. Other entries keep their
+/// order and value. On other systems this is a no-op.
+pub fn remove_folder_from_user_path(folder: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let current = read_user_path().map_err(failure_text)?;
+        let folder_text = folder.to_string_lossy();
+        let mut entries = normalized_path_entries(&current);
+        let before = entries.len();
+        entries.retain(|entry| !path_equal(entry, &folder_text));
+        if entries.len() != before {
+            write_user_path(&join_path(&entries)).map_err(failure_text)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = folder;
+        Ok(())
+    }
+}
+
 /// PowerShell command for the Open CLI button. The release exe is a GUI
 /// subsystem program, so PowerShell does not wait for it when called directly.
 /// `Start-Process -NoNewWindow` runs it in this console and `WaitForExit` keeps

@@ -3894,6 +3894,33 @@ fn app_settings_switch_between_amber_and_classic() {
     assert_eq!(theme::accent(), theme::AMBER.accent);
 }
 
+#[cfg(windows)]
+#[test]
+fn settings_offer_moving_between_installed_and_portable() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let mut app = make_app(&egui::Context::default(), Vec::new());
+    app.update.install_method_override = Some(crafthost::update::InstallMethod::Portable);
+    app.update.settings_open = true;
+    let mut harness = harness(app);
+    harness.run_steps(3);
+    assert!(
+        harness.query_by_label("Installation type").is_some(),
+        "settings must show the installation type card"
+    );
+    assert!(
+        harness.query_by_label("Move to installed").is_some(),
+        "a portable copy must offer moving to installed"
+    );
+    harness.state_mut().update.install_method_override =
+        Some(crafthost::update::InstallMethod::Installed);
+    harness.run_steps(3);
+    assert!(
+        harness.query_by_label("Move to portable...").is_some(),
+        "an installed copy must offer moving to portable"
+    );
+}
+
 #[test]
 fn playit_paywall_error_offers_pinggy_instead_of_a_dead_retry() {
     let _guard = serial();

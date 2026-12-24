@@ -13,6 +13,14 @@ Publisher: Valekuriel.
   backup is written first. Quilt keeps Fabric mods when it has no separate
   Quilt build for the same Minecraft version. The switch report now names the
   old and new loader and explains where disabled files went.
+- App settings now show the installation type and can move Crafthost between
+  installed (on PATH) and portable (own folder) without manual file copying.
+  On Windows the move copies the program to the standard `Crafthost` folder or
+  a chosen folder, updates the user PATH, writes or removes `portable.txt`,
+  starts the new copy and removes the old one after it closes. On Linux a
+  loose copy moves to `~/.local/bin` only when that folder is already on PATH;
+  deb and rpm packages and AppImages are not moved and say why. Moving is
+  not available for the Android app.
 
 ## 0.4.7
 

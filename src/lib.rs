@@ -19,6 +19,7 @@ pub mod files;
 pub mod firewall;
 pub mod heartbeat;
 pub mod icons;
+pub mod install_move;
 pub mod installed;
 pub mod java_cleanup;
 pub mod java_runtime;
@@ -71,6 +72,7 @@ pub mod rfd {
         ServerIcon(String),
         ProFolder(String),
         CustomJar(String),
+        InstallMoveFolder,
     }
 
     pub struct FileDialog {

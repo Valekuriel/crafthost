@@ -1091,6 +1091,8 @@ pub struct UpdateUi {
     /// Test seam for installed versus portable. Production reads the running
     /// executable and PATH.
     pub install_method_override: Option<update::InstallMethod>,
+    /// Last error from moving the installation between installed and portable.
+    pub install_move_error: Option<String>,
     /// The app-level settings window owns Crafthost's own updates. The global
     /// top bar opens it on every screen, never a server's Settings tab.
     pub settings_open: bool,
@@ -1128,6 +1130,7 @@ impl Default for UpdateUi {
             install_progress: None,
             install_status_key: String::new(),
             install_method_override: None,
+            install_move_error: None,
             settings_open: false,
         }
     }
@@ -4396,6 +4399,40 @@ impl App {
 
     pub fn update_strategy(&self) -> update::InstallStrategy {
         update::install_strategy(update::current_kind(), self.update_install_method())
+    }
+
+    /// Moves this installation to the other type (installed or portable) and
+    /// starts the new copy. The current process closes after the new copy
+    /// started; the new copy removes the retired old executable at its start.
+    pub fn finish_install_move(&mut self, destination: Option<PathBuf>) {
+        self.update.install_move_error = None;
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => {
+                let message = format!("could not find the running program: {error}");
+                self.update.install_move_error = Some(message.clone());
+                self.toast(format!("The installation was not moved: {message}"), true);
+                return;
+            }
+        };
+        let kind = update::current_kind();
+        let method = self.update_install_method();
+        match crate::install_move::execute_move(kind, method, &exe, destination.as_deref()) {
+            Ok(target) => {
+                self.toast(
+                    format!(
+                        "Moved Crafthost to {}. The new copy starts now.",
+                        target.display()
+                    ),
+                    false,
+                );
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(error) => {
+                self.update.install_move_error = Some(error.clone());
+                self.toast(format!("The installation was not moved: {error}"), true);
+            }
+        }
     }
 
     /// Portable update downloaded: record the version as done and tell the
@@ -14453,6 +14490,7 @@ impl App {
             PickAction::ServerIcon(id) => self.apply_picked_server_icon(&id, &path),
             PickAction::ProFolder(id) => self.apply_picked_pro_folder(&id, &path),
             PickAction::CustomJar(id) => self.apply_picked_custom_jar(&id, &path),
+            PickAction::InstallMoveFolder => {}
         }
     }
 

@@ -52,6 +52,10 @@ fn main() {
         return;
     }
 
+    // A moved copy removes the retired old executable in the background and
+    // then opens its window like a normal desktop start.
+    let moved_relaunch = crafthost::install_move::strip_cleanup_args(&mut args);
+
     if !args.is_empty() {
         let code = crafthost::cli::run(&args);
         #[cfg(windows)]
@@ -77,7 +81,7 @@ fn main() {
     // No arguments in a terminal shows the short help and exits 0. A desktop
     // double click has no terminal, so it still opens the window below. An
     // update relaunch opens the window even when it inherited a terminal.
-    if !updated_relaunch && !detached_console {
+    if !updated_relaunch && !moved_relaunch && !detached_console {
         use std::io::IsTerminal;
         if std::io::stdout().is_terminal() {
             print!("{}", crafthost::cli::HELP);
