@@ -138,7 +138,7 @@ for size in $ICON_SIZES; do
         >> "$RPMTOP/SPECS/crafthost.spec"
 done
 rpmbuild -bb --define "_topdir $RPMTOP" "$RPMTOP/SPECS/crafthost.spec"
-cp "$RPMTOP/RPMS/x86_64/crafthost-${VERSION}-1.x86_64.rpm" \
+cp "$RPMTOP/RPMS/x86_64/crafthost-${RPM_VERSION}-${RPM_RELEASE}.x86_64.rpm" \
     "$DIST/crafthost-${VERSION}-1.x86_64.rpm"
 
 # Portable AppImage. AppRun installs the menu entry and every icon size on the
