@@ -26974,8 +26974,8 @@ fn winter_theme_is_forced_and_has_no_appearance_choice() {
     let _scratch = scratch();
     let show = std::env::var_os("CRAFTHOST_WINTER_SHOTS").is_some();
     let ctx = egui::Context::default();
-    theme::set_winter_override(Some(true));
     let app = make_app(&ctx, Vec::new());
+    theme::set_winter_override(Some(true));
     let mut start = harness(app);
     start.run_steps(2);
     assert_eq!(theme::scheme(), theme::ColorScheme::Winter);
@@ -26997,6 +26997,7 @@ fn winter_theme_is_forced_and_has_no_appearance_choice() {
         &ctx,
         vec![server_config("winter-theme", "Winter SMP", &dir)],
     );
+    theme::set_winter_override(Some(true));
     app.update.settings_open = true;
     let mut settings = harness(app);
     settings.run_steps(2);
@@ -27007,4 +27008,45 @@ fn winter_theme_is_forced_and_has_no_appearance_choice() {
         snapshot_only(&mut settings, "winter-03-settings");
     }
     theme::set_winter_override(Some(false));
+}
+
+#[test]
+fn same_version_with_a_higher_build_is_offered_to_the_app() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("same-version-build");
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("same-version-build", "Updater", &dir)],
+    );
+    let hash = "a".repeat(64);
+    let body = format!(
+        r#"{{
+            "version": "{}",
+            "build": 3,
+            "download_url": "https://example.com/Crafthost.exe",
+            "sha256": "{hash}",
+            "size": 1234,
+            "notes": "Same version, higher build."
+        }}"#,
+        crafthost::update::CURRENT_VERSION
+    );
+    let (url, server) = serve_update(body.into_bytes(), "application/json");
+    app.update_manifest_url = url;
+    app.check_for_updates(true);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.update.found.is_none() {
+        app.tick(&ctx);
+        assert!(
+            Instant::now() < deadline,
+            "same-version build check did not finish: {:?}",
+            app.update.error
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let found = app.update.found.as_ref().expect("same-version update");
+    assert_eq!(found.version, crafthost::update::CURRENT_VERSION);
+    assert!(found.build > crafthost::version::current_build());
+    server.join().unwrap();
 }
