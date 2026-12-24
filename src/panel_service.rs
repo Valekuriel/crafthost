@@ -1173,7 +1173,7 @@ impl PanelService {
             nodes,
             node_health: Arc::new(NodeHealth::default()),
             modrinth_base: "https://api.modrinth.com/v2".to_string(),
-            update_manifest_url: crate::update::MANIFEST_URL.to_string(),
+            update_manifest_url: crate::update::default_manifest_url(),
             switch_versions: None,
             data_dir: None,
             busy_servers: Arc::new(Mutex::new(std::collections::HashSet::new())),
@@ -1444,17 +1444,106 @@ impl PanelService {
             .collect();
         Ok(AboutView {
             version: crate::version::VERSION.to_string(),
+            is_beta: crate::version::is_prerelease(),
+            channel: data.update_channel,
+            appearance: appearance_view(&data),
             notes,
         })
     }
 
-    /// Checks the release manifest for a newer Crafthost version. A network
-    /// failure is returned as an unavailable message, never as a fatal error.
+    /// Returns the saved theme choice, the active automatic theme and the
+    /// available normal schemes for the web panel.
+    pub fn appearance(&self, user_id: &str) -> Result<AppearanceView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        self.user(&data, user_id)?;
+        Ok(appearance_view(&data))
+    }
+
+    /// Saves a normal theme choice or turns an active optional automatic theme
+    /// back on. A forced theme cannot be changed during its period.
+    pub fn set_appearance(
+        &self,
+        user_id: &str,
+        scheme: Option<crate::theme::ColorScheme>,
+        automatic: bool,
+    ) -> Result<AppearanceView, PanelError> {
+        if scheme.is_some() && automatic {
+            return Err(PanelError::BadRequest(
+                "Choose one appearance change at a time.".to_string(),
+            ));
+        }
+        if scheme.is_none() && !automatic {
+            return Err(PanelError::BadRequest("Choose a theme.".to_string()));
+        }
+        if let Some(scheme) = scheme {
+            if !matches!(
+                scheme,
+                crate::theme::ColorScheme::Amber | crate::theme::ColorScheme::Classic
+            ) {
+                return Err(PanelError::BadRequest(
+                    "Choose Amber or Classic as your own theme.".to_string(),
+                ));
+            }
+        }
+        let today = crate::theme::today();
+        let mut failure: Option<PanelError> = None;
+        let updated = self.store.update(&mut |data| {
+            if let Err(error) = self.user(data, user_id) {
+                failure = Some(error);
+                return Err("sign in to continue".to_string());
+            }
+            if crate::theme::forced_theme_on(today).is_some() {
+                failure = Some(PanelError::Conflict(
+                    "This theme is fixed for its period and cannot be turned off.".to_string(),
+                ));
+                return Err("theme is fixed".to_string());
+            }
+            let active = crate::theme::active_optional_themes(today);
+            if automatic {
+                for theme in &active {
+                    data.config
+                        .disabled_auto_themes
+                        .retain(|scheme| *scheme != theme.scheme);
+                }
+            } else if let Some(scheme) = scheme {
+                data.config.color_scheme = scheme;
+                for theme in &active {
+                    if !data.config.disabled_auto_themes.contains(&theme.scheme) {
+                        data.config.disabled_auto_themes.push(theme.scheme);
+                    }
+                }
+            }
+            Ok(())
+        });
+        match updated {
+            Ok(data) => Ok(appearance_view(&data)),
+            Err(error) => Err(failure.unwrap_or(PanelError::Internal(error))),
+        }
+    }
+
+    /// Theme used to paint the panel stylesheets for this install.
+    pub fn effective_panel_theme(&self) -> crate::theme::ColorScheme {
+        match self.store.load() {
+            Ok(data) => {
+                crate::theme::resolve_theme(
+                    data.config.color_scheme,
+                    &data.config.disabled_auto_themes,
+                )
+                .effective
+            }
+            Err(_) => crate::theme::ColorScheme::Amber,
+        }
+    }
+
+    /// Checks the release manifest for a newer Crafthost version on the selected
+    /// channel. A network failure is returned as an unavailable message, never
+    /// as a fatal error.
     pub fn check_update(&self, user_id: &str) -> Result<UpdateView, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
         self.user(&data, user_id)?;
-        let check =
-            crate::update::check(&self.update_manifest_url).map_err(PanelError::Unavailable)?;
+        let channel = data.update_channel;
+        let check = crate::update::check_for_channel(&self.update_manifest_url, channel)
+            .map_err(PanelError::Unavailable)?;
         Ok(UpdateView {
             current_version: crate::update::CURRENT_VERSION.to_string(),
             latest_version: check.manifest.version.clone(),
@@ -1465,7 +1554,33 @@ impl PanelService {
                 String::new()
             },
             page_url: crate::version::PROJECT_URL.to_string(),
+            channel,
+            is_beta: crate::version::is_prerelease(),
+            latest_is_beta: crate::version::is_prerelease_str(&check.manifest.version),
         })
+    }
+
+    /// Saves the update channel for this panel and Crafthost install. Any
+    /// signed-in user may choose it; it only picks which public feed the panel
+    /// reads and never changes a server or an account.
+    pub fn set_update_channel(
+        &self,
+        user_id: &str,
+        channel: crate::update::Channel,
+    ) -> Result<ChannelView, PanelError> {
+        let mut failure: Option<PanelError> = None;
+        let updated = self.store.update(&mut |data| {
+            if let Err(error) = self.user(data, user_id) {
+                failure = Some(error);
+                return Err("sign in to continue".to_string());
+            }
+            data.update_channel = channel;
+            Ok(())
+        });
+        match updated {
+            Ok(_) => Ok(ChannelView { channel }),
+            Err(error) => Err(failure.unwrap_or(PanelError::Internal(error))),
+        }
     }
 
     /// Changes the signed-in user's display name and/or password. A password
@@ -6719,10 +6834,70 @@ pub struct ReleaseNotesView {
     pub items: Vec<String>,
 }
 
+/// One active automatic theme as shown in the panel's appearance row.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct AppearanceThemeView {
+    pub id: String,
+    pub label: String,
+    pub period: String,
+    pub forced: bool,
+}
+
+/// One saved normal theme choice.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct AppearanceSchemeView {
+    pub id: String,
+    pub label: String,
+}
+
+/// Theme state for the panel's appearance picker.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct AppearanceView {
+    pub configured: crate::theme::ColorScheme,
+    pub effective: crate::theme::ColorScheme,
+    pub forced: bool,
+    pub active: Option<AppearanceThemeView>,
+    pub disabled: Option<AppearanceThemeView>,
+    pub schemes: Vec<AppearanceSchemeView>,
+    pub schedule: String,
+}
+
+fn appearance_theme_view(theme: crate::theme::ThemeMatch) -> AppearanceThemeView {
+    AppearanceThemeView {
+        id: theme.scheme.as_str().to_string(),
+        label: theme.label().to_string(),
+        period: theme.period.phrase(),
+        forced: theme.forced,
+    }
+}
+
+fn appearance_view(data: &PanelData) -> AppearanceView {
+    let resolved =
+        crate::theme::resolve_theme(data.config.color_scheme, &data.config.disabled_auto_themes);
+    AppearanceView {
+        configured: resolved.configured,
+        effective: resolved.effective,
+        forced: resolved.active.is_some_and(|theme| theme.forced),
+        active: resolved.active.map(appearance_theme_view),
+        disabled: resolved.disabled.map(appearance_theme_view),
+        schemes: crate::theme::ColorScheme::ALL
+            .iter()
+            .map(|scheme| AppearanceSchemeView {
+                id: scheme.as_str().to_string(),
+                label: scheme.label().to_string(),
+            })
+            .collect(),
+        schedule: crate::theme::automatic_schedule_text(),
+    }
+}
+
 /// Panel version and the compiled release notes.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct AboutView {
     pub version: String,
+    pub is_beta: bool,
+    pub channel: crate::update::Channel,
+    pub appearance: AppearanceView,
     pub notes: Vec<ReleaseNotesView>,
 }
 
@@ -6734,6 +6909,15 @@ pub struct UpdateView {
     pub newer: bool,
     pub download_url: String,
     pub page_url: String,
+    pub channel: crate::update::Channel,
+    pub is_beta: bool,
+    pub latest_is_beta: bool,
+}
+
+/// Saved panel update channel.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ChannelView {
+    pub channel: crate::update::Channel,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]

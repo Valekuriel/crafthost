@@ -12,15 +12,21 @@ val cargoVersion = Regex("""(?m)^version = "([^"]+)"""")
     ?.groupValues
     ?.get(1)
     ?: error("Could not read the Crafthost version from ../Cargo.toml")
-val versionParts = cargoVersion.split(".").map {
-    it.toIntOrNull() ?: error("Invalid version in ../Cargo.toml: $cargoVersion")
-}
-require(versionParts.size == 3) { "Expected major.minor.patch in ../Cargo.toml: $cargoVersion" }
-// Android versionCode scheme: minor * 100 + major * 10 + patch, so 0.4.5
-// becomes 405 (4 * 100 + 0 * 10 + 5). It follows 0.4.4 (404) without a jump.
-// Release build counter lives in src/version.rs (e.g. 0.4.7+2 -> 2). Counter 1
-// was the first 0.4.7 build with versionCode 407, so each counter above 1 adds
-// one to the version code (0.4.7+2 -> 408) and the same-version update installs.
+// Stable versions look like 0.4.8; beta builds add -beta.1, -beta.2, and so on.
+val versionMatch = Regex("""^(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?$""").matchEntire(cargoVersion)
+    ?: error("Expected major.minor.patch or major.minor.patch-beta.N in ../Cargo.toml: $cargoVersion")
+val versionMajor = versionMatch.groupValues[1].toInt()
+val versionMinor = versionMatch.groupValues[2].toInt()
+val versionPatch = versionMatch.groupValues[3].toInt()
+val betaNumber = versionMatch.groupValues[4].toIntOrNull()
+// Android versionCode scheme from 0.4.8 on: base * 100 + rank, where base is
+// minor * 1000 + major * 100 + patch (0.4.8 -> 4008). Beta builds use rank
+// 1..89 (0.4.8-beta.1 -> 400801), so beta.2 > beta.1 and every beta stays
+// below the stable rank 90. Stable builds use 90 + build counter, so stable
+// 0.4.8 (400890) is newer than all 0.4.8 betas and older than 0.4.9-beta.1
+// (400901). Old codes 407 and 408 are far below this range, so existing
+// installs accept the new build as an update.
+val versionBase = versionMinor * 1000 + versionMajor * 100 + versionPatch
 val versionRs = File(rootProject.projectDir, "../src/version.rs").readText()
 val buildCounter = Regex("""(?m)^pub const BUILD: u32 = (\d+);""")
     .find(versionRs)
@@ -28,9 +34,13 @@ val buildCounter = Regex("""(?m)^pub const BUILD: u32 = (\d+);""")
     ?.get(1)
     ?.toIntOrNull()
     ?: 0
-val androidVersionCode =
-    versionParts[1] * 100 + versionParts[0] * 10 + versionParts[2] +
-        (buildCounter - 1).coerceAtLeast(0)
+val androidVersionCode = if (betaNumber != null) {
+    require(betaNumber in 1..89) { "Beta number must be between 1 and 89 in ../Cargo.toml: $cargoVersion" }
+    versionBase * 100 + betaNumber
+} else {
+    require(buildCounter in 0..9) { "Build counter must be between 0 and 9 in src/version.rs: $buildCounter" }
+    versionBase * 100 + 90 + buildCounter
+}
 
 android {
     namespace = "com.crafthost.android"

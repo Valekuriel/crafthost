@@ -313,6 +313,10 @@ pub struct AppConfig {
     /// Desktop and terminal colour scheme. Missing in older configs, which
     /// defaults to Amber; the choice is app-wide, not per server.
     pub color_scheme: crate::theme::ColorScheme,
+    /// Automatic seasonal themes the user turned off. The normal saved
+    /// `color_scheme` stays unchanged, so it returns when the period ends.
+    #[serde(default)]
+    pub disabled_auto_themes: Vec<crate::theme::ColorScheme>,
     /// Minutes of inactivity before the local session locks and asks for the
     /// account password again. Zero disables the lock (the default).
     pub idle_lock_minutes: u32,
@@ -658,6 +662,29 @@ mod tests {
             serde_json::from_str(r#"{"ask_on_start":false,"start_mode":"panel"}"#).unwrap();
         assert!(!off.ask_on_start.0);
         assert_eq!(off.start_mode, "panel");
+    }
+
+    #[test]
+    fn disabled_automatic_themes_round_trip_and_missing_field_defaults_empty() {
+        let config = AppConfig {
+            color_scheme: crate::theme::ColorScheme::Classic,
+            disabled_auto_themes: vec![
+                crate::theme::ColorScheme::Pride,
+                crate::theme::ColorScheme::Halloween,
+            ],
+            ..Default::default()
+        };
+        let restored: AppConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            restored.disabled_auto_themes,
+            vec![
+                crate::theme::ColorScheme::Pride,
+                crate::theme::ColorScheme::Halloween
+            ]
+        );
+        let old: AppConfig = serde_json::from_str(r#"{"color_scheme":"classic"}"#).unwrap();
+        assert!(old.disabled_auto_themes.is_empty());
     }
 
     #[test]

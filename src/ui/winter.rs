@@ -55,15 +55,15 @@ mod tests {
 
     #[test]
     fn snow_is_off_outside_the_winter_window_and_when_motion_is_reduced() {
-        set_winter_override(Some(false));
+        use chrono::NaiveDate;
+        let day = |month, day| NaiveDate::from_ymd_opt(2026, month, day).unwrap();
+        theme::set_theme_date_override(Some(day(3, 1)));
         assert!(!theme::winter_snow_enabled());
-        set_winter_override(Some(true));
+        theme::set_theme_date_override(Some(day(12, 24)));
         std::env::set_var("CRAFTHOST_REDUCE_MOTION", "1");
         assert!(!theme::winter_snow_enabled());
         std::env::remove_var("CRAFTHOST_REDUCE_MOTION");
         assert!(theme::winter_snow_enabled());
-        set_winter_override(None);
+        theme::set_theme_date_override(None);
     }
-
-    use crate::theme::set_winter_override;
 }

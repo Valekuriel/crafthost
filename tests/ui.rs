@@ -432,9 +432,11 @@ fn server_config(id: &str, name: &str, dir: &Path) -> ServerConfig {
 }
 
 fn make_app(ctx: &egui::Context, servers: Vec<ServerConfig>) -> App {
-    // Snapshot baselines and colour tests use the stored scheme, not the
-    // seasonal winter theme. Winter tests set the override themselves.
-    crafthost::theme::set_winter_override(Some(false));
+    // Snapshot baselines and colour tests use a spring date with no automatic
+    // theme; seasonal tests set their own fixed date.
+    crafthost::theme::set_theme_date_override(Some(
+        chrono::NaiveDate::from_ymd_opt(2026, 3, 15).unwrap(),
+    ));
     let has_servers = !servers.is_empty();
     let mut app = App::with_config(
         ctx,
@@ -514,6 +516,10 @@ fn make_app(ctx: &egui::Context, servers: Vec<ServerConfig>) -> App {
     // Fast tests must never read or change real Windows Defender settings.
     app.defender_checker = Arc::new(|_| Ok(false));
     app.defender_adder = Arc::new(|_| Ok(()));
+    // Update channel tests set the channel themselves; a shared scratch folder
+    // must not leak a Beta preference into unrelated UI snapshots.
+    app.update.channel = update::Channel::Stable;
+    app.update.check_channel = None;
     // Player-head tests seed the disk cache or use initials; no fast test may
     // reach Mojang for a skin.
     app.player_faces.set_fetcher(Arc::new(|_| {
@@ -26975,7 +26981,7 @@ fn winter_theme_is_forced_and_has_no_appearance_choice() {
     let show = std::env::var_os("CRAFTHOST_WINTER_SHOTS").is_some();
     let ctx = egui::Context::default();
     let app = make_app(&ctx, Vec::new());
-    theme::set_winter_override(Some(true));
+    theme::set_theme_date_override(Some(chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap()));
     let mut start = harness(app);
     start.run_steps(2);
     assert_eq!(theme::scheme(), theme::ColorScheme::Winter);
@@ -26997,17 +27003,160 @@ fn winter_theme_is_forced_and_has_no_appearance_choice() {
         &ctx,
         vec![server_config("winter-theme", "Winter SMP", &dir)],
     );
-    theme::set_winter_override(Some(true));
+    theme::set_theme_date_override(Some(chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap()));
     app.update.settings_open = true;
     let mut settings = harness(app);
     settings.run_steps(2);
-    settings.get_by_label("Winter theme is active until 5 January.");
+    settings.get_by_label("Winter is active from 24 December to 5 January.");
     assert!(settings.query_by_label("Amber").is_none());
     assert!(settings.query_by_label("Classic").is_none());
     if show {
         snapshot_only(&mut settings, "winter-03-settings");
     }
-    theme::set_winter_override(Some(false));
+    theme::set_theme_date_override(None);
+}
+
+#[test]
+fn pride_theme_is_automatic_can_be_turned_off_and_returns_to_classic() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    theme::set_theme_date_override(Some(chrono::NaiveDate::from_ymd_opt(2026, 6, 15).unwrap()));
+    app.update.settings_open = true;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert_eq!(theme::scheme(), theme::ColorScheme::Pride);
+    assert_eq!(theme::accent(), theme::PRIDE.accent);
+    harness.get_by_label("Pride Month is active in June.");
+
+    harness.get_by_label("Classic").click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().cfg.color_scheme,
+        theme::ColorScheme::Classic
+    );
+    assert!(harness
+        .state()
+        .cfg
+        .disabled_auto_themes
+        .contains(&theme::ColorScheme::Pride));
+    assert_eq!(theme::scheme(), theme::ColorScheme::Classic);
+    assert_eq!(theme::accent(), theme::CLASSIC.accent);
+    harness.get_by_label("Pride Month is turned off for its period.");
+
+    harness.get_by_label("Use Pride Month").click();
+    harness.run_steps(2);
+    assert!(harness.state().cfg.disabled_auto_themes.is_empty());
+    assert_eq!(theme::scheme(), theme::ColorScheme::Pride);
+
+    theme::set_theme_date_override(Some(chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap()));
+    harness.run_steps(2);
+    assert_eq!(theme::scheme(), theme::ColorScheme::Classic);
+    assert_eq!(theme::accent(), theme::CLASSIC.accent);
+    theme::set_theme_date_override(None);
+}
+
+#[test]
+fn halloween_theme_is_active_only_on_31_october() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let app = make_app(&ctx, Vec::new());
+    theme::set_theme_date_override(Some(chrono::NaiveDate::from_ymd_opt(2026, 10, 30).unwrap()));
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert_eq!(theme::scheme(), theme::ColorScheme::Amber);
+    theme::set_theme_date_override(Some(chrono::NaiveDate::from_ymd_opt(2026, 10, 31).unwrap()));
+    harness.run_steps(2);
+    assert_eq!(theme::scheme(), theme::ColorScheme::Halloween);
+    theme::set_theme_date_override(Some(chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap()));
+    harness.run_steps(2);
+    assert_eq!(theme::scheme(), theme::ColorScheme::Amber);
+    theme::set_theme_date_override(None);
+}
+
+#[test]
+fn update_channel_switches_to_beta_and_shows_beta_controls() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    assert_eq!(app.update.channel, update::Channel::Stable);
+
+    let dir = server_dir("beta-channel");
+    let mut settings_app = make_app(&ctx, vec![server_config("beta", "Beta SMP", &dir)]);
+    settings_app.update.settings_open = true;
+    let mut harness = harness(settings_app);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Update channel").is_some());
+    assert_eq!(
+        harness.query_all_by_label("Stable").count(),
+        1,
+        "the settings must offer the Stable channel"
+    );
+    let beta_labels = harness.query_all_by_label("Beta").count();
+    if crafthost::version::is_prerelease() {
+        assert!(
+            beta_labels >= 2,
+            "a beta build must show its Beta badge and the Beta channel button, found {beta_labels}"
+        );
+    } else {
+        assert!(beta_labels >= 1, "the settings must offer the Beta channel");
+    }
+    let show = std::env::var_os("CRAFTHOST_WINTER_SHOTS").is_some();
+    if show {
+        snapshot_only(&mut harness, "beta-01-settings-stable");
+    }
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Beta")
+        .click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().update.channel,
+        update::Channel::Beta,
+        "the Beta channel button must switch the update channel"
+    );
+    if show {
+        snapshot_only(&mut harness, "beta-02-settings-beta");
+    }
+    drop(harness);
+
+    let hash = "b".repeat(64);
+    let body = format!(
+        r#"{{
+            "version": "9.9.9-beta.2",
+            "download_url": "https://example.com/Crafthost.exe",
+            "sha256": "{hash}",
+            "size": 1234,
+            "notes": "Beta build."
+        }}"#
+    );
+    let (url, server) = serve_update(body.into_bytes(), "application/json");
+    app.update_manifest_url = url;
+    app.set_update_channel(update::Channel::Beta);
+    assert_eq!(app.update.channel, update::Channel::Beta);
+    assert_eq!(
+        update::load_preferences().channel,
+        update::Channel::Beta,
+        "the channel choice must survive a restart"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.update.found.is_none() {
+        app.tick(&ctx);
+        assert!(
+            Instant::now() < deadline,
+            "beta channel check did not finish: {:?}",
+            app.update.error
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        app.update.found.as_ref().map(|item| item.version.as_str()),
+        Some("9.9.9-beta.2")
+    );
+    server.join().unwrap();
+    update::save_preferences(&update::Preferences::default()).unwrap();
 }
 
 #[test]

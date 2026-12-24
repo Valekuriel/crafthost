@@ -484,61 +484,101 @@ impl App {
     /// App-wide colour scheme. Both schemes use the same layout and widget
     /// sizes; only the palette table changes, for the desktop and terminal UI.
     fn appearance_card(&mut self, ui: &mut egui::Ui) {
-        if theme::winter_active() {
-            theme::card().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                card_header(
-                    ui,
-                    "Appearance",
-                    "Colour scheme for the desktop app and terminal UI",
-                    |_| {},
-                );
-                ui.label(
-                    RichText::new("Winter theme is active until 5 January.")
-                        .size(11.5)
-                        .color(theme::text_strong()),
-                );
-                help_text(
-                    ui,
-                    "The frost-blue theme is fixed for the winter days. Your own colour scheme returns on 6 January.",
-                );
-            });
-            return;
-        }
-        let mut chosen = self.cfg.color_scheme;
-        let mut changed = false;
+        let today = theme::today();
+        let state = theme::resolve_theme(self.cfg.color_scheme, &self.cfg.disabled_auto_themes);
+        let forced = state.active.filter(|active| active.forced);
+        let mut picked: Option<theme::ColorScheme> = None;
+        let mut enable_automatic = false;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             card_header(
                 ui,
                 "Appearance",
-                "Colour scheme for the desktop app and terminal UI",
+                "Colour scheme for the app, Android and web panel",
                 |_| {},
             );
-            help_text(
-                ui,
-                "Amber: warm dark grey surfaces with amber highlights. Classic: neutral grey surfaces with green highlights. Both keep the same layout.",
-            );
+            if let Some(active) = forced {
+                ui.label(
+                    RichText::new(active.active_sentence())
+                        .size(11.5)
+                        .color(theme::text_strong()),
+                );
+                help_text(
+                    ui,
+                    "This theme is fixed for its period and cannot be turned off. Your saved colour scheme returns after the period.",
+                );
+                return;
+            }
+            if let Some(active) = state.active {
+                ui.label(
+                    RichText::new(active.active_sentence())
+                        .size(11.5)
+                        .color(theme::text_strong()),
+                );
+                help_text(
+                    ui,
+                    "This automatic theme can be turned off or replaced with your own colour scheme. Your choice is saved.",
+                );
+            } else if let Some(disabled) = state.disabled {
+                ui.label(
+                    RichText::new(format!("{} is turned off for its period.", disabled.label()))
+                        .size(11.5)
+                        .color(theme::text_strong()),
+                );
+                if theme::ghost_button(ui, &format!("Use {}", disabled.label())).clicked() {
+                    enable_automatic = true;
+                }
+            } else {
+                help_text(
+                    ui,
+                    "Amber: warm dark grey surfaces with amber highlights. Classic: neutral grey surfaces with green highlights. Both keep the same layout.",
+                );
+            }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 for scheme in theme::ColorScheme::ALL {
-                    let selected = scheme == chosen;
+                    let selected = scheme == state.configured && state.active.is_none();
                     let response = if selected {
                         theme::primary_button(ui, scheme.label())
                     } else {
                         theme::ghost_button(ui, scheme.label())
                     };
                     if response.clicked() {
-                        chosen = scheme;
-                        changed = true;
+                        picked = Some(scheme);
                     }
                 }
             });
+            help_text(
+                ui,
+                &format!("Automatic themes: {}.", theme::automatic_schedule_text()),
+            );
         });
-        if changed && chosen != self.cfg.color_scheme {
-            self.cfg.color_scheme = chosen;
+        if forced.is_some() {
+            return;
+        }
+        let mut changed = false;
+        if let Some(scheme) = picked {
+            self.cfg.color_scheme = scheme;
+            for active in theme::active_optional_themes(today) {
+                if !self.cfg.disabled_auto_themes.contains(&active.scheme) {
+                    self.cfg.disabled_auto_themes.push(active.scheme);
+                }
+            }
+            changed = true;
+        }
+        if enable_automatic {
+            for active in theme::active_optional_themes(today) {
+                self.cfg
+                    .disabled_auto_themes
+                    .retain(|scheme| *scheme != active.scheme);
+            }
+            changed = true;
+        }
+        if changed {
             self.cfg.save();
-            theme::set_scheme(chosen);
+            let effective =
+                theme::effective_theme(self.cfg.color_scheme, &self.cfg.disabled_auto_themes);
+            theme::set_scheme(effective);
             theme::install(ui.ctx());
             ui.ctx().request_repaint();
         }
@@ -1215,6 +1255,7 @@ impl App {
                 .flatten()
         });
         let current = crate::update::current_version().to_string();
+        let current_channel = self.update.channel;
         let checking = self.update.check.running();
         let install_progress = self.update.install_progress.clone();
         let found = self.update.found.clone();
@@ -1237,6 +1278,7 @@ impl App {
         let mut skip: Option<bool> = None;
         let mut cancel_download = false;
         let mut copy_command = false;
+        let mut choose_channel: Option<crate::update::Channel> = None;
 
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1273,6 +1315,9 @@ impl App {
                         .color(theme::muted()),
                 );
                 theme::chip(ui, &current, theme::accent());
+                if crate::version::is_prerelease() {
+                    theme::chip(ui, "Beta", theme::accent());
+                }
                 if !self.update.last_success.is_empty() {
                     ui.label(
                         RichText::new(format!("Updated to {}", self.update.last_success))
@@ -1281,6 +1326,32 @@ impl App {
                     );
                 }
             });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Update channel")
+                        .size(11.0)
+                        .color(theme::muted()),
+                );
+                for option in [crate::update::Channel::Stable, crate::update::Channel::Beta] {
+                    if option == current_channel {
+                        theme::chip(ui, option.label(), theme::accent());
+                    } else if theme::ghost_button(ui, option.label()).clicked() {
+                        choose_channel = Some(option);
+                    }
+                }
+            });
+            ui.label(
+                RichText::new(match current_channel {
+                    crate::update::Channel::Stable => {
+                        "Stable gets normal releases only. Beta test builds are never offered here."
+                    }
+                    crate::update::Channel::Beta => {
+                        "Beta gets test builds marked with a Beta badge. The next stable release replaces the beta automatically, and this channel stays on Beta for later beta builds."
+                    }
+                })
+                .size(10.5)
+                .color(theme::muted()),
+            );
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("Installed as")
@@ -1615,6 +1686,9 @@ impl App {
                 self.toast("Copied the update command.", false);
             }
         }
+        if let Some(channel) = choose_channel {
+            self.set_update_channel(channel);
+        }
 
         if check {
             self.check_for_updates(true);
@@ -1824,6 +1898,9 @@ fn about_card(ui: &mut egui::Ui) {
                     .size(11.0)
                     .color(theme::muted()),
             );
+            if version::is_prerelease() {
+                theme::chip(ui, "Beta", theme::accent());
+            }
             ui.label(
                 RichText::new(format!("Publisher: {}", legal::PUBLIC_NAME))
                     .size(11.0)

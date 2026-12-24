@@ -14,19 +14,12 @@ pub struct ReleaseNote {
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     version: crate::version::VERSION,
     items: &[
-        "This is a normal update, not a mandatory one.",
-        "Android: creating a server no longer fails with a read-only file system error. New servers go into the app's own storage folder, and old relative or unwritable server folders in an existing config are moved there at startup. An unwritable folder now shows a clear message with the path and next step.",
-        "Every server now has a file manager in the web panel: browse, view and edit small text files, upload, download, create folders, rename, delete files or folders after a confirmation, and upload or extract ZIP archives with path protection. Viewer is read-only, Operator can change and upload, and Admin or Owner can also delete; every change writes an audit entry.",
-        "Nodes can now be created, edited, tested and removed in the web panel and desktop app, with status, utilization and free capacity. Nodes with too little free capacity are not offered for new servers, and Operators cannot manage nodes.",
-        "Every server now has resource limits for RAM, CPU cores and disk space, with usage warnings on the server and node overview. Operators cannot change limits; Admins and Owners can.",
-        "Every server now supports Owner, Admin, Operator and Viewer roles with one-time expiring invites, role changes after confirmation, audit entries and last-owner protection.",
-        "Every server now has timed tasks for a console command, restart or backup, with last and next run, a short result list and audit entries.",
-        "Mods and plugins from Modrinth can be browsed and installed with exact loader and version checks, required dependencies, an automatic before-install backup and an installed list with update hints.",
-        "Automatic backups run on schedule in the web panel, and restoring a backup stops the server, saves a before-restore copy and reports the result.",
-        "The web panel player lists send live console commands, saving settings applies the white-list toggle live, and backups pause autosaving and skip the locked session.lock file.",
-        "The Windows release executable is a console program again, so PowerShell and cmd wait for CLI commands, guided create reads the terminal and the terminal interface receives keys.",
-        "The terminal interface enforces view-only shares, adds Restart server, marks offline nodes and remote ports, refreshes remote servers and reads remote logs and backups from the node.",
-        "CLI start, stop, restart and backup stop at once on an offline node; crafthost list and status show Node offline, read remote ports from the node, and tab completion lists all current commands and options.",
+        "This is a beta pre-release for testers, not a stable release.",
+        "New optional update channel in Crafthost settings for desktop, Android and the web panel: Stable (default) or Beta. Stable users only get normal releases and never see beta builds, so the stable release stays unchanged.",
+        "Beta builds get the next beta update through the normal update flow, including a mandatory flag when the feed sets one. Version comparison orders beta.2 above beta.1 and a stable release above its beta builds, so a stable release replaces the beta automatically while the channel stays on Beta for later betas.",
+        "Beta builds show a Beta badge beside the version in the app, Android app and web panel so test builds are easy to recognise.",
+        "Android version codes now use a shared base per version, so beta builds and the stable release that follows each other always install in the right order.",
+        "Automatic seasonal themes in desktop, Android and web panel: Pride Month in June and Halloween on 31 October turn on by date and can be turned off or switched to Amber or Classic; Winter from 24 December to 5 January is fixed and cannot be turned off. The saved normal theme returns after each period, and reduced motion turns the snow off.",
     ],
 }];
 
@@ -63,22 +56,19 @@ mod tests {
         let note = notes_for(VERSION).expect("notes for the running version");
         let all = note.items.join("\n");
         for expected in [
-            "normal update, not a mandatory",
-            "read-only file system error",
-            "moved there at startup",
-            "file manager in the web panel",
-            "Nodes can now be created",
-            "resource limits for RAM, CPU cores and disk space",
-            "Owner, Admin, Operator and Viewer roles",
-            "timed tasks",
-            "Modrinth",
-            "restoring a backup stops the server",
-            "white-list toggle live",
-            "Windows release executable is a console program",
-            "terminal interface enforces view-only shares",
-            "Restart server",
-            "Node offline",
-            "tab completion lists all current commands",
+            "beta pre-release",
+            "update channel",
+            "Stable (default) or Beta",
+            "never see beta builds",
+            "beta.2 above beta.1",
+            "stable release replaces the beta automatically",
+            "Beta badge",
+            "Android version codes",
+            "Automatic seasonal themes",
+            "Pride Month",
+            "Halloween",
+            "Winter",
+            "cannot be turned off",
         ] {
             assert!(all.contains(expected), "the notes must name {expected:?}");
         }

@@ -1052,6 +1052,11 @@ impl AuditViewCache {
 pub struct UpdateUi {
     pub check: Async<update::UpdateCheck>,
     pub check_was_manual: bool,
+    /// Channel of the running check. A result from another channel is dropped
+    /// and checked again, so a channel switch never shows a stale offer.
+    pub check_channel: Option<update::Channel>,
+    /// Selected update channel, saved in update-state.json.
+    pub channel: update::Channel,
     pub checked: bool,
     pub auto_check_pending: bool,
     pub found: Option<update::UpdateManifest>,
@@ -1108,6 +1113,8 @@ impl Default for UpdateUi {
         Self {
             check: Async::new(),
             check_was_manual: false,
+            check_channel: None,
+            channel: preferences.channel,
             checked: false,
             auto_check_pending: false,
             found: None,
@@ -2125,7 +2132,10 @@ impl App {
         node_identity: NodeIdentity,
         node_server: Option<node::NodeServer>,
     ) -> Self {
-        theme::set_scheme(theme::effective_scheme(cfg.color_scheme));
+        theme::set_scheme(theme::effective_theme(
+            cfg.color_scheme,
+            &cfg.disabled_auto_themes,
+        ));
         theme::install(ctx);
         minecraft::cleanup_stale_java_staging();
 
@@ -2263,7 +2273,7 @@ impl App {
             java_api_base: "https://api.adoptium.net/v3".to_string(),
             java_auto_download: true,
             catalog_base: "https://api.modrinth.com/v2".to_string(),
-            update_manifest_url: update::MANIFEST_URL.to_string(),
+            update_manifest_url: update::default_manifest_url(),
             update: UpdateUi::default(),
             wizard: crate::wizard::Wizard::default(),
             open_settings_after_create: false,
@@ -4450,6 +4460,7 @@ impl App {
             skipped_version: self.update.skipped.clone(),
             last_success_version: self.update.last_success.clone(),
             portable_done_version: self.update.portable_done.clone(),
+            channel: self.update.channel,
         };
         let message = format!(
             "Update {version} downloaded to {}. Crafthost marked it as done. Replace your portable copy with this file when convenient.",
@@ -4469,6 +4480,7 @@ impl App {
             skipped_version: self.update.skipped.clone(),
             last_success_version: version.to_string(),
             portable_done_version: self.update.portable_done.clone(),
+            channel: self.update.channel,
         };
         self.update.notice = Some(if let Err(error) = update::save_preferences(&preferences) {
             format!("Crafthost updated to {version}, but the notice could not be saved: {error}")
@@ -4496,7 +4508,43 @@ impl App {
         self.update.error_title.clear();
         crate::applog::info(&format!("update check started (manual={manual})"));
         let url = self.update_manifest_url.clone();
-        self.update.check.spawn(move || update::check(&url));
+        let channel = self.update.channel;
+        self.update.check_channel = Some(channel);
+        self.update
+            .check
+            .spawn(move || update::check_for_channel(&url, channel));
+        self.ctx.request_repaint();
+    }
+
+    /// Switches between the Stable and Beta channels, saves the choice and
+    /// checks the selected feed at once. The stable release stays untouched;
+    /// the channel is only client-side preference.
+    pub fn set_update_channel(&mut self, channel: update::Channel) {
+        if self.update.channel == channel {
+            return;
+        }
+        self.update.channel = channel;
+        self.update.found = None;
+        self.update.latest_manifest = None;
+        self.update.ready = None;
+        self.update.ready_manifest = None;
+        self.update.error = None;
+        self.update.error_title.clear();
+        self.update.checked = false;
+        self.update.notified_version.clear();
+        let preferences = update::Preferences {
+            skipped_version: self.update.skipped.clone(),
+            last_success_version: self.update.last_success.clone(),
+            portable_done_version: self.update.portable_done.clone(),
+            channel,
+        };
+        if let Err(error) = update::save_preferences(&preferences) {
+            self.toast(format!("Could not save the update channel: {error}"), true);
+        }
+        crate::applog::info(&format!("update channel set to {}", channel.as_str()));
+        if !self.update.check.running() {
+            self.check_for_updates(false);
+        }
         self.ctx.request_repaint();
     }
 
@@ -4574,6 +4622,7 @@ impl App {
             skipped_version: self.update.skipped.clone(),
             last_success_version: self.update.last_success.clone(),
             portable_done_version: self.update.portable_done.clone(),
+            channel: self.update.channel,
         };
         if let Err(error) = update::save_preferences(&preferences) {
             self.toast(
@@ -4919,6 +4968,14 @@ impl App {
         if !self.update.check.running() {
             if let Some(result) = self.update.check.take() {
                 let manual = self.update.check_was_manual;
+                let checked_channel = self.update.check_channel.take();
+                if checked_channel != Some(self.update.channel) {
+                    // The user switched channels while this check was running.
+                    // Drop the old result and ask the newly selected feed.
+                    self.update.checked = false;
+                    self.check_for_updates(false);
+                    return;
+                }
                 self.update.checked = true;
                 self.update.background_check_at = Some(Instant::now() + BACKGROUND_UPDATE_INTERVAL);
                 match result {
@@ -15322,10 +15379,10 @@ impl eframe::App for App {
 }
 
 impl App {
-    /// Keeps the forced winter scheme in sync while the app stays open past
-    /// midnight, and restores the stored scheme when the window ends.
+    /// Keeps automatic themes in sync while the app stays open past midnight,
+    /// and restores the saved normal scheme when a period ends.
     fn sync_seasonal_theme(&mut self, ctx: &egui::Context) {
-        let desired = theme::effective_scheme(self.cfg.color_scheme);
+        let desired = theme::effective_theme(self.cfg.color_scheme, &self.cfg.disabled_auto_themes);
         if theme::scheme() != desired {
             theme::set_scheme(desired);
             theme::install(ctx);

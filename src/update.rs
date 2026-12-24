@@ -194,6 +194,33 @@ pub struct AndroidAssets {
     pub apk: Option<UpdateAsset>,
 }
 
+/// Optional update channel. Stable gets normal releases only; Beta follows
+/// GitHub pre-releases and switches to the next stable release automatically
+/// once it exists, while the choice stays on Beta for later betas.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+impl Channel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Beta => "Beta",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+        }
+    }
+}
+
 /// Persisted user intent. Kept in its own file so an update preference cannot
 /// overwrite server configuration and a skipped build survives restarts.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -205,6 +232,8 @@ pub struct Preferences {
     /// Version whose verified file a portable copy already downloaded. A
     /// portable copy never replaces itself, so this marks that download done.
     pub portable_done_version: String,
+    /// Selected update channel. Older files without this field use Stable.
+    pub channel: Channel,
 }
 
 pub fn parse_version(raw: &str) -> Result<Version, String> {
@@ -323,9 +352,59 @@ pub fn validate_manifest(manifest: &UpdateManifest) -> Result<(), String> {
     Ok(())
 }
 
-/// Fetch and validate the release manifest. This is deliberately the only
-/// network request on the check path; a failure is informational, never fatal.
+/// Manifest URL for the selected channel. The stable feed keeps its existing
+/// address; the beta feed is the same endpoint with `channel=beta`, so old
+/// clients and stable users never see beta builds.
+pub fn manifest_url_for_channel(manifest_url: &str, channel: Channel) -> String {
+    let base = manifest_url.trim();
+    if channel == Channel::Stable {
+        return base.to_string();
+    }
+    let separator = if base.contains('?') { '&' } else { '?' };
+    format!(
+        "{}{separator}channel=beta",
+        base.trim_end_matches(['&', '?'])
+    )
+}
+
+/// Manifest URL used by production unless a debug build or a test overrides it.
+/// Debug builds may set `CRAFTHOST_UPDATE_MANIFEST_URL` or write the URL into
+/// `update-manifest-url.txt` in the app data folder, which lets the emulator
+/// test exercise beta-to-beta and beta-to-stable updates against a local feed.
+/// Release builds always use the public site.
+pub fn default_manifest_url() -> String {
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(url) = std::env::var("CRAFTHOST_UPDATE_MANIFEST_URL") {
+            let url = url.trim();
+            if !url.is_empty() {
+                return url.to_string();
+            }
+        }
+        if let Ok(url) = fs::read_to_string(model::data_dir().join("update-manifest-url.txt")) {
+            let url = url.trim();
+            if !url.is_empty() {
+                return url.to_string();
+            }
+        }
+    }
+    MANIFEST_URL.to_string()
+}
+
+/// Fetch and validate the release manifest for one channel. This is deliberately
+/// the only network request on the check path; a failure is informational,
+/// never fatal.
+pub fn check_for_channel(manifest_url: &str, channel: Channel) -> Result<UpdateCheck, String> {
+    let manifest_url = manifest_url_for_channel(manifest_url, channel);
+    check_manifest_url(&manifest_url)
+}
+
+/// Stable-channel check. Kept as the simple entry point for existing callers.
 pub fn check(manifest_url: &str) -> Result<UpdateCheck, String> {
+    check_for_channel(manifest_url, Channel::Stable)
+}
+
+fn check_manifest_url(manifest_url: &str) -> Result<UpdateCheck, String> {
     if !valid_http_url(manifest_url) {
         return Err("update manifest URL must be HTTPS (or loopback in tests)".to_string());
     }
@@ -2069,6 +2148,66 @@ mod tests {
         assert_eq!(compare_release("0.4.7", 2, "0.4.8", 0), Ok(true));
         assert_eq!(compare_release("0.4.7", 2, "0.4.6", 9), Ok(false));
         assert_eq!(compare_release("0.4.7", 1, "0.4.7", 2), Ok(true));
+    }
+
+    #[test]
+    fn beta_versions_sort_in_release_order() {
+        assert_eq!(
+            compare_release("0.4.8-beta.1", 0, "0.4.8-beta.2", 0),
+            Ok(true)
+        );
+        assert_eq!(
+            compare_release("0.4.8-beta.2", 0, "0.4.8-beta.1", 0),
+            Ok(false)
+        );
+        assert_eq!(compare_release("0.4.8-beta.5", 0, "0.4.8", 0), Ok(true));
+        assert_eq!(compare_release("0.4.8", 0, "0.4.8-beta.5", 0), Ok(false));
+        assert_eq!(compare_release("0.4.7", 2, "0.4.8-beta.1", 0), Ok(true));
+        assert_eq!(
+            compare_release("0.4.8-beta.5", 0, "0.4.9-beta.1", 0),
+            Ok(true)
+        );
+        assert_eq!(
+            compare_release("0.4.8-beta.10", 0, "0.4.8-beta.9", 0),
+            Ok(false)
+        );
+        assert_eq!(
+            compare_release("0.4.8-beta.2", 0, "0.4.8-beta.2", 1),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn the_beta_channel_uses_the_beta_feed_address() {
+        assert_eq!(
+            manifest_url_for_channel("https://site.test/updates.json", Channel::Stable),
+            "https://site.test/updates.json"
+        );
+        assert_eq!(
+            manifest_url_for_channel("https://site.test/updates.json", Channel::Beta),
+            "https://site.test/updates.json?channel=beta"
+        );
+        assert_eq!(
+            manifest_url_for_channel("https://site.test/updates.json?x=1", Channel::Beta),
+            "https://site.test/updates.json?x=1&channel=beta"
+        );
+    }
+
+    #[test]
+    fn old_preferences_without_a_channel_default_to_stable() {
+        let old: Preferences = serde_json::from_str(
+            r#"{"skipped_version":"","last_success_version":"","portable_done_version":""}"#,
+        )
+        .unwrap();
+        assert_eq!(old.channel, Channel::Stable);
+        let beta = Preferences {
+            channel: Channel::Beta,
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&beta).unwrap();
+        assert!(text.contains("\"channel\":\"beta\""), "{text}");
+        let round: Preferences = serde_json::from_str(&text).unwrap();
+        assert_eq!(round.channel, Channel::Beta);
     }
 
     #[test]

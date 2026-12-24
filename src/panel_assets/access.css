@@ -12,6 +12,7 @@
   --strong: #f5efe4;
   --accent: #d9a441;
   --accent-dim: rgba(217, 164, 65, 0.14);
+  --on-accent: #181510;
   --red: #cf7b68;
   --red-dim: rgba(207, 123, 104, 0.12);
   --radius: 4px;
@@ -49,7 +50,7 @@ main {
   display: grid;
   place-items: center;
   background: var(--accent);
-  color: #181510;
+  color: var(--on-accent);
   border-radius: 3px;
   font-size: 18px;
   font-weight: 800;
@@ -116,7 +117,7 @@ button {
   min-height: 44px;
   padding: 9px 14px;
   background: var(--accent);
-  color: #181510;
+  color: var(--on-accent);
   border: 1px solid var(--accent);
   border-radius: var(--radius);
   font: inherit;
@@ -130,7 +131,7 @@ button:hover { filter: brightness(1.06); }
   min-height: 42px;
   padding: 9px 14px;
   background: var(--accent);
-  color: #181510;
+  color: var(--on-accent);
   border-radius: var(--radius);
   font-weight: 700;
   text-decoration: none;

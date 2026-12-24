@@ -215,6 +215,24 @@ test taps fixed coordinates for this screen size.
 
 ## Last verified runs
 
+On 24 December 2026 the beta update channel was checked on the headless
+emulator with the debug APKs and a local feed (`adb reverse tcp:8765`):
+
+- Beta to beta: installed 0.4.8-beta.1 (`versionCode=400801`) with update
+  channel `beta` and the local manifest URL, mandatory 0.4.8-beta.2 feed.
+  The app requested `/updates.json?channel=beta`, verified the APK, handed it
+  to the Android package installer and installed 0.4.8-beta.2
+  (`versionCode=400802`). The update state kept `channel: beta`, and the
+  Android settings page showed the Beta badge beside `0.4.8-beta.2`.
+- Beta to stable: with the channel still `beta`, the beta feed returned
+  stable 0.4.8. The app installed 0.4.8 (`versionCode=400890`), kept
+  `channel: beta` in `update-state.json`, and the settings page showed
+  `Version 0.4.8` without the Beta badge.
+
+`-UpdateManifestUrl` and `-UpdateChannel` seed the debug-only manifest seam
+and the channel in the app data folder; when the URL points at
+`127.0.0.1:<port>` the script forwards that port with `adb reverse`.
+
 On 24 December 2026 the script ran fully automatically without manual taps
 against the live feed and logged `TEST PASSED`:
 

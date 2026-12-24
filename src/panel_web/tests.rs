@@ -657,8 +657,11 @@ fn fixture_options(
     modrinth_base: Option<&str>,
     update_manifest: Option<&str>,
 ) -> Fixture {
-    // Panel colour assertions use the stored scheme; winter has its own test.
-    crate::theme::set_winter_override(Some(false));
+    // Panel colour assertions use a spring date with no automatic theme;
+    // seasonal tests set their own fixed date.
+    crate::theme::set_theme_date_override(Some(
+        chrono::NaiveDate::from_ymd_opt(2026, 3, 15).unwrap(),
+    ));
     let root = Scratch::new(name);
     let server_dir = root.path().join("server");
     fs::create_dir_all(server_dir.join("world")).unwrap();
@@ -855,7 +858,9 @@ fn audit_actions(web: &PanelWeb) -> Vec<String> {
 #[test]
 fn winter_theme_replaces_the_amber_accent_in_the_panel_stylesheets() {
     let fx = fixture("winter-css");
-    crate::theme::set_winter_override(Some(true));
+    crate::theme::set_theme_date_override(Some(
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+    ));
     let css = fx.web.handle(&HttpRequest::new("GET", "/assets/panel.css"));
     let text = css.body_text();
     assert_eq!(css.status, 200);
@@ -871,7 +876,121 @@ fn winter_theme_replaces_the_amber_accent_in_the_panel_stylesheets() {
     let access_text = access.body_text();
     assert!(access_text.contains("--accent: #9fc7e8"));
     assert!(!access_text.contains("#d9a441"));
-    crate::theme::set_winter_override(Some(false));
+    crate::theme::set_theme_date_override(None);
+}
+
+#[test]
+fn automatic_themes_switch_save_the_users_choice_and_return_after_the_period() {
+    let fx = fixture("automatic-themes");
+    let owner = login_at(&fx.web, "owner", 6_300);
+    crate::theme::set_theme_date_override(Some(
+        chrono::NaiveDate::from_ymd_opt(2026, 6, 15).unwrap(),
+    ));
+    let pride = fx.web.handle_at(&get("/api/appearance", &owner), 6_301);
+    assert_eq!(pride.status, 200, "{}", pride.body_text());
+    let pride_body = pride.json_value().unwrap();
+    assert_eq!(pride_body["effective"], "pride");
+    assert_eq!(pride_body["configured"], "amber");
+    assert_eq!(pride_body["forced"], false);
+    assert_eq!(pride_body["active"]["label"], "Pride Month");
+    let css = fx.web.handle(&get("/assets/panel.css", &owner));
+    assert!(
+        css.body_text().contains("--accent: #f48fc6"),
+        "{}",
+        css.body_text()
+    );
+
+    let classic = fx.web.handle_at(
+        &post("/api/appearance", &owner, json!({"scheme": "classic"})),
+        6_302,
+    );
+    assert_eq!(classic.status, 200, "{}", classic.body_text());
+    let classic_body = classic.json_value().unwrap();
+    assert_eq!(classic_body["effective"], "classic");
+    assert_eq!(classic_body["configured"], "classic");
+    assert_eq!(classic_body["disabled"]["id"], "pride");
+    assert_eq!(
+        fx.store.snapshot().config.color_scheme,
+        crate::theme::ColorScheme::Classic
+    );
+    assert_eq!(
+        fx.store.snapshot().config.disabled_auto_themes,
+        vec![crate::theme::ColorScheme::Pride]
+    );
+    let classic_css = fx.web.handle(&get("/assets/panel.css", &owner));
+    assert!(classic_css.body_text().contains("--accent: #68c45c"));
+    assert!(!classic_css.body_text().contains("#f48fc6"));
+
+    let again = fx.web.handle_at(
+        &post("/api/appearance", &owner, json!({"automatic": true})),
+        6_303,
+    );
+    assert_eq!(again.status, 200, "{}", again.body_text());
+    assert_eq!(again.json_value().unwrap()["effective"], "pride");
+    assert!(fx.store.snapshot().config.disabled_auto_themes.is_empty());
+
+    crate::theme::set_theme_date_override(Some(
+        chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap(),
+    ));
+    let after = fx.web.handle_at(&get("/api/appearance", &owner), 6_304);
+    let after_body = after.json_value().unwrap();
+    assert_eq!(after_body["effective"], "classic");
+    assert_eq!(after_body["configured"], "classic");
+    assert!(after_body["active"].is_null());
+    let after_css = fx.web.handle(&get("/assets/panel.css", &owner));
+    assert!(after_css.body_text().contains("--accent: #68c45c"));
+
+    crate::theme::set_theme_date_override(Some(
+        chrono::NaiveDate::from_ymd_opt(2026, 10, 31).unwrap(),
+    ));
+    let halloween = fx.web.handle_at(&get("/api/appearance", &owner), 6_305);
+    assert_eq!(halloween.json_value().unwrap()["effective"], "halloween");
+    let halloween_css = fx.web.handle(&get("/assets/panel.css", &owner));
+    assert!(halloween_css.body_text().contains("--accent: #ff9e42"));
+    assert!(!halloween_css.body_text().contains("@keyframes winter-snow"));
+    crate::theme::set_theme_date_override(None);
+}
+
+#[test]
+fn forced_winter_theme_cannot_be_changed_through_the_panel_api() {
+    let fx = fixture("forced-winter-api");
+    let owner = login_at(&fx.web, "owner", 6_400);
+    crate::theme::set_theme_date_override(Some(
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+    ));
+    let before = fx.web.handle_at(&get("/api/appearance", &owner), 6_401);
+    let before_body = before.json_value().unwrap();
+    assert_eq!(before_body["effective"], "winter");
+    assert_eq!(before_body["forced"], true);
+    assert_eq!(before_body["active"]["label"], "Winter");
+
+    let scheme = fx.web.handle_at(
+        &post("/api/appearance", &owner, json!({"scheme": "classic"})),
+        6_402,
+    );
+    assert_eq!(scheme.status, 409, "{}", scheme.body_text());
+    assert!(scheme.body_text().contains("cannot be turned off"));
+    let auto = fx.web.handle_at(
+        &post("/api/appearance", &owner, json!({"automatic": true})),
+        6_403,
+    );
+    assert_eq!(auto.status, 409, "{}", auto.body_text());
+    assert_eq!(
+        fx.store.snapshot().config.color_scheme,
+        crate::theme::ColorScheme::Amber
+    );
+    assert!(fx.store.snapshot().config.disabled_auto_themes.is_empty());
+    let bad = fx.web.handle_at(
+        &post("/api/appearance", &owner, json!({"scheme": "halloween"})),
+        6_404,
+    );
+    assert_eq!(bad.status, 400, "{}", bad.body_text());
+    let wrong_method = fx.web.handle_at(
+        &HttpRequest::new("PUT", "/api/appearance").with_header("cookie", &owner.cookie),
+        6_405,
+    );
+    assert_eq!(wrong_method.status, 405);
+    crate::theme::set_theme_date_override(None);
 }
 
 #[test]
@@ -4506,6 +4625,9 @@ fn about_whats_new_update_check_and_origin_guards_work() {
         "id=\"about-modal\"",
         "id=\"about-notes\"",
         "id=\"update-check\"",
+        "id=\"theme-scheme\"",
+        "id=\"theme-note\"",
+        "id=\"theme-automatic\"",
         "What's new",
         "Check for updates",
     ] {
@@ -4516,6 +4638,11 @@ fn about_whats_new_update_check_and_origin_guards_work() {
     assert_eq!(about.status, 200, "{}", about.body_text());
     let about_body = about.json_value().unwrap();
     assert_eq!(about_body["version"], crate::version::VERSION);
+    assert_eq!(about_body["channel"], "stable");
+    assert_eq!(about_body["is_beta"], crate::version::is_prerelease());
+    assert_eq!(about_body["appearance"]["effective"], "amber");
+    assert_eq!(about_body["appearance"]["forced"], false);
+    assert_eq!(about_body["appearance"]["schemes"][0]["label"], "Amber");
     let notes = about_body["notes"].as_array().unwrap();
     assert!(!notes.is_empty());
     assert!(notes[0]["items"]
@@ -4533,6 +4660,8 @@ fn about_whats_new_update_check_and_origin_guards_work() {
     assert_eq!(update_body["newer"], true);
     assert_eq!(update_body["latest_version"], "9.9.9");
     assert_eq!(update_body["current_version"], crate::version::VERSION);
+    assert_eq!(update_body["channel"], "stable");
+    assert_eq!(update_body["is_beta"], crate::version::is_prerelease());
     assert_eq!(
         update_body["download_url"],
         "https://example.test/Crafthost-9.9.9.exe"
@@ -4560,6 +4689,84 @@ fn about_whats_new_update_check_and_origin_guards_work() {
         .with_header("host", "localhost:8443")
         .with_header("origin", "http://localhost:8443");
     assert_eq!(fx.web.handle_at(&localhost, 6_009).status, 200);
+}
+
+#[test]
+fn update_channel_switch_persists_and_reads_the_beta_feed() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&requests);
+    let handle = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 2048];
+            let read = stream.read(&mut buffer).unwrap_or(0);
+            captured
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(String::from_utf8_lossy(&buffer[..read]).to_string());
+            let body = r#"{"version":"9.9.9","download_url":"https://example.test/Crafthost-9.9.9.exe","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","size":1024}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let manifest_url = format!("http://127.0.0.1:{port}/updates.json");
+    let fx = fixture_with_update("update-channel", &manifest_url);
+    let owner = login_at(&fx.web, "owner", 6_100);
+
+    let saved = fx.web.handle_at(
+        &post("/api/update/channel", &owner, json!({"channel": "beta"})),
+        6_101,
+    );
+    assert_eq!(saved.status, 200, "{}", saved.body_text());
+    assert_eq!(saved.json_value().unwrap()["channel"], "beta");
+    assert_eq!(
+        fx.store.snapshot().update_channel,
+        crate::update::Channel::Beta
+    );
+
+    let beta = fx.web.handle_at(&get("/api/update", &owner), 6_102);
+    assert_eq!(beta.status, 200, "{}", beta.body_text());
+    let beta_body = beta.json_value().unwrap();
+    assert_eq!(beta_body["channel"], "beta");
+    assert_eq!(beta_body["newer"], true);
+    assert_eq!(beta_body["latest_is_beta"], false);
+
+    let stable = fx.web.handle_at(
+        &post("/api/update/channel", &owner, json!({"channel": "stable"})),
+        6_103,
+    );
+    assert_eq!(stable.status, 200, "{}", stable.body_text());
+    let stable_view = fx.web.handle_at(&get("/api/update", &owner), 6_104);
+    assert_eq!(stable_view.status, 200, "{}", stable_view.body_text());
+    assert_eq!(stable_view.json_value().unwrap()["channel"], "stable");
+
+    handle.join().unwrap();
+    let lines = requests.lock().unwrap_or_else(|error| error.into_inner());
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines[0].starts_with("GET /updates.json?channel=beta "),
+        "beta check must use the beta feed: {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].starts_with("GET /updates.json "),
+        "stable check must use the stable feed: {}",
+        lines[1]
+    );
+
+    let bad = fx.web.handle_at(
+        &post("/api/update/channel", &owner, json!({"channel": "nightly"})),
+        6_105,
+    );
+    assert_eq!(bad.status, 400, "{}", bad.body_text());
+    let wrong_method = fx.web.handle_at(&get("/api/update/channel", &owner), 6_106);
+    assert_eq!(wrong_method.status, 405);
 }
 
 fn helper_own_role(web: &PanelWeb, session: &Session) -> String {

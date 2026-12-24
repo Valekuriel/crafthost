@@ -987,12 +987,29 @@
       <div class="feedback-head">
         <div>
           <h2 id="about-title">What's new</h2>
-          <p id="about-version" class="muted small"></p>
+          <p class="muted small"><span id="about-version"></span> <span id="about-beta" class="beta-badge" hidden>Beta</span></p>
         </div>
         <button id="about-close" class="btn feedback-x" type="button" aria-label="Close What's new">&times;</button>
       </div>
       <div id="about-notes" class="about-notes"></div>
+      <div class="about-appearance">
+        <div class="about-appearance-head">
+          <strong class="small">Appearance</strong>
+          <span id="theme-note" class="muted small"></span>
+        </div>
+        <div id="theme-scheme" class="theme-choices" role="group" aria-label="Colour scheme"></div>
+        <button id="theme-automatic" class="btn small" type="button" hidden>Use automatic theme</button>
+        <p id="theme-schedule" class="muted small"></p>
+      </div>
       <div class="about-update">
+        <div class="update-channel-row">
+          <label for="update-channel" class="small muted">Update channel</label>
+          <select id="update-channel">
+            <option value="stable">Stable (default)</option>
+            <option value="beta">Beta</option>
+          </select>
+          <span id="update-channel-note" class="muted small">Stable gets normal releases only.</span>
+        </div>
         <button id="update-check" class="btn small primary" type="button">Check for updates</button>
         <div id="update-result" class="about-update-result" role="status" hidden></div>
       </div>

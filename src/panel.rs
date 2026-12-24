@@ -167,6 +167,9 @@ pub struct PanelData {
     /// Unconfirmed two-factor setup secrets, one per account at most.
     pub totp_pending: Vec<PendingTotp>,
     pub audit: Vec<AuditEntry>,
+    /// Selected update channel for this Crafthost install. Older panel files
+    /// without this field use Stable.
+    pub update_channel: crate::update::Channel,
 }
 
 impl Default for PanelData {
@@ -186,6 +189,7 @@ impl Default for PanelData {
             access_tokens: Vec::new(),
             totp_pending: Vec::new(),
             audit: Vec::new(),
+            update_channel: crate::update::Channel::Stable,
         }
     }
 }

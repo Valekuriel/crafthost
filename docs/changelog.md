@@ -1,7 +1,18 @@
 # Changelog
 
-Release notes for Crafthost 0.4.7+2, containing only the changes since 0.4.6.
+Release notes for Crafthost 0.4.8-beta.1, the first optional Beta channel build.
 Publisher: Valekuriel.
+
+## 0.4.8-beta.1
+
+This is a beta pre-release for testers. It is published as a GitHub pre-release and is never offered on the Stable channel. The app shows version 0.4.8-beta.1 with a Beta badge; Android versionCode is 400801.
+
+- New optional update channel in Crafthost settings for desktop, Android and the web panel: Stable (default) or Beta. Stable users only get normal releases and never see beta builds, so the stable release stays unchanged.
+- Beta builds get the next beta update through the normal update flow, including a mandatory update flag when the beta feed sets one. Version comparison orders beta.2 above beta.1 and a stable release above its beta builds, so a stable release replaces the beta automatically while the channel stays on Beta for later betas.
+- Beta builds show a Beta badge beside the version in the app, Android app and web panel so test builds are easy to recognise.
+- Android version codes use a shared base per version. Beta builds use ranks 1..89 (0.4.8-beta.1 is 400801) and stable builds use rank 90 plus the build counter (0.4.8 is 400890), so beta.2 > beta.1, stable 0.4.8 > 0.4.8-beta.N, and 0.4.9-beta.1 > 0.4.8. Old codes 407 and 408 upgrade into this range.
+- The website serves `/updates.json` for Stable and `/updates.json?channel=beta` for Beta, lists beta pre-releases clearly on the roadmap and keeps the download picker on stable releases.
+- Automatic seasonal themes for desktop, Android and the web panel: a theme has a period (a month, a single day or a date range) and activates by local date with no user action. Pride Month runs in June and Halloween on 31 October; each can be turned off or replaced with Amber or Classic in the app, Android or web panel Appearance settings, and the saved choice is shared. Winter from 24 December through 5 January is fixed and cannot be turned off. On overlap the forced theme wins, then the narrower period, otherwise the user's choice. Reduced motion turns the winter snow off while the theme stays.
 
 ## 0.4.7+2
 

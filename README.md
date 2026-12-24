@@ -35,10 +35,11 @@ Android emulator test
 ---------------------
 
 `scripts/android-emulator-test.ps1` runs the headless Android emulator test.
-It installs the old 0.4.3 APK from `dist/crafthost-0.4.3-android.apk`, checks
-the in-app update to 0.4.7+2 (`versionCode 408`) and creates a Paper server in
-the app folder. `dist/crafthost-latest-android.apk` is kept on the old 0.4.3
-APK for this test. See [docs/android-emulator-test.md](docs/android-emulator-test.md).
+It installs an old APK from `dist/crafthost-0.4.3-android.apk`, checks the
+in-app update to the expected build (defaults: 0.4.8-beta.1, `versionCode
+400801`) and creates a Paper server in the app folder.
+`dist/crafthost-latest-android.apk` is kept on the old 0.4.3 APK for this test.
+See [docs/android-emulator-test.md](docs/android-emulator-test.md).
 
 Command line and SSH
 --------------------
@@ -199,20 +200,19 @@ It does not publish a release. Each package installs the same single binary at
 `/usr/bin/crafthost`, a desktop entry and a 256 px icon. The AppImage also adds
 its menu entry and icon to `$XDG_DATA_HOME` on first run.
 
-What's new in 0.4.7+2
----------------------
+What's new in 0.4.8-beta.1
+-------------------------
 
-This is a normal update for 0.4.7, not a mandatory one. The app shows version 0.4.7; the build counter in the update feed and Android versionCode is 408.
+This is a beta pre-release for testers, not a stable release. The app shows version 0.4.8-beta.1 with a Beta badge; Android versionCode is 400801.
 
-- Forced winter theme from 24 December 2026 through 5 January 2027: warm dark grey surfaces with a frost-blue accent (#9fc7e8) and ice-white text (#e8f2fb), with quiet snow behind the start areas. App, web panel and Android use the same theme. The appearance choice is hidden during these days; the normal theme returns on 6 January. Reduced motion turns the snow off.
-- The updater now notices a higher build counter for the same version (0.4.7+2 over 0.4.7+1), and `/updates.json` carries the optional numeric `build` field.
-- Switching the loader now checks active plugins and mods for the new loader and moves incompatible files to `plugins-disabled/` or `mods-disabled/` with a report.
-- App settings show the installation type and can move Crafthost between installed (on PATH) and portable (own folder).
-- Manual node setup takes the panel address and node token and starts the outbound agent right away.
+- New optional update channel in Crafthost settings for desktop, Android and the web panel: Stable (default) or Beta. Stable users only get normal releases and never see beta builds, so the stable release stays unchanged.
+- Beta builds get the next beta update through the normal update flow, including a mandatory update flag when the beta feed sets one. Version comparison orders beta.2 above beta.1 and a stable release above its beta builds, so a stable release replaces the beta automatically while the channel stays on Beta for later betas.
+- Beta builds show a Beta badge beside the version in the app, Android app and web panel so test builds are easy to recognise.
+- Android version codes use a shared base per version: beta builds use ranks 1..89 (0.4.8-beta.1 is 400801) and stable builds use rank 90 plus the build counter (0.4.8 is 400890).
+- The website serves `/updates.json` for Stable and `/updates.json?channel=beta` for Beta, lists beta pre-releases clearly on the roadmap and keeps the download picker on stable releases.
+- Automatic seasonal themes for desktop, Android and the web panel: Pride Month in June and Halloween on 31 October turn on by date and can be turned off or switched to Amber or Classic in Appearance settings. Winter from 24 December through 5 January is fixed and cannot be turned off. The saved normal theme returns after the period; on overlap the forced theme wins, then the narrower period, otherwise the user's choice. Reduced motion turns the snow off while the theme stays.
 
-The 0.4.7 and 0.4.6 notes below are included in this release.
-
-On Android, creating a server no longer fails with a read-only file system error. New servers go into the app's own writable storage folder, existing configs with a relative or unwritable server folder are moved there at startup, and an unwritable folder now shows a clear message with the path and next step. This release also includes the per-server file manager in the web panel, node management, resource limits, server roles and invites, timed tasks, Modrinth mods and plugins, scheduled backups and restore, live console commands from player lists, and the console-mode Windows executable.
+The 0.4.7+2 and earlier notes below are included in this release.
 
 The 0.4.5 notes below are included in this release.
 
@@ -350,7 +350,12 @@ routes `/download/windows-x64`, `/download/linux-deb`, `/download/linux-rpm`,
 
 The check uses the Crafthost site's release manifest at
 `https://crafthost.freebuff.site/updates.json` with a short timeout and a
-16 KiB response cap. The live endpoint serves the published release, and the
+16 KiB response cap. The Stable channel (default) reads that URL; the optional
+Beta channel appends `?channel=beta` and gets the newest GitHub pre-release,
+or the next stable release once it is newer than the running beta. The channel
+choice is stored in `update-state.json` on desktop and Android and in the panel
+data for the web panel. Old preferences without a channel use Stable. The
+stable feed never contains pre-releases. The live endpoint serves the published release, and the
 checks below prove the client path against a loopback server. One check runs
 at startup and a background check repeats every six hours while the app stays
 open. A missing endpoint, offline network or malformed response only shows an

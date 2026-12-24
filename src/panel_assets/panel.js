@@ -4728,10 +4728,72 @@
     if (state.user) $('about-button').focus();
   }
 
+  const updateChannelNote = (channel) =>
+    channel === 'beta'
+      ? 'Beta gets test builds marked with a Beta badge. The next stable release replaces the beta automatically.'
+      : 'Stable gets normal releases only. Beta test builds are never offered here.';
+
+  function renderAppearance(data) {
+    const previous = state.appearance;
+    state.appearance = data;
+    const note = $('theme-note');
+    const choices = $('theme-scheme');
+    const automatic = $('theme-automatic');
+    choices.replaceChildren();
+    automatic.hidden = true;
+    if (data.forced && data.active) {
+      note.textContent = `${data.active.label} is active ${data.active.period}. This theme is fixed for its period and cannot be turned off. Your saved colour scheme returns after the period.`;
+      choices.hidden = true;
+    } else {
+      choices.hidden = false;
+      if (data.active) {
+        note.textContent = `${data.active.label} is active ${data.active.period}. Choose Amber or Classic to turn it off; your choice is saved.`;
+      } else if (data.disabled) {
+        note.textContent = `${data.disabled.label} is turned off for its period.`;
+      } else {
+        note.textContent = 'Choose Amber or Classic. Your colour scheme is saved for the app and web panel.';
+      }
+      for (const scheme of data.schemes || []) {
+        const button = el('button', 'btn small', scheme.label);
+        button.type = 'button';
+        button.dataset.scheme = scheme.id;
+        if (scheme.id === data.configured && !data.active) button.classList.add('primary');
+        button.addEventListener('click', () => saveAppearance({ scheme: scheme.id }));
+        choices.append(button);
+      }
+      if (data.disabled) {
+        automatic.hidden = false;
+        automatic.textContent = `Use ${data.disabled.label}`;
+      }
+    }
+    $('theme-schedule').textContent = data.schedule ? `Automatic themes: ${data.schedule}.` : '';
+    if (previous && previous.effective !== data.effective) {
+      const link = document.querySelector('link[href^="/assets/panel.css"]');
+      if (link) {
+        link.href = `/assets/panel.css?theme=${encodeURIComponent(data.effective)}&t=${Date.now()}`;
+      }
+    }
+  }
+
+  async function saveAppearance(payload) {
+    showAboutError('');
+    try {
+      const data = await api('/api/appearance', { method: 'POST', body: payload });
+      renderAppearance(data);
+    } catch (error) {
+      if (error.status !== 401) showAboutError(error.message || 'Could not save the appearance.');
+    }
+  }
+
   async function loadAbout() {
     try {
       const data = await api('/api/about');
       $('about-version').textContent = `Crafthost ${data.version}`;
+      $('about-beta').hidden = !data.is_beta;
+      const channelSelect = $('update-channel');
+      channelSelect.value = data.channel === 'beta' ? 'beta' : 'stable';
+      $('update-channel-note').textContent = updateChannelNote(channelSelect.value);
+      if (data.appearance) renderAppearance(data.appearance);
       const container = $('about-notes');
       container.replaceChildren();
       for (const release of data.notes || []) {
@@ -4763,6 +4825,25 @@
       closeAbout();
     }
   });
+  $('theme-automatic').addEventListener('click', () => saveAppearance({ automatic: true }));
+  $('update-channel').addEventListener('change', async () => {
+    const select = $('update-channel');
+    const previous = select.value === 'beta' ? 'stable' : 'beta';
+    select.disabled = true;
+    $('update-result').hidden = true;
+    $('update-result').replaceChildren();
+    try {
+      const data = await api('/api/update/channel', { method: 'POST', body: { channel: select.value } });
+      select.value = data.channel === 'beta' ? 'beta' : 'stable';
+      $('update-channel-note').textContent = updateChannelNote(select.value);
+    } catch (error) {
+      select.value = previous;
+      if (error.status !== 401) showAboutError(error.message || 'Could not save the update channel.');
+    } finally {
+      select.disabled = false;
+    }
+  });
+
   $('update-check').addEventListener('click', async () => {
     const button = $('update-check');
     const result = $('update-result');
@@ -4773,15 +4854,17 @@
     try {
       const data = await api('/api/update');
       result.hidden = false;
+      const channelLabel = data.channel === 'beta' ? ' (Beta channel)' : '';
       if (data.newer) {
-        result.append(el('span', '', `Crafthost ${data.latest_version} is available. You have ${data.current_version}.`));
+        const latest = `${data.latest_version}${data.latest_is_beta ? ' (Beta)' : ''}`;
+        result.append(el('span', '', `Crafthost ${latest} is available${channelLabel}. You have ${data.current_version}.`));
         const link = el('a', 'btn small primary', 'Download update');
         link.href = data.download_url;
         link.target = '_blank';
         link.rel = 'noopener noreferrer';
         result.append(link);
       } else {
-        result.append(el('span', '', `Crafthost ${data.current_version} is up to date.`));
+        result.append(el('span', '', `Crafthost ${data.current_version} is up to date${channelLabel}.`));
       }
     } catch (error) {
       if (error.status !== 401) {

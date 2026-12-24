@@ -68,35 +68,9 @@ const ACCESS_CSS: &str = include_str!("panel_assets/access.css");
 const PANEL_JS: &str = include_str!("panel_assets/panel.js");
 const PANEL_HERO: &[u8] = include_bytes!("panel_assets/hero.jpg");
 
-/// Winter overrides for the panel stylesheet. Served only inside the winter
-/// window and instead of the warm accent values, so amber never reaches the
-/// browser then. Frost blue #9fc7e8 replaces #d9a441; the surfaces stay warm
-/// dark grey. The quiet snow uses two radial-gradient layers, no files.
-const WINTER_PANEL_CSS: &str = r#"
-:root {
-  --sidebar: #1c1b19;
-  --bg: #232120;
-  --panel: #282726;
-  --card: #2d2c2b;
-  --card-hover: #353433;
-  --selected: #2a3748;
-  --input: #191817;
-  --line: #42464e;
-  --line-strong: #5c6776;
-  --text: #e2e8ee;
-  --strong: #e8f2fb;
-  --muted: #9aa4ae;
-  --label: #b7c1cb;
-  --accent: #9fc7e8;
-  --accent-hover: #b9d8f2;
-  --accent-dim: #2f455a;
-  --on-accent: #101820;
-  --red: #d98b7a;
-  --red-dim: #3d2f2c;
-  --blue: #a8c6dd;
-}
-.library-status.online i { box-shadow: 0 0 8px rgba(159, 199, 232, 0.75); }
-.chip-blue { border-color: #3e5a73; }
+/// Quiet snow for the winter panel, using two radial-gradient layers and no
+/// files. Reduced motion turns it off.
+const WINTER_DECORATION_CSS: &str = r#"
 @keyframes winter-snow {
   from { background-position: 0 -180px, 70px -120px; }
   to { background-position: 30px 620px, 90px 560px; }
@@ -120,47 +94,96 @@ main, .app, .admin-shell, .feedback-shell { position: relative; z-index: 1; }
 }
 "#;
 
-/// The panel stylesheet for the current date: frost-blue winter overrides
-/// replace the amber values inside the winter window.
-fn themed_panel_css(base: &str, winter: bool) -> String {
-    if !winter {
-        return base.to_string();
-    }
-    let warm = "--accent: #d9a441;";
-    if !base.contains(warm) {
-        return format!(
-            "{base}
-{WINTER_PANEL_CSS}"
-        );
-    }
-    let without_amber = base
-        .replace("--sidebar: #1c1b19;", "")
-        .replace("--accent: #d9a441;", "")
-        .replace("--accent-hover: #e8b553;", "")
-        .replace("--accent-dim: #3b301e;", "")
-        .replace("--on-accent: #181510;", "")
-        .replace("rgba(217, 164, 65, 0.8)", "rgba(159, 199, 232, 0.8)")
-        .replace("#5a4728", "#3e5a73");
+fn css_hex(color: egui::Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b())
+}
+
+fn panel_theme_root(palette: &crate::theme::Palette) -> String {
     format!(
-        "{without_amber}
-{WINTER_PANEL_CSS}"
+        ":root {{\n  --sidebar: {};\n  --bg: {};\n  --panel: {};\n  --card: {};\n  --card-hover: {};\n  --selected: {};\n  --input: {};\n  --line: {};\n  --line-strong: {};\n  --text: {};\n  --strong: {};\n  --muted: {};\n  --label: {};\n  --accent: {};\n  --accent-hover: {};\n  --accent-dim: {};\n  --on-accent: {};\n  --red: {};\n  --red-dim: {};\n  --blue: {};\n}}",
+        css_hex(palette.sidebar),
+        css_hex(palette.bg),
+        css_hex(palette.panel),
+        css_hex(palette.card),
+        css_hex(palette.card_hover),
+        css_hex(palette.card_selected),
+        css_hex(palette.input),
+        css_hex(palette.line),
+        css_hex(palette.line_strong),
+        css_hex(palette.text),
+        css_hex(palette.text_strong),
+        css_hex(palette.muted),
+        css_hex(palette.label_muted),
+        css_hex(palette.accent),
+        css_hex(palette.accent_hover),
+        css_hex(palette.accent_dim),
+        css_hex(palette.on_accent),
+        css_hex(palette.red),
+        css_hex(palette.red_dim),
+        css_hex(palette.blue),
     )
 }
 
-fn themed_access_css(base: &str, winter: bool) -> String {
-    if !winter {
-        return base.to_string();
-    }
-    let without_amber = base
-        .replace("--accent: #d9a441;", "--accent: #9fc7e8;")
-        .replace(
-            "--accent-dim: rgba(217, 164, 65, 0.14);",
-            "--accent-dim: rgba(159, 199, 232, 0.14);",
-        );
+fn access_theme_root(palette: &crate::theme::Palette) -> String {
+    let accent = palette.accent;
+    let red = palette.red;
     format!(
-        "{without_amber}
-{WINTER_PANEL_CSS}"
+        ":root {{\n  color-scheme: dark;\n  --bg: {};\n  --panel: {};\n  --card: {};\n  --input: {};\n  --line: {};\n  --line-strong: {};\n  --text: {};\n  --muted: {};\n  --label: {};\n  --strong: {};\n  --accent: {};\n  --accent-dim: rgba({}, {}, {}, 0.14);\n  --on-accent: {};\n  --red: {};\n  --red-dim: rgba({}, {}, {}, 0.12);\n  --radius: 4px;\n}}",
+        css_hex(palette.bg),
+        css_hex(palette.panel),
+        css_hex(palette.card),
+        css_hex(palette.input),
+        css_hex(palette.line),
+        css_hex(palette.line_strong),
+        css_hex(palette.text),
+        css_hex(palette.muted),
+        css_hex(palette.label_muted),
+        css_hex(palette.text_strong),
+        css_hex(accent),
+        accent.r(),
+        accent.g(),
+        accent.b(),
+        css_hex(palette.on_accent),
+        css_hex(red),
+        red.r(),
+        red.g(),
+        red.b(),
     )
+}
+
+fn replace_css_root(base: &str, root: &str) -> String {
+    if let Some(start) = base.find(":root {") {
+        if let Some(relative_end) = base[start..].find("\n}") {
+            let end = start + relative_end + 2;
+            return format!("{}{}{}", &base[..start], root, &base[end..]);
+        }
+    }
+    format!("{root}\n{base}")
+}
+
+/// The panel stylesheet for the active theme. Variables come from the shared
+/// palette table; Winter adds the quiet snow decoration.
+fn themed_panel_css(base: &str, scheme: crate::theme::ColorScheme) -> String {
+    let palette = scheme.palette();
+    let mut css = replace_css_root(base, &panel_theme_root(palette));
+    let accent = palette.accent;
+    css = css.replace(
+        "rgba(217, 164, 65, 0.8)",
+        &format!("rgba({}, {}, {}, 0.8)", accent.r(), accent.g(), accent.b()),
+    );
+    if scheme == crate::theme::ColorScheme::Winter {
+        css.push_str(WINTER_DECORATION_CSS);
+    }
+    css
+}
+
+fn themed_access_css(base: &str, scheme: crate::theme::ColorScheme) -> String {
+    let palette = scheme.palette();
+    let mut css = replace_css_root(base, &access_theme_root(palette));
+    if scheme == crate::theme::ColorScheme::Winter {
+        css.push_str(WINTER_DECORATION_CSS);
+    }
+    css
 }
 
 // ------------------------------------------------------------------ requests
@@ -710,10 +733,11 @@ impl PanelWeb {
             if method != "GET" {
                 return method_not_allowed("GET");
             }
+            let theme = self.service.effective_panel_theme();
             return HttpResponse::text(
                 200,
                 "text/css; charset=utf-8",
-                &themed_access_css(ACCESS_CSS, crate::theme::winter_active()),
+                &themed_access_css(ACCESS_CSS, theme),
             );
         }
         if external && !is_node_protocol_path(path) && !self.external_access_allowed(request, now) {
@@ -736,10 +760,11 @@ impl PanelWeb {
             if method != "GET" {
                 return method_not_allowed("GET");
             }
+            let theme = self.service.effective_panel_theme();
             return HttpResponse::text(
                 200,
                 "text/css; charset=utf-8",
-                &themed_panel_css(PANEL_CSS, crate::theme::winter_active()),
+                &themed_panel_css(PANEL_CSS, theme),
             );
         }
         if path == "/assets/panel.js" {
@@ -1188,11 +1213,35 @@ impl PanelWeb {
             let view = self.service.about(&user.id)?;
             return Ok(HttpResponse::json(200, &view));
         }
+        if request.path == "/api/appearance" {
+            return match method {
+                "GET" => {
+                    let view = self.service.appearance(&user.id)?;
+                    Ok(HttpResponse::json(200, &view))
+                }
+                "POST" => {
+                    let body: AppearanceBody = parse_json_body(request)?;
+                    let view =
+                        self.service
+                            .set_appearance(&user.id, body.scheme, body.automatic)?;
+                    Ok(HttpResponse::json(200, &view))
+                }
+                _ => Ok(method_not_allowed("GET, POST")),
+            };
+        }
         if request.path == "/api/update" {
             if method != "GET" {
                 return Ok(method_not_allowed("GET"));
             }
             let view = self.service.check_update(&user.id)?;
+            return Ok(HttpResponse::json(200, &view));
+        }
+        if request.path == "/api/update/channel" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: UpdateChannelBody = parse_json_body(request)?;
+            let view = self.service.set_update_channel(&user.id, body.channel)?;
             return Ok(HttpResponse::json(200, &view));
         }
         if request.path == "/api/feedback" {
@@ -2445,6 +2494,19 @@ struct PruneBackupsBody {
 #[derive(Deserialize)]
 struct WorldDownloadFinishBody {
     name: String,
+}
+
+#[derive(Deserialize)]
+struct UpdateChannelBody {
+    channel: crate::update::Channel,
+}
+
+#[derive(Deserialize)]
+struct AppearanceBody {
+    #[serde(default)]
+    scheme: Option<crate::theme::ColorScheme>,
+    #[serde(default)]
+    automatic: bool,
 }
 
 #[derive(Deserialize)]

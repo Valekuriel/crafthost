@@ -9,9 +9,9 @@ Android is really ready, then runs the complete test:
 
 1. Installs the old Crafthost 0.4.3 APK from dist (fresh app data).
 2. Starts the app, opens Hub -> Settings -> Updates, starts the in-app update
-   to 0.4.7+2 and finishes the Android package installer dialogs.
+   to 0.4.8-beta.1 and finishes the Android package installer dialogs.
 3. Checks with "dumpsys package com.crafthost.android" that versionName is
-   0.4.7 and versionCode is 408, then starts the app as 0.4.7 (winter theme).
+   0.4.8-beta.1 and versionCode is 400801, then starts the app as 0.4.8-beta.1.
 4. Creates a Paper server in the app and checks that the server page opens
    instead of a "Read-only file system" error.
 
@@ -42,10 +42,10 @@ back to the old 0.4.3 APK when it differs, so the update test never installs
 the new build directly.
 
 .PARAMETER ExpectedVersion
-Version that the in-app update must install. Defaults to 0.4.7.
+Version that the in-app update must install. Defaults to 0.4.8-beta.1.
 
 .PARAMETER ExpectedVersionCode
-versionCode that the in-app update must install. Defaults to 408.
+versionCode that the in-app update must install. Defaults to 400801.
 
 .PARAMETER SkipServerTest
 Stops after the in-app update test.
@@ -62,8 +62,10 @@ param(
     [string]$Sdk = "C:\Users\Joris\AppData\Local\Android\Sdk",
     [string]$OldApkPath = "",
     [string]$LatestApkPath = "",
-    [string]$ExpectedVersion = "0.4.7",
-    [int]$ExpectedVersionCode = 408,
+    [string]$ExpectedVersion = "0.4.8-beta.1",
+    [int]$ExpectedVersionCode = 400801,
+    [string]$UpdateManifestUrl = "",
+    [string]$UpdateChannel = "",
     [int]$BootTimeoutSeconds = 360,
     [int]$AdbTimeoutSeconds = 20,
     [int]$InstallTimeoutSeconds = 240,
@@ -776,6 +778,24 @@ try {
     if ($oldVersion.Code -ge $ExpectedVersionCode) {
         Fail "The installed old APK already is versionCode $($oldVersion.Code); the in-app update test needs an older build."
     }
+    if (-not [string]::IsNullOrWhiteSpace($UpdateManifestUrl)) {
+        if ($UpdateManifestUrl -match '^http://127\.0\.0\.1:(\d+)/') {
+            $feedPort = $Matches[1]
+            $reverse = Invoke-Adb -Arguments @("reverse", "tcp:$feedPort", "tcp:$feedPort") -TimeoutSeconds 20
+            Write-Log "adb reverse tcp:$feedPort tcp:$feedPort exit=$($reverse.ExitCode)."
+        }
+        $url64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($UpdateManifestUrl))
+        $seam = Invoke-Adb -Arguments @("shell", "run-as $packageName sh -c 'mkdir -p files/crafthost; echo $url64 | base64 -d > files/crafthost/update-manifest-url.txt'") -TimeoutSeconds 20
+        Write-Log "Seeded debug update manifest URL (exit=$($seam.ExitCode))."
+        if (-not [string]::IsNullOrWhiteSpace($UpdateChannel)) {
+            $state = '{"channel":"' + $UpdateChannel + '"}'
+            $state64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($state))
+            $seed = Invoke-Adb -Arguments @("shell", "run-as $packageName sh -c 'echo $state64 | base64 -d > files/crafthost/update-state.json'") -TimeoutSeconds 20
+            Write-Log "Seeded update channel $UpdateChannel (exit=$($seed.ExitCode))."
+        }
+        $seamCheck = Invoke-Adb -Arguments @("shell", "run-as", $packageName, "cat", "files/crafthost/update-manifest-url.txt") -TimeoutSeconds 20
+        Write-Log "Seeded manifest URL reads back: $($seamCheck.Output -join ' ')"
+    }
     # Allow the package installer for this app without a manual Settings trip.
     # If the grant does not apply, the Settings screen is handled below anyway.
     $appops = Invoke-Adb -Arguments @("shell", "appops", "set", $packageName, "REQUEST_INSTALL_PACKAGES", "allow") -TimeoutSeconds 20
@@ -784,7 +804,7 @@ try {
     # Step 2: start 0.4.3 and accept the terms dialog.
     Write-Log "Step 2: start Crafthost 0.4.3 and open Crafthost settings"
     Start-CrafthostApp
-    if (Wait-AmberAt $tapTermsAccept[0] $tapTermsAccept[1] 90 "the Accept button of the terms dialog") {
+    if (Wait-AmberAt $tapTermsAccept[0] $tapTermsAccept[1] 240 "the Accept button of the terms dialog") {
         Tap $tapTermsAccept[0] $tapTermsAccept[1] "Accept terms"
         Start-Sleep -Seconds 3
     } else {
@@ -942,7 +962,7 @@ try {
         Fail "The in-app update to $ExpectedVersion (versionCode $ExpectedVersionCode) was not installed within $UpdateTimeoutSeconds s (installed version: $shown)."
     }
 
-    # Step 4: close the installer, start the app again and check that 0.4.7+2 runs.
+    # Step 4: close the installer, start the app again and check that 0.4.8-beta.1 runs.
     Write-Log "Step 4: start the updated app"
     $top = Get-TopActivity
     if ($top -notmatch 'com\.crafthost\.android/\.MainActivity') {
@@ -976,6 +996,14 @@ try {
         Fail "The app did not report versionName $ExpectedVersion / versionCode $ExpectedVersionCode after the update."
     }
     Write-Log "Crafthost started as $($newVersion.Name) (versionCode $($newVersion.Code)) and its main screen is visible."
+    if (-not [string]::IsNullOrWhiteSpace($UpdateChannel)) {
+        $stateRead = Invoke-Adb -Arguments @("shell", "run-as", $packageName, "cat", "files/crafthost/update-state.json") -TimeoutSeconds 20
+        $stateText = $stateRead.Output -join "`n"
+        Write-Log "Update state after update: $stateText"
+        if ($stateText -notmatch ('"channel":\s*"' + [regex]::Escape($UpdateChannel) + '"')) {
+            Fail "The update channel $UpdateChannel was not kept after the update."
+        }
+    }
 
     if (-not $SkipServerTest) {
         # Step 5: create a Paper server and check that the server page opens.

@@ -129,7 +129,9 @@ mod tests {
 
     #[test]
     fn the_window_icon_is_a_full_size_rgba_image() {
-        crate::theme::set_winter_override(Some(false));
+        crate::theme::set_theme_date_override(Some(
+            chrono::NaiveDate::from_ymd_opt(2026, 3, 1).unwrap(),
+        ));
         let icon = icon();
         assert_eq!(icon.width, 256);
         assert_eq!(icon.height, 256);
@@ -199,7 +201,9 @@ mod tests {
 
     #[test]
     fn the_window_icon_matches_the_256px_executable_entry() {
-        crate::theme::set_winter_override(Some(false));
+        crate::theme::set_theme_date_override(Some(
+            chrono::NaiveDate::from_ymd_opt(2026, 3, 1).unwrap(),
+        ));
         let window_icon = icon();
         let executable_icon = decode_png(ico_entry(ICON_ICO, 256));
         assert_eq!(window_icon.width, executable_icon.width);
