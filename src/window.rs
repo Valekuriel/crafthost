@@ -62,7 +62,7 @@ pub fn icon() -> IconData {
 /// Swaps the warm amber tile pixels of the window icon for the winter frost
 /// blue while the winter theme is active. Dark rails and transparency stay.
 fn recolor_amber_to_frost(rgba: &mut [u8]) {
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         if pixel[3] == 0 {
             continue;
         }
