@@ -433,10 +433,14 @@ fn manual_connect_uses_system_trust_for_remote_https_and_rejects_bad_input() {
     assert!(crate::node::connect_manual("", &token, "", &dir)
         .unwrap_err()
         .contains("address"));
-    assert!(crate::node::connect_manual("http://192.168.1.5:8443", &token, "", &dir)
-        .unwrap_err()
-        .contains("https"));
-    assert!(crate::node::connect_manual("https://panel.example.org", "short", "", &dir)
-        .unwrap_err()
-        .contains("64"));
+    assert!(
+        crate::node::connect_manual("http://192.168.1.5:8443", &token, "", &dir)
+            .unwrap_err()
+            .contains("https")
+    );
+    assert!(
+        crate::node::connect_manual("https://panel.example.org", "short", "", &dir)
+            .unwrap_err()
+            .contains("64")
+    );
 }

@@ -110,9 +110,9 @@ fn same_folder(left: &str, right: &str) -> bool {
 fn path_contains_host(host: Host, path_value: &str, folder: &Path) -> bool {
     let separator = if host == Host::Windows { ';' } else { ':' };
     let folder = clean_path_text_for(host, &folder.to_string_lossy());
-    path_value.split(separator).any(|entry| {
-        !entry.trim().is_empty() && clean_path_text_for(host, entry) == folder
-    })
+    path_value
+        .split(separator)
+        .any(|entry| !entry.trim().is_empty() && clean_path_text_for(host, entry) == folder)
 }
 
 /// True when `folder` is one of the folders in a PATH-style value.
@@ -322,11 +322,8 @@ pub fn plan_target_host(
             let target = folder.join(name);
             let remove_source = (host == Host::Windows)
                 .then(|| {
-                    (!same_folder(
-                        &source_folder.to_string_lossy(),
-                        &folder.to_string_lossy(),
-                    ))
-                    .then(|| source_folder.clone())
+                    (!same_folder(&source_folder.to_string_lossy(), &folder.to_string_lossy()))
+                        .then(|| source_folder.clone())
                 })
                 .flatten();
             Ok(MoveTarget {
@@ -434,7 +431,11 @@ pub fn clear_portable_markers(folder: &Path) -> Result<(), String> {
 /// Renames the running old executable beside itself, starts the new copy and
 /// returns. The new copy removes the retired file at its own start, because a
 /// running Windows executable can be renamed but not deleted.
-fn spawn_moved_copy(target: &Path, old_exe: &Path, retire_folder: Option<&Path>) -> Result<(), String> {
+fn spawn_moved_copy(
+    target: &Path,
+    old_exe: &Path,
+    retire_folder: Option<&Path>,
+) -> Result<(), String> {
     let name = old_exe
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -526,7 +527,11 @@ pub fn execute_move(
         rollback(plan.path_add.is_some());
         return Err(error);
     }
-    if let Err(error) = spawn_moved_copy(&plan.target_exe, &plan.source_exe, plan.retire_folder.as_deref()) {
+    if let Err(error) = spawn_moved_copy(
+        &plan.target_exe,
+        &plan.source_exe,
+        plan.retire_folder.as_deref(),
+    ) {
         if plan.write_portable_marker {
             let _ = fs::remove_file(target_folder.join(PORTABLE_MARKER));
         }
@@ -551,7 +556,11 @@ pub fn cleanup_retired_file(retired: &Path, folder: Option<&Path>) {
     if let Some(folder) = folder {
         let empty = folder
             .is_dir()
-            .then(|| fs::read_dir(folder).ok().map(|mut entries| entries.next().is_none()))
+            .then(|| {
+                fs::read_dir(folder)
+                    .ok()
+                    .map(|mut entries| entries.next().is_none())
+            })
             .flatten()
             .unwrap_or(false);
         if empty {
@@ -695,7 +704,10 @@ mod tests {
             Some(&home),
         )
         .unwrap();
-        assert_eq!(plan.target_exe, PathBuf::from("/home/me/.local/bin/crafthost"));
+        assert_eq!(
+            plan.target_exe,
+            PathBuf::from("/home/me/.local/bin/crafthost")
+        );
         assert!(plan.path_add.is_none(), "the shared user bin stays on PATH");
         assert!(plan.path_remove.is_none());
         assert!(!plan.write_portable_marker);

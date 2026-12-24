@@ -332,8 +332,8 @@ pub fn start_pairing_agent(
     let token = resolve_token(None, None, None, data_dir)
         .map_err(|error| format!("could not load the node token: {error}"))?;
     let config = AgentConfig::new(&settings.panel_url, &token.token, &settings.name);
-    let pin = (!settings.panel_fingerprint.trim().is_empty())
-        .then(|| settings.panel_fingerprint.clone());
+    let pin =
+        (!settings.panel_fingerprint.trim().is_empty()).then(|| settings.panel_fingerprint.clone());
     let transport = HttpAgentTransport::with_panel_fingerprint(pin);
     let backend = SystemBackend::new(data_dir);
     let stop = Arc::new(AtomicBool::new(false));
