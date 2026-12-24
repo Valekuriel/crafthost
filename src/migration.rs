@@ -1346,6 +1346,7 @@ fn apply_content(
 /// Backs up the complete data folder, installs the target software, and moves
 /// or disables content according to the decision rules. Worlds, properties,
 /// whitelist/ops and the playit setting are never rewritten.
+#[allow(clippy::too_many_arguments)]
 pub fn migrate(
     dir: &Path,
     jar_name: &str,
