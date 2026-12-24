@@ -26976,21 +26976,21 @@ fn winter_theme_is_forced_and_has_no_appearance_choice() {
     let ctx = egui::Context::default();
     theme::set_winter_override(Some(true));
     let app = make_app(&ctx, Vec::new());
-    let mut harness = harness(app);
-    harness.run_steps(2);
+    let mut start = harness(app);
+    start.run_steps(2);
     assert_eq!(theme::scheme(), theme::ColorScheme::Winter);
     assert_eq!(theme::accent(), theme::WINTER.accent);
     if show {
-        snapshot_only(&mut harness, "winter-01-empty-state");
+        snapshot_only(&mut start, "winter-01-empty-state");
     }
-    harness.get_by_label("+ New server").click();
-    harness.run_steps(2);
+    start.get_by_label("+ New server").click();
+    start.run_steps(2);
     if show {
-        snapshot_only(&mut harness, "winter-02-new-server-dialog");
+        snapshot_only(&mut start, "winter-02-new-server-dialog");
     }
-    harness.press_key(egui::Key::Escape);
-    harness.run_steps(2);
-    drop(harness);
+    start.press_key(egui::Key::Escape);
+    start.run_steps(2);
+    drop(start);
 
     let dir = server_dir("winter-theme");
     let app = make_app(
