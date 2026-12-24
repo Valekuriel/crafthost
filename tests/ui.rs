@@ -26993,7 +26993,7 @@ fn winter_theme_is_forced_and_has_no_appearance_choice() {
     drop(start);
 
     let dir = server_dir("winter-theme");
-    let app = make_app(
+    let mut app = make_app(
         &ctx,
         vec![server_config("winter-theme", "Winter SMP", &dir)],
     );
