@@ -881,12 +881,25 @@ try {
                 # Download / Install update button and tap it. The layout gets
                 # longer or shorter while the update card changes state, so a
                 # fresh scan is safer than one fixed coordinate.
-                $found = Find-AmberButton
-                if ($found) {
+                $mandatory = Find-AmberButton 300 350 780 650
+                if ($mandatory) {
+                    # A mandatory update opens its own screen with one
+                    # "Update now" button above the settings cards.
+                    Tap $mandatory[0] $mandatory[1] "Update now / Install update (mandatory update screen)"
+                    Start-Sleep -Seconds 4
+                } elseif (($found = Find-AmberButton)) {
                     $tapUpdateButton = $found
+                    Tap $tapUpdateButton[0] $tapUpdateButton[1] "Download update / Install update"
+                    Start-Sleep -Seconds 4
+                } elseif ($updateCycle -le 2) {
+                    # Before the button turns amber (or on a fresh layout), try
+                    # the known position once or twice. While a large APK is
+                    # downloading the button is grey; do not hammer it then.
+                    Tap $tapUpdateButton[0] $tapUpdateButton[1] "Download update / Install update"
+                    Start-Sleep -Seconds 4
+                } else {
+                    Start-Sleep -Seconds 3
                 }
-                Tap $tapUpdateButton[0] $tapUpdateButton[1] "Download update / Install update"
-                Start-Sleep -Seconds 4
             } elseif ($AutoUpdate.IsPresent) {
                 # Older APKs show a mandatory update screen with one Update now
                 # button (0.4.3 needs one tap to download and a second to install)
