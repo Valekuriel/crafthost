@@ -1065,6 +1065,8 @@
       }
       $('create-name').value = '';
       $('create-folder').value = '';
+      $('create-motd').value = '';
+      $('create-start').checked = false;
       await loadServers();
       await loadNodes();
     } catch (error) {

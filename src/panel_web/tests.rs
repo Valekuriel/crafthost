@@ -6777,6 +6777,8 @@ fn static_bundle_shows_create_and_audit_errors_inside_their_views() {
         "function startServerPoll()",
         "function applyPolledServers(servers)",
         "state.serverPollTimer = setTimeout(() => pollServerList(token), SERVER_POLL_MS);",
+        "$('create-motd').value = '';",
+        "$('create-start').checked = false;",
     ] {
         assert!(PANEL_JS.contains(marker), "JS missing {marker}");
     }

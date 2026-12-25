@@ -7,6 +7,7 @@ Publisher: Valekuriel.
 
 This is a beta pre-release for testers. It is published as a GitHub pre-release and is never offered on the Stable channel.
 
+- After a server is created in the web panel, the MOTD field is cleared and "Start the server after creation" is unchecked, so the next server does not inherit them by accident.
 - The web panel now keeps the server status current on every tab. Before, a server started or stopped from Files, Backups, Settings or a phone card stayed on "Starting" or "Stopping" until the page was reloaded.
 - When the server is running, saving the Settings in the web panel now says that a restart is needed to apply the changes (the whitelist toggle applies live).
 - Saving the server Settings in the web panel now works on a real Minecraft server again. Minecraft writes colons with a backslash escape (`level-type=minecraft\:normal`, `motd=§6Hello\: world`), and the form sent `minecraft\:normal` back and refused it with "Choose a level type". The form now shows and accepts the plain values (`minecraft:normal`, `§6Hello: world`). The desktop and terminal MOTD editors also show the plain text again.
