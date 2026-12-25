@@ -1200,7 +1200,6 @@
       }
       const rows = [
         ['Players', players],
-        ['Uptime', '—'],
         ['Memory', server.memory_mb ? `${server.memory_mb} MB` : '—'],
         ['Java', server.java_major ? String(server.java_major) : '—'],
       ];

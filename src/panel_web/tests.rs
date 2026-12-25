@@ -1114,6 +1114,10 @@ fn static_bundle_has_phone_navigation_and_no_overflow_rules() {
         .web
         .handle(&HttpRequest::new("GET", "/assets/panel.js"))
         .body_text();
+    assert!(
+        !js.contains("['Uptime', '—']"),
+        "the phone dashboard must not show an uptime row that is always empty"
+    );
     for marker in [
         "setMobileView",
         "renderMobileDashboard",
