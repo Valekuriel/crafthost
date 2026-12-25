@@ -883,6 +883,7 @@ body.modal-open { overflow: hidden; }
   .inline-form input, .inline-form select { width: 100%; min-height: 44px; font-size: 16px; }
   .command-row { flex-direction: column; }
   .command-row input { min-height: 44px; font-size: 16px; }
+  .command-row .btn { width: 100%; }
   .schedule-command-row { grid-template-columns: 1fr 1fr; }
   .schedule-command-row .sched-command-text { grid-column: 1 / -1; }
   .grid-form input, .grid-form select, .toolbar select { min-height: 44px; font-size: 16px; }
@@ -1092,6 +1093,7 @@ body.modal-open { overflow: hidden; }
   table.dense td.row-actions:empty { display: none; }
   table.dense td.row-actions::before { content: none; }
   table.dense td.row-actions .btn { flex: 1 1 auto; }
+  #file-rows td[data-label="Name"] { flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; }
   .modrinth-table td[data-label="Project"] { flex-direction: column; align-items: flex-start; gap: 4px; text-align: left; }
   .modrinth-table td[data-label="Project"] strong { font-size: 14px; overflow-wrap: anywhere; }
   table.dense tbody tr:hover { background: var(--card); }

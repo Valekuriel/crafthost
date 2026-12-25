@@ -1116,6 +1116,8 @@ fn static_bundle_has_phone_navigation_and_no_overflow_rules() {
         ".library-stats",
         ".library-actions",
         "grid-template-columns: 1fr",
+        ".command-row .btn { width: 100%; }",
+        "#file-rows td[data-label=\"Name\"]",
     ] {
         assert!(css.contains(marker), "CSS missing {marker}");
     }
