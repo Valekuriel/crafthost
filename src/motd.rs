@@ -251,7 +251,9 @@ pub fn encode(value: &str) -> String {
     out
 }
 
-/// Read the property form back into the editor. Unknown escapes stay literal.
+/// Read the property form back into the editor. Java property escapes such as
+/// `\:` (Minecraft writes `Hello\: world`) are decoded; unknown escapes stay
+/// literal.
 pub fn decode(value: &str) -> String {
     let mut out = String::new();
     let mut chars = value.chars();
@@ -263,6 +265,10 @@ pub fn decode(value: &str) -> String {
         match chars.next() {
             Some('n') => out.push('\n'),
             Some('t') => out.push('\t'),
+            Some(':') => out.push(':'),
+            Some('=') => out.push('='),
+            Some('#') => out.push('#'),
+            Some('!') => out.push('!'),
             Some('\\') => out.push('\\'),
             Some(other) => {
                 out.push('\\');
@@ -375,6 +381,9 @@ mod tests {
         assert_eq!(encoded, "Line one\\nLine two");
         assert_eq!(decode(&encoded), value);
         assert_eq!(decode(&encode("back\\slash")), "back\\slash");
+        assert_eq!(decode("Hello\\: world"), "Hello: world");
+        assert_eq!(decode("a\\=b\\#c\\!d"), "a=b#c!d");
+        assert_eq!(decode("keep\\q"), "keep\\q");
         assert_eq!(
             first_two_lines(value),
             ("Line one".into(), "Line two".into())

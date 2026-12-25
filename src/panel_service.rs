@@ -7170,7 +7170,7 @@ impl PanelService {
             can_settings: access.can_settings(),
             can_manage: access.can_manage(),
             port: properties.port(),
-            motd: properties.get_or("motd", "A Minecraft Server"),
+            motd: plain_property_value(&properties.get_or("motd", "A Minecraft Server")),
             level_name: properties.level_name(),
             max_players: properties.get_u32("max-players", 20).max(1),
             memory_min_mb: server.memory_min_mb,
@@ -7444,17 +7444,43 @@ impl PanelService {
     }
 }
 
-/// Minecraft writes registry keys such as `level-type` with an escaped colon
-/// (`minecraft\:normal`). The settings form shows and accepts the plain value.
+/// Minecraft writes `:` and other special characters with a backslash escape
+/// (`level-type=minecraft\:normal`, `motd=Hello\: world`). The panel shows and
+/// accepts the plain value. `\n` and `\t` stay escaped because the settings form
+/// edits one line.
+fn plain_property_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some(':') => out.push(':'),
+            Some('=') => out.push('='),
+            Some('#') => out.push('#'),
+            Some('!') => out.push('!'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 fn plain_level_type(value: &str) -> String {
-    value.trim().replace("\\:", ":")
+    plain_property_value(value).trim().to_string()
 }
 
 impl PanelService {
     fn properties_view(properties: &Properties) -> PropertiesView {
         PropertiesView {
             port: properties.port(),
-            motd: properties.get_or("motd", "A Minecraft Server"),
+            motd: plain_property_value(&properties.get_or("motd", "A Minecraft Server")),
             max_players: properties.get_u32("max-players", 20).max(1),
             level_name: properties.level_name(),
             difficulty: properties.get_or("difficulty", "normal"),

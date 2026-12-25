@@ -6705,7 +6705,7 @@ fn escaped_level_type_from_minecraft_properties_loads_and_saves() {
     let fx = fixture("escaped-level-type");
     fs::write(
         fx.server_dir.join("server.properties"),
-        "server-port=25570\nlevel-name=world\nlevel-type=minecraft\\:normal\n",
+        "server-port=25570\nlevel-name=world\nlevel-type=minecraft\\:normal\nmotd=\u{00a7}6Hello\\: world\n",
     )
     .unwrap();
     let owner = login_at(&fx.web, "owner", 7_000);
@@ -6715,12 +6715,13 @@ fn escaped_level_type_from_minecraft_properties_loads_and_saves() {
     assert_eq!(view.status, 200, "{}", view.body_text());
     let body = view.json_value().unwrap();
     assert_eq!(body["level_type"], "minecraft:normal");
+    assert_eq!(body["motd"], "\u{00a7}6Hello: world");
     let saved = fx.web.handle_at(
         &post(
             "/api/servers/s1/properties",
             &owner,
             json!({
-                "motd": "Panel Test - hosted by Crafthost",
+                "motd": "\u{00a7}6Hello: world",
                 "level_type": body["level_type"].clone(),
             }),
         ),
@@ -6731,8 +6732,10 @@ fn escaped_level_type_from_minecraft_properties_loads_and_saves() {
         saved.json_value().unwrap()["level_type"],
         "minecraft:normal"
     );
+    assert_eq!(saved.json_value().unwrap()["motd"], "\u{00a7}6Hello: world");
     let file = fs::read_to_string(fx.server_dir.join("server.properties")).unwrap();
     assert!(file.contains("level-type=minecraft:normal"), "{file}");
+    assert!(file.contains("motd=\u{00a7}6Hello: world"), "{file}");
     // A client that still sends the escaped form is accepted and stored plain.
     let escaped = fx.web.handle_at(
         &post(
