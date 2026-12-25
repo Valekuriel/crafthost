@@ -761,6 +761,10 @@ pub struct JoinForm {
     /// Which client Test join uses. `Launcher` keeps the existing Prism/MultiMC
     /// flow; `Custom` is the executable configured in Crafthost settings.
     pub source: JoinSource,
+    /// True while the source was chosen by Crafthost from the server and
+    /// detected clients. A manual choice clears it, so a later scan for another
+    /// online-mode server does not override what the owner picked.
+    pub source_auto: bool,
     /// Minecraft version for Crafthost's provisioned client. Chosen from the
     /// server's own version catalog, never from another launcher's installs.
     pub version: String,
@@ -797,6 +801,7 @@ impl Default for JoinForm {
             selected_client: 0,
             selected_instance: String::new(),
             source: JoinSource::Crafthost,
+            source_auto: false,
             version: String::new(),
             pinned_version: String::new(),
             versions: Vec::new(),
@@ -9326,6 +9331,34 @@ impl App {
                 }
                 if self.join.installed.is_empty() && self.join.source == JoinSource::Installed {
                     self.join.source = JoinSource::Crafthost;
+                    self.join.source_auto = true;
+                }
+                // An online-mode server needs a signed-in client. When the scan
+                // finds one after the tab opened, use it without making the
+                // owner change any setting.
+                if self.join.open
+                    && self.join.source_auto
+                    && self.join.source == JoinSource::Crafthost
+                {
+                    if let Some(cfg) = self
+                        .join
+                        .server
+                        .as_deref()
+                        .and_then(|id| self.cfg.find(id))
+                        .cloned()
+                    {
+                        if self.join_requires_account(&cfg) {
+                            if let Some(client) = self
+                                .join
+                                .installed
+                                .iter()
+                                .find(|client| self.installed_client_enabled(client.key()))
+                            {
+                                self.join.selected_installed = Some(client.key().to_string());
+                                self.join.source = JoinSource::Installed;
+                            }
+                        }
+                    }
                 }
                 self.ctx.request_repaint();
             }
@@ -9379,6 +9412,7 @@ impl App {
         self.selected = Some(id.to_string());
         self.show_server_list = false;
         self.tab = Tab::Join;
+        let detection = join::detect();
         if self.join.server.as_deref() != Some(id) {
             self.stop_test_client();
             // The worker may still be downloading for the old dialog. Cancel it
@@ -9389,13 +9423,29 @@ impl App {
             self.join.error = None;
             self.join.version.clear();
             self.join.versions.clear();
-            self.join.source = if self.cfg.join_client_path.trim().is_empty() {
-                JoinSource::Crafthost
+            self.join.selected_installed = None;
+            let online_mode = self.join_requires_account(&cfg);
+            let installed_key = self
+                .join
+                .installed
+                .iter()
+                .find(|client| self.installed_client_enabled(client.key()))
+                .map(|client| client.key().to_string());
+            if !self.cfg.join_client_path.trim().is_empty() {
+                self.join.source = JoinSource::Custom;
+                self.join.source_auto = false;
+            } else if online_mode && installed_key.is_some() {
+                // Most Minecraft servers require a real account. Use a detected
+                // installed client that already holds the account and its own
+                // Minecraft version, so no setting has to be changed first.
+                self.join.selected_installed = installed_key;
+                self.join.source = JoinSource::Installed;
+                self.join.source_auto = true;
             } else {
-                JoinSource::Custom
-            };
+                self.join.source = JoinSource::Crafthost;
+                self.join.source_auto = true;
+            }
         }
-        let detection = join::detect();
         // Prefer the launcher last used for this server, but never let an empty
         // Prism install hide a working MultiMC install.
         let selected_client =

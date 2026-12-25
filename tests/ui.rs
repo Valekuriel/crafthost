@@ -19,6 +19,7 @@ use crafthost::backup;
 use crafthost::changelog;
 use crafthost::client_provision::{self, Provisioned};
 use crafthost::files::InstallDestination;
+use crafthost::installed::{ClientKind as InstalledClientKind, InstalledClient, JoinMode};
 use crafthost::java_runtime;
 use crafthost::join::{Client, ClientKind, Detection, Instance};
 use crafthost::loader::ServerFlavor;
@@ -16236,6 +16237,58 @@ fn test_join_states_an_account_requirement_before_launching() {
     assert!(
         harness.query_by_label("Test join now").is_none(),
         "Crafthost must not offer a launch that cannot be accepted"
+    );
+}
+
+#[test]
+fn test_join_uses_a_detected_client_for_an_online_mode_server_without_settings() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("join-auto-installed");
+    let mut props = Properties::load(&dir);
+    props.set("server-port", "25666");
+    props.set("online-mode", "true");
+    props.save(&dir).unwrap();
+    fs::write(dir.join("server.jar"), b"test server").unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("join-auto-installed", "Online", &dir)],
+    );
+    let runtime = app.runtime("join-auto-installed");
+    runtime.shared.lock().status = Status::Running;
+    runtime.cache.status = Status::Running;
+    let program = ui_root().join("detected-client").join("Lunar Client.exe");
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    fs::write(&program, b"placeholder").unwrap();
+    app.join.installed = vec![InstalledClient {
+        kind: InstalledClientKind::Lunar,
+        name: "Lunar Client".to_string(),
+        program,
+        version: Some("1.0".to_string()),
+        profile: None,
+        join_mode: JoinMode::Direct,
+        icon: None,
+        source: "test".to_string(),
+    }];
+    app.join.selected_installed = None;
+    let mut harness = harness(app);
+    harness.get_by_label("Test join").click();
+    harness.run_steps(2);
+
+    assert_eq!(
+        harness.state().join.source,
+        JoinSource::Installed,
+        "an online-mode server must use a detected client by itself"
+    );
+    assert_eq!(
+        harness.state().join.selected_installed.as_deref(),
+        Some("lunar")
+    );
+    assert!(
+        harness.query_by_label("Test join now").is_some(),
+        "the detected client must offer Test join without a settings change"
     );
 }
 

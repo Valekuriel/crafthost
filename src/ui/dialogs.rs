@@ -922,6 +922,7 @@ impl App {
         let check = self.join.check.result().cloned();
         let checking = self.join.check.is_running();
         let mut source = self.join.source;
+        let mut source_picked = false;
         let mut version = self.join.version.clone();
         let versions = self.join.versions.clone();
         let versions_error = self
@@ -1733,6 +1734,7 @@ impl App {
                                     .clicked()
                                 {
                                     source = JoinSource::Crafthost;
+                                    source_picked = true;
                                 }
                                 let custom = if custom_set {
                                     "Your configured client"
@@ -1744,6 +1746,7 @@ impl App {
                                     .clicked()
                                 {
                                     source = JoinSource::Custom;
+                                    source_picked = true;
                                 }
                                 if !clients.is_empty()
                                     && ui
@@ -1754,6 +1757,7 @@ impl App {
                                         .clicked()
                                 {
                                     source = JoinSource::Launcher;
+                                    source_picked = true;
                                 }
                                 if !installed.is_empty()
                                     && ui
@@ -1766,6 +1770,7 @@ impl App {
                                         .clicked()
                                 {
                                     source = JoinSource::Installed;
+                                    source_picked = true;
                                     if selected_installed.is_none() {
                                         selected_installed = installed
                                             .iter()
@@ -1850,6 +1855,7 @@ impl App {
                                 let response = ui.selectable_label(selected, name);
                                 if response.clicked() && enabled {
                                     source = JoinSource::Installed;
+                                    source_picked = true;
                                     selected_installed = Some(key.to_string());
                                 }
                                 response.on_hover_text(candidate.program.display().to_string());
@@ -1864,6 +1870,7 @@ impl App {
                                                 disabled_keys.push(key.to_string());
                                                 if selected {
                                                     source = JoinSource::Crafthost;
+                                                    source_picked = true;
                                                 }
                                             }
                                         }
@@ -2367,6 +2374,9 @@ impl App {
         self.join.selected_instance = selected_instance;
         self.join.selected_installed = selected_installed;
         self.join.source = source;
+        if source_picked {
+            self.join.source_auto = false;
+        }
         self.join.version = version;
         if let Some((key, enabled)) = installed_toggle {
             self.set_installed_client_enabled(&key, enabled);
