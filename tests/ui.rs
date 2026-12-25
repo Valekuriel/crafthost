@@ -27249,6 +27249,32 @@ fn update_channel_switches_to_beta_and_shows_beta_controls() {
 }
 
 #[test]
+fn long_server_names_stay_in_the_sidebar_and_server_list() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("long-server-name");
+    let long_name = format!("Survival {}", "VeryLongWorldName".repeat(18));
+    let mut props = Properties::load(&dir);
+    props.set("level-name", &long_name);
+    props.save(&dir).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = make_app(
+        &ctx,
+        vec![server_config("long-server-name", &long_name, &dir)],
+    );
+    app.show_server_list = true;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label(&format!("Open {long_name}"))
+            .is_some(),
+        "a long server name must still be reachable in the server list"
+    );
+    harness.run_steps(1);
+}
+
+#[test]
 fn same_version_with_a_higher_build_is_offered_to_the_app() {
     let _guard = serial();
     let _scratch = scratch();

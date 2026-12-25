@@ -216,13 +216,22 @@ fn server_row(
         let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
         ui.painter()
             .circle_filled(dot.center(), 3.0, status.color());
+        let text_width = (ui.available_width() - 26.0).max(40.0);
         ui.vertical(|ui| {
-            ui.label(RichText::new(name).size(12.0).strong().color(if selected {
-                theme::text_strong()
-            } else {
-                theme::text()
-            }));
-            ui.label(RichText::new(meta).size(9.5).color(theme::muted()));
+            ui.set_max_width(text_width);
+            ui.add(
+                egui::Label::new(RichText::new(name).size(12.0).strong().color(if selected {
+                    theme::text_strong()
+                } else {
+                    theme::text()
+                }))
+                .truncate(),
+            )
+            .on_hover_text(name);
+            ui.add(
+                egui::Label::new(RichText::new(meta).size(9.5).color(theme::muted())).truncate(),
+            )
+            .on_hover_text(meta);
         });
         if let Some(players) = players.filter(|players| *players > 0) {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

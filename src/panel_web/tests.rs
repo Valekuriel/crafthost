@@ -1118,6 +1118,8 @@ fn static_bundle_has_phone_navigation_and_no_overflow_rules() {
         "grid-template-columns: 1fr",
         ".command-row .btn { width: 100%; }",
         "#file-rows td[data-label=\"Name\"]",
+        ".server-head h2 { overflow-wrap: anywhere; }",
+        ".chip-row .chip { max-width: 100%; height: auto; min-height: 22px; white-space: normal; overflow-wrap: anywhere; text-align: left; }",
     ] {
         assert!(css.contains(marker), "CSS missing {marker}");
     }

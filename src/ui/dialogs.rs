@@ -2782,18 +2782,19 @@ impl App {
                                     minecraft::human_bytes(world.size_bytes),
                                     date
                                 );
-                                if ui
+                                let response = ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new(label).size(12.0).color(theme::text()),
+                                            RichText::new(&label).size(12.0).color(theme::text()),
                                         )
                                         .fill(theme::card_color())
                                         .stroke(egui::Stroke::new(1.0_f32, theme::line()))
                                         .corner_radius(egui::CornerRadius::ZERO)
-                                        .min_size(egui::vec2(ui.available_width(), 30.0)),
+                                        .min_size(egui::vec2(ui.available_width(), 30.0))
+                                        .truncate(),
                                     )
-                                    .clicked()
-                                {
+                                    .on_hover_text(&label);
+                                if response.clicked() {
                                     chosen = Some(world.clone());
                                 }
                                 ui.add_space(3.0);

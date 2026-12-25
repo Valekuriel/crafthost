@@ -315,6 +315,7 @@ table.dense tbody tr.clickable:focus-visible { background: var(--selected); outl
 
 /* Server detail */
 .server-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 10px; }
+.server-head h2 { overflow-wrap: anywhere; }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin-bottom: 12px; }
 .tab {
@@ -841,6 +842,7 @@ body.modal-open { overflow: hidden; }
 .stat-label { color: var(--muted); font-size: 10px; font-weight: 650; letter-spacing: 0.06em; text-transform: uppercase; }
 .stat-value { color: var(--strong); font-size: 12.5px; font-weight: 600; overflow-wrap: anywhere; }
 .chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.chip-row .chip { max-width: 100%; height: auto; min-height: 22px; white-space: normal; overflow-wrap: anywhere; text-align: left; }
 .command-row { display: flex; gap: 8px; margin-top: 10px; }
 .command-row input { flex: 1; min-width: 0; padding: 6px 8px; background: var(--input); color: var(--text); border: 1px solid var(--line); border-radius: 4px; font: inherit; }
 .command-row input:focus, .grid-form input:focus, .grid-form select:focus, .inline-form input:focus, .inline-form select:focus, .schedule-command-row input:focus, .schedule-command-row select:focus, .toolbar select:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
