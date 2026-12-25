@@ -2,6 +2,8 @@ Crafthost 0.4.8-beta.2 by Valekuriel. This is an optional beta pre-release, not 
 
 This is a beta pre-release for testers. It is published as a GitHub pre-release and is never offered on the Stable channel. The app shows version 0.4.8-beta.2 with a Beta badge; Android versionCode is 400802. This build includes all changes from 0.4.8-beta.1.
 
+- Installing a Modrinth modpack or file in the web panel now shows a busy button label and a status line that says every file hash is checked and the page should stay open. After nine seconds it adds a slow-install hint for large modpacks.
+- The web panel create form now warns when the server folder is a network drive like `\server\share` or `//server/share`, and explains that servers on network drives can be slower, file locks can fail and backups take longer. A local folder is more reliable.
 - After a server is created in the web panel, the MOTD field is cleared and "Start the server after creation" is unchecked, so the next server does not inherit them by accident.
 - The web panel now keeps the server status current on every tab. Before, a server started or stopped from Files, Backups, Settings or a phone card stayed on "Starting" or "Stopping" until the page was reloaded.
 - When the server is running, saving the Settings in the web panel now says that a restart is needed to apply the changes (the whitelist toggle applies live).

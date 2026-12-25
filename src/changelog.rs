@@ -28,6 +28,7 @@ pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
         "Phones: the Send command button spans the row under the input and file names start at the left. Long server and world names wrap in the web panel and shorten with the full name on hover in the desktop sidebar and world picker.",
         "A full disk now shows a clear hint to free space and try again in file, upload, ZIP, install and backup errors, and a brief web panel network drop keeps the screen usable and shows one reconnect notice that clears by itself.",
         "The web panel top bar shows the running Crafthost version and an Update ready pill when a newer build is available. Saving settings, startup, names, sharing, members, tasks and account forms keeps keyboard focus on the control you used, rebuilt member, share, schedule and token lists keep focus in place, and the account creation and own-password forms use separate password fields. The offline create form says to type a version such as 1.21.4, and choosing a node updates its capacity hint and preflight check once.",
+        "Web panel: installing a Modrinth modpack or file shows a busy button label and a status line while every file hash is checked, with a slow-install hint after nine seconds. The create form warns when the server folder is on a network drive and explains that a local folder is more reliable.",
     ],
 }];
 
@@ -85,6 +86,8 @@ mod tests {
             "Send command button",
             "full disk",
             "reconnect notice",
+            "network drive",
+            "slow-install hint",
         ] {
             assert!(all.contains(expected), "the notes must name {expected:?}");
         }
