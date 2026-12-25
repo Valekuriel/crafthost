@@ -6717,6 +6717,9 @@ fn static_bundle_shows_create_and_audit_errors_inside_their_views() {
         "setFieldError('create-error', error.message);",
         "setFieldError('audit-error', error.message);",
         "$('create-node').addEventListener('change', () => updateCreateNodeHint());",
+        "function createProgressSummary(progress)",
+        "if (!$('create-name').value.trim() || !$('create-folder').value.trim())",
+        "const steps = createProgressSummary(result.progress).join(' · ');",
     ] {
         assert!(PANEL_JS.contains(marker), "JS missing {marker}");
     }

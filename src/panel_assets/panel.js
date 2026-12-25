@@ -773,8 +773,34 @@
     createPreflightTimer = setTimeout(() => runCreatePreflight(), 250);
   }
 
+  // Provision progress carries one entry per update, including byte counters
+  // during the jar download. Keep the named stages only so the finished form
+  // shows a short list instead of a wall of percentages.
+  function createProgressSummary(progress) {
+    const stages = [];
+    for (const entry of progress || []) {
+      const text = String(entry || '').trim();
+      const labeled = /^\d+%\s*(.*)$/.exec(text);
+      const label = (labeled ? labeled[1] : text).trim();
+      if (!label) continue;
+      if (/^[\d.]+\s*(B|KB|MB|GB)(?:\s*\/\s*[\d.]+\s*(B|KB|MB|GB))?$/i.test(label)) continue;
+      if (stages[stages.length - 1] !== label) stages.push(label);
+    }
+    return stages;
+  }
+
   async function runCreatePreflight() {
     if (!updateCreateNodeHint()) return;
+    if (!$('create-name').value.trim() || !$('create-folder').value.trim()) {
+      // An empty form (at start or after a successful create) has nothing to
+      // check yet; showing missing-field problems there only confuses.
+      ++createPreflightSeq;
+      createPreflight = null;
+      createPreflightBusy = false;
+      $('create-review').hidden = true;
+      updateCreateNodeHint();
+      return;
+    }
     const seq = ++createPreflightSeq;
     createPreflightBusy = true;
     updateCreateNodeHint();
@@ -961,7 +987,7 @@
           start_after: $('create-start').checked,
         },
       });
-      const steps = (result.progress || []).join(' · ');
+      const steps = createProgressSummary(result.progress).join(' · ');
       progress.textContent = result.started
         ? `${steps || 'Server created.'} · Server started.`
         : (steps || 'Server created.');
