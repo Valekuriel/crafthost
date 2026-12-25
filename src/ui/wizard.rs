@@ -536,7 +536,12 @@ impl App {
                         } else if java_busy {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                note(ui, &format!("Downloading Java {required}..."));
+                                note(
+                                    ui,
+                                    &format!(
+                                        "Downloading Java {required}... This is about 200 MB and can take a few minutes."
+                                    ),
+                                );
                             });
                         } else if theme::ghost_button(ui, &format!("Download Java {required}")).clicked()
                         {

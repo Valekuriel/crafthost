@@ -216,6 +216,29 @@
     return data;
   }
 
+  // A slow jar or Java download can take minutes without changing its first
+  // status line. After a short wait, add one plain hint so the page still
+  // looks alive and the user knows to keep it open.
+  const SLOW_DOWNLOAD_MS = 9000;
+  const slowHintTimers = new Map();
+
+  function startSlowHint(element, text) {
+    stopSlowHint(element);
+    const timer = setTimeout(() => {
+      slowHintTimers.delete(element);
+      element.textContent = text;
+    }, SLOW_DOWNLOAD_MS);
+    slowHintTimers.set(element, timer);
+  }
+
+  function stopSlowHint(element) {
+    const timer = slowHintTimers.get(element);
+    if (timer) {
+      clearTimeout(timer);
+      slowHintTimers.delete(element);
+    }
+  }
+
   function showNotice(message, isError = false) {
     for (const notice of document.querySelectorAll('.notice:not(#node-token-box):not(.modrinth-notice):not(#members-invite-result):not(#invite-accept-success)')) {
       notice.textContent = message;
@@ -983,6 +1006,7 @@
       button.textContent = `Downloading Java ${fix.value}...`;
       progress.hidden = false;
       progress.textContent = button.textContent;
+      startSlowHint(progress, `Still downloading Java ${fix.value}. The runtime is about 200 MB and can take a few minutes; keep this page open.`);
       updateCreateNodeHint();
       try {
         await api('/api/servers/preflight/java', {
@@ -992,6 +1016,7 @@
       } catch (error) {
         if (error.status !== 401) setFieldError('create-error', error.message);
       } finally {
+        stopSlowHint(progress);
         createJavaInstalling = false;
         progress.hidden = true;
       }
@@ -1086,6 +1111,7 @@
     button.disabled = true;
     progress.hidden = false;
     progress.textContent = 'Creating the server on the node...';
+    startSlowHint(progress, 'Still creating the server. The server download can take a few minutes on a slow connection; keep this page open.');
     try {
       const result = await api('/api/servers', {
         method: 'POST',
@@ -1114,6 +1140,7 @@
       progress.hidden = true;
       if (error.status !== 401) setFieldError('create-error', error.message);
     } finally {
+      stopSlowHint(progress);
       createSubmitBusy = false;
       updateCreateNodeHint();
       scheduleCreatePreflight();
@@ -3934,16 +3961,19 @@
     button.disabled = true;
     note.hidden = false;
     note.textContent = `Installing Java ${major}. This can take a few minutes while the runtime downloads and verifies...`;
+    startSlowHint(note, `Still installing Java ${major}. The runtime is about 200 MB and can take a few minutes; keep this page open.`);
     try {
       state.startup = await api(`/api/servers/${encodeURIComponent(server.id)}/java/install`, {
         method: 'POST',
         body: { major },
       });
+      stopSlowHint(note);
       fillStartup(state.startup);
       note.textContent = `Java ${major} is ready.`;
       showNotice(`Java ${major} installed.`);
       await loadServers();
     } catch (error) {
+      stopSlowHint(note);
       note.hidden = true;
       if (error.status !== 401) showNotice(error.message, true);
       button.disabled = false;

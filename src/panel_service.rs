@@ -1065,6 +1065,12 @@ fn status_key(status: Status) -> &'static str {
     }
 }
 
+fn missing_java_message(server_name: &str) -> String {
+    format!(
+        "{server_name} needs Java, but no Java runtime was found on the node. Open this server's Startup tab and click Install Java, or set the Java path in the desktop app."
+    )
+}
+
 fn status_is_running(status: Status) -> bool {
     matches!(status, Status::Running | Status::RunningUntracked)
 }
@@ -3479,10 +3485,7 @@ impl PanelService {
         if let Some(install) = install {
             return Ok((install.path.clone(), install.major()));
         }
-        Err(format!(
-            "No Java runtime is available on the node for {}. Set the Java path in the desktop app first.",
-            server.name
-        ))
+        Err(missing_java_message(&server.name))
     }
 
     fn refresh_backups(&self, server_id: &str, backups: &[BackupInfo]) {
@@ -10978,6 +10981,15 @@ mod tests {
             must_change_password: false,
             recovery_code_hashes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn missing_java_message_names_the_startup_install_button() {
+        let message = missing_java_message("Survival");
+        assert!(message.starts_with("Survival needs Java"), "{message}");
+        assert!(message.contains("Startup tab"), "{message}");
+        assert!(message.contains("Install Java"), "{message}");
+        assert!(message.contains("desktop app"), "{message}");
     }
 
     #[test]
