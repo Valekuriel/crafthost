@@ -27,6 +27,7 @@ pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
         "Test join uses a detected Minecraft client automatically for online-mode servers, without changing settings; a manual choice is kept and offline-mode servers still use the Crafthost test client.",
         "Phones: the Send command button spans the row under the input and file names start at the left. Long server and world names wrap in the web panel and shorten with the full name on hover in the desktop sidebar and world picker.",
         "A full disk now shows a clear hint to free space and try again in file, upload, ZIP, install and backup errors, and a brief web panel network drop keeps the screen usable and shows one reconnect notice that clears by itself.",
+        "The web panel top bar shows the running Crafthost version and an Update ready pill when a newer build is available. Saving settings, startup, names, sharing, members, tasks and account forms keeps keyboard focus on the control you used, rebuilt member, share, schedule and token lists keep focus in place, and the account creation and own-password forms use separate password fields. The offline create form says to type a version such as 1.21.4, and choosing a node updates its capacity hint and preflight check once.",
     ],
 }];
 

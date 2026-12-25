@@ -38,6 +38,8 @@ This is a beta pre-release for testers. It is published as a GitHub pre-release 
 - Long server names in the desktop sidebar and world picker are shortened with an ellipsis, with the full name on hover, so they no longer push buttons or player counts off the row.
 - File saves, uploads, folder creation, ZIP extraction, plugin and mod installs, web panel file actions and web panel backups now explain a full disk and say to free some space and try again, instead of showing only the raw system error.
 - A brief network drop in the web panel now keeps the current screen and the console input usable, shows one reconnect notice that says servers keep running, and clears the notice automatically when the panel answers again.
+- The web panel top bar now shows the running Crafthost version and an Update ready pill when a newer build is available.
+- Saving in the web panel now keeps keyboard focus on the control you used, including server names, settings, startup, schedules, sharing, members, tasks, API keys, access tokens and account forms; rebuilt member, share, schedule and token lists keep focus on the same or next control, and the account creation and own-password forms no longer share a password field. When the Minecraft version list cannot be loaded offline, the create form says to type a version such as 1.21.4. Choosing a node now updates the capacity hint and preflight check once.
 
 ## 0.4.8-beta.1
 
