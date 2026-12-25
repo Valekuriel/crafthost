@@ -4832,16 +4832,21 @@
     select.disabled = true;
     $('update-result').hidden = true;
     $('update-result').replaceChildren();
+    let saved = false;
     try {
       const data = await api('/api/update/channel', { method: 'POST', body: { channel: select.value } });
       select.value = data.channel === 'beta' ? 'beta' : 'stable';
       $('update-channel-note').textContent = updateChannelNote(select.value);
+      saved = true;
     } catch (error) {
       select.value = previous;
       if (error.status !== 401) showAboutError(error.message || 'Could not save the update channel.');
     } finally {
       select.disabled = false;
     }
+    // The old result and download list belong to the previous channel, so
+    // check the newly saved channel at once.
+    if (saved) $('update-check').click();
   });
 
   $('update-check').addEventListener('click', async () => {

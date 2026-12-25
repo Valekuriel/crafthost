@@ -4642,6 +4642,7 @@ fn about_whats_new_update_check_and_origin_guards_work() {
         "about-download-group",
         "about-download-row",
         "data.downloads",
+        "if (saved) $('update-check').click();",
     ] {
         assert!(js.contains(marker), "missing {marker} in panel.js");
     }

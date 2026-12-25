@@ -7,6 +7,7 @@ Publisher: Valekuriel.
 
 This is a beta pre-release for testers. It is published as a GitHub pre-release and is never offered on the Stable channel.
 
+- In the web panel, choosing Stable or Beta under Update channel now runs the update check for the new channel at once, so the result and download list always match the selected channel. Before, an old result from the other channel stayed visible until the next Check for updates.
 - **Move to installed** now works when `crafthost.exe` already sits in the standard Crafthost folder with a portable marker, for example after `crafthost mode portable` on an installed copy. Before, the move failed with "This copy already lives at the target path." Now Crafthost removes the portable marker and adds the folder to PATH in place, with no copy and no restart.
 - Crafthost settings group the node cards under one Network & nodes heading. Before, a separate Node heading sat right above Network & nodes, which made the same topic look like two different sections.
 - The web panel's About & updates card now lists the newest file for every device and platform after Check for updates, with a direct download button for each one, this computer's platform first. It works for Stable and Beta.
