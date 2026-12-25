@@ -278,6 +278,74 @@
     box.hidden = !message;
   }
 
+  // Rebuilding a list or form replaces the focused element. Keep focus on the
+  // same control when it still exists, or move it to a sensible neighbour.
+  function preserveFocus(update, fallbackIds = []) {
+    const active = document.activeElement;
+    const activeId = active && active.id ? active.id : '';
+    const focusKey = active && active.dataset ? active.dataset.focusKey : '';
+    update();
+    const usable = (node) => !!node && !node.disabled && node.offsetParent !== null;
+    let next = activeId ? $(activeId) : null;
+    if (!usable(next) && focusKey) {
+      next = Array.from(document.querySelectorAll('[data-focus-key]'))
+        .find((node) => node.dataset.focusKey === focusKey) || null;
+    }
+    if (!usable(next)) {
+      for (const id of fallbackIds) {
+        const candidate = $(id);
+        if (usable(candidate)) {
+          next = candidate;
+          break;
+        }
+      }
+    }
+    if (usable(next) && next.focus) next.focus({ preventScroll: true });
+  }
+
+  // A disabled submit button loses focus in some browsers. Put focus back on
+  // the control the user used as soon as saving is finished.
+  function restoreSaveFocus(target, fallback) {
+    const next = target && target.isConnected ? target : fallback;
+    if (next && !next.disabled && next.offsetParent !== null) {
+      next.focus({ preventScroll: true });
+    }
+  }
+
+  function renderPanelVersion(data) {
+    if (!data || !data.version) return;
+    $('panel-version').textContent = `Crafthost ${data.version}${data.is_beta ? ' Beta' : ''}`;
+  }
+
+  function renderPanelUpdate(data) {
+    const badge = $('panel-update');
+    if (!badge) return;
+    if (data && data.newer) {
+      const latest = `${data.latest_version}${data.latest_is_beta ? ' Beta' : ''}`;
+      badge.textContent = `Update ready: ${latest}`;
+      badge.title = `Crafthost ${latest} is ready. You have ${data.current_version}. Open What's new to check and download it.`;
+      badge.hidden = false;
+    } else {
+      badge.hidden = true;
+      badge.textContent = '';
+      badge.title = '';
+    }
+  }
+
+  async function refreshPanelReleaseStatus() {
+    if (!state.user) return;
+    try {
+      renderPanelVersion(await api('/api/about'));
+    } catch (_) {
+      // The version label keeps its last value while the panel is unreachable.
+    }
+    try {
+      renderPanelUpdate(await api('/api/update'));
+    } catch (_) {
+      // Offline: keep a previously shown update badge instead of clearing it.
+    }
+  }
+
   function showLogin() {
     stopConsole();
     stopServerPoll();
@@ -338,6 +406,7 @@
     else if (path === '/account') view = 'account';
     setMobileView(view);
     startServerPoll();
+    refreshPanelReleaseStatus();
   }
 
   async function checkSession() {
@@ -894,8 +963,12 @@
         note.textContent = data.note;
         note.hidden = false;
       }
-    } catch (_) {
+    } catch (error) {
       // A viewer cannot create servers; leave the form as it is.
+      if (error.status !== 401 && error.status !== 403) {
+        note.textContent = 'The latest Minecraft version could not be loaded. Type a version, for example 1.21.4.';
+        note.hidden = false;
+      }
     }
   }
 
@@ -3712,6 +3785,7 @@
     const server = currentServer();
     if (!server) return;
     const button = $('server-name-save');
+    const focusTarget = document.activeElement;
     button.disabled = true;
     setFieldError('server-name-error', '');
     try {
@@ -3729,6 +3803,7 @@
       }
     } finally {
       button.disabled = false;
+      restoreSaveFocus(focusTarget, button);
     }
   });
 
@@ -3770,6 +3845,7 @@
     const server = currentServer();
     if (!server) return;
     const button = $('properties-save');
+    const focusTarget = document.activeElement;
     button.disabled = true;
     setFieldError('properties-error', '');
     try {
@@ -3816,6 +3892,7 @@
     } finally {
       const current = currentServer();
       button.disabled = !current || state.propertiesLoadedFor !== current.id || !current.can_control || !!current.action_unavailable_reason;
+      restoreSaveFocus(focusTarget, button);
     }
   });
 
@@ -3918,6 +3995,7 @@
     const server = currentServer();
     if (!server) return;
     const button = $('startup-save');
+    const focusTarget = document.activeElement;
     button.disabled = true;
     setFieldError('startup-error', '');
     try {
@@ -3950,6 +4028,7 @@
         const serverNow = currentServer();
         button.disabled = !(serverNow && serverNow.can_settings);
       }
+      restoreSaveFocus(focusTarget, button);
     }
   });
 
@@ -4077,6 +4156,7 @@
             ? 'The last owner cannot be demoted. Make another member an owner first.'
             : 'Only a server owner can change this role.';
         }
+        select.dataset.focusKey = `member-role:${member.user_id}`;
         let previousRole = member.role;
         select.addEventListener('change', async () => {
           const nextRole = select.value;
@@ -4092,7 +4172,7 @@
               method: 'POST',
               body: { user_id: member.user_id, role: nextRole },
             });
-            renderMembers();
+            preserveFocus(() => renderMembers(), ['members-invite-name', 'members-invite-role']);
             showNotice(`Updated ${member.username}'s role.`);
             await loadServers();
           } catch (error) {
@@ -4110,6 +4190,7 @@
       if (!member.is_server_owner) {
         const remove = el('button', 'btn small danger', 'Remove');
         remove.type = 'button';
+        remove.dataset.focusKey = `member-remove:${member.user_id}`;
         remove.disabled = !manage || !member.can_remove;
         remove.title = !manage
           ? 'Only a server owner or admin can remove members.'
@@ -4125,7 +4206,7 @@
               method: 'POST',
               body: { user_id: member.user_id },
             });
-            renderMembers();
+            preserveFocus(() => renderMembers(), ['members-invite-name', 'members-invite-role']);
             showNotice(`Removed ${member.username} from ${server.name}.`);
             await loadServers();
           } catch (error) {
@@ -4212,6 +4293,7 @@
       return;
     }
     const button = $('members-invite-save');
+    const focusTarget = document.activeElement;
     button.disabled = true;
     setMembersError('');
     try {
@@ -4232,6 +4314,7 @@
       if (error.status !== 401) setMembersError(error.message);
     } finally {
       button.disabled = false;
+      restoreSaveFocus(focusTarget, button);
     }
   });
 
@@ -4260,9 +4343,11 @@
       const actions = el('div', 'row-actions');
       const change = el('button', 'btn small', share.access === 'view' ? 'Allow control' : 'Make view only');
       change.type = 'button';
+      change.dataset.focusKey = `share-change:${share.user_id}`;
       change.addEventListener('click', () => changeShare(share.user_id, share.access === 'view' ? 'control' : 'view', change));
       const remove = el('button', 'btn small danger', 'Remove');
       remove.type = 'button';
+      remove.dataset.focusKey = `share-remove:${share.user_id}`;
       remove.addEventListener('click', async () => {
         if (!window.confirm(`Remove ${share.username}'s access to ${server.name}?`)) return;
         remove.disabled = true;
@@ -4271,7 +4356,7 @@
             method: 'POST',
             body: { user_id: share.user_id },
           });
-          renderSharing();
+          preserveFocus(() => renderSharing(), ['sharing-user', 'sharing-access', 'sharing-owner-user', 'sharing-save', 'sharing-owner-save']);
           showNotice(`Removed ${share.username}'s access.`);
           await loadServers();
         } catch (error) {
@@ -4319,7 +4404,7 @@
         method: 'POST',
         body: { user_id: userId, access },
       });
-      renderSharing();
+      preserveFocus(() => renderSharing(), ['sharing-user', 'sharing-access', 'sharing-owner-user', 'sharing-save', 'sharing-owner-save']);
       showNotice('Sharing updated.');
       await loadServers();
     } catch (error) {
@@ -4350,6 +4435,7 @@
     const userId = $('sharing-user').value;
     if (!server || !userId) return;
     const button = $('sharing-save');
+    const focusTarget = document.activeElement;
     button.disabled = true;
     try {
       state.sharing = await api(`/api/servers/${encodeURIComponent(server.id)}/sharing`, {
@@ -4363,6 +4449,8 @@
     } catch (error) {
       if (error.status !== 401) showNotice(error.message, true);
       button.disabled = false;
+    } finally {
+      restoreSaveFocus(focusTarget, button);
     }
   });
 
@@ -4692,6 +4780,7 @@
       schedule: task.schedule,
       enabled: task.enabled !== false,
     }));
+    const focusTarget = document.activeElement;
     $('tasks-save').disabled = true;
     setTasksError('');
     try {
@@ -4707,6 +4796,8 @@
         showNotice(error.message, true);
       }
       renderTasks();
+    } finally {
+      restoreSaveFocus(focusTarget, $('tasks-save'));
     }
   }
 
@@ -4744,6 +4835,7 @@
       row.dataset.index = String(index);
       const kind = commandModeOf(task.mode);
       const command = el('input', 'sched-command-text');
+      command.dataset.focusKey = `sched-command:${index}`;
       command.type = 'text';
       command.maxLength = 1000;
       command.placeholder = 'say Restarting soon';
@@ -4765,9 +4857,10 @@
       minute.type = 'number'; minute.min = '0'; minute.max = '59'; minute.value = daily.minute;
       const remove = el('button', 'btn small danger', 'Remove');
       remove.type = 'button';
+      remove.dataset.focusKey = `sched-remove:${index}`;
       remove.addEventListener('click', () => {
         state.schedules.commands.splice(index, 1);
-        renderScheduleCommands();
+        preserveFocus(() => renderScheduleCommands(), ['sched-command-add']);
       });
       row.append(command, mode, minutes, hour, minute, remove);
       box.append(row);
@@ -4834,6 +4927,7 @@
     const server = currentServer();
     if (!server || !state.schedules) return;
     const button = $('schedules-save');
+    const focusTarget = document.activeElement;
     button.disabled = true;
     setFieldError('schedules-error', '');
     try {
@@ -4881,6 +4975,7 @@
         const serverNow = currentServer();
         button.disabled = !(serverNow && serverNow.can_control);
       }
+      restoreSaveFocus(focusTarget, button);
     }
   });
 
@@ -4998,6 +5093,7 @@
   async function loadAbout() {
     try {
       const data = await api('/api/about');
+      renderPanelVersion(data);
       $('about-version').textContent = `Crafthost ${data.version}`;
       $('about-beta').hidden = !data.is_beta;
       const channelSelect = $('update-channel');
@@ -5062,12 +5158,14 @@
   $('update-check').addEventListener('click', async () => {
     const button = $('update-check');
     const result = $('update-result');
+    const focusTarget = document.activeElement;
     button.disabled = true;
     result.hidden = true;
     result.replaceChildren();
     result.classList.remove('is-error');
     try {
       const data = await api('/api/update');
+      renderPanelUpdate(data);
       result.hidden = false;
       const channelLabel = data.channel === 'beta' ? ' (Beta channel)' : '';
       if (data.newer) {
@@ -5112,6 +5210,7 @@
       }
     } finally {
       button.disabled = false;
+      restoreSaveFocus(focusTarget, button);
     }
   });
 
@@ -5521,7 +5620,9 @@
       item.append(info);
       const revoke = el('button', 'btn small', 'Revoke');
       revoke.type = 'button';
+      revoke.dataset.focusKey = `api-key-revoke:${key.id}`;
       revoke.addEventListener('click', async () => {
+        const focusTarget = document.activeElement;
         revoke.disabled = true;
         try {
           await api('/api/keys/revoke', { method: 'POST', body: { id: key.id } });
@@ -5530,6 +5631,8 @@
         } catch (error) {
           if (error.status !== 401) showAccountMessage('key', error.message, true);
           revoke.disabled = false;
+        } finally {
+          restoreSaveFocus(focusTarget, $('account-key-label'));
         }
       });
       item.append(revoke);
@@ -5560,8 +5663,10 @@
       item.append(info);
       const revoke = el('button', 'btn small', 'Revoke');
       revoke.type = 'button';
+      revoke.dataset.focusKey = `access-token-revoke:${token.id}`;
       revoke.addEventListener('click', async () => {
         if (!window.confirm(`Revoke remote access token ${token.label}? Phones and tunnels using it must enter another token.`)) return;
+        const focusTarget = document.activeElement;
         revoke.disabled = true;
         try {
           await api('/api/access/revoke', { method: 'POST', body: { id: token.id } });
@@ -5570,6 +5675,8 @@
         } catch (error) {
           if (error.status !== 401) showAccountMessage('access', error.message, true);
           revoke.disabled = false;
+        } finally {
+          restoreSaveFocus(focusTarget, $('account-access-label'));
         }
       });
       item.append(revoke);
@@ -5600,11 +5707,13 @@
       item.append(info);
       const revoke = el('button', 'btn small', session.current ? 'Sign out' : 'End session');
       revoke.type = 'button';
+      revoke.dataset.focusKey = `session-revoke:${session.id}`;
       revoke.addEventListener('click', async () => {
         const question = session.current
           ? 'End your current session? You must sign in again.'
           : `End the session of ${session.username} from ${session.ip || 'local'}?`;
         if (!window.confirm(question)) return;
+        const focusTarget = document.activeElement;
         revoke.disabled = true;
         try {
           await api('/api/sessions/revoke', { method: 'POST', body: { id: session.id } });
@@ -5618,6 +5727,8 @@
         } catch (error) {
           if (error.status !== 401) showAccountMessage('sessions', error.message, true);
           revoke.disabled = false;
+        } finally {
+          restoreSaveFocus(focusTarget, $('account-username'));
         }
       });
       item.append(revoke);
@@ -5751,6 +5862,7 @@
     event.preventDefault();
     showAccountCreateMessage('', false);
     const button = $('account-create-submit');
+    const focusTarget = document.activeElement;
     button.disabled = true;
     try {
       const data = await api('/api/accounts', {
@@ -5758,17 +5870,18 @@
         body: {
           username: $('account-new-username').value.trim(),
           role: $('account-new-role').value,
-          password: $('account-new-password').value,
+          password: $('account-create-password').value,
         },
       });
       $('account-new-username').value = '';
-      $('account-new-password').value = '';
+      $('account-create-password').value = '';
       showAccountCreateMessage(`Account ${data.account.username} added.`, false);
       await loadAccounts();
     } catch (error) {
       if (error.status !== 401) showAccountCreateMessage(error.message, true);
     } finally {
       button.disabled = false;
+      restoreSaveFocus(focusTarget, button);
     }
   });
   $('accounts-refresh').addEventListener('click', loadAccounts);
@@ -5825,6 +5938,7 @@
       $('account-totp-code').value = '';
       renderAccount();
       showAccountMessage('totp', 'Two-factor sign-in is on. Save the recovery codes shown above; each works once.', false);
+      $('account-totp-status').focus({ preventScroll: true });
     } catch (error) {
       if (error.status !== 401) showAccountMessage('totp', error.message, true);
     } finally {
@@ -5849,6 +5963,7 @@
       $('account-totp-disable-code').value = '';
       renderAccount();
       showAccountMessage('totp', 'Two-factor sign-in is off.', false);
+      $('account-totp-status').focus({ preventScroll: true });
     } catch (error) {
       if (error.status !== 401) showAccountMessage('totp', error.message, true);
     } finally {
@@ -5859,6 +5974,7 @@
     event.preventDefault();
     showAccountMessage('access', '', false);
     const button = $('account-access-submit');
+    const focusTarget = document.activeElement;
     button.disabled = true;
     try {
       const expiresValue = $('account-access-expires').value;
@@ -5879,6 +5995,7 @@
       if (error.status !== 401) showAccountMessage('access', error.message, true);
     } finally {
       button.disabled = false;
+      restoreSaveFocus(focusTarget, button);
     }
   });
   $('account-access-copy').addEventListener('click', async () => {
@@ -5931,6 +6048,7 @@
     event.preventDefault();
     showAccountMessage('key', '', false);
     const button = $('account-key-submit');
+    const focusTarget = document.activeElement;
     button.disabled = true;
     try {
       const expiresValue = $('account-key-expires').value;
@@ -5951,6 +6069,7 @@
       if (error.status !== 401) showAccountMessage('key', error.message, true);
     } finally {
       button.disabled = false;
+      restoreSaveFocus(focusTarget, button);
     }
   });
   $('account-new-password').addEventListener('input', updatePasswordHint);
@@ -5958,6 +6077,7 @@
     event.preventDefault();
     showAccountMessage('name', '', false);
     const button = $('account-name-submit');
+    const focusTarget = document.activeElement;
     button.disabled = true;
     try {
       const data = await api('/api/account', {
@@ -5973,6 +6093,7 @@
       if (error.status !== 401) showAccountMessage('name', error.message, true);
     } finally {
       button.disabled = false;
+      restoreSaveFocus(focusTarget, button);
     }
   });
   $('account-password-form').addEventListener('submit', async (event) => {
@@ -5990,6 +6111,7 @@
       return;
     }
     const button = $('account-password-submit');
+    const focusTarget = document.activeElement;
     button.disabled = true;
     try {
       const data = await api('/api/account', {
@@ -6013,6 +6135,7 @@
       if (error.status !== 401) showAccountMessage('password', error.message, true);
     } finally {
       button.disabled = false;
+      restoreSaveFocus(focusTarget, button);
     }
   });
 

@@ -35,7 +35,7 @@
         <span class="brand-mark" aria-hidden="true">C</span>
         <div>
           <h1>Crafthost Panel</h1>
-          <p class="muted small">HTTPS panel</p>
+          <p class="muted small topbar-version"><span id="panel-version">Crafthost</span> <span id="panel-update" class="update-pill" role="status" hidden></span></p>
         </div>
       </div>
       <div class="topbar-right">
@@ -252,7 +252,7 @@
             <div class="account-create-grid">
               <div><label for="account-new-username">User name</label><input id="account-new-username" type="text" maxlength="32" autocomplete="off" required></div>
               <div><label for="account-new-role">Role</label><select id="account-new-role"><option value="User">User</option><option value="Admin">Admin</option><option value="Owner">Owner</option></select></div>
-              <div><label for="account-new-password">Password</label><input id="account-new-password" type="password" maxlength="256" autocomplete="new-password" required></div>
+              <div><label for="account-create-password">Password</label><input id="account-create-password" type="password" maxlength="256" autocomplete="new-password" required></div>
               <div class="account-create-submit"><button id="account-create-submit" class="btn small primary" type="submit">Add account</button></div>
             </div>
             <p class="muted small">Use at least 8 characters for the password. Only an owner can create admins and owners.</p>
@@ -311,7 +311,7 @@
             <form id="account-totp-form" class="account-form">
               <h3>Two-factor sign-in</h3>
               <p class="muted small">Add a six-digit code from an authenticator app when you sign in to the web panel.</p>
-              <p id="account-totp-status" class="muted small"></p>
+              <p id="account-totp-status" class="muted small" tabindex="-1"></p>
               <div id="account-totp-start">
                 <label for="account-totp-password">Current password</label>
                 <input id="account-totp-password" type="password" maxlength="256" autocomplete="current-password">

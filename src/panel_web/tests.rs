@@ -6843,12 +6843,99 @@ fn static_bundle_shows_create_and_audit_errors_inside_their_views() {
         "server.running ? 1 : 0",
         "$('create-motd').value = '';",
         "$('create-start').checked = false;",
+        "The latest Minecraft version could not be loaded. Type a version, for example 1.21.4.",
     ] {
         assert!(PANEL_JS.contains(marker), "JS missing {marker}");
     }
     assert!(
         !PANEL_JS.contains("if (error.status !== 401) showNotice(error.message, true);\n    } finally {\n      updateCreateNodeHint();"),
         "create errors must show inside the create view"
+    );
+}
+
+#[test]
+fn static_bundle_shows_panel_version_and_update_status_in_the_topbar() {
+    for marker in [
+        "id=\"panel-version\"",
+        "id=\"panel-update\"",
+        "class=\"update-pill\"",
+        "class=\"muted small topbar-version\"",
+    ] {
+        assert!(INDEX_HTML.contains(marker), "HTML missing {marker}");
+    }
+    for marker in [
+        "function renderPanelVersion(data)",
+        "function renderPanelUpdate(data)",
+        "async function refreshPanelReleaseStatus()",
+        "renderPanelVersion(await api('/api/about'));",
+        "renderPanelUpdate(await api('/api/update'));",
+        "Update ready: ${latest}",
+        "Open What's new to check and download it.",
+        "setMobileView(view);\n    startServerPoll();\n    refreshPanelReleaseStatus();",
+        "renderPanelVersion(data);\n      $('about-version').textContent",
+        "renderPanelUpdate(data);\n      result.hidden = false;",
+    ] {
+        assert!(PANEL_JS.contains(marker), "JS missing {marker}");
+    }
+    for marker in [
+        ".topbar-version { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; overflow-wrap: anywhere; }",
+        ".update-pill {",
+        ".topbar .brand-row p { display: flex; font-size: 11px; }",
+    ] {
+        assert!(PANEL_CSS.contains(marker), "CSS missing {marker}");
+    }
+}
+
+#[test]
+fn static_bundle_keeps_focus_after_saving_and_rebuilding_lists() {
+    for marker in [
+        "function preserveFocus(update, fallbackIds = [])",
+        "function restoreSaveFocus(target, fallback)",
+        "preserveFocus(() => renderMembers(), ['members-invite-name', 'members-invite-role']);",
+        "preserveFocus(() => renderSharing(), ['sharing-user', 'sharing-access', 'sharing-owner-user', 'sharing-save', 'sharing-owner-save']);",
+        "preserveFocus(() => renderScheduleCommands(), ['sched-command-add']);",
+        "const focusTarget = document.activeElement;",
+        "restoreSaveFocus(focusTarget, button);",
+        "restoreSaveFocus(focusTarget, $('account-key-label'));",
+        "restoreSaveFocus(focusTarget, $('tasks-save'));",
+        "select.dataset.focusKey = `member-role:${member.user_id}`;",
+        "remove.dataset.focusKey = `member-remove:${member.user_id}`;",
+        "change.dataset.focusKey = `share-change:${share.user_id}`;",
+        "remove.dataset.focusKey = `sched-remove:${index}`;",
+    ] {
+        assert!(PANEL_JS.contains(marker), "JS missing {marker}");
+    }
+    assert!(
+        PANEL_JS.contains("$('account-totp-status').focus({ preventScroll: true });"),
+        "two-factor changes must move focus to the status line"
+    );
+}
+
+#[test]
+fn static_bundle_has_unique_element_ids() {
+    let mut seen = std::collections::HashSet::new();
+    let mut rest = INDEX_HTML;
+    while let Some(start) = rest.find("id=\"") {
+        let after = &rest[start + 4..];
+        let Some(end) = after.find('"') else { break };
+        let id = &after[..end];
+        assert!(seen.insert(id.to_string()), "duplicate element id {id}");
+        rest = &after[end + 1..];
+    }
+    for expected in [
+        "panel-version",
+        "panel-update",
+        "properties-save",
+        "startup-save",
+        "account-create-password",
+        "account-new-password",
+    ] {
+        assert!(seen.contains(expected), "missing element id {expected}");
+    }
+    assert!(
+        PANEL_JS.contains("password: $('account-create-password').value,")
+            && PANEL_JS.contains("const next = $('account-new-password').value;"),
+        "the account create and own password forms must use their own password fields"
     );
 }
 
