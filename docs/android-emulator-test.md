@@ -52,8 +52,11 @@ same folder.
 4. Starts Crafthost 0.4.3, accepts the Terms of Use and Privacy Policy dialog,
    opens Hub, Crafthost settings, Check for updates and Download update.
 5. Finishes the Android package installer dialogs (install unknown apps when
-   needed, Update this app?, Google Play Protect "Install without scanning")
-   and checks `dumpsys package com.crafthost.android` for the expected
+   needed, Update this app?, Google Play Protect "Install without scanning").
+   It finds the Update button in the Android UI tree, falling back to the
+   known position, and stops tapping the installer once Play Protect has
+   started the install. It then checks `dumpsys package com.crafthost.android`
+   for the expected
    version name and code (defaults: `versionName=0.4.8-beta.2` and
    `versionCode=400802`).
 6. Starts the updated app, closes the What's new panel when it appears and
@@ -237,7 +240,10 @@ emulator during the 0.4.8-beta.2 work:
   build. No newer stable release is out yet; the next stable release replaces
   this beta automatically." for Windows, Linux and Android.
 - The live emulator test of the script (0.4.3 -> 0.4.7+2, then Paper server
-  created) logged `TEST PASSED` again at 15:03.
+  created) logged `TEST PASSED` again at 15:03 and on 25 December 2026 at
+  21:21, after the installer Update button was read from the Android UI tree
+  and the installer was no longer tapped after Play Protect started the
+  install.
 - The debug APKs start slowly on a cold boot (the Android system ANR dialog
   and the Terms dialog appeared minutes later), so the debug beta flow was
   driven with fixed screen taps and pixel-verified button positions. The

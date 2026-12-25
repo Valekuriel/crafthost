@@ -439,6 +439,31 @@ function Tap([int]$x, [int]$y, [string]$what) {
     Start-Sleep -Milliseconds 400
 }
 
+# Taps the centre of the first Android UI node whose text matches one of
+# the labels. Falls back to the known screen coordinate when the UI dump is
+# unavailable, for example while a transition animation is still running.
+function Tap-UiButton([string[]]$labels, [int[]]$fallback, [string]$what) {
+    $dump = Invoke-Adb -Arguments @("shell", "uiautomator", "dump", "/data/local/tmp/crafthost-ui.xml") -TimeoutSeconds 15
+    if (-not $dump.TimedOut) {
+        $xml = Invoke-Adb -Arguments @("shell", "cat", "/data/local/tmp/crafthost-ui.xml") -TimeoutSeconds 15
+        if (-not $xml.TimedOut) {
+            $text = ($xml.Output -join "`n")
+            foreach ($label in $labels) {
+                $pattern = 'text="' + [regex]::Escape($label) + '"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"'
+                $match = [regex]::Match($text, $pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+                if ($match.Success) {
+                    $x = [int](([int]$match.Groups[1].Value + [int]$match.Groups[3].Value) / 2)
+                    $y = [int](([int]$match.Groups[2].Value + [int]$match.Groups[4].Value) / 2)
+                    Write-Log "Found $what at ($x,$y) in the Android UI tree."
+                    Tap $x $y $what
+                    return
+                }
+            }
+        }
+    }
+    Tap $fallback[0] $fallback[1] $what
+}
+
 function Send-Key([string]$key, [string]$what) {
     $null = Invoke-Adb -Arguments @("shell", "input", "keyevent", $key) -TimeoutSeconds 20
     Write-Log "Key: $what"
@@ -847,6 +872,7 @@ try {
     $updateDeadline = (Get-Date).AddSeconds($UpdateTimeoutSeconds)
     $updateCycle = 0
     $installerDialogHandled = $false
+    $playProtectHandled = $false
     $installerHandlerAt = Get-Date
     $vendingHandledAt = Get-Date
     $settingsHandledAt = Get-Date
@@ -872,7 +898,7 @@ try {
                 $settingsHandledAt = Get-Date
             }
         } elseif ($top -match 'com\.android\.vending/') {
-            if (((Get-Date) - $vendingHandledAt).TotalSeconds -gt 8) {
+            if (-not $playProtectHandled -and ((Get-Date) - $vendingHandledAt).TotalSeconds -gt 8) {
                 Write-Log "Google Play Protect scan dialog is in front; choosing install without scanning."
                 # Let the dialog finish its entrance animation before tapping it.
                 Start-Sleep -Seconds 2
@@ -881,19 +907,20 @@ try {
                     Start-Sleep -Seconds 1
                     Tap $tapPlayProtectInstallAnyway[0] $tapPlayProtectInstallAnyway[1] "Install without scanning"
                     Start-Sleep -Seconds 4
+                    $playProtectHandled = $true
                 }
                 $vendingHandledAt = Get-Date
             }
         } elseif ($top -match 'packageinstaller/') {
             $sinceInstallerHandled = ((Get-Date) - $installerHandlerAt).TotalSeconds
-            if (-not $installerDialogHandled -or $sinceInstallerHandled -gt 12) {
+            if (-not $playProtectHandled -and (-not $installerDialogHandled -or $sinceInstallerHandled -gt 12)) {
                 if ($installerDialogHandled) {
                     Write-Log "Android package installer is still in front; confirming Update again."
                 } else {
                     Write-Log "Android package installer is in front; confirming Update."
                 }
                 Start-Sleep -Seconds 1
-                Tap $tapInstallerUpdate[0] $tapInstallerUpdate[1] "Update in Android package installer"
+                Tap-UiButton @("Update") $tapInstallerUpdate "Update in Android package installer"
                 Start-Sleep -Seconds 3
                 $installerDialogHandled = $true
                 $installerHandlerAt = Get-Date
