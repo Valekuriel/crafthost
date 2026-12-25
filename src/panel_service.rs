@@ -1563,6 +1563,12 @@ impl PanelService {
             channel,
             is_beta: crate::version::is_prerelease(),
             latest_is_beta: crate::version::is_prerelease_str(&check.manifest.version),
+            // Direct links to the newest file for every device and platform,
+            // this computer's platform first, for the web panel's update card.
+            downloads: crate::update::platform_downloads(
+                crate::update::current_kind().unwrap_or(crate::update::UpdateKind::Windows),
+                &check.manifest,
+            ),
         })
     }
 
@@ -6918,6 +6924,8 @@ pub struct UpdateView {
     pub channel: crate::update::Channel,
     pub is_beta: bool,
     pub latest_is_beta: bool,
+    /// Newest files for every device and platform in the checked feed.
+    pub downloads: Vec<crate::update::PlatformDownloads>,
 }
 
 /// Saved panel update channel.

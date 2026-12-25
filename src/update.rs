@@ -121,7 +121,7 @@ pub struct UpdateCheck {
 
 /// How this copy of Crafthost was installed. It decides which package the
 /// shared update feed must provide.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum UpdateKind {
     Windows,
     AppImage,
@@ -897,7 +897,7 @@ pub fn asset_name(version: &str) -> String {
 
 /// One file a visitor can download for a system. The URL is the site download
 /// route, so it always hands out the newest build the feed names.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DownloadLink {
     pub kind: UpdateKind,
     pub action: &'static str,
@@ -907,7 +907,7 @@ pub struct DownloadLink {
 }
 
 /// The newest build for one system.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PlatformDownloads {
     pub platform: &'static str,
     pub version: String,

@@ -4868,6 +4868,27 @@
       } else {
         result.append(el('span', '', `Crafthost ${data.current_version} is up to date${channelLabel}.`));
       }
+      const downloads = Array.isArray(data.downloads) ? data.downloads : [];
+      if (downloads.length) {
+        const box = el('div', 'about-downloads');
+        box.append(el('span', 'small muted', 'Newest files for every device'));
+        for (const group of downloads) {
+          const groupBox = el('div', 'about-download-group');
+          groupBox.append(el('strong', '', `${group.platform} - v${group.version}`));
+          for (const link of group.links || []) {
+            const row = el('div', 'about-download-row');
+            row.append(el('span', 'small muted', `${link.label}: ${link.file_name}`));
+            const anchor = el('a', 'btn small', link.action);
+            anchor.href = link.url;
+            anchor.target = '_blank';
+            anchor.rel = 'noopener noreferrer';
+            row.append(anchor);
+            groupBox.append(row);
+          }
+          box.append(groupBox);
+        }
+        result.append(box);
+      }
     } catch (error) {
       if (error.status !== 401) {
         result.hidden = false;

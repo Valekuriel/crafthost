@@ -4633,6 +4633,18 @@ fn about_whats_new_update_check_and_origin_guards_work() {
     ] {
         assert!(html.contains(marker), "missing {marker}");
     }
+    let js = fx
+        .web
+        .handle(&HttpRequest::new("GET", "/assets/panel.js"))
+        .body_text();
+    for marker in [
+        "Newest files for every device",
+        "about-download-group",
+        "about-download-row",
+        "data.downloads",
+    ] {
+        assert!(js.contains(marker), "missing {marker} in panel.js");
+    }
     let owner = login_at(&fx.web, "owner", 6_000);
     let about = fx.web.handle_at(&get("/api/about", &owner), 6_001);
     assert_eq!(about.status, 200, "{}", about.body_text());
@@ -4665,6 +4677,23 @@ fn about_whats_new_update_check_and_origin_guards_work() {
     assert_eq!(
         update_body["download_url"],
         "https://example.test/Crafthost-9.9.9.exe"
+    );
+    // The web panel update card also lists the newest file for every device
+    // and platform in the feed, so each one has a direct download link.
+    let downloads = update_body["downloads"]
+        .as_array()
+        .expect("the update check must return download groups");
+    assert_eq!(downloads.len(), 1, "this feed only names a Windows file");
+    assert_eq!(downloads[0]["platform"], "Windows");
+    assert_eq!(downloads[0]["version"], "9.9.9");
+    assert_eq!(downloads[0]["links"][0]["action"], "Download .exe");
+    assert_eq!(
+        downloads[0]["links"][0]["file_name"],
+        "crafthost-9.9.9-windows-x64.exe"
+    );
+    assert_eq!(
+        downloads[0]["links"][0]["url"],
+        "https://crafthost.freebuff.site/download/windows-x64"
     );
     handle.join().unwrap();
 
