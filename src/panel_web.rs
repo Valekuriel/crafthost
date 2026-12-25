@@ -1294,6 +1294,13 @@ impl PanelWeb {
             let removed = self.service.remove_node(&user.id, &body.node_id)?;
             return Ok(HttpResponse::json(200, &removed));
         }
+        if request.path == "/api/servers/create-defaults" {
+            if method != "GET" {
+                return Ok(method_not_allowed("GET"));
+            }
+            let defaults = self.service.create_defaults(&user.id)?;
+            return Ok(HttpResponse::json(200, &defaults));
+        }
         if request.path == "/api/servers/preflight" {
             if method != "POST" {
                 return Ok(method_not_allowed("POST"));

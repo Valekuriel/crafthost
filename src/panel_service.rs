@@ -885,6 +885,14 @@ pub struct PreflightView {
     pub suggested_port: Option<u16>,
 }
 
+/// Starter values for the web panel create form. The latest stable Minecraft
+/// release is filled in when the version list is available.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct CreateDefaultsView {
+    pub version: Option<String>,
+    pub note: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct ProvisionView {
     pub id: String,
@@ -5826,6 +5834,39 @@ impl PanelService {
             "Listed node capacity from the web panel",
         )?;
         Ok(out)
+    }
+
+    /// Returns safe starter values for the web panel create form. Only a user
+    /// who may create servers on a node gets a version; a version lookup
+    /// failure returns a plain typing hint instead of a hard error.
+    pub fn create_defaults(&self, user_id: &str) -> Result<CreateDefaultsView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can create a server on a node.".to_string(),
+            ));
+        }
+        match self.switch_version_entries() {
+            Ok(versions) => {
+                let version = versions
+                    .iter()
+                    .find(|version| version.kind == "release")
+                    .or_else(|| versions.first())
+                    .map(|version| version.id.clone());
+                Ok(CreateDefaultsView {
+                    version,
+                    note: None,
+                })
+            }
+            Err(_) => Ok(CreateDefaultsView {
+                version: None,
+                note: Some(
+                    "The latest Minecraft version could not be loaded. Type a version, for example 1.21.4."
+                        .to_string(),
+                ),
+            }),
+        }
     }
 
     /// Runs the shared Server Assistant checks on the panel or node side.

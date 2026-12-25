@@ -85,6 +85,7 @@
             <button id="node-add" class="btn small primary" type="button">Add node</button>
             <button id="refresh-nodes" class="btn small" type="button">Refresh</button>
           </div>
+          <p id="nodes-help" class="muted small">A node is a computer that runs Minecraft servers. The local node is this computer; another node is a separate machine connected to this panel.</p>
           <table class="dense node-table">
             <thead>
               <tr><th>Node</th><th>Status</th><th>Port</th><th>Last contact</th><th>Servers</th><th>Running</th><th>Agent</th><th>CPU</th><th>Memory</th><th>Disk free</th><th>Free capacity</th><th>Server limits</th><th>Connection test</th><th>Actions</th></tr>
@@ -142,6 +143,9 @@
         <details id="create-server-box" class="sidebar-section create-box" hidden>
           <summary>Create server on a node</summary>
           <form id="create-form" class="create-form">
+            <p class="muted small">Paper, the latest Minecraft version, 4096 MB memory, port 25565 and 20 players are prefilled as safe starter values. Change any field before you create.</p>
+            <p class="muted small">A node is the computer that runs the server. Choose the local node for this computer, or another node for a separate machine.</p>
+            <p id="create-defaults-note" class="muted small" role="status" hidden></p>
             <label for="create-node">Node</label>
             <select id="create-node" required></select>
             <p id="create-node-hint" class="muted small" role="status"></p>
@@ -172,7 +176,7 @@
               </div>
               <div>
                 <label for="create-memory">Memory (MB)</label>
-                <input id="create-memory" type="number" min="1024" max="262144" value="2048" required>
+                <input id="create-memory" type="number" min="1024" max="262144" value="4096" required>
               </div>
             </div>
             <div class="create-row">
@@ -190,7 +194,7 @@
             <p class="muted small">Use a full path on the node, for example /srv/minecraft or C:\servers\minecraft. The folder must be new or empty; the node creates it.</p>
             <label class="check-field"><input id="create-eula" type="checkbox" checked> Accept the Minecraft EULA</label>
             <a class="create-link" href="https://aka.ms/MinecraftEULA" target="_blank" rel="noopener">Read the Minecraft EULA</a>
-            <label class="check-field"><input id="create-start" type="checkbox"> Start the server after creation</label>
+            <label class="check-field"><input id="create-start" type="checkbox" checked> Start the server after creation</label>
             <div id="create-review" class="create-review" hidden>
               <div class="create-review-head">
                 <strong>Checks</strong>

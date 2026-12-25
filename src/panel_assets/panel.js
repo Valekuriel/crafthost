@@ -20,6 +20,7 @@
     noticeTimer: null,
     mobileView: 'dashboard',
     nodesLoaded: false,
+    createDefaultsLoaded: false,
     feedbackSending: false,
     accounts: [],
     account: null,
@@ -246,6 +247,7 @@
     closeFeedback(true, false);
     state.csrf = '';
     state.user = null;
+    state.createDefaultsLoaded = false;
     state.sessionInfo = null;
     state.accessTokens = [];
     state.sessions = [];
@@ -514,6 +516,7 @@
     }
     state.nodesLoaded = true;
     renderNodes();
+    prefillCreateDefaults();
   }
 
   function setNodeError(message) {
@@ -834,6 +837,29 @@
     else if (!createPreflight.can_create) button.title = 'Fix the checks before creating the server.';
     else button.title = createPreflightBusy ? 'Checking the server settings...' : '';
     return true;
+  }
+
+  // Fills the latest stable Minecraft release into the create form once per
+  // page load. A failed lookup keeps the field empty and shows the server's
+  // plain typing hint instead of blocking the form.
+  async function prefillCreateDefaults() {
+    if (state.createDefaultsLoaded || !state.user || state.user.must_change_password) return;
+    if (!state.nodesLoaded) return;
+    state.createDefaultsLoaded = true;
+    const note = $('create-defaults-note');
+    try {
+      const data = await api('/api/servers/create-defaults');
+      if (!$('create-version').value.trim() && data.version) {
+        $('create-version').value = data.version;
+        scheduleCreatePreflight();
+      }
+      if (data.note) {
+        note.textContent = data.note;
+        note.hidden = false;
+      }
+    } catch (_) {
+      // A viewer cannot create servers; leave the form as it is.
+    }
   }
 
   function createFormPayload() {

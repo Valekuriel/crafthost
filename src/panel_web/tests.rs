@@ -1036,6 +1036,13 @@ fn static_bundle_has_phone_navigation_and_no_overflow_rules() {
     let html = fx.web.handle(&HttpRequest::new("GET", "/")).body_text();
     assert!(html.contains("name=\"viewport\" content=\"width=device-width, initial-scale=1\""));
     for marker in [
+        "id=\"nodes-help\"",
+        "A node is a computer that runs Minecraft servers.",
+        "A node is the computer that runs the server. Choose the local node for this computer, or another node for a separate machine.",
+        "Paper, the latest Minecraft version, 4096 MB memory, port 25565 and 20 players are prefilled as safe starter values.",
+        "id=\"create-defaults-note\"",
+        "id=\"create-memory\" type=\"number\" min=\"1024\" max=\"262144\" value=\"4096\"",
+        "id=\"create-start\" type=\"checkbox\" checked",
         "id=\"mobile-nav\"",
         "data-view=\"dashboard\"",
         "data-view=\"servers\"",
@@ -1568,6 +1575,28 @@ fn owner_sign_in_creates_a_hashed_web_session_separate_from_desktop_and_cli() {
         servers.json_value().unwrap()["servers"][0]["name"],
         "Survival"
     );
+}
+
+#[test]
+fn create_defaults_prefill_the_latest_stable_release() {
+    let fx = fixture("create-defaults");
+    let owner = login_at(&fx.web, "owner", 1_000);
+    let response = fx
+        .web
+        .handle_at(&get("/api/servers/create-defaults", &owner), 1_002);
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let body = response.json_value().unwrap();
+    assert_eq!(body["version"], "1.21.4");
+    assert!(body["note"].is_null());
+
+    let viewer = login_at(&fx.web, "viewer", 1_000);
+    let forbidden = fx
+        .web
+        .handle_at(&get("/api/servers/create-defaults", &viewer), 1_002);
+    assert_eq!(forbidden.status, 403, "{}", forbidden.body_text());
+    assert!(forbidden
+        .body_text()
+        .contains("Only an owner or admin can create a server on a node."));
 }
 
 #[test]
@@ -6784,6 +6813,10 @@ fn static_bundle_shows_create_and_audit_errors_inside_their_views() {
         "Settings saved. Restart the server to apply the changes; the whitelist toggle applies live.",
         "const SERVER_POLL_MS = 2500;",
         "state.propertiesLoadedFor = null;",
+        "async function prefillCreateDefaults()",
+        "const data = await api('/api/servers/create-defaults');",
+        "if (!$('create-version').value.trim() && data.version)",
+        "state.createDefaultsLoaded = false;",
         "const request = ++state.propertiesRequest;",
         "if (request !== state.propertiesRequest || !current || current.id !== server.id) return;",
         "Server settings could not be loaded: ${error.message}",
