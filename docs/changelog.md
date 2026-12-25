@@ -7,6 +7,7 @@ Publisher: Valekuriel.
 
 This is a beta pre-release for testers. It is published as a GitHub pre-release and is never offered on the Stable channel.
 
+- The website beta feed now stays on the newest beta when GitHub cannot be reached, keeps long release notes inside the 16 KiB the updater reads, and names the newest beta of the next version on the roadmap without a manual edit.
 - The update channel choice is shared. The desktop app, Android and the web panel now read and save Stable or Beta in the same settings file, so a switch in the web panel reaches an open desktop window and a desktop choice shows in the web panel. A channel saved by 0.4.8-beta.1 in its own update file is taken over once on the first start.
 - An open desktop window now takes over an appearance change made in the web panel (Amber, Classic or an automatic theme) without a restart, instead of keeping the old look until the next save.
 - The web panel's **Download update** button now links the package for the computer that runs the panel (Windows .exe, Linux .deb, .rpm or AppImage) instead of always the Windows file, for Stable and Beta.
