@@ -6773,6 +6773,10 @@ fn static_bundle_shows_create_and_audit_errors_inside_their_views() {
         "if (!$('create-name').value.trim() || !$('create-folder').value.trim())",
         "const steps = createProgressSummary(result.progress).join(' · ');",
         "Settings saved. Restart the server to apply the changes; the whitelist toggle applies live.",
+        "const SERVER_POLL_MS = 2500;",
+        "function startServerPoll()",
+        "function applyPolledServers(servers)",
+        "state.serverPollTimer = setTimeout(() => pollServerList(token), SERVER_POLL_MS);",
     ] {
         assert!(PANEL_JS.contains(marker), "JS missing {marker}");
     }

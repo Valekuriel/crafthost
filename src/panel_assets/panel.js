@@ -11,6 +11,8 @@
     tab: 'console',
     consoleTimer: null,
     consoleToken: 0,
+    serverPollTimer: null,
+    serverPollToken: 0,
     consoleCursor: 0,
     consoleLastSeq: 0,
     filesPath: '',
@@ -238,6 +240,7 @@
 
   function showLogin() {
     stopConsole();
+    stopServerPoll();
     closeFeedback(true, false);
     state.csrf = '';
     state.user = null;
@@ -293,6 +296,7 @@
     else if (path === '/audit' && allowed) view = 'audit';
     else if (path === '/account') view = 'account';
     setMobileView(view);
+    startServerPoll();
   }
 
   async function checkSession() {
@@ -377,6 +381,69 @@
     showLogin();
     showLoginError('');
   });
+
+  // Keeps the server status and action buttons current on every tab. The
+  // console tab gets the same status from its own poll; without this, a server
+  // started or stopped from Files, Backups or a phone card stayed "Starting"
+  // or "Stopping" until the page was reloaded.
+  const SERVER_POLL_MS = 2500;
+
+  function stopServerPoll() {
+    state.serverPollToken += 1;
+    if (state.serverPollTimer) {
+      clearTimeout(state.serverPollTimer);
+      state.serverPollTimer = null;
+    }
+  }
+
+  function startServerPoll() {
+    stopServerPoll();
+    if (!state.user || state.user.must_change_password) return;
+    const token = state.serverPollToken;
+    state.serverPollTimer = setTimeout(() => pollServerList(token), SERVER_POLL_MS);
+  }
+
+  function serverListKey(servers) {
+    return servers
+      .map((server) => [
+        server.id,
+        server.name || '',
+        server.status || '',
+        server.status_label || '',
+        server.active ? 1 : 0,
+        server.action_unavailable_reason || '',
+        server.error || '',
+      ].join(':'))
+      .join('|');
+  }
+
+  async function pollServerList(token) {
+    if (token !== state.serverPollToken || !state.user) return;
+    try {
+      const data = await api('/api/servers');
+      if (token !== state.serverPollToken || !state.user) return;
+      applyPolledServers(data.servers || []);
+    } catch (error) {
+      if (error.status === 401) return;
+    }
+    if (token === state.serverPollToken && state.user) {
+      state.serverPollTimer = setTimeout(() => pollServerList(token), SERVER_POLL_MS);
+    }
+  }
+
+  function applyPolledServers(servers) {
+    const changed = serverListKey(state.servers) !== serverListKey(servers);
+    state.servers = servers;
+    if (!changed) return;
+    if (state.selectedId && !servers.some((server) => server.id === state.selectedId)) {
+      state.selectedId = null;
+    }
+    renderServers();
+    if (state.selectedId) renderServerHeader();
+    renderMobileDashboard();
+    populateMobileServerSelect();
+    refreshActiveTab();
+  }
 
   async function loadServers() {
     setFieldError('servers-error', '');
