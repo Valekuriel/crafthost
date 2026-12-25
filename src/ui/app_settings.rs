@@ -1124,7 +1124,7 @@ impl App {
             }
             help_text(
                 ui,
-                "Each link opens the download for the newest build on the Crafthost site. The version comes from the update feed.",
+                "Each link opens the download for the newest build in the update feed. The version and file name come from the same feed; beta builds open their pre-release file directly.",
             );
         });
         if let Some(url) = open {

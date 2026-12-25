@@ -9,6 +9,7 @@ This is a beta pre-release for testers. It is published as a GitHub pre-release 
 
 - The update channel choice is shared. The desktop app, Android and the web panel now read and save Stable or Beta in the same settings file, so a switch in the web panel reaches an open desktop window and a desktop choice shows in the web panel. A channel saved by 0.4.8-beta.1 in its own update file is taken over once on the first start.
 - An open desktop window now takes over an appearance change made in the web panel (Amber, Classic or an automatic theme) without a restart, instead of keeping the old look until the next save.
+- With the Beta channel selected, the Devices & downloads card now opens the pre-release files it names instead of the stable download routes. Before, it showed the beta version while the link downloaded the older stable release.
 - Linux .deb beta packages now carry the package version `0.4.8~beta.N` in their metadata while the file name keeps `crafthost_0.4.8-beta.N_amd64.deb`. Debian and Ubuntu ordered the old `0.4.8-beta.1` version above the stable `0.4.8` package, so the stable release would have looked like a downgrade to beta testers. Installers of the 0.4.8-beta.1 .deb need `sudo apt install --allow-downgrades ./crafthost_0.4.8-beta.2_amd64.deb` once.
 
 ## 0.4.8-beta.1

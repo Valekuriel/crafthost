@@ -947,19 +947,32 @@ pub fn platform_downloads(
     manifest: &UpdateManifest,
 ) -> Vec<PlatformDownloads> {
     let version = manifest.version.clone();
+    // The site's counted routes always hand out the stable release. A beta
+    // manifest therefore links straight to its own pre-release file, so the
+    // shown version and file name match what the link downloads.
+    let link_url = |kind: UpdateKind, route: &str| -> Option<String> {
+        let asset = manifest.asset_for(kind).ok()?;
+        Some(if crate::version::is_prerelease_str(&version) {
+            asset.download_url
+        } else {
+            format!("{SITE_URL}{route}")
+        })
+    };
     let mut groups = Vec::new();
 
-    if !matches!(current, UpdateKind::Windows) && manifest.asset_for(UpdateKind::Windows).is_ok() {
-        groups.push(PlatformDownloads {
-            platform: "Windows",
-            version: version.clone(),
-            links: vec![DownloadLink {
-                action: "Download .exe",
-                label: "Windows x64 (portable .exe)",
-                file_name: package_name(UpdateKind::Windows, &version),
-                url: format!("{SITE_URL}/download/windows-x64"),
-            }],
-        });
+    if !matches!(current, UpdateKind::Windows) {
+        if let Some(url) = link_url(UpdateKind::Windows, "/download/windows-x64") {
+            groups.push(PlatformDownloads {
+                platform: "Windows",
+                version: version.clone(),
+                links: vec![DownloadLink {
+                    action: "Download .exe",
+                    label: "Windows x64 (portable .exe)",
+                    file_name: package_name(UpdateKind::Windows, &version),
+                    url,
+                }],
+            });
+        }
     }
 
     if !matches!(
@@ -984,7 +997,7 @@ pub fn platform_downloads(
                 "/download/linux-appimage",
             ),
         ] {
-            if manifest.asset_for(kind).is_ok() {
+            if let Some(url) = link_url(kind, route) {
                 links.push(DownloadLink {
                     action: match kind {
                         UpdateKind::Deb => "Download .deb",
@@ -993,7 +1006,7 @@ pub fn platform_downloads(
                     },
                     label,
                     file_name: package_name(kind, &version),
-                    url: format!("{SITE_URL}{route}"),
+                    url,
                 });
             }
         }
@@ -1006,17 +1019,19 @@ pub fn platform_downloads(
         }
     }
 
-    if !matches!(current, UpdateKind::Apk) && manifest.asset_for(UpdateKind::Apk).is_ok() {
-        groups.push(PlatformDownloads {
-            platform: "Android",
-            version: version.clone(),
-            links: vec![DownloadLink {
-                action: "Download .apk",
-                label: "Android app (APK)",
-                file_name: package_name(UpdateKind::Apk, &version),
-                url: format!("{SITE_URL}/download/android-apk"),
-            }],
-        });
+    if !matches!(current, UpdateKind::Apk) {
+        if let Some(url) = link_url(UpdateKind::Apk, "/download/android-apk") {
+            groups.push(PlatformDownloads {
+                platform: "Android",
+                version: version.clone(),
+                links: vec![DownloadLink {
+                    action: "Download .apk",
+                    label: "Android app (APK)",
+                    file_name: package_name(UpdateKind::Apk, &version),
+                    url,
+                }],
+            });
+        }
     }
 
     groups
@@ -1977,6 +1992,30 @@ mod tests {
             vec!["Windows", "Linux"]
         );
         assert_eq!(on_android[1].links.len(), 3);
+    }
+
+    #[test]
+    fn beta_download_links_point_at_the_beta_files_not_the_stable_routes() {
+        let manifest = download_manifest("9.9.9-beta.2");
+        let on_windows = platform_downloads(UpdateKind::Windows, &manifest);
+        assert!(!on_windows.is_empty());
+        for group in &on_windows {
+            for link in &group.links {
+                assert!(
+                    link.url.contains("9.9.9-beta.2") && !link.url.contains("/download/"),
+                    "a beta link must open its own pre-release file, got {}",
+                    link.url
+                );
+                assert!(link.url.starts_with("https://"));
+            }
+        }
+        assert_eq!(
+            on_windows[0].links[0].file_name,
+            "crafthost_9.9.9-beta.2_amd64.deb"
+        );
+        assert!(on_windows[0].links[0]
+            .url
+            .ends_with("/crafthost_9.9.9-beta.2_amd64.deb"));
     }
 
     #[test]
