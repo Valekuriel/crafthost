@@ -1168,8 +1168,10 @@
     }
   });
 
-  $('create-node').addEventListener('change', () => updateCreateNodeHint());
-  $('create-node').addEventListener('change', scheduleCreatePreflight);
+  $('create-node').addEventListener('change', () => {
+    updateCreateNodeHint();
+    scheduleCreatePreflight();
+  });
   for (const id of [
     'create-name', 'create-software', 'create-version', 'create-port', 'create-memory',
     'create-players', 'create-motd', 'create-folder', 'create-eula', 'create-start',

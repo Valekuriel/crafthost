@@ -6812,7 +6812,7 @@ fn static_bundle_shows_create_and_audit_errors_inside_their_views() {
         "is online. The node creates the folder and downloads the server jar.",
         "setFieldError('create-error', error.message);",
         "setFieldError('audit-error', error.message);",
-        "$('create-node').addEventListener('change', () => updateCreateNodeHint());",
+        "$('create-node').addEventListener('change', () => {\n    updateCreateNodeHint();\n    scheduleCreatePreflight();\n  });",
         "function createProgressSummary(progress)",
         "if (!$('create-name').value.trim() || !$('create-folder').value.trim())",
         "const steps = createProgressSummary(result.progress).join(' · ');",
