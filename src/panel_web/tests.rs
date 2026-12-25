@@ -6891,6 +6891,8 @@ fn static_bundle_keeps_focus_after_saving_and_rebuilding_lists() {
     for marker in [
         "function preserveFocus(update, fallbackIds = [])",
         "function restoreSaveFocus(target, fallback)",
+        "const next = usable(target) ? target : usable(fallback) ? fallback : null;",
+        "if (next) next.focus({ preventScroll: true });",
         "preserveFocus(() => renderMembers(), ['members-invite-name', 'members-invite-role']);",
         "preserveFocus(() => renderSharing(), ['sharing-user', 'sharing-access', 'sharing-owner-user', 'sharing-save', 'sharing-owner-save']);",
         "preserveFocus(() => renderScheduleCommands(), ['sched-command-add']);",

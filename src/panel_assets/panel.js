@@ -304,12 +304,16 @@
   }
 
   // A disabled submit button loses focus in some browsers. Put focus back on
-  // the control the user used as soon as saving is finished.
+  // the control the user used as soon as saving is finished. When the browser
+  // has already dropped focus to the page body, use the submit button.
   function restoreSaveFocus(target, fallback) {
-    const next = target && target.isConnected ? target : fallback;
-    if (next && !next.disabled && next.offsetParent !== null) {
-      next.focus({ preventScroll: true });
-    }
+    const usable = (node) => !!node
+      && node.isConnected
+      && !node.disabled
+      && node.offsetParent !== null
+      && typeof node.focus === 'function';
+    const next = usable(target) ? target : usable(fallback) ? fallback : null;
+    if (next) next.focus({ preventScroll: true });
   }
 
   function renderPanelVersion(data) {
