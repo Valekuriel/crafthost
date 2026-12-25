@@ -26,6 +26,9 @@ This is a beta pre-release for testers. It is published as a GitHub pre-release 
 - With the Beta channel selected, the Devices & downloads card now opens the pre-release files it names instead of the stable download routes. Before, it showed the beta version while the link downloaded the older stable release.
 - Linux .deb beta packages now carry the package version `0.4.8~beta.N` in their metadata while the file name keeps `crafthost_0.4.8-beta.N_amd64.deb`. Debian and Ubuntu ordered the old `0.4.8-beta.1` version above the stable `0.4.8` package, so the stable release would have looked like a downgrade to beta testers. Installers of the 0.4.8-beta.1 .deb need `sudo apt install --allow-downgrades ./crafthost_0.4.8-beta.2_amd64.deb` once.
 - Linux .rpm beta packages now use the RPM version `0.4.8` with release `0.beta.N.1` (for 0.4.8-beta.2: `0.4.8-0.beta.2.1`), because RPM does not allow a hyphen in the version. The published file name keeps `crafthost-0.4.8-beta.N-1.x86_64.rpm`, so the stable `0.4.8` package stays newer than its beta builds.
+- The web panel server cards now update the player count, memory and Java values every 2.5 seconds even when the server status stays the same. Running cards on the phone dashboard show one Play button for the console instead of a second Open console button, and the always-empty Uptime row is gone.
+- The web panel Settings now explain the less obvious switches: Online mode, Whitelist and Enforce whitelist, Force game mode, Hardcore, Level type and Level seed.
+- The installation hint in Crafthost settings now says that Move to installed switches a copy already in the standard Crafthost folder in place and keeps it open, instead of saying it copies the app and restarts it.
 
 ## 0.4.8-beta.1
 
