@@ -3921,6 +3921,14 @@ fn settings_offer_moving_between_installed_and_portable() {
         harness.query_by_label("Move to installed").is_some(),
         "a portable copy must offer moving to installed"
     );
+    assert!(
+        harness
+            .query_by_label(
+                "Move to installed puts this app in the standard Crafthost folder and adds that folder to your user PATH. If this copy is already there, it is switched to installed in place and stays open. Otherwise Crafthost copies the app there, starts the new copy and removes the old copy after it closes."
+            )
+            .is_some(),
+        "the move hint must explain the in-place switch for a copy already in the standard folder"
+    );
     harness.state_mut().update.install_method_override =
         Some(crafthost::update::InstallMethod::Installed);
     harness.run_steps(3);

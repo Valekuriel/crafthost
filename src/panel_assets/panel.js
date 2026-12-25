@@ -1210,10 +1210,14 @@
           actions.append(start);
         }
       }
-      const open = el('button', 'btn', 'Open console');
-      open.type = 'button';
-      open.addEventListener('click', () => openServerConsole(server.id));
-      actions.append(open);
+      // A running server already has Play as its console button; do not show a
+      // second button with the same action on the same card.
+      if (!server.active) {
+        const open = el('button', 'btn', 'Open console');
+        open.type = 'button';
+        open.addEventListener('click', () => openServerConsole(server.id));
+        actions.append(open);
+      }
       if (server.can_control) {
         const stop = el('button', 'btn', pendingLabel || 'Stop');
         stop.type = 'button';

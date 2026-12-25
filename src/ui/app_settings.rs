@@ -1190,7 +1190,7 @@ impl App {
                 ui.label(
                     RichText::new(match mode {
                         MoveMode::ToInstalled => {
-                            "Move to installed copies this app to the standard Crafthost folder, adds that folder to your user PATH and starts the new copy. The old copy is removed after it closes."
+                            "Move to installed puts this app in the standard Crafthost folder and adds that folder to your user PATH. If this copy is already there, it is switched to installed in place and stays open. Otherwise Crafthost copies the app there, starts the new copy and removes the old copy after it closes."
                         }
                         MoveMode::ToPortable => {
                             "Move to portable copies this app to a folder you choose, marks it portable and removes the old folder from PATH. The old copy is removed after it closes."

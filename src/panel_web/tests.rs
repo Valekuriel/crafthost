@@ -1135,6 +1135,7 @@ fn static_bundle_has_phone_navigation_and_no_overflow_rules() {
         "memory_mb",
         "java_major",
         "Open console",
+        "if (!server.active) {\n        const open = el('button', 'btn', 'Open console');",
         "Stopped · no Java process is running.",
         "modrinthSelectionNotice",
         "server_part",
