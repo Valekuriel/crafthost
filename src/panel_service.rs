@@ -1117,6 +1117,7 @@ pub fn safe_relative_path(value: &str) -> Result<PathBuf, PanelError> {
 }
 
 fn map_file_error(error: String) -> PanelError {
+    let error = files::with_storage_hint(error);
     let lower = error.to_ascii_lowercase();
     if lower.contains("outside the server folder") {
         PanelError::BadRequest(error)
@@ -3850,7 +3851,8 @@ impl PanelService {
         if resume_saves {
             let _ = node.send(&server.id, "save-on");
         }
-        let created = result.map_err(PanelError::BadRequest)?;
+        let created =
+            result.map_err(|error| PanelError::BadRequest(files::with_storage_hint(error)))?;
         let name = created
             .path
             .file_name()
@@ -4371,7 +4373,8 @@ impl PanelService {
         if resume_saves {
             let _ = node.send(&server.id, "save-on");
         }
-        let created = result.map_err(PanelError::BadRequest)?;
+        let created =
+            result.map_err(|error| PanelError::BadRequest(files::with_storage_hint(error)))?;
         let name = created
             .path
             .file_name()
@@ -10486,6 +10489,22 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(bad.status(), 400);
+    }
+
+    #[test]
+    fn disk_full_file_errors_explain_how_to_recover() {
+        let error = map_file_error(
+            "Could not write the upload for world.zip: There is not enough space on the disk. (os error 112)"
+                .to_string(),
+        );
+        assert_eq!(error.status(), 400);
+        assert!(
+            error
+                .message()
+                .ends_with("The storage is full. Free some space and try again."),
+            "missing disk hint in: {}",
+            error.message()
+        );
     }
 
     #[test]

@@ -49,6 +49,28 @@ pub struct ZipExtractResult {
 const INSTALL_TEMP_PREFIX: &str = ".crafthost-install-";
 const UPLOAD_TEMP_PREFIX: &str = ".crafthost-upload-";
 
+/// A plain next step when an operating-system error means the storage is full.
+/// Covers Linux ENOSPC (28) and Windows ERROR_DISK_FULL (112) messages.
+pub fn storage_full_hint(message: &str) -> Option<&'static str> {
+    let lower = message.to_ascii_lowercase();
+    let full = lower.contains("no space left on device")
+        || lower.contains("there is not enough space on the disk")
+        || lower.contains("not enough space")
+        || lower.contains("disk full")
+        || lower.contains("os error 28")
+        || lower.contains("os error 112");
+    full.then_some("The storage is full. Free some space and try again.")
+}
+
+/// Appends [`storage_full_hint`] to an error message when it applies, so file,
+/// upload, extraction and install errors explain what to do about a full disk.
+pub fn with_storage_hint(message: String) -> String {
+    match storage_full_hint(&message) {
+        Some(hint) if !message.contains(hint) => format!("{message} {hint}"),
+        _ => message,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InstallDestination {
     #[default]
@@ -573,8 +595,12 @@ pub fn write_text_checked(
             display_path(relative)
         ));
     }
-    fs::write(&path, text)
-        .map_err(|error| format!("Could not save {}: {error}", display_path(relative)))
+    fs::write(&path, text).map_err(|error| {
+        with_storage_hint(format!(
+            "Could not save {}: {error}",
+            display_path(relative)
+        ))
+    })
 }
 
 /// Reads one bounded chunk of an existing file inside the server folder.
@@ -754,7 +780,7 @@ pub fn write_chunk(
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
-    result
+    result.map_err(with_storage_hint)
 }
 
 /// Creates one folder directly inside the current directory.
@@ -775,10 +801,10 @@ pub fn create_directory(root: &Path, parent: &Path, name: &str) -> Result<PathBu
         return Err(format!("\"{name}\" already exists."));
     }
     fs::create_dir(&target).map_err(|error| {
-        format!(
+        with_storage_hint(format!(
             "Could not create folder {}: {error}",
             display_relative(&relative)
-        )
+        ))
     })?;
     let root = canonical_root(root)?;
     let canonical = fs::canonicalize(&target)
@@ -1123,18 +1149,18 @@ pub fn extract_zip(
             }
         }
         let mut out = fs::File::create(&target).map_err(|error| {
-            format!(
+            with_storage_hint(format!(
                 "Could not extract {}: {error}",
                 display_path(&target_relative)
-            )
+            ))
         })?;
         let remaining = MAX_EXTRACT_BYTES.saturating_sub(bytes);
         let copied =
             std::io::copy(&mut (&mut entry).take(remaining + 1), &mut out).map_err(|error| {
-                format!(
+                with_storage_hint(format!(
                     "Could not extract {} from {archive_name}: {error}",
                     display_path(&target_relative)
-                )
+                ))
             })?;
         if copied > remaining {
             return Err(format!(
@@ -1213,7 +1239,10 @@ impl fmt::Display for InstallError {
                 display_relative(relative)
             ),
             Self::OutsideRoot => f.write_str("That destination is outside the server folder."),
-            Self::Io(message) => f.write_str(message),
+            Self::Io(message) => match storage_full_hint(message) {
+                Some(hint) => write!(f, "{message} {hint}"),
+                None => f.write_str(message),
+            },
         }
     }
 }
@@ -2473,5 +2502,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(root.join("replace.txt")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn full_disk_errors_get_a_plain_next_step() {
+        for raw in [
+            "Could not save server.properties: No space left on device (os error 28)",
+            "Could not write the upload for world.zip: There is not enough space on the disk. (os error 112)",
+            "Could not create folder plugins: disk full",
+        ] {
+            let message = with_storage_hint(raw.to_string());
+            assert!(
+                message.ends_with("The storage is full. Free some space and try again."),
+                "missing disk hint in: {message}"
+            );
+            assert_eq!(with_storage_hint(message.clone()), message);
+        }
+        let unrelated = "Could not save server.properties: Permission denied".to_string();
+        assert_eq!(with_storage_hint(unrelated.clone()), unrelated);
     }
 }
