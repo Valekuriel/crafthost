@@ -1037,9 +1037,10 @@ impl App {
         });
     }
 
-    /// Direct links to the newest build for the other systems. The version and
-    /// file names come from the update feed, and each link opens the site's
-    /// counted download route, so a new release needs no app change.
+    /// Direct links to the newest build for every device and platform,
+    /// including this one. The version and file names come from the update
+    /// feed, and each link opens the site's counted download route, so a new
+    /// release needs no app change.
     fn downloads_card(&mut self, ui: &mut egui::Ui) {
         let install_kind = crate::update::current_kind();
         let latest = self
@@ -1054,7 +1055,7 @@ impl App {
             card_header(
                 ui,
                 "Devices & downloads",
-                "Crafthost for your other devices, from the Crafthost site",
+                "Crafthost for every device, from the Crafthost site",
                 |_| {},
             );
             let Some(kind) = install_kind else {
@@ -1088,12 +1089,13 @@ impl App {
             let groups = crate::update::platform_downloads(kind, &manifest);
             if groups.is_empty() {
                 ui.label(
-                    RichText::new("The update feed has no download for another system yet.")
+                    RichText::new("The update feed has no download for any system yet.")
                         .size(11.0)
                         .color(theme::muted()),
                 );
                 return;
             }
+            let current_platform = crate::update::platform_name(kind);
             let mut first_group = true;
             for group in groups {
                 if !first_group {
@@ -1108,6 +1110,9 @@ impl App {
                             .color(theme::text_strong()),
                     );
                     theme::chip(ui, "Newest", theme::muted());
+                    if group.platform == current_platform {
+                        theme::chip(ui, "This device", theme::accent());
+                    }
                 });
                 for link in group.links {
                     ui.horizontal_wrapped(|ui| {
@@ -1124,7 +1129,7 @@ impl App {
             }
             help_text(
                 ui,
-                "Each link opens the download for the newest build in the update feed. The version and file name come from the same feed; beta builds open their pre-release file directly.",
+                "Each link opens the download for the newest build in the update feed. The version and file name come from the same feed; beta builds open their pre-release file directly. This device is listed first and marked.",
             );
         });
         if let Some(url) = open {

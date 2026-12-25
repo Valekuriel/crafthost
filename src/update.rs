@@ -895,17 +895,18 @@ pub fn asset_name(version: &str) -> String {
     format!("crafthost-{}{ASSET_SUFFIX}", safe_version(version))
 }
 
-/// One file a visitor can download for another system. The URL is the site
-/// download route, so it always hands out the newest build the feed names.
+/// One file a visitor can download for a system. The URL is the site download
+/// route, so it always hands out the newest build the feed names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DownloadLink {
+    pub kind: UpdateKind,
     pub action: &'static str,
     pub label: &'static str,
     pub file_name: String,
     pub url: String,
 }
 
-/// The newest build for one system other than this install.
+/// The newest build for one system.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlatformDownloads {
     pub platform: &'static str,
@@ -939,9 +940,10 @@ pub fn latest_by_platform(manifest: &UpdateManifest) -> [(&'static str, Option<&
     ]
 }
 
-/// Download links for the other systems' newest build. Only systems with a
-/// valid package in the feed are listed, and the system that is running is
-/// left out on purpose.
+/// Download links for every system's newest build, including the system that
+/// is running. That system is listed first so every device and platform has a
+/// direct download link right at the top. Only systems with a valid package in
+/// the feed are listed.
 pub fn platform_downloads(
     current: UpdateKind,
     manifest: &UpdateManifest,
@@ -960,80 +962,78 @@ pub fn platform_downloads(
     };
     let mut groups = Vec::new();
 
-    if !matches!(current, UpdateKind::Windows) {
-        if let Some(url) = link_url(UpdateKind::Windows, "/download/windows-x64") {
-            groups.push(PlatformDownloads {
-                platform: "Windows",
-                version: version.clone(),
-                links: vec![DownloadLink {
-                    action: "Download .exe",
-                    label: "Windows x64 (portable .exe)",
-                    file_name: package_name(UpdateKind::Windows, &version),
-                    url,
-                }],
+    if let Some(url) = link_url(UpdateKind::Windows, "/download/windows-x64") {
+        groups.push(PlatformDownloads {
+            platform: "Windows",
+            version: version.clone(),
+            links: vec![DownloadLink {
+                kind: UpdateKind::Windows,
+                action: "Download .exe",
+                label: "Windows x64 (portable .exe)",
+                file_name: package_name(UpdateKind::Windows, &version),
+                url,
+            }],
+        });
+    }
+
+    let mut links = Vec::new();
+    for (kind, label, route) in [
+        (
+            UpdateKind::Deb,
+            "Linux .deb (Debian, Ubuntu)",
+            "/download/linux-deb",
+        ),
+        (
+            UpdateKind::Rpm,
+            "Linux .rpm (Fedora, openSUSE)",
+            "/download/linux-rpm",
+        ),
+        (
+            UpdateKind::AppImage,
+            "Linux .AppImage (any Linux)",
+            "/download/linux-appimage",
+        ),
+    ] {
+        if let Some(url) = link_url(kind, route) {
+            links.push(DownloadLink {
+                kind,
+                action: match kind {
+                    UpdateKind::Deb => "Download .deb",
+                    UpdateKind::Rpm => "Download .rpm",
+                    _ => "Download .AppImage",
+                },
+                label,
+                file_name: package_name(kind, &version),
+                url,
             });
         }
     }
-
-    if !matches!(
-        current,
-        UpdateKind::AppImage | UpdateKind::Deb | UpdateKind::Rpm
-    ) {
-        let mut links = Vec::new();
-        for (kind, label, route) in [
-            (
-                UpdateKind::Deb,
-                "Linux .deb (Debian, Ubuntu)",
-                "/download/linux-deb",
-            ),
-            (
-                UpdateKind::Rpm,
-                "Linux .rpm (Fedora, openSUSE)",
-                "/download/linux-rpm",
-            ),
-            (
-                UpdateKind::AppImage,
-                "Linux .AppImage (any Linux)",
-                "/download/linux-appimage",
-            ),
-        ] {
-            if let Some(url) = link_url(kind, route) {
-                links.push(DownloadLink {
-                    action: match kind {
-                        UpdateKind::Deb => "Download .deb",
-                        UpdateKind::Rpm => "Download .rpm",
-                        _ => "Download .AppImage",
-                    },
-                    label,
-                    file_name: package_name(kind, &version),
-                    url,
-                });
-            }
-        }
-        if !links.is_empty() {
-            groups.push(PlatformDownloads {
-                platform: "Linux",
-                version: version.clone(),
-                links,
-            });
-        }
+    if !links.is_empty() {
+        groups.push(PlatformDownloads {
+            platform: "Linux",
+            version: version.clone(),
+            links,
+        });
     }
 
-    if !matches!(current, UpdateKind::Apk) {
-        if let Some(url) = link_url(UpdateKind::Apk, "/download/android-apk") {
-            groups.push(PlatformDownloads {
-                platform: "Android",
-                version: version.clone(),
-                links: vec![DownloadLink {
-                    action: "Download .apk",
-                    label: "Android app (APK)",
-                    file_name: package_name(UpdateKind::Apk, &version),
-                    url,
-                }],
-            });
-        }
+    if let Some(url) = link_url(UpdateKind::Apk, "/download/android-apk") {
+        groups.push(PlatformDownloads {
+            platform: "Android",
+            version: version.clone(),
+            links: vec![DownloadLink {
+                kind: UpdateKind::Apk,
+                action: "Download .apk",
+                label: "Android app (APK)",
+                file_name: package_name(UpdateKind::Apk, &version),
+                url,
+            }],
+        });
     }
 
+    // Stable sort: the running system's group moves to the top and the other
+    // groups keep the Windows, Linux, Android order.
+    let current_platform = platform_name(current);
+    groups.sort_by_key(|group| u8::from(group.platform != current_platform));
     groups
 }
 
@@ -1928,7 +1928,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_download_links_name_the_other_systems_newest_build() {
+    fn settings_download_links_name_every_systems_newest_build_and_current_first() {
         let manifest = download_manifest("9.9.9");
 
         let on_windows = platform_downloads(UpdateKind::Windows, &manifest);
@@ -1937,49 +1937,63 @@ mod tests {
                 .iter()
                 .map(|group| group.platform)
                 .collect::<Vec<_>>(),
-            vec!["Linux", "Android"]
+            vec!["Windows", "Linux", "Android"]
         );
         assert_eq!(on_windows[0].version, "9.9.9");
-        assert_eq!(on_windows[0].links.len(), 3);
+        assert_eq!(on_windows[0].links.len(), 1);
+        assert_eq!(on_windows[0].links[0].kind, UpdateKind::Windows);
         assert_eq!(
             on_windows[0].links[0].url,
-            "https://crafthost.freebuff.site/download/linux-deb"
+            "https://crafthost.freebuff.site/download/windows-x64"
         );
         assert_eq!(
             on_windows[0].links[0].file_name,
-            "crafthost_9.9.9_amd64.deb"
+            "crafthost-9.9.9-windows-x64.exe"
         );
-        assert_eq!(
-            on_windows[0].links[1].url,
-            "https://crafthost.freebuff.site/download/linux-rpm"
-        );
-        assert_eq!(
-            on_windows[0].links[2].url,
-            "https://crafthost.freebuff.site/download/linux-appimage"
-        );
+        assert_eq!(on_windows[1].links.len(), 3);
         assert_eq!(
             on_windows[1].links[0].url,
-            "https://crafthost.freebuff.site/download/android-apk"
+            "https://crafthost.freebuff.site/download/linux-deb"
         );
         assert_eq!(
             on_windows[1].links[0].file_name,
+            "crafthost_9.9.9_amd64.deb"
+        );
+        assert_eq!(
+            on_windows[1].links[1].url,
+            "https://crafthost.freebuff.site/download/linux-rpm"
+        );
+        assert_eq!(
+            on_windows[1].links[2].url,
+            "https://crafthost.freebuff.site/download/linux-appimage"
+        );
+        assert_eq!(
+            on_windows[2].links[0].url,
+            "https://crafthost.freebuff.site/download/android-apk"
+        );
+        assert_eq!(
+            on_windows[2].links[0].file_name,
             "crafthost-9.9.9-android.apk"
         );
 
+        // A Linux package also gets the Linux group first, with all three
+        // Linux packages, so it can hand out the newest .deb, .rpm or AppImage.
         let on_linux = platform_downloads(UpdateKind::Deb, &manifest);
         assert_eq!(
             on_linux
                 .iter()
                 .map(|group| group.platform)
                 .collect::<Vec<_>>(),
-            vec!["Windows", "Android"]
+            vec!["Linux", "Windows", "Android"]
         );
+        assert_eq!(on_linux[0].links.len(), 3);
+        assert_eq!(on_linux[0].links[0].kind, UpdateKind::Deb);
         assert_eq!(
-            on_linux[0].links[0].url,
+            on_linux[1].links[0].url,
             "https://crafthost.freebuff.site/download/windows-x64"
         );
         assert_eq!(
-            on_linux[0].links[0].file_name,
+            on_linux[1].links[0].file_name,
             "crafthost-9.9.9-windows-x64.exe"
         );
 
@@ -1989,16 +2003,17 @@ mod tests {
                 .iter()
                 .map(|group| group.platform)
                 .collect::<Vec<_>>(),
-            vec!["Windows", "Linux"]
+            vec!["Android", "Windows", "Linux"]
         );
-        assert_eq!(on_android[1].links.len(), 3);
+        assert_eq!(on_android[0].links[0].kind, UpdateKind::Apk);
+        assert_eq!(on_android[2].links.len(), 3);
     }
 
     #[test]
     fn beta_download_links_point_at_the_beta_files_not_the_stable_routes() {
         let manifest = download_manifest("9.9.9-beta.2");
         let on_windows = platform_downloads(UpdateKind::Windows, &manifest);
-        assert!(!on_windows.is_empty());
+        assert_eq!(on_windows.len(), 3);
         for group in &on_windows {
             for link in &group.links {
                 assert!(
@@ -2009,13 +2024,17 @@ mod tests {
                 assert!(link.url.starts_with("https://"));
             }
         }
-        assert_eq!(
-            on_windows[0].links[0].file_name,
-            "crafthost_9.9.9-beta.2_amd64.deb"
-        );
-        assert!(on_windows[0].links[0]
+        let linux = &on_windows[1];
+        assert_eq!(linux.platform, "Linux");
+        assert_eq!(linux.links[0].file_name, "crafthost_9.9.9-beta.2_amd64.deb");
+        assert!(linux.links[0]
             .url
             .ends_with("/crafthost_9.9.9-beta.2_amd64.deb"));
+        let windows = &on_windows[0];
+        assert_eq!(windows.links[0].kind, UpdateKind::Windows);
+        assert!(windows.links[0]
+            .url
+            .ends_with("/crafthost-9.9.9-beta.2-windows-x64.exe"));
     }
 
     #[test]
@@ -2037,7 +2056,13 @@ mod tests {
         assert_eq!(latest[0], ("Windows", Some("9.9.9")));
         assert_eq!(latest[1], ("Linux", None));
         assert_eq!(latest[2], ("Android", None));
-        assert!(platform_downloads(UpdateKind::Windows, &manifest).is_empty());
+        let remaining = platform_downloads(UpdateKind::Windows, &manifest);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].platform, "Windows");
+        assert_eq!(remaining[0].links.len(), 1);
+        assert!(platform_downloads(UpdateKind::Apk, &manifest)
+            .iter()
+            .all(|group| group.platform != "Android"));
     }
 
     #[test]

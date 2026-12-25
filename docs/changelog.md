@@ -7,6 +7,7 @@ Publisher: Valekuriel.
 
 This is a beta pre-release for testers. It is published as a GitHub pre-release and is never offered on the Stable channel.
 
+- The Devices & downloads card in Crafthost settings now lists every system with a direct link to its newest file, including this device. The running system is listed first and marked "This device", and a Linux copy also gets all three Linux packages (.deb, .rpm, .AppImage). Before, the card left out the running system, so a Linux copy had no Linux package link at all and a Windows or Android copy had no direct link to its own newest file.
 - With the Stable channel selected, a running beta build now says plainly that no newer stable release is out yet and that the next stable replaces the beta automatically, in the desktop app, Android and the web panel. Before, the check just said "up to date".
 - The Windows UI snapshot for the What's new window shows the current 0.4.8 beta notes again; it still held the 0.4.6 notes, so the snapshot test failed on Windows since 0.4.8-beta.1.
 - The website beta feed now stays on the newest beta when GitHub cannot be reached, keeps long release notes inside the 16 KiB the updater reads, and names the newest beta of the next version on the roadmap without a manual edit.

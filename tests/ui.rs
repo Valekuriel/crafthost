@@ -20277,9 +20277,15 @@ fn crafthost_settings_groups_and_offers_links_for_other_systems() {
         3,
         "each platform must show the newest version from the feed"
     );
-    harness.get_by_label("This device");
+    // The update card and the downloads card mark this device, so the chip
+    // appears at least twice.
+    assert!(
+        harness.get_all_by_label("This device").count() >= 2,
+        "the update card and the downloads card must both mark this device"
+    );
 
-    // The downloads card names the other systems and opens the site route.
+    // The downloads card names every system, this device first, and opens the
+    // site route.
     let kind = crafthost::update::current_kind().expect("test platform has a package type");
     let groups = crafthost::update::platform_downloads(
         kind,
@@ -20290,7 +20296,19 @@ fn crafthost_settings_groups_and_offers_links_for_other_systems() {
             .as_ref()
             .expect("latest manifest"),
     );
-    assert!(!groups.is_empty(), "another system must have a download");
+    assert!(!groups.is_empty(), "every system must have a download");
+    assert_eq!(
+        groups[0].platform,
+        crafthost::update::platform_name(kind),
+        "the running system's downloads must be listed first"
+    );
+    assert!(
+        groups
+            .iter()
+            .flat_map(|group| group.links.iter())
+            .any(|link| link.kind == kind),
+        "the running system's own package must have a download link"
+    );
     for group in &groups {
         let heading = format!("{} - v9.9.9", group.platform);
         assert!(
