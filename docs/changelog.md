@@ -29,6 +29,7 @@ This is a beta pre-release for testers. It is published as a GitHub pre-release 
 - The web panel server cards now update the player count, memory and Java values every 2.5 seconds even when the server status stays the same. Running cards on the phone dashboard show one Play button for the console instead of a second Open console button, and the always-empty Uptime row is gone.
 - The web panel Settings now explain the less obvious switches: Online mode, Whitelist and Enforce whitelist, Force game mode, Hardcore, Level type and Level seed.
 - The installation hint in Crafthost settings now says that Move to installed switches a copy already in the standard Crafthost folder in place and keeps it open, instead of saying it copies the app and restarts it.
+- The web panel Settings no longer keep the values of the previous server when the settings cannot be loaded or when you switch servers quickly. It shows "Server settings could not be loaded" and disables the form until the values for the selected server arrive.
 
 ## 0.4.8-beta.1
 

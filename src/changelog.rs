@@ -16,7 +16,7 @@ pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     items: &[
         "This is a beta pre-release for testers, not a stable release. It includes all changes from 0.4.8-beta.1.",
         "Web panel: settings save on a real Minecraft server again. Escaped values such as level-type=minecraft:normal and colons in the MOTD are shown and accepted as plain text.",
-        "Web panel: the server status stays current on every tab, server cards update the player count and resource values every few seconds, running phone cards show one Play button for the console, and the settings explain the less obvious switches. Saving settings while the server runs reminds you to restart, creating a server shows a short step list and clears the MOTD and auto-start choice for the next server, and the create and update flows explain errors and the chosen channel more clearly.",
+        "Web panel: the server status stays current on every tab, server cards update the player count and resource values every few seconds, running phone cards show one Play button for the console, the settings explain the less obvious switches, and a failed settings load shows an error and disables the form instead of leaving older values. Saving settings while the server runs reminds you to restart, creating a server shows a short step list and clears the MOTD and auto-start choice for the next server, and the create and update flows explain errors and the chosen channel more clearly.",
         "Downloads: the Devices & downloads card in Crafthost settings and the About & updates card in the web panel list every system with a direct link to its newest file, this device first. With Beta selected, both open the beta files they name.",
         "Updates: desktop, Android and the web panel share one Stable or Beta choice, a channel switch in the web panel runs the update check at once, and a running beta on Stable says that no newer stable release is out yet.",
         "Move to installed now works in place when crafthost.exe already sits in the standard Crafthost folder with a portable marker, and the installation hint explains that in-place switch.",
@@ -69,6 +69,7 @@ mod tests {
             "in-place switch",
             "player count",
             "less obvious switches",
+            "failed settings load",
             "port field in server Settings",
             "package metadata",
             "beta feed",

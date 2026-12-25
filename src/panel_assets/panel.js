@@ -35,6 +35,8 @@
     auditActions: [],
     overview: null,
     properties: null,
+    propertiesRequest: 0,
+    propertiesLoadedFor: null,
     startup: null,
     sharing: null,
     members: null,
@@ -1340,6 +1342,7 @@
     $('backups-empty').hidden = true;
     state.overview = null;
     state.properties = null;
+    state.propertiesLoadedFor = null;
     state.startup = null;
     state.sharing = null;
     state.members = null;
@@ -3627,7 +3630,8 @@
     $('server-name').value = server ? server.name : '';
     for (const field of $('server-name-form').querySelectorAll('input, button')) field.disabled = !!blockReason;
     $('server-name-save').title = blockReason;
-    for (const field of $('properties-form').querySelectorAll('input, select, button')) field.disabled = !!blockReason;
+    const loaded = !!server && state.propertiesLoadedFor === server.id;
+    for (const field of $('properties-form').querySelectorAll('input, select, button')) field.disabled = !!blockReason || !loaded;
   }
 
   $('server-name-form').addEventListener('submit', async (event) => {
@@ -3658,6 +3662,10 @@
   async function loadProperties() {
     const server = currentServer();
     if (!server) return;
+    const request = ++state.propertiesRequest;
+    state.propertiesLoadedFor = null;
+    setFieldError('properties-error', '');
+    for (const field of $('properties-form').querySelectorAll('input, select, button')) field.disabled = true;
     $('server-name').value = server.name || '';
     const blockReason = !server.can_control
       ? 'View only: ask the server owner for control to change settings.'
@@ -3667,10 +3675,20 @@
     for (const field of $('server-name-form').querySelectorAll('input, button')) field.disabled = !!blockReason;
     $('server-name-save').title = blockReason;
     try {
-      state.properties = await api(`/api/servers/${encodeURIComponent(server.id)}/properties`);
+      const data = await api(`/api/servers/${encodeURIComponent(server.id)}/properties`);
+      const current = currentServer();
+      if (request !== state.propertiesRequest || !current || current.id !== server.id) return;
+      state.properties = data;
+      state.propertiesLoadedFor = server.id;
       fillProperties(state.properties);
     } catch (error) {
-      if (error.status !== 401) showNotice(error.message, true);
+      const current = currentServer();
+      if (request !== state.propertiesRequest || !current || current.id !== server.id) return;
+      if (error.status !== 401) {
+        const message = `Server settings could not be loaded: ${error.message}`;
+        setFieldError('properties-error', message);
+        showNotice(message, true);
+      }
     }
   }
 
@@ -3723,7 +3741,8 @@
         showNotice(error.message, true);
       }
     } finally {
-      button.disabled = false;
+      const current = currentServer();
+      button.disabled = !current || state.propertiesLoadedFor !== current.id || !current.can_control || !!current.action_unavailable_reason;
     }
   });
 
