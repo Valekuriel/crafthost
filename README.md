@@ -215,6 +215,7 @@ This is a beta pre-release for testers, not a stable release. The app shows vers
 - A server that stops at once because its port is already in use now points to the port field in server Settings, where it can be changed on desktop, Android and the web panel.
 - Linux .deb beta packages write their metadata version as `0.4.8~beta.N` and .rpm beta packages use version `0.4.8` with release `0.beta.N.1`, so the stable `0.4.8` package is always newer than its beta builds; the published file names keep the hyphen. Installers of the 0.4.8-beta.1 .deb need `sudo apt install --allow-downgrades ./crafthost_0.4.8-beta.2_amd64.deb` once.
 - The website beta feed stays on the newest beta when GitHub cannot be reached, keeps long release notes under the updater's 16 KiB limit and names the newest beta on the roadmap without a manual edit.
+- Getting started: the desktop empty screen and the web panel empty lists now give the first steps. The web panel create form prefills Paper, the latest stable Minecraft version, 4096 MB memory, port 25565, 20 players and Start after creation. It explains what a node is, and it shows a plain hint when a server or Java download takes longer than nine seconds. A missing Java runtime now points to Install Java in the server's Startup tab. The desktop assistant says that the Java download is about 200 MB.
 
 The 0.4.8-beta.1 and earlier notes below are included in this release.
 

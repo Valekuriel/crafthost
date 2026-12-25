@@ -23,6 +23,7 @@ pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
         "A server that stops at once because its port is already in use now points to the port field in server Settings.",
         "Linux .deb and .rpm beta packages carry a beta version in their package metadata so the stable 0.4.8 package stays newer than its beta builds; the published file names stay unchanged.",
         "The website beta feed stays on the newest beta when GitHub cannot be reached, keeps long notes under the updater's 16 KiB limit and names the newest beta on the roadmap.",
+        "Getting started: the desktop empty screen and the web panel empty lists give the first steps. The web panel create form prefills Paper, the latest stable Minecraft version, 4 GB memory, 20 players and Start after creation, explains what a node is, and shows a plain hint when a server or Java download is slow. A missing Java runtime points to Install Java in the server's Startup tab.",
     ],
 }];
 
@@ -73,6 +74,9 @@ mod tests {
             "port field in server Settings",
             "package metadata",
             "beta feed",
+            "first steps",
+            "explains what a node is",
+            "download is slow",
         ] {
             assert!(all.contains(expected), "the notes must name {expected:?}");
         }

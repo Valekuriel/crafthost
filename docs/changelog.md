@@ -30,6 +30,9 @@ This is a beta pre-release for testers. It is published as a GitHub pre-release 
 - The web panel Settings now explain the less obvious switches: Online mode, Whitelist and Enforce whitelist, Force game mode, Hardcore, Level type and Level seed.
 - The installation hint in Crafthost settings now says that Move to installed switches a copy already in the standard Crafthost folder in place and keeps it open, instead of saying it copies the app and restarts it.
 - The web panel Settings no longer keep the values of the previous server when the settings cannot be loaded or when you switch servers quickly. It shows "Server settings could not be loaded" and disables the form until the values for the selected server arrive.
+- The web panel create form now starts with safe recommended values: Paper, the latest stable Minecraft version, 4096 MB memory, port 25565, 20 players and Start the server after creation checked. If the version list cannot be loaded, it says to type a version such as 1.21.4. Both the Nodes area and the create form now explain that a node is the computer that runs the server and that the local node is this computer.
+- The web panel now shows a plain hint after nine seconds when a server creation or Java download is still running, so a slow connection does not look stuck. The desktop assistant says that the Java download is about 200 MB and can take a few minutes. A server that needs Java but has no runtime now says to open the Startup tab and click Install Java, or to set the Java path in the desktop app.
+- The desktop empty screen and the web panel empty lists now tell a new user what to do first: create a server, pick a version and folder, then click Start. The desktop steps also say that Crafthost downloads Java and the server jar.
 
 ## 0.4.8-beta.1
 
