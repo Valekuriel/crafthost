@@ -14,12 +14,15 @@ pub struct ReleaseNote {
 pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
     version: crate::version::VERSION,
     items: &[
-        "This is a beta pre-release for testers, not a stable release.",
-        "New optional update channel in Crafthost settings for desktop, Android and the web panel: Stable (default) or Beta. Stable users only get normal releases and never see beta builds, so the stable release stays unchanged.",
-        "Beta builds get the next beta update through the normal update flow, including a mandatory flag when the feed sets one. Version comparison orders beta.2 above beta.1 and a stable release above its beta builds, so a stable release replaces the beta automatically while the channel stays on Beta for later betas.",
-        "Beta builds show a Beta badge beside the version in the app, Android app and web panel so test builds are easy to recognise.",
-        "Android version codes now use a shared base per version, so beta builds and the stable release that follows each other always install in the right order.",
-        "Automatic seasonal themes in desktop, Android and web panel: Pride Month in June and Halloween on 31 October turn on by date and can be turned off or switched to Amber or Classic; Winter from 24 December to 5 January is fixed and cannot be turned off. The saved normal theme returns after each period, and reduced motion turns the snow off.",
+        "This is a beta pre-release for testers, not a stable release. It includes all changes from 0.4.8-beta.1.",
+        "Web panel: settings save on a real Minecraft server again. Escaped values such as level-type=minecraft:normal and colons in the MOTD are shown and accepted as plain text.",
+        "Web panel: the server status stays current on every tab, saving settings while the server runs reminds you to restart, creating a server shows a short step list and clears the MOTD and auto-start choice for the next server, and the create and update flows explain errors and the chosen channel more clearly.",
+        "Downloads: the Devices & downloads card in Crafthost settings and the About & updates card in the web panel list every system with a direct link to its newest file, this device first. With Beta selected, both open the beta files they name.",
+        "Updates: desktop, Android and the web panel share one Stable or Beta choice, a channel switch in the web panel runs the update check at once, and a running beta on Stable says that no newer stable release is out yet.",
+        "Move to installed now works in place when crafthost.exe already sits in the standard Crafthost folder with a portable marker.",
+        "A server that stops at once because its port is already in use now points to the port field in server Settings.",
+        "Linux .deb and .rpm beta packages carry a beta version in their package metadata so the stable 0.4.8 package stays newer than its beta builds; the published file names stay unchanged.",
+        "The website beta feed stays on the newest beta when GitHub cannot be reached, keeps long notes under the updater's 16 KiB limit and names the newest beta on the roadmap.",
     ],
 }];
 
@@ -57,18 +60,15 @@ mod tests {
         let all = note.items.join("\n");
         for expected in [
             "beta pre-release",
-            "update channel",
-            "Stable (default) or Beta",
-            "never see beta builds",
-            "beta.2 above beta.1",
-            "stable release replaces the beta automatically",
-            "Beta badge",
-            "Android version codes",
-            "Automatic seasonal themes",
-            "Pride Month",
-            "Halloween",
-            "Winter",
-            "cannot be turned off",
+            "0.4.8-beta.1",
+            "level-type=minecraft:normal",
+            "server status stays current on every tab",
+            "Devices & downloads",
+            "Stable or Beta",
+            "Move to installed",
+            "port field in server Settings",
+            "package metadata",
+            "beta feed",
         ] {
             assert!(all.contains(expected), "the notes must name {expected:?}");
         }

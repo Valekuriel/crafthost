@@ -36,8 +36,8 @@ Android emulator test
 
 `scripts/android-emulator-test.ps1` runs the headless Android emulator test.
 It installs an old APK from `dist/crafthost-0.4.3-android.apk`, checks the
-in-app update to the expected build (defaults: 0.4.8-beta.1, `versionCode
-400801`) and creates a Paper server in the app folder.
+in-app update to the expected build (defaults: 0.4.8-beta.2, `versionCode
+400802`) and creates a Paper server in the app folder.
 `dist/crafthost-latest-android.apk` is kept on the old 0.4.3 APK for this test.
 See [docs/android-emulator-test.md](docs/android-emulator-test.md).
 
@@ -200,19 +200,22 @@ It does not publish a release. Each package installs the same single binary at
 `/usr/bin/crafthost`, a desktop entry and a 256 px icon. The AppImage also adds
 its menu entry and icon to `$XDG_DATA_HOME` on first run.
 
-What's new in 0.4.8-beta.1
+What's new in 0.4.8-beta.2
 -------------------------
 
-This is a beta pre-release for testers, not a stable release. The app shows version 0.4.8-beta.1 with a Beta badge; Android versionCode is 400801.
+This is a beta pre-release for testers, not a stable release. The app shows version 0.4.8-beta.2 with a Beta badge; Android versionCode is 400802. The changes from 0.4.8-beta.1 are included.
 
-- New optional update channel in Crafthost settings for desktop, Android and the web panel: Stable (default) or Beta. Stable users only get normal releases and never see beta builds, so the stable release stays unchanged.
-- Beta builds get the next beta update through the normal update flow, including a mandatory update flag when the beta feed sets one. Version comparison orders beta.2 above beta.1 and a stable release above its beta builds, so a stable release replaces the beta automatically while the channel stays on Beta for later betas.
-- Beta builds show a Beta badge beside the version in the app, Android app and web panel so test builds are easy to recognise.
-- Android version codes use a shared base per version: beta builds use ranks 1..89 (0.4.8-beta.1 is 400801) and stable builds use rank 90 plus the build counter (0.4.8 is 400890).
-- The website serves `/updates.json` for Stable and `/updates.json?channel=beta` for Beta, lists beta pre-releases clearly on the roadmap and keeps the download picker on stable releases.
-- Automatic seasonal themes for desktop, Android and the web panel: Pride Month in June and Halloween on 31 October turn on by date and can be turned off or switched to Amber or Classic in Appearance settings. Winter from 24 December through 5 January is fixed and cannot be turned off. The saved normal theme returns after the period; on overlap the forced theme wins, then the narrower period, otherwise the user's choice. Reduced motion turns the snow off while the theme stays.
+- Web panel: saving server Settings works on a real Minecraft server again. Minecraft writes escaped values such as `level-type=minecraft\:normal` and `motd=§6Hello\: world`; the form refused the escaped level type with "Choose a level type". It now shows and accepts the plain values, and the desktop and terminal MOTD editors show the plain text too.
+- Web panel: the server status stays current on every tab. Before, a server started or stopped from Files, Backups, Settings or a phone card stayed on "Starting" or "Stopping" until the page was reloaded.
+- Web panel: saving Settings while the server is running now says that a restart is needed to apply the changes (the whitelist toggle applies live). After creating a server, the short step list replaces the long progress output, and the MOTD field and "Start the server after creation" are cleared for the next server.
+- Downloads: the Devices & downloads card in Crafthost settings and the About & updates card in the web panel list every system with a direct link to its newest file, this device first. With Beta selected, both open the beta files they name instead of the stable routes.
+- Updates: desktop, Android and the web panel share one Stable or Beta choice, and switching the channel in the web panel runs the update check at once. A running beta on Stable now says that no newer stable release is out yet and that the next stable release replaces the beta automatically.
+- **Move to installed** now works in place when `crafthost.exe` already sits in the standard Crafthost folder with a portable marker.
+- A server that stops at once because its port is already in use now points to the port field in server Settings, where it can be changed on desktop, Android and the web panel.
+- Linux .deb beta packages write their metadata version as `0.4.8~beta.N` and .rpm beta packages use version `0.4.8` with release `0.beta.N.1`, so the stable `0.4.8` package is always newer than its beta builds; the published file names keep the hyphen. Installers of the 0.4.8-beta.1 .deb need `sudo apt install --allow-downgrades ./crafthost_0.4.8-beta.2_amd64.deb` once.
+- The website beta feed stays on the newest beta when GitHub cannot be reached, keeps long release notes under the updater's 16 KiB limit and names the newest beta on the roadmap without a manual edit.
 
-The 0.4.7+2 and earlier notes below are included in this release.
+The 0.4.8-beta.1 and earlier notes below are included in this release.
 
 The 0.4.5 notes below are included in this release.
 
@@ -361,9 +364,9 @@ choice is stored in the shared Crafthost settings (`config.json`), so desktop,
 Android and the web panel use the same channel; a channel that 0.4.8-beta.1
 saved in `update-state.json` is taken over once on the first start. Old
 preferences without a channel use Stable. The stable feed never contains pre-releases. On Linux the .deb package writes the
-beta version as `0.4.8~beta.1` in its package metadata (the published file
+beta version as `0.4.8~beta.N` in its package metadata (the published file
 name keeps the hyphen), so the stable `0.4.8` package is always newer than its
-betas; the .rpm uses version `0.4.8` with release `0.beta.1.1` for the same
+betas; the .rpm uses version `0.4.8` with release `0.beta.N.1` for the same
 order. The live endpoint serves the published release, and the
 checks below prove the client path against a loopback server. One check runs
 at startup and a background check repeats every six hours while the app stays

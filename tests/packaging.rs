@@ -36,7 +36,19 @@ fn android_and_panel_version_metadata_use_the_cargo_version() {
         gradle.contains("versionCode = androidVersionCode"),
         "{gradle}"
     );
-    assert!(gradle.contains("versionParts[1] * 100 + versionParts[0] * 10 + versionParts[2]"));
+    assert!(
+        gradle
+            .contains("val versionBase = versionMinor * 1000 + versionMajor * 100 + versionPatch"),
+        "Gradle must keep the shared version base for Android version codes"
+    );
+    assert!(
+        gradle.contains("versionBase * 100 + betaNumber"),
+        "beta builds must use the beta rank in their Android version code"
+    );
+    assert!(
+        gradle.contains("versionBase * 100 + 90 + buildCounter"),
+        "stable builds must stay ahead of every beta of the same version"
+    );
 
     // The panel binary prints the shared Rust constant too.
     let panel = project("src/bin/crafthost-panel.rs");

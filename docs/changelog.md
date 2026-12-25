@@ -5,7 +5,7 @@ Publisher: Valekuriel.
 
 ## 0.4.8-beta.2
 
-This is a beta pre-release for testers. It is published as a GitHub pre-release and is never offered on the Stable channel.
+This is a beta pre-release for testers. It is published as a GitHub pre-release and is never offered on the Stable channel. The app shows version 0.4.8-beta.2 with a Beta badge; Android versionCode is 400802. This build includes all changes from 0.4.8-beta.1.
 
 - After a server is created in the web panel, the MOTD field is cleared and "Start the server after creation" is unchecked, so the next server does not inherit them by accident.
 - The web panel now keeps the server status current on every tab. Before, a server started or stopped from Files, Backups, Settings or a phone card stayed on "Starting" or "Stopping" until the page was reloaded.
@@ -25,6 +25,7 @@ This is a beta pre-release for testers. It is published as a GitHub pre-release 
 - The web panel's **Download update** button now links the package for the computer that runs the panel (Windows .exe, Linux .deb, .rpm or AppImage) instead of always the Windows file, for Stable and Beta.
 - With the Beta channel selected, the Devices & downloads card now opens the pre-release files it names instead of the stable download routes. Before, it showed the beta version while the link downloaded the older stable release.
 - Linux .deb beta packages now carry the package version `0.4.8~beta.N` in their metadata while the file name keeps `crafthost_0.4.8-beta.N_amd64.deb`. Debian and Ubuntu ordered the old `0.4.8-beta.1` version above the stable `0.4.8` package, so the stable release would have looked like a downgrade to beta testers. Installers of the 0.4.8-beta.1 .deb need `sudo apt install --allow-downgrades ./crafthost_0.4.8-beta.2_amd64.deb` once.
+- Linux .rpm beta packages now use the RPM version `0.4.8` with release `0.beta.N.1` (for 0.4.8-beta.2: `0.4.8-0.beta.2.1`), because RPM does not allow a hyphen in the version. The published file name keeps `crafthost-0.4.8-beta.N-1.x86_64.rpm`, so the stable `0.4.8` package stays newer than its beta builds.
 
 ## 0.4.8-beta.1
 
