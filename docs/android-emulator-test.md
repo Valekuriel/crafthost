@@ -215,6 +215,30 @@ test taps fixed coordinates for this screen size.
 
 ## Last verified runs
 
+On 25 December 2026 the Android beta update was checked again on the headless
+emulator during the 0.4.8-beta.2 work:
+
+- Beta to beta with debug APKs and a local feed (`adb reverse tcp:8765`):
+  installed 0.4.8-beta.1 (`versionCode=400801`) with the seeded `beta`
+  channel and local manifest URL. The settings page showed 0.4.8-beta.1 with
+  the Beta badge, the Beta channel selected and Android 0.4.8-beta.2 offered.
+  Download update -> Install update -> Android "Update this app?" -> Play
+  Protect "Install without scanning" installed 0.4.8-beta.2
+  (`versionCode=400802`). `config.json` then held `"update_channel":
+  "beta"`, and the settings page showed 0.4.8-beta.2 with the Beta badge and
+  "You're up to date." on the beta feed.
+- Beta build on Stable with the live stable feed: `update_channel` set to
+  `stable` in `config.json`, debug manifest URL removed. Check for updates
+  showed the stable feed version 0.4.7 and the new wording "You are on a beta
+  build. No newer stable release is out yet; the next stable release replaces
+  this beta automatically." for Windows, Linux and Android.
+- The live emulator test of the script (0.4.3 -> 0.4.7+2, then Paper server
+  created) logged `TEST PASSED` again at 15:03.
+- The debug APKs start slowly on a cold boot (the Android system ANR dialog
+  and the Terms dialog appeared minutes later), so the debug beta flow was
+  driven with fixed screen taps and pixel-verified button positions. The
+  release build test stays fully automatic.
+
 On 24 December 2026 the beta update channel was checked on the headless
 emulator with the debug APKs and a local feed (`adb reverse tcp:8765`):
 
