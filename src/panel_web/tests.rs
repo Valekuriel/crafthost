@@ -6701,6 +6701,55 @@ fn static_bundle_keeps_token_panel_roles_audit_and_player_form_intact() {
 }
 
 #[test]
+fn escaped_level_type_from_minecraft_properties_loads_and_saves() {
+    let fx = fixture("escaped-level-type");
+    fs::write(
+        fx.server_dir.join("server.properties"),
+        "server-port=25570\nlevel-name=world\nlevel-type=minecraft\\:normal\n",
+    )
+    .unwrap();
+    let owner = login_at(&fx.web, "owner", 7_000);
+    let view = fx
+        .web
+        .handle_at(&get("/api/servers/s1/properties", &owner), 7_001);
+    assert_eq!(view.status, 200, "{}", view.body_text());
+    let body = view.json_value().unwrap();
+    assert_eq!(body["level_type"], "minecraft:normal");
+    let saved = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/properties",
+            &owner,
+            json!({
+                "motd": "Panel Test - hosted by Crafthost",
+                "level_type": body["level_type"].clone(),
+            }),
+        ),
+        7_002,
+    );
+    assert_eq!(saved.status, 200, "{}", saved.body_text());
+    assert_eq!(
+        saved.json_value().unwrap()["level_type"],
+        "minecraft:normal"
+    );
+    let file = fs::read_to_string(fx.server_dir.join("server.properties")).unwrap();
+    assert!(file.contains("level-type=minecraft:normal"), "{file}");
+    // A client that still sends the escaped form is accepted and stored plain.
+    let escaped = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/properties",
+            &owner,
+            json!({ "level_type": "minecraft\\:flat" }),
+        ),
+        7_003,
+    );
+    assert_eq!(escaped.status, 200, "{}", escaped.body_text());
+    assert_eq!(
+        escaped.json_value().unwrap()["level_type"],
+        "minecraft:flat"
+    );
+}
+
+#[test]
 fn static_bundle_shows_create_and_audit_errors_inside_their_views() {
     for marker in [
         "id=\"create-node-hint\"",

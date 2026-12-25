@@ -7444,6 +7444,12 @@ impl PanelService {
     }
 }
 
+/// Minecraft writes registry keys such as `level-type` with an escaped colon
+/// (`minecraft\:normal`). The settings form shows and accepts the plain value.
+fn plain_level_type(value: &str) -> String {
+    value.trim().replace("\\:", ":")
+}
+
 impl PanelService {
     fn properties_view(properties: &Properties) -> PropertiesView {
         PropertiesView {
@@ -7469,7 +7475,7 @@ impl PanelService {
             spawn_monsters: properties.get_bool("spawn-monsters", true),
             generate_structures: properties.get_bool("generate-structures", true),
             level_seed: properties.get_or("level-seed", ""),
-            level_type: properties.get_or("level-type", "minecraft:normal"),
+            level_type: plain_level_type(&properties.get_or("level-type", "minecraft:normal")),
         }
     }
 
@@ -7584,7 +7590,7 @@ impl PanelService {
             properties.set("level-seed", seed.to_string());
         }
         if let Some(level_type) = update.level_type {
-            let level_type = level_type.trim();
+            let level_type = plain_level_type(&level_type);
             if level_type.is_empty()
                 || level_type.len() > 64
                 || !level_type
