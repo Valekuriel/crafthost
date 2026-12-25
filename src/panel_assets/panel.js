@@ -3626,7 +3626,11 @@
         },
       });
       fillProperties(state.properties);
-      showNotice('Settings saved.');
+      showNotice(
+        server.active
+          ? 'Settings saved. Restart the server to apply the changes; the whitelist toggle applies live.'
+          : 'Settings saved.',
+      );
       await loadServers();
     } catch (error) {
       if (error.status !== 401) {

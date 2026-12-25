@@ -6772,6 +6772,7 @@ fn static_bundle_shows_create_and_audit_errors_inside_their_views() {
         "function createProgressSummary(progress)",
         "if (!$('create-name').value.trim() || !$('create-folder').value.trim())",
         "const steps = createProgressSummary(result.progress).join(' · ');",
+        "Settings saved. Restart the server to apply the changes; the whitelist toggle applies live.",
     ] {
         assert!(PANEL_JS.contains(marker), "JS missing {marker}");
     }

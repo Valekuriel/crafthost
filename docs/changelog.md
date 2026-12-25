@@ -7,6 +7,7 @@ Publisher: Valekuriel.
 
 This is a beta pre-release for testers. It is published as a GitHub pre-release and is never offered on the Stable channel.
 
+- When the server is running, saving the Settings in the web panel now says that a restart is needed to apply the changes (the whitelist toggle applies live).
 - Saving the server Settings in the web panel now works on a real Minecraft server again. Minecraft writes colons with a backslash escape (`level-type=minecraft\:normal`, `motd=§6Hello\: world`), and the form sent `minecraft\:normal` back and refused it with "Choose a level type". The form now shows and accepts the plain values (`minecraft:normal`, `§6Hello: world`). The desktop and terminal MOTD editors also show the plain text again.
 - A server that stops at once because its port is already in use now says to open the server Settings and set a free port. Before, the hint pointed to a Find a free port button that exists only while creating a server, not in Settings on desktop, Android or the web panel.
 - Creating a server in the web panel now shows a short list of the named steps after it finishes instead of every percentage update of the jar download. The empty create form no longer shows red problem checks for a missing name, a missing folder and a port that the just-created server now uses.
