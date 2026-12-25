@@ -14377,8 +14377,7 @@ impl App {
         crate::ui::winter::paint_background(ui);
         ui.add_space(28.0);
         ui.vertical_centered(|ui| {
-            let (tile, _) =
-                ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
+            let (tile, _) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
             ui.painter().rect_filled(tile, 0, theme::card_color());
             ui.painter().rect_stroke(
                 tile,
@@ -14390,8 +14389,8 @@ impl App {
             ui.add_space(6.0);
             // A painted eyebrow keeps the brand in the title bar the only
             // accessible "CRAFTHOST" label on the empty screen.
-            let (eyebrow, _) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.0), egui::Sense::hover());
+            let (eyebrow, _) = ui
+                .allocate_exact_size(egui::vec2(ui.available_width(), 14.0), egui::Sense::hover());
             ui.painter().text(
                 eyebrow.center(),
                 egui::Align2::CENTER_CENTER,
@@ -14409,8 +14408,10 @@ impl App {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "Create a server with one click, or add an existing server folder.\n\
-                     Crafthost downloads the vanilla jar, keeps the console live and backs up your worlds.",
+                    "Start here:\n\
+                     1. Click Create a server.\n\
+                     2. Pick a Minecraft version and a folder.\n\
+                     3. Click Start. Crafthost downloads Java and the server jar for you.",
                 )
                 .size(11.5)
                 .color(theme::muted()),

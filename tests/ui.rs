@@ -2255,6 +2255,11 @@ fn empty_state_and_new_server_dialog() {
         bounds(&harness, "No servers yet"),
         screen(),
     );
+    let start_steps = "Start here:\n1. Click Create a server.\n2. Pick a Minecraft version and a folder.\n3. Click Start. Crafthost downloads Java and the server jar for you.";
+    assert!(
+        harness.query_by_label(start_steps).is_some(),
+        "the empty state must say what to do first"
+    );
 
     harness.get_by_label("+ New server").click();
     harness.run_steps(2);
