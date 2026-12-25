@@ -372,6 +372,12 @@ pub struct AppConfig {
     pub accepted_privacy_hash: String,
     /// Days of audit history to keep. Zero keeps every entry.
     pub audit_retention_days: u32,
+    /// Update channel chosen in Crafthost settings, shared by the desktop app,
+    /// Android and the web panel. Missing in files written before 0.4.8-beta.2:
+    /// the desktop app then takes the channel from update-state.json (where
+    /// 0.4.8-beta.1 saved it) and the web panel uses Stable.
+    #[serde(default)]
+    pub update_channel: Option<crate::update::Channel>,
 }
 
 #[derive(Deserialize)]

@@ -27141,6 +27141,11 @@ fn update_channel_switches_to_beta_and_shows_beta_controls() {
         update::Channel::Beta,
         "the channel choice must survive a restart"
     );
+    assert_eq!(
+        AppConfig::load().update_channel,
+        Some(update::Channel::Beta),
+        "the channel is stored in the shared panel settings, so the web panel sees the same choice"
+    );
     let deadline = Instant::now() + Duration::from_secs(5);
     while app.update.found.is_none() {
         app.tick(&ctx);

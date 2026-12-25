@@ -2373,6 +2373,17 @@ impl App {
             app.load_server(&id);
         }
         app.reattach_saved_servers();
+        // The update channel lives in the shared panel settings, so the choice
+        // made in the web panel or on another start counts here too. Files from
+        // 0.4.8-beta.1 only have it in update-state.json; adopt that once.
+        if app.cfg.update_channel.is_none() && app.update.channel != update::Channel::Stable {
+            app.cfg.update_channel = Some(app.update.channel);
+            if let Err(error) = app.cfg.try_save() {
+                crate::applog::info(&format!("Could not save the update channel: {error}"));
+            }
+        } else if let Some(channel) = app.cfg.update_channel {
+            app.update.channel = channel;
+        }
         app
     }
 
@@ -4532,6 +4543,10 @@ impl App {
         self.update.error_title.clear();
         self.update.checked = false;
         self.update.notified_version.clear();
+        self.cfg.update_channel = Some(channel);
+        if let Err(error) = self.cfg.try_save() {
+            self.toast(format!("Could not save the update channel: {error}"), true);
+        }
         let preferences = update::Preferences {
             skipped_version: self.update.skipped.clone(),
             last_success_version: self.update.last_success.clone(),
@@ -13568,7 +13583,11 @@ impl App {
         let Some(config) = self.config_watch.poll() else {
             return;
         };
-        if self.cfg.servers == config.servers && self.cfg.schedules == config.schedules {
+        let channel_changed = config.update_channel != self.cfg.update_channel;
+        if !channel_changed
+            && self.cfg.servers == config.servers
+            && self.cfg.schedules == config.schedules
+        {
             return;
         }
         let previous = std::mem::take(&mut self.cfg.servers);
@@ -13604,6 +13623,15 @@ impl App {
             .is_some_and(|id| self.cfg.find(id).is_none())
         {
             self.selected = self.cfg.servers.first().map(|server| server.id.clone());
+        }
+        if channel_changed {
+            // Another window (the web panel) switched the update channel. Follow
+            // it and check the new feed at once; the servers above are already
+            // adopted, so saving the channel cannot undo them.
+            self.cfg.update_channel = config.update_channel;
+            if let Some(channel) = config.update_channel {
+                self.set_update_channel(channel);
+            }
         }
         self.ctx.request_repaint();
     }

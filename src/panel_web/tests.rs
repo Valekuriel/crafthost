@@ -4726,8 +4726,8 @@ fn update_channel_switch_persists_and_reads_the_beta_feed() {
     assert_eq!(saved.status, 200, "{}", saved.body_text());
     assert_eq!(saved.json_value().unwrap()["channel"], "beta");
     assert_eq!(
-        fx.store.snapshot().update_channel,
-        crate::update::Channel::Beta
+        fx.store.snapshot().config.update_channel,
+        Some(crate::update::Channel::Beta)
     );
 
     let beta = fx.web.handle_at(&get("/api/update", &owner), 6_102);

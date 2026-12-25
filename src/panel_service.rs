@@ -1445,7 +1445,7 @@ impl PanelService {
         Ok(AboutView {
             version: crate::version::VERSION.to_string(),
             is_beta: crate::version::is_prerelease(),
-            channel: data.update_channel,
+            channel: data.config.update_channel.unwrap_or_default(),
             appearance: appearance_view(&data),
             notes,
         })
@@ -1541,7 +1541,7 @@ impl PanelService {
     pub fn check_update(&self, user_id: &str) -> Result<UpdateView, PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
         self.user(&data, user_id)?;
-        let channel = data.update_channel;
+        let channel = data.config.update_channel.unwrap_or_default();
         let check = crate::update::check_for_channel(&self.update_manifest_url, channel)
             .map_err(PanelError::Unavailable)?;
         Ok(UpdateView {
@@ -1574,7 +1574,7 @@ impl PanelService {
                 failure = Some(error);
                 return Err("sign in to continue".to_string());
             }
-            data.update_channel = channel;
+            data.config.update_channel = Some(channel);
             Ok(())
         });
         match updated {
