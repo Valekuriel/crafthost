@@ -142,7 +142,7 @@ fn classify(lower: &str, crash_report: Option<&str>) -> Option<CrashExplanation>
         return Some(CrashExplanation::new(
             "The server port is already in use.",
             "Another program is using the port that Minecraft wants for this server.",
-            "Open Settings and use Find a free port, or stop the other program, then start the server again.",
+            "Open the server Settings and set a free port, or stop the other program, then start the server again.",
         ));
     }
 
@@ -419,7 +419,7 @@ mod tests {
         );
         let crash = explain(&port).expect("port crash");
         assert!(crash.title.contains("port"));
-        assert!(crash.what_to_do.contains("Find a free port"));
+        assert!(crash.what_to_do.contains("set a free port"));
         let _ = fs::remove_dir_all(port);
 
         let eula = server("eula");

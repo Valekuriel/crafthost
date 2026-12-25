@@ -7,6 +7,7 @@ Publisher: Valekuriel.
 
 This is a beta pre-release for testers. It is published as a GitHub pre-release and is never offered on the Stable channel.
 
+- A server that stops at once because its port is already in use now says to open the server Settings and set a free port. Before, the hint pointed to a Find a free port button that exists only while creating a server, not in Settings on desktop, Android or the web panel.
 - Creating a server in the web panel now shows a short list of the named steps after it finishes instead of every percentage update of the jar download. The empty create form no longer shows red problem checks for a missing name, a missing folder and a port that the just-created server now uses.
 - In the web panel, choosing Stable or Beta under Update channel now runs the update check for the new channel at once, so the result and download list always match the selected channel. Before, an old result from the other channel stayed visible until the next Check for updates.
 - **Move to installed** now works when `crafthost.exe` already sits in the standard Crafthost folder with a portable marker, for example after `crafthost mode portable` on an installed copy. Before, the move failed with "This copy already lives at the target path." Now Crafthost removes the portable marker and adds the folder to PATH in place, with no copy and no restart.
