@@ -2906,6 +2906,7 @@ fn cli_preflight_findings(
         port_owner: port_owner.as_deref(),
         port_free,
         folder_error: folder_error.as_deref(),
+        folder: Some(folder),
         disk_free_bytes,
         eula_accepted,
         existing_tunnels,

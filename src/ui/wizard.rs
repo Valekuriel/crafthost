@@ -283,15 +283,16 @@ impl App {
         } else {
             minecraft::port_is_available(self.wizard.port)
         };
+        let folder_path = std::path::PathBuf::from(self.wizard.folder.trim());
         let folder_error = if remote_node {
-            wizard::node_folder_problem(std::path::Path::new(self.wizard.folder.trim()))
+            wizard::node_folder_problem(&folder_path)
         } else {
-            wizard::folder_problem(std::path::Path::new(self.wizard.folder.trim()), &servers)
+            wizard::folder_problem(&folder_path, &servers)
         };
         let disk_free = if remote_node {
             None
         } else {
-            preflight::disk_free_bytes(std::path::Path::new(self.wizard.folder.trim()))
+            preflight::disk_free_bytes(&folder_path)
         };
         let preflight_version = self.wizard.version.clone();
         let preflight_input = preflight::Input {
@@ -309,6 +310,7 @@ impl App {
             port_owner: port_other.as_deref(),
             port_free,
             folder_error: folder_error.as_deref(),
+            folder: Some(folder_path.as_path()),
             disk_free_bytes: disk_free,
             eula_accepted: self.wizard.accept_eula,
             existing_tunnels: servers

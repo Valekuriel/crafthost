@@ -5998,6 +5998,7 @@ impl PanelService {
             port_owner: port_owner.as_deref(),
             port_free,
             folder_error: folder_error.as_deref(),
+            folder: Some(folder.as_path()),
             disk_free_bytes,
             eula_accepted: accept_eula,
             existing_tunnels,

@@ -519,6 +519,26 @@ pub fn node_folder_problem(folder: &Path) -> Option<String> {
     None
 }
 
+/// True when the folder path points at a shared network location, such as a
+/// Windows UNC path (`\\server\share`) or a `//server/share` path. Servers can
+/// run there, but file locks and world saves are less reliable than on a local
+/// disk, so the pre-creation checks show a warning instead of blocking it.
+pub fn is_network_folder(folder: &Path) -> bool {
+    let text = folder.to_string_lossy();
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix(r"\\") {
+        return rest
+            .split(['\\', '/'])
+            .filter(|part| !part.is_empty())
+            .count()
+            >= 2;
+    }
+    if let Some(rest) = text.strip_prefix("//") {
+        return rest.split('/').filter(|part| !part.is_empty()).count() >= 2;
+    }
+    false
+}
+
 /// The folder must be new or empty, and must not be another server's folder.
 pub fn folder_problem(folder: &Path, servers: &[ServerConfig]) -> Option<String> {
     if folder.as_os_str().is_empty() {
@@ -904,5 +924,15 @@ mod tests {
         assert!(wizard.accept_eula);
         assert!(!wizard.invite_friends);
         assert!(name_problem(&wizard.name).is_none());
+    }
+    #[test]
+    fn network_folders_are_recognized_but_local_folders_are_not() {
+        assert!(is_network_folder(Path::new(r"\\server\share\minecraft")));
+        assert!(is_network_folder(Path::new("//server/share/minecraft")));
+        assert!(!is_network_folder(Path::new(r"\\server")));
+        assert!(!is_network_folder(Path::new("//server")));
+        assert!(!is_network_folder(Path::new(r"C:\servers\minecraft")));
+        assert!(!is_network_folder(Path::new("/srv/minecraft")));
+        assert!(!is_network_folder(Path::new("")));
     }
 }

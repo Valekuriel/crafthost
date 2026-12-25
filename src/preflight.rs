@@ -106,6 +106,9 @@ pub struct Input<'a> {
     /// The folder rule result from `wizard::folder_problem` or
     /// `wizard::node_folder_problem`. None means the folder can be used.
     pub folder_error: Option<&'a str>,
+    /// The chosen server folder, when a path is available. Used for a
+    /// non-blocking warning when it points at a network drive.
+    pub folder: Option<&'a Path>,
     pub disk_free_bytes: Option<u64>,
     pub eula_accepted: bool,
     pub existing_tunnels: usize,
@@ -139,6 +142,7 @@ impl Default for Input<'_> {
             port_owner: None,
             port_free: true,
             folder_error: None,
+            folder: None,
             disk_free_bytes: None,
             eula_accepted: false,
             existing_tunnels: 0,
@@ -306,6 +310,13 @@ pub fn check_folder(input: &Input) -> Finding {
             severity: Severity::Problem,
             detail: problem.to_string(),
             fix: Some(Fix::ChooseFolder),
+        },
+        None if input.folder.is_some_and(wizard::is_network_folder) => Finding {
+            kind: CheckKind::Folder,
+            title: "Folder",
+            severity: Severity::Warning,
+            detail: "This folder is on a network drive. Servers there can be slower, file locks can fail and backups take longer. A local folder is more reliable.".to_string(),
+            fix: None,
         },
         None => Finding {
             kind: CheckKind::Folder,
@@ -614,6 +625,21 @@ mod tests {
         assert_eq!(disk.fix, Some(Fix::ChooseFolder));
         assert!(disk.detail.contains("512.0 MB"));
         assert!(disk.detail.contains("2.0 GB"));
+    }
+
+    #[test]
+    fn a_network_folder_is_a_warning_that_does_not_block_creation() {
+        let input = Input {
+            folder: Some(Path::new(r"\\server\share\minecraft")),
+            ..base()
+        };
+        let folder = check_folder(&input);
+        assert_eq!(folder.severity, Severity::Warning);
+        assert!(folder.detail.contains("network drive"));
+        assert!(folder.detail.contains("local folder is more reliable"));
+        assert_eq!(folder.fix, None);
+        assert!(!folder.is_problem());
+        assert!(first_problem(&evaluate(&input)).is_none());
     }
 
     #[test]
