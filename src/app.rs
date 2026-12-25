@@ -4439,7 +4439,7 @@ impl App {
         let kind = update::current_kind();
         let method = self.update_install_method();
         match crate::install_move::execute_move(kind, method, &exe, destination.as_deref()) {
-            Ok(target) => {
+            Ok(crate::install_move::MoveOutcome::Restarted(target)) => {
                 self.toast(
                     format!(
                         "Moved Crafthost to {}. The new copy starts now.",
@@ -4448,6 +4448,21 @@ impl App {
                     false,
                 );
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Ok(crate::install_move::MoveOutcome::InPlace(target)) => {
+                // The file already sat at the target path, so only PATH and the
+                // portable marker changed. Keep the window open.
+                let label = match method {
+                    update::InstallMethod::Portable => "installed",
+                    update::InstallMethod::Installed => "portable",
+                };
+                self.toast(
+                    format!(
+                        "Crafthost now runs as {label} from {}. No restart is needed.",
+                        target.display()
+                    ),
+                    false,
+                );
             }
             Err(error) => {
                 self.update.install_move_error = Some(error.clone());

@@ -7,6 +7,7 @@ Publisher: Valekuriel.
 
 This is a beta pre-release for testers. It is published as a GitHub pre-release and is never offered on the Stable channel.
 
+- **Move to installed** now works when `crafthost.exe` already sits in the standard Crafthost folder with a portable marker, for example after `crafthost mode portable` on an installed copy. Before, the move failed with "This copy already lives at the target path." Now Crafthost removes the portable marker and adds the folder to PATH in place, with no copy and no restart.
 - Crafthost settings group the node cards under one Network & nodes heading. Before, a separate Node heading sat right above Network & nodes, which made the same topic look like two different sections.
 - The Devices & downloads card in Crafthost settings now lists every system with a direct link to its newest file, including this device. The running system is listed first and marked "This device", and a Linux copy also gets all three Linux packages (.deb, .rpm, .AppImage). Before, the card left out the running system, so a Linux copy had no Linux package link at all and a Windows or Android copy had no direct link to its own newest file.
 - With the Stable channel selected, a running beta build now says plainly that no newer stable release is out yet and that the next stable replaces the beta automatically, in the desktop app, Android and the web panel. Before, the check just said "up to date".

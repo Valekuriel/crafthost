@@ -29,6 +29,16 @@ pub const PORTABLE_MARKER: &str = "portable.txt";
 const PORTABLE_MARKER_ALT: &str = "crafthost-portable.txt";
 const LINUX_INSTALL_NAME: &str = "crafthost";
 
+/// Result of a move. `Restarted` means a new copy started and the caller should
+/// close itself. `InPlace` means the running file already sits at the target
+/// path (for example a portable marker in the standard Crafthost folder), so
+/// only PATH and the portable marker changed and nothing has to restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MoveOutcome {
+    Restarted(PathBuf),
+    InPlace(PathBuf),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MoveMode {
     ToPortable,
@@ -105,6 +115,12 @@ fn clean_path_text(value: &str) -> String {
 
 fn same_folder(left: &str, right: &str) -> bool {
     clean_path_text(left) == clean_path_text(right)
+}
+
+/// True when two file paths name the same file on this computer.
+pub fn same_exe_path(left: &Path, right: &Path) -> bool {
+    clean_path_text_for(current_host(), &left.to_string_lossy())
+        == clean_path_text_for(current_host(), &right.to_string_lossy())
 }
 
 fn path_contains_host(host: Host, path_value: &str, folder: &Path) -> bool {
@@ -491,7 +507,7 @@ pub fn execute_move(
     method: InstallMethod,
     exe: &Path,
     dest_folder: Option<&Path>,
-) -> Result<PathBuf, String> {
+) -> Result<MoveOutcome, String> {
     let host = current_host();
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let home = home_folder();
@@ -504,10 +520,15 @@ pub fn execute_move(
         local.as_deref(),
         home.as_deref(),
     )?;
-    copy_executable(&plan.source_exe, &plan.target_exe)?;
+    let in_place = same_exe_path(&plan.source_exe, &plan.target_exe);
+    if !in_place {
+        copy_executable(&plan.source_exe, &plan.target_exe)?;
+    }
     let target_folder = plan.target_exe.parent().unwrap_or(Path::new("."));
     let rollback = |added_path: bool| {
-        let _ = fs::remove_file(&plan.target_exe);
+        if !in_place {
+            let _ = fs::remove_file(&plan.target_exe);
+        }
         if added_path {
             if let Some(folder) = &plan.path_add {
                 let _ = crate::cli::remove_folder_from_user_path(folder);
@@ -535,6 +556,9 @@ pub fn execute_move(
         rollback(plan.path_add.is_some());
         return Err(error);
     }
+    if in_place {
+        return Ok(MoveOutcome::InPlace(plan.target_exe));
+    }
     if let Err(error) = spawn_moved_copy(
         &plan.target_exe,
         &plan.source_exe,
@@ -546,7 +570,7 @@ pub fn execute_move(
         rollback(plan.path_add.is_some());
         return Err(error);
     }
-    Ok(plan.target_exe)
+    Ok(MoveOutcome::Restarted(plan.target_exe))
 }
 
 /// Removes the retired old executable once the old process has released it,
@@ -657,6 +681,67 @@ mod tests {
         assert!(plan.path_add.is_none());
         assert!(plan.write_portable_marker);
         assert_eq!(plan.retire_folder, Some(local.join("Crafthost")));
+    }
+
+    #[test]
+    fn portable_marker_in_the_standard_folder_moves_to_installed_in_place() {
+        let local = PathBuf::from(r"C:\Users\me\AppData\Local");
+        let exe = local.join("Crafthost").join("crafthost.exe");
+        let plan = plan_target_host(
+            Host::Windows,
+            Some(UpdateKind::Windows),
+            InstallMethod::Portable,
+            &exe,
+            None,
+            Some(&local),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.mode, MoveMode::ToInstalled);
+        assert!(
+            same_exe_path(&plan.source_exe, &plan.target_exe),
+            "crafthost.exe in the standard folder is already the installed file"
+        );
+        assert_eq!(plan.path_add, Some(local.join("Crafthost")));
+        assert!(plan.path_remove.is_none());
+        assert!(!plan.write_portable_marker);
+
+        // A downloaded release file with its version in the name is a real
+        // copy to crafthost.exe, not an in-place change.
+        let named = local
+            .join("Crafthost")
+            .join("crafthost-0.4.8-windows-x64.exe");
+        let plan = plan_target_host(
+            Host::Windows,
+            Some(UpdateKind::Windows),
+            InstallMethod::Portable,
+            &named,
+            None,
+            Some(&local),
+            None,
+        )
+        .unwrap();
+        assert!(!same_exe_path(&plan.source_exe, &plan.target_exe));
+    }
+
+    #[test]
+    fn loose_linux_binary_in_user_bin_moves_to_installed_in_place() {
+        let home = PathBuf::from("/home/me");
+        let exe = home.join(".local").join("bin").join("crafthost");
+        let plan = plan_target_host(
+            Host::Linux,
+            Some(UpdateKind::Deb),
+            InstallMethod::Portable,
+            &exe,
+            None,
+            None,
+            Some(&home),
+        )
+        .unwrap();
+        assert_eq!(plan.mode, MoveMode::ToInstalled);
+        assert!(same_exe_path(&plan.source_exe, &plan.target_exe));
+        assert!(plan.path_add.is_none());
+        assert!(plan.path_remove.is_none());
     }
 
     #[test]
