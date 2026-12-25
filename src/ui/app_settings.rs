@@ -110,11 +110,13 @@ impl App {
                         section_title(ui, "Devices & downloads");
                         self.downloads_card(ui);
                         gap(ui);
-                        section_title(ui, "Node");
+                        // One networking section: connecting this device as a
+                        // node and the node list stay together instead of two
+                        // separate headings one after the other.
+                        section_title(ui, "Network & nodes");
                         self.node_connect_card(ui);
                         if !android {
                             gap(ui);
-                            section_title(ui, "Network & nodes");
                             self.nodes_card(ui);
                         }
                         gap(ui);
