@@ -410,7 +410,20 @@
         server.name || '',
         server.status || '',
         server.status_label || '',
+        server.running ? 1 : 0,
         server.active ? 1 : 0,
+        // Cards show live player count and resources, so a change there must
+        // re-render the lists even when the server status stays the same.
+        server.players_online ?? '',
+        server.players_max ?? '',
+        server.memory_mb ?? '',
+        server.java_major ?? '',
+        server.software || '',
+        server.version || '',
+        server.port || '',
+        server.node_name || '',
+        server.can_control ? 1 : 0,
+        server.access || '',
         server.action_unavailable_reason || '',
         server.error || '',
       ].join(':'))

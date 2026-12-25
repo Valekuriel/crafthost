@@ -6782,6 +6782,11 @@ fn static_bundle_shows_create_and_audit_errors_inside_their_views() {
         "function startServerPoll()",
         "function applyPolledServers(servers)",
         "state.serverPollTimer = setTimeout(() => pollServerList(token), SERVER_POLL_MS);",
+        "server.players_online ?? ''",
+        "server.players_max ?? ''",
+        "server.memory_mb ?? ''",
+        "server.java_major ?? ''",
+        "server.running ? 1 : 0",
         "$('create-motd').value = '';",
         "$('create-start').checked = false;",
     ] {
