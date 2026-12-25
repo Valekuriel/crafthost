@@ -344,9 +344,13 @@ Windows, Linux and Android, download progress and a plain error message.
 The settings page is grouped into General, Appearance, Updates, Devices &
 downloads, Network & nodes, Account & access, Feedback and About & version.
 Android shows only the groups that apply there. Devices & downloads lists the
-newest build for the other systems from the update feed and opens the site
-routes `/download/windows-x64`, `/download/linux-deb`, `/download/linux-rpm`,
-`/download/linux-appimage` and `/download/android-apk`.
+newest build for every system from the update feed, this device first and
+marked **This device**, with a direct button for each file. On Stable those
+links open the site routes `/download/windows-x64`, `/download/linux-deb`,
+`/download/linux-rpm`, `/download/linux-appimage` and `/download/android-apk`;
+with Beta selected, each link opens the beta pre-release file it names. The
+web panel's What's new dialog lists the same files after Check for updates, and
+choosing another channel there runs the check for the new channel at once.
 
 The check uses the Crafthost site's release manifest at
 `https://crafthost.freebuff.site/updates.json` with a short timeout and a
