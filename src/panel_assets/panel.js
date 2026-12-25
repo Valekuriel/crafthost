@@ -512,7 +512,7 @@
     noServer.classList.remove('error');
     noServer.classList.add('muted');
     noServer.textContent = state.servers.length === 0
-      ? 'No servers are available to this account.'
+      ? 'No servers yet. Use Create server on a node below, or ask an owner to give you access.'
       : 'Select a server to open its console, files and backups.';
     if (!state.selectedId && state.servers.length > 0) {
       selectServer(state.servers[0].id);

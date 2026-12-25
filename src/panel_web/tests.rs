@@ -1037,6 +1037,8 @@ fn static_bundle_has_phone_navigation_and_no_overflow_rules() {
     assert!(html.contains("name=\"viewport\" content=\"width=device-width, initial-scale=1\""));
     for marker in [
         "id=\"nodes-help\"",
+        "No servers yet. Use Create server on a node below, or ask an owner to give you access.",
+        "No servers yet. Tap + New server to create your first server.",
         "A node is a computer that runs Minecraft servers.",
         "A node is the computer that runs the server. Choose the local node for this computer, or another node for a separate machine.",
         "Paper, the latest Minecraft version, 4096 MB memory, port 25565 and 20 players are prefilled as safe starter values.",
