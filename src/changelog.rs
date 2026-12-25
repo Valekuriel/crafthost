@@ -24,6 +24,9 @@ pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
         "Linux .deb and .rpm beta packages carry a beta version in their package metadata so the stable 0.4.8 package stays newer than its beta builds; the published file names stay unchanged.",
         "The website beta feed stays on the newest beta when GitHub cannot be reached, keeps long notes under the updater's 16 KiB limit and names the newest beta on the roadmap.",
         "Getting started: the desktop empty screen and the web panel empty lists give the first steps. The web panel create form prefills Paper, the latest stable Minecraft version, 4 GB memory, 20 players and Start after creation, explains what a node is, and shows a plain hint when a server or Java download is slow. A missing Java runtime points to Install Java in the server's Startup tab.",
+        "Test join uses a detected Minecraft client automatically for online-mode servers, without changing settings; a manual choice is kept and offline-mode servers still use the Crafthost test client.",
+        "Phones: the Send command button spans the row under the input and file names start at the left. Long server and world names wrap in the web panel and shorten with the full name on hover in the desktop sidebar and world picker.",
+        "A full disk now shows a clear hint to free space and try again in file, upload, ZIP, install and backup errors, and a brief web panel network drop keeps the screen usable and shows one reconnect notice that clears by itself.",
     ],
 }];
 
@@ -77,6 +80,10 @@ mod tests {
             "first steps",
             "explains what a node is",
             "download is slow",
+            "Test join uses a detected",
+            "Send command button",
+            "full disk",
+            "reconnect notice",
         ] {
             assert!(all.contains(expected), "the notes must name {expected:?}");
         }

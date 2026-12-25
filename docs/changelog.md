@@ -33,6 +33,11 @@ This is a beta pre-release for testers. It is published as a GitHub pre-release 
 - The web panel create form now starts with safe recommended values: Paper, the latest stable Minecraft version, 4096 MB memory, port 25565, 20 players and Start the server after creation checked. If the version list cannot be loaded, it says to type a version such as 1.21.4. Both the Nodes area and the create form now explain that a node is the computer that runs the server and that the local node is this computer.
 - The web panel now shows a plain hint after nine seconds when a server creation or Java download is still running, so a slow connection does not look stuck. The desktop assistant says that the Java download is about 200 MB and can take a few minutes. A server that needs Java but has no runtime now says to open the Startup tab and click Install Java, or to set the Java path in the desktop app.
 - The desktop empty screen and the web panel empty lists now tell a new user what to do first: create a server, pick a version and folder, then click Start. The desktop steps also say that Crafthost downloads Java and the server jar.
+- Test join now uses an installed Minecraft client automatically when the server requires a Minecraft account (online mode) and Crafthost has detected one, so the test works without changing settings. A manual client choice is kept, and offline-mode servers still use Crafthost's own test client.
+- On phones, the web panel's Send command button now fills the row under the input, and file names start at the left with their label above. Long server titles and world names wrap instead of running off the screen.
+- Long server names in the desktop sidebar and world picker are shortened with an ellipsis, with the full name on hover, so they no longer push buttons or player counts off the row.
+- File saves, uploads, folder creation, ZIP extraction, plugin and mod installs, web panel file actions and web panel backups now explain a full disk and say to free some space and try again, instead of showing only the raw system error.
+- A brief network drop in the web panel now keeps the current screen and the console input usable, shows one reconnect notice that says servers keep running, and clears the notice automatically when the panel answers again.
 
 ## 0.4.8-beta.1
 
