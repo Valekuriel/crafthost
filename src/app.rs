@@ -13584,7 +13584,10 @@ impl App {
             return;
         };
         let channel_changed = config.update_channel != self.cfg.update_channel;
+        let theme_changed = config.color_scheme != self.cfg.color_scheme
+            || config.disabled_auto_themes != self.cfg.disabled_auto_themes;
         if !channel_changed
+            && !theme_changed
             && self.cfg.servers == config.servers
             && self.cfg.schedules == config.schedules
         {
@@ -13623,6 +13626,13 @@ impl App {
             .is_some_and(|id| self.cfg.find(id).is_none())
         {
             self.selected = self.cfg.servers.first().map(|server| server.id.clone());
+        }
+        if theme_changed {
+            // The web panel changed the appearance. Take the saved choice over;
+            // the frame loop paints the effective theme on the next frame.
+            self.cfg.color_scheme = config.color_scheme;
+            self.cfg.disabled_auto_themes = config.disabled_auto_themes.clone();
+            self.theme_applied = false;
         }
         if channel_changed {
             // Another window (the web panel) switched the update channel. Follow
