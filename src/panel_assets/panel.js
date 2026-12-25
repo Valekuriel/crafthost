@@ -1172,10 +1172,30 @@
     }
   });
 
+  function isNetworkFolderPath(value) {
+    const text = String(value || '').trim();
+    if (text.startsWith('\\')) return text.split('\').filter(Boolean).length >= 2;
+    if (text.startsWith('//')) return text.split('/').filter(Boolean).length >= 2;
+    return false;
+  }
+
+  function updateCreateNetworkHint() {
+    const hint = $('create-network-hint');
+    if (!hint) return;
+    const folder = $('create-folder').value.trim();
+    const network = isNetworkFolderPath(folder);
+    hint.hidden = !network;
+    hint.textContent = network
+      ? `${folder} is on a network drive. Minecraft servers on a network drive can be slower, file locks can fail and backups take longer. A local folder is more reliable.`
+      : '';
+  }
+
   $('create-node').addEventListener('change', () => {
     updateCreateNodeHint();
     scheduleCreatePreflight();
   });
+  $('create-folder').addEventListener('input', updateCreateNetworkHint);
+  $('create-folder').addEventListener('change', updateCreateNetworkHint);
   for (const id of [
     'create-name', 'create-software', 'create-version', 'create-port', 'create-memory',
     'create-players', 'create-motd', 'create-folder', 'create-eula', 'create-start',
@@ -1225,6 +1245,7 @@
       }
       $('create-name').value = '';
       $('create-folder').value = '';
+      updateCreateNetworkHint();
       $('create-motd').value = '';
       $('create-start').checked = false;
       await loadServers();

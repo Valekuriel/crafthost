@@ -6854,6 +6854,27 @@ fn static_bundle_shows_create_and_audit_errors_inside_their_views() {
 }
 
 #[test]
+fn static_bundle_explains_a_network_server_folder() {
+    for marker in [
+        "is on a network drive. Minecraft servers on a network drive can be slower, file locks can fail and backups take longer. A local folder is more reliable.",
+        "function isNetworkFolderPath(value)",
+        "function updateCreateNetworkHint()",
+        r"if (text.startsWith('\\')) return text.split('\').filter(Boolean).length >= 2;",
+        "if (text.startsWith('//')) return text.split('/').filter(Boolean).length >= 2;",
+        "$('create-folder').addEventListener('input', updateCreateNetworkHint);",
+        "$('create-folder').addEventListener('change', updateCreateNetworkHint);",
+        "updateCreateNetworkHint();\n      $('create-motd').value = '';",
+    ] {
+        assert!(PANEL_JS.contains(marker), "JS missing {marker}");
+    }
+    assert!(
+        INDEX_HTML
+            .contains("id=\"create-network-hint\" class=\"notice small\" role=\"status\" hidden"),
+        "the network folder hint must stay hidden until needed"
+    );
+}
+
+#[test]
 fn static_bundle_shows_modpack_install_progress() {
     for marker in [
         "const busyLabel = kind === 'modpacks' ? 'Installing server part…' : 'Installing…';",
