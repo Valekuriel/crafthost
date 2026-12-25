@@ -1548,8 +1548,14 @@ impl PanelService {
             current_version: crate::update::CURRENT_VERSION.to_string(),
             latest_version: check.manifest.version.clone(),
             newer: check.newer,
+            // The panel runs on this computer, so the link offers the package
+            // for this host (Windows, .deb, .rpm or AppImage). A feed without
+            // that package falls back to the Windows file it always shipped.
             download_url: if check.newer {
-                check.manifest.download_url
+                crate::update::current_kind()
+                    .and_then(|kind| check.manifest.asset_for(kind).ok())
+                    .map(|asset| asset.download_url)
+                    .unwrap_or_else(|| check.manifest.download_url.clone())
             } else {
                 String::new()
             },
