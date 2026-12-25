@@ -32,7 +32,12 @@ done
 rm -rf "$DIST" "$BUILD"
 mkdir -p "$DIST" "$BUILD"
 
-# Debian and Ubuntu.
+# Debian and Ubuntu. Debian reads a hyphen as the start of the package
+# revision, so 0.4.8-beta.1 would sort above the stable 0.4.8 package and a
+# stable release would look like a downgrade. A tilde (0.4.8~beta.1) sorts
+# below its stable release and still puts beta.2 above beta.1. The published
+# file name keeps the full version with the hyphen.
+DEB_VERSION="${VERSION/-beta./~beta.}"
 DEBROOT="$BUILD/deb"
 install -Dm755 "$BINARY" "$DEBROOT/usr/bin/crafthost"
 install -Dm644 "$DESKTOP" "$DEBROOT/usr/share/applications/crafthost.desktop"
@@ -43,7 +48,7 @@ done
 mkdir -p "$DEBROOT/DEBIAN"
 cat > "$DEBROOT/DEBIAN/control" <<EOF
 Package: crafthost
-Version: $VERSION
+Version: $DEB_VERSION
 Section: games
 Priority: optional
 Architecture: amd64

@@ -353,9 +353,14 @@ The check uses the Crafthost site's release manifest at
 16 KiB response cap. The Stable channel (default) reads that URL; the optional
 Beta channel appends `?channel=beta` and gets the newest GitHub pre-release,
 or the next stable release once it is newer than the running beta. The channel
-choice is stored in `update-state.json` on desktop and Android and in the panel
-data for the web panel. Old preferences without a channel use Stable. The
-stable feed never contains pre-releases. The live endpoint serves the published release, and the
+choice is stored in the shared Crafthost settings (`config.json`), so desktop,
+Android and the web panel use the same channel; a channel that 0.4.8-beta.1
+saved in `update-state.json` is taken over once on the first start. Old
+preferences without a channel use Stable. The stable feed never contains pre-releases. On Linux the .deb package writes the
+beta version as `0.4.8~beta.1` in its package metadata (the published file
+name keeps the hyphen), so the stable `0.4.8` package is always newer than its
+betas; the .rpm uses version `0.4.8` with release `0.beta.1.1` for the same
+order. The live endpoint serves the published release, and the
 checks below prove the client path against a loopback server. One check runs
 at startup and a background check repeats every six hours while the app stays
 open. A missing endpoint, offline network or malformed response only shows an
