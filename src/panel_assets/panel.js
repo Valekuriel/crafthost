@@ -3532,10 +3532,13 @@
     const kind = $('modrinth-kind').value;
     if (!kind) return;
     const button = $('modrinth-search');
+    const status = $('modrinth-status');
+    const slowSearchText = 'Still searching Modrinth. The connection to Modrinth can be slow; keep this page open.';
     button.disabled = true;
     setModrinthError('');
-    $('modrinth-status').hidden = false;
-    $('modrinth-status').textContent = 'Searching Modrinth…';
+    status.hidden = false;
+    status.textContent = 'Searching Modrinth…';
+    startSlowHint(status, slowSearchText);
     try {
       const params = new URLSearchParams({
         kind,
@@ -3548,9 +3551,14 @@
       state.modrinthOffset = data.offset || 0;
       renderModrinth(data);
     } catch (error) {
-      $('modrinth-status').hidden = true;
+      status.hidden = true;
       if (error.status !== 401) setModrinthError(error.message);
     } finally {
+      stopSlowHint(status);
+      if (status.textContent === slowSearchText) {
+        status.hidden = true;
+        status.textContent = '';
+      }
       const serverNow = currentServer();
       button.disabled = !(serverNow && serverNow.id === server.id && (state.mods?.content_kinds || []).length);
     }
@@ -3611,8 +3619,14 @@
   async function loadModrinthVersions(kind, hit, button) {
     const server = currentServer();
     if (!server) return;
+    const status = $('modrinth-status');
+    const busyText = `Loading versions of ${hit.title}…`;
+    const slowText = `Still loading ${hit.title} versions. The connection to Modrinth can be slow; keep this page open.`;
     button.disabled = true;
     setModrinthError('');
+    status.hidden = false;
+    status.textContent = busyText;
+    startSlowHint(status, slowText);
     try {
       const params = new URLSearchParams({ kind, slug: hit.slug });
       const data = await api(`/api/servers/${encodeURIComponent(server.id)}/modrinth/versions?${params.toString()}`);
@@ -3624,6 +3638,11 @@
     } catch (error) {
       if (error.status !== 401) setModrinthError(error.message);
     } finally {
+      stopSlowHint(status);
+      if (status.textContent === busyText || status.textContent === slowText) {
+        status.hidden = true;
+        status.textContent = '';
+      }
       button.disabled = false;
     }
   }

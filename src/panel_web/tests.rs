@@ -6886,6 +6886,13 @@ fn static_bundle_shows_modpack_install_progress() {
         "startSlowHint(status, slowText);",
         "clearBusy();\n      await loadMods(state.modsFolder);",
         "} finally {\n      clearBusy();\n    }",
+        "Still searching Modrinth. The connection to Modrinth can be slow; keep this page open.",
+        "startSlowHint(status, slowSearchText);",
+        "if (status.textContent === slowSearchText)",
+        "const busyText = `Loading versions of ${hit.title}…`;",
+        "Still loading ${hit.title} versions. The connection to Modrinth can be slow; keep this page open.",
+        "startSlowHint(status, slowText);",
+        "if (status.textContent === busyText || status.textContent === slowText)",
     ] {
         assert!(PANEL_JS.contains(marker), "JS missing {marker}");
     }
