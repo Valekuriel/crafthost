@@ -65,6 +65,7 @@
     switchPreview: null,
     switchPreviewSeq: 0,
     switchBusy: false,
+    connectionLost: false,
   };
 
   let createPreflight = null;
@@ -197,10 +198,12 @@
     try {
       response = await fetch(path, init);
     } catch (_) {
+      setConnectionNotice(true);
       const error = new Error('Cannot reach the Crafthost panel. Check that the panel is still running, then try again.');
       error.status = 0;
       throw error;
     }
+    setConnectionNotice(false);
     const text = await response.text();
     let data = null;
     if (text) {
@@ -239,15 +242,26 @@
     }
   }
 
+  // A short network drop must not look like a broken page. Keep the current
+  // screen usable, show one banner, and clear it on the next successful call.
+  function setConnectionNotice(lost) {
+    if (lost === state.connectionLost) return;
+    state.connectionLost = lost;
+    const box = $('connection-notice');
+    if (!box) return;
+    box.hidden = !lost;
+    if (!lost) showNotice('Connected to the Crafthost panel again.');
+  }
+
   function showNotice(message, isError = false) {
-    for (const notice of document.querySelectorAll('.notice:not(#node-token-box):not(.modrinth-notice):not(#members-invite-result):not(#invite-accept-success)')) {
+    for (const notice of document.querySelectorAll('.notice:not(#node-token-box):not(.modrinth-notice):not(#members-invite-result):not(#invite-accept-success):not(#connection-notice)')) {
       notice.textContent = message;
       notice.className = isError ? 'notice error' : 'notice';
       notice.hidden = false;
     }
     if (state.noticeTimer) clearTimeout(state.noticeTimer);
     state.noticeTimer = setTimeout(() => {
-      for (const notice of document.querySelectorAll('.notice:not(#node-token-box):not(.modrinth-notice):not(#members-invite-result):not(#invite-accept-success)')) notice.hidden = true;
+      for (const notice of document.querySelectorAll('.notice:not(#node-token-box):not(.modrinth-notice):not(#members-invite-result):not(#invite-accept-success):not(#connection-notice)')) notice.hidden = true;
     }, isError ? 7000 : 3500);
   }
 
@@ -1680,9 +1694,15 @@
       if (state.selectedId === id) renderConsoleControls();
     } catch (error) {
       if (error.status === 401) return;
-      state.consoleCanSend = false;
-      setConsoleError(error.message || 'The console could not be loaded.');
-      if (state.selectedId === id) renderConsoleControls();
+      if (error.status === 0) {
+        // Keep the input and last status during a short network drop. The next
+        // poll will reconnect and clear this line by itself.
+        setConsoleError('Connection interrupted. Trying to reconnect…');
+      } else {
+        state.consoleCanSend = false;
+        setConsoleError(error.message || 'The console could not be loaded.');
+        if (state.selectedId === id) renderConsoleControls();
+      }
     }
     if (token === state.consoleToken && state.selectedId === id && state.tab === 'console') {
       state.consoleTimer = setTimeout(() => pollConsole(token), 1500);

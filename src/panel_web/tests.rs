@@ -6858,12 +6858,27 @@ fn static_bundle_explains_a_lost_panel_connection() {
         "try {\n      response = await fetch(path, init);",
         "Cannot reach the Crafthost panel. Check that the panel is still running, then try again.",
         "error.status = 0;",
+        "id=\"connection-notice\"",
+        "function setConnectionNotice(lost)",
+        "Cannot reach the Crafthost panel right now. Trying again… Your servers keep running.",
+        "Connected to the Crafthost panel again.",
+        "Connection interrupted. Trying to reconnect…",
+        ":not(#connection-notice)",
+        ".connection-notice { margin: 8px 18px 0; overflow-wrap: anywhere; }",
+        ".connection-notice { margin: 8px 12px 0; }",
     ] {
-        assert!(PANEL_JS.contains(marker), "JS missing {marker}");
+        assert!(
+            PANEL_JS.contains(marker) || INDEX_HTML.contains(marker) || PANEL_CSS.contains(marker),
+            "panel bundle missing {marker}"
+        );
     }
     assert!(
         !PANEL_JS.contains("const response = await fetch(path, init);"),
         "a failed fetch must be turned into a clear panel connection message"
+    );
+    assert!(
+        PANEL_JS.contains("if (error.status === 0) {\n        // Keep the input and last status during a short network drop."),
+        "a short console network drop must keep the console usable"
     );
 }
 
