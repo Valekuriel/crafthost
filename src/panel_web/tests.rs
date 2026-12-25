@@ -6854,6 +6854,23 @@ fn static_bundle_shows_create_and_audit_errors_inside_their_views() {
 }
 
 #[test]
+fn static_bundle_shows_modpack_install_progress() {
+    for marker in [
+        "const busyLabel = kind === 'modpacks' ? 'Installing server part…' : 'Installing…';",
+        "Installing the server part of this modpack and checking every file hash. This can take a few minutes; keep this page open.",
+        "Still installing the modpack. Large packs download many files; keep this page open. A backup is written first when files already exist.",
+        "const clearBusy = () => {",
+        "stopSlowHint(status);",
+        "button.textContent = busyLabel;",
+        "startSlowHint(status, slowText);",
+        "clearBusy();\n      await loadMods(state.modsFolder);",
+        "} finally {\n      clearBusy();\n    }",
+    ] {
+        assert!(PANEL_JS.contains(marker), "JS missing {marker}");
+    }
+}
+
+#[test]
 fn static_bundle_shows_panel_version_and_update_status_in_the_topbar() {
     for marker in [
         "id=\"panel-version\"",

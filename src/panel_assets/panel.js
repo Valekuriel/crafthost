@@ -3697,7 +3697,29 @@
       ? `Install the server part of ${slug} ${choice.version_number} (Minecraft ${choice.game_version})? Client-only files are skipped. A backup is written first.`
       : `Install ${slug} ${choice.version_number} (Minecraft ${choice.game_version})${depText} into this server? A backup is written first.`;
     if (!window.confirm(question)) return;
+    const status = $('modrinth-status');
+    const label = button.textContent;
+    const busyLabel = kind === 'modpacks' ? 'Installing server part…' : 'Installing…';
+    const busyText = kind === 'modpacks'
+      ? 'Installing the server part of this modpack and checking every file hash. This can take a few minutes; keep this page open.'
+      : `Installing ${choice.filename} and checking its file hash…`;
+    const slowText = kind === 'modpacks'
+      ? 'Still installing the modpack. Large packs download many files; keep this page open. A backup is written first when files already exist.'
+      : 'Still installing. Large files can take a few minutes; keep this page open.';
+    const clearBusy = () => {
+      stopSlowHint(status);
+      button.disabled = false;
+      button.textContent = label;
+      if (status.textContent === busyText || status.textContent === slowText) {
+        status.hidden = true;
+        status.textContent = '';
+      }
+    };
     button.disabled = true;
+    button.textContent = busyLabel;
+    status.textContent = busyText;
+    status.hidden = false;
+    startSlowHint(status, slowText);
     setModrinthError('');
     const send = (overwrite) => api(`/api/servers/${encodeURIComponent(server.id)}/modrinth/install`, {
       method: 'POST',
@@ -3710,7 +3732,6 @@
       } catch (error) {
         if (error.status === 400 && /already exists/i.test(error.message)) {
           if (!window.confirm(`${choice.filename} already exists in the server folder. Replace it?`)) {
-            button.disabled = false;
             return;
           }
           data = await send(true);
@@ -3727,11 +3748,12 @@
       } else {
         showNotice(`Installed ${data.installed.installed} into ${data.installed.folder}/${data.installed.file_name}.${dependencyNote}${backupNote}`);
       }
-      button.disabled = false;
+      clearBusy();
       await loadMods(state.modsFolder);
     } catch (error) {
       if (error.status !== 401) setModrinthError(error.message);
-      button.disabled = false;
+    } finally {
+      clearBusy();
     }
   }
 
