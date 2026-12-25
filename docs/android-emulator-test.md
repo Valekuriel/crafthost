@@ -3,10 +3,13 @@
 The Android emulator test runs headless and proves two things on the AVD
 `Medium_Phone_API_37.0`:
 
-1. The in-app update installs Crafthost 0.4.7+2 over an installed 0.4.3 APK
-   (the old APK stays available at `dist\crafthost-0.4.3-android.apk`).
-2. Crafthost 0.4.7 creates a Paper server in the private app folder without a
-   `Read-only file system (os error 30)` error.
+1. The in-app update installs Crafthost 0.4.8-beta.2 (versionCode 400802) over
+   an installed 0.4.3 APK (the old APK stays available at
+   `dist\crafthost-0.4.3-android.apk`). Pass `-ExpectedVersion` and
+   `-ExpectedVersionCode` to test another published build, for example the
+   live stable feed build 0.4.7+2 before beta.2 is built.
+2. Crafthost 0.4.8-beta.2 creates a Paper server in the private app folder
+   without a `Read-only file system (os error 30)` error.
 
 The test starter is `scripts\android-emulator-test.ps1`. It starts the
 emulator with `-no-window`, a cold boot (`-no-snapshot`) and a hidden window.
@@ -50,8 +53,9 @@ same folder.
    opens Hub, Crafthost settings, Check for updates and Download update.
 5. Finishes the Android package installer dialogs (install unknown apps when
    needed, Update this app?, Google Play Protect "Install without scanning")
-   and checks `dumpsys package com.crafthost.android` for
-   `versionName=0.4.7` and `versionCode=408`.
+   and checks `dumpsys package com.crafthost.android` for the expected
+   version name and code (defaults: `versionName=0.4.8-beta.2` and
+   `versionCode=400802`).
 6. Starts the updated app, closes the What's new panel when it appears and
    checks that the main screen is visible.
 7. Taps Create a server, chooses Paper, unchecks Start the server automatically,
