@@ -803,9 +803,16 @@ mod tests {
 
     #[test]
     fn port_validation_names_the_other_server() {
-        assert!(port_problem(25565, Some("Friends SMP")).is_some());
-        assert!(port_problem(80, None).is_some());
-        assert_eq!(port_problem(25565, None), None);
+        assert_eq!(
+            port_problem_with(25565, Some("Friends SMP"), true).as_deref(),
+            Some("Port 25565 is already used by Friends SMP.")
+        );
+        assert!(port_problem_with(80, None, true).is_some());
+        assert_eq!(port_problem_with(25565, None, true), None);
+        assert_eq!(
+            port_problem_with(25565, None, false).as_deref(),
+            Some("Port 25565 is already in use on this computer.")
+        );
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -19,6 +19,10 @@ use serde::Deserialize;
 use crate::content_install::{self, MAX_INSTALL_BYTES};
 
 const INDEX_NAME: &str = "modrinth.index.json";
+
+/// Keeps two installs that start in the same clock tick apart on Windows,
+/// where the system clock updates in steps.
+static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const MAX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -224,12 +228,13 @@ pub fn install_mrpack(
     let plan = server_plan(&index)?;
 
     let staging = crate::platform::temp_dir().join(format!(
-        "crafthost-mrpack-{}-{}.tmp",
+        "crafthost-mrpack-{}-{}-{}.tmp",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
-            .as_nanos()
+            .as_nanos(),
+        STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
     fs::create_dir_all(staging.join("files"))
         .map_err(|error| format!("Could not prepare the modpack download: {error}"))?;
@@ -628,6 +633,45 @@ mod tests {
         assert!(!server.join("config/client-only.cfg").exists());
         assert_eq!(stages.last().unwrap().0, 1.0);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn installs_that_start_together_do_not_share_a_staging_folder() {
+        let fixtures: Vec<PathBuf> = (0..4)
+            .map(|index| scratch(&format!("parallel-{index}")))
+            .collect();
+        let handles: Vec<_> = fixtures
+            .into_iter()
+            .map(|root| {
+                std::thread::spawn(move || {
+                    let server = root.join("server");
+                    fs::create_dir_all(&server).unwrap();
+                    let mut download = fixture_downloads();
+                    let cancel = AtomicBool::new(false);
+                    let result = install_mrpack(
+                        &fixture(),
+                        &server,
+                        false,
+                        &cancel,
+                        &mut |_, _| {},
+                        &mut download,
+                    );
+                    assert_eq!(
+                        fs::read(server.join("config/common.cfg")).unwrap(),
+                        b"common = true\n"
+                    );
+                    let _ = fs::remove_dir_all(root);
+                    result.map(|result| result.installed_files)
+                })
+            })
+            .collect();
+        for handle in handles {
+            let installed = handle
+                .join()
+                .unwrap()
+                .unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(installed, 3);
+        }
     }
 
     #[test]

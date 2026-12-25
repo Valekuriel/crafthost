@@ -779,10 +779,20 @@ fn windows_process_name(pid: u32) -> Option<String> {
 /// a machine with an unusual port policy reports a clear error instead of
 /// hanging the dialog.
 pub fn choose_free_port(preferred: u16, excluded: &[u16]) -> Option<u16> {
+    choose_free_port_with(preferred, excluded, port_is_available)
+}
+
+/// The selection rule of [`choose_free_port`] with the port check supplied by
+/// the caller, for tests and other pure callers.
+pub fn choose_free_port_with(
+    preferred: u16,
+    excluded: &[u16],
+    is_free: impl Fn(u16) -> bool,
+) -> Option<u16> {
     let start = preferred.max(1024);
     (start..=u16::MAX)
         .take(1000)
-        .find(|port| !excluded.contains(port) && port_is_available(*port))
+        .find(|port| !excluded.contains(port) && is_free(*port))
 }
 
 /// Best-effort owner lookup for a busy port. On Windows the listener table
@@ -2606,12 +2616,18 @@ mod network_tests {
         let loopback = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let loopback_port = loopback.local_addr().unwrap().port();
         assert!(!port_is_available(loopback_port));
+        // Under a parallel test run another test can take a free port between
+        // the probe and the next check, so only the skipping rules are stable.
         let picked = choose_free_port(busy, &[]).expect("a free port after a busy one");
         assert_ne!(picked, busy);
-        assert!(port_is_available(picked));
+        assert_ne!(picked, loopback_port);
         let excluded = [picked];
         let next = choose_free_port(picked, &excluded).expect("excluded port skipped");
         assert_ne!(next, picked);
+        assert_eq!(
+            choose_free_port_with(25565, &[25565], |port| port != 25566),
+            Some(25567)
+        );
         // The owner lookup is Windows-only, but when it has a result it must at
         // least name this port's process rather than another port's.
         if let Some(owner) = port_owner(busy) {
