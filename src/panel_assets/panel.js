@@ -4863,6 +4863,8 @@
         link.target = '_blank';
         link.rel = 'noopener noreferrer';
         result.append(link);
+      } else if (data.is_beta && data.channel !== 'beta') {
+        result.append(el('span', '', `You are on the beta build Crafthost ${data.current_version}. No newer stable release is out yet.`));
       } else {
         result.append(el('span', '', `Crafthost ${data.current_version} is up to date${channelLabel}.`));
       }

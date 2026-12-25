@@ -1495,8 +1495,15 @@ impl App {
                     );
                 }
             } else if self.update.checked {
+                let up_to_date = if crate::version::is_prerelease()
+                    && current_channel == crate::update::Channel::Stable
+                {
+                    "You are on a beta build. No newer stable release is out yet; the next stable release replaces this beta automatically."
+                } else {
+                    "You're up to date."
+                };
                 ui.label(
-                    RichText::new("You're up to date.")
+                    RichText::new(up_to_date)
                         .size(11.5)
                         .color(theme::muted()),
                 );

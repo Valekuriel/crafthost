@@ -5055,7 +5055,17 @@ impl App {
                             self.update.ready = None;
                             self.update.ready_manifest = None;
                             if manual {
-                                self.toast("Crafthost is up to date.", false);
+                                // A beta build is newer than the stable release
+                                // it came from. The next stable still replaces it
+                                // through the normal update flow.
+                                let message = if crate::version::is_prerelease()
+                                    && self.update.channel == update::Channel::Stable
+                                {
+                                    "You are on a beta build. No newer stable release is out yet."
+                                } else {
+                                    "Crafthost is up to date."
+                                };
+                                self.toast(message, false);
                             }
                         }
                     }
