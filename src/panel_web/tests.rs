@@ -6859,7 +6859,7 @@ fn static_bundle_explains_a_network_server_folder() {
         "is on a network drive. Minecraft servers on a network drive can be slower, file locks can fail and backups take longer. A local folder is more reliable.",
         "function isNetworkFolderPath(value)",
         "function updateCreateNetworkHint()",
-        r"if (text.startsWith('\\')) return text.split('\').filter(Boolean).length >= 2;",
+        r"if (text.startsWith('\\')) return text.split('\\').filter(Boolean).length >= 2;",
         "if (text.startsWith('//')) return text.split('/').filter(Boolean).length >= 2;",
         "$('create-folder').addEventListener('input', updateCreateNetworkHint);",
         "$('create-folder').addEventListener('change', updateCreateNetworkHint);",

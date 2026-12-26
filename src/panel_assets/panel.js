@@ -1174,7 +1174,7 @@
 
   function isNetworkFolderPath(value) {
     const text = String(value || '').trim();
-    if (text.startsWith('\\')) return text.split('\').filter(Boolean).length >= 2;
+    if (text.startsWith('\\')) return text.split('\\').filter(Boolean).length >= 2;
     if (text.startsWith('//')) return text.split('/').filter(Boolean).length >= 2;
     return false;
   }
