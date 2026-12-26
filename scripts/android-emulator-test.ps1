@@ -627,16 +627,18 @@ function Find-AmberButton([int]$x0 = 40, [int]$y0 = 800, [int]$x1 = 500, [int]$y
                         if ($runStart -lt 0) {
                             $runStart = $x
                         } elseif (($x - $runLast) -gt 9) {
-                            if (($runLast - $runStart) -ge 96) {
-                                return @([int](($runStart + $runLast) / 2), [int]$y)
+                            if (($runLast - $runStart) -ge 110) {
+                                # Tap below the top edge: the first wide row is the
+                                # rounded top border, which can miss the button.
+                                return @([int](($runStart + $runLast) / 2), [int]($y + 10))
                             }
                             $runStart = $x
                         }
                         $runLast = $x
                     }
                 }
-                if ($runStart -ge 0 -and (($runLast - $runStart) -ge 96)) {
-                    return @([int](($runStart + $runLast) / 2), [int]$y)
+                if ($runStart -ge 0 -and (($runLast - $runStart) -ge 110)) {
+                    return @([int](($runStart + $runLast) / 2), [int]($y + 10))
                 }
             }
             return $null
