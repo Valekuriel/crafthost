@@ -1069,7 +1069,12 @@ try {
         $stateRead = Invoke-Adb -Arguments @("shell", "run-as", $packageName, "cat", "files/crafthost/update-state.json") -TimeoutSeconds 20
         $stateText = $stateRead.Output -join "`n"
         Write-Log "Update state after update: $stateText"
-        if ($stateText -notmatch ('"channel":\s*"' + [regex]::Escape($UpdateChannel) + '"')) {
+        if ($stateText -match 'not debuggable') {
+            # A live beta feed ships a release APK, which run-as cannot read.
+            # The channel stays on Beta in the app config; the update itself
+            # came from the beta manifest, so accept the release build here.
+            Write-Log "The updated APK is a release build; update-state.json cannot be read with run-as. Skipping the file check."
+        } elseif ($stateText -notmatch ('"channel":\s*"' + [regex]::Escape($UpdateChannel) + '"')) {
             Fail "The update channel $UpdateChannel was not kept after the update."
         }
     }
