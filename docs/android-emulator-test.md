@@ -232,8 +232,9 @@ test taps fixed coordinates for this screen size.
   server then fails with `CANNOT LINK EXECUTABLE ".../java": library
   "libc++_shared.so" not found: needed by main executable`. The APK now ships
   the NDK's `libc++_shared.so` for `x86_64` and `arm64-v8a` (Gradle task
-  `prepareBundledCxx`), and the Android launch path adds the app native
-  library folder after the runtime `lib` folder in `LD_LIBRARY_PATH`.
+  `prepareBundledCxx`). At server start the app extracts the library for its
+  ABI from the APK into `files/crafthost/native-libs` and adds that folder to
+  `LD_LIBRARY_PATH` after the runtime `lib` folder.
   Reproduced on the emulator: with the full JRE 25 archive and only its own
   `lib` folder the linker reports the same error; adding the bundled
   `libc++_shared.so` makes `java` start.

@@ -85,28 +85,6 @@ pub fn data_dir() -> Result<String, String> {
     })
 }
 
-/// Folder where Android installed the APK native libraries. It carries
-/// `libc++_shared.so`, which the managed Android Java runtime needs.
-pub fn native_library_dir() -> Result<String, String> {
-    with_context(|env, context| {
-        let result = env
-            .call_static_method(
-                jni_str!("com/crafthost/android/MainActivity"),
-                jni_str!("nativeLibDir"),
-                jni_sig!("(Landroid/content/Context;)Ljava/lang/String;"),
-                &[JValue::Object(context)],
-            )
-            .map_err(|error| format!("Android native library folder failed: {error}"))?;
-        let object = result
-            .l()
-            .map_err(|error| format!("Android native library folder failed: {error}"))?;
-        let text = env
-            .cast_local::<JString>(object)
-            .map_err(|error| format!("Android native library folder failed: {error}"))?;
-        Ok(text.to_string())
-    })
-}
-
 /// Hand a verified APK to the Android package installer.
 pub fn install_apk(path: &Path) -> Result<(), String> {
     with_context(|env, context| {

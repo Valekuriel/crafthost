@@ -78,11 +78,6 @@ public class MainActivity extends NativeActivity {
         }
     }
 
-    /** Folder with the native libraries that Android installed from the APK. */
-    public static String nativeLibDir(Context context) {
-        return context.getApplicationInfo().nativeLibraryDir;
-    }
-
     public static String dataDir(Context context) {
         File dir = new File(context.getFilesDir(), "crafthost");
         if (!dir.exists()) {
