@@ -246,6 +246,26 @@ test taps fixed coordinates for this screen size.
 
 ## Last verified runs
 
+On 26 December 2026 the Android side was checked again on the headless
+emulator `Medium_Phone_API_37.0` (x86_64, API 37, Java 25):
+
+- The `CANNOT LINK EXECUTABLE` start error was reproduced: the Android OpenJDK
+  JRE archive for Java 25 links `java` against `libc++_shared.so`, which the
+  archive does not contain and Android only provides as `/system/lib64/libc++.so`.
+  Copying the NDK `libc++_shared.so` next to the runtime made `java` start.
+- The fixed debug APK (Rust extracts `libc++_shared.so` from the APK into
+  `files/crafthost/native-libs` and adds it to `LD_LIBRARY_PATH`) created a
+  Vanilla 26.4.1 server, downloaded Java 25 and started it to
+  `Done (29.127s)! For help, type "help"` in the server log. Console command
+  `say emulator-console-ok` appeared in the log, the Files tab opened
+  `server.properties`, and Backups -> Create backup wrote a 296 KB
+  `backup-20261226-232737.zip` with world data. The known harmless OSHI/FFM
+  `Symbol not found: setutxent` warnings in the server log stay open.
+- The emulator test script now starts on the Beta channel by default and seeds
+  `update-state.json` via `run-as`; with an old debuggable 0.4.8-beta.1 debug APK
+  the live beta feed updated it to 0.4.8-beta.2. Button probes now tap blank
+  button pixels and below the top border so install and create-server taps land.
+
 On 25 December 2026 the Android beta update was checked again on the headless
 emulator during the 0.4.8-beta.2 work:
 
