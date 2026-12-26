@@ -119,7 +119,7 @@ if ([string]::IsNullOrWhiteSpace($LatestApkPath)) {
 # Physical pixel coordinates for the test AVD (1080x2400, density 420).
 $screenWidth = 1080
 $screenHeight = 2400
-$tapTermsAccept = @(79, 1466)
+$tapTermsAccept = @(80, 1476)
 $tapHub = @(322, 68)
 # Center of the Settings tile in the Hub modal (the box spans y=1258..1296).
 # y=1256 was 2 px above that box and missed whenever the modal opened a
@@ -554,7 +554,7 @@ function Test-AmberPixel([string]$pngPath, [int]$x, [int]$y) {
         try {
             $pixel = $bmp.GetPixel($x, $y)
             $amber = ($pixel.R -gt 165 -and $pixel.G -gt 115 -and $pixel.B -lt 130 -and (($pixel.R - $pixel.B) -gt 55))
-            $frost = ($pixel.R -gt 120 -and $pixel.R -lt 200 -and $pixel.G -gt 160 -and $pixel.G -lt 230 -and $pixel.B -gt 195 -and (($pixel.B - $pixel.R) -gt 35))
+            $frost = ($pixel.R -gt 120 -and $pixel.R -lt 215 -and $pixel.G -gt 170 -and $pixel.B -gt 195 -and (($pixel.B - $pixel.R) -gt 30))
             return ($amber -or $frost)
         } finally {
             $bmp.Dispose()
@@ -620,7 +620,7 @@ function Find-AmberButton([int]$x0 = 40, [int]$y0 = 800, [int]$x1 = 500, [int]$y
                 for ($x = $x0; $x -le $x1; $x += 3) {
                     $p = $bmp.GetPixel($x, $y)
                     $amber = ($p.R -gt 165 -and $p.G -gt 115 -and $p.B -lt 130 -and (($p.R - $p.B) -gt 55))
-                    $frost = ($p.R -gt 120 -and $p.R -lt 200 -and $p.G -gt 160 -and $p.G -lt 230 -and $p.B -gt 195 -and (($p.B - $p.R) -gt 35))
+                    $frost = ($p.R -gt 120 -and $p.R -lt 215 -and $p.G -gt 170 -and $p.B -gt 195 -and (($p.B - $p.R) -gt 30))
                     if ($amber -or $frost) {
                         if ($runStart -lt 0) {
                             $runStart = $x
@@ -821,7 +821,7 @@ try {
     # Step 1: fresh install of 0.4.3.
     Write-Log "Step 1: install old APK $OldApkPath"
     Uninstall-App
-    Install-Apk $OldApkPath "old 0.4.3 APK"
+    Install-Apk $OldApkPath "old APK"
     $oldVersion = Get-PackageVersion
     if (-not $oldVersion) {
         Fail "The old APK was installed but dumpsys package shows no version for $packageName."
