@@ -617,6 +617,10 @@ body.modal-open { overflow: hidden; }
 .about-appearance-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
 .theme-choices { display: flex; flex-wrap: wrap; gap: 6px; }
 .theme-choices .btn[disabled] { opacity: 0.55; cursor: not-allowed; }
+.theme-auto-toggle { display: inline-flex; align-items: center; gap: 6px; color: var(--label); cursor: pointer; }
+.theme-option { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border: 1px solid var(--line); color: var(--text); cursor: pointer; }
+.theme-option:has(input:disabled) { opacity: 0.55; cursor: not-allowed; }
+.theme-option input, .theme-auto-toggle input { accent-color: var(--accent); }
 .about-update-result { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; color: var(--muted); font-size: 12.5px; }
 .about-update-result.is-error { color: var(--red); }
 .about-downloads { display: flex; flex-direction: column; gap: 8px; width: 100%; }

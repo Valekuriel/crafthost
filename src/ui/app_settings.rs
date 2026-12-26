@@ -487,10 +487,18 @@ impl App {
     /// sizes; only the palette table changes, for the desktop and terminal UI.
     fn appearance_card(&mut self, ui: &mut egui::Ui) {
         let today = theme::today();
-        let state = theme::resolve_theme(self.cfg.color_scheme, &self.cfg.disabled_auto_themes);
+        let automatic = self.cfg.auto_themes.0;
+        let state = theme::resolve_theme(
+            self.cfg.color_scheme,
+            automatic,
+            &self.cfg.disabled_auto_themes,
+        );
         let forced = state.active.filter(|active| active.forced);
         let mut picked: Option<theme::ColorScheme> = None;
         let mut enable_automatic = false;
+        let mut auto_switch = automatic;
+        let mut auto_switch_changed = false;
+        let mut theme_toggle: Option<(theme::ColorScheme, bool)> = None;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             card_header(
@@ -527,7 +535,9 @@ impl App {
                         .size(11.5)
                         .color(theme::text_strong()),
                 );
-                if theme::ghost_button(ui, &format!("Use {}", disabled.label())).clicked() {
+                if automatic
+                    && theme::ghost_button(ui, &format!("Use {}", disabled.label())).clicked()
+                {
                     enable_automatic = true;
                 }
             } else {
@@ -547,6 +557,30 @@ impl App {
                     };
                     if response.clicked() {
                         picked = Some(scheme);
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            auto_switch_changed = ui
+                .checkbox(&mut auto_switch, "Automatic themes")
+                .on_hover_text(
+                    "On: seasonal themes switch on by date. Off: only your saved colour scheme shows; winter from 24 December to 5 January stays fixed.",
+                )
+                .changed();
+            if !auto_switch {
+                help_text(
+                    ui,
+                    "Automatic themes are off. Only your saved colour scheme shows. Winter from 24 December to 5 January still applies and cannot be turned off.",
+                );
+            }
+            ui.add_enabled_ui(auto_switch, |ui| {
+                for spec in theme::optional_themes() {
+                    let mut enabled = !self.cfg.disabled_auto_themes.contains(&spec.scheme);
+                    let response = ui
+                        .checkbox(&mut enabled, spec.label())
+                        .on_hover_text(spec.period.schedule_text());
+                    if response.changed() {
+                        theme_toggle = Some((spec.scheme, enabled));
                     }
                 }
             });
@@ -576,10 +610,25 @@ impl App {
             }
             changed = true;
         }
+        if auto_switch_changed {
+            self.cfg.auto_themes = crate::model::AutoThemes(auto_switch);
+            changed = true;
+        }
+        if let Some((scheme, enabled)) = theme_toggle {
+            if enabled {
+                self.cfg.disabled_auto_themes.retain(|item| *item != scheme);
+            } else if !self.cfg.disabled_auto_themes.contains(&scheme) {
+                self.cfg.disabled_auto_themes.push(scheme);
+            }
+            changed = true;
+        }
         if changed {
             self.cfg.save();
-            let effective =
-                theme::effective_theme(self.cfg.color_scheme, &self.cfg.disabled_auto_themes);
+            let effective = theme::effective_theme(
+                self.cfg.color_scheme,
+                self.cfg.auto_themes.0,
+                &self.cfg.disabled_auto_themes,
+            );
             theme::set_scheme(effective);
             theme::install(ui.ctx());
             ui.ctx().request_repaint();

@@ -1474,29 +1474,41 @@ impl PanelService {
         Ok(appearance_view(&data))
     }
 
-    /// Saves a normal theme choice or turns an active optional automatic theme
-    /// back on. A forced theme cannot be changed during its period.
+    /// Saves one appearance change: a normal theme choice, turning an active
+    /// optional automatic theme back on, the master switch for automatic
+    /// themes, or switching one automatic theme on or off. A forced theme
+    /// cannot be changed during its period.
     pub fn set_appearance(
         &self,
         user_id: &str,
-        scheme: Option<crate::theme::ColorScheme>,
-        automatic: bool,
+        change: AppearanceChange,
     ) -> Result<AppearanceView, PanelError> {
-        if scheme.is_some() && automatic {
+        let actions = usize::from(change.scheme.is_some())
+            + usize::from(change.automatic)
+            + usize::from(change.auto_themes.is_some())
+            + usize::from(change.theme_toggle.is_some());
+        if actions != 1 {
             return Err(PanelError::BadRequest(
                 "Choose one appearance change at a time.".to_string(),
             ));
         }
-        if scheme.is_none() && !automatic {
-            return Err(PanelError::BadRequest("Choose a theme.".to_string()));
-        }
-        if let Some(scheme) = scheme {
+        if let Some(scheme) = change.scheme {
             if !matches!(
                 scheme,
                 crate::theme::ColorScheme::Amber | crate::theme::ColorScheme::Classic
             ) {
                 return Err(PanelError::BadRequest(
                     "Choose Amber or Classic as your own theme.".to_string(),
+                ));
+            }
+        }
+        if let Some((scheme, _)) = change.theme_toggle {
+            if !crate::theme::optional_themes()
+                .iter()
+                .any(|spec| spec.scheme == scheme)
+            {
+                return Err(PanelError::BadRequest(
+                    "Choose an automatic theme.".to_string(),
                 ));
             }
         }
@@ -1514,18 +1526,28 @@ impl PanelService {
                 return Err("theme is fixed".to_string());
             }
             let active = crate::theme::active_optional_themes(today);
-            if automatic {
+            if change.automatic {
                 for theme in &active {
                     data.config
                         .disabled_auto_themes
                         .retain(|scheme| *scheme != theme.scheme);
                 }
-            } else if let Some(scheme) = scheme {
+            } else if let Some(scheme) = change.scheme {
                 data.config.color_scheme = scheme;
                 for theme in &active {
                     if !data.config.disabled_auto_themes.contains(&theme.scheme) {
                         data.config.disabled_auto_themes.push(theme.scheme);
                     }
+                }
+            } else if let Some(enabled) = change.auto_themes {
+                data.config.auto_themes = crate::model::AutoThemes(enabled);
+            } else if let Some((scheme, enabled)) = change.theme_toggle {
+                if enabled {
+                    data.config
+                        .disabled_auto_themes
+                        .retain(|item| *item != scheme);
+                } else if !data.config.disabled_auto_themes.contains(&scheme) {
+                    data.config.disabled_auto_themes.push(scheme);
                 }
             }
             Ok(())
@@ -1542,6 +1564,7 @@ impl PanelService {
             Ok(data) => {
                 crate::theme::resolve_theme(
                     data.config.color_scheme,
+                    data.config.auto_themes.0,
                     &data.config.disabled_auto_themes,
                 )
                 .effective
@@ -6910,15 +6933,40 @@ pub struct AppearanceSchemeView {
     pub label: String,
 }
 
+/// One change the user can request for the appearance settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AppearanceChange {
+    /// New saved base theme (Amber or Classic).
+    pub scheme: Option<crate::theme::ColorScheme>,
+    /// Turn the currently active optional automatic theme back on.
+    pub automatic: bool,
+    /// New position of the master switch for optional automatic themes.
+    pub auto_themes: Option<bool>,
+    /// Switch one optional automatic theme on or off.
+    pub theme_toggle: Option<(crate::theme::ColorScheme, bool)>,
+}
+
+/// One optional automatic theme in the panel's appearance picker.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct AppearanceThemeOptionView {
+    pub id: String,
+    pub label: String,
+    pub period: String,
+    pub enabled: bool,
+    pub active: bool,
+}
+
 /// Theme state for the panel's appearance picker.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct AppearanceView {
     pub configured: crate::theme::ColorScheme,
     pub effective: crate::theme::ColorScheme,
     pub forced: bool,
+    pub auto_themes: bool,
     pub active: Option<AppearanceThemeView>,
     pub disabled: Option<AppearanceThemeView>,
     pub schemes: Vec<AppearanceSchemeView>,
+    pub themes: Vec<AppearanceThemeOptionView>,
     pub schedule: String,
 }
 
@@ -6932,12 +6980,27 @@ fn appearance_theme_view(theme: crate::theme::ThemeMatch) -> AppearanceThemeView
 }
 
 fn appearance_view(data: &PanelData) -> AppearanceView {
-    let resolved =
-        crate::theme::resolve_theme(data.config.color_scheme, &data.config.disabled_auto_themes);
+    let resolved = crate::theme::resolve_theme(
+        data.config.color_scheme,
+        data.config.auto_themes.0,
+        &data.config.disabled_auto_themes,
+    );
+    let today = crate::theme::today();
+    let themes = crate::theme::optional_themes()
+        .into_iter()
+        .map(|spec| AppearanceThemeOptionView {
+            id: spec.scheme.as_str().to_string(),
+            label: spec.label().to_string(),
+            period: spec.period.phrase(),
+            enabled: !data.config.disabled_auto_themes.contains(&spec.scheme),
+            active: spec.period.contains(today),
+        })
+        .collect();
     AppearanceView {
         configured: resolved.configured,
         effective: resolved.effective,
         forced: resolved.active.is_some_and(|theme| theme.forced),
+        auto_themes: data.config.auto_themes.0,
         active: resolved.active.map(appearance_theme_view),
         disabled: resolved.disabled.map(appearance_theme_view),
         schemes: crate::theme::ColorScheme::ALL
@@ -6947,6 +7010,7 @@ fn appearance_view(data: &PanelData) -> AppearanceView {
                 label: scheme.label().to_string(),
             })
             .collect(),
+        themes,
         schedule: crate::theme::automatic_schedule_text(),
     }
 }

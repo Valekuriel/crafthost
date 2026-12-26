@@ -2139,6 +2139,7 @@ impl App {
     ) -> Self {
         theme::set_scheme(theme::effective_theme(
             cfg.color_scheme,
+            cfg.auto_themes.0,
             &cfg.disabled_auto_themes,
         ));
         theme::install(ctx);
@@ -13660,7 +13661,8 @@ impl App {
         };
         let channel_changed = config.update_channel != self.cfg.update_channel;
         let theme_changed = config.color_scheme != self.cfg.color_scheme
-            || config.disabled_auto_themes != self.cfg.disabled_auto_themes;
+            || config.disabled_auto_themes != self.cfg.disabled_auto_themes
+            || config.auto_themes != self.cfg.auto_themes;
         if !channel_changed
             && !theme_changed
             && self.cfg.servers == config.servers
@@ -13707,6 +13709,7 @@ impl App {
             // the frame loop paints the effective theme on the next frame.
             self.cfg.color_scheme = config.color_scheme;
             self.cfg.disabled_auto_themes = config.disabled_auto_themes.clone();
+            self.cfg.auto_themes = config.auto_themes;
             self.theme_applied = false;
         }
         if channel_changed {
@@ -15496,7 +15499,11 @@ impl App {
     /// Keeps automatic themes in sync while the app stays open past midnight,
     /// and restores the saved normal scheme when a period ends.
     fn sync_seasonal_theme(&mut self, ctx: &egui::Context) {
-        let desired = theme::effective_theme(self.cfg.color_scheme, &self.cfg.disabled_auto_themes);
+        let desired = theme::effective_theme(
+            self.cfg.color_scheme,
+            self.cfg.auto_themes.0,
+            &self.cfg.disabled_auto_themes,
+        );
         if theme::scheme() != desired {
             theme::set_scheme(desired);
             theme::install(ctx);
