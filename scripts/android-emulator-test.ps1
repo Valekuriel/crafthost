@@ -142,6 +142,8 @@ $tapPlayProtectMore = @(540, 1296)
 $tapPlayProtectInstallAnyway = @(540, 1339)
 $tapWhatsNewClose = @(144, 1526)
 $tapCreateServer = @(149, 440)
+# Probe a blank part of the frost-blue button; its centre holds the label text.
+$probeCreateServer = @(80, 440)
 $tapSoftwareDropdown = @(170, 1031)
 $tapPaperOption = @(89, 1152)
 $tapStartAutomatically = @(44, 1633)
@@ -1047,7 +1049,7 @@ try {
                 continue
             }
         }
-        if (Get-AmberAt $tapCreateServer[0] $tapCreateServer[1]) {
+        if (Get-AmberAt $probeCreateServer[0] $probeCreateServer[1]) {
             $uiReady = $true
             break
         }
