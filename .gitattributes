@@ -1,3 +1,9 @@
 * text=auto
 *.sh text eol=lf
 *.png binary
+# Web panel assets are embedded at compile time and checked against LF markers in tests.
+src/panel_assets/*.html text eol=lf
+src/panel_assets/*.css text eol=lf
+src/panel_assets/*.js text eol=lf
+tests/ui_snapshots/*.txt text eol=lf
+packaging/linux/crafthost.desktop text eol=lf
