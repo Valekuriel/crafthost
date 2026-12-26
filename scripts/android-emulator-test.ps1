@@ -34,7 +34,17 @@ AVD name. Defaults to Medium_Phone_API_37.0.
 Android SDK folder.
 
 .PARAMETER OldApkPath
-Old APK installed first. Defaults to dist\crafthost-0.4.3-android.apk.
+Old APK installed first. Defaults to the local debug beta APK
+(android\app\build\outputs\apk\debug\app-debug.apk) when it exists and the
+update channel is beta, because seeding the beta start value needs a
+debuggable app. Otherwise it defaults to dist\crafthost-0.4.3-android.apk,
+which only works with -UpdateChannel stable.
+
+.PARAMETER UpdateChannel
+Update channel seeded into the old app before the update check. Defaults to
+beta. A fresh app starts on stable, so without this the old app installs the
+stable release instead of the expected beta build. Use stable for the release
+0.4.3 APK.
 
 .PARAMETER LatestApkPath
 Convenience copy at dist\crafthost-latest-android.apk. The script points it
@@ -65,7 +75,7 @@ param(
     [string]$ExpectedVersion = "0.4.8-beta.2",
     [int]$ExpectedVersionCode = 400802,
     [string]$UpdateManifestUrl = "",
-    [string]$UpdateChannel = "",
+    [string]$UpdateChannel = "beta",
     [int]$BootTimeoutSeconds = 360,
     [int]$AdbTimeoutSeconds = 20,
     [int]$InstallTimeoutSeconds = 240,
@@ -83,8 +93,24 @@ $ErrorActionPreference = "Stop"
 $packageName = "com.crafthost.android"
 $activityName = "$packageName/.MainActivity"
 $repoRoot = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($UpdateChannel)) {
+    $UpdateChannel = "beta"
+}
+if ($UpdateChannel -notin @("stable", "beta")) {
+    throw "UpdateChannel must be 'stable' or 'beta', got '$UpdateChannel'."
+}
 if ([string]::IsNullOrWhiteSpace($OldApkPath)) {
-    $OldApkPath = Join-Path $repoRoot "dist\crafthost-0.4.3-android.apk"
+    # The beta channel is seeded into the old app before the update check, and
+    # a fresh stable 0.4.3 goes to the stable feed. Seeding needs a debuggable
+    # APK, so prefer the local debug beta build when it exists. The release
+    # 0.4.3 APK only works with -UpdateChannel stable (or with explicit adb
+    # access to its private data, which a release build does not allow).
+    $debugOldApk = Join-Path $repoRoot "android\app\build\outputs\apk\debug\app-debug.apk"
+    if ($UpdateChannel -eq "beta" -and (Test-Path -LiteralPath $debugOldApk)) {
+        $OldApkPath = $debugOldApk
+    } else {
+        $OldApkPath = Join-Path $repoRoot "dist\crafthost-0.4.3-android.apk"
+    }
 }
 if ([string]::IsNullOrWhiteSpace($LatestApkPath)) {
     $LatestApkPath = Join-Path $repoRoot "dist\crafthost-latest-android.apk"
@@ -691,6 +717,7 @@ try {
     Write-Log "Crafthost Android emulator test"
     Write-Log "AVD: $Avd (headless, cold boot: -no-window -no-snapshot)"
     Write-Log "Old APK: $OldApkPath"
+    Write-Log "Update channel: $UpdateChannel"
     Write-Log "Expected update: $ExpectedVersion (versionCode $ExpectedVersionCode)"
     Write-Log "Log: $logFile"
 
@@ -812,14 +839,25 @@ try {
         $url64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($UpdateManifestUrl))
         $seam = Invoke-Adb -Arguments @("shell", "run-as $packageName sh -c 'mkdir -p files/crafthost; echo $url64 | base64 -d > files/crafthost/update-manifest-url.txt'") -TimeoutSeconds 20
         Write-Log "Seeded debug update manifest URL (exit=$($seam.ExitCode))."
-        if (-not [string]::IsNullOrWhiteSpace($UpdateChannel)) {
-            $state = '{"channel":"' + $UpdateChannel + '"}'
-            $state64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($state))
-            $seed = Invoke-Adb -Arguments @("shell", "run-as $packageName sh -c 'echo $state64 | base64 -d > files/crafthost/update-state.json'") -TimeoutSeconds 20
-            Write-Log "Seeded update channel $UpdateChannel (exit=$($seed.ExitCode))."
+        if ($seam.ExitCode -ne 0) {
+            Fail "Could not seed the debug update manifest URL into $packageName. The old APK must be debuggable for that."
         }
         $seamCheck = Invoke-Adb -Arguments @("shell", "run-as", $packageName, "cat", "files/crafthost/update-manifest-url.txt") -TimeoutSeconds 20
         Write-Log "Seeded manifest URL reads back: $($seamCheck.Output -join ' ')"
+    }
+    # Seed the update channel as the starting value. A fresh install defaults
+    # to Stable, so without this the old app checks the stable feed and installs
+    # the stable release instead of the expected beta build.
+    if ($UpdateChannel -eq "beta") {
+        $seedDir = Invoke-Adb -Arguments @("shell", "run-as $packageName mkdir -p files/crafthost") -TimeoutSeconds 20
+        $state = '{"channel":"' + $UpdateChannel + '"}'
+        $state64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($state))
+        $seed = Invoke-Adb -Arguments @("shell", "run-as $packageName sh -c 'echo $state64 | base64 -d > files/crafthost/update-state.json'") -TimeoutSeconds 20
+        if ($seedDir.ExitCode -ne 0 -or $seed.ExitCode -ne 0) {
+            Fail "Could not seed the update channel '$UpdateChannel' into $packageName. The old APK must be debuggable for the beta start value; use the debug beta APK as -OldApkPath or pass -UpdateChannel stable."
+        }
+        $stateCheck = Invoke-Adb -Arguments @("shell", "run-as", $packageName, "cat", "files/crafthost/update-state.json") -TimeoutSeconds 20
+        Write-Log "Seeded update channel $UpdateChannel (reads back: $($stateCheck.Output -join ' '))."
     }
     # Allow the package installer for this app without a manual Settings trip.
     # If the grant does not apply, the Settings screen is handled below anyway.

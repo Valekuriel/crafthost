@@ -251,6 +251,34 @@ fn md5(input: &[u8]) -> [u8; 16] {
     out
 }
 
+/// Builds `LD_LIBRARY_PATH` for a Java process on Android: the managed runtime
+/// `lib` folder first, then the app native library folder with
+/// `libc++_shared.so`, then any inherited value. Empty parts are left out.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn android_library_path(
+    runtime_lib: Option<&Path>,
+    native_dir: Option<&Path>,
+    existing: Option<std::ffi::OsString>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(dir) = runtime_lib {
+        parts.push(dir.to_string_lossy().into_owned());
+    }
+    if let Some(dir) = native_dir {
+        let text = dir.to_string_lossy().into_owned();
+        if !parts.contains(&text) {
+            parts.push(text);
+        }
+    }
+    if let Some(existing) = existing {
+        let text = existing.to_string_lossy().into_owned();
+        if !text.is_empty() && !parts.contains(&text) {
+            parts.push(text);
+        }
+    }
+    parts.join(":")
+}
+
 pub fn command(exe: &str) -> Command {
     #[cfg(windows)]
     {
@@ -265,17 +293,27 @@ pub fn command(exe: &str) -> Command {
         let mut cmd = Command::new(exe);
         // Android's Java launcher finds libjli.so and libjvm.so next to its
         // own bin/java, so point the dynamic linker at the runtime lib folder.
-        if let Some(root) = Path::new(exe).parent().and_then(Path::parent) {
-            let lib = root.join("lib");
-            if lib.is_dir() {
-                let value = match std::env::var_os("LD_LIBRARY_PATH") {
-                    Some(existing) if !existing.is_empty() => {
-                        format!("{}:{}", lib.display(), existing.to_string_lossy())
-                    }
-                    _ => lib.to_string_lossy().into_owned(),
-                };
-                cmd.env("LD_LIBRARY_PATH", value);
-            }
+        // The Android OpenJDK build links its binaries against the NDK's
+        // libc++_shared.so and does not ship that library, so also add the app
+        // native library folder that carries it in the APK. Without it the
+        // linker stops with: CANNOT LINK EXECUTABLE "java": library
+        // "libc++_shared.so" not found.
+        let lib = Path::new(exe)
+            .parent()
+            .and_then(Path::parent)
+            .map(|root| root.join("lib"))
+            .filter(|lib| lib.is_dir());
+        let native = crate::android::native_library_dir()
+            .ok()
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_dir());
+        if lib.is_some() || native.is_some() {
+            let value = android_library_path(
+                lib.as_deref(),
+                native.as_deref(),
+                std::env::var_os("LD_LIBRARY_PATH"),
+            );
+            cmd.env("LD_LIBRARY_PATH", value);
         }
         cmd
     }
@@ -1976,6 +2014,25 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         Scratch(dir)
+    }
+
+    #[test]
+    fn android_library_path_keeps_runtime_native_and_inherited_folders() {
+        let runtime = Path::new("/data/user/0/app/files/server/.crafthost-java/lib");
+        let native = Path::new("/data/app/~~x==/app-y==/lib/x86_64");
+        assert_eq!(
+            android_library_path(Some(runtime), Some(native), None),
+            "/data/user/0/app/files/server/.crafthost-java/lib:/data/app/~~x==/app-y==/lib/x86_64"
+        );
+        assert_eq!(
+            android_library_path(Some(runtime), Some(native), Some("/vendor/lib64".into())),
+            "/data/user/0/app/files/server/.crafthost-java/lib:/data/app/~~x==/app-y==/lib/x86_64:/vendor/lib64"
+        );
+        assert_eq!(
+            android_library_path(None, Some(native), Some("".into())),
+            "/data/app/~~x==/app-y==/lib/x86_64",
+            "empty inherited entries must not add an empty path part"
+        );
     }
 
     #[test]

@@ -74,3 +74,64 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 }
+
+// The Android OpenJDK runtime links bin/java and its libraries against the
+// NDK's libc++_shared.so but does not ship it. Without this file in the APK
+// the emulator and every phone stop with: CANNOT LINK EXECUTABLE "java":
+// library "libc++_shared.so" not found. Copy it from the NDK into jniLibs for
+// each ABI before the APK is packaged.
+val bundledCxxNdkVersion = "30.0.16248370"
+val bundledCxxAbis = mapOf(
+    "x86_64" to "x86_64-linux-android",
+    "arm64-v8a" to "aarch64-linux-android",
+)
+
+fun findAndroidNdk(): File {
+    val localProperties = File(rootProject.projectDir, "local.properties")
+    val ndkDirFromProperties = if (localProperties.isFile) {
+        localProperties.readLines()
+            .firstOrNull { it.trim().startsWith("ndk.dir=") }
+            ?.substringAfter("=")
+            ?.trim()
+    } else {
+        null
+    }
+    val sdkRoots = listOfNotNull(
+        System.getenv("ANDROID_HOME"),
+        System.getenv("ANDROID_SDK_ROOT"),
+    )
+    val candidates = listOfNotNull(
+        System.getenv("ANDROID_NDK_HOME")?.let { File(it) },
+        ndkDirFromProperties?.takeIf { it.isNotBlank() }?.let { File(it) },
+    ) + sdkRoots.map { File(it, "ndk/$bundledCxxNdkVersion") }
+    return candidates.firstOrNull { File(it, "toolchains/llvm/prebuilt").isDirectory }
+        ?: throw GradleException(
+            "Android NDK $bundledCxxNdkVersion was not found. Set ANDROID_NDK_HOME or install the NDK in the SDK. " +
+                "Crafthost needs the NDK's libc++_shared.so in the APK for the managed Java runtime."
+        )
+}
+
+val prepareBundledCxx by tasks.registering {
+    description = "Copies libc++_shared.so from the NDK into jniLibs for the managed Java runtime"
+    doLast {
+        val ndk = findAndroidNdk()
+        val sysrootLib = File(ndk, "toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/lib")
+        val sysrootLibUnix = File(ndk, "toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib")
+        val sysrootLibMac = File(ndk, "toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/lib")
+        val base = listOf(sysrootLib, sysrootLibUnix, sysrootLibMac).firstOrNull { it.isDirectory }
+            ?: throw GradleException("The NDK sysroot at $ndk has no prebuilt toolchain.")
+        for ((abi, triple) in bundledCxxAbis) {
+            val source = File(base, "$triple/libc++_shared.so")
+            if (!source.isFile) {
+                throw GradleException("libc++_shared.so for $abi was not found at $source.")
+            }
+            val target = File(projectDir, "src/main/jniLibs/$abi/libc++_shared.so")
+            target.parentFile.mkdirs()
+            source.copyTo(target, overwrite = true)
+        }
+    }
+}
+
+tasks.named("preBuild") {
+    dependsOn(prepareBundledCxx)
+}
