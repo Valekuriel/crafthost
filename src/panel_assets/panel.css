@@ -327,6 +327,14 @@ table.dense tbody tr.clickable:focus-visible { background: var(--selected); outl
 .action-reason { margin-top: 6px; color: var(--red); font-size: 12px; overflow-wrap: anywhere; }
 .console-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
 .console-head strong { color: var(--strong); }
+.console-head-title { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.console-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+
+/* Players */
+.player-name-cell { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.player-head { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; flex: none; background: var(--card); border: 1px solid var(--line); }
+.player-head-image { display: block; width: 24px; height: 24px; image-rendering: pixelated; }
+.player-head-fallback { color: var(--text); font-size: 10px; line-height: 1; font-weight: 600; }
 
 /* Server detail */
 .server-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 10px; }

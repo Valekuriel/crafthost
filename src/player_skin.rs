@@ -165,7 +165,7 @@ pub fn cache_key(name: &str) -> Option<String> {
     Some(name.to_ascii_lowercase())
 }
 
-fn encode_face_png(face: &Face) -> Option<Vec<u8>> {
+pub(crate) fn encode_face_png(face: &Face) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut bytes, FACE_SIZE, FACE_SIZE);

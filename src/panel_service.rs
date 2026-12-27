@@ -1165,6 +1165,8 @@ pub struct PanelService {
     pairing_lock: Arc<Mutex<()>>,
     /// Content warnings collected at the last server start, keyed by server id.
     content_warnings: Arc<Mutex<std::collections::HashMap<String, ContentWarningsView>>>,
+    /// Mojang face lookup for player heads. Tests replace it to stay offline.
+    face_fetcher: crate::player_skin::SkinFetcher,
 }
 
 /// Removes the server id from the in-flight set even when the action fails.
@@ -1194,7 +1196,14 @@ impl PanelService {
             busy_servers: Arc::new(Mutex::new(std::collections::HashSet::new())),
             pairing_lock: Arc::new(Mutex::new(())),
             content_warnings: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            face_fetcher: Arc::new(crate::player_skin::fetch_face_by_name),
         }
+    }
+
+    /// Replaces the Mojang face lookup. Web panel tests use it to stay offline.
+    pub fn with_face_fetcher(mut self, fetcher: crate::player_skin::SkinFetcher) -> Self {
+        self.face_fetcher = fetcher;
+        self
     }
 
     /// Collects missing dependencies and wrong loader or version warnings for
@@ -3572,6 +3581,7 @@ impl PanelService {
                             Ok(NodeReply::Players {
                                 players,
                                 online_count,
+                                ..
                             }) => online_count.or(Some(players.len() as u32)),
                             _ => None,
                         }
@@ -6604,6 +6614,30 @@ pub struct OnlinePlayerView {
     pub joined: String,
 }
 
+/// One join the running server refused because the player is not whitelisted.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct RefusedJoinView {
+    pub name: String,
+    /// Only set when the server's own profile line carried a UUID.
+    pub uuid: Option<String>,
+    /// The server log time (HH:MM:SS) of the latest attempt.
+    pub at: String,
+    /// The exact refusal text the server wrote.
+    pub reason: String,
+    /// How many times this player was refused in this session.
+    pub attempts: u32,
+    /// The server's own rejection text for the last requested whitelist add.
+    pub error: Option<String>,
+}
+
+/// Tail of `logs/latest.log` loaded into the web panel console.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ConsoleHistoryView {
+    pub lines: Vec<ConsoleLine>,
+    /// Plain hint when no lines were added, such as a missing or empty log.
+    pub note: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct WorldInfo {
     pub name: String,
@@ -6746,6 +6780,8 @@ pub struct StartupUpdate {
 pub struct PlayersView {
     pub online: Vec<OnlinePlayerView>,
     pub online_count: Option<u32>,
+    /// Players who tried to join but are not whitelisted. Empty while stopped.
+    pub refused: Vec<RefusedJoinView>,
     pub whitelist: Vec<Value>,
     pub ops: Vec<Value>,
     pub banned_players: Vec<Value>,
@@ -7060,9 +7096,15 @@ pub struct JoinView {
     pub error: Option<String>,
     pub motd: Option<String>,
     pub version: Option<String>,
+    pub protocol: Option<i32>,
     pub players_online: Option<u32>,
     pub players_max: Option<u32>,
     pub latency_ms: Option<u128>,
+    /// Address a friend on the same network can use, when the local node has
+    /// one. Empty for remote nodes and machines with no LAN address.
+    pub lan_address: Option<String>,
+    /// Port players connect to, read from `server.properties`.
+    pub port: u16,
 }
 
 fn validate_entry_name(name: &str) -> Result<String, PanelError> {
@@ -7148,6 +7190,29 @@ fn write_json_list(
     })
     .map_err(PanelError::BadRequest)?;
     Ok(())
+}
+
+/// Reads one bounded byte range of `logs/latest.log` through the node, so a
+/// large log file is never loaded whole.
+fn read_log_chunk(
+    node: &dyn Node,
+    server: &ServerConfig,
+    offset: u64,
+    max_bytes: u32,
+) -> Result<Vec<u8>, PanelError> {
+    let chunk = node
+        .download_file_chunk(
+            &server.dir,
+            Path::new("logs").join("latest.log").as_path(),
+            offset,
+            max_bytes,
+        )
+        .map_err(|error| {
+            PanelError::Unavailable(format!("Could not read logs/latest.log: {error}"))
+        })?;
+    base64::engine::general_purpose::STANDARD
+        .decode(chunk.data.as_bytes())
+        .map_err(|_| PanelError::Internal("The node sent an invalid log chunk.".to_string()))
 }
 
 fn banned_command(verb: &str, target: &str, reason: &str) -> String {
@@ -7243,6 +7308,7 @@ impl PanelService {
                 Ok(NodeReply::Players {
                     players,
                     online_count,
+                    ..
                 }) => (
                     players
                         .into_iter()
@@ -8161,13 +8227,14 @@ impl PanelService {
         let (server, _user, _access) = self.server_view(&data, user_id, server_id)?;
         let node = self.node_for(&server)?;
         let status = node.status(&server.id);
-        let (online, online_count) = if status.is_active() {
+        let (online, online_count, refused) = if status.is_active() {
             match node.execute(NodeRequest::Players {
                 server_id: server.id.clone(),
             }) {
                 Ok(NodeReply::Players {
                     players,
                     online_count,
+                    refused,
                 }) => (
                     players
                         .into_iter()
@@ -8177,12 +8244,31 @@ impl PanelService {
                         })
                         .collect(),
                     online_count,
+                    refused,
                 ),
-                _ => (Vec::new(), None),
+                _ => (Vec::new(), None, Vec::new()),
             }
         } else {
-            (Vec::new(), Some(0))
+            (Vec::new(), Some(0), Vec::new())
         };
+        // A refused player may still be online (for example after an OP or a
+        // whitelist toggle). Never label a name as refused while it is online.
+        let refused = refused
+            .into_iter()
+            .filter(|entry| {
+                !online
+                    .iter()
+                    .any(|player| player.name.eq_ignore_ascii_case(&entry.name))
+            })
+            .map(|entry| RefusedJoinView {
+                name: entry.name,
+                uuid: entry.uuid,
+                at: entry.at,
+                reason: entry.reason,
+                attempts: entry.attempts,
+                error: entry.error,
+            })
+            .collect();
         let (_, whitelist) = read_json_list(node.as_ref(), &server, "whitelist.json")?;
         let (_, ops) = read_json_list(node.as_ref(), &server, "ops.json")?;
         let (_, banned_players) = read_json_list(node.as_ref(), &server, "banned-players.json")?;
@@ -8190,10 +8276,127 @@ impl PanelService {
         Ok(PlayersView {
             online,
             online_count,
+            refused,
             whitelist,
             ops,
             banned_players,
             banned_ips,
+        })
+    }
+
+    /// Returns the 64x64 PNG head image for one player. A cached face from the
+    /// shared desktop cache is used when present; otherwise Mojang is asked
+    /// once and the face is cached. A view-only account may load heads for a
+    /// server it can view.
+    pub fn player_head(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        name: &str,
+    ) -> Result<Vec<u8>, PanelError> {
+        let name = validate_player_name(name)?;
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (_server, _user, _access) = self.server_view(&data, user_id, server_id)?;
+        let cache_dir = self
+            .data_dir
+            .as_ref()
+            .map(|dir| dir.join("player-faces"))
+            .unwrap_or_else(crate::model::player_faces_dir);
+        let cache = crate::player_skin::SkinCache::new(cache_dir);
+        let face = match cache.load(&name) {
+            Some(cached) => cached.face,
+            None => {
+                let fetched = (self.face_fetcher)(&name).map_err(|_| {
+                    PanelError::NotFound("No head image is available for that player.".to_string())
+                })?;
+                if !fetched.face.is_visible() {
+                    return Err(PanelError::NotFound(
+                        "No head image is available for that player.".to_string(),
+                    ));
+                }
+                let _ = cache.store(&name, &fetched.uuid, &fetched.face);
+                fetched.face
+            }
+        };
+        crate::player_skin::encode_face_png(&face).ok_or_else(|| {
+            PanelError::Internal("The player head image could not be encoded.".to_string())
+        })
+    }
+
+    /// Loads the tail of the server's own `logs/latest.log` for the console.
+    /// The file is read through the node, so servers on remote nodes load
+    /// their own log too.
+    pub fn console_history(
+        &self,
+        user_id: &str,
+        server_id: &str,
+    ) -> Result<ConsoleHistoryView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, _user, _access) = self.server_view(&data, user_id, server_id)?;
+        let node = self.node_for(&server)?;
+        let missing_note = "No logs/latest.log yet - start the server once to create it.";
+        let entries = node
+            .list_files(&server.dir, Path::new("logs"))
+            .map_err(|_| PanelError::NotFound(missing_note.to_string()))?;
+        let Some(entry) = entries
+            .iter()
+            .find(|entry| entry.kind == EntryKind::File && entry.name == "latest.log")
+        else {
+            return Ok(ConsoleHistoryView {
+                lines: Vec::new(),
+                note: Some(missing_note.to_string()),
+            });
+        };
+        if entry.size == 0 {
+            return Ok(ConsoleHistoryView {
+                lines: Vec::new(),
+                note: Some("logs/latest.log is empty.".to_string()),
+            });
+        }
+        // Read only the final LOG_TAIL_BYTES, like the desktop app. The byte
+        // before the window tells whether its first line was cut in half.
+        let start = entry.size.saturating_sub(crate::runtime::LOG_TAIL_BYTES);
+        let discard_partial_first = if start > 0 {
+            let previous = read_log_chunk(node.as_ref(), &server, start - 1, 1)?;
+            previous.first() != Some(&b'\n')
+        } else {
+            false
+        };
+        let bytes = read_log_chunk(
+            node.as_ref(),
+            &server,
+            start,
+            crate::runtime::LOG_TAIL_BYTES as u32,
+        )?;
+        let text = String::from_utf8_lossy(&bytes);
+        let streaming = node.status(&server.id).is_active();
+        let lines = crate::runtime::tail_lines(
+            &text,
+            crate::runtime::LOG_TAIL_LINES,
+            discard_partial_first,
+            streaming,
+        );
+        if lines.is_empty() {
+            let note = if streaming {
+                "The server is still writing logs/latest.log. Try again in a moment."
+            } else {
+                "logs/latest.log is empty."
+            };
+            return Ok(ConsoleHistoryView {
+                lines: Vec::new(),
+                note: Some(note.to_string()),
+            });
+        }
+        Ok(ConsoleHistoryView {
+            lines: lines
+                .into_iter()
+                .map(|text| ConsoleLine {
+                    seq: 0,
+                    kind: crate::runtime::classify(&text),
+                    text,
+                })
+                .collect(),
+            note: None,
         })
     }
 
@@ -10003,31 +10206,63 @@ impl PanelService {
             || server.node_id.trim() == crate::node::LOCAL_NODE_ID
             || server.node_id.trim() == self.nodes.local_node_id();
         if !local {
+            // A remote server listens on its node machine, not on this
+            // computer. Name that node's address when it is known; the status
+            // ping still runs only from this computer to a local server.
+            let node_address = data
+                .nodes
+                .iter()
+                .find(|record| record.id == server.node_id.trim())
+                .map(|record| record.address.trim().to_string())
+                .unwrap_or_default();
+            let host = node_address
+                .strip_prefix("https://")
+                .or_else(|| node_address.strip_prefix("http://"))
+                .unwrap_or(&node_address);
+            let host = host.split('/').next().unwrap_or("");
             return Ok(JoinView {
-                address: format!("{}:{port}", server.node_id),
+                address: crate::join::address_for(host, port).unwrap_or_default(),
                 local: false,
                 reachable: false,
                 error: Some("The status check runs only for servers on the local node. Use this server's public address or tunnel for remote nodes.".to_string()),
                 motd: None,
                 version: None,
+                protocol: None,
                 players_online: None,
                 players_max: None,
                 latency_ms: None,
+                lan_address: None,
+                port,
             });
         }
-        let address = format!("127.0.0.1:{port}");
+        // A server bound to one interface is reached on that address, like the
+        // desktop Test join tab. Wildcard binds use loopback on this computer.
+        let bound = properties.get_or("server-ip", "");
+        let host = match bound.trim() {
+            "" | "0.0.0.0" | "::" => "127.0.0.1",
+            host => host,
+        };
+        let address = crate::join::address_for(host, port).unwrap_or_default();
+        let lan_address =
+            crate::join::lan_address().and_then(|lan| crate::join::address_for(&lan, port));
         let running = node.status(&server.id).is_active();
         if !running {
             return Ok(JoinView {
                 address,
                 local: true,
                 reachable: false,
-                error: Some(format!("{} is not running.", server.name)),
+                error: Some(format!(
+                    "{} is not running. Start the server, then check its status.",
+                    server.name
+                )),
                 motd: None,
                 version: None,
+                protocol: None,
                 players_online: None,
                 players_max: None,
                 latency_ms: None,
+                lan_address,
+                port,
             });
         }
         match crate::status::check(&address) {
@@ -10038,9 +10273,12 @@ impl PanelService {
                 error: None,
                 motd: Some(status.motd),
                 version: status.version_name,
+                protocol: status.protocol,
                 players_online: status.players_online,
                 players_max: status.players_max,
                 latency_ms: Some(status.latency_ms),
+                lan_address,
+                port,
             }),
             Err(error) => Ok(JoinView {
                 address,
@@ -10049,9 +10287,12 @@ impl PanelService {
                 error: Some(error.to_string()),
                 motd: None,
                 version: None,
+                protocol: None,
                 players_online: None,
                 players_max: None,
                 latency_ms: None,
+                lan_address,
+                port,
             }),
         }
     }

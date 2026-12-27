@@ -481,8 +481,15 @@
 
           <section id="console-panel" class="panel">
             <div class="console-head">
-              <strong>Live console</strong>
-              <span id="console-status" class="muted small"></span>
+              <div class="console-head-title">
+                <strong>Live console</strong>
+                <span id="console-status" class="muted small"></span>
+              </div>
+              <div class="console-actions">
+                <button id="console-clear" class="btn small" type="button">Clear</button>
+                <button id="console-copy" class="btn small" type="button">Copy</button>
+                <button id="console-history" class="btn small" type="button">Load latest.log</button>
+              </div>
             </div>
             <div id="console-crash" class="console-crash" role="status" hidden>
               <strong id="console-crash-title"></strong>
@@ -543,10 +550,20 @@
             </div>
             <p id="players-error" class="error" role="alert" hidden></p>
             <table class="dense">
-              <thead><tr><th>Player</th><th>Status</th><th>Joined</th></tr></thead>
+              <thead><tr><th>Player</th><th>Status</th><th>Joined</th><th>Actions</th></tr></thead>
               <tbody id="players-online-rows"></tbody>
             </table>
             <p id="players-online-empty" class="muted small" hidden>No players are known for this server yet.</p>
+            <div id="refused-joins-wrap" class="panel-section" hidden>
+              <h3 class="panel-title">Refused joins <span id="refused-joins-count" class="muted small"></span></h3>
+              <p class="muted small">These players tried to join but are not whitelisted. Nothing is whitelisted automatically.</p>
+              <p id="refused-joins-error" class="error" role="alert" hidden></p>
+              <table class="dense">
+                <thead><tr><th>Player</th><th>Tried</th><th>Attempts</th><th>Actions</th></tr></thead>
+                <tbody id="refused-joins-rows"></tbody>
+              </table>
+              <p class="muted small">Whitelisting here adds only that name; it never turns the whitelist on.</p>
+            </div>
             <div id="player-add-wrap" class="panel-section">
               <h3 class="panel-title">Manage player lists</h3>
               <p id="player-control-note" class="muted small" hidden></p>
@@ -936,11 +953,12 @@
           <section id="join-panel" class="panel" hidden>
             <div class="toolbar">
               <strong>Test join</strong>
+              <button id="join-copy" class="btn small" type="button" hidden>Copy address</button>
               <button id="join-refresh" class="btn small" type="button">Check server status</button>
             </div>
-            <p class="muted small">The web panel cannot start a game client. It shows the local server address and performs a read-only Minecraft status ping.</p>
+            <p class="muted small">The web panel cannot start a game client. It shows the address to enter in Minecraft, a second address for friends on the same network when this computer has one, and a read-only Minecraft status ping.</p>
             <div id="join-grid" class="overview-grid"></div>
-            <p id="join-error" class="muted small" hidden></p>
+            <p id="join-error" class="error" role="status" hidden></p>
           </section>
         </section>
       </main>

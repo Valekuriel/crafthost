@@ -273,11 +273,10 @@ fn extract_cxx_shared(apk: &Path, abi: &str, dest: &Path) -> Result<PathBuf, Str
     {
         return Ok(target);
     }
-    fs::create_dir_all(dest)
-        .map_err(|error| format!("{}: {error}", dest.display()))?;
+    fs::create_dir_all(dest).map_err(|error| format!("{}: {error}", dest.display()))?;
     let file = fs::File::open(apk).map_err(|error| format!("{}: {error}", apk.display()))?;
-    let mut zip = zip::ZipArchive::new(file)
-        .map_err(|error| format!("{}: {error}", apk.display()))?;
+    let mut zip =
+        zip::ZipArchive::new(file).map_err(|error| format!("{}: {error}", apk.display()))?;
     let name = format!("lib/{abi}/libc++_shared.so");
     let mut entry = zip
         .by_name(&name)
@@ -2107,8 +2106,11 @@ mod tests {
         {
             let file = fs::File::create(&apk).unwrap();
             let mut zip = zip::ZipWriter::new(file);
-            zip.start_file("lib/x86_64/libc++_shared.so", zip::write::SimpleFileOptions::default())
-                .unwrap();
+            zip.start_file(
+                "lib/x86_64/libc++_shared.so",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
             zip.write_all(b"cxx shared payload").unwrap();
             zip.finish().unwrap();
         }

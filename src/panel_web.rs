@@ -501,6 +501,13 @@ impl PanelWeb {
         self
     }
 
+    /// Replaces the Mojang face lookup used for player heads. Tests use a
+    /// fixed face to stay offline.
+    pub fn with_face_fetcher(mut self, fetcher: crate::player_skin::SkinFetcher) -> Self {
+        self.service = self.service.clone().with_face_fetcher(fetcher);
+        self
+    }
+
     /// Uses a fixed Minecraft version list for the switch dialog in tests.
     pub fn with_switch_versions(mut self, versions: Vec<crate::minecraft::VersionEntry>) -> Self {
         self.service = self.service.clone().with_switch_versions(versions);
@@ -1402,6 +1409,10 @@ impl PanelWeb {
                 let view = self.service.console(&user.id, &server_id, after)?;
                 HttpResponse::json(200, &view)
             }
+            ("GET", Some("console"), Some("history")) => {
+                let view = self.service.console_history(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
             ("POST", Some("start"), None) => {
                 let view = self.service.start_server(&user.id, &server_id)?;
                 HttpResponse::json(200, &view)
@@ -1464,6 +1475,19 @@ impl PanelWeb {
             ("GET", Some("players"), None) => {
                 let view = self.service.players(&user.id, &server_id)?;
                 HttpResponse::json(200, &view)
+            }
+            ("GET", Some("players"), Some("head")) => {
+                let name = query_param(&request.query, "name")?.unwrap_or_default();
+                let png = self.service.player_head(&user.id, &server_id, &name)?;
+                HttpResponse {
+                    status: 200,
+                    content_type: "image/png".to_string(),
+                    headers: vec![(
+                        "cache-control".to_string(),
+                        "private, max-age=3600".to_string(),
+                    )],
+                    body: png,
+                }
             }
             ("POST", Some("players"), None) => {
                 let body: PlayerListBody = parse_json_body(request)?;
@@ -1889,6 +1913,8 @@ impl PanelWeb {
             ("POST", Some("file"), Some("download")) => method_not_allowed("GET"),
             ("GET", Some("file"), Some("upload")) => method_not_allowed("POST"),
             ("POST", Some("console"), None)
+            | ("POST", Some("console"), Some("history"))
+            | ("POST", Some("players"), Some("head"))
             | ("POST", Some("files"), None)
             | ("GET", Some("file"), Some(_)) => method_not_allowed("GET"),
             _ => HttpResponse::error(404, "Not found."),

@@ -239,12 +239,14 @@ impl Node for LocalNode {
             NodeRequest::Players { server_id } => {
                 let answer = self.with_runtime(&server_id, |runtime| {
                     let g = runtime.shared.lock();
-                    (g.players.clone(), g.online_count)
+                    (g.players.clone(), g.online_count, g.refused.clone())
                 });
-                let (players, online_count) = answer.unwrap_or((Vec::new(), None));
+                let (players, online_count, refused) =
+                    answer.unwrap_or((Vec::new(), None, Vec::new()));
                 Ok(NodeReply::Players {
                     players,
                     online_count,
+                    refused,
                 })
             }
             NodeRequest::ListFiles { root, relative } => {

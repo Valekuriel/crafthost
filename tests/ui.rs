@@ -25435,6 +25435,7 @@ impl crafthost::node::NodeTransport for Step5Transport {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone(),
                 online_count: *self.online_count.lock().unwrap_or_else(|e| e.into_inner()),
+                refused: Vec::new(),
             },
             WireOperation::FileList { .. } => NodeReply::Files(Vec::new()),
             WireOperation::FileRead { relative, .. } => {

@@ -405,6 +405,10 @@ pub enum NodeReply {
     Players {
         players: Vec<Player>,
         online_count: Option<u32>,
+        /// Join attempts the server refused because the player is not on the
+        /// whitelist. Older nodes omit the field; the default keeps them working.
+        #[serde(default)]
+        refused: Vec<crate::runtime::RefusedJoin>,
     },
     Files(Vec<FileEntry>),
     Text(String),

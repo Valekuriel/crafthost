@@ -4653,6 +4653,7 @@ mod tests {
                     WireOperation::Players { .. } => NodeReply::Players {
                         players: Vec::new(),
                         online_count: Some(0),
+                        refused: Vec::new(),
                     },
                     _ => return Ok(WireResponse::error("unsupported in test transport")),
                 };

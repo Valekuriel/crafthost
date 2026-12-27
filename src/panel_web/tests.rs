@@ -63,6 +63,7 @@ struct FakeNode {
     no_java: AtomicBool,
     start_gate: Mutex<Option<StartGate>>,
     start_entered: AtomicBool,
+    refused: Mutex<Vec<crate::runtime::RefusedJoin>>,
 }
 
 impl FakeNode {
@@ -78,7 +79,15 @@ impl FakeNode {
             no_java: AtomicBool::new(false),
             start_gate: Mutex::new(None),
             start_entered: AtomicBool::new(false),
+            refused: Mutex::new(Vec::new()),
         }
+    }
+
+    fn set_refused(&self, refused: Vec<crate::runtime::RefusedJoin>) {
+        *self
+            .refused
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = refused;
     }
 
     fn hold_start(&self) -> StartGate {
@@ -268,9 +277,18 @@ impl Node for FakeNode {
                     Vec::new()
                 };
                 let online_count = if running { Some(1) } else { Some(0) };
+                let refused = if running {
+                    self.refused
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .clone()
+                } else {
+                    Vec::new()
+                };
                 Ok(NodeReply::Players {
                     players,
                     online_count,
+                    refused,
                 })
             }
             NodeRequest::Stop { .. } => {
@@ -692,6 +710,14 @@ fn fixture_options(
         web = web.with_update_manifest(url);
     }
     web = web.with_switch_versions(test_versions());
+    // Offline face lookup: every valid name gets the same 8x8 face.
+    web = web.with_face_fetcher(Arc::new(|name| {
+        Ok(crate::player_skin::FetchedFace {
+            uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+            name: name.to_string(),
+            face: crate::player_skin::Face::solid([200, 60, 60, 255]),
+        })
+    }));
     web = web.with_data_dir(root.path().to_path_buf());
     let web = Arc::new(web);
     Fixture {
@@ -963,7 +989,9 @@ fn automatic_theme_master_switch_and_individual_switches_persist() {
     assert_eq!(before_body["auto_themes"], true);
     assert_eq!(before_body["effective"], "pride");
     let themes = before_body["themes"].as_array().unwrap();
-    assert!(themes.iter().any(|theme| theme["id"] == "pride" && theme["enabled"] == true));
+    assert!(themes
+        .iter()
+        .any(|theme| theme["id"] == "pride" && theme["enabled"] == true));
     assert!(themes.iter().any(|theme| theme["id"] == "easter"));
     assert!(themes.iter().any(|theme| theme["id"] == "valentine"));
     assert!(themes.iter().all(|theme| theme["id"] != "winter"));
@@ -1076,7 +1104,11 @@ fn easter_and_valentine_themes_paint_the_panel_with_their_palettes() {
     let easter = fx.web.handle_at(&get("/api/appearance", &owner), 6_601);
     assert_eq!(easter.json_value().unwrap()["effective"], "easter");
     let css = fx.web.handle(&get("/assets/panel.css", &owner));
-    assert!(css.body_text().contains("--accent: #97d68d"), "{}", css.body_text());
+    assert!(
+        css.body_text().contains("--accent: #97d68d"),
+        "{}",
+        css.body_text()
+    );
     assert!(!css.body_text().contains("#d9a441"));
     crate::theme::set_theme_date_override(Some(
         chrono::NaiveDate::from_ymd_opt(2026, 2, 14).unwrap(),
@@ -1084,7 +1116,11 @@ fn easter_and_valentine_themes_paint_the_panel_with_their_palettes() {
     let valentine = fx.web.handle_at(&get("/api/appearance", &owner), 6_602);
     assert_eq!(valentine.json_value().unwrap()["effective"], "valentine");
     let css = fx.web.handle(&get("/assets/panel.css", &owner));
-    assert!(css.body_text().contains("--accent: #f4829c"), "{}", css.body_text());
+    assert!(
+        css.body_text().contains("--accent: #f4829c"),
+        "{}",
+        css.body_text()
+    );
     let access = fx.web.handle(&get("/access.css", &owner));
     assert!(access.body_text().contains("--accent: #f4829c"));
     crate::theme::set_theme_date_override(None);
@@ -8920,6 +8956,147 @@ fn web_task_worker_runs_due_command_restart_and_backup_with_audit_and_results() 
         .unwrap()
         .iter()
         .any(|backup| backup["reason"] == "Scheduled"));
+}
+
+#[test]
+fn static_bundle_has_console_history_player_actions_and_join_copy() {
+    let fx = fixture("console-history-assets");
+    let html = fx.web.handle(&HttpRequest::new("GET", "/")).body_text();
+    for marker in [
+        "id=\"console-clear\"",
+        "id=\"console-copy\"",
+        "id=\"console-history\"",
+        "id=\"refused-joins-wrap\"",
+        "id=\"refused-joins-rows\"",
+        "Refused joins",
+        "id=\"join-copy\"",
+    ] {
+        assert!(html.contains(marker), "HTML missing {marker}");
+    }
+    let css = fx
+        .web
+        .handle(&HttpRequest::new("GET", "/assets/panel.css"))
+        .body_text();
+    for marker in [".console-actions", ".player-head {", ".player-head-image"] {
+        assert!(css.contains(marker), "CSS missing {marker}");
+    }
+    let js = fx
+        .web
+        .handle(&HttpRequest::new("GET", "/assets/panel.js"))
+        .body_text();
+    for marker in [
+        "function clearConsole()",
+        "function loadConsoleHistory(",
+        "/console/history",
+        "function playerHead(",
+        "function renderRefusedJoins(",
+        "whitelistRefusedPlayer",
+        "join-copy",
+    ] {
+        assert!(js.contains(marker), "JS missing {marker}");
+    }
+}
+
+#[test]
+fn console_history_loads_latest_log_and_explains_a_missing_log() {
+    let fx = fixture("console-history");
+    let now = crate::schedule::unix_now();
+    let owner = login_at(&fx.web, "owner", now);
+    let viewer = login_at(&fx.web, "viewer", now);
+
+    // Without logs/latest.log the endpoint says how to create it.
+    let missing = fx
+        .web
+        .handle_at(&get("/api/servers/s1/console/history", &owner), now + 1);
+    assert_eq!(missing.status, 404, "{}", missing.body_text());
+    assert!(missing.body_text().contains("logs/latest.log"));
+
+    fs::create_dir_all(fx.server_dir.join("logs")).unwrap();
+    fs::write(
+        fx.server_dir.join("logs").join("latest.log"),
+        "[12:00:00] [Server thread/INFO]: Done (1.234s)!\n[12:00:01] [Server thread/INFO]: Stopping the server\n",
+    )
+    .unwrap();
+    let loaded = fx
+        .web
+        .handle_at(&get("/api/servers/s1/console/history", &viewer), now + 2);
+    assert_eq!(loaded.status, 200, "{}", loaded.body_text());
+    let body = loaded.json_value().unwrap();
+    let lines = body["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 2, "{}", loaded.body_text());
+    assert!(lines[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Done (1.234s)!"));
+    assert_eq!(lines[0]["kind"], "Info");
+    assert!(body["note"].is_null());
+}
+
+#[test]
+fn players_response_includes_refused_joins_for_viewers() {
+    let fx = fixture("refused-joins");
+    let now = crate::schedule::unix_now();
+    let owner = login_at(&fx.web, "owner", now);
+    let viewer = login_at(&fx.web, "viewer", now);
+    let started = fx
+        .web
+        .handle_at(&post("/api/servers/s1/start", &owner, json!({})), now + 1);
+    assert_eq!(started.status, 200, "{}", started.body_text());
+    fx.node.set_refused(vec![crate::runtime::RefusedJoin {
+        name: "Bob".to_string(),
+        uuid: Some("22222222-2222-2222-2222-222222222222".to_string()),
+        at: "12:00:00".to_string(),
+        reason: "You are not white-listed on this server!".to_string(),
+        attempts: 2,
+        error: None,
+    }]);
+    let response = fx
+        .web
+        .handle_at(&get("/api/servers/s1/players", &viewer), now + 2);
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let body = response.json_value().unwrap();
+    let refused = body["refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0]["name"], "Bob");
+    assert_eq!(refused[0]["attempts"], 2);
+    assert_eq!(refused[0]["at"], "12:00:00");
+    assert!(refused[0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("not white-listed"));
+}
+
+#[test]
+fn player_head_serves_a_cached_png_and_checks_name_and_access() {
+    let fx = fixture("player-heads");
+    let now = crate::schedule::unix_now();
+    let viewer = login_at(&fx.web, "viewer", now);
+    let owner = login_at(&fx.web, "owner", now);
+    let outsider = login_at(&fx.web, "outsider", now);
+    let head = fx.web.handle_at(
+        &get("/api/servers/s1/players/head?name=Alex", &viewer),
+        now + 1,
+    );
+    assert_eq!(head.status, 200, "{}", head.body_text());
+    assert_eq!(head.content_type, "image/png");
+    assert!(head.body.starts_with(b"\x89PNG\r\n\x1a\n"));
+    // A second request is served from the cache and returns the same image.
+    let again = fx.web.handle_at(
+        &get("/api/servers/s1/players/head?name=alex", &owner),
+        now + 2,
+    );
+    assert_eq!(again.status, 200);
+    assert_eq!(again.body, head.body);
+    let bad = fx.web.handle_at(
+        &get("/api/servers/s1/players/head?name=not%20valid!", &owner),
+        now + 3,
+    );
+    assert_eq!(bad.status, 400, "{}", bad.body_text());
+    let denied = fx.web.handle_at(
+        &get("/api/servers/s1/players/head?name=Alex", &outsider),
+        now + 4,
+    );
+    assert_eq!(denied.status, 403, "{}", denied.body_text());
 }
 
 #[path = "role_tests.rs"]

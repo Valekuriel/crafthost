@@ -536,6 +536,7 @@ mod tests {
                 joined: "12:00:00".to_string(),
             }],
             online_count: Some(1),
+            refused: Vec::new(),
         })));
         assert!(matches!(
             node.execute(NodeRequest::Players {

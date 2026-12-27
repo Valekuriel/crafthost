@@ -25,7 +25,7 @@ const WHITELIST_ADD_TIMEOUT: Duration = Duration::from_secs(5);
 pub const LOG_TAIL_LINES: usize = 1000;
 /// Only the final part of a server log is read, so a large or still-growing
 /// file cannot stall the UI thread or balloon memory.
-const LOG_TAIL_BYTES: u64 = 512 * 1024;
+pub(crate) const LOG_TAIL_BYTES: u64 = 512 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Status {
@@ -103,7 +103,7 @@ pub struct Player {
 /// This is session data owned by the runtime: it is never written to
 /// config.json, survives tab switches and repaints, and disappears when the
 /// server entry is deleted.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RefusedJoin {
     pub name: String,
     /// Only set when the server's own profile line carried a UUID.
@@ -1119,7 +1119,7 @@ pub fn read_log_tail(
     ))
 }
 
-fn tail_lines(
+pub(crate) fn tail_lines(
     text: &str,
     max_lines: usize,
     discard_partial_first: bool,
@@ -1177,7 +1177,7 @@ fn command_rejected_in<'a>(lines: impl Iterator<Item = &'a LogLine>, command: &s
     false
 }
 
-fn classify(text: &str) -> LogKind {
+pub(crate) fn classify(text: &str) -> LogKind {
     let lower = text.to_ascii_lowercase();
     if lower.contains("/error")
         || lower.contains("/fatal")

@@ -15,6 +15,7 @@
     serverPollToken: 0,
     consoleCursor: 0,
     consoleLastSeq: 0,
+    consoleHistory: [],
     filesPath: '',
     editor: null,
     noticeTimer: null,
@@ -1692,6 +1693,7 @@
   function startConsole() {
     stopConsole();
     $('console').replaceChildren();
+    state.consoleHistory = [];
     renderConsoleCrash(null);
     $('console-error').hidden = true;
     state.consoleCursor = 0;
@@ -1758,15 +1760,97 @@
     $('console-send').disabled = !canSend;
   }
 
-  function appendConsoleLine(line) {
+  function consoleRow(line, history) {
     const kind = String(line.kind || 'Info').toLowerCase();
     const allowed = ['info', 'warn', 'error', 'system', 'command'];
+    const row = el('div', `console-line kind-${allowed.includes(kind) ? kind : 'info'}`, line.text);
+    if (history) row.dataset.history = '1';
+    return row;
+  }
+
+  function trimConsole(box) {
+    while (box.childElementCount > 2000) {
+      const first = box.firstElementChild;
+      if (first.dataset.history) state.consoleHistory.shift();
+      first.remove();
+    }
+  }
+
+  function appendConsoleLine(line) {
     const box = $('console');
     const follow = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
-    const row = el('div', `console-line kind-${allowed.includes(kind) ? kind : 'info'}`, line.text);
-    box.append(row);
-    while (box.childElementCount > 2000) box.firstElementChild.remove();
+    box.append(consoleRow(line, false));
+    trimConsole(box);
     if (follow) box.scrollTop = box.scrollHeight;
+  }
+
+  function clearConsole() {
+    $('console').replaceChildren();
+    state.consoleHistory = [];
+    showNotice('Console cleared.');
+  }
+
+  async function copyConsole() {
+    const rows = Array.from($('console').children);
+    if (!rows.length) {
+      showNotice('The console is empty.');
+      return;
+    }
+    const text = rows.map((row) => row.textContent).join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      showNotice('Console copied.');
+    } catch (error) {
+      showNotice('The browser refused to copy the console. Select the text and copy it by hand.', true);
+    }
+  }
+
+  // The largest suffix of `previous` that matches the start of `current`. A
+  // log that only grew keeps the lines already loaded below the live block.
+  function historyOverlap(previous, current) {
+    const max = Math.min(previous.length, current.length);
+    for (let count = max; count > 0; count -= 1) {
+      let match = true;
+      for (let index = 0; index < count; index += 1) {
+        if (previous[previous.length - count + index] !== current[index]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) return count;
+    }
+    return 0;
+  }
+
+  async function loadConsoleHistory(button) {
+    const server = currentServer();
+    if (!server) return;
+    button.disabled = true;
+    try {
+      const data = await api(`/api/servers/${encodeURIComponent(server.id)}/console/history`);
+      const lines = data.lines || [];
+      const texts = lines.map((line) => String(line.text || ''));
+      const overlap = historyOverlap(state.consoleHistory, texts);
+      const fresh = lines.slice(overlap);
+      if (!fresh.length) {
+        showNotice(data.note || 'No new lines in logs/latest.log.');
+        return;
+      }
+      const box = $('console');
+      const anchor = box.children[state.consoleHistory.length] || null;
+      const fragment = document.createDocumentFragment();
+      for (const line of fresh) fragment.append(consoleRow(line, true));
+      box.insertBefore(fragment, anchor);
+      state.consoleHistory.push(...fresh.map((line) => String(line.text || '')));
+      trimConsole(box);
+      showNotice(`Loaded ${fresh.length} new ${fresh.length === 1 ? 'line' : 'lines'} from logs/latest.log.`);
+    } catch (error) {
+      if (error.status !== 401) {
+        showNotice(error.message || 'Could not read logs/latest.log.', true);
+      }
+    } finally {
+      button.disabled = false;
+    }
   }
 
   async function pollConsole(token) {
@@ -1777,6 +1861,7 @@
       if (token !== state.consoleToken) return;
       if (data.reset) {
         $('console').replaceChildren();
+        state.consoleHistory = [];
         state.consoleLastSeq = 0;
       }
       for (const line of data.lines || []) {
@@ -3036,6 +3121,10 @@
     }
   });
 
+  $('console-clear').addEventListener('click', clearConsole);
+  $('console-copy').addEventListener('click', copyConsole);
+  $('console-history').addEventListener('click', () => loadConsoleHistory($('console-history')));
+
   // Console command input
   $('console-form').addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -3134,9 +3223,146 @@
     $(emptyId).hidden = (items || []).length > 0;
   }
 
+  function initialsOf(name) {
+    let result = '';
+    for (const part of String(name || '').split(/[^A-Za-z0-9]+/)) {
+      if (part) {
+        result += part[0].toUpperCase();
+        if (result.length >= 2) break;
+      }
+    }
+    return result || '?';
+  }
+
+  // The 24 px face from the panel's cached head endpoint. The flat initials
+  // tile stays when the face cannot be loaded (unknown name or offline).
+  function playerHead(name, serverId) {
+    const wrap = el('span', 'player-head');
+    wrap.setAttribute('aria-hidden', 'true');
+    const img = document.createElement('img');
+    img.className = 'player-head-image';
+    img.width = 24;
+    img.height = 24;
+    img.alt = '';
+    img.loading = 'lazy';
+    img.src = `/api/servers/${encodeURIComponent(serverId)}/players/head?name=${encodeURIComponent(name)}`;
+    const fallback = el('span', 'player-head-fallback', initialsOf(name));
+    fallback.hidden = true;
+    img.addEventListener('error', () => {
+      img.hidden = true;
+      fallback.hidden = false;
+    });
+    wrap.append(img, fallback);
+    return wrap;
+  }
+
+  function targetablePlayerName(name) {
+    return /^\S+$/.test(String(name || '').trim());
+  }
+
+  function playerCommandBlock(server) {
+    const blockReason = playerEditBlock(server);
+    if (blockReason) return blockReason;
+    if (server.status !== 'running') return 'Start the server before sending player commands.';
+    return '';
+  }
+
+  async function sendPlayerCommand(server, command, button) {
+    button.disabled = true;
+    try {
+      await api(`/api/servers/${encodeURIComponent(server.id)}/command`, {
+        method: 'POST',
+        body: { command },
+      });
+      setPlayersError('');
+      showNotice(`Sent ${command} to the server.`);
+      await loadPlayers();
+    } catch (error) {
+      if (error.status !== 401) {
+        setPlayersError(error.message);
+        showNotice(error.message, true);
+      }
+      button.disabled = false;
+    }
+  }
+
+  async function whitelistRefusedPlayer(server, name, button) {
+    button.disabled = true;
+    try {
+      state.players = await api(`/api/servers/${encodeURIComponent(server.id)}/players`, {
+        method: 'POST',
+        body: { list: 'whitelist', action: 'add', name },
+      });
+      setPlayersError('');
+      renderPlayers();
+      showNotice(`Added ${name} to the whitelist.`);
+    } catch (error) {
+      if (error.status !== 401) {
+        setPlayersError(error.message);
+        showNotice(error.message, true);
+      }
+      button.disabled = false;
+    }
+  }
+
+  function renderRefusedJoins(server, refused) {
+    const wrap = $('refused-joins-wrap');
+    const body = $('refused-joins-rows');
+    body.replaceChildren();
+    wrap.hidden = refused.length === 0;
+    $('refused-joins-count').textContent = refused.length
+      ? `${refused.length} ${refused.length === 1 ? 'player' : 'players'}`
+      : '';
+    $('refused-joins-error').hidden = true;
+    if (!refused.length || !server) return;
+    const runningBlock = playerCommandBlock(server);
+    for (const entry of refused) {
+      const row = el('tr');
+      const nameCell = el('td');
+      nameCell.dataset.label = 'Player';
+      nameCell.append(el('span', '', entry.name));
+      if (entry.error) nameCell.append(el('div', 'error small', entry.error));
+      row.append(nameCell);
+      const tried = el('td', '', entry.at || '—');
+      tried.dataset.label = 'Tried';
+      const hover = [entry.reason, entry.uuid ? `UUID: ${entry.uuid}` : ''].filter(Boolean).join('\n');
+      if (hover) tried.title = hover;
+      row.append(tried);
+      const attempts = el('td', '', entry.attempts === 1 ? '1 attempt' : `${entry.attempts} attempts`);
+      attempts.dataset.label = 'Attempts';
+      row.append(attempts);
+      const actions = el('td', 'row-actions');
+      if (server.can_control) {
+        const nameHint = targetablePlayerName(entry.name)
+          ? runningBlock
+          : 'This name cannot be sent as one player command.';
+        const add = el('button', 'btn small primary', 'Add to whitelist');
+        add.type = 'button';
+        add.disabled = !!nameHint;
+        if (nameHint) add.title = nameHint;
+        add.addEventListener('click', () => {
+          if (nameHint) return;
+          whitelistRefusedPlayer(server, entry.name, add);
+        });
+        const op = el('button', 'btn small', 'OP');
+        op.type = 'button';
+        op.disabled = !!nameHint;
+        if (nameHint) op.title = nameHint;
+        op.addEventListener('click', () => {
+          if (nameHint) return;
+          sendPlayerCommand(server, `op ${entry.name}`, op);
+        });
+        actions.append(add, op);
+      }
+      row.append(actions);
+      body.append(row);
+    }
+  }
+
   function renderPlayers() {
     const data = state.players;
     if (!data) return;
+    const server = currentServer();
     const online = data.online || [];
     const known = [];
     const seen = new Set();
@@ -3157,16 +3383,43 @@
     }
     const onlineBody = $('players-online-rows');
     onlineBody.replaceChildren();
+    const commandBlock = server ? playerCommandBlock(server) : 'Select a server.';
     for (const player of known) {
       const row = el('tr');
-      const name = el('td', '', player.name);
+      const name = el('td');
       name.dataset.label = 'Player';
+      const nameWrap = el('span', 'player-name-cell');
+      if (server) nameWrap.append(playerHead(player.name, server.id));
+      nameWrap.append(el('span', '', player.name));
+      name.append(nameWrap);
       const status = el('td');
       status.dataset.label = 'Status';
       status.append(el('span', `badge ${player.online ? 'running' : 'stopped'}`, player.online ? 'Online' : 'Offline'));
       const joined = el('td', '', player.joined);
       joined.dataset.label = 'Joined';
       row.append(name, status, joined);
+      const actions = el('td', 'row-actions');
+      if (player.online && server && server.can_control) {
+        const hint = targetablePlayerName(player.name)
+          ? commandBlock
+          : 'This name cannot be sent as one player command.';
+        const op = el('button', 'btn small', 'Op');
+        op.type = 'button';
+        op.disabled = !!hint;
+        if (hint) op.title = hint;
+        op.addEventListener('click', () => sendPlayerCommand(server, `op ${player.name}`, op));
+        const kick = el('button', 'btn small danger', 'Kick');
+        kick.type = 'button';
+        kick.disabled = !!hint;
+        if (hint) kick.title = hint;
+        kick.addEventListener('click', () => {
+          if (hint) return;
+          if (!window.confirm(`Kick ${player.name} from the server?`)) return;
+          sendPlayerCommand(server, `kick ${player.name}`, kick);
+        });
+        actions.append(op, kick);
+      }
+      row.append(actions);
       onlineBody.append(row);
     }
     $('players-online-empty').hidden = known.length > 0;
@@ -3175,7 +3428,7 @@
     renderPlayerEntries('ops-rows', 'ops-empty', data.ops, 'ops', 'name');
     renderPlayerEntries('banned-players-rows', 'banned-players-empty', data.banned_players, 'banned-players', 'name');
     renderPlayerEntries('banned-ips-rows', 'banned-ips-empty', data.banned_ips, 'banned-ips', 'ip');
-    const server = currentServer();
+    renderRefusedJoins(server, data.refused || []);
     const blockReason = playerEditBlock(server);
     const canEdit = !!server && !blockReason;
     $('player-add-wrap').hidden = false;
@@ -5054,15 +5307,20 @@
     try {
       state.join = await api(`/api/servers/${encodeURIComponent(server.id)}/join`);
       const data = state.join;
-      renderStats($('join-grid'), [
+      const rows = [
         ['Address', data.address],
+        ['LAN address', data.lan_address],
+        ['Port', data.port],
         ['Scope', data.local ? 'Local node' : 'Remote node'],
         ['Reachable', data.reachable ? 'Yes' : 'No'],
         ['MOTD', data.motd],
         ['Version', data.version],
+        ['Protocol', data.protocol],
         ['Players', data.players_online === null || data.players_online === undefined ? 'n/a' : `${data.players_online} / ${data.players_max ?? '?'}`],
         ['Latency', data.latency_ms === null || data.latency_ms === undefined ? 'n/a' : `${data.latency_ms} ms`],
-      ]);
+      ];
+      renderStats($('join-grid'), rows.filter((row) => row[0] !== 'LAN address' || row[1]));
+      $('join-copy').hidden = !data.address;
       const box = $('join-error');
       box.textContent = data.error || '';
       box.hidden = !data.error;
@@ -5072,6 +5330,16 @@
   }
 
   $('join-refresh').addEventListener('click', loadJoin);
+  $('join-copy').addEventListener('click', async () => {
+    const address = state.join && state.join.address;
+    if (!address) return;
+    try {
+      await navigator.clipboard.writeText(address);
+      showNotice('Address copied.');
+    } catch (error) {
+      showNotice('The browser refused to copy the address. Select it and copy it by hand.', true);
+    }
+  });
 
   // What's new and update check
   function showAboutError(message) {

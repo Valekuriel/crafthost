@@ -4012,6 +4012,7 @@ impl App {
         if let Ok(node::NodeReply::Players {
             players,
             online_count,
+            ..
         }) = node.execute(node::NodeRequest::Players {
             server_id: id.to_string(),
         }) {
