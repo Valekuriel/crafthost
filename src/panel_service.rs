@@ -643,6 +643,7 @@ impl DashboardPeakTracker {
         self.total
     }
 
+    #[cfg(test)]
     fn node_peaks(&self, node_id: &str) -> DashboardPeakPair {
         self.nodes.get(node_id).copied().unwrap_or_default()
     }
