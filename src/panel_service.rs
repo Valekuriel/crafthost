@@ -28,10 +28,11 @@ use crate::minecraft::{self, Properties, VersionEntry};
 use crate::model::ServerConfig;
 use crate::node::{
     BackupCreateRequest, BackupPruneRequest, BackupRestoreRequest, ConsoleLine, FileUploadRequest,
-    InstallJavaRequest, MigrateRequest, ModrinthInstallRequest, Node, NodeHealth, NodeHealthInfo,
-    NodeHeartbeatRequest, NodeHeartbeatResponse, NodeOfflineRequest, NodeOfflineResponse,
-    NodeRegisterRequest, NodeRegisterResponse, NodeReply, NodeRequest, NodeStats, NodeStatus,
-    ProvisionRequest, StartRequest, NODE_HEARTBEAT_SECONDS, NODE_HEARTBEAT_TIMEOUT_SECONDS,
+    InstallFileRequest, InstallJavaRequest, MigrateRequest, ModrinthInstallRequest, Node,
+    NodeHealth, NodeHealthInfo, NodeHeartbeatRequest, NodeHeartbeatResponse, NodeOfflineRequest,
+    NodeOfflineResponse, NodeRegisterRequest, NodeRegisterResponse, NodeReply, NodeRequest,
+    NodeStats, NodeStatus, ProvisionRequest, StartRequest, NODE_HEARTBEAT_SECONDS,
+    NODE_HEARTBEAT_TIMEOUT_SECONDS,
 };
 use crate::panel::{self, PanelData};
 use crate::preflight;
@@ -391,6 +392,8 @@ pub struct ServerSummary {
     /// Set when start, stop, restart, kill or console actions cannot run on
     /// the server's node. The web UI disables those controls with this text.
     pub action_unavailable_reason: Option<String>,
+    /// True when the server folder has a server-icon.png for the header.
+    pub has_icon: bool,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -450,6 +453,33 @@ pub struct ExtractView {
     pub path: String,
     pub entries: u32,
     pub bytes: u64,
+}
+
+/// Result of installing one plugin or mod file from a path on the node.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct FileInstallView {
+    pub path: String,
+    pub name: String,
+    pub destination: String,
+    pub replaced: bool,
+}
+
+/// Whether the server folder has a server-icon.png after a change.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct IconView {
+    pub has_icon: bool,
+}
+
+/// The server list MOTD for the Settings editor. `motd` keeps the § codes and
+/// the two real line breaks; the warnings and line lengths are computed here
+/// with the same helpers the desktop Server list card uses.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct MotdView {
+    pub motd: String,
+    pub warnings: Vec<String>,
+    pub line1_len: usize,
+    pub line2_len: usize,
+    pub line_limit: usize,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -3591,6 +3621,10 @@ impl PanelService {
                 }
                 Err(_) => (25565, server.memory_max_mb, None, None, None),
             };
+            let has_icon = node
+                .as_ref()
+                .map(|node| icon_present(node.as_ref(), server))
+                .unwrap_or(false);
             out.push(ServerSummary {
                 id: server.id.clone(),
                 name: server.name.clone(),
@@ -3615,6 +3649,7 @@ impl PanelService {
                 can_manage: access.can_manage(),
                 error,
                 action_unavailable_reason,
+                has_icon,
             });
         }
         Ok(out)
@@ -3787,6 +3822,7 @@ impl PanelService {
         relative: &str,
         expected: &str,
         text: &str,
+        props_hash: Option<&str>,
     ) -> Result<FileContent, PanelError> {
         let relative_path = safe_relative_path(relative)?;
         if relative_path.as_os_str().is_empty() {
@@ -3807,6 +3843,9 @@ impl PanelService {
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
         Self::require_control(&server, access)?;
         let node = self.node_for(&server)?;
+        if files::is_server_properties(&relative_path) {
+            check_properties_hash(node.as_ref(), &server, props_hash, PROPS_CONFLICT)?;
+        }
         node.write_file(&server.dir, &relative_path, expected, text)
             .map_err(map_file_error)?;
         let display = path_display(&relative_path);
@@ -6670,6 +6709,10 @@ pub struct PropertiesView {
     pub generate_structures: bool,
     pub level_seed: String,
     pub level_type: String,
+    /// SHA-256 of the raw server.properties file this copy was read from. The
+    /// Files tab sends it back before a raw save or delete so an edit made in
+    /// the meantime is refused, like the desktop Settings copy check.
+    pub raw_hash: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -6725,6 +6768,14 @@ pub struct StartupView {
     pub cpu_cores: u32,
     pub disk_limit_mb: u64,
     pub limit_warnings: Vec<String>,
+    /// Pro mode keeps the user's jar, folder and launch command.
+    pub pro_mode: bool,
+    /// Full custom launch arguments after the Java executable.
+    pub pro_launch_override: String,
+    /// Display-only launch command preview; None when the command is invalid.
+    pub command_preview: Option<String>,
+    /// Non-blocking warnings for the Pro launch, matching the desktop card.
+    pub pro_warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -6740,6 +6791,11 @@ pub struct StartupUpdate {
     pub jar: Option<String>,
     pub java_path: Option<String>,
     pub auto_restart: Option<bool>,
+    pub pro_mode: Option<bool>,
+    pub pro_launch_override: Option<String>,
+    /// Clears the custom launch and restores Crafthost's fixed launch defaults
+    /// before the other fields are applied, like the desktop reset button.
+    pub reset_launch: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -7530,6 +7586,7 @@ impl PanelService {
         user_id: &str,
         server_id: &str,
         relative: &str,
+        props_hash: Option<&str>,
     ) -> Result<(), PanelError> {
         let relative_path = safe_relative_path(relative)?;
         if relative_path.as_os_str().is_empty() {
@@ -7541,6 +7598,9 @@ impl PanelService {
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
         Self::require_delete(&server, access)?;
         let node = self.node_for(&server)?;
+        if files::is_server_properties(&relative_path) {
+            check_properties_hash(node.as_ref(), &server, props_hash, PROPS_DELETE_CONFLICT)?;
+        }
         node.delete_file(&server.dir, &relative_path)
             .map_err(map_file_error)?;
         self.record_audit(
@@ -7554,6 +7614,350 @@ impl PanelService {
         )?;
         Ok(())
     }
+
+    /// Copies one plugin or mod from a path on the node into plugins/ or mods/,
+    /// like the desktop Files tab. The source path and its size limit are checked
+    /// on the node, so the same code works for a remote server. An existing
+    /// destination is only replaced after the user confirms it.
+    pub fn install_file(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        source: &str,
+        destination: &str,
+        overwrite: bool,
+    ) -> Result<FileInstallView, PanelError> {
+        let destination = match destination.trim().to_ascii_lowercase().as_str() {
+            "plugins" => crate::files::InstallDestination::Plugins,
+            "mods" => crate::files::InstallDestination::Mods,
+            _ => {
+                return Err(PanelError::BadRequest(
+                    "Choose plugins or mods as the install folder.".to_string(),
+                ))
+            }
+        };
+        let source = source.trim().trim_matches('"');
+        if source.is_empty() {
+            return Err(PanelError::BadRequest(
+                "Enter the path to a .jar (or .zip for mods).".to_string(),
+            ));
+        }
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, user, access) = self.server_view(&data, user_id, server_id)?;
+        Self::require_control(&server, access)?;
+        let node = self.node_for(&server)?;
+        if node.status(&server.id).is_active() {
+            return Err(PanelError::Conflict(
+                "Stop the server before installing plugins or mods.".to_string(),
+            ));
+        }
+        let source_path = PathBuf::from(source);
+        let raw_name = source_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                PanelError::BadRequest("Enter a source file path with a file name.".to_string())
+            })?;
+        let name = crate::files::sanitize_install_name(raw_name)
+            .map_err(|error| PanelError::BadRequest(error.to_string()))?;
+        let extension = Path::new(&name)
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("");
+        if !destination.accepts(extension) {
+            let error = crate::files::InstallError::UnsupportedType {
+                name: name.clone(),
+                destination,
+            };
+            return Err(PanelError::BadRequest(error.to_string()));
+        }
+        let relative = crate::files::destination_relative(destination, &name)
+            .map_err(|error| PanelError::BadRequest(error.to_string()))?;
+        let exists = node
+            .list_files(&server.dir, Path::new(destination.folder()))
+            .map(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.kind == EntryKind::File && entry.name == name)
+            })
+            .unwrap_or(false);
+        if exists && !overwrite {
+            return Err(PanelError::Conflict(format!(
+                "{} already exists. Confirm replacing it.",
+                path_display(&relative)
+            )));
+        }
+        node.install_file(InstallFileRequest {
+            root: server.dir.clone(),
+            source: source_path,
+            relative: relative.clone(),
+            destination,
+            overwrite,
+        })
+        .map_err(map_file_error)?;
+        let display = path_display(&relative);
+        self.record_audit(
+            &user,
+            audit::action::FILE_EDIT,
+            &server.name,
+            &format!(
+                "Installed {name} into {} from the web panel",
+                destination.folder()
+            ),
+        )?;
+        Ok(FileInstallView {
+            path: display,
+            name,
+            destination: destination.folder().to_string(),
+            replaced: overwrite && exists,
+        })
+    }
+
+    fn motd_view(value: &str) -> MotdView {
+        let (line1, line2) = crate::motd::first_two_lines(value);
+        MotdView {
+            motd: value.to_string(),
+            warnings: crate::motd::warnings(value),
+            line1_len: crate::motd::visible_len(&line1),
+            line2_len: crate::motd::visible_len(&line2),
+            line_limit: crate::motd::LINE_LIMIT,
+        }
+    }
+
+    /// Reads the MOTD with § codes and real line breaks for the Settings
+    /// editor, using the same decoding as the desktop Server list card.
+    pub fn motd(&self, user_id: &str, server_id: &str) -> Result<MotdView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, _user, _access) = self.server_view(&data, user_id, server_id)?;
+        let node = self.node_for(&server)?;
+        let (_, properties) = server_properties_state(node.as_ref(), &server);
+        let value = crate::motd::decode(&properties.get_or("motd", "A Minecraft Server"));
+        Ok(Self::motd_view(&value))
+    }
+
+    /// Saves only the MOTD into server.properties, keeping every other key and
+    /// comment, like the desktop Server list card. Control access is enough.
+    pub fn update_motd(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        value: &str,
+    ) -> Result<MotdView, PanelError> {
+        if value.len() > 4000 || value.contains('\0') {
+            return Err(PanelError::BadRequest(
+                "The MOTD is too long or has an invalid character.".to_string(),
+            ));
+        }
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, user, access) = self.server_view(&data, user_id, server_id)?;
+        Self::require_control(&server, access)?;
+        let node = self.node_for(&server)?;
+        let (_, mut properties) = server_properties_state(node.as_ref(), &server);
+        properties.set("motd", crate::motd::encode(value));
+        // A malformed file with more than one motd key is reduced to one, the
+        // same cleanup motd::save_to does on the desktop path.
+        let mut seen = false;
+        properties.lines.retain(|line| match line {
+            crate::minecraft::PropLine::Entry(key, _) if key == "motd" => {
+                if seen {
+                    false
+                } else {
+                    seen = true;
+                    true
+                }
+            }
+            _ => true,
+        });
+        node.write_properties(&server.dir, &properties)
+            .map_err(PanelError::BadRequest)?;
+        self.record_audit(
+            &user,
+            audit::action::CONFIG_CHANGE,
+            &server.name,
+            "Edited the server MOTD from the web panel",
+        )?;
+        Ok(Self::motd_view(value))
+    }
+
+    /// Reads server-icon.png through the node for the Settings preview and the
+    /// server header. A missing icon is a 404, not an empty image.
+    pub fn icon(&self, user_id: &str, server_id: &str) -> Result<Vec<u8>, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, _user, _access) = self.server_view(&data, user_id, server_id)?;
+        let node = self.node_for(&server)?;
+        if !icon_present(node.as_ref(), &server) {
+            return Err(PanelError::NotFound(
+                "This server has no server icon yet.".to_string(),
+            ));
+        }
+        let relative = Path::new(SERVER_ICON_FILE);
+        let mut bytes = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let chunk = node
+                .download_file_chunk(
+                    &server.dir,
+                    relative,
+                    offset,
+                    files::TRANSFER_CHUNK_BYTES as u32,
+                )
+                .map_err(map_file_error)?;
+            let part = base64::engine::general_purpose::STANDARD
+                .decode(chunk.data.as_bytes())
+                .map_err(|_| {
+                    PanelError::Internal("The node returned invalid icon data.".to_string())
+                })?;
+            if part.is_empty() {
+                break;
+            }
+            offset += part.len() as u64;
+            bytes.extend_from_slice(&part);
+            if chunk.eof {
+                break;
+            }
+        }
+        if !bytes.starts_with(PNG_SIGNATURE) {
+            return Err(PanelError::BadRequest(
+                "server-icon.png is not a PNG file.".to_string(),
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// Accepts an image the browser already cropped to 64×64, converts it with
+    /// the same server_icon rules as the desktop and writes server-icon.png
+    /// through the node in bounded chunks. Control access is enough.
+    pub fn update_icon(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        data: &str,
+    ) -> Result<IconView, PanelError> {
+        let panel_data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, user, access) = self.server_view(&panel_data, user_id, server_id)?;
+        Self::require_control(&server, access)?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data.trim().as_bytes())
+            .map_err(|_| PanelError::BadRequest("The icon data is not valid.".to_string()))?;
+        let prepared = crate::server_icon::prepare_bytes(&bytes).map_err(PanelError::BadRequest)?;
+        let node = self.node_for(&server)?;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let upload_id = format!("{nonce:016x}{:08x}", std::process::id());
+        let total = prepared.png.len() as u64;
+        let mut offset = 0u64;
+        while offset < total {
+            let end = (offset as usize + files::TRANSFER_CHUNK_BYTES).min(prepared.png.len());
+            let last = end == prepared.png.len();
+            node.upload_file_chunk(FileUploadRequest {
+                root: server.dir.clone(),
+                relative: PathBuf::from(SERVER_ICON_FILE),
+                upload_id: upload_id.clone(),
+                offset,
+                total,
+                data: base64::engine::general_purpose::STANDARD
+                    .encode(&prepared.png[offset as usize..end]),
+                last,
+            })
+            .map_err(map_file_error)?;
+            offset = end as u64;
+        }
+        self.record_audit(
+            &user,
+            audit::action::CONFIG_CHANGE,
+            &server.name,
+            "Saved server-icon.png from the web panel",
+        )?;
+        Ok(IconView { has_icon: true })
+    }
+
+    /// Removes server-icon.png through the node. A missing icon is not an
+    /// error, like the desktop Remove icon button.
+    pub fn remove_icon(&self, user_id: &str, server_id: &str) -> Result<IconView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, user, access) = self.server_view(&data, user_id, server_id)?;
+        Self::require_control(&server, access)?;
+        let node = self.node_for(&server)?;
+        if icon_present(node.as_ref(), &server) {
+            node.delete_file(&server.dir, Path::new(SERVER_ICON_FILE))
+                .map_err(map_file_error)?;
+            self.record_audit(
+                &user,
+                audit::action::CONFIG_CHANGE,
+                &server.name,
+                "Removed server-icon.png from the web panel",
+            )?;
+        }
+        Ok(IconView { has_icon: false })
+    }
+}
+
+const SERVER_ICON_FILE: &str = "server-icon.png";
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+/// Same conflict texts as the desktop Files tab (src/ui/files.rs), with the
+/// panel's own next step: the Files editor reloads when the file is reopened.
+const PROPS_CONFLICT: &str = "server.properties differs from the copy Settings is holding. Save or reload it in Settings, then reopen this file.";
+const PROPS_DELETE_CONFLICT: &str = "server.properties differs from the copy Settings is holding. Save or reload it in Settings before deleting this file.";
+
+/// Reads the raw server.properties text once so the Settings view and its
+/// SHA-256 come from the same copy.
+fn server_properties_state(node: &dyn Node, server: &ServerConfig) -> (String, Properties) {
+    let raw = node
+        .read_file(&server.dir, Path::new("server.properties"))
+        .unwrap_or_default();
+    let properties = Properties::from_text(&raw);
+    (minecraft::sha256_hex(raw.as_bytes()), properties)
+}
+
+/// Refuses a raw Files tab write or delete while server.properties on the node
+/// differs from the Settings copy the browser sent back as `held_hash`. No
+/// hash means no Settings copy was loaded, so nothing can conflict.
+fn check_properties_hash(
+    node: &dyn Node,
+    server: &ServerConfig,
+    held_hash: Option<&str>,
+    conflict: &str,
+) -> Result<(), PanelError> {
+    let Some(held) = held_hash.filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    let current = node
+        .read_file(&server.dir, Path::new("server.properties"))
+        .unwrap_or_default();
+    if minecraft::sha256_hex(current.as_bytes()) != held {
+        return Err(PanelError::Conflict(conflict.to_string()));
+    }
+    Ok(())
+}
+
+fn icon_present(node: &dyn Node, server: &ServerConfig) -> bool {
+    node.list_files(&server.dir, Path::new(""))
+        .map(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.kind == EntryKind::File && entry.name == SERVER_ICON_FILE)
+        })
+        .unwrap_or(false)
+}
+
+/// The Pro launch override is free text with spaces, quotes and line breaks.
+/// It is stored as typed apart from outer whitespace.
+fn clean_launch_override(value: &str) -> Result<String, PanelError> {
+    let value = value.trim().to_string();
+    if value.len() > 4096 {
+        return Err(PanelError::BadRequest(
+            "The custom launch command is too long.".to_string(),
+        ));
+    }
+    if value.chars().any(|c| c == '\0' || c == '\n' || c == '\r') {
+        return Err(PanelError::BadRequest(
+            "The custom launch command must be one line.".to_string(),
+        ));
+    }
+    Ok(value)
 }
 
 /// Minecraft writes `:` and other special characters with a backslash escape
@@ -7589,7 +7993,7 @@ fn plain_level_type(value: &str) -> String {
 }
 
 impl PanelService {
-    fn properties_view(properties: &Properties) -> PropertiesView {
+    fn properties_view(properties: &Properties, raw_hash: String) -> PropertiesView {
         PropertiesView {
             port: properties.port(),
             motd: plain_property_value(&properties.get_or("motd", "A Minecraft Server")),
@@ -7614,6 +8018,7 @@ impl PanelService {
             generate_structures: properties.get_bool("generate-structures", true),
             level_seed: properties.get_or("level-seed", ""),
             level_type: plain_level_type(&properties.get_or("level-type", "minecraft:normal")),
+            raw_hash,
         }
     }
 
@@ -7622,8 +8027,8 @@ impl PanelService {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let (server, _user, _access) = self.server_view(&data, user_id, server_id)?;
         let node = self.node_for(&server)?;
-        let properties = Self::read_properties(node.as_ref(), &server);
-        Ok(Self::properties_view(&properties))
+        let (raw_hash, properties) = server_properties_state(node.as_ref(), &server);
+        Ok(Self::properties_view(&properties, raw_hash))
     }
 
     /// Applies validated server.properties changes and records the edit.
@@ -7637,7 +8042,7 @@ impl PanelService {
         let (server, user, access) = self.server_view(&data, user_id, server_id)?;
         Self::require_settings(&server, access)?;
         let node = self.node_for(&server)?;
-        let mut properties = Self::read_properties(node.as_ref(), &server);
+        let (_, mut properties) = server_properties_state(node.as_ref(), &server);
         if let Some(port) = update.port {
             if port == 0 {
                 return Err(PanelError::BadRequest(
@@ -7779,7 +8184,8 @@ impl PanelService {
             &server.name,
             "Edited server.properties from the web panel",
         )?;
-        Ok(Self::properties_view(&properties))
+        let (raw_hash, properties) = server_properties_state(node.as_ref(), &server);
+        Ok(Self::properties_view(&properties, raw_hash))
     }
 }
 
@@ -7906,7 +8312,7 @@ impl PanelService {
         )
         .unwrap_or_default();
         let runtime = node.server_java_runtime(server);
-        let java_options = node
+        let java_options: Vec<JavaOptionView> = node
             .scan_java(servers)
             .into_iter()
             .map(|install| JavaOptionView {
@@ -7915,6 +8321,35 @@ impl PanelService {
                 version: install.version,
             })
             .collect();
+        // The display preview names the Java executable the same way the
+        // desktop Pro card does: a configured path, the verified per-server
+        // runtime, or a clear unresolved placeholder.
+        let preview_java = if !server.java_path.trim().is_empty() {
+            server.java_path.clone()
+        } else if let Some(info) = &runtime {
+            info.java.to_string_lossy().into_owned()
+        } else {
+            "java (unresolved until a runtime is installed)".to_string()
+        };
+        let preview_major = runtime
+            .as_ref()
+            .filter(|info| {
+                info.java
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&preview_java)
+            })
+            .map(|info| info.manifest.major)
+            .or_else(|| {
+                java_options
+                    .iter()
+                    .find(|option| option.path.eq_ignore_ascii_case(&preview_java))
+                    .and_then(|option| option.major)
+            });
+        let command_preview =
+            crate::runtime::command_preview(&preview_java, server, preview_major).ok();
+        let runtime_major = runtime.as_ref().map(|info| info.manifest.major);
+        let runtime_java = runtime.map(|info| info.java.to_string_lossy().into_owned());
+        let java_major = runtime_major;
         StartupView {
             memory_min_mb: server.memory_min_mb,
             memory_max_mb: server.memory_max_mb,
@@ -7923,11 +8358,9 @@ impl PanelService {
             launch_args: server.launch_args.clone(),
             jar: server.jar.clone(),
             java_path: server.java_path.clone(),
-            java_major: runtime.as_ref().map(|info| info.manifest.major),
-            runtime_java: runtime.map(|info| info.java.to_string_lossy().into_owned()),
-            runtime_major: node
-                .server_java_runtime(server)
-                .map(|info| info.manifest.major),
+            java_major,
+            runtime_java,
+            runtime_major,
             java_options,
             auto_restart: server.auto_restart,
             eula_accepted: node
@@ -7937,6 +8370,10 @@ impl PanelService {
             cpu_cores: server.cpu_cores,
             disk_limit_mb: server.disk_limit_mb,
             limit_warnings,
+            pro_mode: server.pro_mode,
+            pro_launch_override: server.pro_launch_override.clone(),
+            command_preview,
+            pro_warnings: crate::pro::warnings(server),
         }
     }
 
@@ -7996,10 +8433,16 @@ impl PanelService {
         Self::require_settings(&server, access)?;
         let node = self.node_for(&server)?;
         let current = self.startup_view(node.as_ref(), &server, &data.config.servers);
-        let memory_min = update.memory_min_mb.unwrap_or(current.memory_min_mb);
-        let memory_max = update.memory_max_mb.unwrap_or(current.memory_max_mb);
-        let cpu_cores = update.cpu_cores.unwrap_or(current.cpu_cores);
-        let disk_limit_mb = update.disk_limit_mb.unwrap_or(current.disk_limit_mb);
+        // Reset first, then apply the fields sent with the same request, so
+        // the reset button can post only its flag.
+        let mut base = server.clone();
+        if update.reset_launch == Some(true) {
+            crate::pro::reset_to_defaults(&mut base);
+        }
+        let memory_min = update.memory_min_mb.unwrap_or(base.memory_min_mb);
+        let memory_max = update.memory_max_mb.unwrap_or(base.memory_max_mb);
+        let cpu_cores = update.cpu_cores.unwrap_or(base.cpu_cores);
+        let disk_limit_mb = update.disk_limit_mb.unwrap_or(base.disk_limit_mb);
         let host = self.host_for_server(node.as_ref(), &server);
         crate::limits::validate_limits(memory_min, memory_max, cpu_cores, disk_limit_mb, &host)
             .map_err(PanelError::BadRequest)?;
@@ -8016,54 +8459,72 @@ impl PanelService {
             .jvm_args
             .map(|value| clean_arg(value, "JVM arguments"))
             .transpose()?
-            .unwrap_or(current.jvm_args);
+            .unwrap_or(base.jvm_args.clone());
         let server_args = update
             .server_args
             .map(|value| clean_arg(value, "Server arguments"))
             .transpose()?
-            .unwrap_or(current.server_args);
+            .unwrap_or(base.server_args.clone());
         let launch_args = update
             .launch_args
             .map(|value| clean_arg(value, "Launch arguments"))
             .transpose()?
-            .unwrap_or(current.launch_args);
-        let mut jar = current.jar.clone();
+            .unwrap_or(base.launch_args.clone());
+        let pro_mode = update.pro_mode.unwrap_or(base.pro_mode);
+        let pro_launch_override = match update.pro_launch_override {
+            Some(value) => clean_launch_override(&value)?,
+            None => base.pro_launch_override.clone(),
+        };
+        let mut jar = base.jar.clone();
         if let Some(value) = update.jar {
-            let relative = safe_relative_path(value.trim())?;
-            if relative.as_os_str().is_empty() {
-                return Err(PanelError::BadRequest(
-                    "Enter the server jar file name.".to_string(),
-                ));
+            if pro_mode {
+                // Pro keeps the user's own jar path, which may be absolute or
+                // outside the server folder. Start preflights it instead.
+                let value = value.trim().to_string();
+                if value.len() > 1024 || value.chars().any(|c| c == '\0' || c == '\n' || c == '\r')
+                {
+                    return Err(PanelError::BadRequest(
+                        "The server jar path is too long or has a line break.".to_string(),
+                    ));
+                }
+                jar = value;
+            } else {
+                let relative = safe_relative_path(value.trim())?;
+                if relative.as_os_str().is_empty() {
+                    return Err(PanelError::BadRequest(
+                        "Enter the server jar file name.".to_string(),
+                    ));
+                }
+                let is_jar = relative
+                    .extension()
+                    .map(|ext| ext.eq_ignore_ascii_case("jar"))
+                    .unwrap_or(false);
+                if !is_jar {
+                    return Err(PanelError::BadRequest(
+                        "The server jar must end with .jar.".to_string(),
+                    ));
+                }
+                let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+                let file_name = relative
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let entries = node
+                    .list_files(&server.dir, parent)
+                    .map_err(map_file_error)?;
+                if !entries
+                    .iter()
+                    .any(|entry| entry.kind == EntryKind::File && entry.name == file_name)
+                {
+                    return Err(PanelError::BadRequest(format!(
+                        "{file_name} does not exist in the server folder."
+                    )));
+                }
+                jar = path_display(&relative);
             }
-            let is_jar = relative
-                .extension()
-                .map(|ext| ext.eq_ignore_ascii_case("jar"))
-                .unwrap_or(false);
-            if !is_jar {
-                return Err(PanelError::BadRequest(
-                    "The server jar must end with .jar.".to_string(),
-                ));
-            }
-            let parent = relative.parent().unwrap_or_else(|| Path::new(""));
-            let file_name = relative
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let entries = node
-                .list_files(&server.dir, parent)
-                .map_err(map_file_error)?;
-            if !entries
-                .iter()
-                .any(|entry| entry.kind == EntryKind::File && entry.name == file_name)
-            {
-                return Err(PanelError::BadRequest(format!(
-                    "{file_name} does not exist in the server folder."
-                )));
-            }
-            jar = path_display(&relative);
         }
-        let auto_restart = update.auto_restart.unwrap_or(current.auto_restart);
-        let mut java_path = current.java_path.clone();
+        let auto_restart = update.auto_restart.unwrap_or(base.auto_restart);
+        let mut java_path = base.java_path.clone();
         if let Some(value) = update.java_path {
             let value = value.trim().to_string();
             if !value.is_empty() {
@@ -8072,7 +8533,8 @@ impl PanelService {
                     .iter()
                     .any(|option| option.path == value)
                     || current.runtime_java.as_deref() == Some(value.as_str())
-                    || current.java_path == value;
+                    || current.java_path == value
+                    || base.java_path == value;
                 if !known {
                     return Err(PanelError::BadRequest(
                         "Choose a Java runtime that the node reported.".to_string(),
@@ -8096,6 +8558,8 @@ impl PanelService {
                 target.jar = jar.clone();
                 target.java_path = java_path.clone();
                 target.auto_restart = auto_restart;
+                target.pro_mode = pro_mode;
+                target.pro_launch_override = pro_launch_override.clone();
                 Ok(())
             })
             .map_err(PanelError::Internal)?;
@@ -10587,7 +11051,9 @@ mod tests {
         assert_eq!(renamed, "settings");
         assert!(server_dir.join("settings").is_dir());
         std::fs::write(server_dir.join("temp.txt"), b"temp").unwrap();
-        service.delete_entry("u-owner", "s1", "temp.txt").unwrap();
+        service
+            .delete_entry("u-owner", "s1", "temp.txt", None)
+            .unwrap();
         assert!(!server_dir.join("temp.txt").exists());
         let forbidden = service
             .create_folder("u-viewer", "s1", "", "nope")
@@ -10678,7 +11144,8 @@ mod tests {
                     "s1",
                     "plugins/config.yml",
                     "motd: Hello\n",
-                    "hacked"
+                    "hacked",
+                    None
                 )
                 .unwrap_err()
                 .status(),
@@ -10700,7 +11167,7 @@ mod tests {
         );
         assert_eq!(
             service
-                .delete_entry("u-viewer", "s1", "plugins/config.yml")
+                .delete_entry("u-viewer", "s1", "plugins/config.yml", None)
                 .unwrap_err()
                 .status(),
             403
@@ -10714,6 +11181,7 @@ mod tests {
                 "plugins/config.yml",
                 "motd: Hello\n",
                 "motd: Changed\n",
+                None,
             )
             .unwrap();
         service
@@ -10750,7 +11218,7 @@ mod tests {
             b"motd: Hi\n"
         );
         let delete_error = service
-            .delete_entry("u-operator", "s1", "extracted")
+            .delete_entry("u-operator", "s1", "extracted", None)
             .unwrap_err();
         assert_eq!(delete_error.status(), 403);
         assert!(
@@ -10772,16 +11240,18 @@ mod tests {
         );
 
         // Admin may delete files and whole folders recursively.
-        service.delete_entry("u-admin", "s1", "extracted").unwrap();
+        service
+            .delete_entry("u-admin", "s1", "extracted", None)
+            .unwrap();
         assert!(!server_dir.join("extracted").exists());
         service
-            .delete_entry("u-admin", "s1", "plugins/new.txt")
+            .delete_entry("u-admin", "s1", "plugins/new.txt", None)
             .unwrap();
         assert!(!server_dir.join("plugins/new.txt").exists());
 
         std::fs::create_dir_all(server_dir.join("old/region")).unwrap();
         std::fs::write(server_dir.join("old/region/r.mca"), b"r").unwrap();
-        service.delete_entry("u-owner", "s1", "old").unwrap();
+        service.delete_entry("u-owner", "s1", "old", None).unwrap();
         assert!(!server_dir.join("old").exists());
 
         let audit = store.snapshot().audit;

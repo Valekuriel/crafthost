@@ -43,7 +43,19 @@ pub fn prepare(path: &Path) -> Result<PreparedIcon, String> {
         ));
     }
     let bytes = fs::read(path).map_err(|error| format!("Could not read that image: {error}"))?;
-    let image = image::load_from_memory(&bytes).map_err(|_| {
+    prepare_bytes(&bytes)
+}
+
+/// The same conversion for an image the web panel already received in memory.
+/// Size and format rules match [`prepare`].
+pub fn prepare_bytes(bytes: &[u8]) -> Result<PreparedIcon, String> {
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(format!(
+            "That image is larger than {} MB. Pick a smaller file.",
+            MAX_SOURCE_BYTES / (1024 * 1024)
+        ));
+    }
+    let image = image::load_from_memory(bytes).map_err(|_| {
         "That file is not a PNG, JPEG or WebP image. Choose one of those formats; \
          Crafthost writes server-icon.png as PNG."
             .to_string()

@@ -1198,3 +1198,28 @@ body.modal-open { overflow: hidden; }
 .role-help-row { margin-top: 6px; }
 #members-invite-name { min-width: 160px; max-width: 220px; }
 .panel-subtitle { margin: 12px 0 4px; font-size: 13px; color: var(--label); }
+
+/* Server list MOTD and icon settings */
+.identity-grid { display: grid; grid-template-columns: minmax(0, 1fr) 200px; gap: 18px; align-items: start; margin-bottom: 14px; }
+.identity-motd textarea { width: 100%; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.identity-icon { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+.icon-preview { display: flex; align-items: center; justify-content: center; width: 96px; height: 96px; background: var(--card); border: 1px solid var(--line); }
+.icon-preview img { width: 64px; height: 64px; image-rendering: pixelated; }
+.identity-icon-actions { flex-wrap: wrap; gap: 6px; }
+.server-list-preview { margin-top: 10px; padding: 10px; background: #000; border: 1px solid var(--line); max-width: 420px; }
+.server-list-card { display: flex; align-items: center; gap: 10px; }
+.server-list-icon { width: 48px; height: 48px; flex: none; background: #1a1a1a; border: 1px solid #333; display: flex; align-items: center; justify-content: center; }
+.server-list-icon img { width: 48px; height: 48px; image-rendering: pixelated; }
+.server-list-text { min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; line-height: 1.3; }
+.server-list-name { color: #fff; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.server-list-motd { color: #fff; white-space: pre-wrap; overflow-wrap: anywhere; }
+.server-head-line { display: flex; align-items: center; gap: 10px; }
+.server-icon { width: 40px; height: 40px; image-rendering: pixelated; flex: none; border: 1px solid var(--line); }
+.install-file-form { margin: 10px 0 12px; padding: 10px; background: var(--card); border: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; }
+.install-file-form .create-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(120px, 1fr); gap: 8px; }
+.pro-section { border-top: 1px solid var(--line); margin-top: 6px; padding-top: 10px; }
+.pro-preview pre { margin: 4px 0 0; padding: 8px; background: var(--card); border: 1px solid var(--line); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+@media (max-width: 760px) {
+  .identity-grid { grid-template-columns: 1fr; }
+  .install-file-form .create-row { grid-template-columns: 1fr; }
+}

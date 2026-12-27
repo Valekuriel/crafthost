@@ -442,8 +442,11 @@
         <section id="no-server" class="empty muted">Select a server to open its console, files and backups.</section>
         <section id="server-view" hidden>
           <div class="server-head">
-            <div>
+            <div class="server-head-line">
+              <img id="server-icon" class="server-icon" alt="Server icon" width="40" height="40" hidden>
               <h2 id="server-title"></h2>
+            </div>
+            <div>
               <p id="server-meta" class="muted small"></p>
               <p id="server-action-reason" class="action-reason" role="status" hidden></p>
             </div>
@@ -680,9 +683,24 @@
               <button id="files-zip-button" class="btn small" type="button">Upload ZIP</button>
               <input id="files-zip-upload" type="file" accept=".zip,application/zip" hidden>
               <button id="files-mkdir" class="btn small" type="button">New folder</button>
+              <button id="files-install-button" class="btn small" type="button">Install file</button>
               <button id="files-refresh" class="btn small" type="button">Refresh</button>
             </div>
             <p id="files-limit-hint" class="muted small"></p>
+            <form id="files-install-form" class="install-file-form" hidden>
+              <strong>Install file from a path on the node</strong>
+              <p class="muted small">Copies a plugin (.jar) or mod (.jar or .zip) into the server folder. Enter a full path on the computer that runs this server. Stop the server before installing.</p>
+              <div class="create-row">
+                <div><label for="files-install-source">Source path on the node</label><input id="files-install-source" type="text" maxlength="1024" placeholder="C:\\mods\\my-plugin.jar or /srv/files/my-plugin.jar" required></div>
+                <div><label for="files-install-destination">Install into</label><select id="files-install-destination"><option value="plugins">plugins</option><option value="mods">mods</option></select></div>
+              </div>
+              <label class="check-field"><input id="files-install-overwrite" type="checkbox"> Replace an existing file with the same name</label>
+              <div class="inline-form">
+                <button id="files-install-submit" class="btn small primary" type="submit">Install file</button>
+                <button id="files-install-cancel" class="btn small" type="button">Cancel</button>
+              </div>
+              <p id="files-install-error" class="error" role="alert" hidden></p>
+            </form>
             <table class="dense">
               <thead><tr><th>Name</th><th>Size</th><th>Modified</th><th></th></tr></thead>
               <tbody id="file-rows"></tbody>
@@ -739,6 +757,36 @@
               <button id="server-name-save" class="btn small primary" type="submit">Save name</button>
             </form>
             <p id="server-name-error" class="error" role="alert" hidden></p>
+            <h3 class="panel-title">MOTD and server icon</h3>
+            <p class="muted small">These are the MOTD and icon players see in Minecraft's server list before they join. Saving writes this server's <code>server.properties</code> and <code>server-icon.png</code> now; players see the change after the next start.</p>
+            <p id="motd-note" class="muted small" role="status" hidden></p>
+            <div class="identity-grid">
+              <div class="identity-motd">
+                <label for="motd-text">MOTD (up to two lines)</label>
+                <textarea id="motd-text" rows="2" maxlength="2000" spellcheck="false"></textarea>
+                <p id="motd-lengths" class="muted small"></p>
+                <div id="motd-warnings" class="notice warning" role="status" hidden></div>
+                <div class="inline-form">
+                  <button id="motd-save" class="btn small primary" type="button">Save MOTD</button>
+                </div>
+                <p id="motd-error" class="error" role="alert" hidden></p>
+                <p class="muted small">Saving the MOTD or the server properties above replaces the Settings copy of <code>server.properties</code>, so the Files editor asks for a reload before it writes that file.</p>
+                <div id="motd-preview" class="server-list-preview" aria-label="Server list preview"></div>
+              </div>
+              <div class="identity-icon">
+                <div id="icon-preview-box" class="icon-preview"><span id="icon-preview-empty" class="muted small">No server icon yet</span></div>
+                <p id="icon-status" class="muted small"></p>
+                <input id="icon-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+                <div class="inline-form identity-icon-actions">
+                  <button id="icon-choose" class="btn small" type="button">Choose image</button>
+                  <button id="icon-save" class="btn small primary" type="button" hidden>Save icon</button>
+                  <button id="icon-cancel" class="btn small" type="button" hidden>Cancel</button>
+                  <button id="icon-remove" class="btn small danger" type="button" hidden>Remove icon</button>
+                </div>
+                <p id="icon-error" class="error" role="alert" hidden></p>
+                <p class="muted small">Choose a PNG, JPEG or WebP image. It is cropped to a square and written as 64×64 <code>server-icon.png</code>.</p>
+              </div>
+            </div>
             <h3 class="panel-title">Server properties</h3>
             <p class="muted small">These fields edit <code>server.properties</code>. Other keys remain unchanged. A running server applies the white-list toggle live; restart it to apply the other changes. RAM, Java and arguments are in Startup; backup times are in Schedules.</p>
             <form id="properties-form" class="grid-form">
@@ -833,6 +881,21 @@
                 <p id="startup-runtime" class="muted small"></p>
               </div>
               <label class="check-field wide-field"><input id="startup-auto-restart" type="checkbox"> Restart automatically after a crash</label>
+              <div class="pro-section wide-field">
+                <h4 class="panel-subtitle">Pro mode</h4>
+                <label class="check-field"><input id="startup-pro-mode" type="checkbox"> Enable Pro manual server setup</label>
+                <p class="muted small">Pro mode stops Crafthost from choosing or replacing this server's jar, folder or launch command, and from making config edits on its own. Start, stop, files, logs and the tunnel keep working. Java stays Crafthost-managed and hash-verified.</p>
+                <div class="form-field wide-field"><label for="startup-pro-launch">Custom launch command (Pro mode)</label><input id="startup-pro-launch" type="text" maxlength="4096" placeholder="Leave empty to let Crafthost build the command"></div>
+                <p class="muted small">A non-empty custom launch replaces Crafthost's memory, JVM, jar and server arguments with exactly the arguments you type. Crafthost passes them separately to Java and never runs a shell.</p>
+                <div class="inline-form">
+                  <button id="startup-reset-launch" class="btn small" type="button">Reset launch to Crafthost defaults</button>
+                </div>
+                <div id="startup-pro-warnings" class="notice warning" role="status" hidden></div>
+                <div id="startup-preview-wrap" class="pro-preview" hidden>
+                  <p class="muted small">Display-only command preview</p>
+                  <pre id="startup-preview"></pre>
+                </div>
+              </div>
               <p id="startup-error" class="error" role="alert" hidden></p>
               <div class="form-actions"><button id="startup-save" class="btn small primary" type="submit">Save startup</button></div>
             </form>
