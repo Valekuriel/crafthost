@@ -93,7 +93,7 @@ impl InstallDestination {
         }
     }
 
-    fn accepts(self, extension: &str) -> bool {
+    pub(crate) fn accepts(self, extension: &str) -> bool {
         match self {
             Self::Plugins => extension.eq_ignore_ascii_case("jar"),
             Self::Mods => {

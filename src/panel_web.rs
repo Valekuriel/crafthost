@@ -1449,6 +1449,33 @@ impl PanelWeb {
                 let view = self.service.update_properties(&user.id, &server_id, body)?;
                 HttpResponse::json(200, &view)
             }
+            ("GET", Some("motd"), None) => {
+                let view = self.service.motd(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("motd"), None) => {
+                let body: MotdBody = parse_json_body(request)?;
+                let view = self.service.update_motd(&user.id, &server_id, &body.motd)?;
+                HttpResponse::json(200, &view)
+            }
+            ("GET", Some("icon"), None) => {
+                let bytes = self.service.icon(&user.id, &server_id)?;
+                HttpResponse {
+                    status: 200,
+                    content_type: "image/png".to_string(),
+                    headers: vec![("cache-control".to_string(), "no-store".to_string())],
+                    body: bytes,
+                }
+            }
+            ("POST", Some("icon"), None) => {
+                let body: IconBody = parse_json_body(request)?;
+                let view = self.service.update_icon(&user.id, &server_id, &body.data)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("icon"), Some("remove")) => {
+                let view = self.service.remove_icon(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
             ("POST", Some("name"), None) => {
                 let body: ServerNameBody = parse_json_body(request)?;
                 let view = self
@@ -1664,9 +1691,24 @@ impl PanelWeb {
             }
             ("POST", Some("files"), Some("delete")) => {
                 let body: DeleteEntryBody = parse_json_body(request)?;
-                self.service
-                    .delete_entry(&user.id, &server_id, &body.path)?;
+                self.service.delete_entry(
+                    &user.id,
+                    &server_id,
+                    &body.path,
+                    body.props_hash.as_deref(),
+                )?;
                 HttpResponse::json(200, &json!({ "ok": true }))
+            }
+            ("POST", Some("files"), Some("install")) => {
+                let body: InstallFileBody = parse_json_body(request)?;
+                let view = self.service.install_file(
+                    &user.id,
+                    &server_id,
+                    &body.source,
+                    &body.destination,
+                    body.overwrite,
+                )?;
+                HttpResponse::json(200, &view)
             }
             ("POST", Some("files"), Some("extract")) => {
                 let body: ExtractZipBody = parse_json_body(request)?;
@@ -1698,9 +1740,14 @@ impl PanelWeb {
                             .text
                     }
                 };
-                let file = self
-                    .service
-                    .write_file(&user.id, &server_id, &body.path, &expected, &body.text)?;
+                let file = self.service.write_file(
+                    &user.id,
+                    &server_id,
+                    &body.path,
+                    &expected,
+                    &body.text,
+                    body.props_hash.as_deref(),
+                )?;
                 HttpResponse::json(200, &file)
             }
             ("GET", Some("file"), Some("download")) => {
@@ -2492,6 +2539,29 @@ struct WriteFileBody {
     #[serde(default)]
     expected: Option<String>,
     text: String,
+    /// SHA-256 of the server.properties copy Settings holds, when the browser
+    /// has one loaded. A raw save is refused while the file differs from it.
+    #[serde(default)]
+    props_hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct InstallFileBody {
+    source: String,
+    #[serde(default)]
+    destination: String,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+#[derive(Deserialize)]
+struct MotdBody {
+    motd: String,
+}
+
+#[derive(Deserialize)]
+struct IconBody {
+    data: String,
 }
 
 #[derive(Deserialize)]
@@ -2599,6 +2669,8 @@ struct RenameEntryBody {
 #[derive(Deserialize)]
 struct DeleteEntryBody {
     path: String,
+    #[serde(default)]
+    props_hash: Option<String>,
 }
 
 #[derive(Deserialize)]

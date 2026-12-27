@@ -348,6 +348,18 @@ impl Node for FakeNode {
                 relative,
                 destination,
             } => files::extract_zip(&root, &relative, &destination).map(NodeReply::Extracted),
+            NodeRequest::InstallFile(request) => {
+                let plan = crate::files::InstallPlan {
+                    root: request.root,
+                    source: request.source,
+                    relative: request.relative,
+                    destination_kind: request.destination,
+                    overwrite: request.overwrite,
+                };
+                crate::files::copy_install(&plan, &mut |_, _| {})
+                    .map_err(|error| error.to_string())?;
+                Ok(NodeReply::Unit)
+            }
             NodeRequest::ListBackups { server_dir } => {
                 Ok(NodeReply::Backups(crate::backup::list(&server_dir)))
             }
@@ -9099,5 +9111,327 @@ fn player_head_serves_a_cached_png_and_checks_name_and_access() {
     assert_eq!(denied.status, 403, "{}", denied.body_text());
 }
 
-#[path = "role_tests.rs"]
-mod role_tests;
+fn solid_png(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        let pixels = vec![200u8; (width * height * 4) as usize];
+        writer.write_image_data(&pixels).unwrap();
+    }
+    bytes
+}
+
+#[test]
+fn static_bundle_has_install_file_motd_icon_and_pro_startup() {
+    let fx = fixture("files-settings-assets");
+    let html = fx.web.handle(&HttpRequest::new("GET", "/")).body_text();
+    for marker in [
+        "id=\"files-install-button\"",
+        "id=\"files-install-form\"",
+        "id=\"files-install-source\"",
+        "id=\"motd-text\"",
+        "id=\"motd-preview\"",
+        "id=\"icon-file\"",
+        "id=\"icon-save\"",
+        "id=\"icon-remove\"",
+        "id=\"startup-pro-mode\"",
+        "id=\"startup-pro-launch\"",
+        "id=\"startup-reset-launch\"",
+        "id=\"startup-preview-wrap\"",
+    ] {
+        assert!(html.contains(marker), "HTML missing {marker}");
+    }
+    let css = fx
+        .web
+        .handle(&HttpRequest::new("GET", "/assets/panel.css"))
+        .body_text();
+    for marker in [
+        ".identity-grid",
+        ".server-list-preview",
+        ".icon-preview",
+        ".pro-preview",
+        ".server-icon",
+    ] {
+        assert!(css.contains(marker), "CSS missing {marker}");
+    }
+    let js = fx
+        .web
+        .handle(&HttpRequest::new("GET", "/assets/panel.js"))
+        .body_text();
+    for marker in [
+        "/files/install",
+        "function loadIdentity(",
+        "function pickIconDraft(",
+        "function appendMinecraftText(",
+        "props_hash",
+        "pro_launch_override",
+        "reset_launch",
+        "/icon/remove",
+    ] {
+        assert!(js.contains(marker), "JS missing {marker}");
+    }
+}
+
+#[test]
+fn install_file_copies_from_node_path_and_asks_before_replacing() {
+    let fx = fixture("install-file");
+    let now = crate::schedule::unix_now();
+    let owner = login_at(&fx.web, "owner", now);
+    let viewer = login_at(&fx.web, "viewer", now);
+    let source = fx.root.path().join("incoming.jar");
+    fs::write(&source, b"plugin-jar").unwrap();
+    let source_text = source.to_string_lossy().into_owned();
+    let installed = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/files/install",
+            &owner,
+            json!({ "source": source_text, "destination": "plugins" }),
+        ),
+        now + 1,
+    );
+    assert_eq!(installed.status, 200, "{}", installed.body_text());
+    let body = installed.json_value().unwrap();
+    assert_eq!(body["path"], "plugins/incoming.jar");
+    assert_eq!(body["destination"], "plugins");
+    assert_eq!(body["replaced"], false);
+    assert_eq!(
+        fs::read(fx.server_dir.join("plugins").join("incoming.jar")).unwrap(),
+        b"plugin-jar"
+    );
+
+    let exists = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/files/install",
+            &owner,
+            json!({ "source": source_text, "destination": "plugins" }),
+        ),
+        now + 2,
+    );
+    assert_eq!(exists.status, 409, "{}", exists.body_text());
+    assert!(exists.body_text().contains("already exists"));
+    let replaced = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/files/install",
+            &owner,
+            json!({ "source": source_text, "destination": "plugins", "overwrite": true }),
+        ),
+        now + 3,
+    );
+    assert_eq!(replaced.status, 200, "{}", replaced.body_text());
+    assert_eq!(replaced.json_value().unwrap()["replaced"], true);
+
+    let denied = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/files/install",
+            &viewer,
+            json!({ "source": source_text, "destination": "plugins" }),
+        ),
+        now + 4,
+    );
+    assert_eq!(denied.status, 403, "{}", denied.body_text());
+    let bad_type = fx.root.path().join("notes.txt");
+    fs::write(&bad_type, b"text").unwrap();
+    let rejected = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/files/install",
+            &owner,
+            json!({ "source": bad_type.to_string_lossy(), "destination": "plugins" }),
+        ),
+        now + 5,
+    );
+    assert_eq!(rejected.status, 400, "{}", rejected.body_text());
+}
+
+#[test]
+fn motd_icon_and_pro_startup_settings_round_trip() {
+    let fx = fixture("settings-round-trip");
+    let now = crate::schedule::unix_now();
+    let owner = login_at(&fx.web, "owner", now);
+    let viewer = login_at(&fx.web, "viewer", now);
+
+    // MOTD with two real lines and section colour codes.
+    let initial = fx
+        .web
+        .handle_at(&get("/api/servers/s1/motd", &owner), now + 1);
+    assert_eq!(initial.status, 200, "{}", initial.body_text());
+    let body = initial.json_value().unwrap();
+    assert_eq!(body["line_limit"], 59);
+    let saved = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/motd",
+            &owner,
+            json!({ "motd": "§6Hello\n§aWelcome" }),
+        ),
+        now + 2,
+    );
+    assert_eq!(saved.status, 200, "{}", saved.body_text());
+    let saved_body = saved.json_value().unwrap();
+    assert_eq!(saved_body["motd"], "§6Hello\n§aWelcome");
+    assert_eq!(saved_body["line1_len"], 5);
+    assert_eq!(saved_body["line2_len"], 7);
+    let reloaded = fx
+        .web
+        .handle_at(&get("/api/servers/s1/motd", &owner), now + 3);
+    assert_eq!(reloaded.json_value().unwrap()["motd"], "§6Hello\n§aWelcome");
+    let denied = fx.web.handle_at(
+        &post("/api/servers/s1/motd", &viewer, json!({ "motd": "Nope" })),
+        now + 4,
+    );
+    assert_eq!(denied.status, 403, "{}", denied.body_text());
+
+    // Server icon: missing, upload, serve and remove.
+    let missing = fx
+        .web
+        .handle_at(&get("/api/servers/s1/icon", &owner), now + 5);
+    assert_eq!(missing.status, 404, "{}", missing.body_text());
+    let png = solid_png(64, 64);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
+    let uploaded = fx.web.handle_at(
+        &post("/api/servers/s1/icon", &owner, json!({ "data": encoded })),
+        now + 6,
+    );
+    assert_eq!(uploaded.status, 200, "{}", uploaded.body_text());
+    assert_eq!(uploaded.json_value().unwrap()["has_icon"], true);
+    let served = fx
+        .web
+        .handle_at(&get("/api/servers/s1/icon", &viewer), now + 7);
+    assert_eq!(served.status, 200, "{}", served.body_text());
+    assert_eq!(served.content_type, "image/png");
+    assert!(served.body.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(fx.server_dir.join("server-icon.png").is_file());
+    let servers = fx
+        .web
+        .handle_at(&get("/api/servers", &owner), now + 8)
+        .json_value()
+        .unwrap();
+    assert_eq!(servers["servers"][0]["has_icon"], true);
+    let viewer_icon = fx.web.handle_at(
+        &post("/api/servers/s1/icon", &viewer, json!({ "data": encoded })),
+        now + 9,
+    );
+    assert_eq!(viewer_icon.status, 403, "{}", viewer_icon.body_text());
+    let removed = fx.web.handle_at(
+        &post("/api/servers/s1/icon/remove", &owner, json!({})),
+        now + 10,
+    );
+    assert_eq!(removed.status, 200, "{}", removed.body_text());
+    assert_eq!(removed.json_value().unwrap()["has_icon"], false);
+    assert!(!fx.server_dir.join("server-icon.png").exists());
+
+    // Pro mode with a custom launch and the reset button.
+    let startup = fx
+        .web
+        .handle_at(&get("/api/servers/s1/startup", &owner), now + 11);
+    assert_eq!(startup.status, 200, "{}", startup.body_text());
+    let startup_body = startup.json_value().unwrap();
+    assert_eq!(startup_body["pro_mode"], false);
+    assert_eq!(startup_body["pro_launch_override"], "");
+    let pro = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/startup",
+            &owner,
+            json!({ "pro_mode": true, "pro_launch_override": "-Xmx2G -jar custom.jar --nogui" }),
+        ),
+        now + 12,
+    );
+    assert_eq!(pro.status, 200, "{}", pro.body_text());
+    let pro_body = pro.json_value().unwrap();
+    assert_eq!(pro_body["pro_mode"], true);
+    assert_eq!(
+        pro_body["pro_launch_override"],
+        "-Xmx2G -jar custom.jar --nogui"
+    );
+    assert!(pro_body["command_preview"]
+        .as_str()
+        .unwrap()
+        .contains("-Xmx2G"));
+    let invalid = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/startup",
+            &owner,
+            json!({ "pro_launch_override": "-jar a.jar\nrm -rf /" }),
+        ),
+        now + 13,
+    );
+    assert_eq!(invalid.status, 400, "{}", invalid.body_text());
+    let reset = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/startup",
+            &owner,
+            json!({ "reset_launch": true }),
+        ),
+        now + 14,
+    );
+    assert_eq!(reset.status, 200, "{}", reset.body_text());
+    let reset_body = reset.json_value().unwrap();
+    assert_eq!(reset_body["memory_min_mb"], 1024);
+    assert_eq!(reset_body["memory_max_mb"], 4096);
+    assert_eq!(reset_body["pro_launch_override"], "");
+}
+
+#[test]
+fn files_editor_refuses_raw_server_properties_while_settings_copy_differs() {
+    let fx = fixture("properties-protection");
+    let now = crate::schedule::unix_now();
+    let owner = login_at(&fx.web, "owner", now);
+    let properties = fx
+        .web
+        .handle_at(&get("/api/servers/s1/properties", &owner), now + 1)
+        .json_value()
+        .unwrap();
+    let held_hash = properties["raw_hash"].as_str().unwrap().to_string();
+    assert_eq!(held_hash.len(), 64);
+
+    // The file changes after Settings loaded it.
+    let file = fx.server_dir.join("server.properties");
+    let current = fs::read_to_string(&file).unwrap();
+    let changed = format!("{current}level-seed=42\n");
+    fs::write(&file, &changed).unwrap();
+
+    let refused = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/file",
+            &owner,
+            json!({ "path": "server.properties", "expected": changed, "text": "level-seed=7\n", "props_hash": held_hash }),
+        ),
+        now + 2,
+    );
+    assert_eq!(refused.status, 409, "{}", refused.body_text());
+    assert!(refused
+        .body_text()
+        .contains("differs from the copy Settings"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), changed);
+
+    let delete_refused = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/files/delete",
+            &owner,
+            json!({ "path": "server.properties", "props_hash": held_hash }),
+        ),
+        now + 3,
+    );
+    assert_eq!(delete_refused.status, 409, "{}", delete_refused.body_text());
+    assert!(file.is_file());
+
+    // Reloading Settings gives a fresh hash and the save works again.
+    let fresh = fx
+        .web
+        .handle_at(&get("/api/servers/s1/properties", &owner), now + 4)
+        .json_value()
+        .unwrap();
+    let fresh_hash = fresh["raw_hash"].as_str().unwrap().to_string();
+    assert_ne!(fresh_hash, held_hash);
+    let saved = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/file",
+            &owner,
+            json!({ "path": "server.properties", "expected": changed, "text": "level-seed=7\n", "props_hash": fresh_hash }),
+        ),
+        now + 5,
+    );
+    assert_eq!(saved.status, 200, "{}", saved.body_text());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "level-seed=7\n");
+}

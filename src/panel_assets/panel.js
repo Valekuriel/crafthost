@@ -39,6 +39,9 @@
     properties: null,
     propertiesRequest: 0,
     propertiesLoadedFor: null,
+    motd: null,
+    iconDraft: null,
+    iconVersion: 0,
     startup: null,
     sharing: null,
     members: null,
@@ -1511,6 +1514,8 @@
     state.overview = null;
     state.properties = null;
     state.propertiesLoadedFor = null;
+    state.motd = null;
+    state.iconDraft = null;
     state.startup = null;
     state.sharing = null;
     state.members = null;
@@ -1554,6 +1559,15 @@
     if (!server) return;
     const pendingLabel = pendingActionLabel(server.id);
     const blocked = server.action_unavailable_reason || '';
+    const icon = $('server-icon');
+    if (server.has_icon) {
+      const source = `/api/servers/${encodeURIComponent(server.id)}/icon?v=${state.iconVersion}`;
+      if (icon.getAttribute('src') !== source) icon.src = source;
+      icon.hidden = false;
+    } else {
+      icon.hidden = true;
+      icon.removeAttribute('src');
+    }
     $('server-title').textContent = server.name;
     const meta = [
       server.software,
@@ -1950,6 +1964,7 @@
     if (tab === 'backups') loadBackups();
     if (tab === 'settings') {
       loadProperties();
+      loadIdentity();
       loadMembers();
       loadSharing();
     }
@@ -1964,7 +1979,7 @@
   function updateFilesControls() {
     const server = currentServer();
     const canChange = !!(server && server.can_control);
-    for (const id of ['files-upload-button', 'files-zip-button', 'files-mkdir']) {
+    for (const id of ['files-upload-button', 'files-zip-button', 'files-mkdir', 'files-install-button']) {
       $(id).disabled = !canChange;
     }
     $('files-limit-hint').textContent = canChange
@@ -2085,7 +2100,12 @@
           try {
             await api(`/api/servers/${encodeURIComponent(server.id)}/files/delete`, {
               method: 'POST',
-              body: { path: entry.path },
+              body: {
+                path: entry.path,
+                ...(entry.path === 'server.properties' && state.propertiesLoadedFor === server.id && state.properties && state.properties.raw_hash
+                  ? { props_hash: state.properties.raw_hash }
+                  : {}),
+              },
             });
             showNotice(`Deleted ${entry.name}.`);
             closeEditor();
@@ -2110,6 +2130,70 @@
     loadFiles(parts.join('/'));
   });
   $('files-refresh').addEventListener('click', () => loadFiles(state.filesPath));
+
+  // Files: install one plugin or mod from a path on the node. The node checks
+  // the source path and size, so this works for local and remote servers.
+  function closeInstallFile() {
+    $('files-install-form').hidden = true;
+    $('files-install-error').hidden = true;
+  }
+
+  $('files-install-button').addEventListener('click', () => {
+    const form = $('files-install-form');
+    const server = currentServer();
+    if (!server || !server.can_control) return;
+    form.hidden = !form.hidden;
+    $('files-install-error').hidden = true;
+    if (!form.hidden) {
+      const selected = $('files-install-destination');
+      selected.value = /fabric|forge|quilt|neoforge/i.test(server.software || '') ? 'mods' : 'plugins';
+      $('files-install-source').focus();
+    }
+  });
+  $('files-install-cancel').addEventListener('click', closeInstallFile);
+
+  async function submitInstallFile(server, source, destination, overwrite, button) {
+    button.disabled = true;
+    try {
+      const view = await api(`/api/servers/${encodeURIComponent(server.id)}/files/install`, {
+        method: 'POST',
+        body: { source, destination, overwrite },
+      });
+      $('files-install-error').hidden = true;
+      $('files-install-source').value = '';
+      $('files-install-overwrite').checked = false;
+      $('files-install-form').hidden = true;
+      showNotice(`${view.replaced ? 'Replaced' : 'Installed'} ${view.path}.`);
+      await loadFiles(state.filesPath);
+    } catch (error) {
+      if (error.status === 409 && !overwrite) {
+        const replace = window.confirm(`${error.message}\n\nReplace the existing file?`);
+        if (replace) {
+          await submitInstallFile(server, source, destination, true, button);
+          return;
+        }
+      }
+      if (error.status !== 401) {
+        $('files-install-error').textContent = error.message;
+        $('files-install-error').hidden = false;
+      }
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  $('files-install-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const server = currentServer();
+    if (!server) return;
+    const source = $('files-install-source').value.trim();
+    if (!source) {
+      $('files-install-error').textContent = 'Enter the path to a .jar (or .zip for mods).';
+      $('files-install-error').hidden = false;
+      return;
+    }
+    await submitInstallFile(server, source, $('files-install-destination').value, $('files-install-overwrite').checked, $('files-install-submit'));
+  });
 
   async function uploadFileTo(serverId, relative, file) {
     const uploadId = randomUploadId();
@@ -2275,9 +2359,17 @@
     const button = $('editor-save');
     button.disabled = true;
     try {
+      const heldHash = state.editor.path === 'server.properties' && state.propertiesLoadedFor === server.id && state.properties && state.properties.raw_hash
+        ? state.properties.raw_hash
+        : undefined;
       const data = await api(`/api/servers/${encodeURIComponent(server.id)}/file`, {
         method: 'POST',
-        body: { path: state.editor.path, expected: state.editor.original, text: $('editor-text').value },
+        body: {
+          path: state.editor.path,
+          expected: state.editor.original,
+          text: $('editor-text').value,
+          ...(heldHash ? { props_hash: heldHash } : {}),
+        },
       });
       state.editor.original = data.text;
       $('editor-hint').textContent = `${data.text.length} characters · Saved.`;
@@ -4128,6 +4220,317 @@
     }
   });
 
+  // Server list MOTD and icon (desktop Server list card equivalent).
+  const MOTD_COLORS = {
+    '0': '#000000', '1': '#0000AA', '2': '#00AA00', '3': '#00AAAA',
+    '4': '#AA0000', '5': '#AA00AA', '6': '#FFAA00', '7': '#AAAAAA',
+    '8': '#555555', '9': '#5555FF', 'a': '#55FF55', 'b': '#55FFFF',
+    'c': '#FF5555', 'd': '#FF55FF', 'e': '#FFFF55', 'f': '#FFFFFF',
+  };
+
+  function appendMinecraftText(container, text) {
+    let style = { color: '#FFFFFF', bold: false, italic: false, underline: false };
+    let buffer = '';
+    const flush = () => {
+      if (!buffer) return;
+      const span = el('span', '', buffer);
+      span.style.color = style.color;
+      if (style.bold) span.style.fontWeight = '700';
+      if (style.italic) span.style.fontStyle = 'italic';
+      if (style.underline) span.style.textDecoration = 'underline';
+      container.append(span);
+      buffer = '';
+    };
+    for (let index = 0; index < text.length; index += 1) {
+      const ch = text[index];
+      if (ch === '§' && index + 1 < text.length) {
+        const code = text[index + 1].toLowerCase();
+        if (Object.prototype.hasOwnProperty.call(MOTD_COLORS, code)) {
+          flush();
+          style = { ...style, color: MOTD_COLORS[code] };
+          index += 1;
+          continue;
+        }
+        if (code === 'l') { flush(); style = { ...style, bold: true }; index += 1; continue; }
+        if (code === 'o') { flush(); style = { ...style, italic: true }; index += 1; continue; }
+        if (code === 'n') { flush(); style = { ...style, underline: true }; index += 1; continue; }
+        if (code === 'r') {
+          flush();
+          style = { color: '#FFFFFF', bold: false, italic: false, underline: false };
+          index += 1;
+          continue;
+        }
+      }
+      buffer += ch;
+    }
+    flush();
+  }
+
+  function identityBlock(server) {
+    if (!server) return 'Select a server.';
+    if (!server.can_control) return 'View only: ask the server owner for control to change the MOTD or icon.';
+    if (server.action_unavailable_reason) return server.action_unavailable_reason;
+    return '';
+  }
+
+  function renderMotdEditor(data) {
+    const server = currentServer();
+    if (!server || !data) return;
+    const blockReason = identityBlock(server);
+    $('motd-text').value = data.motd || '';
+    $('motd-text').disabled = !!blockReason;
+    $('motd-save').disabled = !!blockReason;
+    $('motd-save').title = blockReason;
+    $('motd-lengths').textContent = `Line 1: ${data.line1_len} / ${data.line_limit} · Line 2: ${data.line2_len} / ${data.line_limit}`;
+    const warnings = $('motd-warnings');
+    warnings.replaceChildren();
+    for (const warning of data.warnings || []) warnings.append(el('div', '', warning));
+    warnings.hidden = !(data.warnings || []).length;
+    const [line1 = '', line2 = ''] = String(data.motd || '').split('\n');
+    const preview = $('motd-preview');
+    preview.replaceChildren();
+    const card = el('div', 'server-list-card');
+    const iconBox = el('div', 'server-list-icon');
+    if (server.has_icon) {
+      const img = document.createElement('img');
+      img.alt = '';
+      img.width = 48;
+      img.height = 48;
+      img.src = `/api/servers/${encodeURIComponent(server.id)}/icon?v=${state.iconVersion}`;
+      iconBox.append(img);
+    }
+    const textBox = el('div', 'server-list-text');
+    textBox.append(el('div', 'server-list-name', server.name));
+    const first = el('div', 'server-list-motd');
+    appendMinecraftText(first, line1);
+    const second = el('div', 'server-list-motd');
+    appendMinecraftText(second, line2);
+    textBox.append(first, second);
+    card.append(iconBox, textBox);
+    preview.append(card);
+  }
+
+  function renderIcon() {
+    const server = currentServer();
+    if (!server) return;
+    const blockReason = identityBlock(server);
+    const box = $('icon-preview-box');
+    box.replaceChildren();
+    const draft = state.iconDraft;
+    if (draft) {
+      const img = document.createElement('img');
+      img.alt = 'New server icon preview';
+      img.width = 64;
+      img.height = 64;
+      img.src = draft.dataUrl;
+      box.append(img);
+      $('icon-status').textContent = 'New icon - not saved yet';
+      $('icon-choose').disabled = true;
+      $('icon-save').hidden = false;
+      $('icon-save').disabled = !!blockReason;
+      $('icon-cancel').hidden = false;
+      $('icon-remove').hidden = true;
+    } else if (server.has_icon) {
+      const img = document.createElement('img');
+      img.alt = 'Current server icon';
+      img.width = 64;
+      img.height = 64;
+      img.src = `/api/servers/${encodeURIComponent(server.id)}/icon?v=${state.iconVersion}`;
+      box.append(img);
+      $('icon-status').textContent = 'Current icon';
+      $('icon-choose').disabled = !!blockReason;
+      $('icon-save').hidden = true;
+      $('icon-cancel').hidden = true;
+      $('icon-remove').hidden = !!blockReason;
+      $('icon-remove').disabled = !!blockReason;
+    } else {
+      box.append(el('span', 'muted small', 'No server icon yet'));
+      $('icon-status').textContent = '';
+      $('icon-choose').disabled = !!blockReason;
+      $('icon-save').hidden = true;
+      $('icon-cancel').hidden = true;
+      $('icon-remove').hidden = true;
+    }
+    $('icon-choose').title = blockReason;
+    $('icon-remove').title = blockReason;
+  }
+
+  function setIdentityError(id, message) {
+    const box = $(id);
+    box.textContent = message || '';
+    box.hidden = !message;
+  }
+
+  async function loadIdentity() {
+    const server = currentServer();
+    if (!server) return;
+    setIdentityError('motd-error', '');
+    setIdentityError('icon-error', '');
+    state.iconDraft = null;
+    $('icon-file').value = '';
+    renderIcon();
+    try {
+      state.motd = await api(`/api/servers/${encodeURIComponent(server.id)}/motd`);
+      const current = currentServer();
+      if (!current || current.id !== server.id) return;
+      renderMotdEditor(state.motd);
+    } catch (error) {
+      if (error.status !== 401) setIdentityError('motd-error', error.message);
+    }
+  }
+
+  $('motd-save').addEventListener('click', async () => {
+    const server = currentServer();
+    if (!server) return;
+    const blockReason = identityBlock(server);
+    if (blockReason) {
+      setIdentityError('motd-error', blockReason);
+      return;
+    }
+    const button = $('motd-save');
+    const focusTarget = document.activeElement;
+    button.disabled = true;
+    setIdentityError('motd-error', '');
+    try {
+      state.motd = await api(`/api/servers/${encodeURIComponent(server.id)}/motd`, {
+        method: 'POST',
+        body: { motd: $('motd-text').value },
+      });
+      renderMotdEditor(state.motd);
+      showNotice(server.active
+        ? 'MOTD saved. Restart the server to show it; /reload does not reload the MOTD.'
+        : 'MOTD saved. It shows the next time the server starts.');
+      await loadProperties();
+    } catch (error) {
+      if (error.status !== 401) {
+        setIdentityError('motd-error', error.message);
+        showNotice(error.message, true);
+      }
+    } finally {
+      button.disabled = false;
+      restoreSaveFocus(focusTarget, button);
+    }
+  });
+
+  function pickIconDraft(file) {
+    return new Promise((resolve, reject) => {
+      if (!/^image\/(png|jpeg|webp)$/.test(file.type)) {
+        reject(new Error('That file is not a PNG, JPEG or WebP image. Choose one of those formats; Crafthost writes server-icon.png as PNG.'));
+        return;
+      }
+      if (file.size > 16 * 1024 * 1024) {
+        reject(new Error('That image is larger than 16 MB. Pick a smaller file.'));
+        return;
+      }
+      const url = URL.createObjectURL(file);
+      const image = new Image();
+      image.onload = () => {
+        URL.revokeObjectURL(url);
+        const size = Math.min(image.naturalWidth, image.naturalHeight);
+        if (!size) {
+          reject(new Error('That image has no pixels. Pick another file.'));
+          return;
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = 64;
+        canvas.height = 64;
+        const context = canvas.getContext('2d');
+        context.imageSmoothingEnabled = true;
+        context.drawImage(image, (image.naturalWidth - size) / 2, (image.naturalHeight - size) / 2, size, size, 0, 0, 64, 64);
+        const dataUrl = canvas.toDataURL('image/png');
+        resolve({ dataUrl, base64: dataUrl.split(',')[1] || '' });
+      };
+      image.onerror = () => {
+        URL.revokeObjectURL(url);
+        reject(new Error('That image could not be read. Pick a PNG, JPEG or WebP image.'));
+      };
+      image.src = url;
+    });
+  }
+
+  $('icon-choose').addEventListener('click', () => {
+    if (identityBlock(currentServer())) return;
+    $('icon-file').click();
+  });
+  $('icon-file').addEventListener('change', async () => {
+    const input = $('icon-file');
+    const file = input.files && input.files[0];
+    input.value = '';
+    if (!file) return;
+    setIdentityError('icon-error', '');
+    try {
+      state.iconDraft = await pickIconDraft(file);
+      renderIcon();
+    } catch (error) {
+      setIdentityError('icon-error', error.message);
+    }
+  });
+  $('icon-cancel').addEventListener('click', () => {
+    state.iconDraft = null;
+    setIdentityError('icon-error', '');
+    renderIcon();
+  });
+  $('icon-save').addEventListener('click', async () => {
+    const server = currentServer();
+    if (!server || !state.iconDraft) return;
+    const blockReason = identityBlock(server);
+    if (blockReason) {
+      setIdentityError('icon-error', blockReason);
+      return;
+    }
+    const button = $('icon-save');
+    button.disabled = true;
+    setIdentityError('icon-error', '');
+    try {
+      await api(`/api/servers/${encodeURIComponent(server.id)}/icon`, {
+        method: 'POST',
+        body: { data: state.iconDraft.base64 },
+      });
+      state.iconDraft = null;
+      state.iconVersion += 1;
+      server.has_icon = true;
+      renderIcon();
+      renderMotdEditor(state.motd || { motd: $('motd-text').value, warnings: [], line1_len: 0, line2_len: 0, line_limit: 45 });
+      renderServerHeader();
+      showNotice(server.active
+        ? 'Icon saved. Restart the server to show it.'
+        : 'Icon saved. It shows the next time the server starts.');
+    } catch (error) {
+      if (error.status !== 401) {
+        setIdentityError('icon-error', error.message);
+        showNotice(error.message, true);
+      }
+    } finally {
+      renderIcon();
+    }
+  });
+  $('icon-remove').addEventListener('click', async () => {
+    const server = currentServer();
+    if (!server) return;
+    const blockReason = identityBlock(server);
+    if (blockReason) {
+      setIdentityError('icon-error', blockReason);
+      return;
+    }
+    if (!window.confirm('Remove server-icon.png from this server?')) return;
+    setIdentityError('icon-error', '');
+    try {
+      await api(`/api/servers/${encodeURIComponent(server.id)}/icon/remove`, { method: 'POST', body: {} });
+      state.iconDraft = null;
+      state.iconVersion += 1;
+      server.has_icon = false;
+      renderIcon();
+      renderMotdEditor(state.motd || { motd: $('motd-text').value, warnings: [], line1_len: 0, line2_len: 0, line_limit: 45 });
+      renderServerHeader();
+      showNotice('Server icon removed.');
+    } catch (error) {
+      if (error.status !== 401) {
+        setIdentityError('icon-error', error.message);
+        showNotice(error.message, true);
+      }
+    }
+  });
+
   async function loadProperties() {
     const server = currentServer();
     if (!server) return;
@@ -4256,6 +4659,15 @@
     $('startup-server-args').value = data.server_args || '';
     $('startup-launch-args').value = data.launch_args || '';
     $('startup-auto-restart').checked = !!data.auto_restart;
+    $('startup-pro-mode').checked = !!data.pro_mode;
+    $('startup-pro-launch').value = data.pro_launch_override || '';
+    const proWarnings = $('startup-pro-warnings');
+    proWarnings.replaceChildren();
+    for (const warning of data.pro_warnings || []) proWarnings.append(el('div', '', warning));
+    proWarnings.hidden = !(data.pro_warnings || []).length;
+    const previewWrap = $('startup-preview-wrap');
+    $('startup-preview').textContent = data.command_preview || '';
+    previewWrap.hidden = !data.command_preview;
     $('startup-eula-status').textContent = data.eula_accepted ? 'EULA accepted' : 'EULA not accepted';
     const acceptEula = $('startup-eula-accept');
     acceptEula.hidden = !!data.eula_accepted;
@@ -4333,6 +4745,8 @@
           launch_args: $('startup-launch-args').value,
           java_path: $('startup-java').value,
           auto_restart: $('startup-auto-restart').checked,
+          pro_mode: $('startup-pro-mode').checked,
+          pro_launch_override: $('startup-pro-launch').value,
         },
       });
       fillStartup(state.startup);
@@ -4350,6 +4764,31 @@
         button.disabled = !(serverNow && serverNow.can_settings);
       }
       restoreSaveFocus(focusTarget, button);
+    }
+  });
+
+  $('startup-reset-launch').addEventListener('click', async () => {
+    const server = currentServer();
+    if (!server) return;
+    if (!window.confirm('Reset the launch to Crafthost defaults? This clears the custom launch command and restores 1024 MB initial and 4096 MB maximum memory.')) return;
+    const button = $('startup-reset-launch');
+    button.disabled = true;
+    setFieldError('startup-error', '');
+    try {
+      state.startup = await api(`/api/servers/${encodeURIComponent(server.id)}/startup`, {
+        method: 'POST',
+        body: { reset_launch: true },
+      });
+      fillStartup(state.startup);
+      showNotice('Launch reset to Crafthost defaults.');
+      await loadServers();
+    } catch (error) {
+      if (error.status !== 401) {
+        setFieldError('startup-error', error.message);
+        showNotice(error.message, true);
+      }
+    } finally {
+      button.disabled = false;
     }
   });
 
