@@ -146,7 +146,7 @@ $tapCreateServer = @(149, 440)
 $probeCreateServer = @(80, 440)
 $tapSoftwareDropdown = @(170, 1031)
 $tapPaperOption = @(89, 1152)
-$tapStartAutomatically = @(44, 1633)
+$tapStartAutomatically = @(44, 1623)
 $tapCreateConfirm = @(103, 1710)
 $probeStartServerButton = @(77, 270)
 
@@ -682,18 +682,19 @@ function Wait-AmberAt([int]$x, [int]$y, [int]$timeoutSeconds, [string]$what) {
     return $false
 }
 
-# The emulator switches its default network from cellular to Wi-Fi a few
-# minutes after a cold boot. An update download that is running during that
-# switch is interrupted with "read error". Wait until DNS and a TCP-capable
-# network answer twice in a row before the update steps, so the first try has a
-# stable route. Best effort: a timeout only logs a warning.
+# The emulator starts on cellular and connects itself to Wi-Fi a few minutes
+# after a cold boot. When Wi-Fi takes over as the default network, every
+# running download drops with "Peer disconnected" (the update APK and the
+# Paper jar). The test therefore turns Wi-Fi off early and checks a real TCP
+# connect instead of ICMP ping, which the emulator network does not answer.
+# Best effort: a timeout only logs a warning.
 function Wait-EmulatorNetwork([int]$timeoutSeconds, [string]$context) {
     $deadline = (Get-Date).AddSeconds($timeoutSeconds)
     $lastLog = (Get-Date).AddSeconds(-15)
     $okStreak = 0
     while ((Get-Date) -lt $deadline) {
-        $ping = Invoke-Adb -Arguments @("shell", "ping", "-c", "1", "-W", "3", "crafthost.freebuff.site") -TimeoutSeconds 12
-        $reachable = (-not $ping.TimedOut) -and ($ping.ExitCode -eq 0) -and ((($ping.Output -join "`n")) -match '1 received')
+        $probe = Invoke-Adb -Arguments @("shell", "nc -w 8 crafthost.freebuff.site 443 < /dev/null; echo NCC=`$?") -TimeoutSeconds 20
+        $reachable = (-not $probe.TimedOut) -and ((($probe.Output -join "`n")) -match 'NCC=0')
         if ($reachable) {
             $okStreak += 1
             if ($okStreak -ge 2) {
@@ -852,6 +853,11 @@ try {
         }
         Write-Log "Android is ready on $($script:serial): boot completed and package service answers."
     }
+
+    # One stable network for the whole run: the AVD starts on cellular and
+    # auto-connects to Wi-Fi minutes later, which drops running downloads.
+    $wifiOff = Invoke-Adb -Arguments @("shell", "svc", "wifi", "disable") -TimeoutSeconds 20
+    Write-Log "Disabled emulator Wi-Fi to keep the cellular network stable (exit=$($wifiOff.ExitCode))."
 
     # Step 1: fresh install of 0.4.3.
     Write-Log "Step 1: install old APK $OldApkPath"

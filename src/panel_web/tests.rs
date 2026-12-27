@@ -963,7 +963,9 @@ fn automatic_theme_master_switch_and_individual_switches_persist() {
     assert_eq!(before_body["auto_themes"], true);
     assert_eq!(before_body["effective"], "pride");
     let themes = before_body["themes"].as_array().unwrap();
-    assert!(themes.iter().any(|theme| theme["id"] == "pride" && theme["enabled"] == true));
+    assert!(themes
+        .iter()
+        .any(|theme| theme["id"] == "pride" && theme["enabled"] == true));
     assert!(themes.iter().any(|theme| theme["id"] == "easter"));
     assert!(themes.iter().any(|theme| theme["id"] == "valentine"));
     assert!(themes.iter().all(|theme| theme["id"] != "winter"));
@@ -1076,7 +1078,11 @@ fn easter_and_valentine_themes_paint_the_panel_with_their_palettes() {
     let easter = fx.web.handle_at(&get("/api/appearance", &owner), 6_601);
     assert_eq!(easter.json_value().unwrap()["effective"], "easter");
     let css = fx.web.handle(&get("/assets/panel.css", &owner));
-    assert!(css.body_text().contains("--accent: #97d68d"), "{}", css.body_text());
+    assert!(
+        css.body_text().contains("--accent: #97d68d"),
+        "{}",
+        css.body_text()
+    );
     assert!(!css.body_text().contains("#d9a441"));
     crate::theme::set_theme_date_override(Some(
         chrono::NaiveDate::from_ymd_opt(2026, 2, 14).unwrap(),
@@ -1084,7 +1090,11 @@ fn easter_and_valentine_themes_paint_the_panel_with_their_palettes() {
     let valentine = fx.web.handle_at(&get("/api/appearance", &owner), 6_602);
     assert_eq!(valentine.json_value().unwrap()["effective"], "valentine");
     let css = fx.web.handle(&get("/assets/panel.css", &owner));
-    assert!(css.body_text().contains("--accent: #f4829c"), "{}", css.body_text());
+    assert!(
+        css.body_text().contains("--accent: #f4829c"),
+        "{}",
+        css.body_text()
+    );
     let access = fx.web.handle(&get("/access.css", &owner));
     assert!(access.body_text().contains("--accent: #f4829c"));
     crate::theme::set_theme_date_override(None);
