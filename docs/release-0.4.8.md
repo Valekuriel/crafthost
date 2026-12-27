@@ -205,7 +205,7 @@ cd crafthost-site
 bun test
 git add worker/index.js
 git commit -m "Add 0.4.8 stable release"
-git push origin main
+git push origin master
 # deploy the site with the usual site deploy tool (manifest.json)
 ```
 
