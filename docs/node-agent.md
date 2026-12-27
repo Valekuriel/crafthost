@@ -32,16 +32,21 @@ connects out to the panel over HTTPS and sends a heartbeat every 30 seconds.
 2. Open **Settings > Nodes > Open Nodes > Pair a node** and click
    **Create pairing code**. A short code such as `ABCD-EFGH` appears with a
    10-minute countdown and a progress bar. **New code** replaces it at once.
+   In the web panel, open **Nodes > Pair a node**. The panel runs the same
+   pairing gateway while the code is shown, shows the remaining time and
+   stops the gateway when the code is used, expires or the box is closed.
 3. On the device that becomes the node, open **Connect as node**: in the
-   Android app or the desktop app under **Settings > Node** (or the Hub entry
-   **Connect as node**). Enter the code and a device name, then click
-   **Connect**.
+   Android app, the desktop app under **Settings > Node** (or the Hub entry
+   **Connect as node**), or the web panel under **Nodes > Connect as node**.
+   Enter the code and a device name, then click **Connect**.
 
 The node finds the main computer on the local network (UDP discovery on port
 38413, plus the emulator host alias `10.0.2.2`), redeems the code over pinned
 TLS on the pairing gateway and saves `node_agent.json` plus the node token.
-The desktop app starts the outbound agent right away; the node appears in the
-node list with name, platform and load. The code works once, expires after 10
+The desktop app and the web panel start the outbound agent right away; the
+node appears in the node list with name, platform and load. In the web panel,
+**Nodes > Connect as node** also offers **Set up by hand** and **Stop node
+agent**, and a paired panel resumes the agent at its next start. The code works once, expires after 10
 minutes, and a wrong, used or expired code shows a clear message. While a code
 is active the main computer listens on HTTPS port 38413 on `127.0.0.1` and its
 LAN address; the node still opens **no** port and only connects outbound. The
@@ -64,6 +69,7 @@ desktop **Settings > Node**), expand **Set up by hand**, enter the main
 computer address and paste the node token, then click **Connect with token**.
 
 - Same computer as the panel: address `https://127.0.0.1:8443`.
+- In the web panel: **Nodes > Connect as node > Set up by hand**.
 - Another computer: the panel's reachable `https://` address (TLS reverse
   proxy or tunnel). Remote HTTPS uses the system trust store.
 - No port is opened on the node and no firewall rule is added.
@@ -132,6 +138,12 @@ a heartbeat.
 - Web panel: the **Nodes** table shows status, last response, server count,
   agent version, CPU, memory and free disk. Click **Refresh** to load the
   latest heartbeat. `offline` is shown after a clean stop or after the timeout.
+
+In the web panel, the Nodes table also offers **Disable**, **Enable** and
+**Reconnect** for remote nodes. Disable keeps the node record and stops using
+the node until it is enabled again; Reconnect probes the node at once instead
+of waiting for the next health check. The local node keeps these actions
+disabled with a reason.
 
 ## 5. Rotate a token
 

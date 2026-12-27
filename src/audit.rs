@@ -125,6 +125,7 @@ pub mod action {
     pub const NODE_ROTATE: &str = "node_rotate";
     pub const NODE_TEST: &str = "node_test";
     pub const NODE_DISABLE: &str = "node_disable";
+    pub const NODE_ENABLE: &str = "node_enable";
     pub const NODE_REMOVE: &str = "node_remove";
     pub const NODE_JOIN_TOKEN: &str = "node_join_token";
     pub const NODE_STATS: &str = "node_stats";
@@ -190,6 +191,7 @@ pub fn action_label(action: &str) -> &str {
         action::NODE_ROTATE => "Node token",
         action::NODE_TEST => "Node test",
         action::NODE_DISABLE => "Node disable",
+        action::NODE_ENABLE => "Node enable",
         action::NODE_REMOVE => "Node remove",
         action::NODE_JOIN_TOKEN => "Node join token",
         action::NODE_STATS => "Node capacity",

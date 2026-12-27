@@ -501,6 +501,12 @@ impl PanelWeb {
         self
     }
 
+    /// Starts the pairing gateway on loopback with a free port in tests.
+    pub fn with_pairing_loopback(mut self) -> Self {
+        self.service = self.service.clone().with_pairing_loopback();
+        self
+    }
+
     /// Uses a fixed Minecraft version list for the switch dialog in tests.
     pub fn with_switch_versions(mut self, versions: Vec<crate::minecraft::VersionEntry>) -> Self {
         self.service = self.service.clone().with_switch_versions(versions);
@@ -1297,6 +1303,91 @@ impl PanelWeb {
             let body: RemoveNodeBody = parse_json_body(request)?;
             let removed = self.service.remove_node(&user.id, &body.node_id)?;
             return Ok(HttpResponse::json(200, &removed));
+        }
+        if request.path == "/api/nodes/disable" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: NodeStateBody = parse_json_body(request)?;
+            let state = self
+                .service
+                .set_node_disabled(&user.id, &body.node_id, true)?;
+            return Ok(HttpResponse::json(200, &state));
+        }
+        if request.path == "/api/nodes/enable" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: NodeStateBody = parse_json_body(request)?;
+            let state = self
+                .service
+                .set_node_disabled(&user.id, &body.node_id, false)?;
+            return Ok(HttpResponse::json(200, &state));
+        }
+        if request.path == "/api/nodes/reconnect" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: NodeStateBody = parse_json_body(request)?;
+            let result = self.service.reconnect_node(&user.id, &body.node_id)?;
+            return Ok(HttpResponse::json(200, &result));
+        }
+        if request.path == "/api/nodes/pairing" {
+            return match method {
+                "GET" => {
+                    let code = self.service.pairing_code_status(&user.id, now)?;
+                    Ok(HttpResponse::json(200, &code))
+                }
+                "POST" => {
+                    let code = self.service.create_pairing_code(&user.id, now)?;
+                    Ok(HttpResponse::json(200, &code))
+                }
+                _ => Ok(method_not_allowed("GET, POST")),
+            };
+        }
+        if request.path == "/api/nodes/pairing/stop" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let code = self.service.stop_pairing_code(&user.id, now)?;
+            return Ok(HttpResponse::json(200, &code));
+        }
+        if request.path == "/api/node-role" {
+            if method != "GET" {
+                return Ok(method_not_allowed("GET"));
+            }
+            let role = self.service.node_role(&user.id)?;
+            return Ok(HttpResponse::json(200, &role));
+        }
+        if request.path == "/api/node-role/connect" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: ConnectNodeRoleBody = parse_json_body(request)?;
+            let role = self
+                .service
+                .connect_as_node_code(&user.id, &body.code, &body.name)?;
+            return Ok(HttpResponse::json(200, &role));
+        }
+        if request.path == "/api/node-role/connect-manual" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: ManualNodeRoleBody = parse_json_body(request)?;
+            let role = self.service.connect_as_node_manual(
+                &user.id,
+                &body.panel_url,
+                &body.token,
+                &body.name,
+            )?;
+            return Ok(HttpResponse::json(200, &role));
+        }
+        if request.path == "/api/node-role/stop" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let role = self.service.stop_node_agent(&user.id)?;
+            return Ok(HttpResponse::json(200, &role));
         }
         if request.path == "/api/servers/create-defaults" {
             if method != "GET" {
@@ -2697,6 +2788,29 @@ struct RemoveNodeBody {
 }
 
 #[derive(Deserialize)]
+struct NodeStateBody {
+    node_id: String,
+}
+
+#[derive(Deserialize)]
+struct ConnectNodeRoleBody {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ManualNodeRoleBody {
+    #[serde(default)]
+    panel_url: String,
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
 struct PreflightBody {
     #[serde(default)]
     node_id: String,
@@ -3864,7 +3978,7 @@ fn start_panel_with_port(
     port: u16,
     allow_ephemeral: bool,
 ) -> Result<PanelServer, String> {
-    start_panel_on(data_dir, port, allow_ephemeral, None, false, true)
+    start_panel_on(data_dir, port, allow_ephemeral, None, false, true, false)
 }
 
 fn start_panel_on(
@@ -3874,6 +3988,7 @@ fn start_panel_on(
     bind: Option<IpAddr>,
     pairing_gateway: bool,
     background: bool,
+    resume_agent: bool,
 ) -> Result<PanelServer, String> {
     if !allow_ephemeral {
         validate_port(port)?;
@@ -3919,6 +4034,14 @@ fn start_panel_on(
     ));
     let store = Arc::new(FsPanelStore::new(data_dir.clone()));
     let web = Arc::new(PanelWeb::new(store, nodes).with_data_dir(data_dir.clone()));
+    if resume_agent {
+        if let Err(error) = web.service().resume_node_agent() {
+            crate::applog::info(&format!(
+                "The saved node connection could not start: {}",
+                crate::redact::text(error.message())
+            ));
+        }
+    }
     let tls_identity = TlsIdentity::load_or_create(&data_dir, "panel", "crafthost-panel")?;
     let tls_config = crate::node::server_config(&tls_identity)?;
     let listener =
@@ -3953,7 +4076,7 @@ pub fn start_pairing_gateway(
 ) -> Result<PanelServer, String> {
     // Port 0 is only used by loopback tests; production uses the fixed pairing
     // port through `PairingGateway::start`.
-    start_panel_on(data_dir, port, port == 0, Some(bind), true, false)
+    start_panel_on(data_dir, port, port == 0, Some(bind), true, false, false)
 }
 
 /// Starts the HTTPS web panel on a specific bind address. A non-loopback
@@ -3964,7 +4087,7 @@ pub fn start_panel_with_bind(
     port: u16,
     bind: Option<IpAddr>,
 ) -> Result<PanelServer, String> {
-    start_panel_on(data_dir, port, false, bind, false, true)
+    start_panel_on(data_dir, port, false, bind, false, true, true)
 }
 
 /// Starts the HTTPS web panel on a free loopback port chosen by the OS. The

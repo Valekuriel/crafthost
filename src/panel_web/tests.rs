@@ -963,7 +963,9 @@ fn automatic_theme_master_switch_and_individual_switches_persist() {
     assert_eq!(before_body["auto_themes"], true);
     assert_eq!(before_body["effective"], "pride");
     let themes = before_body["themes"].as_array().unwrap();
-    assert!(themes.iter().any(|theme| theme["id"] == "pride" && theme["enabled"] == true));
+    assert!(themes
+        .iter()
+        .any(|theme| theme["id"] == "pride" && theme["enabled"] == true));
     assert!(themes.iter().any(|theme| theme["id"] == "easter"));
     assert!(themes.iter().any(|theme| theme["id"] == "valentine"));
     assert!(themes.iter().all(|theme| theme["id"] != "winter"));
@@ -1076,7 +1078,11 @@ fn easter_and_valentine_themes_paint_the_panel_with_their_palettes() {
     let easter = fx.web.handle_at(&get("/api/appearance", &owner), 6_601);
     assert_eq!(easter.json_value().unwrap()["effective"], "easter");
     let css = fx.web.handle(&get("/assets/panel.css", &owner));
-    assert!(css.body_text().contains("--accent: #97d68d"), "{}", css.body_text());
+    assert!(
+        css.body_text().contains("--accent: #97d68d"),
+        "{}",
+        css.body_text()
+    );
     assert!(!css.body_text().contains("#d9a441"));
     crate::theme::set_theme_date_override(Some(
         chrono::NaiveDate::from_ymd_opt(2026, 2, 14).unwrap(),
@@ -1084,7 +1090,11 @@ fn easter_and_valentine_themes_paint_the_panel_with_their_palettes() {
     let valentine = fx.web.handle_at(&get("/api/appearance", &owner), 6_602);
     assert_eq!(valentine.json_value().unwrap()["effective"], "valentine");
     let css = fx.web.handle(&get("/assets/panel.css", &owner));
-    assert!(css.body_text().contains("--accent: #f4829c"), "{}", css.body_text());
+    assert!(
+        css.body_text().contains("--accent: #f4829c"),
+        "{}",
+        css.body_text()
+    );
     let access = fx.web.handle(&get("/access.css", &owner));
     assert!(access.body_text().contains("--accent: #f4829c"));
     crate::theme::set_theme_date_override(None);
@@ -8920,6 +8930,443 @@ fn web_task_worker_runs_due_command_restart_and_backup_with_audit_and_results() 
         .unwrap()
         .iter()
         .any(|backup| backup["reason"] == "Scheduled"));
+}
+
+/// Panel fixture whose pairing gateway binds loopback with a free port, so a
+/// test never needs the fixed pairing port or a LAN address.
+fn pairing_fixture(name: &str) -> Fixture {
+    crate::theme::set_theme_date_override(Some(
+        chrono::NaiveDate::from_ymd_opt(2026, 3, 15).unwrap(),
+    ));
+    let root = Scratch::new(name);
+    let server_dir = root.path().join("server");
+    fs::create_dir_all(&server_dir).unwrap();
+    let data = test_data(&server_dir);
+    let store = Arc::new(MemoryPanelStore::new(data));
+    let node = Arc::new(FakeNode::new());
+    let web = PanelWeb::new(store.clone(), Arc::new(LocalNodes::new(node.clone())))
+        .with_pairing_loopback()
+        .with_switch_versions(test_versions())
+        .with_data_dir(root.path().to_path_buf());
+    Fixture {
+        root,
+        web: Arc::new(web),
+        store,
+        node,
+        server_dir,
+    }
+}
+
+#[test]
+fn pairing_code_endpoints_show_expire_replace_and_stop_the_code() {
+    let fx = pairing_fixture("web-node-pairing");
+    let now = crate::schedule::unix_now();
+    let owner = login_at(&fx.web, "owner", now);
+    let viewer = login_at(&fx.web, "viewer", now + 1);
+
+    let denied = fx
+        .web
+        .handle_at(&post("/api/nodes/pairing", &viewer, json!({})), now + 2);
+    assert_eq!(denied.status, 403, "{}", denied.body_text());
+    let denied_status = fx
+        .web
+        .handle_at(&get("/api/nodes/pairing", &viewer), now + 2);
+    assert_eq!(denied_status.status, 403);
+    let denied_stop = fx.web.handle_at(
+        &post("/api/nodes/pairing/stop", &viewer, json!({})),
+        now + 2,
+    );
+    assert_eq!(denied_stop.status, 403);
+
+    let created = fx
+        .web
+        .handle_at(&post("/api/nodes/pairing", &owner, json!({})), now + 3);
+    assert_eq!(created.status, 200, "{}", created.body_text());
+    let created = created.json_value().unwrap();
+    assert_eq!(created["has_code"], true);
+    assert_eq!(created["state"], "active");
+    let first_code = created["display_code"].as_str().unwrap().to_string();
+    assert_eq!(first_code.len(), 9, "{first_code}");
+    assert!(first_code.contains('-'), "{first_code}");
+    assert!(created["remaining_secs"].as_i64().unwrap() > 0);
+    assert!(created["remaining_secs"].as_i64().unwrap() <= crate::node::PAIRING_TTL_SECS);
+    let stored = fs::read_to_string(fx.root.path().join(crate::node::PANEL_PAIRING_FILE)).unwrap();
+    assert!(!stored.contains(&first_code), "raw code must not be stored");
+
+    let active = fx
+        .web
+        .handle_at(&get("/api/nodes/pairing", &owner), now + 4)
+        .json_value()
+        .unwrap();
+    assert_eq!(active["state"], "active");
+    assert_eq!(active["display_code"], first_code.as_str());
+
+    // A new code replaces the previous one at once.
+    let second = fx
+        .web
+        .handle_at(&post("/api/nodes/pairing", &owner, json!({})), now + 5)
+        .json_value()
+        .unwrap();
+    let second_code = second["display_code"].as_str().unwrap().to_string();
+    assert_ne!(second_code, first_code);
+    let codes = crate::node::PanelPairingCodes::load(fx.root.path()).unwrap();
+    assert_eq!(
+        codes.status(&first_code, now + 5),
+        crate::node::PanelPairingStatus::Expired
+    );
+    assert!(matches!(
+        codes.status(&second_code, now + 5),
+        crate::node::PanelPairingStatus::Active { .. }
+    ));
+
+    // After the 10 minute lifetime the code shows as expired.
+    let expired = fx
+        .web
+        .handle_at(&get("/api/nodes/pairing", &owner), now + 700)
+        .json_value()
+        .unwrap();
+    assert_eq!(expired["state"], "expired");
+    assert_eq!(expired["has_code"], true);
+    assert_eq!(expired["remaining_secs"], 0);
+
+    // Closing the pairing box stops the gateway and expires the unused code.
+    let stopped = fx
+        .web
+        .handle_at(
+            &post("/api/nodes/pairing/stop", &owner, json!({})),
+            now + 701,
+        )
+        .json_value()
+        .unwrap();
+    assert_eq!(stopped["has_code"], false);
+    assert_eq!(stopped["state"], "idle");
+    let codes = crate::node::PanelPairingCodes::load(fx.root.path()).unwrap();
+    assert_eq!(
+        codes.status(&second_code, now + 701),
+        crate::node::PanelPairingStatus::Expired
+    );
+    let actions = audit_actions(&fx.web);
+    assert!(actions.contains(&audit::action::NODE_JOIN_TOKEN.to_string()));
+}
+
+#[test]
+fn node_disable_enable_and_reconnect_work_over_http_with_rights_and_audit() {
+    let fx = fixture("web-node-state");
+    let now = crate::schedule::unix_now();
+    let owner = login_at(&fx.web, "owner", now);
+    let viewer = login_at(&fx.web, "viewer", now + 1);
+    let payload = json!({
+        "name": "Build box",
+        "address": "https://build.test",
+        "port": 38412,
+        "token": "",
+        "total_ram_mb": 4096,
+        "total_disk_mb": 20000,
+        "max_servers": 2
+    });
+    let created = fx
+        .web
+        .handle_at(&post("/api/nodes", &owner, payload), now + 2);
+    assert_eq!(created.status, 201, "{}", created.body_text());
+    let node_id = created.json_value().unwrap()["node_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let denied = fx.web.handle_at(
+        &post("/api/nodes/disable", &viewer, json!({ "node_id": node_id })),
+        now + 3,
+    );
+    assert_eq!(denied.status, 403);
+    let denied_reconnect = fx.web.handle_at(
+        &post(
+            "/api/nodes/reconnect",
+            &viewer,
+            json!({ "node_id": node_id }),
+        ),
+        now + 3,
+    );
+    assert_eq!(denied_reconnect.status, 403);
+
+    let disabled = fx.web.handle_at(
+        &post("/api/nodes/disable", &owner, json!({ "node_id": node_id })),
+        now + 4,
+    );
+    assert_eq!(disabled.status, 200, "{}", disabled.body_text());
+    let disabled = disabled.json_value().unwrap();
+    assert_eq!(disabled["status"], "disabled");
+    assert_eq!(disabled["node_id"], node_id.as_str());
+    assert!(disabled["message"].as_str().unwrap().contains("disabled"));
+    let stored = fx
+        .store
+        .snapshot()
+        .nodes
+        .into_iter()
+        .find(|record| record.id == node_id)
+        .unwrap();
+    assert!(stored.is_disabled());
+
+    let listed = fx
+        .web
+        .handle_at(&get("/api/nodes", &owner), now + 5)
+        .json_value()
+        .unwrap();
+    let node = listed["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["id"] == node_id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(node["status"], "disabled");
+
+    let reconnect_blocked = fx.web.handle_at(
+        &post(
+            "/api/nodes/reconnect",
+            &owner,
+            json!({ "node_id": node_id }),
+        ),
+        now + 6,
+    );
+    assert_eq!(reconnect_blocked.status, 400);
+    assert!(
+        reconnect_blocked
+            .body_text()
+            .contains("Enable it before reconnecting"),
+        "{}",
+        reconnect_blocked.body_text()
+    );
+    let again = fx.web.handle_at(
+        &post("/api/nodes/disable", &owner, json!({ "node_id": node_id })),
+        now + 6,
+    );
+    assert_eq!(again.status, 400);
+    assert!(again.body_text().contains("already disabled"));
+
+    let enabled = fx.web.handle_at(
+        &post("/api/nodes/enable", &owner, json!({ "node_id": node_id })),
+        now + 7,
+    );
+    assert_eq!(enabled.status, 200, "{}", enabled.body_text());
+    let enabled = enabled.json_value().unwrap();
+    assert_eq!(enabled["status"], "offline");
+    assert!(enabled["message"].as_str().unwrap().contains("enabled"));
+    let stored = fx
+        .store
+        .snapshot()
+        .nodes
+        .into_iter()
+        .find(|record| record.id == node_id)
+        .unwrap();
+    assert!(!stored.is_disabled());
+    let enabled_again = fx.web.handle_at(
+        &post("/api/nodes/enable", &owner, json!({ "node_id": node_id })),
+        now + 7,
+    );
+    assert_eq!(enabled_again.status, 400);
+    assert!(enabled_again.body_text().contains("not disabled"));
+
+    // The test node directory has no remote agent, so Reconnect reports the
+    // node as unreachable instead of waiting for the health thread.
+    let reconnect = fx.web.handle_at(
+        &post(
+            "/api/nodes/reconnect",
+            &owner,
+            json!({ "node_id": node_id }),
+        ),
+        now + 8,
+    );
+    assert_eq!(reconnect.status, 200, "{}", reconnect.body_text());
+    let reconnect = reconnect.json_value().unwrap();
+    assert_eq!(reconnect["ok"], false);
+    assert!(reconnect["message"]
+        .as_str()
+        .unwrap()
+        .contains("Not reachable"));
+    let local = fx.web.handle_at(
+        &post(
+            "/api/nodes/reconnect",
+            &owner,
+            json!({ "node_id": "local" }),
+        ),
+        now + 8,
+    );
+    assert_eq!(local.status, 400);
+    assert!(local.body_text().contains("always reachable"));
+    let local_disable = fx.web.handle_at(
+        &post("/api/nodes/disable", &owner, json!({ "node_id": "local" })),
+        now + 8,
+    );
+    assert_eq!(local_disable.status, 400);
+    assert!(local_disable
+        .body_text()
+        .contains("local node cannot be disabled"));
+
+    let actions = audit_actions(&fx.web);
+    assert!(actions.contains(&audit::action::NODE_DISABLE.to_string()));
+    assert!(actions.contains(&audit::action::NODE_ENABLE.to_string()));
+    assert!(actions.contains(&audit::action::NODE_TEST.to_string()));
+}
+
+#[test]
+fn connect_as_node_endpoints_pair_show_stop_and_reject_bad_input() {
+    let fx = pairing_fixture("web-node-role");
+    let now = crate::schedule::unix_now();
+    let owner = login_at(&fx.web, "owner", now);
+    let viewer = login_at(&fx.web, "viewer", now + 1);
+
+    let denied = fx.web.handle_at(&get("/api/node-role", &viewer), now + 2);
+    assert_eq!(denied.status, 403);
+    let denied_connect = fx.web.handle_at(
+        &post(
+            "/api/node-role/connect",
+            &viewer,
+            json!({ "code": "ABCD-EFGH" }),
+        ),
+        now + 2,
+    );
+    assert_eq!(denied_connect.status, 403);
+
+    let initial = fx
+        .web
+        .handle_at(&get("/api/node-role", &owner), now + 3)
+        .json_value()
+        .unwrap();
+    assert_eq!(initial["paired"], false);
+    assert_eq!(initial["running"], false);
+
+    let empty = fx.web.handle_at(
+        &post("/api/node-role/connect", &owner, json!({ "code": "" })),
+        now + 4,
+    );
+    assert_eq!(empty.status, 400);
+    assert!(empty.body_text().contains("Enter the pairing code"));
+    let bad_code = fx.web.handle_at(
+        &post("/api/node-role/connect", &owner, json!({ "code": "bad" })),
+        now + 4,
+    );
+    assert_eq!(bad_code.status, 400);
+    assert!(bad_code.body_text().contains("not valid"));
+
+    let no_url = fx.web.handle_at(
+        &post(
+            "/api/node-role/connect-manual",
+            &owner,
+            json!({ "panel_url": "", "token": "" }),
+        ),
+        now + 5,
+    );
+    assert_eq!(no_url.status, 400);
+    assert!(no_url
+        .body_text()
+        .contains("Enter the address of the main computer"));
+    let plain_http = fx.web.handle_at(
+        &post(
+            "/api/node-role/connect-manual",
+            &owner,
+            json!({ "panel_url": "http://example.com:8443", "token": "a".repeat(64) }),
+        ),
+        now + 5,
+    );
+    assert_eq!(plain_http.status, 400);
+    assert!(plain_http.body_text().contains("https://"));
+    let bad_token = fx.web.handle_at(
+        &post(
+            "/api/node-role/connect-manual",
+            &owner,
+            json!({ "panel_url": "https://example.com:8443", "token": "short" }),
+        ),
+        now + 5,
+    );
+    assert_eq!(bad_token.status, 400);
+    assert!(bad_token.body_text().contains("node token is not valid"));
+
+    // A loopback HTTPS address pins the local panel certificate; the loopback
+    // HTTP form saves the connection and starts the outbound agent at once.
+    let token = "a".repeat(64);
+    let connected = fx.web.handle_at(
+        &post(
+            "/api/node-role/connect-manual",
+            &owner,
+            json!({ "panel_url": "http://127.0.0.1:1", "token": token, "name": "Test box" }),
+        ),
+        now + 6,
+    );
+    assert_eq!(connected.status, 200, "{}", connected.body_text());
+    let connected = connected.json_value().unwrap();
+    assert_eq!(connected["paired"], true);
+    assert_eq!(connected["running"], true);
+    assert_eq!(connected["name"], "Test box");
+    assert_eq!(connected["panel_url"], "http://127.0.0.1:1");
+    assert!(fx.root.path().join("node_agent.json").is_file());
+    let saved = crate::node::NodeAgentSettings::load(fx.root.path())
+        .unwrap()
+        .expect("node agent settings saved");
+    assert_eq!(saved.panel_url, "http://127.0.0.1:1");
+    assert_eq!(saved.name, "Test box");
+
+    let status = fx
+        .web
+        .handle_at(&get("/api/node-role", &owner), now + 7)
+        .json_value()
+        .unwrap();
+    assert_eq!(status["paired"], true);
+    assert_eq!(status["running"], true);
+
+    let stopped = fx
+        .web
+        .handle_at(&post("/api/node-role/stop", &owner, json!({})), now + 8)
+        .json_value()
+        .unwrap();
+    assert_eq!(stopped["paired"], true);
+    assert_eq!(stopped["running"], false);
+}
+
+#[test]
+fn static_bundle_has_node_pairing_role_and_state_controls() {
+    let fx = fixture("web-node-assets");
+    let html = fx.web.handle(&HttpRequest::new("GET", "/")).body_text();
+    let js = fx
+        .web
+        .handle(&HttpRequest::new("GET", "/assets/panel.js"))
+        .body_text();
+    for marker in [
+        "id=\"node-pairing-create\"",
+        "id=\"node-role-open\"",
+        "id=\"node-pairing-box\"",
+        "id=\"node-pairing-code\"",
+        "id=\"node-pairing-status\"",
+        "id=\"node-role-box\"",
+        "id=\"node-role-code-form\"",
+        "id=\"node-role-manual-form\"",
+        "id=\"node-role-stop\"",
+        "Pair a node",
+        "Connect as node",
+    ] {
+        assert!(html.contains(marker), "missing {marker} in index.html");
+    }
+    for marker in [
+        "/api/nodes/disable",
+        "/api/nodes/enable",
+        "/api/nodes/reconnect",
+        "/api/nodes/pairing",
+        "/api/nodes/pairing/stop",
+        "/api/node-role/connect-manual",
+        "/api/node-role/stop",
+        "changeNodeEnabled",
+        "reconnectNode",
+        "createNodePairing",
+        "closeNodePairing",
+        "renderNodeRole",
+    ] {
+        assert!(js.contains(marker), "missing {marker} in panel.js");
+    }
+    let css = fx
+        .web
+        .handle(&HttpRequest::new("GET", "/assets/panel.css"))
+        .body_text();
+    assert!(css.contains(".node-pairing-box"), "missing pairing CSS");
+    assert!(css.contains(".pairing-code"), "missing pairing code CSS");
 }
 
 #[path = "role_tests.rs"]

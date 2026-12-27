@@ -98,7 +98,8 @@ listener on `127.0.0.1:38412`; `node pair` prints a short-lived pairing code,
 stores the derived node token in `node_token` and opens no socket. In the app,
 **Settings > Nodes > Open Nodes > Pair a node** creates a 10-minute single-use
 code that the Android app or a second computer enters under **Connect as node**
-(**Settings > Node** or the Hub). The desktop gateway listens on HTTPS port
+(**Settings > Node** or the Hub), or in the web panel under **Nodes > Pair a
+node** and **Nodes > Connect as node**. The desktop gateway listens on HTTPS port
 38413 on loopback and the LAN address while a code is active; the node opens no
 port and connects outbound. The older manual forms are under **Advanced**.
 On a shared machine, sign out with `crafthost logout`.
