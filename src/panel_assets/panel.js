@@ -21,6 +21,8 @@
     noticeTimer: null,
     mobileView: 'dashboard',
     nodesLoaded: false,
+    libraryOpen: false,
+    dashboard: null,
     createDefaultsLoaded: false,
     feedbackSending: false,
     accounts: [],
@@ -72,6 +74,7 @@
     connectionLost: false,
   };
 
+  let dashboardTimer = null;
   let createPreflight = null;
   let createPreflightSeq = 0;
   let createPreflightTimer = null;
@@ -573,6 +576,7 @@
     if (state.selectedId) renderServerHeader();
     renderMobileDashboard();
     populateMobileServerSelect();
+    if (libraryVisible()) loadDashboard();
     refreshActiveTab();
   }
 
@@ -605,13 +609,21 @@
     noServer.textContent = state.servers.length === 0
       ? 'No servers yet. Use Create server on a node below, or ask an owner to give you access.'
       : 'Select a server to open its console, files and backups.';
-    if (!state.selectedId && state.servers.length > 0) {
-      selectServer(state.servers[0].id);
-    } else if (state.selectedId) {
-      renderServerHeader();
+    if (!state.selectedId) {
+      if (isNarrowLayout()) {
+        if (state.servers.length > 0) {
+          selectServer(state.servers[0].id);
+        } else {
+          $('server-view').hidden = true;
+          noServer.hidden = false;
+        }
+      } else {
+        // The wide layout opens on the server cards and the panel-wide
+        // dashboard, like the desktop library. A server opens on click.
+        openLibrary();
+      }
     } else {
-      $('server-view').hidden = true;
-      noServer.hidden = false;
+      renderServerHeader();
     }
     renderMobileDashboard();
     populateMobileServerSelect();
@@ -1265,6 +1277,58 @@
     }
   });
 
+  // Library view: server cards and the panel-wide overview. On the phone the
+  // library is the Servers dashboard tab; on the wide layout it is its own
+  // view in the content area, opened by All servers or when no server is open.
+  function isNarrowLayout() {
+    return typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 820px)').matches;
+  }
+
+  function libraryVisible() {
+    return isNarrowLayout() ? state.mobileView === 'dashboard' : state.libraryOpen;
+  }
+
+  function setLibraryOpen(open) {
+    state.libraryOpen = open;
+    $('app-view').dataset.library = open ? 'open' : 'closed';
+    if (open) {
+      $('mobile-dashboard').hidden = false;
+      loadDashboard();
+    } else {
+      stopDashboardPoll();
+      if (!isNarrowLayout()) $('mobile-dashboard').hidden = true;
+    }
+  }
+
+  function closeLibrary() {
+    if (state.libraryOpen || $('app-view').dataset.library === 'open') setLibraryOpen(false);
+  }
+
+  function openLibrary() {
+    if (isNarrowLayout()) {
+      setMobileView('dashboard');
+      return;
+    }
+    state.selectedId = null;
+    stopConsole();
+    $('server-view').hidden = true;
+    $('no-server').hidden = true;
+    renderServers();
+    renderMobileDashboard();
+    setLibraryOpen(true);
+  }
+
+  function openCreateServer() {
+    if (isNarrowLayout()) {
+      setMobileView('create');
+      return;
+    }
+    const box = $('create-server-box');
+    box.open = true;
+    box.scrollIntoView({ block: 'nearest' });
+    $('create-name').focus();
+  }
+
   // Mobile navigation and Dashboard
   function setMobileView(view) {
     if (state.user && state.user.must_change_password) view = 'account';
@@ -1279,18 +1343,148 @@
       if (active) button.setAttribute('aria-current', 'page');
       else button.removeAttribute('aria-current');
     }
+    if (view === 'accounts' || view === 'audit' || view === 'account') closeLibrary();
     $('mobile-dashboard').hidden = view !== 'dashboard';
     $('mobile-server-bar').hidden = view !== 'servers' || state.servers.length === 0;
     $('accounts-view').hidden = view !== 'accounts';
     $('audit-view').hidden = view !== 'audit';
     $('account-view').hidden = view !== 'account';
-    if (view === 'dashboard') renderMobileDashboard();
+    if (view !== 'dashboard') stopDashboardPoll();
+    if (view === 'dashboard') {
+      renderMobileDashboard();
+      if (isNarrowLayout()) loadDashboard();
+    }
     if (view === 'servers') populateMobileServerSelect();
     if (view === 'create') $('create-server-box').open = true;
     if ((view === 'nodes' || view === 'create') && !state.nodesLoaded) loadNodes();
     if (view === 'accounts') loadAccounts();
     if (view === 'audit') loadAudit();
     if (view === 'account') loadAccount();
+  }
+
+  // Panel-wide overview: server counts plus live host load and peaks.
+  const DASHBOARD_POLL_MS = 5000;
+
+  function stopDashboardPoll() {
+    if (dashboardTimer) {
+      clearTimeout(dashboardTimer);
+      dashboardTimer = null;
+    }
+  }
+
+  async function loadDashboard() {
+    if (!state.user || state.user.must_change_password) return;
+    try {
+      state.dashboard = await api('/api/dashboard');
+      setFieldError('dashboard-error', '');
+      renderDashboard();
+    } catch (error) {
+      if (error.status !== 401) {
+        setFieldError('dashboard-error', error.message || 'The dashboard could not be loaded.');
+      }
+    }
+    scheduleDashboardPoll();
+  }
+
+  function scheduleDashboardPoll() {
+    if (dashboardTimer) {
+      clearTimeout(dashboardTimer);
+      dashboardTimer = null;
+    }
+    if (!state.user || state.user.must_change_password || !libraryVisible()) return;
+    dashboardTimer = setTimeout(loadDashboard, DASHBOARD_POLL_MS);
+  }
+
+  function formatPercent(value) {
+    return value === null || value === undefined ? '—' : `${Number(value).toFixed(1)}%`;
+  }
+
+  function renderDashboard() {
+    const data = state.dashboard;
+    if (!data) return;
+    const summary = $('dashboard-summary');
+    summary.replaceChildren();
+    const items = [];
+    const offlineNote = data.servers_offline > 0
+      ? `${data.servers_offline} on an offline node`
+      : null;
+    items.push([
+      'Servers',
+      data.servers_total > 0 ? `${data.servers_running} / ${data.servers_total} running` : 'None yet',
+      offlineNote,
+    ]);
+    if (data.players_online !== null && data.players_online !== undefined) {
+      items.push(['Players online', String(data.players_online), null]);
+    }
+    if (data.can_view_host) {
+      items.push([
+        'CPU',
+        formatPercent(data.cpu_percent),
+        `peak ${formatPercent(data.cpu_peak_percent)}`,
+      ]);
+      const memory = data.memory_used_bytes !== null && data.memory_used_bytes !== undefined
+        && data.memory_total_bytes !== null && data.memory_total_bytes !== undefined
+        ? `${formatBytes(data.memory_used_bytes)} / ${formatBytes(data.memory_total_bytes)}`
+        : '—';
+      items.push([
+        'Memory',
+        memory,
+        data.memory_peak_bytes !== null && data.memory_peak_bytes !== undefined
+          ? `peak ${formatBytes(data.memory_peak_bytes)}`
+          : null,
+      ]);
+      items.push([
+        'Disk free',
+        data.disk_free_bytes === null || data.disk_free_bytes === undefined ? '—' : formatBytes(data.disk_free_bytes),
+        null,
+      ]);
+      items.push(['Nodes', `${data.nodes_online} / ${data.nodes_total} online`, null]);
+    }
+    for (const [label, value, peak] of items) {
+      const card = el('div', 'stat-card');
+      card.append(el('span', 'stat-label', label));
+      card.append(el('strong', 'stat-value', value));
+      if (peak) card.append(el('span', 'dashboard-peak', peak));
+      summary.append(card);
+    }
+    const nodes = data.can_view_host ? (data.nodes || []) : [];
+    const wrap = $('dashboard-nodes-wrap');
+    const rows = $('dashboard-node-rows');
+    rows.replaceChildren();
+    wrap.hidden = nodes.length === 0;
+    for (const node of nodes) {
+      const row = el('tr');
+      const name = el('td', '', node.name);
+      name.dataset.label = 'Node';
+      const status = el('td');
+      status.dataset.label = 'Status';
+      const statusLabel = node.status === 'online' ? 'Online' : node.status === 'disabled' ? 'Disabled' : 'Offline';
+      const badge = node.status === 'online' ? 'running' : node.status === 'disabled' ? 'stopped' : 'error';
+      status.append(el('span', `badge ${badge}`, statusLabel));
+      const cpu = el('td', '', formatPercent(node.cpu_percent));
+      cpu.dataset.label = 'CPU';
+      const peakCpu = el('td', '', formatPercent(node.cpu_peak_percent));
+      peakCpu.dataset.label = 'Peak CPU';
+      const memory = node.memory_used_bytes !== null && node.memory_used_bytes !== undefined
+        && node.memory_total_bytes !== null && node.memory_total_bytes !== undefined
+        ? `${formatBytes(node.memory_used_bytes)} / ${formatBytes(node.memory_total_bytes)}`
+        : '—';
+      const memoryCell = el('td', '', memory);
+      memoryCell.dataset.label = 'Memory';
+      const peakMemory = el('td', '', formatOptionalBytes(node.memory_peak_bytes));
+      peakMemory.dataset.label = 'Peak memory';
+      const disk = el('td', '', formatOptionalBytes(node.disk_free_bytes));
+      disk.dataset.label = 'Disk free';
+      const servers = el('td', '', node.servers_total > 0
+        ? `${node.servers_running} / ${node.servers_total} running`
+        : 'No servers');
+      servers.dataset.label = 'Servers';
+      row.append(name, status, cpu, peakCpu, memoryCell, peakMemory, disk, servers);
+      rows.append(row);
+    }
+    $('dashboard-note').textContent = data.can_view_host
+      ? 'CPU, memory and disk cover the local node and every remote node. Peaks last until the panel restarts.'
+      : 'Host load and peaks are visible to owners and admins.';
   }
 
   function serverStatusLine(server) {
@@ -1362,7 +1556,10 @@
         badges.append(el('span', 'chip chip-muted', server.access ? `access ${server.access}` : 'view only'));
       }
       body.append(badges);
-      body.append(el('h3', 'library-name', server.name));
+      const nameButton = el('button', 'link-button library-name', server.name);
+      nameButton.type = 'button';
+      nameButton.addEventListener('click', () => openServerConsole(server.id));
+      body.append(nameButton);
       if (server.folder) body.append(el('p', 'library-path', server.folder));
       const stats = el('div', 'library-stats');
       let players = '—';
@@ -1417,6 +1614,9 @@
       card.append(body);
       cards.append(card);
     }
+    $('dashboard-empty').textContent = isNarrowLayout()
+      ? 'No servers yet. Tap + New server to create your first server.'
+      : 'No servers yet. Use Create server on a node in the sidebar to create your first server.';
     $('dashboard-empty').hidden = state.servers.length > 0;
   }
 
@@ -1437,9 +1637,11 @@
   }
   $('mobile-dashboard-refresh').addEventListener('click', async () => {
     await loadServers();
+    await loadDashboard();
     if (state.nodesLoaded) await loadNodes();
   });
-  $('mobile-new-server').addEventListener('click', () => setMobileView('create'));
+  $('mobile-new-server').addEventListener('click', openCreateServer);
+  $('library-button').addEventListener('click', openLibrary);
   $('mobile-server-select').addEventListener('change', (event) => {
     selectServer(event.target.value);
   });
@@ -1498,6 +1700,7 @@
     if (state.selectedId === id) return;
     stopConsole();
     state.selectedId = id;
+    closeLibrary();
     state.filesPath = '';
     state.editor = null;
     $('files-panel').hidden = true;

@@ -1220,6 +1220,13 @@ impl PanelWeb {
             let view = self.service.about(&user.id)?;
             return Ok(HttpResponse::json(200, &view));
         }
+        if request.path == "/api/dashboard" {
+            if method != "GET" {
+                return Ok(method_not_allowed("GET"));
+            }
+            let view = self.service.dashboard(&user.id)?;
+            return Ok(HttpResponse::json(200, &view));
+        }
         if request.path == "/api/appearance" {
             return match method {
                 "GET" => {

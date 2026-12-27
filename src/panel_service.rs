@@ -580,6 +580,116 @@ impl From<NodeStats> for NodeStatsView {
     }
 }
 
+/// Live host values of one node plus its highest CPU and memory readings
+/// since the panel process started.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct DashboardNodeSummary {
+    pub id: String,
+    pub name: String,
+    pub local: bool,
+    pub status: String,
+    pub cpu_percent: Option<f32>,
+    pub cpu_peak_percent: Option<f32>,
+    pub memory_used_bytes: Option<u64>,
+    pub memory_total_bytes: Option<u64>,
+    pub memory_peak_bytes: Option<u64>,
+    pub disk_free_bytes: Option<u64>,
+    pub servers_total: u32,
+    pub servers_running: u32,
+}
+
+/// Panel-wide overview for the server library. Server counts cover only the
+/// servers the signed-in account can view. Host load and peaks cover the local
+/// node and all remote nodes and stay `None` for accounts that may not manage
+/// nodes, like the Nodes page.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct DashboardView {
+    pub can_view_host: bool,
+    pub servers_total: u32,
+    pub servers_running: u32,
+    pub servers_offline: u32,
+    pub players_online: Option<u32>,
+    pub nodes_online: u32,
+    pub nodes_total: u32,
+    pub cpu_percent: Option<f32>,
+    pub cpu_peak_percent: Option<f32>,
+    pub memory_used_bytes: Option<u64>,
+    pub memory_total_bytes: Option<u64>,
+    pub memory_peak_bytes: Option<u64>,
+    pub disk_free_bytes: Option<u64>,
+    pub nodes: Vec<DashboardNodeSummary>,
+    pub sampled_at: i64,
+}
+
+/// Highest CPU percent and used memory of one scope (one node or the total).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct DashboardPeakPair {
+    cpu_percent: Option<f32>,
+    memory_used_bytes: Option<u64>,
+}
+
+impl DashboardPeakPair {
+    /// Folds one reading into the peak. Missing values change nothing, and a
+    /// lower reading never replaces a higher peak.
+    fn observe(&mut self, cpu_percent: Option<f32>, memory_used_bytes: Option<u64>) {
+        if let Some(cpu) = cpu_percent {
+            self.cpu_percent = Some(self.cpu_percent.map_or(cpu, |peak| peak.max(cpu)));
+        }
+        if let Some(memory) = memory_used_bytes {
+            self.memory_used_bytes = Some(
+                self.memory_used_bytes
+                    .map_or(memory, |peak| peak.max(memory)),
+            );
+        }
+    }
+}
+
+/// In-memory peak tracker behind the dashboard. A new tracker starts empty, so
+/// restarting the panel resets every peak like closing the desktop app does.
+#[derive(Clone, Debug, Default)]
+struct DashboardPeakTracker {
+    total: DashboardPeakPair,
+    nodes: std::collections::HashMap<String, DashboardPeakPair>,
+}
+
+impl DashboardPeakTracker {
+    fn observe_node(
+        &mut self,
+        node_id: &str,
+        cpu_percent: Option<f32>,
+        memory_used_bytes: Option<u64>,
+    ) -> DashboardPeakPair {
+        let pair = self.nodes.entry(node_id.to_string()).or_default();
+        pair.observe(cpu_percent, memory_used_bytes);
+        *pair
+    }
+
+    fn observe_total(
+        &mut self,
+        cpu_percent: Option<f32>,
+        memory_used_bytes: Option<u64>,
+    ) -> DashboardPeakPair {
+        self.total.observe(cpu_percent, memory_used_bytes);
+        self.total
+    }
+
+    #[cfg(test)]
+    fn node_peaks(&self, node_id: &str) -> DashboardPeakPair {
+        self.nodes.get(node_id).copied().unwrap_or_default()
+    }
+}
+
+/// One node row as the dashboard reads it: identity, live status and stats,
+/// plus the node handle for counting its running servers.
+struct DashboardNodeSource {
+    id: String,
+    name: String,
+    local: bool,
+    status: String,
+    stats: NodeStats,
+    node: Option<Arc<dyn Node>>,
+}
+
 /// One server's consumption against its own configured limits. Missing values
 /// stay `None`; the UI shows a dash instead of inventing a number.
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -1197,6 +1307,10 @@ pub struct PanelService {
     content_warnings: Arc<Mutex<std::collections::HashMap<String, ContentWarningsView>>>,
     /// Mojang face lookup for player heads. Tests replace it to stay offline.
     face_fetcher: crate::player_skin::SkinFetcher,
+    /// Highest CPU and memory readings since this panel process started, per
+    /// node and in total. The values stay in memory and reset on restart, like
+    /// the desktop dashboard peaks.
+    dashboard_peaks: Arc<Mutex<DashboardPeakTracker>>,
 }
 
 /// Removes the server id from the in-flight set even when the action fails.
@@ -1227,6 +1341,7 @@ impl PanelService {
             pairing_lock: Arc::new(Mutex::new(())),
             content_warnings: Arc::new(Mutex::new(std::collections::HashMap::new())),
             face_fetcher: Arc::new(crate::player_skin::fetch_face_by_name),
+            dashboard_peaks: Arc::new(Mutex::new(DashboardPeakTracker::default())),
         }
     }
 
@@ -3663,6 +3778,216 @@ impl PanelService {
             });
         }
         Ok(out)
+    }
+
+    /// Panel-wide overview for the server library: counts of the visible
+    /// servers and, for owners and admins, the live host load of every node
+    /// with the peaks since this panel process started.
+    pub fn dashboard(&self, user_id: &str) -> Result<DashboardView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        let now = schedule::unix_now();
+        let local_id = self.nodes.local_node_id();
+        let mut servers_total = 0u32;
+        let mut servers_running = 0u32;
+        let mut servers_offline = 0u32;
+        let mut players_total = 0u32;
+        let mut players_known = false;
+        for server in &data.config.servers {
+            if !data.server_access(user_id, &server.id).can_view() {
+                continue;
+            }
+            servers_total += 1;
+            match self.nodes.node_for(server) {
+                Ok(node) => {
+                    if status_is_running(node.status(&server.id)) {
+                        servers_running += 1;
+                        if let Ok(NodeReply::Players {
+                            players,
+                            online_count,
+                            ..
+                        }) = node.execute(NodeRequest::Players {
+                            server_id: server.id.clone(),
+                        }) {
+                            players_total += online_count.unwrap_or(players.len() as u32);
+                        }
+                    }
+                    players_known = true;
+                }
+                Err(_) => servers_offline += 1,
+            }
+        }
+        let can_view_host = users::can_manage_nodes(&user);
+        let mut nodes = Vec::new();
+        let mut nodes_online = 0u32;
+        let mut nodes_total = 0u32;
+        let mut cpu_sum = 0f32;
+        let mut cpu_known = false;
+        let mut memory_used_sum = 0u64;
+        let mut memory_total_sum = 0u64;
+        let mut memory_known = false;
+        let mut disk_free_sum = 0u64;
+        let mut disk_known = false;
+        let mut total_peak = DashboardPeakPair::default();
+        if can_view_host {
+            let sources = self.dashboard_node_sources(&data, now);
+            nodes_total = sources.len() as u32;
+            let mut tracker = self.dashboard_peaks.lock().map_err(|_| {
+                PanelError::Internal("The dashboard peaks are unavailable.".to_string())
+            })?;
+            for source in &sources {
+                let online = source.status == "online";
+                if online {
+                    nodes_online += 1;
+                }
+                let cpu = source.stats.cpu_percent.filter(|_| online);
+                let memory_used = source.stats.memory_used_bytes.filter(|_| online);
+                let memory_total = source.stats.memory_total_bytes.filter(|_| online);
+                let disk_free = source.stats.disk_free_bytes.filter(|_| online);
+                if let Some(cpu) = cpu {
+                    cpu_sum += cpu;
+                    cpu_known = true;
+                }
+                if let (Some(used), Some(total)) = (memory_used, memory_total) {
+                    memory_used_sum = memory_used_sum.saturating_add(used);
+                    memory_total_sum = memory_total_sum.saturating_add(total);
+                    memory_known = true;
+                }
+                if let Some(free) = disk_free {
+                    disk_free_sum = disk_free_sum.saturating_add(free);
+                    disk_known = true;
+                }
+                let node_peaks = tracker.observe_node(&source.id, cpu, memory_used);
+                let assigned = data
+                    .config
+                    .servers
+                    .iter()
+                    .filter(|server| server_belongs_to_node(server, &source.id, &local_id))
+                    .count() as u32;
+                let running = source
+                    .node
+                    .as_ref()
+                    .map(|node| {
+                        data.config
+                            .servers
+                            .iter()
+                            .filter(|server| server_belongs_to_node(server, &source.id, &local_id))
+                            .filter(|server| {
+                                matches!(
+                                    node.status(&server.id),
+                                    Status::Running | Status::RunningUntracked
+                                )
+                            })
+                            .count() as u32
+                    })
+                    .unwrap_or(0);
+                nodes.push(DashboardNodeSummary {
+                    id: source.id.clone(),
+                    name: source.name.clone(),
+                    local: source.local,
+                    status: source.status.clone(),
+                    cpu_percent: cpu,
+                    cpu_peak_percent: node_peaks.cpu_percent,
+                    memory_used_bytes: memory_used,
+                    memory_total_bytes: memory_total,
+                    memory_peak_bytes: node_peaks.memory_used_bytes,
+                    disk_free_bytes: disk_free,
+                    servers_total: assigned,
+                    servers_running: running,
+                });
+            }
+            total_peak = tracker.observe_total(
+                cpu_known.then_some(cpu_sum),
+                memory_known.then_some(memory_used_sum),
+            );
+        }
+        Ok(DashboardView {
+            can_view_host,
+            servers_total,
+            servers_running,
+            servers_offline,
+            players_online: players_known.then_some(players_total),
+            nodes_online,
+            nodes_total,
+            cpu_percent: cpu_known.then_some(cpu_sum),
+            cpu_peak_percent: total_peak.cpu_percent,
+            memory_used_bytes: memory_known.then_some(memory_used_sum),
+            memory_total_bytes: memory_known.then_some(memory_total_sum),
+            memory_peak_bytes: total_peak.memory_used_bytes,
+            disk_free_bytes: disk_known.then_some(disk_free_sum),
+            nodes,
+            sampled_at: now,
+        })
+    }
+
+    /// Live node records for the dashboard. Mirrors `list_nodes`: the local
+    /// node is always online, and a remote node reports live stats only while
+    /// it is enabled, online and has a pinned certificate.
+    fn dashboard_node_sources(&self, data: &PanelData, now: i64) -> Vec<DashboardNodeSource> {
+        let local_id = self.nodes.local_node_id();
+        let mut out = Vec::new();
+        let (local_name, local_stats, local_node) = match self.nodes.node_for_id(&local_id) {
+            Ok(node) => {
+                let name = node.identity().name;
+                (
+                    if name.trim().is_empty() {
+                        "Local node".to_string()
+                    } else {
+                        name
+                    },
+                    node.node_stats(),
+                    Some(node),
+                )
+            }
+            Err(_) => ("Local node".to_string(), NodeStats::default(), None),
+        };
+        out.push(DashboardNodeSource {
+            id: local_id,
+            name: local_name,
+            local: true,
+            status: "online".to_string(),
+            stats: local_stats,
+            node: local_node,
+        });
+        for record in &data.nodes {
+            let (status, stats, node) = if record.is_disabled() {
+                ("disabled".to_string(), NodeStats::default(), None)
+            } else if record.effective_status(now) == NodeStatus::Online {
+                if record.certificate_fingerprint.trim().is_empty() {
+                    // Token-only nodes report their load through the heartbeat.
+                    (
+                        "online".to_string(),
+                        NodeStats {
+                            cpu_percent: record.cpu_percent,
+                            memory_used_bytes: record.memory_used_bytes,
+                            memory_total_bytes: record.memory_total_bytes,
+                            disk_free_bytes: None,
+                            cpu_cores: None,
+                        },
+                        None,
+                    )
+                } else {
+                    match self.nodes.node_for_id(&record.id) {
+                        Ok(node) => {
+                            let stats = node.node_stats();
+                            ("online".to_string(), stats, Some(node))
+                        }
+                        Err(_) => ("offline".to_string(), NodeStats::default(), None),
+                    }
+                }
+            } else {
+                ("offline".to_string(), NodeStats::default(), None)
+            };
+            out.push(DashboardNodeSource {
+                id: record.id.clone(),
+                name: record.name.clone(),
+                local: false,
+                status,
+                stats,
+                node,
+            });
+        }
+        out
     }
 
     /// Returns console lines after `after_seq` plus the current runtime state.
@@ -12141,5 +12466,68 @@ mod tests {
             conflict.message().contains("already running"),
             "{conflict:?}"
         );
+    }
+
+    #[test]
+    fn dashboard_peaks_keep_the_highest_value_and_ignore_missing_samples() {
+        let mut tracker = DashboardPeakTracker::default();
+        let first = tracker.observe_node("node-1", Some(20.0), Some(1024));
+        assert_eq!(first.cpu_percent, Some(20.0));
+        assert_eq!(first.memory_used_bytes, Some(1024));
+        // A lower reading is shown as the current value elsewhere, but the
+        // peak keeps the earlier high value.
+        let lower = tracker.observe_node("node-1", Some(4.0), Some(512));
+        assert_eq!(lower.cpu_percent, Some(20.0));
+        assert_eq!(lower.memory_used_bytes, Some(1024));
+        // Missing readings change neither the value nor the peak.
+        let ignored = tracker.observe_node("node-1", None, None);
+        assert_eq!(ignored.cpu_percent, Some(20.0));
+        assert_eq!(ignored.memory_used_bytes, Some(1024));
+        let higher = tracker.observe_node("node-1", Some(35.5), Some(2048));
+        assert_eq!(higher.cpu_percent, Some(35.5));
+        assert_eq!(higher.memory_used_bytes, Some(2048));
+        assert_eq!(tracker.node_peaks("node-1").cpu_percent, Some(35.5));
+        assert_eq!(tracker.node_peaks("node-2").cpu_percent, None);
+
+        let total = tracker.observe_total(Some(70.0), Some(4096));
+        assert_eq!(total.cpu_percent, Some(70.0));
+        let total_lower = tracker.observe_total(Some(10.0), Some(1024));
+        assert_eq!(total_lower.cpu_percent, Some(70.0));
+        assert_eq!(total_lower.memory_used_bytes, Some(4096));
+
+        // A new tracker starts empty again, like a restarted panel process.
+        let restarted = DashboardPeakTracker::default();
+        assert_eq!(restarted.node_peaks("node-1").cpu_percent, None);
+    }
+
+    #[test]
+    fn dashboard_counts_visible_servers_and_hides_host_load_from_viewers() {
+        let (_root, service, _store) = parity_fixture("dashboard-view");
+        let owner = service.dashboard("u-owner").unwrap();
+        assert!(owner.can_view_host);
+        assert_eq!(owner.servers_total, 1);
+        assert_eq!(owner.servers_running, 0);
+        assert_eq!(owner.servers_offline, 0);
+        assert_eq!(owner.nodes_total, 1);
+        assert_eq!(owner.nodes_online, 1);
+        assert_eq!(owner.nodes.len(), 1);
+        assert!(owner.nodes[0].local);
+        assert_eq!(owner.nodes[0].servers_total, 1);
+        assert_eq!(owner.nodes[0].servers_running, 0);
+
+        // A normal user sees only the servers shared with them and no host
+        // load, because the Nodes page is limited to owners and admins.
+        let viewer = service.dashboard("u-viewer").unwrap();
+        assert!(!viewer.can_view_host);
+        assert_eq!(viewer.servers_total, 1);
+        assert!(viewer.nodes.is_empty());
+        assert_eq!(viewer.cpu_percent, None);
+        assert_eq!(viewer.cpu_peak_percent, None);
+        assert_eq!(viewer.memory_used_bytes, None);
+        assert_eq!(viewer.disk_free_bytes, None);
+
+        // An outsider has no share and sees no server count.
+        let unknown = service.dashboard("u-missing");
+        assert!(unknown.is_err());
     }
 }
