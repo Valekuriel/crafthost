@@ -5112,14 +5112,25 @@
     const note = $('theme-note');
     const choices = $('theme-scheme');
     const automatic = $('theme-automatic');
+    const autoSwitch = $('theme-auto-enabled');
+    const themeList = $('theme-list');
     choices.replaceChildren();
+    themeList.replaceChildren();
     automatic.hidden = true;
     if (data.forced && data.active) {
       note.textContent = `${data.active.label} is active ${data.active.period}. This theme is fixed for its period and cannot be turned off. Your saved colour scheme returns after the period.`;
       choices.hidden = true;
+      autoSwitch.closest('.theme-auto-toggle').hidden = true;
+      themeList.hidden = true;
     } else {
       choices.hidden = false;
-      if (data.active) {
+      autoSwitch.closest('.theme-auto-toggle').hidden = false;
+      themeList.hidden = false;
+      autoSwitch.checked = data.auto_themes !== false;
+      autoSwitch.disabled = false;
+      if (!data.auto_themes) {
+        note.textContent = 'Automatic themes are off. Only your saved colour scheme shows. Winter from 24 December to 5 January still applies and cannot be turned off.';
+      } else if (data.active) {
         note.textContent = `${data.active.label} is active ${data.active.period}. Choose Amber or Classic to turn it off; your choice is saved.`;
       } else if (data.disabled) {
         note.textContent = `${data.disabled.label} is turned off for its period.`;
@@ -5134,9 +5145,22 @@
         button.addEventListener('click', () => saveAppearance({ scheme: scheme.id }));
         choices.append(button);
       }
-      if (data.disabled) {
+      if (data.disabled && data.auto_themes) {
         automatic.hidden = false;
         automatic.textContent = `Use ${data.disabled.label}`;
+      }
+      for (const theme of data.themes || []) {
+        const label = el('label', 'theme-option small');
+        const input = document.createElement('input');
+        input.type = 'checkbox';
+        input.checked = theme.enabled;
+        input.disabled = !data.auto_themes;
+        input.dataset.theme = theme.id;
+        input.addEventListener('change', () =>
+          saveAppearance({ theme: { id: theme.id, enabled: input.checked } })
+        );
+        label.append(input, document.createTextNode(`${theme.label} (${theme.period})`));
+        themeList.append(label);
       }
     }
     $('theme-schedule').textContent = data.schedule ? `Automatic themes: ${data.schedule}.` : '';
@@ -5200,6 +5224,9 @@
     }
   });
   $('theme-automatic').addEventListener('click', () => saveAppearance({ automatic: true }));
+  $('theme-auto-enabled').addEventListener('change', (event) =>
+    saveAppearance({ auto_themes: event.target.checked })
+  );
   $('update-channel').addEventListener('change', async () => {
     const select = $('update-channel');
     const previous = select.value === 'beta' ? 'stable' : 'beta';

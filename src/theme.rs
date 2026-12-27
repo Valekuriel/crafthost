@@ -180,6 +180,60 @@ pub const HALLOWEEN: Palette = Palette {
     scroll_handle_hover: Color32::from_rgb(255, 158, 66),
 };
 
+/// Spring-green surfaces with a leaf-green accent for Easter weekend.
+pub const EASTER: Palette = Palette {
+    sidebar: Color32::from_rgb(24, 28, 24),
+    bg: Color32::from_rgb(28, 33, 28),
+    panel: Color32::from_rgb(33, 39, 33),
+    card: Color32::from_rgb(39, 46, 39),
+    card_hover: Color32::from_rgb(46, 54, 46),
+    card_selected: Color32::from_rgb(42, 62, 44),
+    input: Color32::from_rgb(21, 25, 21),
+    line: Color32::from_rgb(58, 68, 58),
+    line_strong: Color32::from_rgb(82, 98, 82),
+    text: Color32::from_rgb(226, 236, 224),
+    text_strong: Color32::from_rgb(240, 248, 238),
+    muted: Color32::from_rgb(154, 170, 150),
+    label_muted: Color32::from_rgb(184, 200, 178),
+    accent: Color32::from_rgb(151, 214, 141),
+    accent_hover: Color32::from_rgb(175, 228, 166),
+    accent_dim: Color32::from_rgb(48, 74, 48),
+    on_accent: Color32::from_rgb(16, 28, 14),
+    red: Color32::from_rgb(214, 128, 112),
+    red_dim: Color32::from_rgb(60, 40, 36),
+    blue: Color32::from_rgb(160, 186, 220),
+    scroll_track: Color32::from_rgb(28, 33, 28),
+    scroll_handle: Color32::from_rgb(95, 110, 95),
+    scroll_handle_hover: Color32::from_rgb(151, 214, 141),
+};
+
+/// Dark wine surfaces with a rose accent for Valentine's Day.
+pub const VALENTINE: Palette = Palette {
+    sidebar: Color32::from_rgb(30, 22, 25),
+    bg: Color32::from_rgb(34, 25, 28),
+    panel: Color32::from_rgb(40, 29, 33),
+    card: Color32::from_rgb(46, 34, 38),
+    card_hover: Color32::from_rgb(54, 41, 46),
+    card_selected: Color32::from_rgb(66, 38, 46),
+    input: Color32::from_rgb(26, 19, 22),
+    line: Color32::from_rgb(70, 54, 60),
+    line_strong: Color32::from_rgb(98, 76, 84),
+    text: Color32::from_rgb(240, 228, 232),
+    text_strong: Color32::from_rgb(252, 240, 244),
+    muted: Color32::from_rgb(180, 160, 168),
+    label_muted: Color32::from_rgb(205, 185, 193),
+    accent: Color32::from_rgb(244, 130, 156),
+    accent_hover: Color32::from_rgb(250, 158, 180),
+    accent_dim: Color32::from_rgb(78, 36, 50),
+    on_accent: Color32::from_rgb(32, 12, 20),
+    red: Color32::from_rgb(232, 120, 120),
+    red_dim: Color32::from_rgb(68, 36, 40),
+    blue: Color32::from_rgb(170, 180, 220),
+    scroll_track: Color32::from_rgb(34, 25, 28),
+    scroll_handle: Color32::from_rgb(104, 86, 94),
+    scroll_handle_hover: Color32::from_rgb(244, 130, 156),
+};
+
 /// The persisted appearance choice. Amber is the default for old configs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -194,6 +248,10 @@ pub enum ColorScheme {
     Pride,
     /// Automatic 31 October theme. Never saved as the user's base theme.
     Halloween,
+    /// Automatic Good Friday through Easter Monday theme.
+    Easter,
+    /// Automatic 14 February theme.
+    Valentine,
 }
 
 impl ColorScheme {
@@ -207,6 +265,8 @@ impl ColorScheme {
             Self::Winter => "Winter",
             Self::Pride => "Pride Month",
             Self::Halloween => "Halloween",
+            Self::Easter => "Easter",
+            Self::Valentine => "Valentine's Day",
         }
     }
 
@@ -217,6 +277,8 @@ impl ColorScheme {
             Self::Winter => "winter",
             Self::Pride => "pride",
             Self::Halloween => "halloween",
+            Self::Easter => "easter",
+            Self::Valentine => "valentine",
         }
     }
 
@@ -227,6 +289,8 @@ impl ColorScheme {
             Self::Winter => &WINTER,
             Self::Pride => &PRIDE,
             Self::Halloween => &HALLOWEEN,
+            Self::Easter => &EASTER,
+            Self::Valentine => &VALENTINE,
         }
     }
 }
@@ -238,6 +302,29 @@ pub enum ThemePeriod {
     Month { month: u32 },
     Day { month: u32, day: u32 },
     Range { start: (u32, u32), end: (u32, u32) },
+    /// Good Friday through Easter Monday of the date's year. Easter moves
+    /// with the lunar calendar, so the dates come from the computus below.
+    EasterWeekend,
+}
+
+/// Gregorian Easter Sunday for `year` (anonymous computus). Tested with fixed
+/// dates for leap and non-leap years.
+pub fn easter_sunday(year: i32) -> Option<NaiveDate> {
+    let a = year % 19;
+    let b = year / 100;
+    let c = year % 100;
+    let d = b / 4;
+    let e = b % 4;
+    let f = (b + 8) / 25;
+    let g = (b - f + 1) / 3;
+    let h = (19 * a + b - d - g + 15) % 30;
+    let i = c / 4;
+    let k = c % 4;
+    let l = (32 + 2 * e + 2 * i - h - k) % 7;
+    let m = (a + 11 * h + 22 * l) / 451;
+    let month = (h + l - 7 * m + 114) / 31;
+    let day = (h + l - 7 * m + 114) % 31 + 1;
+    NaiveDate::from_ymd_opt(year, month as u32, day as u32)
 }
 
 const MONTH_NAMES: [&str; 12] = [
@@ -294,6 +381,18 @@ impl ThemePeriod {
                     current >= start || current <= end
                 }
             }
+            Self::EasterWeekend => {
+                let Some(sunday) = easter_sunday(date.year()) else {
+                    return false;
+                };
+                let Some(first) = sunday.checked_sub_days(chrono::Days::new(2)) else {
+                    return false;
+                };
+                let Some(last) = sunday.checked_add_days(chrono::Days::new(1)) else {
+                    return false;
+                };
+                date >= first && date <= last
+            }
         }
     }
 
@@ -302,6 +401,7 @@ impl ThemePeriod {
     pub fn days(self, year: i32) -> u32 {
         match self {
             Self::Day { .. } => 1,
+            Self::EasterWeekend => 4,
             Self::Month { month } => month_days(year, month),
             Self::Range { start, end } => {
                 let start_year = year;
@@ -334,6 +434,7 @@ impl ThemePeriod {
                 end.1,
                 month_name(end.0)
             ),
+            Self::EasterWeekend => "from Good Friday to Easter Monday".to_string(),
         }
     }
 
@@ -341,6 +442,7 @@ impl ThemePeriod {
         match self {
             Self::Month { month } => month_name(month).to_string(),
             Self::Day { month, day } => format!("{} {}", day, month_name(month)),
+            Self::EasterWeekend => "Easter weekend".to_string(),
             Self::Range { start, end } => format!(
                 "{} {} to {} {}",
                 start.1,
@@ -401,7 +503,26 @@ pub const THEMES: &[ThemeSpec] = &[
         period: ThemePeriod::Day { month: 10, day: 31 },
         forced: false,
     },
+    ThemeSpec {
+        scheme: ColorScheme::Easter,
+        period: ThemePeriod::EasterWeekend,
+        forced: false,
+    },
+    ThemeSpec {
+        scheme: ColorScheme::Valentine,
+        period: ThemePeriod::Day { month: 2, day: 14 },
+        forced: false,
+    },
 ];
+
+/// Every optional automatic theme the user can switch off one by one.
+pub fn optional_themes() -> Vec<ThemeSpec> {
+    THEMES
+        .iter()
+        .filter(|spec| !spec.forced)
+        .copied()
+        .collect()
+}
 
 /// One active scheduled theme, copied out of the table for views and tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -502,6 +623,7 @@ fn narrowest<'a>(specs: &[&'a ThemeSpec], year: i32) -> Option<&'a ThemeSpec> {
 /// and by fixed-date unit tests.
 pub fn resolve_theme_with(
     configured: ColorScheme,
+    automatic: bool,
     disabled: &[ColorScheme],
     date: NaiveDate,
     specs: &[ThemeSpec],
@@ -512,6 +634,7 @@ pub fn resolve_theme_with(
         .iter()
         .filter(|spec| spec.period.contains(date))
         .collect();
+    // Forced themes ignore the automatic switch and the disabled list.
     let forced: Vec<&ThemeSpec> = active.iter().copied().filter(|spec| spec.forced).collect();
     if let Some(winner) = narrowest(&forced, year).or_else(|| forced.first().copied()) {
         return ThemeResolution {
@@ -522,11 +645,15 @@ pub fn resolve_theme_with(
         };
     }
     let optional: Vec<&ThemeSpec> = active.iter().copied().filter(|spec| !spec.forced).collect();
-    let enabled: Vec<&ThemeSpec> = optional
-        .iter()
-        .copied()
-        .filter(|spec| !disabled.contains(&spec.scheme))
-        .collect();
+    let enabled: Vec<&ThemeSpec> = if automatic {
+        optional
+            .iter()
+            .copied()
+            .filter(|spec| !disabled.contains(&spec.scheme))
+            .collect()
+    } else {
+        Vec::new()
+    };
     if let Some(winner) = narrowest(&enabled, year) {
         return ThemeResolution {
             configured,
@@ -535,10 +662,12 @@ pub fn resolve_theme_with(
             disabled: None,
         };
     }
+    // A theme turned off by the master switch or by its own switch is reported
+    // as off for the period, so the settings explain why it does not show.
     let turned_off: Vec<&ThemeSpec> = optional
         .iter()
         .copied()
-        .filter(|spec| disabled.contains(&spec.scheme))
+        .filter(|spec| !automatic || disabled.contains(&spec.scheme))
         .collect();
     ThemeResolution {
         configured,
@@ -551,27 +680,36 @@ pub fn resolve_theme_with(
 }
 
 /// Resolves the saved choice and disabled list for the real local date.
-pub fn resolve_theme(configured: ColorScheme, disabled: &[ColorScheme]) -> ThemeResolution {
-    resolve_theme_with(configured, disabled, today(), THEMES)
+pub fn resolve_theme(
+    configured: ColorScheme,
+    automatic: bool,
+    disabled: &[ColorScheme],
+) -> ThemeResolution {
+    resolve_theme_with(configured, automatic, disabled, today(), THEMES)
 }
 
 /// Effective scheme for one explicit date. A stored seasonal value outside its
 /// period falls back to Amber so the app never keeps a seasonal look by accident.
 pub fn effective_theme_for(
     configured: ColorScheme,
+    automatic: bool,
     disabled: &[ColorScheme],
     date: NaiveDate,
 ) -> ColorScheme {
-    resolve_theme_with(configured, disabled, date, THEMES).effective
+    resolve_theme_with(configured, automatic, disabled, date, THEMES).effective
 }
 
-pub fn effective_theme(configured: ColorScheme, disabled: &[ColorScheme]) -> ColorScheme {
-    resolve_theme(configured, disabled).effective
+pub fn effective_theme(
+    configured: ColorScheme,
+    automatic: bool,
+    disabled: &[ColorScheme],
+) -> ColorScheme {
+    resolve_theme(configured, automatic, disabled).effective
 }
 
 /// Compatibility helper for callers with no disabled list.
 pub fn effective_scheme(configured: ColorScheme) -> ColorScheme {
-    effective_theme(configured, &[])
+    effective_theme(configured, true, &[])
 }
 
 /// Optional themes active on `date`, regardless of the user's choice. Used when
@@ -793,6 +931,26 @@ const TUI_HALLOWEEN: TuiPalette = TuiPalette {
     selected: "\x1b[48;2;64;42;26m",
 };
 
+const TUI_EASTER: TuiPalette = TuiPalette {
+    accent: "\x1b[38;2;151;214;141m",
+    accent_dim: "\x1b[38;2;48;74;48m",
+    text: "\x1b[38;2;226;236;224m",
+    strong: "\x1b[38;2;240;248;238m",
+    muted: "\x1b[38;2;154;170;150m",
+    red: "\x1b[38;2;214;128;112m",
+    selected: "\x1b[48;2;42;62;44m",
+};
+
+const TUI_VALENTINE: TuiPalette = TuiPalette {
+    accent: "\x1b[38;2;244;130;156m",
+    accent_dim: "\x1b[38;2;78;36;50m",
+    text: "\x1b[38;2;240;228;232m",
+    strong: "\x1b[38;2;252;240;244m",
+    muted: "\x1b[38;2;180;160;168m",
+    red: "\x1b[38;2;232;120;120m",
+    selected: "\x1b[48;2;66;38;46m",
+};
+
 const TUI_CLASSIC: TuiPalette = TuiPalette {
     accent: "\x1b[38;2;104;196;92m",
     accent_dim: "\x1b[38;2;45;74;44m",
@@ -810,6 +968,8 @@ pub fn tui() -> TuiPalette {
         ColorScheme::Winter => TUI_WINTER,
         ColorScheme::Pride => TUI_PRIDE,
         ColorScheme::Halloween => TUI_HALLOWEEN,
+        ColorScheme::Easter => TUI_EASTER,
+        ColorScheme::Valentine => TUI_VALENTINE,
     }
 }
 
@@ -1446,20 +1606,20 @@ mod tests {
 
     #[test]
     fn automatic_themes_activate_inside_their_period_and_return_to_saved_choice() {
-        let resolved = resolve_theme_with(ColorScheme::Classic, &[], day(2026, 6, 15), THEMES);
+        let resolved = resolve_theme_with(ColorScheme::Classic, true, &[], day(2026, 6, 15), THEMES);
         assert_eq!(resolved.configured, ColorScheme::Classic);
         assert_eq!(resolved.effective, ColorScheme::Pride);
         assert_eq!(resolved.active.unwrap().scheme, ColorScheme::Pride);
         assert!(!resolved.active.unwrap().forced);
-        let before = resolve_theme_with(ColorScheme::Classic, &[], day(2026, 5, 31), THEMES);
+        let before = resolve_theme_with(ColorScheme::Classic, true, &[], day(2026, 5, 31), THEMES);
         assert_eq!(before.effective, ColorScheme::Classic);
         assert!(before.active.is_none());
-        let after = resolve_theme_with(ColorScheme::Classic, &[], day(2026, 7, 1), THEMES);
+        let after = resolve_theme_with(ColorScheme::Classic, true, &[], day(2026, 7, 1), THEMES);
         assert_eq!(after.effective, ColorScheme::Classic);
         assert!(after.active.is_none());
-        let halloween = resolve_theme_with(ColorScheme::Amber, &[], day(2026, 10, 31), THEMES);
+        let halloween = resolve_theme_with(ColorScheme::Amber, true, &[], day(2026, 10, 31), THEMES);
         assert_eq!(halloween.effective, ColorScheme::Halloween);
-        let next_day = resolve_theme_with(ColorScheme::Amber, &[], day(2026, 11, 1), THEMES);
+        let next_day = resolve_theme_with(ColorScheme::Amber, true, &[], day(2026, 11, 1), THEMES);
         assert_eq!(next_day.effective, ColorScheme::Amber);
     }
 
@@ -1467,6 +1627,7 @@ mod tests {
     fn optional_theme_can_be_turned_off_and_re_enabled() {
         let off = resolve_theme_with(
             ColorScheme::Classic,
+            true,
             &[ColorScheme::Pride],
             day(2026, 6, 15),
             THEMES,
@@ -1474,7 +1635,7 @@ mod tests {
         assert_eq!(off.effective, ColorScheme::Classic);
         assert!(off.active.is_none());
         assert_eq!(off.disabled.unwrap().scheme, ColorScheme::Pride);
-        let on = resolve_theme_with(ColorScheme::Classic, &[], day(2026, 6, 15), THEMES);
+        let on = resolve_theme_with(ColorScheme::Classic, true, &[], day(2026, 6, 15), THEMES);
         assert_eq!(on.effective, ColorScheme::Pride);
         assert!(on.disabled.is_none());
     }
@@ -1493,12 +1654,12 @@ mod tests {
                 forced: false,
             },
         ];
-        let day_theme = resolve_theme_with(ColorScheme::Classic, &[], day(2026, 6, 15), &overlap);
+        let day_theme = resolve_theme_with(ColorScheme::Classic, true, &[], day(2026, 6, 15), &overlap);
         assert_eq!(day_theme.effective, ColorScheme::Halloween);
         assert_eq!(day_theme.active.unwrap().scheme, ColorScheme::Halloween);
-        let month_only = resolve_theme_with(ColorScheme::Classic, &[], day(2026, 6, 16), &overlap);
+        let month_only = resolve_theme_with(ColorScheme::Classic, true, &[], day(2026, 6, 16), &overlap);
         assert_eq!(month_only.effective, ColorScheme::Pride);
-        let forced = resolve_theme_with(ColorScheme::Classic, &[], day(2026, 6, 15), THEMES);
+        let forced = resolve_theme_with(ColorScheme::Classic, true, &[], day(2026, 6, 15), THEMES);
         assert_eq!(forced.effective, ColorScheme::Pride);
     }
 
@@ -1517,7 +1678,7 @@ mod tests {
             },
         ];
         let resolved =
-            resolve_theme_with(ColorScheme::Classic, &[], day(2026, 6, 15), &forced_wins);
+            resolve_theme_with(ColorScheme::Classic, true, &[], day(2026, 6, 15), &forced_wins);
         assert_eq!(resolved.effective, ColorScheme::Winter);
         assert!(resolved.active.unwrap().forced);
 
@@ -1533,9 +1694,9 @@ mod tests {
                 forced: false,
             },
         ];
-        let classic = resolve_theme_with(ColorScheme::Classic, &[], day(2026, 6, 15), &equal);
+        let classic = resolve_theme_with(ColorScheme::Classic, true, &[], day(2026, 6, 15), &equal);
         assert_eq!(classic.effective, ColorScheme::Classic);
-        let amber = resolve_theme_with(ColorScheme::Amber, &[], day(2026, 6, 15), &equal);
+        let amber = resolve_theme_with(ColorScheme::Amber, true, &[], day(2026, 6, 15), &equal);
         assert_eq!(amber.effective, ColorScheme::Amber);
     }
 
@@ -1544,6 +1705,7 @@ mod tests {
         for configured in [ColorScheme::Amber, ColorScheme::Classic] {
             let shown = resolve_theme_with(
                 configured,
+                true,
                 &[ColorScheme::Winter],
                 day(2026, 12, 24),
                 THEMES,
@@ -1551,11 +1713,21 @@ mod tests {
             assert_eq!(shown.effective, ColorScheme::Winter);
             assert!(shown.active.unwrap().forced);
             assert!(shown.disabled.is_none());
-            let last_day =
-                resolve_theme_with(configured, &[ColorScheme::Winter], day(2027, 1, 5), THEMES);
+            let last_day = resolve_theme_with(
+                configured,
+                true,
+                &[ColorScheme::Winter],
+                day(2027, 1, 5),
+                THEMES,
+            );
             assert_eq!(last_day.effective, ColorScheme::Winter);
-            let after =
-                resolve_theme_with(configured, &[ColorScheme::Winter], day(2027, 1, 6), THEMES);
+            let after = resolve_theme_with(
+                configured,
+                true,
+                &[ColorScheme::Winter],
+                day(2027, 1, 6),
+                THEMES,
+            );
             assert_eq!(after.effective, configured);
         }
     }
@@ -1563,15 +1735,18 @@ mod tests {
     #[test]
     fn spring_date_has_no_automatic_theme() {
         set_theme_date_override(Some(day(2026, 3, 15)));
-        assert_eq!(effective_theme(ColorScheme::Amber, &[]), ColorScheme::Amber);
+        assert_eq!(
+            effective_theme(ColorScheme::Amber, true, &[]),
+            ColorScheme::Amber
+        );
         set_theme_date_override(Some(day(2026, 6, 10)));
         assert_eq!(
-            effective_theme(ColorScheme::Classic, &[]),
+            effective_theme(ColorScheme::Classic, true, &[]),
             ColorScheme::Pride
         );
         set_theme_date_override(Some(day(2026, 12, 24)));
         assert_eq!(
-            effective_theme(ColorScheme::Classic, &[ColorScheme::Winter]),
+            effective_theme(ColorScheme::Classic, true, &[ColorScheme::Winter]),
             ColorScheme::Winter
         );
         set_theme_date_override(None);
@@ -1617,15 +1792,15 @@ mod tests {
     #[test]
     fn stored_seasonal_value_outside_its_period_falls_back_to_amber() {
         assert_eq!(
-            effective_theme_for(ColorScheme::Winter, &[], day(2026, 7, 1)),
+            effective_theme_for(ColorScheme::Winter, true, &[], day(2026, 7, 1)),
             ColorScheme::Amber
         );
         assert_eq!(
-            effective_theme_for(ColorScheme::Pride, &[], day(2026, 7, 1)),
+            effective_theme_for(ColorScheme::Pride, true, &[], day(2026, 7, 1)),
             ColorScheme::Amber
         );
         assert_eq!(
-            effective_theme_for(ColorScheme::Classic, &[], day(2026, 7, 1)),
+            effective_theme_for(ColorScheme::Classic, true, &[], day(2026, 7, 1)),
             ColorScheme::Classic
         );
     }
@@ -1666,7 +1841,7 @@ mod tests {
         assert!(contrast(WINTER.on_accent, WINTER.accent) >= 4.5);
         assert!(contrast(WINTER.text, WINTER.accent_dim) >= 4.5);
         assert!(contrast(WINTER.text, WINTER.card_selected) >= 4.5);
-        for palette in [PRIDE, HALLOWEEN] {
+        for palette in [PRIDE, HALLOWEEN, EASTER, VALENTINE] {
             for surface in [palette.bg, palette.panel, palette.card] {
                 for text in [
                     palette.text,
@@ -1684,6 +1859,185 @@ mod tests {
             assert!(contrast(palette.on_accent, palette.accent) >= 4.5);
             assert!(contrast(palette.text, palette.accent_dim) >= 4.5);
             assert!(contrast(palette.text, palette.card_selected) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn easter_sunday_matches_fixed_dates_including_leap_years() {
+        let expected = [
+            (2000, 4, 23),
+            (2019, 4, 21),
+            (2020, 4, 12),
+            (2024, 3, 31),
+            (2025, 4, 20),
+            (2026, 4, 5),
+            (2027, 3, 28),
+            (2028, 4, 16),
+            (2038, 4, 25),
+        ];
+        for (year, month, day_of_month) in expected {
+            assert_eq!(
+                easter_sunday(year),
+                Some(day(year, month, day_of_month)),
+                "Easter {year}"
+            );
+        }
+    }
+
+    #[test]
+    fn easter_theme_covers_good_friday_through_easter_monday() {
+        // 2026: Easter Sunday is 5 April.
+        let period = ThemePeriod::EasterWeekend;
+        assert!(!period.contains(day(2026, 4, 2)));
+        assert!(period.contains(day(2026, 4, 3)));
+        assert!(period.contains(day(2026, 4, 4)));
+        assert!(period.contains(day(2026, 4, 5)));
+        assert!(period.contains(day(2026, 4, 6)));
+        assert!(!period.contains(day(2026, 4, 7)));
+        assert_eq!(period.days(2026), 4);
+        // Leap year 2024: Easter Sunday is 31 March.
+        assert!(period.contains(day(2024, 3, 29)));
+        assert!(period.contains(day(2024, 4, 1)));
+        assert!(!period.contains(day(2024, 3, 28)));
+        assert!(!period.contains(day(2024, 4, 2)));
+        let easter = THEMES
+            .iter()
+            .find(|spec| spec.scheme == ColorScheme::Easter)
+            .unwrap();
+        assert!(!easter.forced);
+        let resolved = resolve_theme_with(ColorScheme::Classic, true, &[], day(2026, 4, 5), THEMES);
+        assert_eq!(resolved.effective, ColorScheme::Easter);
+        let next = resolve_theme_with(ColorScheme::Classic, true, &[], day(2026, 4, 7), THEMES);
+        assert_eq!(next.effective, ColorScheme::Classic);
+    }
+
+    #[test]
+    fn valentine_theme_is_active_only_on_14_february() {
+        let valentine = THEMES
+            .iter()
+            .find(|spec| spec.scheme == ColorScheme::Valentine)
+            .unwrap();
+        assert!(!valentine.forced);
+        assert!(!valentine.period.contains(day(2026, 2, 13)));
+        assert!(valentine.period.contains(day(2026, 2, 14)));
+        assert!(!valentine.period.contains(day(2026, 2, 15)));
+        // Also works in leap year 2028.
+        assert!(valentine.period.contains(day(2028, 2, 14)));
+        let resolved = resolve_theme_with(ColorScheme::Amber, true, &[], day(2028, 2, 14), THEMES);
+        assert_eq!(resolved.effective, ColorScheme::Valentine);
+    }
+
+    #[test]
+    fn month_length_and_range_days_handle_leap_years_and_year_change() {
+        assert_eq!(ThemePeriod::Month { month: 2 }.days(2024), 29);
+        assert_eq!(ThemePeriod::Month { month: 2 }.days(2025), 28);
+        assert_eq!(ThemePeriod::Month { month: 2 }.days(2028), 29);
+        assert_eq!(ThemePeriod::Month { month: 2 }.days(2000), 29);
+        assert_eq!(ThemePeriod::Month { month: 12 }.days(2026), 31);
+        let leap_range = ThemePeriod::Range {
+            start: (2, 28),
+            end: (3, 1),
+        };
+        assert_eq!(leap_range.days(2024), 3);
+        assert!(leap_range.contains(day(2024, 2, 29)));
+        assert_eq!(leap_range.days(2025), 2);
+        assert!(NaiveDate::from_ymd_opt(2025, 2, 29).is_none());
+        let winter = ThemePeriod::Range {
+            start: (12, 24),
+            end: (1, 5),
+        };
+        // 2027 ends on a Friday, 2028 is a leap year.
+        assert_eq!(winter.days(2027), 13);
+        assert!(winter.contains(day(2027, 12, 31)));
+        assert!(winter.contains(day(2028, 1, 1)));
+        assert!(winter.contains(day(2028, 1, 5)));
+        assert!(!winter.contains(day(2028, 1, 6)));
+        // Leap day 29 February is not inside any built-in period.
+        let leap = resolve_theme_with(ColorScheme::Amber, true, &[], day(2028, 2, 29), THEMES);
+        assert_eq!(leap.effective, ColorScheme::Amber);
+    }
+
+    #[test]
+    fn master_switch_turns_optional_themes_off_but_keeps_forced_winter() {
+        for (date, scheme) in [
+            (day(2026, 6, 15), ColorScheme::Pride),
+            (day(2026, 10, 31), ColorScheme::Halloween),
+            (day(2026, 4, 5), ColorScheme::Easter),
+            (day(2026, 2, 14), ColorScheme::Valentine),
+        ] {
+            let on = resolve_theme_with(ColorScheme::Classic, true, &[], date, THEMES);
+            assert_eq!(on.effective, scheme);
+            let off = resolve_theme_with(ColorScheme::Classic, false, &[], date, THEMES);
+            assert_eq!(off.effective, ColorScheme::Classic);
+            assert!(off.active.is_none());
+            assert_eq!(off.disabled.unwrap().scheme, scheme);
+        }
+        let winter_off = resolve_theme_with(ColorScheme::Classic, false, &[], day(2026, 12, 24), THEMES);
+        assert_eq!(winter_off.effective, ColorScheme::Winter);
+        assert!(winter_off.active.unwrap().forced);
+        let after_winter = resolve_theme_with(ColorScheme::Classic, false, &[], day(2027, 1, 6), THEMES);
+        assert_eq!(after_winter.effective, ColorScheme::Classic);
+    }
+
+    #[test]
+    fn every_optional_theme_can_be_switched_off_individually() {
+        let optional = optional_themes();
+        assert!(optional.len() >= 4);
+        for spec in &optional {
+            let sample = match spec.period {
+                ThemePeriod::Month { month } => day(2026, month, 15),
+                ThemePeriod::Day { month, day: d } => day(2026, month, d),
+                ThemePeriod::Range { start, .. } => day(2026, start.0, start.1),
+                ThemePeriod::EasterWeekend => easter_sunday(2026).unwrap(),
+            };
+            let off = resolve_theme_with(
+                ColorScheme::Amber,
+                true,
+                &[spec.scheme],
+                sample,
+                THEMES,
+            );
+            assert_eq!(off.effective, ColorScheme::Amber, "{}", spec.label());
+            assert!(off.active.is_none());
+            let on = resolve_theme_with(ColorScheme::Amber, true, &[], sample, THEMES);
+            assert_eq!(
+                on.active,
+                Some(ThemeMatch::from(spec)),
+                "{}",
+                spec.label()
+            );
+        }
+        // Forced winter stays out of the optional list.
+        assert!(optional.iter().all(|spec| !spec.forced));
+        assert!(optional.iter().all(|spec| spec.scheme != ColorScheme::Winter));
+    }
+
+    #[test]
+    fn every_scheme_has_a_distinct_palette_and_tui_accents() {
+        let schemes = [
+            ColorScheme::Amber,
+            ColorScheme::Classic,
+            ColorScheme::Winter,
+            ColorScheme::Pride,
+            ColorScheme::Halloween,
+            ColorScheme::Easter,
+            ColorScheme::Valentine,
+        ];
+        for (index, current) in schemes.iter().enumerate() {
+            for other in &schemes[index + 1..] {
+                assert_ne!(
+                    current.palette().accent,
+                    other.palette().accent,
+                    "{} and {} share an accent",
+                    current.label(),
+                    other.label()
+                );
+            }
+            let previous = scheme();
+            set_scheme(*current);
+            assert_eq!(palette().accent, current.palette().accent);
+            assert!(!tui().accent.is_empty());
+            set_scheme(previous);
         }
     }
 }

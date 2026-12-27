@@ -27161,6 +27161,69 @@ fn halloween_theme_is_active_only_on_31_october() {
 }
 
 #[test]
+fn automatic_theme_master_switch_and_individual_switches_work_in_settings() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    theme::set_theme_date_override(Some(chrono::NaiveDate::from_ymd_opt(2026, 6, 15).unwrap()));
+    app.update.settings_open = true;
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    assert_eq!(theme::scheme(), theme::ColorScheme::Pride);
+    assert!(harness.state().cfg.auto_themes.0);
+
+    // Individual switch: turn Pride Month off and on again.
+    harness.get_by_label("Pride Month").click();
+    harness.run_steps(2);
+    assert!(harness
+        .state()
+        .cfg
+        .disabled_auto_themes
+        .contains(&theme::ColorScheme::Pride));
+    assert_eq!(theme::scheme(), theme::ColorScheme::Amber);
+    harness.get_by_label("Pride Month").click();
+    harness.run_steps(2);
+    assert!(!harness
+        .state()
+        .cfg
+        .disabled_auto_themes
+        .contains(&theme::ColorScheme::Pride));
+    assert_eq!(theme::scheme(), theme::ColorScheme::Pride);
+
+    // An inactive season can be switched off in advance.
+    harness.get_by_label("Easter").click();
+    harness.run_steps(2);
+    assert!(harness
+        .state()
+        .cfg
+        .disabled_auto_themes
+        .contains(&theme::ColorScheme::Easter));
+    assert_eq!(theme::scheme(), theme::ColorScheme::Pride);
+
+    // Master switch off: only the saved scheme shows.
+    harness.get_by_label("Automatic themes").click();
+    harness.run_steps(2);
+    assert!(!harness.state().cfg.auto_themes.0);
+    assert_eq!(theme::scheme(), theme::ColorScheme::Amber);
+
+    // Forced winter still applies while the master switch is off.
+    theme::set_theme_date_override(Some(chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap()));
+    harness.run_steps(2);
+    assert_eq!(theme::scheme(), theme::ColorScheme::Winter);
+    theme::set_theme_date_override(Some(chrono::NaiveDate::from_ymd_opt(2026, 6, 15).unwrap()));
+    harness.run_steps(2);
+    assert_eq!(theme::scheme(), theme::ColorScheme::Amber);
+
+    // Master switch on again: the active theme returns, disabled ones stay off.
+    harness.get_by_label("Automatic themes").click();
+    harness.run_steps(2);
+    assert!(harness.state().cfg.auto_themes.0);
+    assert_eq!(theme::scheme(), theme::ColorScheme::Pride);
+    theme::set_theme_date_override(None);
+}
+
+#[test]
 fn update_channel_switches_to_beta_and_shows_beta_controls() {
     let _guard = serial();
     let _scratch = scratch();

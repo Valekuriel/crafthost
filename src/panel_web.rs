@@ -1221,9 +1221,13 @@ impl PanelWeb {
                 }
                 "POST" => {
                     let body: AppearanceBody = parse_json_body(request)?;
-                    let view =
-                        self.service
-                            .set_appearance(&user.id, body.scheme, body.automatic)?;
+                    let change = crate::panel_service::AppearanceChange {
+                        scheme: body.scheme,
+                        automatic: body.automatic,
+                        auto_themes: body.auto_themes,
+                        theme_toggle: body.theme.map(|theme| (theme.id, theme.enabled)),
+                    };
+                    let view = self.service.set_appearance(&user.id, change)?;
                     Ok(HttpResponse::json(200, &view))
                 }
                 _ => Ok(method_not_allowed("GET, POST")),
@@ -2514,6 +2518,16 @@ struct AppearanceBody {
     scheme: Option<crate::theme::ColorScheme>,
     #[serde(default)]
     automatic: bool,
+    #[serde(default)]
+    auto_themes: Option<bool>,
+    #[serde(default)]
+    theme: Option<ThemeToggleBody>,
+}
+
+#[derive(Deserialize)]
+struct ThemeToggleBody {
+    id: crate::theme::ColorScheme,
+    enabled: bool,
 }
 
 #[derive(Deserialize)]

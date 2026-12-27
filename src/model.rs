@@ -306,6 +306,19 @@ impl Default for AskOnStart {
     }
 }
 
+/// Master switch for optional automatic seasonal themes. On by default, also
+/// for older configs that do not carry the field yet. The forced winter period
+/// stays on in any case.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct AutoThemes(pub bool);
+
+impl Default for AutoThemes {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct AppConfig {
@@ -317,6 +330,10 @@ pub struct AppConfig {
     /// `color_scheme` stays unchanged, so it returns when the period ends.
     #[serde(default)]
     pub disabled_auto_themes: Vec<crate::theme::ColorScheme>,
+    /// Master switch for optional automatic themes. Off keeps only the saved
+    /// `color_scheme`; the forced winter period still applies.
+    #[serde(default)]
+    pub auto_themes: AutoThemes,
     /// Minutes of inactivity before the local session locks and asks for the
     /// account password again. Zero disables the lock (the default).
     pub idle_lock_minutes: u32,
@@ -691,6 +708,26 @@ mod tests {
         );
         let old: AppConfig = serde_json::from_str(r#"{"color_scheme":"classic"}"#).unwrap();
         assert!(old.disabled_auto_themes.is_empty());
+        assert!(old.auto_themes.0, "automatic themes are on for old configs");
+    }
+
+    #[test]
+    fn automatic_theme_switch_round_trips_and_defaults_on() {
+        assert!(AppConfig::default().auto_themes.0);
+        let config = AppConfig {
+            auto_themes: AutoThemes(false),
+            disabled_auto_themes: vec![crate::theme::ColorScheme::Easter],
+            ..Default::default()
+        };
+        let restored: AppConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert!(!restored.auto_themes.0);
+        assert_eq!(
+            restored.disabled_auto_themes,
+            vec![crate::theme::ColorScheme::Easter]
+        );
+        let old: AppConfig = serde_json::from_str(r#"{"servers":[]}"#).unwrap();
+        assert!(old.auto_themes.0);
     }
 
     #[test]

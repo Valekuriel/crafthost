@@ -952,6 +952,145 @@ fn automatic_themes_switch_save_the_users_choice_and_return_after_the_period() {
 }
 
 #[test]
+fn automatic_theme_master_switch_and_individual_switches_persist() {
+    let fx = fixture("auto-theme-switches");
+    let owner = login_at(&fx.web, "owner", 6_500);
+    crate::theme::set_theme_date_override(Some(
+        chrono::NaiveDate::from_ymd_opt(2026, 6, 15).unwrap(),
+    ));
+    let before = fx.web.handle_at(&get("/api/appearance", &owner), 6_501);
+    let before_body = before.json_value().unwrap();
+    assert_eq!(before_body["auto_themes"], true);
+    assert_eq!(before_body["effective"], "pride");
+    let themes = before_body["themes"].as_array().unwrap();
+    assert!(themes.iter().any(|theme| theme["id"] == "pride" && theme["enabled"] == true));
+    assert!(themes.iter().any(|theme| theme["id"] == "easter"));
+    assert!(themes.iter().any(|theme| theme["id"] == "valentine"));
+    assert!(themes.iter().all(|theme| theme["id"] != "winter"));
+
+    // Switching one optional theme off keeps it off across requests.
+    let easter_off = fx.web.handle_at(
+        &post(
+            "/api/appearance",
+            &owner,
+            json!({"theme": {"id": "easter", "enabled": false}}),
+        ),
+        6_502,
+    );
+    assert_eq!(easter_off.status, 200, "{}", easter_off.body_text());
+    let body = easter_off.json_value().unwrap();
+    assert!(body["themes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|theme| theme["id"] == "easter" && theme["enabled"] == false));
+    assert_eq!(body["effective"], "pride");
+    assert_eq!(
+        fx.store.snapshot().config.disabled_auto_themes,
+        vec![crate::theme::ColorScheme::Easter]
+    );
+
+    // Master switch off: no optional theme shows, and the choice is saved.
+    let master_off = fx.web.handle_at(
+        &post("/api/appearance", &owner, json!({"auto_themes": false})),
+        6_503,
+    );
+    assert_eq!(master_off.status, 200, "{}", master_off.body_text());
+    let off_body = master_off.json_value().unwrap();
+    assert_eq!(off_body["auto_themes"], false);
+    assert_eq!(off_body["effective"], "amber");
+    assert!(off_body["active"].is_null());
+    assert!(!fx.store.snapshot().config.auto_themes.0);
+    let amber_css = fx.web.handle(&get("/assets/panel.css", &owner));
+    assert!(amber_css.body_text().contains("--accent: #d9a441"));
+
+    // Re-enabling the master switch brings the active theme back, but the
+    // individually disabled theme stays off.
+    let master_on = fx.web.handle_at(
+        &post("/api/appearance", &owner, json!({"auto_themes": true})),
+        6_504,
+    );
+    let on_body = master_on.json_value().unwrap();
+    assert_eq!(on_body["auto_themes"], true);
+    assert_eq!(on_body["effective"], "pride");
+    assert_eq!(
+        fx.store.snapshot().config.disabled_auto_themes,
+        vec![crate::theme::ColorScheme::Easter]
+    );
+
+    // One option never combines two changes.
+    let both = fx.web.handle_at(
+        &post(
+            "/api/appearance",
+            &owner,
+            json!({"scheme": "classic", "auto_themes": false}),
+        ),
+        6_505,
+    );
+    assert_eq!(both.status, 400, "{}", both.body_text());
+    // Only real optional themes can be toggled.
+    let forced = fx.web.handle_at(
+        &post(
+            "/api/appearance",
+            &owner,
+            json!({"theme": {"id": "winter", "enabled": false}}),
+        ),
+        6_506,
+    );
+    assert_eq!(forced.status, 400, "{}", forced.body_text());
+    let bad = fx.web.handle_at(
+        &post(
+            "/api/appearance",
+            &owner,
+            json!({"theme": {"id": "amber", "enabled": false}}),
+        ),
+        6_507,
+    );
+    assert_eq!(bad.status, 400, "{}", bad.body_text());
+
+    // Forced winter still wins with the master switch off.
+    crate::theme::set_theme_date_override(Some(
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+    ));
+    let winter = fx.web.handle_at(&get("/api/appearance", &owner), 6_508);
+    let winter_body = winter.json_value().unwrap();
+    assert_eq!(winter_body["effective"], "winter");
+    assert_eq!(winter_body["forced"], true);
+    let winter_off = fx.web.handle_at(
+        &post("/api/appearance", &owner, json!({"auto_themes": false})),
+        6_509,
+    );
+    assert_eq!(winter_off.status, 409, "{}", winter_off.body_text());
+    let winter_css = fx.web.handle(&get("/assets/panel.css", &owner));
+    assert!(winter_css.body_text().contains("--accent: #9fc7e8"));
+    crate::theme::set_theme_date_override(None);
+}
+
+#[test]
+fn easter_and_valentine_themes_paint_the_panel_with_their_palettes() {
+    let fx = fixture("easter-valentine-css");
+    let owner = login_at(&fx.web, "owner", 6_600);
+    crate::theme::set_theme_date_override(Some(
+        chrono::NaiveDate::from_ymd_opt(2026, 4, 5).unwrap(),
+    ));
+    let easter = fx.web.handle_at(&get("/api/appearance", &owner), 6_601);
+    assert_eq!(easter.json_value().unwrap()["effective"], "easter");
+    let css = fx.web.handle(&get("/assets/panel.css", &owner));
+    assert!(css.body_text().contains("--accent: #97d68d"), "{}", css.body_text());
+    assert!(!css.body_text().contains("#d9a441"));
+    crate::theme::set_theme_date_override(Some(
+        chrono::NaiveDate::from_ymd_opt(2026, 2, 14).unwrap(),
+    ));
+    let valentine = fx.web.handle_at(&get("/api/appearance", &owner), 6_602);
+    assert_eq!(valentine.json_value().unwrap()["effective"], "valentine");
+    let css = fx.web.handle(&get("/assets/panel.css", &owner));
+    assert!(css.body_text().contains("--accent: #f4829c"), "{}", css.body_text());
+    let access = fx.web.handle(&get("/access.css", &owner));
+    assert!(access.body_text().contains("--accent: #f4829c"));
+    crate::theme::set_theme_date_override(None);
+}
+
+#[test]
 fn forced_winter_theme_cannot_be_changed_through_the_panel_api() {
     let fx = fixture("forced-winter-api");
     let owner = login_at(&fx.web, "owner", 6_400);
