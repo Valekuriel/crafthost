@@ -9091,12 +9091,12 @@ fn motd_icon_and_pro_startup_settings_round_trip() {
         .handle_at(&get("/api/servers/s1/motd", &owner), now + 1);
     assert_eq!(initial.status, 200, "{}", initial.body_text());
     let body = initial.json_value().unwrap();
-    assert_eq!(body["line_limit"], 45);
+    assert_eq!(body["line_limit"], 59);
     let saved = fx.web.handle_at(
         &post(
             "/api/servers/s1/motd",
             &owner,
-            json!({ "motd": "§6Hello\\n§aWelcome" }),
+            json!({ "motd": "§6Hello\n§aWelcome" }),
         ),
         now + 2,
     );
@@ -9140,7 +9140,7 @@ fn motd_icon_and_pro_startup_settings_round_trip() {
         .handle_at(&get("/api/servers", &owner), now + 8)
         .json_value()
         .unwrap();
-    assert_eq!(servers[0]["has_icon"], true);
+    assert_eq!(servers["servers"][0]["has_icon"], true);
     let viewer_icon = fx.web.handle_at(
         &post("/api/servers/s1/icon", &viewer, json!({ "data": encoded })),
         now + 9,

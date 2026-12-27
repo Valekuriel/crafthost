@@ -265,6 +265,7 @@ fn apk_path_from_maps(text: &str) -> Option<PathBuf> {
 /// The Android OpenJDK runtime needs that library but its archive does not
 /// ship it. Keeping it outside the runtime tree leaves the verified Java
 /// runtime checksum intact.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn extract_cxx_shared(apk: &Path, abi: &str, dest: &Path) -> Result<PathBuf, String> {
     let target = dest.join("libc++_shared.so");
     if fs::metadata(&target)
