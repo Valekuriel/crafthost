@@ -201,10 +201,10 @@ It does not publish a release. Each package installs the same single binary at
 `/usr/bin/crafthost`, a desktop entry and a 256 px icon. The AppImage also adds
 its menu entry and icon to `$XDG_DATA_HOME` on first run.
 
-What's new in 0.4.8-beta.2
--------------------------
+What's new in 0.4.8
+-------------------
 
-This is a beta pre-release for testers, not a stable release. The app shows version 0.4.8-beta.2 with a Beta badge; Android versionCode is 400802. The changes from 0.4.8-beta.1 are included.
+Crafthost 0.4.8 is the stable release for Windows, Linux and Android. It includes every change from 0.4.8-beta.1 and 0.4.8-beta.2. The app shows version 0.4.8 and Android versionCode is 400890. See [RELEASE-0.4.8.md](RELEASE-0.4.8.md) for the complete notes.
 
 - Web panel: saving server Settings works on a real Minecraft server again. Minecraft writes escaped values such as `level-type=minecraft\:normal` and `motd=§6Hello\: world`; the form refused the escaped level type with "Choose a level type". It now shows and accepts the plain values, and the desktop and terminal MOTD editors show the plain text too.
 - Web panel: the server status stays current on every tab. Before, a server started or stopped from Files, Backups, Settings or a phone card stayed on "Starting" or "Stopping" until the page was reloaded.
