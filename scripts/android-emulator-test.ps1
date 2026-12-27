@@ -599,7 +599,7 @@ function Get-AmberAt([int]$x, [int]$y) {
 # The settings page got longer in 0.4.6 and the update button moved, so the
 # script finds the solid amber button instead of relying on one fixed coordinate.
 # The PNG is deleted at once; no screenshot stays on disk.
-function Find-AmberButton([int]$x0 = 40, [int]$y0 = 800, [int]$x1 = 500, [int]$y1 = 1440) {
+function Find-AmberButton([int]$x0 = 40, [int]$y0 = 800, [int]$x1 = 600, [int]$y1 = 1650) {
     $stamp = [Guid]::NewGuid().ToString("N")
     $png = Join-Path $env:TEMP "crafthost-scan-$stamp.png"
     $err = Join-Path $env:TEMP "crafthost-scan-$stamp.err"
@@ -679,6 +679,37 @@ function Wait-AmberAt([int]$x, [int]$y, [int]$timeoutSeconds, [string]$what) {
         Start-Sleep -Milliseconds 1200
     }
     Write-Log "Did not see $what at ($x,$y) within $timeoutSeconds s."
+    return $false
+}
+
+# The emulator switches its default network from cellular to Wi-Fi a few
+# minutes after a cold boot. An update download that is running during that
+# switch is interrupted with "read error". Wait until DNS and a TCP-capable
+# network answer twice in a row before the update steps, so the first try has a
+# stable route. Best effort: a timeout only logs a warning.
+function Wait-EmulatorNetwork([int]$timeoutSeconds, [string]$context) {
+    $deadline = (Get-Date).AddSeconds($timeoutSeconds)
+    $lastLog = (Get-Date).AddSeconds(-15)
+    $okStreak = 0
+    while ((Get-Date) -lt $deadline) {
+        $ping = Invoke-Adb -Arguments @("shell", "ping", "-c", "1", "-W", "3", "crafthost.freebuff.site") -TimeoutSeconds 12
+        $reachable = (-not $ping.TimedOut) -and ($ping.ExitCode -eq 0) -and ((($ping.Output -join "`n")) -match '1 received')
+        if ($reachable) {
+            $okStreak += 1
+            if ($okStreak -ge 2) {
+                Write-Log "Emulator network is ready ($context)."
+                return $true
+            }
+        } else {
+            $okStreak = 0
+        }
+        if (((Get-Date) - $lastLog).TotalSeconds -ge 10) {
+            Write-Log "Waiting for the emulator network ($context)..."
+            $lastLog = Get-Date
+        }
+        Start-Sleep -Seconds 3
+    }
+    Write-Log "Warning: the emulator network did not answer cleanly within $timeoutSeconds s ($context); continuing."
     return $false
 }
 
@@ -867,6 +898,7 @@ try {
     # If the grant does not apply, the Settings screen is handled below anyway.
     $appops = Invoke-Adb -Arguments @("shell", "appops", "set", $packageName, "REQUEST_INSTALL_PACKAGES", "allow") -TimeoutSeconds 20
     Write-Log "Allowed REQUEST_INSTALL_PACKAGES for the update installer (exit=$($appops.ExitCode))."
+    $null = Wait-EmulatorNetwork 45 "before the update check"
 
     # Step 2: start 0.4.3 and accept the terms dialog.
     Write-Log "Step 2: start Crafthost 0.4.3 and open Crafthost settings"
@@ -911,6 +943,7 @@ try {
 
     # Step 3: download the update, open the Android installer and finish it.
     Write-Log "Step 3: trigger the in-app update to $ExpectedVersion (versionCode $ExpectedVersionCode)"
+    $null = Wait-EmulatorNetwork 45 "before the update download"
     $updateDeadline = (Get-Date).AddSeconds($UpdateTimeoutSeconds)
     $updateCycle = 0
     $installerDialogHandled = $false
@@ -919,6 +952,7 @@ try {
     $vendingHandledAt = Get-Date
     $settingsHandledAt = Get-Date
     $autoTapAt = (Get-Date).AddSeconds(-10)
+    $mainTapAt = (Get-Date).AddSeconds(-10)
     $updateDone = $false
     $lastStatus = Get-Date
     while (-not $updateDone -and (Get-Date) -lt $updateDeadline) {
@@ -972,25 +1006,34 @@ try {
                 # Still in the app before the installer opened: find the amber
                 # Download / Install update button and tap it. The layout gets
                 # longer or shorter while the update card changes state, so a
-                # fresh scan is safer than one fixed coordinate.
-                $mandatory = Find-AmberButton 300 350 780 650
-                if ($mandatory) {
-                    # A mandatory update opens its own screen with one
-                    # "Update now" button above the settings cards.
-                    Tap $mandatory[0] $mandatory[1] "Update now / Install update (mandatory update screen)"
-                    Start-Sleep -Seconds 4
-                } elseif (($found = Find-AmberButton)) {
-                    $tapUpdateButton = $found
-                    Tap $tapUpdateButton[0] $tapUpdateButton[1] "Download update / Install update"
-                    Start-Sleep -Seconds 4
-                } elseif ($updateCycle -le 2) {
-                    # Before the button turns amber (or on a fresh layout), try
-                    # the known position once or twice. While a large APK is
-                    # downloading the button is grey; do not hammer it then.
-                    Tap $tapUpdateButton[0] $tapUpdateButton[1] "Download update / Install update"
-                    Start-Sleep -Seconds 4
+                # fresh scan is safer than one fixed coordinate. A download
+                # that a network drop interrupted shows the same button again;
+                # tapping it retries the download like a user would, so keep
+                # scanning after a failed attempt instead of giving up.
+                if (((Get-Date) - $mainTapAt).TotalSeconds -gt 7) {
+                    $mandatory = Find-AmberButton 300 350 780 650
+                    if ($mandatory) {
+                        # A mandatory update opens its own screen with one
+                        # "Update now" button above the settings cards.
+                        Tap $mandatory[0] $mandatory[1] "Update now / Install update (mandatory update screen)"
+                        $mainTapAt = Get-Date
+                        Start-Sleep -Seconds 4
+                    } elseif (($found = Find-AmberButton)) {
+                        $tapUpdateButton = $found
+                        Tap $tapUpdateButton[0] $tapUpdateButton[1] "Download update / Install update"
+                        $mainTapAt = Get-Date
+                        Start-Sleep -Seconds 4
+                    } elseif ($updateCycle -le 2) {
+                        # On a fresh layout before the scan finds the button,
+                        # try the known position once or twice.
+                        Tap $tapUpdateButton[0] $tapUpdateButton[1] "Download update / Install update"
+                        $mainTapAt = Get-Date
+                        Start-Sleep -Seconds 4
+                    } else {
+                        Start-Sleep -Seconds 2
+                    }
                 } else {
-                    Start-Sleep -Seconds 3
+                    Start-Sleep -Seconds 2
                 }
             } elseif ($AutoUpdate.IsPresent) {
                 # Older APKs show a mandatory update screen with one Update now
