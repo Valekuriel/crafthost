@@ -7,6 +7,7 @@ Publisher: Valekuriel.
 
 This is a beta pre-release for testers. It is published as a GitHub pre-release and is never offered on the Stable channel. The app shows version 0.4.8-beta.2 with a Beta badge; Android versionCode is 400802. This build includes all changes from 0.4.8-beta.1.
 
+- The web panel Nodes section now offers **Pair a node** with a 10-minute single-use code and its live status (active with remaining time, used, expired), **Connect as node** by code or by hand with **Stop node agent**, and **Disable**, **Enable** and **Reconnect** for remote nodes. The pairing gateway stops when the code is used, expires or the box is closed, and a paired panel resumes its outbound node agent at the next start.
 - The web panel sign-in and all views now load again. A wrong backslash escape in the network folder check broke the whole panel script, so the browser rejected it and the sign-in form did nothing.
 - Automatic seasonal themes now have a master switch and one switch per theme in the desktop app and the web panel. Winter from 24 December to 5 January stays forced. Easter weekend and Valentine's Day are new automatic themes with shared colours for the desktop app, terminal and web panel.
 - The desktop Server Assistant, `crafthost create` and the web panel preflight now show a non-blocking Folder warning when the server folder is on a network drive, explaining that servers there can be slower, file locks can fail and backups take longer. The web panel create form also shows the warning while you type the folder.

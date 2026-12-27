@@ -806,6 +806,51 @@ pub struct NodeConnectionTestView {
     pub last_contact: i64,
 }
 
+/// State of the short node pairing code shown on the main computer. The raw
+/// code lives only in memory while the panel runs.
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct PairingCodeView {
+    /// True while a code was created in this panel process, even if it has
+    /// already been used or expired. The browser keeps showing it until the
+    /// owner closes the pairing box or creates a new code.
+    pub has_code: bool,
+    /// `idle`, `active`, `used`, `expired` or `missing`.
+    pub state: String,
+    pub display_code: String,
+    pub expires_at: i64,
+    pub remaining_secs: i64,
+}
+
+/// Result of disabling or enabling one remote node.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct NodeStateView {
+    pub node_id: String,
+    pub name: String,
+    /// `disabled` or `offline`.
+    pub status: String,
+    pub message: String,
+}
+
+/// Connection of this panel computer as a node of another main computer, as
+/// saved in `node_agent.json` and run by the panel's outbound node agent.
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct NodeRoleView {
+    pub paired: bool,
+    pub name: String,
+    pub panel_url: String,
+    pub node_id: String,
+    /// True while this panel process runs the outbound node agent.
+    pub running: bool,
+}
+
+/// State kept in memory while the owner shows a node pairing code: the raw
+/// code (never written to disk) and the gateway that answers pairing requests.
+#[derive(Default)]
+struct PanelPairing {
+    gateway: Option<crate::node::PairingGateway>,
+    offer: Option<crate::node::IssuedPanelPairing>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct NodeCapacityNumbers {
     total_ram_mb: u64,
@@ -1303,6 +1348,14 @@ pub struct PanelService {
     busy_servers: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Serializes pairing-code redemption so one code cannot be used twice.
     pairing_lock: Arc<Mutex<()>>,
+    /// Runs the pairing gateway and keeps the raw pairing code in memory
+    /// while the owner shows it in the web panel.
+    pairing: Arc<Mutex<PanelPairing>>,
+    /// Outbound node agent started by "Connect as node" in the web panel.
+    node_agent: Arc<Mutex<Option<crate::node::RunningPairingAgent>>>,
+    /// Tests start the pairing gateway on loopback with a free port instead
+    /// of the fixed pairing port and the LAN address.
+    pairing_loopback: bool,
     /// Content warnings collected at the last server start, keyed by server id.
     content_warnings: Arc<Mutex<std::collections::HashMap<String, ContentWarningsView>>>,
     /// Mojang face lookup for player heads. Tests replace it to stay offline.
@@ -1339,6 +1392,9 @@ impl PanelService {
             data_dir: None,
             busy_servers: Arc::new(Mutex::new(std::collections::HashSet::new())),
             pairing_lock: Arc::new(Mutex::new(())),
+            pairing: Arc::new(Mutex::new(PanelPairing::default())),
+            node_agent: Arc::new(Mutex::new(None)),
+            pairing_loopback: false,
             content_warnings: Arc::new(Mutex::new(std::collections::HashMap::new())),
             face_fetcher: Arc::new(crate::player_skin::fetch_face_by_name),
             dashboard_peaks: Arc::new(Mutex::new(DashboardPeakTracker::default())),
@@ -1418,6 +1474,13 @@ impl PanelService {
     /// still work, but the source hint falls back to a local file.
     pub fn with_data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.data_dir = Some(dir.into());
+        self
+    }
+
+    /// Starts the pairing gateway on loopback with a free port. Tests use
+    /// this so they never need the fixed pairing port or a LAN address.
+    pub fn with_pairing_loopback(mut self) -> Self {
+        self.pairing_loopback = true;
         self
     }
 
@@ -5336,6 +5399,7 @@ impl PanelService {
     pub fn refresh_node_health(&self) -> Result<(), PanelError> {
         let data = self.store.load().map_err(PanelError::Internal)?;
         let now = schedule::unix_now();
+        self.expire_pairing_code(now);
         let mut outcomes: Vec<(String, Result<NodeHealthInfo, String>)> = Vec::new();
         for record in &data.nodes {
             if record.is_disabled() || record.certificate_fingerprint.trim().is_empty() {
@@ -5959,6 +6023,485 @@ impl PanelService {
             agent_version,
             protocol_version,
             last_contact,
+        })
+    }
+
+    /// Creates a short single-use pairing code on this main computer, like
+    /// the desktop "Pair a node" dialog. The gateway answers pairing requests
+    /// on loopback and the LAN pairing port until the code is used, expires
+    /// or the owner closes the pairing box. Only the code hash is stored.
+    pub fn create_pairing_code(
+        &self,
+        user_id: &str,
+        now: i64,
+    ) -> Result<PairingCodeView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can create a pairing code.".to_string(),
+            ));
+        }
+        let dir = self.data_dir()?.to_path_buf();
+        let view = {
+            let mut pairing = self
+                .pairing
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if pairing.gateway.is_none() {
+                let gateway = if self.pairing_loopback {
+                    crate::node::PairingGateway::start_loopback(dir.clone(), 0)
+                } else {
+                    crate::node::PairingGateway::start(dir.clone(), crate::node::PAIR_GATEWAY_PORT)
+                }
+                .map_err(PanelError::Internal)?;
+                pairing.gateway = Some(gateway);
+            }
+            let mut codes =
+                crate::node::PanelPairingCodes::load(&dir).map_err(PanelError::Internal)?;
+            let issued = codes
+                .issue(now, crate::node::PAIRING_TTL_SECS)
+                .map_err(PanelError::Internal)?;
+            codes.save(&dir).map_err(PanelError::Internal)?;
+            let view = pairing_code_view(
+                Some(&issued),
+                crate::node::PanelPairingStatus::Active {
+                    remaining_secs: issued.remaining_secs(now),
+                },
+            );
+            pairing.offer = Some(issued);
+            view
+        };
+        self.record_audit(
+            &user,
+            audit::action::NODE_JOIN_TOKEN,
+            "Pairing code",
+            &format!("Pairing code created, expires at {}", view.expires_at),
+        )?;
+        Ok(view)
+    }
+
+    /// Reports the state of the pairing code shown in the web panel. A used,
+    /// expired or replaced code stops the gateway at once.
+    pub fn pairing_code_status(
+        &self,
+        user_id: &str,
+        now: i64,
+    ) -> Result<PairingCodeView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can see the pairing code.".to_string(),
+            ));
+        }
+        let dir = self.data_dir()?.to_path_buf();
+        let mut pairing = self
+            .pairing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(offer) = pairing.offer.clone() else {
+            pairing.gateway = None;
+            return Ok(pairing_code_view(
+                None,
+                crate::node::PanelPairingStatus::Missing,
+            ));
+        };
+        let codes = crate::node::PanelPairingCodes::load(&dir).map_err(PanelError::Internal)?;
+        let status = codes.status(&offer.code, now);
+        if !matches!(status, crate::node::PanelPairingStatus::Active { .. }) {
+            pairing.gateway = None;
+        }
+        Ok(pairing_code_view(Some(&offer), status))
+    }
+
+    /// Stops the pairing gateway once the code shown in the browser is used
+    /// or expired, so no pairing listener stays open after the browser stops
+    /// polling. The next status poll and the background health thread call it.
+    fn expire_pairing_code(&self, now: i64) {
+        let mut pairing = self
+            .pairing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(offer) = pairing.offer.as_ref() else {
+            pairing.gateway = None;
+            return;
+        };
+        let Ok(dir) = self.data_dir() else {
+            return;
+        };
+        let active = crate::node::PanelPairingCodes::load(dir)
+            .map(|codes| {
+                matches!(
+                    codes.status(&offer.code, now),
+                    crate::node::PanelPairingStatus::Active { .. }
+                )
+            })
+            .unwrap_or(false);
+        if !active {
+            pairing.gateway = None;
+        }
+    }
+
+    /// Stops the pairing gateway and expires the unused code when the owner
+    /// closes the pairing box. No pairing listener stays open after close.
+    pub fn stop_pairing_code(
+        &self,
+        user_id: &str,
+        now: i64,
+    ) -> Result<PairingCodeView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can stop the pairing code.".to_string(),
+            ));
+        }
+        let dir = self.data_dir()?.to_path_buf();
+        let mut pairing = self
+            .pairing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        pairing.gateway = None;
+        if let Some(offer) = pairing.offer.take() {
+            if let Ok(mut codes) = crate::node::PanelPairingCodes::load(&dir) {
+                codes.expire(&offer.code, now);
+                let _ = codes.save(&dir);
+            }
+        }
+        Ok(pairing_code_view(
+            None,
+            crate::node::PanelPairingStatus::Missing,
+        ))
+    }
+
+    /// Disables or enables one remote node. A disabled node keeps its record
+    /// and configuration but refuses work until the owner enables it again.
+    pub fn set_node_disabled(
+        &self,
+        user_id: &str,
+        node_id: &str,
+        disabled: bool,
+    ) -> Result<NodeStateView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            let verb = if disabled { "disable" } else { "enable" };
+            return Err(PanelError::Forbidden(format!(
+                "Only an owner or admin can {verb} a node."
+            )));
+        }
+        let node_id = node_id.trim();
+        let local_id = self.nodes.local_node_id();
+        if node_id.is_empty() || node_id == local_id || node_id == crate::node::LOCAL_NODE_ID {
+            let verb = if disabled { "disabled" } else { "enabled" };
+            return Err(PanelError::BadRequest(format!(
+                "The local node cannot be {verb}."
+            )));
+        }
+        let record = data
+            .nodes
+            .iter()
+            .find(|record| record.id == node_id)
+            .ok_or_else(|| {
+                PanelError::NotFound("That node is no longer in the list.".to_string())
+            })?;
+        let name = record.name.clone();
+        if disabled && record.is_disabled() {
+            return Err(PanelError::BadRequest(
+                "This node is already disabled.".to_string(),
+            ));
+        }
+        if !disabled && !record.is_disabled() {
+            return Err(PanelError::BadRequest(
+                "This node is not disabled.".to_string(),
+            ));
+        }
+        self.store
+            .update(&mut |data| {
+                let record = data
+                    .nodes
+                    .iter_mut()
+                    .find(|record| record.id == node_id)
+                    .ok_or_else(|| "That node is no longer in the list.".to_string())?;
+                if disabled {
+                    record.mark_disabled();
+                } else {
+                    // The next heartbeat or Reconnect brings the node back
+                    // online; until then it shows as offline.
+                    record.status = NodeStatus::Offline;
+                }
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        let (status, audit_action, audit_detail) = if disabled {
+            (
+                "disabled",
+                audit::action::NODE_DISABLE,
+                "Remote actions disabled from the web panel",
+            )
+        } else {
+            (
+                "offline",
+                audit::action::NODE_ENABLE,
+                "Enabled from the web panel; reconnects on the next heartbeat or Reconnect",
+            )
+        };
+        self.record_audit(&user, audit_action, &name, audit_detail)?;
+        let message = if disabled {
+            format!(
+                "Node {name} disabled. Servers on it are unavailable until it is enabled again."
+            )
+        } else {
+            format!(
+                "Node {name} enabled. It comes back online with its next heartbeat or Reconnect."
+            )
+        };
+        Ok(NodeStateView {
+            node_id: node_id.to_string(),
+            name,
+            status: status.to_string(),
+            message,
+        })
+    }
+
+    /// Probes one remote node right now and brings an offline node back
+    /// online without waiting for the background health check.
+    pub fn reconnect_node(
+        &self,
+        user_id: &str,
+        node_id: &str,
+    ) -> Result<NodeConnectionTestView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can reconnect a node.".to_string(),
+            ));
+        }
+        let node_id = node_id.trim();
+        let local_id = self.nodes.local_node_id();
+        let now = schedule::unix_now();
+        if node_id.is_empty() || node_id == local_id || node_id == crate::node::LOCAL_NODE_ID {
+            return Err(PanelError::BadRequest(
+                "The local node is always reachable.".to_string(),
+            ));
+        }
+        let name = data
+            .nodes
+            .iter()
+            .find(|record| record.id == node_id)
+            .map(|record| record.name.clone())
+            .ok_or_else(|| {
+                PanelError::NotFound("That node is no longer in the list.".to_string())
+            })?;
+        if data
+            .nodes
+            .iter()
+            .any(|record| record.id == node_id && record.is_disabled())
+        {
+            return Err(PanelError::BadRequest(
+                "This node is disabled. Enable it before reconnecting.".to_string(),
+            ));
+        }
+        let mut agent_version = String::new();
+        let mut protocol_version = 0u32;
+        let (outcome, detail) = match self.nodes.probe_node(node_id) {
+            Ok(info) => {
+                agent_version = info.agent_version.clone();
+                protocol_version = info.protocol_version;
+                if info.protocol_version != crate::node::PROTOCOL_VERSION {
+                    (
+                        crate::node::NodeProbeOutcome::VersionMismatch,
+                        format!(
+                            "node protocol {} does not match panel protocol {}",
+                            info.protocol_version,
+                            crate::node::PROTOCOL_VERSION
+                        ),
+                    )
+                } else {
+                    (crate::node::NodeProbeOutcome::Reachable, String::new())
+                }
+            }
+            Err(error) => {
+                let outcome = crate::node::classify_probe_error(&error);
+                (outcome, error)
+            }
+        };
+        let message = if outcome == crate::node::NodeProbeOutcome::Unreachable {
+            format!("Not reachable: {detail}")
+        } else {
+            outcome.message().to_string()
+        };
+        let reachable = outcome == crate::node::NodeProbeOutcome::Reachable;
+        self.store
+            .update(&mut |data| {
+                if let Some(record) = data.nodes.iter_mut().find(|record| record.id == node_id) {
+                    if reachable {
+                        record.mark_seen(now);
+                        if !agent_version.trim().is_empty() {
+                            record.agent_version = agent_version.clone();
+                        }
+                        if protocol_version != 0 {
+                            record.protocol_version = protocol_version;
+                        }
+                    } else if !record.is_disabled() {
+                        record.status = NodeStatus::Offline;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        let last_contact = self
+            .store
+            .load()
+            .ok()
+            .and_then(|data| data.nodes.into_iter().find(|record| record.id == node_id))
+            .map(|record| record.last_seen)
+            .unwrap_or(0);
+        self.record_audit(
+            &user,
+            if reachable {
+                audit::action::NODE_ONLINE
+            } else {
+                audit::action::NODE_TEST
+            },
+            &name,
+            &format!("Reconnect from the web panel: {message}"),
+        )?;
+        Ok(NodeConnectionTestView {
+            node_id: node_id.to_string(),
+            name,
+            result: outcome.code().to_string(),
+            ok: reachable,
+            message,
+            agent_version,
+            protocol_version,
+            last_contact,
+        })
+    }
+
+    /// Reports whether this computer is connected as a node of another main
+    /// computer and whether this panel process runs its outbound agent.
+    pub fn node_role(&self, user_id: &str) -> Result<NodeRoleView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can manage the node connection.".to_string(),
+            ));
+        }
+        let dir = self.data_dir()?.to_path_buf();
+        let running = self
+            .node_agent
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some();
+        node_role_view(&dir, running)
+    }
+
+    /// Pairs this panel computer as a node of another main computer with a
+    /// short pairing code and starts its outbound node agent in this process.
+    pub fn connect_as_node_code(
+        &self,
+        user_id: &str,
+        code: &str,
+        name: &str,
+    ) -> Result<NodeRoleView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can connect this computer as a node.".to_string(),
+            ));
+        }
+        let dir = self.data_dir()?.to_path_buf();
+        let paired =
+            crate::node::pair_with_code(code, name, &dir).map_err(PanelError::BadRequest)?;
+        self.start_node_agent(&paired.settings, &dir)?;
+        node_role_view(&dir, true)
+    }
+
+    /// Connects this panel computer with a panel address and node token typed
+    /// by hand, like the desktop "Set up by hand" form.
+    pub fn connect_as_node_manual(
+        &self,
+        user_id: &str,
+        panel_url: &str,
+        token: &str,
+        name: &str,
+    ) -> Result<NodeRoleView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can connect this computer as a node.".to_string(),
+            ));
+        }
+        let dir = self.data_dir()?.to_path_buf();
+        let connected = crate::node::connect_manual(panel_url, token, name, &dir)
+            .map_err(PanelError::BadRequest)?;
+        self.start_node_agent(&connected.settings, &dir)?;
+        node_role_view(&dir, true)
+    }
+
+    /// Stops the outbound node agent started in this panel process. The saved
+    /// connection stays for the next start.
+    pub fn stop_node_agent(&self, user_id: &str) -> Result<NodeRoleView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can manage the node connection.".to_string(),
+            ));
+        }
+        self.node_agent
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        let dir = self.data_dir()?.to_path_buf();
+        node_role_view(&dir, false)
+    }
+
+    /// Starts the saved outbound node agent when this panel starts, like the
+    /// desktop app does for a device that was paired earlier.
+    pub fn resume_node_agent(&self) -> Result<(), PanelError> {
+        let dir = self.data_dir()?.to_path_buf();
+        let settings = crate::node::NodeAgentSettings::load(&dir).map_err(PanelError::Internal)?;
+        let Some(settings) = settings else {
+            return Ok(());
+        };
+        let mut slot = self
+            .node_agent
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if slot.is_none() {
+            *slot = Some(
+                crate::node::start_pairing_agent(&settings, &dir).map_err(PanelError::Internal)?,
+            );
+        }
+        Ok(())
+    }
+
+    fn start_node_agent(
+        &self,
+        settings: &crate::node::NodeAgentSettings,
+        dir: &Path,
+    ) -> Result<(), PanelError> {
+        let agent =
+            crate::node::start_pairing_agent(settings, dir).map_err(PanelError::Internal)?;
+        // Dropping the previous handle stops a previous agent before the new
+        // connection replaces it.
+        *self
+            .node_agent
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(agent);
+        Ok(())
+    }
+
+    fn data_dir(&self) -> Result<&Path, PanelError> {
+        self.data_dir.as_deref().ok_or_else(|| {
+            PanelError::Internal("The panel data folder is unavailable.".to_string())
         })
     }
 
@@ -7635,6 +8178,48 @@ fn now_rfc3339() -> String {
     chrono::Utc::now()
         .format("%Y-%m-%d %H:%M:%S +00:00")
         .to_string()
+}
+
+/// Maps a stored pairing-code status to the view the web panel shows. The raw
+/// code is present only while the in-memory offer exists.
+fn pairing_code_view(
+    offer: Option<&crate::node::IssuedPanelPairing>,
+    status: crate::node::PanelPairingStatus,
+) -> PairingCodeView {
+    let (state, remaining_secs) = match status {
+        crate::node::PanelPairingStatus::Active { remaining_secs } => ("active", remaining_secs),
+        crate::node::PanelPairingStatus::Used => ("used", 0),
+        crate::node::PanelPairingStatus::Expired => ("expired", 0),
+        crate::node::PanelPairingStatus::Missing => ("missing", 0),
+    };
+    match offer {
+        Some(offer) => PairingCodeView {
+            has_code: true,
+            state: state.to_string(),
+            display_code: offer.display_code(),
+            expires_at: offer.expires_at,
+            remaining_secs,
+        },
+        None => PairingCodeView {
+            state: "idle".to_string(),
+            ..Default::default()
+        },
+    }
+}
+
+/// Reads the saved node connection of this computer for the web panel.
+fn node_role_view(dir: &Path, running: bool) -> Result<NodeRoleView, PanelError> {
+    let settings = crate::node::NodeAgentSettings::load(dir).map_err(PanelError::Internal)?;
+    Ok(match settings {
+        Some(settings) => NodeRoleView {
+            paired: true,
+            name: settings.name,
+            panel_url: settings.panel_url,
+            node_id: settings.node_id,
+            running,
+        },
+        None => NodeRoleView::default(),
+    })
 }
 
 fn collect_worlds(node: &dyn Node, server: &ServerConfig, active: &str) -> Vec<WorldInfo> {

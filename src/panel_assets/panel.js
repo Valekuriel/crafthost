@@ -58,6 +58,10 @@
     modUpdatesFailed: false,
     nodeToken: '',
     nodeTests: {},
+    nodePairing: null,
+    nodePairingTimer: null,
+    nodePairingToken: 0,
+    nodeRole: null,
     worlds: null,
     schedules: null,
     tasks: null,
@@ -762,6 +766,201 @@
     }
   }
 
+  async function changeNodeEnabled(node, disabled, button) {
+    if (
+      disabled &&
+      !window.confirm(`Disable node ${node.name}? Servers on it are unavailable until you enable it again.`)
+    ) {
+      return;
+    }
+    button.disabled = true;
+    setNodeError('');
+    try {
+      const result = await api(disabled ? '/api/nodes/disable' : '/api/nodes/enable', {
+        method: 'POST',
+        body: { node_id: node.id },
+      });
+      showNotice(result.message || `Node ${node.name} ${disabled ? 'disabled' : 'enabled'}.`);
+      await loadNodes();
+    } catch (error) {
+      if (error.status !== 401) setNodeError(error.message);
+      button.disabled = false;
+    }
+  }
+
+  async function reconnectNode(node, button) {
+    button.disabled = true;
+    setNodeError('');
+    try {
+      const result = await api('/api/nodes/reconnect', {
+        method: 'POST',
+        body: { node_id: node.id },
+      });
+      state.nodeTests[node.id] = { ok: !!result.ok, message: result.message || '' };
+      showNotice(
+        result.ok
+          ? `Node ${node.name} is online again.`
+          : `Node ${node.name} is not reachable: ${result.message || 'no answer'}`,
+        !result.ok,
+      );
+      await loadNodes();
+    } catch (error) {
+      if (error.status !== 401) setNodeError(error.message);
+      button.disabled = false;
+    }
+  }
+
+  // Pair a node: a short single-use code shown on this main computer. The
+  // gateway stops as soon as the code is used, expires or the box is closed.
+  function setPairingError(message) {
+    const box = $('node-pairing-error');
+    box.textContent = message || '';
+    box.hidden = !message;
+  }
+
+  function stopPairingPoll() {
+    state.nodePairingToken += 1;
+    if (state.nodePairingTimer) {
+      clearTimeout(state.nodePairingTimer);
+      state.nodePairingTimer = null;
+    }
+  }
+
+  function renderNodePairing(view) {
+    state.nodePairing = view;
+    const active = !!(view && view.has_code);
+    $('node-pairing-active').hidden = !active;
+    const status = $('node-pairing-status');
+    if (!active) {
+      $('node-pairing-code').textContent = '';
+      status.textContent = '';
+      return;
+    }
+    $('node-pairing-code').textContent = view.display_code || '';
+    if (view.state === 'active') {
+      const minutes = Math.floor(view.remaining_secs / 60);
+      const seconds = view.remaining_secs % 60;
+      status.textContent = `Valid for ${minutes} min ${String(seconds).padStart(2, '0')} s. Enter this code on the other device under Connect as node.`;
+    } else if (view.state === 'used') {
+      status.textContent = 'A device paired with this code. It is listed below and connects outbound.';
+    } else if (view.state === 'expired') {
+      status.textContent = 'This code expired. Create a new code.';
+    } else {
+      status.textContent = 'This code is no longer valid. Create a new code.';
+    }
+  }
+
+  async function pollNodePairing(token) {
+    if (token !== state.nodePairingToken || $('node-pairing-box').hidden) return;
+    try {
+      const view = await api('/api/nodes/pairing');
+      if (token !== state.nodePairingToken) return;
+      const wasUsed = !!(state.nodePairing && state.nodePairing.state === 'used');
+      renderNodePairing(view);
+      setPairingError('');
+      if (!wasUsed && view.state === 'used') {
+        showNotice('A device paired with this code.');
+        await loadNodes();
+      }
+    } catch (error) {
+      if (error.status === 401) return;
+      setPairingError(error.message || 'The pairing status could not be loaded.');
+    }
+    if (
+      token === state.nodePairingToken &&
+      state.nodePairing &&
+      state.nodePairing.state === 'active'
+    ) {
+      state.nodePairingTimer = setTimeout(() => pollNodePairing(token), 2000);
+    }
+  }
+
+  async function createNodePairing() {
+    stopPairingPoll();
+    setPairingError('');
+    const button = $('node-pairing-create');
+    if (button) button.disabled = true;
+    try {
+      const view = await api('/api/nodes/pairing', { method: 'POST' });
+      $('node-pairing-box').hidden = false;
+      renderNodePairing(view);
+      const token = state.nodePairingToken;
+      state.nodePairingTimer = setTimeout(() => pollNodePairing(token), 2000);
+    } catch (error) {
+      if (error.status !== 401) {
+        $('node-pairing-box').hidden = false;
+        setPairingError(error.message);
+      }
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  async function closeNodePairing() {
+    stopPairingPoll();
+    $('node-pairing-box').hidden = true;
+    setPairingError('');
+    state.nodePairing = null;
+    try {
+      await api('/api/nodes/pairing/stop', { method: 'POST' });
+    } catch (error) {
+      if (error.status !== 401) setNodeError(error.message);
+    }
+  }
+
+  // Connect as node: pair this panel computer with another main computer and
+  // run its outbound node agent in this panel process.
+  function setNodeRoleError(message) {
+    const box = $('node-role-error');
+    box.textContent = message || '';
+    box.hidden = !message;
+  }
+
+  function setNodeRoleNotice(message) {
+    const box = $('node-role-notice');
+    box.textContent = message || '';
+    box.hidden = !message;
+  }
+
+  function renderNodeRole(role) {
+    state.nodeRole = role;
+    const paired = $('node-role-paired');
+    const running = $('node-role-running');
+    const stop = $('node-role-stop');
+    if (role && role.paired) {
+      paired.hidden = false;
+      paired.textContent = `Connected as ${role.name || 'this device'} to ${role.panel_url} (node ${role.node_id || 'unknown'}).`;
+      running.hidden = false;
+      running.textContent = role.running
+        ? 'The node agent is running in this panel.'
+        : 'The node agent is not running. Connect again or restart the panel.';
+      stop.hidden = !role.running;
+    } else {
+      paired.hidden = true;
+      paired.textContent = '';
+      running.hidden = true;
+      running.textContent = '';
+      stop.hidden = true;
+    }
+  }
+
+  async function loadNodeRole() {
+    try {
+      const role = await api('/api/node-role');
+      renderNodeRole(role);
+      setNodeRoleError('');
+    } catch (error) {
+      if (error.status !== 401) setNodeRoleError(error.message);
+    }
+  }
+
+  async function openNodeRole() {
+    $('node-role-box').hidden = false;
+    setNodeRoleError('');
+    setNodeRoleNotice('');
+    await loadNodeRole();
+  }
+
   function renderNodes() {
     const rows = $('node-rows');
     rows.replaceChildren();
@@ -861,11 +1060,23 @@
       testButton.disabled = !!node.local;
       if (node.local) testButton.title = 'The local node is always reachable.';
       else testButton.addEventListener('click', () => testNode(node, testButton));
+      const disabled = node.status === 'disabled';
+      const reconnect = el('button', 'btn small', 'Reconnect');
+      reconnect.type = 'button';
+      reconnect.disabled = !!node.local || disabled;
+      if (node.local) reconnect.title = 'The local node is always reachable.';
+      else if (disabled) reconnect.title = 'Enable the node before reconnecting.';
+      else reconnect.addEventListener('click', () => reconnectNode(node, reconnect));
       const edit = el('button', 'btn small', 'Edit');
       edit.type = 'button';
       edit.disabled = !!node.local;
       if (node.local) edit.title = 'The local node cannot be edited.';
       else edit.addEventListener('click', () => openNodeForm(node));
+      const toggle = el('button', `btn small${disabled ? '' : ' danger'}`, disabled ? 'Enable' : 'Disable');
+      toggle.type = 'button';
+      toggle.disabled = !!node.local;
+      if (node.local) toggle.title = 'The local node cannot be disabled.';
+      else toggle.addEventListener('click', () => changeNodeEnabled(node, !disabled, toggle));
       const rotate = el('button', 'btn small', 'Rotate token');
       rotate.type = 'button';
       rotate.disabled = !!node.local;
@@ -878,7 +1089,7 @@
       if (node.local) remove.title = 'The local node cannot be removed.';
       else if (assigned > 0) remove.title = node.remove_blocked_reason || 'Remove or move the servers on this node first.';
       else remove.addEventListener('click', () => removeNode(node, remove));
-      actions.append(testButton, edit, rotate, remove);
+      actions.append(testButton, reconnect, edit, toggle, rotate, remove);
       row.append(actions);
       rows.append(row);
     }
@@ -1145,6 +1356,87 @@
 
   $('refresh-nodes').addEventListener('click', loadNodes);
   $('node-add').addEventListener('click', () => openNodeForm(null));
+  $('node-pairing-create').addEventListener('click', createNodePairing);
+  $('node-pairing-close').addEventListener('click', closeNodePairing);
+  $('node-pairing-new').addEventListener('click', createNodePairing);
+  $('node-pairing-copy').addEventListener('click', async () => {
+    const code = $('node-pairing-code').textContent;
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code);
+      showNotice('Pairing code copied.');
+    } catch (_) {
+      showNotice('Copy failed. Select the code and copy it by hand.', true);
+    }
+  });
+  $('node-role-open').addEventListener('click', openNodeRole);
+  $('node-role-close').addEventListener('click', () => {
+    $('node-role-box').hidden = true;
+    setNodeRoleError('');
+    setNodeRoleNotice('');
+  });
+  $('node-role-code-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    setNodeRoleError('');
+    setNodeRoleNotice('');
+    const button = $('node-role-connect');
+    button.disabled = true;
+    try {
+      const role = await api('/api/node-role/connect', {
+        method: 'POST',
+        body: {
+          code: $('node-role-code').value.trim(),
+          name: $('node-role-name').value.trim(),
+        },
+      });
+      renderNodeRole(role);
+      $('node-role-code').value = '';
+      setNodeRoleNotice('Paired. This computer connects out to the main computer as a node and opens no port.');
+    } catch (error) {
+      if (error.status !== 401) setNodeRoleError(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  $('node-role-manual-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    setNodeRoleError('');
+    setNodeRoleNotice('');
+    const button = $('node-role-manual-connect');
+    button.disabled = true;
+    try {
+      const role = await api('/api/node-role/connect-manual', {
+        method: 'POST',
+        body: {
+          panel_url: $('node-role-url').value.trim(),
+          token: $('node-role-token').value.trim(),
+          name: $('node-role-name').value.trim(),
+        },
+      });
+      renderNodeRole(role);
+      $('node-role-token').value = '';
+      setNodeRoleNotice('Connected with the node token. This computer connects out to the main computer.');
+    } catch (error) {
+      if (error.status !== 401) setNodeRoleError(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  $('node-role-stop').addEventListener('click', async () => {
+    setNodeRoleError('');
+    setNodeRoleNotice('');
+    const button = $('node-role-stop');
+    button.disabled = true;
+    try {
+      const role = await api('/api/node-role/stop', { method: 'POST' });
+      renderNodeRole(role);
+      setNodeRoleNotice('Node agent stopped. The saved connection starts again when the panel starts.');
+    } catch (error) {
+      if (error.status !== 401) setNodeRoleError(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  });
   $('node-cancel').addEventListener('click', resetNodeForm);
   $('node-form').addEventListener('submit', async (event) => {
     event.preventDefault();

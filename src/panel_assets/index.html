@@ -88,6 +88,11 @@
             <button id="refresh-nodes" class="btn small" type="button">Refresh</button>
           </div>
           <p id="nodes-help" class="muted small">A node is a computer that runs Minecraft servers. The local node is this computer; another node is a separate machine connected to this panel.</p>
+          <div class="node-tools">
+            <button id="node-pairing-create" class="btn small" type="button">Pair a node</button>
+            <button id="node-role-open" class="btn small" type="button">Connect as node</button>
+          </div>
+          <p class="muted small">Test checks the connection. Disable keeps the record but stops using the node. Reconnect retries an offline node. Remove forgets it on this computer.</p>
           <table class="dense node-table">
             <thead>
               <tr><th>Node</th><th>Status</th><th>Port</th><th>Last contact</th><th>Servers</th><th>Running</th><th>Agent</th><th>CPU</th><th>Memory</th><th>Disk free</th><th>Free capacity</th><th>Server limits</th><th>Connection test</th><th>Actions</th></tr>
@@ -139,6 +144,52 @@
             <code id="node-token-value" class="token-value"></code>
             <button id="node-token-copy" class="btn small primary" type="button">Copy token</button>
             <button id="node-token-close" class="btn small" type="button">Hide token</button>
+          </div>
+          <div id="node-pairing-box" class="node-pairing-box" hidden>
+            <div class="toolbar">
+              <strong>Pair a node</strong>
+              <button id="node-pairing-close" class="btn small" type="button">Close</button>
+            </div>
+            <p class="muted small">Create a code on this computer, then open Connect as node in the Android app or the desktop app on the other computer and enter it. The code is valid for 10 minutes and works once. No port is opened on the node.</p>
+            <div id="node-pairing-active" hidden>
+              <div class="pairing-code-row">
+                <code id="node-pairing-code" class="pairing-code"></code>
+                <button id="node-pairing-copy" class="btn small primary" type="button">Copy code</button>
+                <button id="node-pairing-new" class="btn small" type="button">New code</button>
+              </div>
+              <p id="node-pairing-status" class="muted small" role="status"></p>
+            </div>
+            <p id="node-pairing-error" class="error" role="alert" hidden></p>
+          </div>
+          <div id="node-role-box" class="node-pairing-box" hidden>
+            <div class="toolbar">
+              <strong>Connect as node</strong>
+              <button id="node-role-close" class="btn small" type="button">Close</button>
+            </div>
+            <p class="muted small">Pair this computer with another main Crafthost computer. Create a pairing code there under Nodes, then enter it here. This computer connects out to the main computer and opens no port.</p>
+            <p id="node-role-paired" class="muted small" hidden></p>
+            <p id="node-role-running" class="muted small" role="status" hidden></p>
+            <form id="node-role-code-form" class="inline-form">
+              <label for="node-role-code">Pairing code</label>
+              <input id="node-role-code" type="text" maxlength="20" placeholder="ABCD-EFGH" autocomplete="off">
+              <label for="node-role-name">Device name</label>
+              <input id="node-role-name" type="text" maxlength="64" placeholder="This computer" autocomplete="off">
+              <button id="node-role-connect" class="btn small primary" type="submit">Connect</button>
+            </form>
+            <details class="node-role-manual">
+              <summary>Set up by hand</summary>
+              <p class="muted small">Use this when the main computer is not found by code. On the main computer create a node and copy its address and node token. No port or firewall rule is needed: this computer connects out to the main computer.</p>
+              <form id="node-role-manual-form" class="inline-form">
+                <label for="node-role-url">Main computer address</label>
+                <input id="node-role-url" type="text" maxlength="255" placeholder="https://192.168.1.10:8443" autocomplete="off">
+                <label for="node-role-token">Node token</label>
+                <input id="node-role-token" type="text" maxlength="256" autocomplete="off">
+                <button id="node-role-manual-connect" class="btn small primary" type="submit">Connect with token</button>
+              </form>
+            </details>
+            <button id="node-role-stop" class="btn small danger" type="button" hidden>Stop node agent</button>
+            <p id="node-role-error" class="error" role="alert" hidden></p>
+            <p id="node-role-notice" class="notice small" role="status" hidden></p>
           </div>
         </div>
 

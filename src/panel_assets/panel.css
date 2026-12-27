@@ -1170,6 +1170,40 @@ body.modal-open { overflow: hidden; }
   padding: 10px;
 }
 
+.node-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 2px 0 6px;
+}
+
+.node-pairing-box {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 10px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.node-pairing-box .toolbar { justify-content: space-between; }
+.pairing-code-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.pairing-code {
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.28);
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: 2px;
+}
+.node-role-manual { margin-top: 2px; }
+.node-role-manual summary { cursor: pointer; color: var(--label); font-size: 12px; }
+
 .node-form {
   display: grid;
   gap: 6px;
