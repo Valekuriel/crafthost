@@ -44,6 +44,11 @@ same folder.
    - `pm path android` prints a `package:` line,
    - `cmd package list packages` prints a clean package list with
      `package:android`.
+   Right after boot the script turns emulator Wi-Fi off (`svc wifi
+disable`). The AVD starts on cellular and auto-connects to Wi-Fi minutes
+   later; when Wi-Fi becomes the default network, running downloads (the update
+   APK and the Paper jar) drop with "Peer disconnected". The script then waits
+   for a real TCP connect to the update host before each download step.
 3. Uninstalls any old Crafthost installation and installs the 0.4.3 APK from
    `dist\crafthost-0.4.3-android.apk`. `adb install -r` is retried up to six
    times with growing pauses when it fails with `Broken pipe (32)`, a package
