@@ -963,7 +963,9 @@ fn automatic_theme_master_switch_and_individual_switches_persist() {
     assert_eq!(before_body["auto_themes"], true);
     assert_eq!(before_body["effective"], "pride");
     let themes = before_body["themes"].as_array().unwrap();
-    assert!(themes.iter().any(|theme| theme["id"] == "pride" && theme["enabled"] == true));
+    assert!(themes
+        .iter()
+        .any(|theme| theme["id"] == "pride" && theme["enabled"] == true));
     assert!(themes.iter().any(|theme| theme["id"] == "easter"));
     assert!(themes.iter().any(|theme| theme["id"] == "valentine"));
     assert!(themes.iter().all(|theme| theme["id"] != "winter"));
@@ -1076,7 +1078,11 @@ fn easter_and_valentine_themes_paint_the_panel_with_their_palettes() {
     let easter = fx.web.handle_at(&get("/api/appearance", &owner), 6_601);
     assert_eq!(easter.json_value().unwrap()["effective"], "easter");
     let css = fx.web.handle(&get("/assets/panel.css", &owner));
-    assert!(css.body_text().contains("--accent: #97d68d"), "{}", css.body_text());
+    assert!(
+        css.body_text().contains("--accent: #97d68d"),
+        "{}",
+        css.body_text()
+    );
     assert!(!css.body_text().contains("#d9a441"));
     crate::theme::set_theme_date_override(Some(
         chrono::NaiveDate::from_ymd_opt(2026, 2, 14).unwrap(),
@@ -1084,7 +1090,11 @@ fn easter_and_valentine_themes_paint_the_panel_with_their_palettes() {
     let valentine = fx.web.handle_at(&get("/api/appearance", &owner), 6_602);
     assert_eq!(valentine.json_value().unwrap()["effective"], "valentine");
     let css = fx.web.handle(&get("/assets/panel.css", &owner));
-    assert!(css.body_text().contains("--accent: #f4829c"), "{}", css.body_text());
+    assert!(
+        css.body_text().contains("--accent: #f4829c"),
+        "{}",
+        css.body_text()
+    );
     let access = fx.web.handle(&get("/access.css", &owner));
     assert!(access.body_text().contains("--accent: #f4829c"));
     crate::theme::set_theme_date_override(None);
@@ -8920,6 +8930,124 @@ fn web_task_worker_runs_due_command_restart_and_backup_with_audit_and_results() 
         .unwrap()
         .iter()
         .any(|backup| backup["reason"] == "Scheduled"));
+}
+
+#[test]
+fn static_bundle_has_library_cards_and_panel_overview_in_wide_layout() {
+    let fx = fixture("library-dashboard-assets");
+    let html = fx.web.handle(&HttpRequest::new("GET", "/")).body_text();
+    for marker in [
+        "data-library=\"closed\"",
+        "id=\"library-button\"",
+        ">All servers<",
+        "id=\"dashboard-overview\"",
+        "id=\"dashboard-summary\"",
+        "id=\"dashboard-nodes-wrap\"",
+        "id=\"dashboard-node-rows\"",
+        "id=\"dashboard-note\"",
+        "id=\"dashboard-error\"",
+    ] {
+        assert!(html.contains(marker), "HTML missing {marker}");
+    }
+    let css = fx
+        .web
+        .handle(&HttpRequest::new("GET", "/assets/panel.css"))
+        .body_text();
+    for marker in [
+        "#app-view[data-library=\"open\"] .mobile-dashboard",
+        "#app-view[data-library=\"open\"] #server-view",
+        ".dashboard-overview",
+        ".dashboard-summary",
+        ".dashboard-peak",
+        ".dashboard-node-table",
+        ".dashboard-summary { grid-template-columns: 1fr 1fr; }",
+        ".library-name:hover",
+    ] {
+        assert!(css.contains(marker), "CSS missing {marker}");
+    }
+    let js = fx
+        .web
+        .handle(&HttpRequest::new("GET", "/assets/panel.js"))
+        .body_text();
+    for marker in [
+        "isNarrowLayout",
+        "libraryVisible",
+        "setLibraryOpen",
+        "openLibrary",
+        "closeLibrary",
+        "openCreateServer",
+        "dataset.library",
+        "library-button",
+        "/api/dashboard",
+        "loadDashboard",
+        "renderDashboard",
+        "dashboard-summary",
+        "dashboard-node-rows",
+        "Peaks last until the panel restarts.",
+        "Host load and peaks are visible to owners and admins.",
+    ] {
+        assert!(js.contains(marker), "JS missing {marker}");
+    }
+}
+
+#[test]
+fn dashboard_api_reports_server_counts_node_load_and_peaks() {
+    let fx = fixture("dashboard-api");
+    let owner = login_at(&fx.web, "owner", 6_300);
+    let response = fx.web.handle_at(&get("/api/dashboard", &owner), 6_301);
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let body = response.json_value().unwrap();
+    assert_eq!(body["can_view_host"], true);
+    assert_eq!(body["servers_total"], 1);
+    assert_eq!(body["servers_running"], 0);
+    assert_eq!(body["servers_offline"], 0);
+    assert_eq!(body["players_online"], 0);
+    assert_eq!(body["nodes_total"], 1);
+    assert_eq!(body["nodes_online"], 1);
+    assert_eq!(body["cpu_percent"], 12.5);
+    assert_eq!(body["cpu_peak_percent"], 12.5);
+    assert_eq!(body["memory_used_bytes"], 2 * 1024 * 1024 * 1024u64);
+    assert_eq!(body["memory_total_bytes"], 8 * 1024 * 1024 * 1024u64);
+    assert_eq!(body["memory_peak_bytes"], 2 * 1024 * 1024 * 1024u64);
+    assert_eq!(body["disk_free_bytes"], 100 * 1024 * 1024 * 1024u64);
+    let nodes = body["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0]["local"], true);
+    assert_eq!(nodes[0]["status"], "online");
+    assert_eq!(nodes[0]["cpu_percent"], 12.5);
+    assert_eq!(nodes[0]["cpu_peak_percent"], 12.5);
+    assert_eq!(nodes[0]["servers_total"], 1);
+    assert_eq!(nodes[0]["servers_running"], 0);
+
+    // A normal user sees only the shared server counts and no host load,
+    // because the Nodes page is limited to owners and admins.
+    let viewer = login_at(&fx.web, "viewer", 6_302);
+    let response = fx.web.handle_at(&get("/api/dashboard", &viewer), 6_303);
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let body = response.json_value().unwrap();
+    assert_eq!(body["can_view_host"], false);
+    assert_eq!(body["servers_total"], 1);
+    assert_eq!(body["cpu_percent"], Value::Null);
+    assert_eq!(body["cpu_peak_percent"], Value::Null);
+    assert_eq!(body["memory_used_bytes"], Value::Null);
+    assert_eq!(body["disk_free_bytes"], Value::Null);
+    assert!(body["nodes"].as_array().unwrap().is_empty());
+
+    // An account without a share gets no server count and no host load.
+    let outsider = login_at(&fx.web, "outsider", 6_304);
+    let response = fx.web.handle_at(&get("/api/dashboard", &outsider), 6_305);
+    assert_eq!(response.status, 200, "{}", response.body_text());
+    let body = response.json_value().unwrap();
+    assert_eq!(body["servers_total"], 0);
+    assert_eq!(body["can_view_host"], false);
+
+    // The endpoint needs a signed-in session and only answers GET.
+    let anonymous = fx.web.handle(&HttpRequest::new("GET", "/api/dashboard"));
+    assert_eq!(anonymous.status, 401);
+    let post_response = fx
+        .web
+        .handle_at(&post("/api/dashboard", &owner, json!({})), 6_306);
+    assert_eq!(post_response.status, 405);
 }
 
 #[path = "role_tests.rs"]
