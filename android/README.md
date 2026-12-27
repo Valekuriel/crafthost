@@ -78,7 +78,15 @@ $adb = "$env:ANDROID_HOME\platform-tools\adb.exe"
 - Managed Java installation downloads the OpenJDK Android build for Java 8,
   17, 21 or 25 (`arm64-v8a` and `x86_64`), verifies its SHA-256, unpacks it into
   the shared cache and copies the runtime into each server folder. The server
-  starts it with `LD_LIBRARY_PATH` pointing at the runtime's `lib` folder.
+  starts it with `LD_LIBRARY_PATH` pointing at the runtime's `lib` folder and
+  at `files/crafthost/native-libs`. The Android OpenJDK build links `bin/java`
+  and its libraries against `libc++_shared.so` but does not ship it; without
+  that file the linker stops with `CANNOT LINK EXECUTABLE "java": library
+  "libc++_shared.so" not found`. The Gradle task `prepareBundledCxx` copies the
+  NDK's `libc++_shared.so` into `jniLibs` for both ABIs before every build, so
+  the APK always carries it. At server start the app extracts the library for
+  its ABI from the APK into `files/crafthost/native-libs` once; this keeps the
+  verified Java runtime tree unchanged.
 - The manifest targets SDK 28 on purpose: Android 10 and newer block executing
   files from the app data folder when the target SDK is 29 or higher. The
   managed Java launcher needs that permission. The app is side-loaded, not a

@@ -105,6 +105,17 @@ and the real status callback decides, so no false failure appears.
 
 ## Options
 
+The test seeds the **Beta** update channel as the start value before it
+starts the old app (`-UpdateChannel beta` is the default). A fresh app starts
+on Stable, so without that seed the old app checks the stable feed and
+installs 0.4.7+2 instead of the expected 0.4.8-beta.2. Seeding writes
+`files/crafthost/update-state.json` through `run-as`, which only works on a
+debuggable APK. The script therefore uses the local debug beta APK
+(`android\app\build\outputs\apk\debug\app-debug.apk`) as the old APK when it
+exists and the channel is beta. For the release 0.4.3 APK pass
+`-UpdateChannel stable`; it cannot take a beta start value because a release
+build does not allow `run-as`.
+
 ```powershell
 # Keep the headless emulator running after the test
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\android-emulator-test.ps1 -KeepEmulator
@@ -208,12 +219,25 @@ test taps fixed coordinates for this screen size.
   installs from Crafthost. The test grants `REQUEST_INSTALL_PACKAGES` with
   `appops` before starting the app and also handles the Settings screen if it
   appears.
-- **Server creation vs. server start:** the test only creates the Paper 26.3
+- **Server creation vs. server start:** the script only creates the Paper
   server (it downloads the Paper jar from the internet). It does not install
-  a Java runtime and does not start the server. Starting a Paper server on
-  the emulator additionally needs Install Java 25 automatically. Server
-  creation uses the app private folder and does not depend on Java; the
+  a Java runtime and does not start the server. Starting a 26.x server needs
+  the managed Java 25 runtime, which needs `libc++_shared.so` from the APK.
+  Server creation uses the app private folder and does not depend on Java; the
   emulator has the same Android sandbox rules as a phone.
+- **`CANNOT LINK EXECUTABLE` with the managed Java runtime:** the Android
+  OpenJDK builds for Java 21 and 25 link `bin/java`, `libjli.so` and
+  `libjvm.so` against `libc++_shared.so`, but their archives do not contain
+  that library and Android has no `/system/lib64/libc++_shared.so`. Starting a
+  server then fails with `CANNOT LINK EXECUTABLE ".../java": library
+  "libc++_shared.so" not found: needed by main executable`. The APK now ships
+  the NDK's `libc++_shared.so` for `x86_64` and `arm64-v8a` (Gradle task
+  `prepareBundledCxx`). At server start the app extracts the library for its
+  ABI from the APK into `files/crafthost/native-libs` and adds that folder to
+  `LD_LIBRARY_PATH` after the runtime `lib` folder.
+  Reproduced on the emulator: with the full JRE 25 archive and only its own
+  `lib` folder the linker reports the same error; adding the bundled
+  `libc++_shared.so` makes `java` start.
 - **No root access:** the Play Store system image does not allow `adb root`
   or `run-as` for the release-signed app. The test therefore checks the
   installed version through `dumpsys package` and the UI result through a
@@ -221,6 +245,26 @@ test taps fixed coordinates for this screen size.
   is visible in the New Minecraft server dialog before Create server.
 
 ## Last verified runs
+
+On 26 December 2026 the Android side was checked again on the headless
+emulator `Medium_Phone_API_37.0` (x86_64, API 37, Java 25):
+
+- The `CANNOT LINK EXECUTABLE` start error was reproduced: the Android OpenJDK
+  JRE archive for Java 25 links `java` against `libc++_shared.so`, which the
+  archive does not contain and Android only provides as `/system/lib64/libc++.so`.
+  Copying the NDK `libc++_shared.so` next to the runtime made `java` start.
+- The fixed debug APK (Rust extracts `libc++_shared.so` from the APK into
+  `files/crafthost/native-libs` and adds it to `LD_LIBRARY_PATH`) created a
+  Vanilla 26.4.1 server, downloaded Java 25 and started it to
+  `Done (29.127s)! For help, type "help"` in the server log. Console command
+  `say emulator-console-ok` appeared in the log, the Files tab opened
+  `server.properties`, and Backups -> Create backup wrote a 296 KB
+  `backup-20261226-232737.zip` with world data. The known harmless OSHI/FFM
+  `Symbol not found: setutxent` warnings in the server log stay open.
+- The emulator test script now starts on the Beta channel by default and seeds
+  `update-state.json` via `run-as`; with an old debuggable 0.4.8-beta.1 debug APK
+  the live beta feed updated it to 0.4.8-beta.2. Button probes now tap blank
+  button pixels and below the top border so install and create-server taps land.
 
 On 25 December 2026 the Android beta update was checked again on the headless
 emulator during the 0.4.8-beta.2 work:
@@ -263,9 +307,9 @@ emulator with the debug APKs and a local feed (`adb reverse tcp:8765`):
   `channel: beta` in `update-state.json`, and the settings page showed
   `Version 0.4.8` without the Beta badge.
 
-`-UpdateManifestUrl` and `-UpdateChannel` seed the debug-only manifest seam
-and the channel in the app data folder; when the URL points at
-`127.0.0.1:<port>` the script forwards that port with `adb reverse`.
+`-UpdateManifestUrl` seeds the debug-only manifest seam and `-UpdateChannel`
+(default `beta`) seeds the update channel in the app data folder; when the URL
+points at `127.0.0.1:<port>` the script forwards that port with `adb reverse`.
 
 On 24 December 2026 the script ran fully automatically without manual taps
 against the live feed and logged `TEST PASSED`:

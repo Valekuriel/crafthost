@@ -34,7 +34,17 @@ AVD name. Defaults to Medium_Phone_API_37.0.
 Android SDK folder.
 
 .PARAMETER OldApkPath
-Old APK installed first. Defaults to dist\crafthost-0.4.3-android.apk.
+Old APK installed first. Defaults to the local debug beta APK
+(android\app\build\outputs\apk\debug\app-debug.apk) when it exists and the
+update channel is beta, because seeding the beta start value needs a
+debuggable app. Otherwise it defaults to dist\crafthost-0.4.3-android.apk,
+which only works with -UpdateChannel stable.
+
+.PARAMETER UpdateChannel
+Update channel seeded into the old app before the update check. Defaults to
+beta. A fresh app starts on stable, so without this the old app installs the
+stable release instead of the expected beta build. Use stable for the release
+0.4.3 APK.
 
 .PARAMETER LatestApkPath
 Convenience copy at dist\crafthost-latest-android.apk. The script points it
@@ -65,7 +75,7 @@ param(
     [string]$ExpectedVersion = "0.4.8-beta.2",
     [int]$ExpectedVersionCode = 400802,
     [string]$UpdateManifestUrl = "",
-    [string]$UpdateChannel = "",
+    [string]$UpdateChannel = "beta",
     [int]$BootTimeoutSeconds = 360,
     [int]$AdbTimeoutSeconds = 20,
     [int]$InstallTimeoutSeconds = 240,
@@ -83,8 +93,24 @@ $ErrorActionPreference = "Stop"
 $packageName = "com.crafthost.android"
 $activityName = "$packageName/.MainActivity"
 $repoRoot = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($UpdateChannel)) {
+    $UpdateChannel = "beta"
+}
+if ($UpdateChannel -notin @("stable", "beta")) {
+    throw "UpdateChannel must be 'stable' or 'beta', got '$UpdateChannel'."
+}
 if ([string]::IsNullOrWhiteSpace($OldApkPath)) {
-    $OldApkPath = Join-Path $repoRoot "dist\crafthost-0.4.3-android.apk"
+    # The beta channel is seeded into the old app before the update check, and
+    # a fresh stable 0.4.3 goes to the stable feed. Seeding needs a debuggable
+    # APK, so prefer the local debug beta build when it exists. The release
+    # 0.4.3 APK only works with -UpdateChannel stable (or with explicit adb
+    # access to its private data, which a release build does not allow).
+    $debugOldApk = Join-Path $repoRoot "android\app\build\outputs\apk\debug\app-debug.apk"
+    if ($UpdateChannel -eq "beta" -and (Test-Path -LiteralPath $debugOldApk)) {
+        $OldApkPath = $debugOldApk
+    } else {
+        $OldApkPath = Join-Path $repoRoot "dist\crafthost-0.4.3-android.apk"
+    }
 }
 if ([string]::IsNullOrWhiteSpace($LatestApkPath)) {
     $LatestApkPath = Join-Path $repoRoot "dist\crafthost-latest-android.apk"
@@ -93,7 +119,7 @@ if ([string]::IsNullOrWhiteSpace($LatestApkPath)) {
 # Physical pixel coordinates for the test AVD (1080x2400, density 420).
 $screenWidth = 1080
 $screenHeight = 2400
-$tapTermsAccept = @(79, 1466)
+$tapTermsAccept = @(80, 1476)
 $tapHub = @(322, 68)
 # Center of the Settings tile in the Hub modal (the box spans y=1258..1296).
 # y=1256 was 2 px above that box and missed whenever the modal opened a
@@ -115,11 +141,13 @@ $tapInstallerUpdate = @(920, 1304)
 $tapPlayProtectMore = @(540, 1296)
 $tapPlayProtectInstallAnyway = @(540, 1339)
 $tapWhatsNewClose = @(144, 1526)
-$tapCreateServer = @(146, 404)
-$tapSoftwareDropdown = @(173, 1108)
-$tapPaperOption = @(89, 1138)
-$tapStartAutomatically = @(44, 1606)
-$tapCreateConfirm = @(100, 1721)
+$tapCreateServer = @(149, 440)
+# Probe a blank part of the frost-blue button; its centre holds the label text.
+$probeCreateServer = @(80, 440)
+$tapSoftwareDropdown = @(170, 1031)
+$tapPaperOption = @(89, 1152)
+$tapStartAutomatically = @(44, 1633)
+$tapCreateConfirm = @(103, 1710)
 $probeStartServerButton = @(77, 270)
 
 $markerDir = Join-Path $env:LOCALAPPDATA "Crafthost\android-emulator-test"
@@ -528,7 +556,7 @@ function Test-AmberPixel([string]$pngPath, [int]$x, [int]$y) {
         try {
             $pixel = $bmp.GetPixel($x, $y)
             $amber = ($pixel.R -gt 165 -and $pixel.G -gt 115 -and $pixel.B -lt 130 -and (($pixel.R - $pixel.B) -gt 55))
-            $frost = ($pixel.R -gt 120 -and $pixel.R -lt 200 -and $pixel.G -gt 160 -and $pixel.G -lt 230 -and $pixel.B -gt 195 -and (($pixel.B - $pixel.R) -gt 35))
+            $frost = ($pixel.R -gt 120 -and $pixel.R -lt 215 -and $pixel.G -gt 170 -and $pixel.B -gt 195 -and (($pixel.B - $pixel.R) -gt 30))
             return ($amber -or $frost)
         } finally {
             $bmp.Dispose()
@@ -594,21 +622,23 @@ function Find-AmberButton([int]$x0 = 40, [int]$y0 = 800, [int]$x1 = 500, [int]$y
                 for ($x = $x0; $x -le $x1; $x += 3) {
                     $p = $bmp.GetPixel($x, $y)
                     $amber = ($p.R -gt 165 -and $p.G -gt 115 -and $p.B -lt 130 -and (($p.R - $p.B) -gt 55))
-                    $frost = ($p.R -gt 120 -and $p.R -lt 200 -and $p.G -gt 160 -and $p.G -lt 230 -and $p.B -gt 195 -and (($p.B - $p.R) -gt 35))
+                    $frost = ($p.R -gt 120 -and $p.R -lt 215 -and $p.G -gt 170 -and $p.B -gt 195 -and (($p.B - $p.R) -gt 30))
                     if ($amber -or $frost) {
                         if ($runStart -lt 0) {
                             $runStart = $x
                         } elseif (($x - $runLast) -gt 9) {
-                            if (($runLast - $runStart) -ge 96) {
-                                return @([int](($runStart + $runLast) / 2), [int]$y)
+                            if (($runLast - $runStart) -ge 110) {
+                                # Tap below the top edge: the first wide row is the
+                                # rounded top border, which can miss the button.
+                                return @([int](($runStart + $runLast) / 2), [int]($y + 10))
                             }
                             $runStart = $x
                         }
                         $runLast = $x
                     }
                 }
-                if ($runStart -ge 0 -and (($runLast - $runStart) -ge 96)) {
-                    return @([int](($runStart + $runLast) / 2), [int]$y)
+                if ($runStart -ge 0 -and (($runLast - $runStart) -ge 110)) {
+                    return @([int](($runStart + $runLast) / 2), [int]($y + 10))
                 }
             }
             return $null
@@ -691,6 +721,7 @@ try {
     Write-Log "Crafthost Android emulator test"
     Write-Log "AVD: $Avd (headless, cold boot: -no-window -no-snapshot)"
     Write-Log "Old APK: $OldApkPath"
+    Write-Log "Update channel: $UpdateChannel"
     Write-Log "Expected update: $ExpectedVersion (versionCode $ExpectedVersionCode)"
     Write-Log "Log: $logFile"
 
@@ -794,7 +825,7 @@ try {
     # Step 1: fresh install of 0.4.3.
     Write-Log "Step 1: install old APK $OldApkPath"
     Uninstall-App
-    Install-Apk $OldApkPath "old 0.4.3 APK"
+    Install-Apk $OldApkPath "old APK"
     $oldVersion = Get-PackageVersion
     if (-not $oldVersion) {
         Fail "The old APK was installed but dumpsys package shows no version for $packageName."
@@ -812,14 +843,25 @@ try {
         $url64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($UpdateManifestUrl))
         $seam = Invoke-Adb -Arguments @("shell", "run-as $packageName sh -c 'mkdir -p files/crafthost; echo $url64 | base64 -d > files/crafthost/update-manifest-url.txt'") -TimeoutSeconds 20
         Write-Log "Seeded debug update manifest URL (exit=$($seam.ExitCode))."
-        if (-not [string]::IsNullOrWhiteSpace($UpdateChannel)) {
-            $state = '{"channel":"' + $UpdateChannel + '"}'
-            $state64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($state))
-            $seed = Invoke-Adb -Arguments @("shell", "run-as $packageName sh -c 'echo $state64 | base64 -d > files/crafthost/update-state.json'") -TimeoutSeconds 20
-            Write-Log "Seeded update channel $UpdateChannel (exit=$($seed.ExitCode))."
+        if ($seam.ExitCode -ne 0) {
+            Fail "Could not seed the debug update manifest URL into $packageName. The old APK must be debuggable for that."
         }
         $seamCheck = Invoke-Adb -Arguments @("shell", "run-as", $packageName, "cat", "files/crafthost/update-manifest-url.txt") -TimeoutSeconds 20
         Write-Log "Seeded manifest URL reads back: $($seamCheck.Output -join ' ')"
+    }
+    # Seed the update channel as the starting value. A fresh install defaults
+    # to Stable, so without this the old app checks the stable feed and installs
+    # the stable release instead of the expected beta build.
+    if ($UpdateChannel -eq "beta") {
+        $seedDir = Invoke-Adb -Arguments @("shell", "run-as $packageName mkdir -p files/crafthost") -TimeoutSeconds 20
+        $state = '{"channel":"' + $UpdateChannel + '"}'
+        $state64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($state))
+        $seed = Invoke-Adb -Arguments @("shell", "run-as $packageName sh -c 'echo $state64 | base64 -d > files/crafthost/update-state.json'") -TimeoutSeconds 20
+        if ($seedDir.ExitCode -ne 0 -or $seed.ExitCode -ne 0) {
+            Fail "Could not seed the update channel '$UpdateChannel' into $packageName. The old APK must be debuggable for the beta start value; use the debug beta APK as -OldApkPath or pass -UpdateChannel stable."
+        }
+        $stateCheck = Invoke-Adb -Arguments @("shell", "run-as", $packageName, "cat", "files/crafthost/update-state.json") -TimeoutSeconds 20
+        Write-Log "Seeded update channel $UpdateChannel (reads back: $($stateCheck.Output -join ' '))."
     }
     # Allow the package installer for this app without a manual Settings trip.
     # If the grant does not apply, the Settings screen is handled below anyway.
@@ -1009,7 +1051,7 @@ try {
                 continue
             }
         }
-        if (Get-AmberAt $tapCreateServer[0] $tapCreateServer[1]) {
+        if (Get-AmberAt $probeCreateServer[0] $probeCreateServer[1]) {
             $uiReady = $true
             break
         }
@@ -1027,7 +1069,12 @@ try {
         $stateRead = Invoke-Adb -Arguments @("shell", "run-as", $packageName, "cat", "files/crafthost/update-state.json") -TimeoutSeconds 20
         $stateText = $stateRead.Output -join "`n"
         Write-Log "Update state after update: $stateText"
-        if ($stateText -notmatch ('"channel":\s*"' + [regex]::Escape($UpdateChannel) + '"')) {
+        if ($stateText -match 'not debuggable') {
+            # A live beta feed ships a release APK, which run-as cannot read.
+            # The channel stays on Beta in the app config; the update itself
+            # came from the beta manifest, so accept the release build here.
+            Write-Log "The updated APK is a release build; update-state.json cannot be read with run-as. Skipping the file check."
+        } elseif ($stateText -notmatch ('"channel":\s*"' + [regex]::Escape($UpdateChannel) + '"')) {
             Fail "The update channel $UpdateChannel was not kept after the update."
         }
     }

@@ -251,6 +251,107 @@ fn md5(input: &[u8]) -> [u8; 16] {
     out
 }
 
+/// Finds the running APK path from the process memory map, which lists the
+/// mapped `base.apk` of this app.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn apk_path_from_maps(text: &str) -> Option<PathBuf> {
+    text.lines().find_map(|line| {
+        let path = line.split_whitespace().last()?;
+        (path.starts_with('/') && path.ends_with(".apk")).then(|| PathBuf::from(path))
+    })
+}
+
+/// Extracts `libc++_shared.so` for one ABI from the APK into an app data folder.
+/// The Android OpenJDK runtime needs that library but its archive does not
+/// ship it. Keeping it outside the runtime tree leaves the verified Java
+/// runtime checksum intact.
+fn extract_cxx_shared(apk: &Path, abi: &str, dest: &Path) -> Result<PathBuf, String> {
+    let target = dest.join("libc++_shared.so");
+    if fs::metadata(&target)
+        .map(|meta| meta.len() > 0)
+        .unwrap_or(false)
+    {
+        return Ok(target);
+    }
+    fs::create_dir_all(dest)
+        .map_err(|error| format!("{}: {error}", dest.display()))?;
+    let file = fs::File::open(apk).map_err(|error| format!("{}: {error}", apk.display()))?;
+    let mut zip = zip::ZipArchive::new(file)
+        .map_err(|error| format!("{}: {error}", apk.display()))?;
+    let name = format!("lib/{abi}/libc++_shared.so");
+    let mut entry = zip
+        .by_name(&name)
+        .map_err(|error| format!("APK {apk:?} has no {name}: {error}"))?;
+    let temp = dest.join("libc++_shared.so.tmp");
+    let result = (|| -> std::io::Result<()> {
+        let mut out = fs::File::create(&temp)?;
+        std::io::copy(&mut entry, &mut out)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("{}: {error}", temp.display()));
+    }
+    fs::rename(&temp, &target).map_err(|error| {
+        let _ = fs::remove_file(&temp);
+        format!("{}: {error}", target.display())
+    })?;
+    Ok(target)
+}
+
+/// The app folder that carries `libc++_shared.so` for the managed Java runtime.
+#[cfg(target_os = "android")]
+fn ensure_android_cxx_shared() -> Option<PathBuf> {
+    let dest = model::data_dir().join("native-libs");
+    let outcome = (|| -> Result<PathBuf, String> {
+        let maps = fs::read_to_string("/proc/self/maps")
+            .map_err(|error| format!("/proc/self/maps: {error}"))?;
+        let apk = apk_path_from_maps(&maps)
+            .ok_or_else(|| "the app APK path was not found in /proc/self/maps".to_string())?;
+        let arch = crate::platform::java::android_jre_arch()
+            .ok_or_else(|| "this CPU architecture has no bundled libc++_shared.so".to_string())?;
+        let abi = if arch == "arm64" { "arm64-v8a" } else { arch };
+        extract_cxx_shared(&apk, abi, &dest)
+    })();
+    match outcome {
+        Ok(_) => Some(dest),
+        Err(error) => {
+            crate::applog::info(&format!(
+                "Could not extract libc++_shared.so for the Java runtime: {error}"
+            ));
+            None
+        }
+    }
+}
+
+/// Builds `LD_LIBRARY_PATH` for a Java process on Android: the managed runtime
+/// `lib` folder first, then the app native library folder with
+/// `libc++_shared.so`, then any inherited value. Empty parts are left out.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn android_library_path(
+    runtime_lib: Option<&Path>,
+    native_dir: Option<&Path>,
+    existing: Option<std::ffi::OsString>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(dir) = runtime_lib {
+        parts.push(dir.to_string_lossy().into_owned());
+    }
+    if let Some(dir) = native_dir {
+        let text = dir.to_string_lossy().into_owned();
+        if !parts.contains(&text) {
+            parts.push(text);
+        }
+    }
+    if let Some(existing) = existing {
+        let text = existing.to_string_lossy().into_owned();
+        if !text.is_empty() && !parts.contains(&text) {
+            parts.push(text);
+        }
+    }
+    parts.join(":")
+}
+
 pub fn command(exe: &str) -> Command {
     #[cfg(windows)]
     {
@@ -265,17 +366,24 @@ pub fn command(exe: &str) -> Command {
         let mut cmd = Command::new(exe);
         // Android's Java launcher finds libjli.so and libjvm.so next to its
         // own bin/java, so point the dynamic linker at the runtime lib folder.
-        if let Some(root) = Path::new(exe).parent().and_then(Path::parent) {
-            let lib = root.join("lib");
-            if lib.is_dir() {
-                let value = match std::env::var_os("LD_LIBRARY_PATH") {
-                    Some(existing) if !existing.is_empty() => {
-                        format!("{}:{}", lib.display(), existing.to_string_lossy())
-                    }
-                    _ => lib.to_string_lossy().into_owned(),
-                };
-                cmd.env("LD_LIBRARY_PATH", value);
-            }
+        // The Android OpenJDK build links its binaries against the NDK's
+        // libc++_shared.so and does not ship that library, so also add the app
+        // native library folder that carries it in the APK. Without it the
+        // linker stops with: CANNOT LINK EXECUTABLE "java": library
+        // "libc++_shared.so" not found.
+        let lib = Path::new(exe)
+            .parent()
+            .and_then(Path::parent)
+            .map(|root| root.join("lib"))
+            .filter(|lib| lib.is_dir());
+        let native = ensure_android_cxx_shared().filter(|dir| dir.is_dir());
+        if lib.is_some() || native.is_some() {
+            let value = android_library_path(
+                lib.as_deref(),
+                native.as_deref(),
+                std::env::var_os("LD_LIBRARY_PATH"),
+            );
+            cmd.env("LD_LIBRARY_PATH", value);
         }
         cmd
     }
@@ -1976,6 +2084,77 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         Scratch(dir)
+    }
+
+    #[test]
+    fn apk_path_is_found_in_the_process_memory_map() {
+        let maps = "12a-12b r--p 00000000 fd:04 123 /system/bin/app_process64\n\
+            12c-12d r--p 00000000 fd:04 456 /data/app/~~x==/com.crafthost.android-y==/base.apk\n\
+            12e-12f r--p 00000000 fd:04 789 /system/lib64/libc.so\n";
+        assert_eq!(
+            apk_path_from_maps(maps),
+            Some(PathBuf::from(
+                "/data/app/~~x==/com.crafthost.android-y==/base.apk"
+            ))
+        );
+        assert_eq!(apk_path_from_maps("1-2 r--p 0 0 0 [vdso]\n"), None);
+    }
+
+    #[test]
+    fn bundled_cxx_shared_is_extracted_once_from_the_apk() {
+        let dir = scratch("cxx-shared");
+        let apk = dir.join("base.apk");
+        {
+            let file = fs::File::create(&apk).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("lib/x86_64/libc++_shared.so", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"cxx shared payload").unwrap();
+            zip.finish().unwrap();
+        }
+        let dest = dir.join("native-libs");
+        let out = extract_cxx_shared(&apk, "x86_64", &dest).unwrap();
+        assert_eq!(out, dest.join("libc++_shared.so"));
+        assert_eq!(fs::read(&out).unwrap(), b"cxx shared payload");
+        // A second call reuses the extracted file without touching the APK.
+        fs::remove_file(&apk).unwrap();
+        assert_eq!(extract_cxx_shared(&apk, "x86_64", &dest).unwrap(), out);
+        // A missing ABI entry gives a clear error and leaves no file behind.
+        let other = dir.join("other");
+        let arm_apk = dir.join("arm.apk");
+        {
+            let f = fs::File::create(&arm_apk).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            z.start_file(
+                "lib/arm64-v8a/libc++_shared.so",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            z.write_all(b"arm").unwrap();
+            z.finish().unwrap();
+        }
+        let error = extract_cxx_shared(&arm_apk, "x86_64", &other).unwrap_err();
+        assert!(error.contains("lib/x86_64/libc++_shared.so"), "{error}");
+        assert!(!other.join("libc++_shared.so").exists());
+    }
+
+    #[test]
+    fn android_library_path_keeps_runtime_native_and_inherited_folders() {
+        let runtime = Path::new("/data/user/0/app/files/server/.crafthost-java/lib");
+        let native = Path::new("/data/app/~~x==/app-y==/lib/x86_64");
+        assert_eq!(
+            android_library_path(Some(runtime), Some(native), None),
+            "/data/user/0/app/files/server/.crafthost-java/lib:/data/app/~~x==/app-y==/lib/x86_64"
+        );
+        assert_eq!(
+            android_library_path(Some(runtime), Some(native), Some("/vendor/lib64".into())),
+            "/data/user/0/app/files/server/.crafthost-java/lib:/data/app/~~x==/app-y==/lib/x86_64:/vendor/lib64"
+        );
+        assert_eq!(
+            android_library_path(None, Some(native), Some("".into())),
+            "/data/app/~~x==/app-y==/lib/x86_64",
+            "empty inherited entries must not add an empty path part"
+        );
     }
 
     #[test]
