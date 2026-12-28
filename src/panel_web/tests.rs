@@ -7818,6 +7818,8 @@ fn web_switch_saves_backup_report_records_config_and_audit() {
         1_001,
     );
     assert_eq!(csrf_missing.status, 403);
+    // The same software and version is allowed: it re-runs the switch path
+    // (used for one-click Paper build updates) with a safety backup.
     let same_target = fx.web.handle_at(
         &post(
             "/api/servers/s1/switch",
@@ -7826,7 +7828,7 @@ fn web_switch_saves_backup_report_records_config_and_audit() {
         ),
         1_002,
     );
-    assert_eq!(same_target.status, 400);
+    assert_eq!(same_target.status, 200, "{}", same_target.body_text());
     set_node_status(&fx, Status::Running);
     let running = fx.web.handle_at(
         &post(
@@ -7853,7 +7855,7 @@ fn web_switch_saves_backup_report_records_config_and_audit() {
         1_004,
     );
     assert_eq!(pro_mode.status, 409);
-    assert_eq!(fx.node.migrated_requests().len(), 1);
+    assert_eq!(fx.node.migrated_requests().len(), 2);
 }
 
 #[test]
