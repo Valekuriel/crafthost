@@ -39,6 +39,7 @@
     auditUsers: [],
     auditActions: [],
     overview: null,
+    serverUpdate: null,
     properties: null,
     propertiesRequest: 0,
     propertiesLoadedFor: null,
@@ -3454,8 +3455,37 @@
     try {
       state.overview = await api(`/api/servers/${encodeURIComponent(server.id)}/overview`);
       renderOverview();
+      loadServerUpdate(server.id);
     } catch (error) {
       if (error.status !== 401) showNotice(error.message, true);
+    }
+  }
+
+  async function loadServerUpdate(id) {
+    if (!id) return;
+    try {
+      const info = await api(`/api/servers/${encodeURIComponent(id)}/update-check`);
+      if (state.selectedId !== id) return;
+      state.serverUpdate = info;
+      renderServerUpdate(info);
+    } catch (_) {
+      // A failed check must not hide the overview; the notice stays hidden.
+    }
+  }
+
+  function renderServerUpdate(info) {
+    const box = $('overview-update');
+    if (!box) return;
+    const available = !!(info && info.available);
+    box.hidden = !available;
+    if (!available) return;
+    $('overview-update-text').textContent = info.summary || '';
+    const button = $('overview-update-button');
+    if (info.kind === 'build') {
+      button.hidden = false;
+      button.textContent = `Update to build ${info.latest_build}`;
+    } else {
+      button.hidden = true;
     }
   }
 
@@ -7505,6 +7535,25 @@
     }
   });
 
+  $('overview-update-button').addEventListener('click', async () => {
+    const server = currentServer();
+    const info = state.serverUpdate;
+    if (!server || !info || info.kind !== 'build') return;
+    if (!window.confirm(`Install ${info.software} build ${info.latest_build}? Crafthost writes a safety backup first and keeps every plugin and world.`)) return;
+    const button = $('overview-update-button');
+    button.disabled = true;
+    try {
+      const result = await api(`/api/servers/${encodeURIComponent(server.id)}/update`, { method: 'POST' });
+      showNotice(`Server updated to the latest ${info.software} build. Safety backup: ${result.backup || 'written'}.`);
+      await loadServers();
+      await loadOverview();
+      loadNotifications();
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
   $('notifications-button').addEventListener('click', async () => {
     $('notifications-modal').hidden = false;
     $('notifications-settings-error').hidden = true;

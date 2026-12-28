@@ -3729,6 +3729,114 @@ impl PanelService {
         Ok(valid)
     }
 
+    /// Checks one server for a newer Minecraft release or Paper build and
+    /// records a notification when one is available. Read access is enough to
+    /// see the notice; nothing in the server folder changes.
+    pub fn check_server_update(
+        &self,
+        user_id: &str,
+        server_id: &str,
+    ) -> Result<crate::server_update::ServerUpdateInfo, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, _user, _access) = self.server_view(&data, user_id, server_id)?;
+        let now = schedule::unix_now();
+        let node = self.node_for(&server)?;
+        let info = crate::server_update::check(
+            &server,
+            node.as_ref(),
+            &crate::software::Sources::default(),
+            now,
+        )
+        .map_err(PanelError::Unavailable)?;
+        self.remember_server_update(&server, &info, now)?;
+        Ok(info)
+    }
+
+    fn remember_server_update(
+        &self,
+        server: &ServerConfig,
+        info: &crate::server_update::ServerUpdateInfo,
+        now: i64,
+    ) -> Result<(), PanelError> {
+        if !info.available {
+            return Ok(());
+        }
+        let key = format!(
+            "update-{}-{}-{}-{}",
+            server.id,
+            info.software,
+            info.latest_version,
+            info.latest_build.unwrap_or(0)
+        );
+        let title = format!("Server update available: {}", server.name);
+        let detail = info.summary.clone();
+        let server_id = server.id.clone();
+        let name = server.name.clone();
+        self.store
+            .update(&mut |data| {
+                crate::notify::push(
+                    &mut data.config,
+                    now,
+                    crate::notify::NotificationKind::ServerUpdate,
+                    &server_id,
+                    &name,
+                    &title,
+                    &detail,
+                    &key,
+                );
+                Ok(())
+            })
+            .map(|_| ())
+            .map_err(PanelError::Internal)
+    }
+
+    /// Background pass for the panel worker: checks every server and records
+    /// one notification per available update. Unreachable sources are skipped.
+    pub fn check_server_updates(&self, now: i64) -> Result<usize, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let servers = data.config.servers.clone();
+        let sources = crate::software::Sources::default();
+        let mut available = 0;
+        for server in servers {
+            let Ok(node) = self.node_for(&server) else {
+                continue;
+            };
+            let Ok(info) = crate::server_update::check(&server, node.as_ref(), &sources, now)
+            else {
+                continue;
+            };
+            if info.available {
+                self.remember_server_update(&server, &info, now)?;
+                available += 1;
+            }
+        }
+        Ok(available)
+    }
+
+    /// Installs the latest Paper build for the installed Minecraft version.
+    /// The normal switch path is used, so the server stops first, a safety
+    /// backup is written and plugins stay in place.
+    pub fn update_server_build(
+        &self,
+        user_id: &str,
+        server_id: &str,
+    ) -> Result<SwitchResultView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let (server, _user, _access) = self.server_view(&data, user_id, server_id)?;
+        let software = server.software.clone();
+        let version = server.version.clone();
+        self.switch_server(
+            user_id,
+            server_id,
+            SwitchInput {
+                software,
+                version,
+                accept_loader_replacement: false,
+                accept_downgrade: false,
+            },
+        )
+    }
+
     pub fn list_audit(&self, actor_id: &str, limit: usize) -> Result<Vec<AuditEntry>, PanelError> {
         self.list_audit_filtered(
             actor_id,
@@ -7628,18 +7736,9 @@ impl PanelService {
                     "Choose a target version from the loaded Minecraft release list.".to_string(),
                 )
             })?;
-        if entry.id == server.version.trim()
-            && target_software
-                .label()
-                .eq_ignore_ascii_case(server.software.trim())
-        {
-            return Err(PanelError::BadRequest(format!(
-                "{} already uses {} for Minecraft {}.",
-                server.name,
-                target_software.label(),
-                entry.id
-            )));
-        }
+        // Choosing the same software and version updates a Paper server to the
+        // latest build of that release through the normal backup and switch
+        // path. Vanilla has no builds, so a repeat there changes nothing.
         let source_supported = Software::is_supported_software(&server.software);
         if !source_supported && !input.accept_loader_replacement {
             return Err(PanelError::BadRequest(

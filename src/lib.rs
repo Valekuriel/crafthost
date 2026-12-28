@@ -269,6 +269,7 @@ pub mod preflight;
 pub mod runtime;
 pub mod schedule;
 pub mod server_icon;
+pub mod server_update;
 pub mod software;
 pub mod status;
 pub mod test_join;

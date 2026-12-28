@@ -89,6 +89,8 @@ impl FillBuilds {
 #[derive(Deserialize)]
 struct FillBuild {
     #[serde(default)]
+    id: u64,
+    #[serde(default)]
     channel: String,
     #[serde(default)]
     downloads: HashMap<String, FillDownload>,
@@ -264,6 +266,64 @@ pub fn supported_versions(flavor: ServerFlavor, sources: &Sources) -> Result<Sou
 /// the build endpoint for each version and keep only versions with a stable
 /// download. Paper also needs the pre-release-only versions for its snapshot
 /// toggle; other flavors never expose those.
+/// Release Minecraft versions a direct-download flavor publishes today. Unlike
+/// `supported_versions`, this does not request the build list of every version,
+/// so a background server update check stays cheap. Snapshot, alpha and
+/// pre-release names are left out.
+pub fn release_versions(flavor: ServerFlavor, sources: &Sources) -> Result<Vec<String>> {
+    let mut versions = match flavor {
+        ServerFlavor::Paper => fill_project_versions(&sources.fill, "paper")?,
+        ServerFlavor::Folia => fill_project_versions(&sources.fill, "folia")?,
+        ServerFlavor::Leaf => fill_project_versions(&sources.leaf, "leaf")?,
+        ServerFlavor::Purpur => {
+            let response: PurpurVersions = get_json(&purpur_versions_url(sources))?;
+            response.versions
+        }
+        ServerFlavor::Pufferfish => PUFFERFISH_VERSIONS.iter().map(|v| v.to_string()).collect(),
+        ServerFlavor::Velocity => fill_project_versions(&sources.fill, "velocity")?,
+        _ => Vec::new(),
+    };
+    versions.retain(|version| {
+        !version.is_empty()
+            && !version.contains('-')
+            && !version.to_ascii_uppercase().contains("SNAPSHOT")
+    });
+    Ok(versions)
+}
+
+/// Latest stable build number for a Fill-backed or Purpur server flavor at one
+/// Minecraft version. `Ok(None)` means this flavor publishes no build numbers
+/// (Vanilla, Spigot, Bukkit, Pufferfish, BungeeCord, or a loader).
+pub fn latest_build_id(flavor: ServerFlavor, game: &str, sources: &Sources) -> Result<Option<u64>> {
+    match flavor {
+        ServerFlavor::Paper => fill_latest_build_id(&sources.fill, "paper", game),
+        ServerFlavor::Folia => fill_latest_build_id(&sources.fill, "folia", game),
+        ServerFlavor::Leaf => fill_latest_build_id(&sources.leaf, "leaf", game),
+        ServerFlavor::Velocity => fill_latest_build_id(&sources.fill, "velocity", game),
+        ServerFlavor::Purpur => {
+            let latest: PurpurLatest = get_json(&purpur_latest_url(sources, game))?;
+            Ok(latest
+                .build
+                .as_u64()
+                .or_else(|| latest.build.as_str().and_then(|value| value.parse().ok()))
+                .filter(|id| *id > 0))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn fill_latest_build_id(base: &str, project: &str, game: &str) -> Result<Option<u64>> {
+    let builds: FillBuilds = get_json(&fill_builds_url_at(base, project, game))?;
+    let stable = builds.entries().iter().find(|build| {
+        build.id > 0
+            && matches!(
+                build.channel.to_ascii_uppercase().as_str(),
+                "STABLE" | "RECOMMENDED" | ""
+            )
+    });
+    Ok(stable.map(|build| build.id))
+}
+
 fn fill_catalog(base: &str, project: &str, experimental: bool) -> Result<SourceCatalog> {
     let versions = fill_project_versions(base, project)?;
     if versions.is_empty() {

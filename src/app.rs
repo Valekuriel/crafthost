@@ -1668,6 +1668,16 @@ pub struct App {
     /// Last contact health for remote nodes, shared with every remote client.
     pub node_health: Arc<node::NodeHealth>,
     pub node_health_job: Async<Vec<(String, Result<node::NodeHealthInfo, String>)>>,
+    /// Background server software update check for local servers.
+    pub server_update_check: Async<
+        Vec<(
+            String,
+            Result<crate::server_update::ServerUpdateInfo, String>,
+        )>,
+    >,
+    /// Newest check result per server, shown on the Dashboard.
+    pub server_updates: HashMap<String, crate::server_update::ServerUpdateInfo>,
+    pub last_server_update_check: i64,
     pub node_probe_at: HashMap<String, Instant>,
     pub remote_poll_at: Option<Instant>,
 
@@ -2241,6 +2251,9 @@ impl App {
             node_transport: Arc::new(node::TlsNodeTransport),
             node_health: Arc::new(node::NodeHealth::default()),
             node_health_job: Async::new(),
+            server_update_check: Async::new(),
+            server_updates: HashMap::new(),
+            last_server_update_check: 0,
             node_probe_at: HashMap::new(),
             remote_poll_at: None,
             new: NewServerForm::default(),
@@ -4097,6 +4110,76 @@ impl App {
             }
         }
         self.sync_node_health();
+    }
+
+    /// Runs the local server software update check at app start and then every
+    /// six hours. Results feed the Dashboard notice and one in-app notification
+    /// per available update. Headless tests skip the network pass.
+    fn tick_server_updates(&mut self) {
+        if let Some(Ok(list)) = self.server_update_check.take() {
+            {
+                for (id, outcome) in list {
+                    let Ok(info) = outcome else {
+                        continue;
+                    };
+                    if info.available {
+                        let name = self
+                            .cfg
+                            .find(&id)
+                            .map(|server| server.name.clone())
+                            .unwrap_or_else(|| id.clone());
+                        let key = format!(
+                            "update-{}-{}-{}-{}",
+                            id,
+                            info.software,
+                            info.latest_version,
+                            info.latest_build.unwrap_or(0)
+                        );
+                        let title = format!("Server update available: {name}");
+                        crate::notify::push_config(
+                            &mut self.cfg,
+                            self.schedule_now,
+                            crate::notify::NotificationKind::ServerUpdate,
+                            &id,
+                            &name,
+                            &title,
+                            &info.summary,
+                            &key,
+                        );
+                    }
+                    self.server_updates.insert(id, info);
+                }
+            }
+        }
+        if !self.identity_persisted || self.server_update_check.running() {
+            return;
+        }
+        if self.schedule_now - self.last_server_update_check < 6 * 60 * 60 {
+            return;
+        }
+        self.last_server_update_check = self.schedule_now;
+        let local_id = self.node_identity.id.clone();
+        let servers: Vec<crate::model::ServerConfig> = self
+            .cfg
+            .servers
+            .iter()
+            .filter(|server| server.is_local_node(&local_id))
+            .cloned()
+            .collect();
+        if servers.is_empty() {
+            return;
+        }
+        let now = self.schedule_now;
+        self.server_update_check.spawn(move || {
+            let sources = crate::software::Sources::default();
+            Ok(servers
+                .into_iter()
+                .map(|server| {
+                    let info = crate::server_update::check_local(&server, &sources, now);
+                    (server.id.clone(), info)
+                })
+                .collect())
+        });
     }
 
     /// Starts one background probe for every node whose next check is due.
@@ -13964,6 +14047,7 @@ impl App {
         }
 
         self.poll_node_health_results();
+        self.tick_server_updates();
         let has_remote_nodes = self.nodes.nodes.iter().any(|record| !record.is_disabled());
         let has_remote_servers = self
             .cfg

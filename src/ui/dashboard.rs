@@ -8,7 +8,7 @@ use crate::dashboard::{dashboard_row, DashboardRow};
 use crate::theme;
 
 impl App {
-    pub fn dashboard_tab(&mut self, ui: &mut egui::Ui, _id: &str) {
+    pub fn dashboard_tab(&mut self, ui: &mut egui::Ui, id: &str) {
         self.dashboard.poll();
         let mut rows: Vec<(String, DashboardRow, String)> = Vec::new();
         for server in self
@@ -54,6 +54,38 @@ impl App {
                 .size(10.5)
                 .color(theme::muted()),
             );
+            if let Some(info) = self
+                .server_updates
+                .get(id)
+                .cloned()
+                .filter(|info| info.available)
+            {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(info.summary.clone())
+                        .size(11.5)
+                        .color(theme::accent()),
+                );
+                if info.kind == "build" && info.software.eq_ignore_ascii_case("Paper") {
+                    let clicked = theme::ghost_button(
+                        ui,
+                        &format!("Update to build {}", info.latest_build.unwrap_or_default()),
+                    )
+                    .on_hover_text(
+                        "Stop the server first. Crafthost writes a safety backup and keeps plugins and worlds.",
+                    )
+                    .clicked();
+                    if clicked {
+                        if let Some(server) = self.cfg.find(id).cloned() {
+                            self.migrate_server(
+                                id,
+                                server.version.clone(),
+                                crate::migration::Software::Paper,
+                            );
+                        }
+                    }
+                }
+            }
             ui.add_space(8.0);
 
             if rows.is_empty() {

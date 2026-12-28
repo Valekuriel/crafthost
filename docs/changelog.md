@@ -7,6 +7,8 @@ Publisher: Valekuriel.
 
 - In-app notifications in the desktop app and the web panel: a Notifications button in the top bar opens the same list of recent events. Crafthost records server crashes (one entry per crash, saying whether an automatic restart is on), automatic restarts after a crash, failed tasks and automatic backups, nodes going offline or online, and the entry stays until marked read or cleared. The newest 100 entries are kept and the same event is not repeated within 24 hours. The list follows the usual server access rules in the web panel: server entries need view access, node entries are for owners and admins.
 - Notification settings are shared by the desktop app and the web panel. In-app notifications are on by default. The Discord webhook and e-mail fields are prepared switches: Crafthost stores and checks the URL or address, shows that sending is not connected yet, and sends nothing.
+- Server software update notice for Vanilla and Paper servers. Crafthost checks at app start and every six hours (and when the web panel overview opens) whether a newer Minecraft release or a newer Paper build exists. The desktop Dashboard, the web panel Overview and an in-app notification show the result. Loaders and other software types get a clear note that they need their own update steps. Pro mode servers are not checked so Crafthost never touches a hand-managed jar.
+- Paper build updates in one click. Choosing the same software and Minecraft version again in the web panel Switch now installs the latest Paper build of that release through the normal path: stop first, safety backup, plugins and worlds stay in place. The dashboard notice in the desktop app offers **Update to build N** for Paper servers and uses the same switch path.
 
 ## 0.4.8
 

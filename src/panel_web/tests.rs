@@ -10200,3 +10200,66 @@ fn static_bundle_has_notifications_bell_and_prepared_switches() {
         "missing notification card CSS"
     );
 }
+
+#[test]
+fn server_update_check_and_build_update_routes_guard_access_and_unsupported_softwares() {
+    let fx = fixture("server-update-routes");
+    let now = 91_000;
+    let owner = login_at(&fx.web, "owner", now);
+    let viewer = login_at(&fx.web, "viewer", now);
+
+    // Fabric needs its own update steps: a clear message, no network request,
+    // no notification.
+    fx.store
+        .update(&mut |data| {
+            if let Some(server) = data.config.servers.iter_mut().find(|s| s.id == "s1") {
+                server.software = "Fabric".to_string();
+            }
+            Ok(())
+        })
+        .unwrap();
+    let checked = fx
+        .web
+        .handle_at(&get("/api/servers/s1/update-check", &viewer), now + 1);
+    assert_eq!(checked.status, 200, "{}", checked.body_text());
+    let json = checked.json_value().unwrap();
+    assert_eq!(json["available"], false);
+    assert_eq!(json["kind"], "none");
+    assert!(json["message"]
+        .as_str()
+        .unwrap()
+        .contains("Vanilla and Paper"));
+    assert!(fx.store.snapshot().config.notification_log.is_empty());
+
+    // A view-only user cannot install a build update.
+    let denied = fx
+        .web
+        .handle_at(&post("/api/servers/s1/update", &viewer, json!({})), now + 2);
+    assert_eq!(denied.status, 403);
+
+    // Missing server and outsider rules follow the normal server routes.
+    let missing = fx
+        .web
+        .handle_at(&get("/api/servers/nope/update-check", &owner), now + 3);
+    assert_eq!(missing.status, 404);
+}
+
+#[test]
+fn static_bundle_has_server_update_notice() {
+    for marker in [
+        "id=\"overview-update\"",
+        "id=\"overview-update-text\"",
+        "id=\"overview-update-button\"",
+        "Software update",
+    ] {
+        assert!(INDEX_HTML.contains(marker), "missing {marker}");
+    }
+    for marker in [
+        "/update-check",
+        "/update`",
+        "loadServerUpdate",
+        "renderServerUpdate",
+    ] {
+        assert!(PANEL_JS.contains(marker), "missing {marker} in panel.js");
+    }
+}

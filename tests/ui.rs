@@ -27454,3 +27454,32 @@ fn crash_records_one_in_app_notification_and_auto_restart_adds_a_second() {
     harness.run_steps(2);
     assert!(harness.state().notifications_open);
 }
+
+#[test]
+fn dashboard_shows_server_update_notice() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("update-notice");
+    let cfg = server_config("update", "Update Notice Server", &dir);
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.server_updates.insert(
+        "update".to_string(),
+        crafthost::server_update::ServerUpdateInfo {
+            available: true,
+            kind: "build".to_string(),
+            software: "Paper".to_string(),
+            current_version: "1.21.4".to_string(),
+            latest_version: "1.21.4".to_string(),
+            current_build: Some(100),
+            latest_build: Some(200),
+            summary: "A newer Paper build is available: build 200.".to_string(),
+            message: String::new(),
+        },
+    );
+    app.tab = Tab::Dashboard;
+    let mut harness = harness(app);
+    harness.run_steps(3);
+    assert!(harness.state().server_updates.contains_key("update"));
+}

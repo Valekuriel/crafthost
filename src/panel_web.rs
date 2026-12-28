@@ -1567,6 +1567,14 @@ impl PanelWeb {
                 let view = self.service.server_overview(&user.id, &server_id)?;
                 HttpResponse::json(200, &view)
             }
+            ("GET", Some("update-check"), None) => {
+                let view = self.service.check_server_update(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
+            ("POST", Some("update"), None) => {
+                let view = self.service.update_server_build(&user.id, &server_id)?;
+                HttpResponse::json(200, &view)
+            }
             ("GET", Some("properties"), None) => {
                 let view = self.service.properties(&user.id, &server_id)?;
                 HttpResponse::json(200, &view)
@@ -4048,6 +4056,7 @@ impl PanelServer {
                 thread::Builder::new()
                     .name("crafthost-panel-scheduler".to_string())
                     .spawn(move || {
+                        let mut last_update_check = 0i64;
                         while !scheduler_stop.load(Ordering::SeqCst) {
                             for _ in 0..50 {
                                 if scheduler_stop.load(Ordering::SeqCst) {
@@ -4061,6 +4070,12 @@ impl PanelServer {
                             let now = schedule::unix_now();
                             let _ = scheduler_web.service().run_due_backups(now);
                             let _ = scheduler_web.service().run_due_tasks(now);
+                            // Server update checks are cheap but remote: run them
+                            // at panel start and then every six hours.
+                            if now - last_update_check >= 6 * 60 * 60 {
+                                last_update_check = now;
+                                let _ = scheduler_web.service().check_server_updates(now);
+                            }
                         }
                     })
                     .map_err(|error| {
