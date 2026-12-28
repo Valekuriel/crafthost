@@ -93,6 +93,44 @@ the outbound agent right away and resumes it at the next app start.
 On a phone, the node still only connects out; the panel does the copy between
 the two nodes.
 
+## Test with two real computers (manual checklist)
+
+The automated test `tests/lan_node.rs` starts a panel and a node with separate
+data folders on one computer and uses the computer's real LAN address, not
+loopback. It covers server setup, enrollment, Start, Stop, console, files and a
+server move. The items below still need a second physical computer.
+
+1. Put both computers on the same local network and install the same Crafthost
+   version on both. Use a new test server folder, not your normal server.
+2. On the main computer, sign in as owner or admin and open **Settings > Nodes
+   > Open Nodes > Pair a node > Create pairing code**. On the second computer,
+   open **Settings > Node** (or the Hub entry **Connect as node**), enter the
+   code and a device name, and click **Connect**. Allow Crafthost on the main
+   computer for private networks if Windows Firewall asks. The node opens no
+   port.
+3. Check that the node appears online in the main computer's node list. If the
+   two computers are on different subnets or a VPN blocks UDP discovery on port
+   38413, use the manual token setup and an HTTPS address that reaches the main
+   computer (see the reverse proxy section in
+   [linux-operations.md](linux-operations.md#reverse-proxy-for-the-panel)).
+4. Create a test server on the main computer (for example Paper 1.21.4 in a
+   new folder). Start it, watch the Live console, send `say hello`, stop it, and
+   read and change a small file in the Files tab.
+5. With the server stopped, open the server's **Settings > Node** card, choose
+   **Move server**, pick the second computer and a new or empty absolute
+   folder there (for example `C:\CrafthostTest\moved` or
+   `/home/you/crafthost-moved`). Start the server on the node afterwards and
+   check the console, stop it, and read the moved file again.
+6. Check on the second computer that the moved folder exists, Java was picked
+   or downloaded there, and the old folder and backups stayed on the first
+   computer. Optionally move the server back to a new empty local folder.
+7. Stop the node agent and remove the test node entry and test folders when the
+   run is finished.
+
+Only this real run checks two separate operating systems and disks, real LAN
+firewall and UDP discovery behavior, Java setup on the second computer, a real
+phone as node, and an internet-facing HTTPS reverse proxy or tunnel.
+
 ## 3. Or start the agent from a terminal
 
 One command is enough:

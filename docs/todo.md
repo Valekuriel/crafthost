@@ -9,11 +9,14 @@ Changes since 0.4.5 for the next release notes are kept in
 
 ## Open
 
-- [ ] Step 10 still needs a real remote-node run on two separate machines.
-  This round published 0.4.4 with Windows and Linux builds; the local
-  real-server, real-modpack, token-agent and same-device pairing flows are
-  covered headless and stay on loopback, but no second real machine was
-  available for the remote-node test.
+- [ ] Step 10 still needs a manual remote-node run on two real machines.
+  The automated LAN replacement in `tests/lan_node.rs` covers two Crafthost
+  instances with separate data folders on one computer over its real LAN
+  address (enroll, Start, Stop, console, files, node move). The remaining
+  two-machine checklist is in `docs/node-agent.md`; only a second physical
+  computer can verify two operating systems and disks, real LAN firewall and
+  UDP discovery, Java setup on that computer, a real phone node and an
+  internet-facing panel proxy or tunnel.
 
 ## Done
 

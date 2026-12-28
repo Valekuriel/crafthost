@@ -832,7 +832,7 @@ fn parse_node_serve(args: &[String]) -> Result<Command, Failure> {
                 port = value.parse::<u16>().map_err(|_| {
                     usage(
                         format!("invalid node port: {value}"),
-                        "Use a port from 0 to 65535 (0 picks a free loopback port).",
+                        "Use a port from 0 to 65535 (0 picks a free port).",
                     )
                 })?;
                 index += 2;

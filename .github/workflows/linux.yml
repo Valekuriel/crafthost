@@ -104,6 +104,9 @@ jobs:
       - name: Run CLI tests
         run: cargo test --test cli
 
+      - name: Run LAN node test
+        run: cargo test --test lan_node
+
       - name: Build the Linux x64 release binary
         run: cargo build --release
 

@@ -591,9 +591,16 @@ pub fn enroll_panel_to_node(
         return Err("the node certificate fingerprint changed during enrollment".to_string());
     }
     join_tokens.redeem(join_token, now)?;
+    // The typed name is the admin's label for this node. Fall back to the
+    // node's own identity name only when the label is empty.
+    let label = node_name.trim();
     let record = NodeRecord {
         id: enrolled.id,
-        name: enrolled.name,
+        name: if label.is_empty() {
+            enrolled.name
+        } else {
+            label.to_string()
+        },
         address: request.address,
         certificate_fingerprint: returned_fingerprint,
         agent_version: enrolled.agent_version,
@@ -931,7 +938,7 @@ mod tests {
             &mut tokens,
             &panel_token(),
             &panel_fingerprint(),
-            "Build machine",
+            "Office label",
             "https://node.example.test:38412",
             &node_fingerprint(),
             &issued.token,
@@ -939,6 +946,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(record.id, "node-1");
+        assert_eq!(record.name, "Office label");
         assert_eq!(record.status, NodeStatus::Online);
         assert_eq!(record.token_hash, hash_token(&issued.token));
         assert!(!record.token_hash.contains(&issued.token));
