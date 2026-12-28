@@ -52,6 +52,24 @@ pub struct NodesUi {
     pub pairing_poll_at: Option<Instant>,
 }
 
+/// Modal state for moving one server to another node from Settings.
+#[derive(Default)]
+pub struct MoveServerUi {
+    pub server_id: Option<String>,
+    pub target_node_id: String,
+    pub folder: String,
+    pub error: Option<String>,
+}
+
+impl MoveServerUi {
+    pub fn open(&mut self, server_id: &str) {
+        self.server_id = Some(server_id.to_string());
+        self.target_node_id.clear();
+        self.folder.clear();
+        self.error = None;
+    }
+}
+
 /// Raw token shown once after adding a simple token node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IssuedNodeToken {
@@ -1912,6 +1930,212 @@ impl App {
         }
         if let Some(action) = action {
             self.apply_nodes_action(action);
+        }
+    }
+
+    /// Settings card that shows where a server runs and opens the move dialog.
+    pub(crate) fn server_node_card(&mut self, ui: &mut egui::Ui, id: &str) {
+        let Some(server) = self.cfg.find(id).cloned() else {
+            return;
+        };
+        let local = server.is_local_node(&self.node_identity.id);
+        let node_label = if local {
+            "This computer".to_string()
+        } else {
+            self.nodes
+                .find(server.node_id.trim())
+                .map(|record| record.name.clone())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| server.node_id.trim().to_string())
+        };
+        let can_manage = self.can_manage_nodes();
+        let running = self.live_status_of(id).is_active();
+        let mut open_move = false;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            card_header(ui, "Node", "where this server runs", |_ui| {});
+            ui.label(
+                RichText::new(format!(
+                    "{} runs on {} at {}.",
+                    server.name,
+                    node_label,
+                    server.dir.display()
+                ))
+                .size(12.0),
+            );
+            ui.label(
+                RichText::new(
+                    "Move a stopped server to another node. Crafthost copies every file except session.lock and leaves the old folder in place. Backups stay on the old node.",
+                )
+                .size(11.0)
+                .color(theme::muted()),
+            );
+            ui.add_space(4.0);
+            let reason = if !can_manage {
+                "Only an owner or admin can move a server to another node."
+            } else if running {
+                "Stop the server before moving it to another node."
+            } else {
+                ""
+            };
+            let button = ui.add_enabled(
+                reason.is_empty(),
+                egui::Button::new(RichText::new("Move server...").size(12.0)),
+            );
+            let button = button.on_disabled_hover_text(reason);
+            if button.clicked() {
+                open_move = true;
+            }
+        });
+        if open_move {
+            self.move_server_ui.open(id);
+        }
+    }
+
+    /// Modal for moving one server to another node. Uses the same folder
+    /// checks, file copy and record update as the web panel.
+    pub fn move_server_dialog(&mut self, ctx: &egui::Context) {
+        let Some(server_id) = self.move_server_ui.server_id.clone() else {
+            return;
+        };
+        let Some(server) = self.cfg.find(&server_id).cloned() else {
+            self.move_server_ui.server_id = None;
+            return;
+        };
+        let local_id = self.node_identity.id.clone();
+        let current_local = server.is_local_node(&local_id);
+        let current_label = if current_local {
+            "This computer".to_string()
+        } else {
+            self.nodes
+                .find(server.node_id.trim())
+                .map(|record| record.name.clone())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| server.node_id.trim().to_string())
+        };
+        let mut targets: Vec<(String, String)> = Vec::new();
+        if !current_local {
+            targets.push((local_id.clone(), "This computer".to_string()));
+        }
+        for record in self
+            .nodes
+            .nodes
+            .iter()
+            .filter(|record| !record.is_disabled())
+        {
+            if !current_local && record.id == server.node_id.trim() {
+                continue;
+            }
+            if current_local && record.id == local_id {
+                continue;
+            }
+            targets.push((record.id.clone(), record.name.clone()));
+        }
+        if !targets
+            .iter()
+            .any(|(id, _)| id == &self.move_server_ui.target_node_id)
+        {
+            self.move_server_ui.target_node_id = targets
+                .first()
+                .map(|(id, _)| id.clone())
+                .unwrap_or_default();
+        }
+        let mut open = true;
+        let mut submit = false;
+        let mut cancel = false;
+        egui::Window::new(format!("Move {} to another node", server.name))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(theme::dialog_width(ctx, 520.0))
+            .show(ctx, |ui| {
+                ui.set_width(theme::dialog_content_width(ui, 500.0));
+                ui.label(
+                    RichText::new(format!(
+                        "{} runs on {} at {}.",
+                        server.name,
+                        current_label,
+                        server.dir.display()
+                    ))
+                    .size(12.0),
+                );
+                ui.label(
+                    RichText::new(
+                        "Crafthost copies every file except session.lock and then points the server at the new node. The server must be stopped. Backups stay on the old node.",
+                    )
+                    .size(11.0)
+                    .color(theme::muted()),
+                );
+                ui.add_space(6.0);
+                if targets.is_empty() {
+                    ui.label(
+                        RichText::new("No other node is available. Enroll a node first.")
+                            .size(11.5)
+                            .color(theme::muted()),
+                    );
+                } else {
+                    ui.label(RichText::new("Target node").size(11.0).strong());
+                    for (id, label) in &targets {
+                        ui.selectable_value(
+                            &mut self.move_server_ui.target_node_id,
+                            id.clone(),
+                            label,
+                        );
+                    }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Folder on the target node").size(11.0).strong());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.move_server_ui.folder)
+                            .hint_text("/srv/minecraft or C:\\servers\\minecraft")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.label(
+                        RichText::new("Choose a new or empty folder on that node.")
+                            .size(10.5)
+                            .color(theme::muted()),
+                    );
+                }
+                if let Some(error) = &self.move_server_ui.error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(error).size(11.0).color(theme::red()));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let can_submit = !targets.is_empty();
+                    if ui
+                        .add_enabled(can_submit, egui::Button::new("Move server"))
+                        .clicked()
+                    {
+                        submit = true;
+                    }
+                    if theme::ghost_button(ui, "Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if !open || cancel {
+            self.move_server_ui.server_id = None;
+            return;
+        }
+        if submit {
+            let target = self.move_server_ui.target_node_id.clone();
+            let folder = self.move_server_ui.folder.trim().to_string();
+            if target.is_empty() || folder.is_empty() {
+                self.move_server_ui.error =
+                    Some("Choose a target node and a folder on that node.".to_string());
+                return;
+            }
+            match self.move_server_to_node(&server_id, &target, &folder) {
+                Ok(message) => {
+                    self.toast(message, false);
+                    self.move_server_ui.server_id = None;
+                    self.move_server_ui.error = None;
+                }
+                Err(error) => {
+                    self.move_server_ui.error = Some(error);
+                }
+            }
         }
     }
 }

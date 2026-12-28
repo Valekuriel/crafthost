@@ -717,6 +717,7 @@
     state.nodesLoaded = true;
     renderNodes();
     prefillCreateDefaults();
+    updateMoveNodeForm();
   }
 
   function setNodeError(message) {
@@ -2528,6 +2529,7 @@
     if (tab === 'files') loadFiles(state.filesPath);
     if (tab === 'backups') loadBackups();
     if (tab === 'settings') {
+      loadNodes();
       loadProperties();
       loadIdentity();
       loadMembers();
@@ -4785,7 +4787,87 @@
     $('server-name-save').title = blockReason;
     const loaded = !!server && state.propertiesLoadedFor === server.id;
     for (const field of $('properties-form').querySelectorAll('input, select, button')) field.disabled = !!blockReason || !loaded;
+    updateMoveNodeForm();
   }
+
+  // Move a stopped server to another node (desktop Settings > Node card).
+  function moveNodeTargets(server) {
+    if (!server) return [];
+    return (state.nodes || []).filter((node) => {
+      if (node.status === 'disabled') return false;
+      if (server.node_local) return !node.local;
+      return node.id !== server.node_id;
+    });
+  }
+
+  function updateMoveNodeForm() {
+    const section = $('move-node-section');
+    if (!section) return;
+    const server = currentServer();
+    section.hidden = !server;
+    if (!server) return;
+    const current = server.node_name || server.node_id || 'This computer';
+    $('move-node-current').textContent = `This server runs on ${current} at ${server.folder || 'its folder'}.`;
+    const blockReason = !server.can_manage
+      ? 'Only an owner or admin can move a server to another node.'
+      : server.active
+        ? 'Stop the server before moving it to another node.'
+        : server.action_unavailable_reason || '';
+    const targets = moveNodeTargets(server);
+    const select = $('move-node-target');
+    const previous = select.value;
+    select.textContent = '';
+    for (const node of targets) {
+      const option = el('option', '', `${node.name || node.id}${node.local ? ' (this computer)' : ''}${node.status === 'offline' ? ' - offline' : ''}`);
+      option.value = node.id;
+      select.append(option);
+    }
+    if (targets.some((node) => node.id === previous)) select.value = previous;
+    let note = blockReason;
+    if (!note && targets.length === 0) note = 'No other node is available.';
+    $('move-node-note').textContent = note;
+    $('move-node-note').hidden = !note;
+    for (const field of $('move-node-form').querySelectorAll('input, select, button')) field.disabled = !!note;
+    $('move-node-save').title = note;
+  }
+
+  $('move-node-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const server = currentServer();
+    if (!server) return;
+    const nodeId = $('move-node-target').value;
+    const node = (state.nodes || []).find((item) => item.id === nodeId);
+    const folder = $('move-node-folder').value.trim();
+    setFieldError('move-node-error', '');
+    if (!node || !folder) {
+      setFieldError('move-node-error', 'Choose a target node and a folder on that node.');
+      return;
+    }
+    if (!window.confirm(`Move "${server.name}" to ${node.name || node.id}?\n\nCrafthost copies every file to ${folder} and then points the server at the new node. The server must be stopped. Backups stay on the old node.`)) return;
+    const button = $('move-node-save');
+    const focusTarget = document.activeElement;
+    button.disabled = true;
+    showNotice(`Moving ${server.name} to ${node.name || node.id}...`);
+    try {
+      const result = await api(`/api/servers/${encodeURIComponent(server.id)}/move`, {
+        method: 'POST',
+        body: { node_id: nodeId, folder },
+      });
+      $('move-node-folder').value = '';
+      showNotice(result.message || `Moved ${server.name}.`);
+      await loadServers();
+      await loadNodes();
+      updateMoveNodeForm();
+    } catch (error) {
+      if (error.status !== 401) {
+        setFieldError('move-node-error', error.message);
+        showNotice(error.message, true);
+      }
+    } finally {
+      button.disabled = false;
+      restoreSaveFocus(focusTarget, button);
+    }
+  });
 
   $('server-name-form').addEventListener('submit', async (event) => {
     event.preventDefault();

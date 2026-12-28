@@ -10333,6 +10333,82 @@ fn web_auto_restart_starts_a_crashed_server_once_with_notifications() {
 }
 
 #[test]
+fn web_move_server_route_guards_access_node_and_folder() {
+    let fx = fixture("move-route");
+    let now = 92_000;
+    let owner = login_at(&fx.web, "owner", now);
+    let viewer = login_at(&fx.web, "viewer", now);
+
+    let denied = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/move",
+            &viewer,
+            json!({ "node_id": "node-1", "folder": "/srv/moved" }),
+        ),
+        now + 1,
+    );
+    assert_eq!(denied.status, 403, "{}", denied.body_text());
+
+    let missing = fx.web.handle_at(
+        &post(
+            "/api/servers/nope/move",
+            &owner,
+            json!({ "node_id": "node-1", "folder": "/srv/moved" }),
+        ),
+        now + 2,
+    );
+    assert_eq!(missing.status, 404, "{}", missing.body_text());
+
+    let same = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/move",
+            &owner,
+            json!({ "node_id": "", "folder": "/srv/moved" }),
+        ),
+        now + 3,
+    );
+    assert_eq!(same.status, 400, "{}", same.body_text());
+    assert!(same.body_text().contains("already runs on this node"));
+
+    let bad_folder = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/move",
+            &owner,
+            json!({ "node_id": "node-1", "folder": "relative/path" }),
+        ),
+        now + 4,
+    );
+    assert_eq!(bad_folder.status, 400, "{}", bad_folder.body_text());
+    assert!(bad_folder.body_text().contains("full folder path"));
+
+    // Nothing changed on the server record.
+    let server = fx.store.snapshot().config.find("s1").unwrap().clone();
+    assert!(server.node_id.is_empty());
+    assert_eq!(server.dir, fx.server_dir);
+}
+
+#[test]
+fn static_bundle_has_move_server_section() {
+    for marker in [
+        "id=\"move-node-section\"",
+        "id=\"move-node-form\"",
+        "id=\"move-node-target\"",
+        "id=\"move-node-folder\"",
+        "Move server",
+    ] {
+        assert!(INDEX_HTML.contains(marker), "missing {marker}");
+    }
+    for marker in [
+        "updateMoveNodeForm",
+        "moveNodeTargets",
+        "/move`",
+        "Backups stay on the old node",
+    ] {
+        assert!(PANEL_JS.contains(marker), "missing {marker} in panel.js");
+    }
+}
+
+#[test]
 fn static_bundle_has_server_update_notice() {
     for marker in [
         "id=\"overview-update\"",

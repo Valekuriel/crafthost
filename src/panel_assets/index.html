@@ -949,6 +949,26 @@
                 <button id="sharing-owner-save" class="btn small danger" type="button">Transfer</button>
               </div>
             </div>
+            <div id="move-node-section" class="panel-section" hidden>
+              <h3 class="panel-title">Node</h3>
+              <p id="move-node-current" class="muted small"></p>
+              <p class="muted small">Move this stopped server to another node. Crafthost copies every file except <code>session.lock</code> and leaves the old folder in place. Backups stay on the old node. Choose a new or empty folder on the target node.</p>
+              <form id="move-node-form" class="grid-form">
+                <div class="form-field">
+                  <label for="move-node-target">Target node</label>
+                  <select id="move-node-target"></select>
+                </div>
+                <div class="form-field">
+                  <label for="move-node-folder">Folder on the target node</label>
+                  <input id="move-node-folder" type="text" autocomplete="off" placeholder="/srv/minecraft or C:\\servers\\minecraft" required>
+                </div>
+                <div class="inline-form">
+                  <button id="move-node-save" class="btn small primary" type="submit">Move server</button>
+                </div>
+              </form>
+              <p id="move-node-note" class="muted small" role="status" hidden></p>
+              <p id="move-node-error" class="error" role="alert" hidden></p>
+            </div>
           </section>
 
           <section id="startup-panel" class="panel" hidden>

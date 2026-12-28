@@ -309,6 +309,10 @@ pub enum NodeRequest {
     DeleteServerFolder {
         server_dir: PathBuf,
     },
+    /// Creates a new or empty target folder on this node before a server move.
+    EnsureServerFolder {
+        dir: PathBuf,
+    },
     NodeStats,
     ListBackups {
         server_dir: PathBuf,

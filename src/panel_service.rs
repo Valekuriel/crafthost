@@ -8034,6 +8034,26 @@ pub struct StartupUpdate {
     pub reset_launch: Option<bool>,
 }
 
+/// Where a server should go when it is moved to another node.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct MoveServerInput {
+    pub node_id: String,
+    pub folder: String,
+}
+
+/// Result of moving one stopped server to another node.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct MoveServerView {
+    pub id: String,
+    pub name: String,
+    pub node_id: String,
+    pub folder: String,
+    pub files: usize,
+    pub bytes: u64,
+    pub message: String,
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct PlayersView {
     pub online: Vec<OnlinePlayerView>,
@@ -9721,6 +9741,230 @@ impl PanelService {
             id: server_id.to_string(),
             name,
         })
+    }
+
+    /// Moves one stopped server to another node. The panel lists every file on
+    /// the current node, copies it in chunks through the target node and only
+    /// then changes the server record. Folder names and node access follow the
+    /// same rules as server creation.
+    pub fn move_server_to_node(
+        &self,
+        user_id: &str,
+        server_id: &str,
+        input: MoveServerInput,
+    ) -> Result<MoveServerView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can move a server to another node.".to_string(),
+            ));
+        }
+        let server = data.config.find(server_id).cloned().ok_or_else(|| {
+            PanelError::NotFound("That server is no longer in the list.".to_string())
+        })?;
+        let local_id = self.nodes.local_node_id();
+        let target_id = {
+            let raw = input.node_id.trim();
+            if raw.is_empty() || raw == crate::node::LOCAL_NODE_ID || raw == local_id {
+                local_id.clone()
+            } else {
+                raw.to_string()
+            }
+        };
+        let current_id = if server.is_local_node(&local_id) {
+            local_id.clone()
+        } else {
+            server.node_id.trim().to_string()
+        };
+        if target_id == current_id {
+            return Err(PanelError::BadRequest(
+                "That server already runs on this node.".to_string(),
+            ));
+        }
+        let folder = input.folder.trim().to_string();
+        let target_dir = PathBuf::from(&folder);
+        if let Some(problem) = wizard::node_folder_problem(&target_dir) {
+            return Err(PanelError::BadRequest(problem));
+        }
+        let source = self.node_for(&server)?;
+        let target = self
+            .nodes
+            .node_for_id(&target_id)
+            .map_err(PanelError::Unavailable)?;
+        source.health().map_err(|error| {
+            PanelError::Unavailable(format!("The current node is offline: {error}"))
+        })?;
+        target.health().map_err(|error| {
+            PanelError::Unavailable(format!("The target node is offline: {error}"))
+        })?;
+        if source.status(&server.id).is_active() {
+            return Err(PanelError::Conflict(format!(
+                "Stop {} before moving it to another node.",
+                server.name
+            )));
+        }
+
+        // Read the source tree first and refuse oversized files before any
+        // target folder is created.
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut files: Vec<(PathBuf, u64)> = Vec::new();
+        Self::collect_move_tree(
+            source.as_ref(),
+            &server.dir,
+            Path::new(""),
+            &mut dirs,
+            &mut files,
+        )
+        .map_err(PanelError::Internal)?;
+        if let Some((relative, _size)) = files
+            .iter()
+            .find(|(_, size)| *size > files::MAX_TRANSFER_BYTES)
+        {
+            return Err(PanelError::BadRequest(format!(
+                "{} is larger than the {} MiB move limit. Move that file by hand.",
+                relative.display(),
+                files::MAX_TRANSFER_BYTES / (1024 * 1024)
+            )));
+        }
+        target
+            .ensure_server_folder(&target_dir)
+            .map_err(PanelError::BadRequest)?;
+        for dir in &dirs {
+            let parent = dir.parent().unwrap_or_else(|| Path::new(""));
+            let name = dir
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            target
+                .create_folder(&target_dir, parent, &name)
+                .map_err(PanelError::Internal)?;
+        }
+        let mut bytes = 0u64;
+        for (index, (relative, _size)) in files.iter().enumerate() {
+            let upload_id = Self::move_upload_id(index as u64, relative);
+            let mut offset = 0u64;
+            loop {
+                let chunk = source
+                    .download_file_chunk(
+                        &server.dir,
+                        relative,
+                        offset,
+                        files::TRANSFER_CHUNK_BYTES as u32,
+                    )
+                    .map_err(PanelError::Internal)?;
+                let last = chunk.eof;
+                let next = target
+                    .upload_file_chunk(FileUploadRequest {
+                        root: target_dir.clone(),
+                        relative: relative.clone(),
+                        upload_id: upload_id.clone(),
+                        offset: chunk.offset,
+                        total: chunk.total,
+                        data: chunk.data,
+                        last,
+                    })
+                    .map_err(PanelError::Internal)?;
+                if last {
+                    bytes += chunk.total;
+                    break;
+                }
+                if next <= offset {
+                    return Err(PanelError::Internal(format!(
+                        "The copy of {} stopped before the end.",
+                        relative.display()
+                    )));
+                }
+                offset = next;
+            }
+        }
+        let file_count = files.len();
+
+        let node_label = data
+            .nodes
+            .iter()
+            .find(|record| record.id == target_id)
+            .map(|record| record.name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| {
+                if target_id == local_id {
+                    "This computer".to_string()
+                } else {
+                    target_id.clone()
+                }
+            });
+        let new_node_id = if target_id == local_id {
+            String::new()
+        } else {
+            target_id.clone()
+        };
+        self.store
+            .update(&mut |data| {
+                let Some(target_server) = data.config.find_mut(server_id) else {
+                    return Err("That server is no longer in the list.".to_string());
+                };
+                target_server.node_id = new_node_id.clone();
+                target_server.dir = target_dir.clone();
+                // An explicit Java path from the old node rarely exists on the
+                // new node; automatic selection picks the right runtime there.
+                target_server.java_path.clear();
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        let detail = format!(
+            "Moved {} to node {} ({}), {} files, {} KiB",
+            server.name,
+            node_label,
+            target_dir.display(),
+            file_count,
+            bytes / 1024
+        );
+        self.record_audit(&user, audit::action::CONFIG_CHANGE, &server.name, &detail)?;
+        Ok(MoveServerView {
+            id: server.id.clone(),
+            name: server.name.clone(),
+            node_id: target_id,
+            folder,
+            files: file_count,
+            bytes,
+            message: format!(
+                "{} moved to {}. Start it there when you are ready.",
+                server.name, node_label
+            ),
+        })
+    }
+
+    pub(crate) fn collect_move_tree(
+        source: &dyn Node,
+        root: &Path,
+        relative: &Path,
+        dirs: &mut Vec<PathBuf>,
+        files: &mut Vec<(PathBuf, u64)>,
+    ) -> Result<(), String> {
+        for entry in source.list_files(root, relative)? {
+            match entry.kind {
+                EntryKind::Directory => {
+                    dirs.push(entry.relative.clone());
+                    Self::collect_move_tree(source, root, &entry.relative, dirs, files)?;
+                }
+                EntryKind::File => {
+                    if entry.name == "session.lock" {
+                        continue;
+                    }
+                    files.push((entry.relative, entry.size));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn move_upload_id(index: u64, relative: &Path) -> String {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ index;
+        for byte in relative.to_string_lossy().bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("{hash:016x}{:016x}", index ^ 0x9e37_79b9_7f4a_7c15)
     }
 
     /// Reads memory, JVM/server arguments, jar and Java choices for one server.
@@ -13165,6 +13409,200 @@ mod tests {
             must_change_password: false,
             recovery_code_hashes: Vec::new(),
         }
+    }
+
+    struct TwoNodeRegistry {
+        local: Arc<dyn Node>,
+        remote: Arc<dyn Node>,
+    }
+
+    impl ServerNodes for TwoNodeRegistry {
+        fn node_for(&self, server: &ServerConfig) -> Result<Arc<dyn Node>, String> {
+            if server.node_id.trim().is_empty() || server.node_id.trim() == "local" {
+                Ok(Arc::clone(&self.local))
+            } else {
+                Ok(Arc::clone(&self.remote))
+            }
+        }
+
+        fn node_for_id(&self, node_id: &str) -> Result<Arc<dyn Node>, String> {
+            if node_id.trim().is_empty() || node_id.trim() == "local" {
+                Ok(Arc::clone(&self.local))
+            } else if node_id.trim() == "node-1" {
+                Ok(Arc::clone(&self.remote))
+            } else {
+                Err(format!("The node {node_id} is not enrolled."))
+            }
+        }
+
+        fn local_node_id(&self) -> String {
+            "local".to_string()
+        }
+    }
+
+    #[test]
+    fn moving_a_stopped_server_copies_files_to_the_target_node_and_updates_the_record() {
+        use crate::node::NodeRecord;
+        let root = ParityScratch::new("panel-move-server");
+        let source_dir = root.path().join("source");
+        std::fs::create_dir_all(source_dir.join("world").join("region")).unwrap();
+        std::fs::write(source_dir.join("server.jar"), b"jar-bytes").unwrap();
+        std::fs::write(source_dir.join("eula.txt"), b"eula=true").unwrap();
+        std::fs::write(source_dir.join("world").join("level.dat"), b"level-data").unwrap();
+        std::fs::write(
+            source_dir.join("world").join("region").join("r.0.0.mca"),
+            b"region-bytes",
+        )
+        .unwrap();
+        std::fs::write(source_dir.join("session.lock"), b"locked").unwrap();
+
+        let mut server = ServerConfig::new("Move Me", source_dir.clone());
+        server.id = "s1".to_string();
+        server.owner = "u-owner".to_string();
+        server.java_path = "C:\\old\\java.exe".to_string();
+        let record = NodeRecord {
+            id: "node-1".to_string(),
+            name: "Build box".to_string(),
+            address: "https://node.example.test:38412".to_string(),
+            certificate_fingerprint: "ab".repeat(32),
+            agent_version: "0.4.8".to_string(),
+            protocol_version: 1,
+            last_seen: 100,
+            status: NodeStatus::Online,
+            ..Default::default()
+        };
+        let mut viewer = panel_owner();
+        viewer.id = "u-viewer".to_string();
+        viewer.username = "viewer".to_string();
+        viewer.role = Role::User;
+        let data = PanelData {
+            users: vec![panel_owner(), viewer],
+            nodes: vec![record],
+            config: crate::model::AppConfig {
+                servers: vec![server],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let store = Arc::new(MemoryPanelStore::new(data));
+        let ctx = egui::Context::default();
+        let local: Arc<dyn Node> = Arc::new(crate::node::LocalNode::new(
+            &ctx,
+            crate::node::NodeIdentity::local_default(),
+            root.path().join("state-a"),
+        ));
+        let remote: Arc<dyn Node> = Arc::new(crate::node::LocalNode::new(
+            &ctx,
+            crate::node::NodeIdentity::local_default(),
+            root.path().join("state-b"),
+        ));
+        let nodes = Arc::new(TwoNodeRegistry { local, remote });
+        let service = PanelService::new(store.clone(), nodes);
+        let target = root.path().join("target");
+
+        // Normal users cannot move a server.
+        let forbidden = service
+            .move_server_to_node(
+                "u-viewer",
+                "s1",
+                MoveServerInput {
+                    node_id: "node-1".to_string(),
+                    folder: target.to_string_lossy().into_owned(),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(forbidden.status(), 403);
+
+        let moved = service
+            .move_server_to_node(
+                "u-owner",
+                "s1",
+                MoveServerInput {
+                    node_id: "node-1".to_string(),
+                    folder: target.to_string_lossy().into_owned(),
+                },
+            )
+            .unwrap();
+        assert_eq!(moved.node_id, "node-1");
+        assert_eq!(moved.files, 4, "session.lock is skipped");
+        assert_eq!(moved.bytes, 9 + 9 + 10 + 12);
+        assert!(moved.message.contains("Build box"), "{}", moved.message);
+        assert_eq!(
+            std::fs::read(target.join("server.jar")).unwrap(),
+            b"jar-bytes"
+        );
+        assert_eq!(
+            std::fs::read(target.join("world").join("level.dat")).unwrap(),
+            b"level-data"
+        );
+        assert_eq!(
+            std::fs::read(target.join("world").join("region").join("r.0.0.mca")).unwrap(),
+            b"region-bytes"
+        );
+        assert!(!target.join("session.lock").exists());
+        let saved = store.snapshot();
+        let cfg = saved.config.find("s1").unwrap();
+        assert_eq!(cfg.node_id, "node-1");
+        assert_eq!(cfg.dir, target);
+        assert!(cfg.java_path.is_empty());
+        assert!(saved.audit.iter().any(|entry| {
+            entry.detail.contains("Moved Move Me to node Build box")
+                && entry.detail.contains("4 files")
+        }));
+
+        // Moving to the same node is refused with a clear message.
+        let same = service
+            .move_server_to_node(
+                "u-owner",
+                "s1",
+                MoveServerInput {
+                    node_id: "node-1".to_string(),
+                    folder: target.to_string_lossy().into_owned(),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(same.status(), 400);
+        assert!(same.message().contains("already runs on this node"));
+
+        // A non-empty target folder is refused and the record stays unchanged.
+        let busy = root.path().join("busy");
+        std::fs::create_dir_all(&busy).unwrap();
+        std::fs::write(busy.join("foreign.txt"), b"keep").unwrap();
+        let refused = service
+            .move_server_to_node(
+                "u-owner",
+                "s1",
+                MoveServerInput {
+                    node_id: String::new(),
+                    folder: busy.to_string_lossy().into_owned(),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(refused.status(), 400);
+        assert!(refused.message().contains("not empty"));
+        assert_eq!(
+            store.snapshot().config.find("s1").unwrap().node_id,
+            "node-1"
+        );
+
+        // Move back home works the same way in the other direction.
+        let home = root.path().join("home-again");
+        let back = service
+            .move_server_to_node(
+                "u-owner",
+                "s1",
+                MoveServerInput {
+                    node_id: String::new(),
+                    folder: home.to_string_lossy().into_owned(),
+                },
+            )
+            .unwrap();
+        assert_eq!(back.node_id, "local");
+        assert_eq!(store.snapshot().config.find("s1").unwrap().node_id, "");
+        assert_eq!(
+            std::fs::read(home.join("world").join("level.dat")).unwrap(),
+            b"level-data"
+        );
     }
 
     #[test]

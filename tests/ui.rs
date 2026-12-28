@@ -27483,3 +27483,24 @@ fn dashboard_shows_server_update_notice() {
     harness.run_steps(3);
     assert!(harness.state().server_updates.contains_key("update"));
 }
+
+#[test]
+fn desktop_move_server_checks_and_dialog_render() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("move-check");
+    let cfg = server_config("move", "Move Check", &dir);
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    let same = app.move_server_to_node("move", "", "/srv/x").unwrap_err();
+    assert!(same.contains("already runs on this node"), "{same}");
+    let bad_folder = app
+        .move_server_to_node("move", "node-1", "relative/path")
+        .unwrap_err();
+    assert!(bad_folder.contains("full folder path"), "{bad_folder}");
+    app.move_server_ui.open("move");
+    let mut harness = harness(app);
+    harness.run_steps(3);
+    assert!(harness.state().move_server_ui.server_id.is_some());
+}

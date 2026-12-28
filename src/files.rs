@@ -783,6 +783,28 @@ pub fn write_chunk(
     result.map_err(with_storage_hint)
 }
 
+/// Creates a new folder or accepts an existing empty folder. Used when a
+/// server is moved to another node, so files never mix with foreign content.
+pub fn ensure_empty_folder(dir: &Path) -> Result<(), String> {
+    if dir.exists() {
+        let metadata = fs::metadata(dir)
+            .map_err(|error| format!("Could not read {}: {error}", dir.display()))?;
+        if !metadata.is_dir() {
+            return Err(format!("{} is a file, not a folder.", dir.display()));
+        }
+        let mut entries = fs::read_dir(dir)
+            .map_err(|error| format!("Could not read {}: {error}", dir.display()))?;
+        if entries.next().is_some() {
+            return Err(format!(
+                "The folder {} is not empty. Choose a new or empty folder.",
+                dir.display()
+            ));
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(dir).map_err(|error| format!("Could not create {}: {error}", dir.display()))
+}
+
 /// Creates one folder directly inside the current directory.
 pub fn create_directory(root: &Path, parent: &Path, name: &str) -> Result<PathBuf, String> {
     let name = name.trim();

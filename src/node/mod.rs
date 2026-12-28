@@ -375,6 +375,16 @@ pub trait Node: Send + Sync {
         )
     }
 
+    /// Creates a new or empty folder on the node for a server move.
+    fn ensure_server_folder(&self, dir: &Path) -> Result<(), String> {
+        expect(
+            self.execute(NodeRequest::EnsureServerFolder {
+                dir: dir.to_path_buf(),
+            })?,
+            |reply| matches!(reply, NodeReply::Unit).then_some(()),
+        )
+    }
+
     /// Reads one bounded chunk of a file through the node. Path checks and
     /// size limits run on the node boundary.
     fn download_file_chunk(

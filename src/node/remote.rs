@@ -270,6 +270,9 @@ impl RemoteNode {
             NodeRequest::DeleteServerFolder { server_dir } => {
                 Ok(WireOperation::DeleteServerFolder { server_dir })
             }
+            NodeRequest::EnsureServerFolder { dir } => {
+                Ok(WireOperation::EnsureServerFolder { dir })
+            }
             NodeRequest::NodeStats => Ok(WireOperation::NodeStats),
             NodeRequest::ServerUsage {
                 server_id,

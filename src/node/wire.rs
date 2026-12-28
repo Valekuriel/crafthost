@@ -114,6 +114,9 @@ pub enum WireOperation {
     DeleteServerFolder {
         server_dir: PathBuf,
     },
+    EnsureServerFolder {
+        dir: PathBuf,
+    },
     NodeStats,
     ServerUsage {
         server_id: String,
@@ -238,6 +241,9 @@ impl WireOperation {
             Self::DeleteServerFolder { server_dir } => NodeRequest::DeleteServerFolder {
                 server_dir: server_dir.clone(),
             },
+            Self::EnsureServerFolder { dir } => {
+                NodeRequest::EnsureServerFolder { dir: dir.clone() }
+            }
             Self::NodeStats => NodeRequest::NodeStats,
             Self::ServerUsage {
                 server_id,
@@ -400,7 +406,9 @@ pub fn reply_matches(operation: &WireOperation, reply: &NodeReply) -> bool {
         WireOperation::MigrateServer(_) => matches!(reply, NodeReply::Migrated(_)),
         WireOperation::CrashExplanation { .. } => matches!(reply, NodeReply::Crash(_)),
         WireOperation::InstallModrinth(_) => matches!(reply, NodeReply::ModrinthInstalled(_)),
-        WireOperation::DeleteServerFolder { .. } => matches!(reply, NodeReply::Unit),
+        WireOperation::DeleteServerFolder { .. } | WireOperation::EnsureServerFolder { .. } => {
+            matches!(reply, NodeReply::Unit)
+        }
         WireOperation::NodeStats => matches!(reply, NodeReply::Stats(_)),
         WireOperation::ServerUsage { .. } => matches!(reply, NodeReply::ServerUsage(_)),
         WireOperation::FileWrite { .. }

@@ -372,6 +372,10 @@ impl Node for LocalNode {
                 crate::node::cleanup::delete_server_folder(&self.data_root, &server_dir)?;
                 Ok(NodeReply::Unit)
             }
+            NodeRequest::EnsureServerFolder { dir } => {
+                crate::files::ensure_empty_folder(&dir)?;
+                Ok(NodeReply::Unit)
+            }
             NodeRequest::NodeStats => Ok(NodeReply::Stats(crate::node::stats::collect(
                 &self.state_root,
             ))),

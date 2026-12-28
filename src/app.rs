@@ -1658,6 +1658,7 @@ pub struct App {
     pub nodes: node::NodeRegistry,
     pub join_tokens: node::JoinTokens,
     pub nodes_ui: crate::ui::nodes::NodesUi,
+    pub move_server_ui: crate::ui::nodes::MoveServerUi,
     /// Pairing gateway while this main computer shows a node pairing code.
     /// Dropping it stops the HTTPS listeners and the discovery responder.
     pub node_gateway: Option<node::PairingGateway>,
@@ -2245,6 +2246,7 @@ impl App {
             nodes,
             join_tokens,
             nodes_ui: crate::ui::nodes::NodesUi::default(),
+            move_server_ui: crate::ui::nodes::MoveServerUi::default(),
             node_gateway: None,
             node_agent: None,
             node_connect: crate::ui::node_connect::NodeConnectUi::default(),
@@ -3544,6 +3546,150 @@ impl App {
     }
 
     /// True when this server record points at an enrolled remote node.
+    /// Moves one stopped server to another node from the desktop Settings
+    /// card, using the same chunked copy and target folder checks as the web
+    /// panel.
+    pub fn move_server_to_node(
+        &mut self,
+        id: &str,
+        target_node_id: &str,
+        folder: &str,
+    ) -> Result<String, String> {
+        let can_manage = self
+            .current_user()
+            .is_some_and(crate::users::can_manage_nodes);
+        if !can_manage {
+            return Err("Only an owner or admin can move a server to another node.".to_string());
+        }
+        let server = self
+            .cfg
+            .find(id)
+            .cloned()
+            .ok_or_else(|| "That server is no longer in the list.".to_string())?;
+        let local_id = self.node_identity.id.clone();
+        let target_id = {
+            let raw = target_node_id.trim();
+            if raw.is_empty() || raw == node::LOCAL_NODE_ID || raw == local_id {
+                local_id.clone()
+            } else {
+                raw.to_string()
+            }
+        };
+        let current_id = server.routing_node_id(&local_id);
+        if target_id == current_id {
+            return Err("That server already runs on this node.".to_string());
+        }
+        let folder = folder.trim().to_string();
+        let target_dir = std::path::PathBuf::from(&folder);
+        if let Some(problem) = crate::wizard::node_folder_problem(&target_dir) {
+            return Err(problem);
+        }
+        let source = self.node_for_server(id)?;
+        let target: Arc<dyn node::Node> = if target_id == local_id {
+            Arc::clone(&self.node)
+        } else {
+            self.node_client_for_id(&target_id)?
+        };
+        source
+            .health()
+            .map_err(|error| format!("The current node is offline: {error}"))?;
+        target
+            .health()
+            .map_err(|error| format!("The target node is offline: {error}"))?;
+        if source.status(id).is_active() {
+            return Err(format!(
+                "Stop {} before moving it to another node.",
+                server.name
+            ));
+        }
+
+        let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+        let mut files: Vec<(std::path::PathBuf, u64)> = Vec::new();
+        crate::panel_service::PanelService::collect_move_tree(
+            source.as_ref(),
+            &server.dir,
+            std::path::Path::new(""),
+            &mut dirs,
+            &mut files,
+        )?;
+        if let Some((relative, _)) = files
+            .iter()
+            .find(|(_, size)| *size > crate::files::MAX_TRANSFER_BYTES)
+        {
+            return Err(format!(
+                "{} is larger than the {} MiB move limit. Move that file by hand.",
+                relative.display(),
+                crate::files::MAX_TRANSFER_BYTES / (1024 * 1024)
+            ));
+        }
+        target.ensure_server_folder(&target_dir)?;
+        for dir in &dirs {
+            let parent = dir.parent().unwrap_or_else(|| std::path::Path::new(""));
+            let name = dir
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            target.create_folder(&target_dir, parent, &name)?;
+        }
+        for (index, (relative, _)) in files.iter().enumerate() {
+            let upload_id =
+                crate::panel_service::PanelService::move_upload_id(index as u64, relative);
+            let mut offset = 0u64;
+            loop {
+                let chunk = source.download_file_chunk(
+                    &server.dir,
+                    relative,
+                    offset,
+                    crate::files::TRANSFER_CHUNK_BYTES as u32,
+                )?;
+                let last = chunk.eof;
+                let next = target.upload_file_chunk(node::FileUploadRequest {
+                    root: target_dir.clone(),
+                    relative: relative.clone(),
+                    upload_id: upload_id.clone(),
+                    offset: chunk.offset,
+                    total: chunk.total,
+                    data: chunk.data,
+                    last,
+                })?;
+                if last {
+                    break;
+                }
+                if next <= offset {
+                    return Err(format!(
+                        "The copy of {} stopped before the end.",
+                        relative.display()
+                    ));
+                }
+                offset = next;
+            }
+        }
+        let node_label = if target_id == local_id {
+            "This computer".to_string()
+        } else {
+            self.nodes
+                .find(&target_id)
+                .map(|record| record.name.clone())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| target_id.clone())
+        };
+        let Some(target_server) = self.cfg.find_mut(id) else {
+            return Err("That server is no longer in the list.".to_string());
+        };
+        target_server.node_id = if target_id == local_id {
+            String::new()
+        } else {
+            target_id
+        };
+        target_server.dir = target_dir;
+        target_server.java_path.clear();
+        self.cfg.save();
+        Ok(format!(
+            "{} moved to {}. Start it there when you are ready.",
+            server.name, node_label
+        ))
+    }
+
     pub fn server_is_remote(&self, id: &str) -> bool {
         self.cfg
             .find(id)

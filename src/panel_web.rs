@@ -1618,6 +1618,13 @@ impl PanelWeb {
                     .update_server_name(&user.id, &server_id, &body.name)?;
                 HttpResponse::json(200, &view)
             }
+            ("POST", Some("move"), None) => {
+                let body: crate::panel_service::MoveServerInput = parse_json_body(request)?;
+                let view = self
+                    .service
+                    .move_server_to_node(&user.id, &server_id, body)?;
+                HttpResponse::json(200, &view)
+            }
             ("GET", Some("startup"), None) => {
                 let view = self.service.startup(&user.id, &server_id)?;
                 HttpResponse::json(200, &view)

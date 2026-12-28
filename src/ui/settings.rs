@@ -1483,6 +1483,8 @@ impl App {
                 // config. The card writes only when its own Save buttons click.
                 self.server_identity_card(ui, id, &stored.dir, &mut props);
                 ui.add_space(10.0);
+                self.server_node_card(ui, id);
+                ui.add_space(10.0);
                 egui::Frame::new()
                     .fill(theme::panel())
                     .stroke(egui::Stroke::new(1.0_f32, theme::line()))
