@@ -207,6 +207,7 @@ impl App {
             self.show_migration = false;
             return;
         };
+        self.ensure_migration_versions();
         let assets = self.migration.assets.clone().unwrap_or_default();
         let running = self.live_status_of(&id).is_active();
         let busy = self.job_in_flight(&id);
@@ -217,6 +218,28 @@ impl App {
         let mut cancel = false;
         let mut retry = false;
         let mut stop_requested = false;
+        let vanilla = self.migration.software == migration::Software::Vanilla;
+        let available_versions: Vec<String> = if vanilla {
+            self.releases.clone()
+        } else {
+            self.migration.versions.clone()
+        };
+        let versions_loading = if vanilla {
+            self.versions.running() && available_versions.is_empty()
+        } else {
+            self.migration_versions.running() && available_versions.is_empty()
+        };
+        let versions_error = if vanilla {
+            if available_versions.is_empty() {
+                self.versions_error
+                    .clone()
+                    .or_else(|| Some("Could not load the Minecraft release list.".to_string()))
+            } else {
+                None
+            }
+        } else {
+            self.migration.versions_error.clone()
+        };
 
         egui::Window::new("Switch server software")
             .open(&mut open)
@@ -290,12 +313,12 @@ impl App {
                                 .size(12.0)
                                 .color(theme::muted()),
                         );
-                        if self.releases.is_empty() {
-                            if self.versions.running() {
+                        if available_versions.is_empty() {
+                            if versions_loading {
                                 ui.horizontal(|ui| {
                                     ui.spinner();
                                     ui.label(
-                                        RichText::new("Loading releases...")
+                                        RichText::new("Loading target versions...")
                                             .size(11.5)
                                             .color(theme::muted()),
                                     );
@@ -303,9 +326,12 @@ impl App {
                             } else {
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new("Could not load the release list.")
-                                            .size(11.5)
-                                            .color(theme::red()),
+                                        RichText::new(versions_error.clone().unwrap_or_else(|| {
+                                            "This software publishes no Minecraft versions right now. Choose another software."
+                                                .to_string()
+                                        }))
+                                        .size(11.5)
+                                        .color(theme::red()),
                                     );
                                     if theme::ghost_button(ui, "Retry").clicked() {
                                         retry = true;
@@ -322,7 +348,7 @@ impl App {
                                 .width(230.0)
                                 ,
         |ui| {
-                                    for version in &self.releases {
+                                    for version in &available_versions {
                                         let selected =
                                             self.migration.target_version == *version;
                                         if ui.selectable_label(selected, version).clicked() {
@@ -353,6 +379,10 @@ impl App {
                                         .clicked()
                                     {
                                         self.migration.software = software;
+                                        self.migration.versions.clear();
+                                        self.migration.versions_error = None;
+                                        self.migration_versions_key = None;
+                                        self.migration_versions_request = None;
                                     }
                                 }
                             });
@@ -367,8 +397,8 @@ impl App {
                 ui.label(
                     RichText::new(
                         "All six targets are installed automatically. The latest stable loader \
-                         build is chosen from the official loader source. Quilt, Forge and \
-                         NeoForge need a matching Java runtime for their installer.",
+                         build comes from the official loader source, and Crafthost downloads \
+                         the matching Java runtime when Quilt, Forge or NeoForge needs one.",
                     )
                     .size(10.0)
                     .color(theme::muted()),
@@ -462,6 +492,9 @@ impl App {
                         && !busy
                         && (source_supported || self.migration.acknowledge_loader)
                         && !self.migration.target_version.is_empty()
+                        && available_versions
+                            .iter()
+                            .any(|version| version == &self.migration.target_version)
                         && (downgrade.is_none() || self.migration.acknowledge_downgrade)
                         && !self.jobs.iter().any(|job| {
                             !job.finished
@@ -509,7 +542,7 @@ impl App {
             });
 
         if retry {
-            self.retry_versions();
+            self.retry_migration_versions();
         }
         if stop_requested {
             self.stop_server(&id);

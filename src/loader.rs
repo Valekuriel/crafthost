@@ -249,11 +249,15 @@ fn get_json<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T> {
         .build()
         .header("User-Agent", UA)
         .call()
-        .with_context(|| format!("could not reach {url}"))?;
+        .with_context(|| {
+            format!(
+                "could not reach {url}; check your internet connection or firewall, then try again"
+            )
+        })?;
     response
         .body_mut()
         .read_json()
-        .with_context(|| format!("unexpected metadata format from {url}"))
+        .with_context(|| format!("unexpected metadata format from {url}; try again"))
 }
 
 fn get_json_optional<T: for<'de> Deserialize<'de>>(url: &str) -> Result<Option<T>> {
@@ -269,13 +273,19 @@ fn get_json_optional<T: for<'de> Deserialize<'de>>(url: &str) -> Result<Option<T
         // Quilt answers 404 when it publishes no loader for a game version.
         // That is a missing build, not a network failure.
         Err(ureq::Error::StatusCode(404)) => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("could not reach {url}")),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                "could not reach {url}; check your internet connection or firewall, then try again"
+            )
+            })
+        }
     };
     response
         .body_mut()
         .read_json()
         .map(Some)
-        .with_context(|| format!("unexpected metadata format from {url}"))
+        .with_context(|| format!("unexpected metadata format from {url}; try again"))
 }
 
 fn get_text(url: &str) -> Result<String> {
@@ -286,11 +296,15 @@ fn get_text(url: &str) -> Result<String> {
         .build()
         .header("User-Agent", UA)
         .call()
-        .with_context(|| format!("could not reach {url}"))?;
+        .with_context(|| {
+            format!(
+                "could not reach {url}; check your internet connection or firewall, then try again"
+            )
+        })?;
     response
         .body_mut()
         .read_to_string()
-        .with_context(|| format!("unexpected metadata format from {url}"))
+        .with_context(|| format!("unexpected metadata format from {url}; try again"))
 }
 
 #[derive(Deserialize)]
@@ -625,6 +639,35 @@ fn forge_args_layout(game: &str) -> bool {
 
 pub fn forge_uses_legacy_installer(flavor: ServerFlavor, game: &str) -> bool {
     flavor == ServerFlavor::Forge && !forge_args_layout(game)
+}
+
+/// Some installers are tied to one exact Java release instead of "at least".
+/// Legacy Forge and old BuildTools only run on Java 8; a newer runtime is
+/// therefore too new, not a silent fallback.
+pub fn loader_java_exact(flavor: ServerFlavor, game: &str) -> bool {
+    forge_uses_legacy_installer(flavor, game)
+        || (flavor.is_buildtools() && required_java_for_game(game) == 8)
+}
+
+/// The Java major Crafthost must install for a loader installer. Legacy Forge
+/// and old BuildTools get exactly Java 8; all other loaders use the game's
+/// required release or newer.
+pub fn loader_java_major(flavor: ServerFlavor, game: &str) -> u32 {
+    if loader_java_exact(flavor, game) {
+        8
+    } else {
+        required_java_for_game(game)
+    }
+}
+
+/// Whether a detected Java major can run the loader installer for this game.
+pub fn loader_java_matches(flavor: ServerFlavor, game: &str, major: u32) -> bool {
+    let required = loader_java_major(flavor, game);
+    if loader_java_exact(flavor, game) {
+        major == required
+    } else {
+        major >= required
+    }
 }
 
 /// Pre-1.17 installers do not understand --installServer; they write the
@@ -1041,7 +1084,7 @@ pub fn run_installer(call: &InstallerCall) -> Result<(), String> {
     } else {
         let tail = read_log_tail(&log_path);
         Err(format!(
-            "the {} installer exited with {status}{tail}",
+            "the {} installer exited with {status}{tail}. Check your internet connection or firewall, then try again or choose another loader build/version.",
             call.flavor.label()
         ))
     }
@@ -1151,10 +1194,14 @@ fn download_artifact(
         cancel,
         &mut |fraction, note| progress(start + (end - start) * fraction, note),
     )
-    .context("loader artifact download failed")?;
+    .context(
+        "loader artifact download failed; check your internet connection or firewall and free disk space, then try again",
+    )?;
     ensure_not_cancelled(cancel)?;
     progress(end, "Verifying the downloaded archive");
-    minecraft::validate_server_jar(path).context("the loader download is not a valid JAR")?;
+    minecraft::validate_server_jar(path).context(
+        "the loader download is not a valid JAR; check your internet connection and free disk space, then try again",
+    )?;
     Ok(())
 }
 
@@ -1497,6 +1544,46 @@ mod tests {
     }
 
     #[test]
+    fn loader_java_rules_reject_too_old_and_too_new_runtimes() {
+        // Legacy Forge and old BuildTools are tied to exactly Java 8.
+        assert!(loader_java_exact(ServerFlavor::Forge, "1.12.2"));
+        assert_eq!(loader_java_major(ServerFlavor::Forge, "1.12.2"), 8);
+        assert!(loader_java_matches(ServerFlavor::Forge, "1.12.2", 8));
+        assert!(!loader_java_matches(ServerFlavor::Forge, "1.12.2", 17));
+        assert!(!loader_java_matches(ServerFlavor::Forge, "1.12.2", 21));
+        assert!(loader_java_exact(ServerFlavor::Spigot, "1.16.5"));
+        assert!(!loader_java_matches(ServerFlavor::Spigot, "1.16.5", 17));
+
+        // Modern loaders accept the required release or newer, but not older.
+        assert!(!loader_java_exact(ServerFlavor::Quilt, "1.21.4"));
+        assert_eq!(loader_java_major(ServerFlavor::Quilt, "1.21.4"), 21);
+        assert!(!loader_java_matches(ServerFlavor::Quilt, "1.21.4", 17));
+        assert!(loader_java_matches(ServerFlavor::Quilt, "1.21.4", 21));
+        assert!(loader_java_matches(ServerFlavor::Forge, "1.21.4", 25));
+        assert_eq!(loader_java_major(ServerFlavor::NeoForge, "26.3"), 25);
+        assert!(!loader_java_matches(ServerFlavor::NeoForge, "26.3", 21));
+        assert!(loader_java_matches(ServerFlavor::NeoForge, "26.3", 25));
+    }
+
+    #[test]
+    fn loader_network_failures_name_the_next_step() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let sources = Sources {
+            fabric: format!("http://127.0.0.1:{port}/fabric/v2"),
+            ..Sources::default()
+        };
+        let error = fetch_catalog(ServerFlavor::Fabric, "1.21.4", &sources)
+            .expect_err("a closed local port must fail");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("check your internet connection or firewall"),
+            "the network error should name the next step: {text}"
+        );
+    }
+
+    #[test]
     fn parses_the_live_fabric_shape_and_keeps_its_installer() {
         let loaders = r#"[
           {"loader":{"version":"0.20.1","stable":true},"intermediary":{"version":"26.3"}},
@@ -1746,7 +1833,12 @@ mod tests {
         let error = prepare(&plan, &runner, &mut |_, _| {})
             .err()
             .expect("the failing download must error");
-        assert!(format!("{error:#}").contains("artifact download failed"));
+        let text = format!("{error:#}");
+        assert!(text.contains("artifact download failed"));
+        assert!(
+            text.contains("check your internet connection or firewall"),
+            "the failed download should name the next step: {text}"
+        );
         assert!(
             !target.exists(),
             "a failed loader download must not create the server"

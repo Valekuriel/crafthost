@@ -23,7 +23,7 @@ pub const COMMIT_FRACTION: f32 = 0.86;
 /// The six server targets the switch flow can install. Paper forks and proxies
 /// are intentionally outside this list; an imported server with one of those
 /// labels still needs the explicit loader acknowledgement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Software {
     Vanilla,
     Paper,
@@ -912,13 +912,10 @@ fn prepare_target(
             let catalog = loader::fetch_catalog(flavor, &entry.id, &sources)
                 .with_context(|| format!("could not read the {} build list", software.label()))?;
             ensure_not_cancelled(cancel, Some(backup))?;
-            let loader_version = catalog.versions.first().cloned().ok_or_else(|| {
-                anyhow!(
-                    "{} has no build for Minecraft {}.",
-                    software.label(),
-                    entry.id
-                )
-            })?;
+            let loader_version =
+                catalog.versions.first().cloned().ok_or_else(|| {
+                    anyhow!("{}", loader::missing_build_detail(flavor, &entry.id))
+                })?;
             let cleanup = TempTree::new("loader")?;
             let target = cleanup.path().join("target");
             fs::create_dir_all(&target)

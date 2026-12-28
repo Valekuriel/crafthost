@@ -12791,6 +12791,56 @@ fn unsaved_properties_port_is_not_shown_as_launched() {
 }
 
 #[test]
+fn a_too_new_java_is_reported_for_legacy_forge_before_launch() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("legacy-forge-too-new");
+    let mut cfg = server_config("legacy-forge-too-new", "Legacy Forge", &dir);
+    cfg.software = "Forge".to_string();
+    cfg.version = "1.12.2".to_string();
+    cfg.jar = "server.jar".to_string();
+    cfg.launch_args.clear();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.java_list = vec![JavaInstall {
+        path: r"C:\missing-java-21\bin\java.exe".to_string(),
+        version: Some("21.0.13".to_string()),
+    }];
+    let mut harness = harness(app);
+    harness.state_mut().start_server("legacy-forge-too-new");
+    harness.run_steps(2);
+
+    assert_eq!(
+        harness.state().status_of("legacy-forge-too-new"),
+        Status::Stopped
+    );
+    assert!(
+        harness
+            .state()
+            .runtimes
+            .get("legacy-forge-too-new")
+            .and_then(|runtime| runtime.pid())
+            .is_none(),
+        "no Java process should start when Java is too new"
+    );
+    assert!(
+        harness.state().toasts.iter().any(|toast| {
+            toast.error
+                && toast.text.contains("needs Java 8 exactly")
+                && toast.text.contains("too new")
+        }),
+        "the user should be told that Java 21 is too new: {:?}",
+        harness
+            .state()
+            .toasts
+            .iter()
+            .map(|toast| toast.text.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn a_jar_that_needs_java_25_refuses_to_launch_on_java_21() {
     let _guard = serial();
     let _scratch = scratch();
@@ -14426,6 +14476,83 @@ fn migration_dialog_offers_a_target_and_poll_updates_the_config() {
             .any(|toast| toast.text.contains("Switched to Minecraft 1.21.5")),
         "migration completion should name the new version"
     );
+}
+
+#[test]
+fn switch_dialog_offers_only_versions_published_by_the_chosen_loader() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("switch-filtered");
+    let mut cfg = server_config("switch-filtered", "Switch Filtered", &dir);
+    cfg.software = "Vanilla".to_string();
+    cfg.version = "1.21.4".to_string();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.releases = vec![
+        "26.3".to_string(),
+        "1.21.4".to_string(),
+        "1.21.1".to_string(),
+    ];
+    app.source_versions_cache.insert(
+        ServerFlavor::Forge,
+        SourceCatalog {
+            stable: vec!["1.21.4".to_string(), "1.21.1".to_string()],
+            experimental: vec!["1.21.4".to_string(), "1.21.1".to_string()],
+        },
+    );
+    app.open_migration("switch-filtered");
+    app.migration.software = crafthost::migration::Software::Forge;
+    let mut harness = harness(app);
+    harness.run_steps(3);
+
+    let migration = &harness.state().migration;
+    assert_eq!(
+        migration.versions,
+        vec!["1.21.4".to_string(), "1.21.1".to_string()]
+    );
+    assert_eq!(
+        migration.target_version, "1.21.1",
+        "a version without a Forge build must not stay selected"
+    );
+    harness.get_by_label("Switch server");
+}
+
+#[test]
+fn switch_dialog_explains_a_missing_loader_version_list_and_offers_retry() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("switch-list-error");
+    let mut cfg = server_config("switch-list-error", "Switch Error", &dir);
+    cfg.software = "Vanilla".to_string();
+    cfg.version = "1.21.4".to_string();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.loader_sources.quilt = format!("http://127.0.0.1:{port}/quilt/v3");
+    app.source_versions_cache.remove(&ServerFlavor::Quilt);
+    app.open_migration("switch-list-error");
+    app.migration.software = crafthost::migration::Software::Quilt;
+    let mut harness = harness(app);
+    wait_until(&mut harness, Duration::from_secs(8), |h| {
+        h.state().migration.versions_error.is_some()
+    });
+    harness.run_steps(2);
+    let error = harness
+        .state()
+        .migration
+        .versions_error
+        .clone()
+        .expect("missing loader list should explain the failure");
+    assert!(
+        error.contains("check your internet connection or firewall"),
+        "network hint missing: {error}"
+    );
+    assert!(error.contains("press Retry"));
+    harness.get_by_label("Retry");
 }
 
 #[test]
@@ -18723,7 +18850,7 @@ fn loader_creation_works_for_all_four_stacks_and_builds_the_right_launch_targets
 }
 
 #[test]
-fn java_17_is_refused_for_a_java_21_loader_game_before_downloading() {
+fn java_17_is_reported_for_a_java_21_loader_game_before_downloading() {
     let _guard = serial();
     let _scratch = scratch();
     let (port, requests) = loader_http(false);
@@ -18745,7 +18872,7 @@ fn java_17_is_refused_for_a_java_21_loader_game_before_downloading() {
     choose_server_software(&mut harness, "Forge");
     wait_for_loader_list(&mut harness, "Forge");
     harness.get_by_label("Create server").click();
-    harness.run_steps(2);
+    wait_for_jobs(&mut harness, 10_000);
     assert!(
         !target.exists(),
         "Java 17 must not create a 1.21.4 Forge folder"
@@ -18754,7 +18881,7 @@ fn java_17_is_refused_for_a_java_21_loader_game_before_downloading() {
         harness.state().toasts.iter().any(|toast| {
             toast.error && toast.text.contains("Java 21") && toast.text.contains("Forge")
         }),
-        "the refusal should name Java 21: {:?}",
+        "the failure should name Java 21: {:?}",
         harness
             .state()
             .toasts
@@ -18767,8 +18894,8 @@ fn java_17_is_refused_for_a_java_21_loader_game_before_downloading() {
             .state()
             .jobs
             .iter()
-            .any(|job| matches!(job.kind, JobKind::LoaderCreate { .. })),
-        "the Java refusal must happen before a creation job starts"
+            .any(|job| !job.finished && matches!(job.kind, JobKind::LoaderCreate { .. })),
+        "the failed creation should settle without leaving a running job"
     );
     let requests = requests.lock().unwrap();
     assert!(
@@ -18972,7 +19099,7 @@ fn cancelling_a_loader_install_removes_staging_and_creates_no_server() {
 }
 
 #[test]
-fn every_java_loader_refuses_before_creating_anything_when_java_is_missing() {
+fn every_java_loader_reports_missing_java_without_creating_anything() {
     let _guard = serial();
     let _scratch = scratch();
     let (port, requests) = loader_http(false);
@@ -18999,10 +19126,10 @@ fn every_java_loader_refuses_before_creating_anything_when_java_is_missing() {
         choose_server_software(&mut harness, flavor);
         wait_for_loader_list(&mut harness, flavor);
         harness.get_by_label("Create server").click();
-        harness.run_steps(2);
+        wait_for_jobs(&mut harness, 10_000);
         assert!(
             !target.exists(),
-            "{flavor} must not create a folder when Java is missing"
+            "{flavor} must not create a folder when Java is missing and auto install is off"
         );
         assert!(harness.state().cfg.servers.is_empty());
         assert!(harness.state().new.pending.is_none());
@@ -19010,7 +19137,7 @@ fn every_java_loader_refuses_before_creating_anything_when_java_is_missing() {
             harness.state().toasts.iter().any(|toast| {
                 toast.error && toast.text.contains("Java 21") && toast.text.contains(flavor)
             }),
-            "the refusal should name Java and {flavor}: {:?}",
+            "the failure should name Java and {flavor}: {:?}",
             harness
                 .state()
                 .toasts
@@ -19023,8 +19150,8 @@ fn every_java_loader_refuses_before_creating_anything_when_java_is_missing() {
                 .state()
                 .jobs
                 .iter()
-                .any(|job| matches!(job.kind, JobKind::LoaderCreate { .. })),
-            "the Java refusal must happen before a creation job starts"
+                .any(|job| !job.finished && matches!(job.kind, JobKind::LoaderCreate { .. })),
+            "the failed creation should settle without leaving a running job"
         );
         harness.get_by_label("Cancel").click();
         harness.run_steps(2);

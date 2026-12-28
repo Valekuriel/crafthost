@@ -3,6 +3,13 @@
 Release notes for Crafthost 0.4.8, the stable release, followed by the beta builds and older release history.
 Publisher: Valekuriel.
 
+## Unreleased (0.5.0)
+
+- **Ein-Klick-Einrichtung für Mod-Loader:** Beim Anlegen eines Servers und im Dialog „Switch server software“ in den Servereinstellungen stehen Vanilla, Paper, Fabric, Quilt, Forge und NeoForge zur Wahl. Die passenden Loader-Builds kommen aus den offiziellen Quellen (Fabric Meta, Quilt Meta, Forge-Maven, NeoForge-Maven), Paper-Builds aus Fill; wo eine Quelle keine gepflegte Versionsliste hat, wird die neueste stabile Build aus den offiziellen Metadaten gewählt. Der Wechsel-Dialog bietet nur Minecraft-Versionen an, für die die gewählte Software offiziell Builds veröffentlicht.
+- **Java automatisch mitinstallieren:** Fehlt beim Anlegen oder Wechseln eines Quilt-, Forge- oder NeoForge-Servers die passende Java-Runtime, lädt Crafthost sie einmal in den gemeinsamen Cache und führt den Installer danach automatisch aus; ein Klick reicht. Legacy-Forge und alte BuildTools bekommen genau Java 8, moderne Loader die benötigte Version oder neuer. Startdatei, Launcher-JAR und Startargumente werden automatisch gesetzt, ohne manuelles Kopieren von JARs.
+- **Klarere Fehler mit nächstem Schritt:** Fehlende Loader-Builds nennen eine Alternative oder eine andere Minecraft-Version; Netzwerkfehler, kaputte Downloads und fehlgeschlagene Installer sagen, dass Verbindung/Firewall und Speicherplatz zu prüfen sind und ein neuer Versuch hilft. Der Wechsel-Dialog zeigt einen Ladefehler der Versionsliste mit „Retry“, und Java-zu-alt/zu-neu wird über die exakte Java-8-Regel für Legacy-Forge/BuildTools abgefangen.
+- **Tests:** Unit-Tests prüfen die Java-Regeln und die neuen Netzwerk-/Download-Hinweise; UI-Tests prüfen die gefilterte Versionsauswahl im Wechsel-Dialog sowie die Fehlermeldung mit Retry. Zusätzlich lief ein lokaler Test mit echten Downloads und Starts in temporären Ordnern; die echte `config.json` bleibt unberührt.
+
 ## Unreleased (0.4.9)
 
 - **Benachrichtigungen:** Eine neue Glocke „Notifications“ in Desktop und Webpanel öffnet dieselbe Liste der letzten Ereignisse; Crafthost meldet Abstürze (mit Hinweis, ob ein automatischer Neustart aktiv ist), automatische Neustarts, fehlgeschlagene Aufgaben, automatische Backups und Online-/Offline-Wechsel von Nodes, behält die neuesten 100 Einträge, wiederholt ein Ereignis nicht innerhalb von 24 Stunden und blendet einen Eintrag erst nach dem Lesen oder Leeren aus.

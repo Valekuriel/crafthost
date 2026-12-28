@@ -213,11 +213,19 @@ fn ensure_loader_java(
     if !request.software.needs_java_installer() {
         return Ok(None);
     }
-    let required = loader::required_java_for_game(request.version.trim());
+    let game = request.version.trim();
+    let flavor = request.software;
+    let required = loader::loader_java_major(flavor, game);
     let available = crate::java_runtime::scan_available(&[]);
     if let Some(install) = available
         .into_iter()
-        .find(|install| install.major().unwrap_or(0) >= required)
+        .filter(|install| {
+            install
+                .major()
+                .map(|major| loader::loader_java_matches(flavor, game, major))
+                .unwrap_or(false)
+        })
+        .min_by_key(|install| install.major().unwrap_or(u32::MAX))
     {
         return Ok(Some(install.path));
     }
@@ -235,7 +243,12 @@ fn ensure_loader_java(
         &cancel,
         &mut |fraction, note| progress(0.02 + fraction.clamp(0.0, 1.0) * 0.10, note),
     )
-    .map_err(|error| format!("could not prepare Java {required}: {error:#}"))?;
+    .map_err(|error| {
+        format!(
+            "could not prepare Java {required} for the {} installer: {error:#}. Check your internet connection or firewall, then try again.",
+            request.software.label()
+        )
+    })?;
     Ok(Some(path.to_string_lossy().into_owned()))
 }
 

@@ -7755,19 +7755,37 @@ impl PanelService {
             }
         }
         let java = if target_software.needs_java_installer() {
-            let required = loader::required_java_for_game(&entry.id);
-            match Self::resolve_java(node.as_ref(), &server) {
-                Ok((path, major))
-                    if major.map(|major| major >= required).unwrap_or(true)
-                        || !server.java_path.trim().is_empty() =>
-                {
-                    Some(path)
-                }
-                _ => {
-                    return Err(PanelError::Conflict(format!(
-                    "{} needs Java {required} for its installer. Install that Java runtime first.",
-                    target_software.label()
-                )))
+            let flavor = target_software.flavor();
+            let required = loader::loader_java_major(flavor, &entry.id);
+            let existing =
+                Self::resolve_java(node.as_ref(), &server)
+                    .ok()
+                    .and_then(|(path, major)| {
+                        major
+                            .map(|major| loader::loader_java_matches(flavor, &entry.id, major))
+                            .unwrap_or(false)
+                            .then_some(path)
+                    });
+            match existing {
+                Some(path) => Some(path),
+                None => {
+                    let cancel = std::sync::atomic::AtomicBool::new(false);
+                    let request = InstallJavaRequest {
+                        server: None,
+                        servers: Vec::new(),
+                        major: required,
+                        api_base: "https://api.adoptium.net/v3".to_string(),
+                    };
+                    let mut progress = |_: f32, _: &str| {};
+                    let path = node
+                        .install_java(request, &cancel, &mut progress)
+                        .map_err(|error| {
+                            PanelError::Conflict(format!(
+                                "{} needs Java {required} for its installer, but it could not be prepared: {error}. Check the internet connection, then try the switch again.",
+                                target_software.label()
+                            ))
+                        })?;
+                    Some(path.to_string_lossy().into_owned())
                 }
             }
         } else {

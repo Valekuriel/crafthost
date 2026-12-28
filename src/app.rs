@@ -641,6 +641,11 @@ pub struct MigrationForm {
     /// Scanned when the dialog opens, so rendering the dialog does not walk
     /// every playerdata folder on each frame.
     pub assets: Option<Assets>,
+    /// Target versions that the chosen software officially publishes.
+    /// Vanilla uses the Mojang release list; the other targets use their
+    /// official loader/Fill catalogs. Empty while the list is loading.
+    pub versions: Vec<String>,
+    pub versions_error: Option<String>,
 }
 
 impl Default for MigrationForm {
@@ -651,6 +656,8 @@ impl Default for MigrationForm {
             acknowledge_loader: false,
             acknowledge_downgrade: false,
             assets: None,
+            versions: Vec::new(),
+            versions_error: None,
         }
     }
 }
@@ -1708,6 +1715,12 @@ pub struct App {
     pub source_experimental_list: Vec<String>,
     pub source_versions_error: Option<String>,
     pub source_versions_cache: HashMap<ServerFlavor, software::SourceCatalog>,
+    /// Official target versions for the Switch server software dialog. Kept
+    /// separate from the New Server dialog so both can load without racing.
+    pub migration_versions: Async<Vec<String>>,
+    pub migration_versions_key: Option<Software>,
+    pub migration_versions_request: Option<Software>,
+    pub migration_versions_cache: HashMap<Software, Vec<String>>,
     /// One automatic catalog load was attempted; until it succeeds the UI
     /// offers an explicit retry instead of hammering Mojang every frame.
     pub versions_attempted: bool,
@@ -2273,6 +2286,10 @@ impl App {
             source_experimental_list: Vec::new(),
             source_versions_error: None,
             source_versions_cache: HashMap::new(),
+            migration_versions: Async::new(),
+            migration_versions_key: None,
+            migration_versions_request: None,
+            migration_versions_cache: HashMap::new(),
             versions_attempted: false,
             loader_async: Async::new(),
             loader_catalog: LoaderCatalog::default(),
@@ -5856,7 +5873,13 @@ impl App {
             return;
         }
         let required = self.required_java_for(id, &cfg.jar_path());
-        let desired = required.unwrap_or(25);
+        let exact_java8 = ServerFlavor::from_software(&cfg.software)
+            .is_some_and(|flavor| loader::loader_java_exact(flavor, &cfg.version));
+        let desired = if exact_java8 {
+            8
+        } else {
+            required.unwrap_or(25)
+        };
         let configured = cfg.java_path.trim().to_string();
         // An explicit path outside Crafthost's storage is honored for backwards
         // compatibility and for the UI tests' fake executables. A path in the
@@ -5937,6 +5960,35 @@ impl App {
                 );
                 return;
             }
+            let newest = self
+                .java_list
+                .iter()
+                .filter_map(|install| install.major())
+                .max();
+            if let Some(found) = newest {
+                if exact_java8 && found > 8 {
+                    self.toast(
+                        format!(
+                            "{} needs Java 8 exactly for its legacy Forge/BuildTools installer, but Java {found} is too new. Install Java 8 (not a newer release) in Settings.",
+                            cfg.name
+                        ),
+                        true,
+                    );
+                    return;
+                }
+                if !exact_java8 && required.is_some_and(|required| found < required) {
+                    self.toast(
+                        format!(
+                            "{} needs Java {}, but Java {found} is too old. Install Java {} in Settings.",
+                            cfg.name,
+                            required.unwrap_or(found),
+                            required.unwrap_or(found)
+                        ),
+                        true,
+                    );
+                    return;
+                }
+            }
             self.toast(
                 format!(
                     "No Java runtime found in {} or another Crafthost server. Install Java {desired} \
@@ -5950,9 +6002,69 @@ impl App {
         };
 
         // The server jar itself says which Java release its classes need. Do
-        // not launch an older runtime into UnsupportedClassVersionError; pick a
-        // compatible installed Java or stop with an actionable message.
-        if let Some(required) = required {
+        // not launch an older runtime into UnsupportedClassVersionError, or a
+        // newer runtime into legacy Forge/BuildTools that only runs on Java 8.
+        let selected_major = self.java_major(selected_java);
+        if exact_java8 {
+            if selected_major != Some(8) {
+                let found = selected_major
+                    .map(|major| major.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                let too_new = selected_major.map(|major| major > 8).unwrap_or(false);
+                if self.java_auto_download {
+                    if self
+                        .jobs
+                        .iter()
+                        .any(|job| !job.finished && matches!(&job.kind, JobKind::Java { .. }))
+                    {
+                        self.toast(
+                            "A Java install is already running. Wait for it to finish before starting this server.",
+                            false,
+                        );
+                        return;
+                    }
+                    self.pending_java_start = Some(id.to_string());
+                    self.pending_java_start_ask_firewall = ask_firewall;
+                    self.begin_java_install(8, Some(id.to_string()));
+                    self.toast(
+                        format!(
+                            "{} needs Java 8 exactly for its legacy installer, but Java {found} is {}. Crafthost is preparing Java 8 in the server folder and will start it when ready.",
+                            cfg.name,
+                            if too_new { "too new" } else { "too old" }
+                        ),
+                        false,
+                    );
+                    return;
+                }
+                let compatible = self
+                    .java_list
+                    .iter()
+                    .filter(|install| install.major() == Some(8))
+                    .min_by_key(|install| install.major().unwrap_or(u32::MAX))
+                    .map(|install| install.path.clone());
+                if let Some(path) = compatible {
+                    if !path.eq_ignore_ascii_case(selected_java) {
+                        self.adopt_java_path(id, &path);
+                        cfg.java_path = path.clone();
+                        self.toast(
+                            format!("Using Java 8 for {} (legacy Forge/BuildTools needs Java 8 exactly).", cfg.name),
+                            false,
+                        );
+                        *selected_java = path;
+                    }
+                } else {
+                    self.toast(
+                        format!(
+                            "{} needs Java 8 exactly for its legacy installer, but Java {found} is {}. Install Java 8 (not a newer release) in Settings.",
+                            cfg.name,
+                            if too_new { "too new" } else { "too old" }
+                        ),
+                        true,
+                    );
+                    return;
+                }
+            }
+        } else if let Some(required) = required {
             let selected = self.java_major(selected_java);
             if selected.map(|major| major < required).unwrap_or(true) {
                 if self.java_auto_download {
@@ -9514,6 +9626,10 @@ impl App {
         self.migration.acknowledge_loader = false;
         self.migration.acknowledge_downgrade = false;
         self.migration.assets = Some(migration::inspect(&cfg.dir));
+        self.migration.versions.clear();
+        self.migration.versions_error = None;
+        self.migration_versions_key = None;
+        self.migration_versions_request = None;
         if self.migration.target_version.is_empty()
             || !self
                 .releases
@@ -11375,36 +11491,14 @@ impl App {
             );
             return;
         }
-        let java = if software.needs_java_installer() {
-            let required = loader::required_java_for_game(&entry.id);
-            let Some(path) = self.java_for(&cfg, Some(required)) else {
-                self.toast(
-                    format!(
-                        "{} needs Java {required} for its installer. Install that Java runtime first.",
-                        software.label()
-                    ),
-                    true,
-                );
-                return;
-            };
-            if self
-                .java_major(&path)
-                .map(|major| major < required)
-                .unwrap_or(true)
-            {
-                self.toast(
-                    format!(
-                        "{} needs Java {required} for its installer. Choose a newer Java runtime first.",
-                        software.label()
-                    ),
-                    true,
-                );
-                return;
-            }
-            Some(path)
-        } else {
-            None
-        };
+        let java = self.available_installer_java(software.flavor(), &entry.id);
+        let need_installer_java = software.needs_java_installer() && java.is_none();
+        let installer_java_major = loader::loader_java_major(software.flavor(), &entry.id);
+        let installer_java_text = Self::installer_java_requirement(software.flavor(), &entry.id);
+        let java_auto_download = self.java_auto_download;
+        let java_node = Arc::clone(&self.node);
+        let java_servers = self.cfg.servers.clone();
+        let java_api_base = self.java_api_base.clone();
         let source_version = cfg.version.clone();
         let source_software = if Software::is_supported_software(&cfg.software) {
             Some(Software::from_label(&cfg.software))
@@ -11459,6 +11553,29 @@ impl App {
                 report: report_slot.clone(),
             },
             Box::new(move |progress| {
+                let mut java = java;
+                if need_installer_java {
+                    if !java_auto_download {
+                        return Err(format!(
+                            "{} needs {} for Minecraft {}. Install that Java runtime in Settings, then try the switch again. Nothing in the server folder was changed.",
+                            software.label(),
+                            installer_java_text,
+                            entry.id
+                        ));
+                    }
+                    let path = Self::prepare_installer_java(
+                        java_node.as_ref(),
+                        java_servers,
+                        java_api_base,
+                        installer_java_major,
+                        software.flavor(),
+                        worker_cancel.as_ref(),
+                        progress,
+                        0.01,
+                        0.10,
+                    )?;
+                    java = Some(path);
+                }
                 let context = migration::SwitchContext {
                     java,
                     installer_runner: &installer_runner,
@@ -11938,6 +12055,121 @@ impl App {
         self.ensure_source_versions();
     }
 
+    /// Loads the official Minecraft versions that the target software
+    /// publishes for the Switch server software dialog. Vanilla uses the
+    /// Mojang release list; Paper uses Fill; Fabric, Quilt, Forge and NeoForge
+    /// use their official loader metadata. Cached per software so reopening the
+    /// dialog does not fetch again.
+    pub fn ensure_migration_versions(&mut self) {
+        let software = self.migration.software;
+        if software == Software::Vanilla {
+            self.migration.versions = self.releases.clone();
+            self.migration.versions_error = self.versions_error.clone().map(|error| {
+                format!(
+                    "Could not load the Minecraft release list: {error}. Check your internet connection, then press Retry."
+                )
+            });
+            if self.releases.is_empty() && !self.versions.running() && self.versions_error.is_none()
+            {
+                self.ensure_versions();
+            }
+            self.pick_migration_version();
+            return;
+        }
+        let flavor = software.flavor();
+        if let Some(catalog) = self.source_versions_cache.get(&flavor) {
+            self.migration.versions = catalog.stable.clone();
+            self.migration.versions_error = None;
+            self.pick_migration_version();
+            return;
+        }
+        if let Some(cached) = self.migration_versions_cache.get(&software) {
+            self.migration.versions = cached.clone();
+            self.migration.versions_error = None;
+            self.pick_migration_version();
+            return;
+        }
+        if self.migration_versions_key != Some(software) {
+            self.migration_versions_key = Some(software);
+            self.migration.versions.clear();
+            self.migration.versions_error = None;
+            self.migration_versions_request = None;
+        }
+        if self.migration_versions.running() || self.migration_versions_error_is_set(software) {
+            return;
+        }
+        self.migration_versions_request = Some(software);
+        let sources = self.software_sources.clone();
+        let loader_sources = self.loader_sources.clone();
+        self.migration_versions.spawn(move || {
+            let versions = if flavor.needs_loader() {
+                loader::supported_games(flavor, &loader_sources)
+                    .map_err(|error| format!("{error:#}"))?
+            } else {
+                software::supported_versions(flavor, &sources)
+                    .map_err(|error| format!("{error:#}"))?
+                    .stable
+            };
+            if versions.is_empty() {
+                return Err(format!(
+                    "{} publishes no Minecraft versions right now.",
+                    software.label()
+                ));
+            }
+            Ok(versions)
+        });
+        self.ctx.request_repaint();
+    }
+
+    fn migration_versions_error_is_set(&self, software: Software) -> bool {
+        self.migration.versions_error.is_some() && self.migration_versions_key == Some(software)
+    }
+
+    /// Chooses a valid target version after a new software list arrives. The
+    /// server's current version is skipped when another target exists.
+    pub fn pick_migration_version(&mut self) {
+        if self.migration.versions.is_empty() {
+            return;
+        }
+        if !self.migration.target_version.is_empty()
+            && self
+                .migration
+                .versions
+                .iter()
+                .any(|version| version == &self.migration.target_version)
+        {
+            return;
+        }
+        let current = self
+            .migration_server
+            .as_deref()
+            .and_then(|id| self.cfg.find(id))
+            .map(|cfg| cfg.version.clone())
+            .unwrap_or_default();
+        self.migration.target_version = self
+            .migration
+            .versions
+            .iter()
+            .find(|version| **version != current)
+            .cloned()
+            .or_else(|| self.migration.versions.first().cloned())
+            .unwrap_or_default();
+    }
+
+    pub fn retry_migration_versions(&mut self) {
+        let software = self.migration.software;
+        self.migration.versions_error = None;
+        self.migration.versions.clear();
+        if software == Software::Vanilla {
+            self.retry_versions();
+            return;
+        }
+        self.migration_versions_cache.remove(&software);
+        self.migration_versions_key = None;
+        self.migration_versions_request = None;
+        self.ensure_migration_versions();
+    }
+
     /// Drop a loader selection when the software or game version changes. An
     /// in-flight request for the old key is discarded by `poll_async`.
     pub fn reset_loader_choice(&mut self) {
@@ -11994,77 +12226,78 @@ impl App {
         self.ensure_loader_versions();
     }
 
-    /// The installer runs on Java and the installed server must run on it too,
-    /// so the required release follows the selected game version (Java 17 for
-    /// 1.20.4 and older, 21 for 1.20.5-1.21, 25 for 26.x). Refuse before a
-    /// staging folder or server record exists, and pick the lowest compatible
-    /// runtime instead of blindly using the newest installation.
-    fn installer_java(&self, flavor: ServerFlavor, game: &str) -> Result<Option<String>, String> {
+    /// Returns an already detected runtime that matches the loader installer's
+    /// Java rule. Missing or incompatible runtimes are installed automatically
+    /// inside the background job, so one click is enough.
+    fn available_installer_java(&self, flavor: ServerFlavor, game: &str) -> Option<String> {
         if !flavor.needs_java_installer() {
-            return Ok(None);
+            return None;
         }
-        let required = loader::required_java_for_game(game);
-        let legacy_forge = flavor == ServerFlavor::Forge && !loader::supports_forge_args(game);
-        let exact_java8 = legacy_forge || (flavor.is_buildtools() && required == 8);
-        if self.java_list.is_empty() {
-            if self.java.running() {
-                return Err(
-                    "Java is still being detected. Try creating the server again in a moment."
-                        .to_string(),
-                );
-            }
-            return Err(format!(
-                "{} needs {} for Minecraft {game}. Install a runtime first; no server folder was created.",
-                flavor.label(),
-                if exact_java8 {
-                    "Java 8".to_string()
-                } else {
-                    format!("Java {required} or newer")
-                }
-            ));
-        }
-        let compatible = self
-            .java_list
+        self.java_list
             .iter()
             .filter(|install| {
                 install
                     .major()
-                    .map(|major| {
-                        if exact_java8 {
-                            major == 8
-                        } else {
-                            major >= required
-                        }
-                    })
+                    .map(|major| loader::loader_java_matches(flavor, game, major))
                     .unwrap_or(false)
             })
-            .min_by_key(|install| install.major().unwrap_or(u32::MAX));
-        match compatible {
-            Some(install) => Ok(Some(install.path.clone())),
-            None => {
-                let newest = self
-                    .java_list
-                    .iter()
-                    .max_by_key(|install| install.major().unwrap_or(0));
-                Err(format!(
-                    "{} needs {} for Minecraft {game}, but the newest detected runtime is Java {}. No server folder was created.",
-                    flavor.label(),
-                    if exact_java8 {
-                        if legacy_forge {
-                            "Java 8 (legacy Forge)".to_string()
-                        } else {
-                            "Java 8 (legacy BuildTools)".to_string()
-                        }
-                    } else {
-                        format!("Java {required} or newer")
-                    },
-                    newest
-                        .and_then(|install| install.major())
-                        .map(|major| major.to_string())
-                        .unwrap_or_else(|| "unknown".to_string())
-                ))
-            }
+            .min_by_key(|install| install.major().unwrap_or(u32::MAX))
+            .map(|install| install.path.clone())
+    }
+
+    fn installer_java_requirement(flavor: ServerFlavor, game: &str) -> String {
+        if !loader::loader_java_exact(flavor, game) {
+            return format!("Java {} or newer", loader::loader_java_major(flavor, game));
         }
+        if flavor == ServerFlavor::Forge {
+            "Java 8 (legacy Forge)".to_string()
+        } else {
+            "Java 8 (legacy BuildTools)".to_string()
+        }
+    }
+
+    /// Downloads the matching Java runtime into the shared cache if no
+    /// compatible runtime is installed. Used by both one-click creation and
+    /// the Switch server software job.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_installer_java(
+        node: &dyn Node,
+        servers: Vec<ServerConfig>,
+        api_base: String,
+        major: u32,
+        flavor: ServerFlavor,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(f32, &str),
+        start: f32,
+        span: f32,
+    ) -> Result<String, String> {
+        progress(
+            start,
+            &format!(
+                "Downloading Java {major} for the {} installer",
+                flavor.label()
+            ),
+        );
+        let request = InstallJavaRequest {
+            server: None,
+            servers,
+            major,
+            api_base,
+        };
+        let path = node
+            .install_java(request, cancel, &mut |fraction, note| {
+                progress(
+                    start + fraction.clamp(0.0, 1.0) * span,
+                    note,
+                )
+            })
+            .map_err(|error| {
+                format!(
+                    "could not prepare Java {major} for the {} installer: {error}. Check your internet connection or firewall, then try again.",
+                    flavor.label()
+                )
+            })?;
+        Ok(path.to_string_lossy().into_owned())
     }
 
     /// Copies an imported world into the prepared server folder and returns
@@ -12149,13 +12382,14 @@ impl App {
             self.toast("Choose a loader version.", true);
             return;
         }
-        let java = match self.installer_java(flavor, &game) {
-            Ok(java) => java,
-            Err(error) => {
-                self.toast(error, true);
-                return;
-            }
-        };
+        let java = self.available_installer_java(flavor, &game);
+        let need_installer_java = flavor.needs_java_installer() && java.is_none();
+        let installer_java_major = loader::loader_java_major(flavor, &game);
+        let installer_java_text = Self::installer_java_requirement(flavor, &game);
+        let java_auto_download = self.java_auto_download;
+        let java_node = Arc::clone(&self.node);
+        let java_servers = self.cfg.servers.clone();
+        let java_api_base = self.java_api_base.clone();
         let mut cfg = ServerConfig::new(name, target.clone());
         let created_id = cfg.id.clone();
         cfg.version = game.clone();
@@ -12177,7 +12411,7 @@ impl App {
             self.new.invite_playit_bedrock && cfg.playit_tunnel != PlayitTunnel::RawUdp;
         cfg.bedrock_port = self.new.bedrock_port;
         let cancel = Arc::new(AtomicBool::new(false));
-        let plan = match loader::create_plan(
+        let mut plan = match loader::create_plan(
             flavor,
             &game,
             self.new.loader_version.trim(),
@@ -12242,6 +12476,27 @@ impl App {
                 created_dir,
             },
             Box::new(move |progress| {
+                if need_installer_java {
+                    if !java_auto_download {
+                        return Err(format!(
+                            "{} needs {} for Minecraft {game}. Install that Java runtime in Settings, then create the server again; no server folder was created.",
+                            flavor.label(),
+                            installer_java_text
+                        ));
+                    }
+                    let path = Self::prepare_installer_java(
+                        java_node.as_ref(),
+                        java_servers,
+                        java_api_base,
+                        installer_java_major,
+                        flavor,
+                        plan.cancel.as_ref(),
+                        progress,
+                        0.01,
+                        0.11,
+                    )?;
+                    plan.java = Some(path);
+                }
                 let prepared = loader::prepare(&plan, &runner, progress)
                     .map_err(|error| format!("{error:#}"))?;
                 if accept_eula {
@@ -12341,10 +12596,17 @@ impl App {
             return;
         }
         let java = if flavor.is_buildtools() {
-            match self.installer_java(flavor, &game) {
-                Ok(java) => java,
-                Err(error) => {
-                    self.toast(error, true);
+            match self.available_installer_java(flavor, &game) {
+                Some(java) => Some(java),
+                None => {
+                    self.toast(
+                        format!(
+                            "{} needs {} for Minecraft {game}. Install that Java runtime in the dialog first; no server folder was created.",
+                            flavor.label(),
+                            Self::installer_java_requirement(flavor, &game)
+                        ),
+                        true,
+                    );
                     return;
                 }
             }
@@ -12906,6 +13168,36 @@ impl App {
                             self.source_versions_list.clear();
                             self.source_experimental_list.clear();
                             self.source_versions_error = Some(error);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !self.migration_versions.running() {
+            if let Some(result) = self.migration_versions.take() {
+                let request = self.migration_versions_request.take();
+                if let Some(software) = request {
+                    if self.migration_versions_key == Some(software) {
+                        match result {
+                            Ok(versions) => {
+                                self.migration_versions_cache
+                                    .insert(software, versions.clone());
+                                if self.migration.software == software {
+                                    self.migration.versions = versions;
+                                    self.migration.versions_error = None;
+                                    self.pick_migration_version();
+                                }
+                            }
+                            Err(error) => {
+                                if self.migration.software == software {
+                                    self.migration.versions.clear();
+                                    self.migration.versions_error = Some(format!(
+                                        "Could not load {} versions: {error}. Check your internet connection, then press Retry.",
+                                        software.label()
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
