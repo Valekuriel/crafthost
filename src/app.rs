@@ -14761,10 +14761,14 @@ impl App {
         // console input or the action buttons. Errors are shown in full by the
         // persistent action-error banner below the header; repeating a
         // shortened copy here would make the same failure appear twice.
-        if ui.available_width() >= 320.0 {
+        // The notification bell shares this row with the status toast. On a
+        // normal window the toast shrinks a little instead of disappearing; at
+        // the minimum width it still drops out before it can hit the brand.
+        if ui.available_width() >= 140.0 {
             if let Some(toast) = self.toasts.iter().rev().find(|toast| !toast.error) {
+                let width = ui.available_width().min(300.0);
                 ui.scope(|ui| {
-                    ui.set_max_width(300.0);
+                    ui.set_max_width(width);
                     ui.add(
                         egui::Label::new(
                             RichText::new(shorten(&toast.text, 96))
