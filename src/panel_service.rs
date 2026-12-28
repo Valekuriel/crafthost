@@ -7918,6 +7918,8 @@ pub struct ServerOverview {
     pub online_players: Vec<OnlinePlayerView>,
     pub worlds: Vec<WorldInfo>,
     pub has_icon: bool,
+    /// Plain-language crash explanation for a stopped server, when present.
+    pub crash: Option<CrashView>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -8651,6 +8653,16 @@ impl PanelService {
             .list_files(&server.dir, Path::new(""))
             .map(|entries| entries.iter().any(|entry| entry.name == "server-icon.png"))
             .unwrap_or(false);
+        let crash = if status.is_active() {
+            None
+        } else {
+            node.crash_explanation(&server.dir)
+                .map(|explanation: CrashExplanation| CrashView {
+                    title: explanation.title,
+                    what_happened: explanation.what_happened,
+                    what_to_do: explanation.what_to_do,
+                })
+        };
         Ok(ServerOverview {
             id: server.id.clone(),
             name: server.name.clone(),
@@ -8682,6 +8694,7 @@ impl PanelService {
             online_players,
             worlds,
             has_icon,
+            crash,
         })
     }
 

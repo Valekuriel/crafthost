@@ -3516,6 +3516,23 @@
     }
     $('overview-empty').hidden = (data.worlds || []).length > 0;
     renderResourceLimits(data);
+    renderOverviewCrash(data.crash || null);
+  }
+
+  function renderOverviewCrash(crash) {
+    const box = $('overview-crash');
+    if (!box) return;
+    if (!crash) {
+      box.hidden = true;
+      $('overview-crash-title').textContent = '';
+      $('overview-crash-what').textContent = '';
+      $('overview-crash-todo').textContent = '';
+      return;
+    }
+    $('overview-crash-title').textContent = crash.title || 'The server stopped with an error.';
+    $('overview-crash-what').textContent = crash.what_happened || '';
+    $('overview-crash-todo').textContent = crash.what_to_do || '';
+    box.hidden = false;
   }
 
   function renderResourceLimits(data) {
@@ -3624,6 +3641,20 @@
     const loaderAck = requiresLoader ? $('switch-loader-ack').checked : true;
     const downgradeAck = downgradeWarning && requiresDowngrade ? $('switch-downgrade-ack').checked : true;
     $('switch-submit').disabled = state.switchBusy || !canSwitch || !loaderAck || !downgradeAck;
+    const { software, version } = switchTargetValues();
+    const samePaper = isSamePaperBuild(options, software, version);
+    $('switch-submit').textContent = samePaper ? 'Update to latest build' : 'Switch server';
+    const hint = $('switch-build-hint');
+    if (hint) {
+      hint.textContent = samePaper
+        ? 'Same software and version: Crafthost installs the latest Paper build as a normal switch with a safety backup. Plugins and worlds stay.'
+        : '';
+      hint.hidden = !samePaper;
+    }
+  }
+
+  function isSamePaperBuild(options, software, version) {
+    return !!(options && options.software && software === options.software && version === options.version && options.software.toLowerCase() === 'paper');
   }
 
   function fillSwitchSelects(options, keepSelection) {
@@ -3781,10 +3812,13 @@
     }
     if (options.requires_loader_replacement && !$('switch-loader-ack').checked) return;
     if (!$('switch-downgrade-ack-wrap').hidden && !$('switch-downgrade-ack').checked) return;
+    const samePaper = isSamePaperBuild(options, software, version);
     state.switchBusy = true;
     $('switch-submit').disabled = true;
     $('switch-progress').hidden = false;
-    $('switch-progress').textContent = 'Switching the server. The safety backup, content check and report can take a while...';
+    $('switch-progress').textContent = samePaper
+      ? 'Installing the latest Paper build. The safety backup, content check and report can take a while...'
+      : 'Switching the server. The safety backup, content check and report can take a while...';
     try {
       const result = await api(`/api/servers/${encodeURIComponent(server.id)}/switch`, {
         method: 'POST',
@@ -3796,7 +3830,9 @@
         },
       });
       renderSwitchReport(result.report);
-      showNotice(`Switched ${result.name} to ${result.software} (Minecraft ${result.version}).`);
+      showNotice(samePaper
+        ? `Installed the latest ${result.software} build for ${result.name} (Minecraft ${result.version}).`
+        : `Switched ${result.name} to ${result.software} (Minecraft ${result.version}).`);
       await loadServers();
       if (state.tab === 'switch') await loadSwitch();
       if (state.tab === 'overview') await loadOverview();

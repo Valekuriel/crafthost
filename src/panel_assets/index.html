@@ -544,6 +544,13 @@
               <p id="overview-update-text" class="muted small"></p>
               <button id="overview-update-button" class="btn small primary" type="button" hidden>Update to latest build</button>
             </div>
+            <div id="overview-crash" class="console-crash" role="status" hidden>
+              <strong id="overview-crash-title"></strong>
+              <h4>What happened</h4>
+              <p id="overview-crash-what"></p>
+              <h4>What to do</h4>
+              <p id="overview-crash-todo"></p>
+            </div>
             <div class="panel-section">
               <h3 class="panel-title">Resource limits</h3>
               <div id="overview-resource-grid" class="overview-grid"></div>
@@ -595,6 +602,7 @@
               <p id="switch-source-warning" class="notice small switch-warning" hidden></p>
               <label id="switch-loader-ack-wrap" class="check-field" hidden><input id="switch-loader-ack" type="checkbox"> I understand and want to replace the loader jar</label>
               <p id="switch-downgrade-warning" class="notice error switch-warning" hidden></p>
+              <p id="switch-build-hint" class="muted small" role="status" hidden></p>
               <label id="switch-downgrade-ack-wrap" class="check-field" hidden><input id="switch-downgrade-ack" type="checkbox"> I understand the downgrade warning</label>
               <div class="switch-actions">
                 <button id="switch-submit" class="btn primary" type="submit">Switch server</button>

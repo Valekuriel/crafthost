@@ -10409,6 +10409,25 @@ fn static_bundle_has_move_server_section() {
 }
 
 #[test]
+fn static_bundle_has_overview_crash_card_and_build_hint() {
+    for marker in [
+        "id=\"overview-crash\"",
+        "id=\"switch-build-hint\"",
+        "Update to latest build",
+    ] {
+        assert!(INDEX_HTML.contains(marker), "missing {marker}");
+    }
+    for marker in [
+        "renderOverviewCrash",
+        "isSamePaperBuild",
+        "switch-build-hint",
+        "latest Paper build",
+    ] {
+        assert!(PANEL_JS.contains(marker), "missing {marker} in panel.js");
+    }
+}
+
+#[test]
 fn static_bundle_has_server_update_notice() {
     for marker in [
         "id=\"overview-update\"",
