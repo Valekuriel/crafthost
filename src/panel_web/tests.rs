@@ -10245,6 +10245,94 @@ fn server_update_check_and_build_update_routes_guard_access_and_unsupported_soft
 }
 
 #[test]
+fn web_auto_restart_starts_a_crashed_server_once_with_notifications() {
+    let fx = fixture("auto-restart");
+    let owner = login_at(&fx.web, "owner", 1_000);
+    set_node_status(&fx, Status::Running);
+    let saved = fx.web.handle_at(
+        &post(
+            "/api/servers/s1/startup",
+            &owner,
+            json!({ "auto_restart": true }),
+        ),
+        1_001,
+    );
+    assert_eq!(saved.status, 200, "{}", saved.body_text());
+    let now = 5_000_000;
+
+    // A healthy server needs no restart.
+    assert_eq!(fx.web.service().run_due_restarts(now).unwrap(), 0);
+
+    // Crash: notify once and wait before the attempt.
+    set_node_status(&fx, Status::StoppedUnexpectedly);
+    let starts_before = fx.node.start_count();
+    assert_eq!(fx.web.service().run_due_restarts(now).unwrap(), 0);
+    assert_eq!(fx.node.start_count(), starts_before);
+    assert_eq!(fx.web.service().run_due_restarts(now + 4).unwrap(), 0);
+    let notes = fx
+        .web
+        .handle_at(&get("/api/notifications", &owner), 1_002)
+        .json_value()
+        .unwrap();
+    let titles: Vec<String> = notes["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["title"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        titles
+            .iter()
+            .any(|title| title == "Server crashed: Survival"),
+        "{titles:?}"
+    );
+    assert_eq!(
+        titles
+            .iter()
+            .filter(|title| title.starts_with("Server crashed:"))
+            .count(),
+        1,
+        "one crash notification per crash"
+    );
+
+    // After the wait the server starts again exactly once.
+    assert_eq!(fx.web.service().run_due_restarts(now + 8).unwrap(), 1);
+    assert_eq!(fx.node.start_count(), starts_before + 1);
+    assert_eq!(fx.node.status_value(), Status::Running);
+    assert_eq!(fx.web.service().run_due_restarts(now + 10).unwrap(), 0);
+    assert_eq!(fx.node.start_count(), starts_before + 1);
+    let notes = fx
+        .web
+        .handle_at(&get("/api/notifications", &owner), 1_003)
+        .json_value()
+        .unwrap();
+    let titles: Vec<String> = notes["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["title"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        titles
+            .iter()
+            .any(|title| title == "Server restarted automatically: Survival"),
+        "{titles:?}"
+    );
+    let audit = fx.store.snapshot().audit;
+    assert!(audit.iter().any(|entry| {
+        entry.actor == "Auto-restart"
+            && entry.detail == "Started automatically after a crash"
+            && entry.action == crate::audit::action::SERVER_START
+    }));
+
+    // After the server runs again, a fresh crash gets a fresh attempt.
+    set_node_status(&fx, Status::StoppedUnexpectedly);
+    assert_eq!(fx.web.service().run_due_restarts(now + 100).unwrap(), 0);
+    assert_eq!(fx.web.service().run_due_restarts(now + 108).unwrap(), 1);
+    assert_eq!(fx.node.start_count(), starts_before + 2);
+}
+
+#[test]
 fn static_bundle_has_server_update_notice() {
     for marker in [
         "id=\"overview-update\"",

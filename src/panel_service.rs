@@ -11832,6 +11832,131 @@ impl PanelService {
         Ok(recorded)
     }
 
+    /// Detects crashed servers with automatic restart enabled and starts them
+    /// again once. The wait mirrors the desktop app; one attempt is made per
+    /// crash until the server runs or is stopped cleanly.
+    pub fn run_due_restarts(&self, now: i64) -> Result<usize, PanelError> {
+        const RESTART_DELAY_SECONDS: i64 = 8;
+        type Event = (
+            crate::notify::NotificationKind,
+            String,
+            String,
+            String,
+            String,
+            String,
+        );
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let mut states = data.auto_restarts.clone();
+        let mut events: Vec<Event> = Vec::new();
+        let mut audits: Vec<AuditEntry> = Vec::new();
+        let mut started = 0usize;
+
+        for server in data.config.servers.iter() {
+            if !server.auto_restart {
+                states.remove(&server.id);
+                continue;
+            }
+            let Ok(node) = self.node_for(server) else {
+                continue;
+            };
+            if self.nodes.action_unavailable_reason(server).is_some() {
+                continue;
+            }
+            if node.status(&server.id) != Status::StoppedUnexpectedly {
+                states.remove(&server.id);
+                continue;
+            }
+            let entry = states.entry(server.id.clone()).or_default();
+            if !entry.crash_notified {
+                entry.crash_notified = true;
+                entry.restart_at = Some(now + RESTART_DELAY_SECONDS);
+                events.push((
+                    crate::notify::NotificationKind::Crash,
+                    server.id.clone(),
+                    server.name.clone(),
+                    format!("Server crashed: {}", server.name),
+                    "The server stopped unexpectedly. Automatic restart is on; Crafthost tries again in a few seconds.".to_string(),
+                    format!("crash-{}-{now}", server.id),
+                ));
+            }
+            if entry.attempted {
+                continue;
+            }
+            if entry.restart_at.is_some_and(|at| now < at) {
+                continue;
+            }
+            entry.attempted = true;
+            entry.restart_at = None;
+            let attempt = (|| -> Result<(), String> {
+                let properties = Self::read_properties(node.as_ref(), server);
+                let (java, java_major) = Self::resolve_java(node.as_ref(), server)?;
+                node.start(StartRequest {
+                    config: server.clone(),
+                    java,
+                    java_major,
+                    port: properties.port(),
+                })?;
+                self.refresh_content_warnings(server, node.as_ref());
+                Ok(())
+            })();
+            match attempt {
+                Ok(()) => {
+                    started += 1;
+                    events.push((
+                        crate::notify::NotificationKind::Restart,
+                        server.id.clone(),
+                        server.name.clone(),
+                        format!("Server restarted automatically: {}", server.name),
+                        "The crash was detected and the server was started again.".to_string(),
+                        format!("auto-restart-{}-{now}", server.id),
+                    ));
+                    audits.push(AuditEntry::new(
+                        "Auto-restart".to_string(),
+                        "system".to_string(),
+                        audit::action::SERVER_START,
+                        server.name.clone(),
+                        "Started automatically after a crash".to_string(),
+                    ));
+                }
+                Err(reason) => {
+                    events.push((
+                        crate::notify::NotificationKind::Crash,
+                        server.id.clone(),
+                        server.name.clone(),
+                        format!("Automatic restart failed: {}", server.name),
+                        format!(
+                            "The server stopped unexpectedly and could not be started again: {reason}"
+                        ),
+                        format!("restart-failed-{}-{now}", server.id),
+                    ));
+                }
+            }
+        }
+
+        if states != data.auto_restarts || !events.is_empty() || !audits.is_empty() {
+            self.store
+                .update(&mut |data| {
+                    data.auto_restarts = states.clone();
+                    for (kind, id, name, title, detail, key) in events.clone() {
+                        crate::notify::push(
+                            &mut data.config,
+                            now,
+                            kind,
+                            &id,
+                            &name,
+                            &title,
+                            &detail,
+                            &key,
+                        );
+                    }
+                    data.audit.extend(audits.clone());
+                    Ok(())
+                })
+                .map_err(PanelError::Internal)?;
+        }
+        Ok(started)
+    }
+
     /// Runs due tasks from the unified task list while the panel is open.
     /// Command, restart and backup tasks all execute here and record their
     /// result in the audit log and recent-runs list. Returns the number of due

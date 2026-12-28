@@ -134,6 +134,15 @@ pub struct AutoLoginToken {
     pub expires_at: i64,
 }
 
+/// Saved progress of the automatic restart after a crash for one server.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AutoRestartState {
+    pub crash_notified: bool,
+    pub restart_at: Option<i64>,
+    pub attempted: bool,
+}
+
 /// The one central panel document.
 ///
 /// `config` is flattened into the top level so existing settings fields and
@@ -167,6 +176,8 @@ pub struct PanelData {
     /// Unconfirmed two-factor setup secrets, one per account at most.
     pub totp_pending: Vec<PendingTotp>,
     pub audit: Vec<AuditEntry>,
+    /// Crash restart progress per server id, so the panel tries once per crash.
+    pub auto_restarts: BTreeMap<String, AutoRestartState>,
 }
 
 impl Default for PanelData {
@@ -186,6 +197,7 @@ impl Default for PanelData {
             access_tokens: Vec::new(),
             totp_pending: Vec::new(),
             audit: Vec::new(),
+            auto_restarts: BTreeMap::new(),
         }
     }
 }

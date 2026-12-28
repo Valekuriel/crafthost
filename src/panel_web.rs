@@ -4069,6 +4069,7 @@ impl PanelServer {
                             }
                             let now = schedule::unix_now();
                             let _ = scheduler_web.service().run_due_backups(now);
+                            let _ = scheduler_web.service().run_due_restarts(now);
                             let _ = scheduler_web.service().run_due_tasks(now);
                             // Server update checks are cheap but remote: run them
                             // at panel start and then every six hours.
