@@ -722,7 +722,10 @@ pub fn curated_search(request: &SearchRequest) -> SearchPage {
 pub fn search_with_fallback(base: &str, request: &SearchRequest) -> Result<SearchPage> {
     match search(base, request) {
         Ok(page) => Ok(page),
-        Err(_) => Ok(curated_search(request)),
+        Err(_) if matches!(request.kind, ContentKind::Mods | ContentKind::Plugins) => {
+            Ok(curated_search(request))
+        }
+        Err(error) => Err(error),
     }
 }
 
