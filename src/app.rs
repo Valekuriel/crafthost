@@ -1669,7 +1669,7 @@ pub struct App {
     /// Last contact health for remote nodes, shared with every remote client.
     pub node_health: Arc<node::NodeHealth>,
     pub node_health_job: Async<Vec<(String, Result<node::NodeHealthInfo, String>)>>,
-    /// Background server software update check for local servers.
+    /// Background server software update check for local and remote servers.
     pub server_update_check: Async<
         Vec<(
             String,
@@ -4258,9 +4258,33 @@ impl App {
         self.sync_node_health();
     }
 
-    /// Runs the local server software update check at app start and then every
-    /// six hours. Results feed the Dashboard notice and one in-app notification
-    /// per available update. Headless tests skip the network pass.
+    /// Local servers are checked from their folder; remote servers carry their
+    /// online node client. A server on an offline or missing node is skipped
+    /// quietly until the node is back.
+    fn server_update_targets(
+        &self,
+    ) -> Vec<(
+        crate::model::ServerConfig,
+        Option<Arc<dyn crate::node::Node>>,
+    )> {
+        let local_id = self.node_identity.id.clone();
+        let mut servers = Vec::new();
+        for server in &self.cfg.servers {
+            if server.is_local_node(&local_id) {
+                servers.push((server.clone(), None));
+                continue;
+            }
+            if let Ok(node) = self.node_client_for_id(&server.node_id) {
+                servers.push((server.clone(), Some(node)));
+            }
+        }
+        servers
+    }
+
+    /// Runs the server software update check at app start and then every six
+    /// hours. Local servers are read directly, remote servers through their
+    /// node. Results feed the Dashboard notice and one in-app notification per
+    /// available update. Headless tests skip the network pass.
     fn tick_server_updates(&mut self) {
         if let Some(Ok(list)) = self.server_update_check.take() {
             {
@@ -4304,14 +4328,7 @@ impl App {
             return;
         }
         self.last_server_update_check = self.schedule_now;
-        let local_id = self.node_identity.id.clone();
-        let servers: Vec<crate::model::ServerConfig> = self
-            .cfg
-            .servers
-            .iter()
-            .filter(|server| server.is_local_node(&local_id))
-            .cloned()
-            .collect();
+        let servers = self.server_update_targets();
         if servers.is_empty() {
             return;
         }
@@ -4320,8 +4337,13 @@ impl App {
             let sources = crate::software::Sources::default();
             Ok(servers
                 .into_iter()
-                .map(|server| {
-                    let info = crate::server_update::check_local(&server, &sources, now);
+                .map(|(server, node)| {
+                    let info = match node {
+                        Some(node) => {
+                            crate::server_update::check(&server, node.as_ref(), &sources, now)
+                        }
+                        None => crate::server_update::check_local(&server, &sources, now),
+                    };
                     (server.id.clone(), info)
                 })
                 .collect())
@@ -17327,5 +17349,38 @@ mod node_health_notice_tests {
             2,
             "a new offline transition gets a new notice"
         );
+    }
+
+    #[test]
+    fn server_update_targets_include_servers_on_online_nodes_and_skip_offline_ones() {
+        let ctx = egui::Context::default();
+        let mut config = AppConfig::default();
+        let mut local = crate::model::ServerConfig::new("Local", std::path::PathBuf::from("local"));
+        local.id = "local".to_string();
+        let mut remote =
+            crate::model::ServerConfig::new("Remote", std::path::PathBuf::from("remote"));
+        remote.id = "remote".to_string();
+        remote.node_id = "node-1".to_string();
+        let mut offline =
+            crate::model::ServerConfig::new("Offline", std::path::PathBuf::from("offline"));
+        offline.id = "offline".to_string();
+        offline.node_id = "node-2".to_string();
+        config.servers = vec![local, remote, offline];
+        let mut app = App::with_config(&ctx, config);
+        app.nodes.nodes.push(node_record());
+        let mut down = node_record();
+        down.id = "node-2".to_string();
+        down.name = "Offline box".to_string();
+        down.status = node::NodeStatus::Offline;
+        app.nodes.nodes.push(down);
+
+        let targets = app.server_update_targets();
+        let ids: Vec<&str> = targets
+            .iter()
+            .map(|(server, _)| server.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["local", "remote"]);
+        assert!(targets[0].1.is_none(), "local servers use their folder");
+        assert!(targets[1].1.is_some(), "remote servers use their node");
     }
 }
