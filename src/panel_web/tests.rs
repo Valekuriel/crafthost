@@ -9993,3 +9993,210 @@ fn static_bundle_has_node_pairing_role_and_state_controls() {
 
 #[path = "role_tests.rs"]
 mod role_tests;
+
+#[test]
+fn notifications_api_lists_filters_marks_read_clears_and_saves_prepared_switches() {
+    let fx = fixture("notifications-api");
+    let now = 90_000;
+    let owner = login_at(&fx.web, "owner", now);
+    let viewer = login_at(&fx.web, "viewer", now);
+    fx.store
+        .update(&mut |data| {
+            crate::notify::push(
+                &mut data.config,
+                now,
+                crate::notify::NotificationKind::Node,
+                "",
+                "Phone",
+                "Node offline: Phone",
+                "No heartbeat for 90 seconds.",
+                "node-phone-offline",
+            );
+            crate::notify::push(
+                &mut data.config,
+                now,
+                crate::notify::NotificationKind::Crash,
+                "s1",
+                "Survival",
+                "Server crashed: Survival",
+                "Stopped unexpectedly.",
+                "crash-s1",
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    // A view-only user sees notifications for the shared server only.
+    let viewer_list = fx
+        .web
+        .handle_at(&get("/api/notifications", &viewer), now + 1);
+    assert_eq!(viewer_list.status, 200, "{}", viewer_list.body_text());
+    let viewer_json = viewer_list.json_value().unwrap();
+    assert_eq!(viewer_json["items"].as_array().unwrap().len(), 1);
+    assert_eq!(viewer_json["items"][0]["title"], "Server crashed: Survival");
+    assert_eq!(viewer_json["unread"], 1);
+    assert_eq!(viewer_json["can_manage"], false);
+    assert_eq!(viewer_json["settings"]["in_app"], true);
+    assert_eq!(viewer_json["settings"]["discord_enabled"], false);
+
+    // Owners see node events too.
+    let owner_list = fx
+        .web
+        .handle_at(&get("/api/notifications", &owner), now + 2);
+    assert_eq!(owner_list.status, 200, "{}", owner_list.body_text());
+    let owner_json = owner_list.json_value().unwrap();
+    assert_eq!(owner_json["items"].as_array().unwrap().len(), 2);
+    assert_eq!(owner_json["unread"], 2);
+    assert_eq!(owner_json["can_manage"], true);
+
+    // A view-only user cannot change switches or clear the list.
+    let denied_settings = fx.web.handle_at(
+        &post(
+            "/api/notifications/settings",
+            &viewer,
+            json!({ "in_app": false, "discord_enabled": false, "discord_webhook": "", "email_enabled": false, "email_to": "" }),
+        ),
+        now + 3,
+    );
+    assert_eq!(denied_settings.status, 403);
+    let denied_clear = fx.web.handle_at(
+        &post("/api/notifications/clear", &viewer, json!({})),
+        now + 4,
+    );
+    assert_eq!(denied_clear.status, 403);
+
+    // Invalid prepared switches are refused before saving.
+    let bad_discord = fx.web.handle_at(
+        &post(
+            "/api/notifications/settings",
+            &owner,
+            json!({ "in_app": true, "discord_enabled": true, "discord_webhook": "http://example.org/hook", "email_enabled": false, "email_to": "" }),
+        ),
+        now + 5,
+    );
+    assert_eq!(bad_discord.status, 400);
+    let saved = fx.web.handle_at(
+        &post(
+            "/api/notifications/settings",
+            &owner,
+            json!({
+                "in_app": true,
+                "discord_enabled": true,
+                "discord_webhook": "https://discord.com/api/webhooks/1/token",
+                "email_enabled": true,
+                "email_to": "owner@example.org"
+            }),
+        ),
+        now + 6,
+    );
+    assert_eq!(saved.status, 200, "{}", saved.body_text());
+    let stored = fx.store.snapshot().config.notifications;
+    assert!(stored.in_app);
+    assert!(stored.discord_ready());
+    assert!(stored.email_ready());
+    assert!(fx
+        .store
+        .snapshot()
+        .audit
+        .iter()
+        .any(|entry| entry.action == crate::audit::action::CONFIG_CHANGE
+            && entry.target == "Notifications"));
+
+    // Mark read clears the unread badge for the caller.
+    let read = fx
+        .web
+        .handle_at(&post("/api/notifications/read", &owner, json!({})), now + 7);
+    assert_eq!(read.status, 200, "{}", read.body_text());
+    assert_eq!(read.json_value().unwrap()["unread"], 0);
+
+    // With the master switch off no new entry is recorded.
+    fx.store
+        .update(&mut |data| {
+            crate::notify::push(
+                &mut data.config,
+                now + 8,
+                crate::notify::NotificationKind::Task,
+                "s1",
+                "Survival",
+                "Task failed: Survival",
+                "detail",
+                "task-s1-1",
+            );
+            Ok(())
+        })
+        .unwrap();
+    let off = fx.web.handle_at(
+        &post(
+            "/api/notifications/settings",
+            &owner,
+            json!({ "in_app": false, "discord_enabled": false, "discord_webhook": "", "email_enabled": false, "email_to": "" }),
+        ),
+        now + 9,
+    );
+    assert_eq!(off.status, 200);
+    fx.store
+        .update(&mut |data| {
+            assert!(crate::notify::push(
+                &mut data.config,
+                now + 10,
+                crate::notify::NotificationKind::Task,
+                "s1",
+                "Survival",
+                "Task failed: Survival",
+                "detail",
+                "task-s1-2",
+            )
+            .is_none());
+            Ok(())
+        })
+        .unwrap();
+
+    let cleared = fx.web.handle_at(
+        &post("/api/notifications/clear", &owner, json!({})),
+        now + 11,
+    );
+    assert_eq!(cleared.status, 200, "{}", cleared.body_text());
+    let cleared_json = cleared.json_value().unwrap();
+    assert_eq!(cleared_json["items"].as_array().unwrap().len(), 0);
+    assert_eq!(cleared_json["unread"], 0);
+}
+
+#[test]
+fn static_bundle_has_notifications_bell_and_prepared_switches() {
+    let html = INDEX_HTML;
+    let js = PANEL_JS;
+    let css = PANEL_CSS;
+    for marker in [
+        "id=\"notifications-button\"",
+        "id=\"notifications-modal\"",
+        "id=\"notifications-list\"",
+        "id=\"notify-in-app\"",
+        "id=\"notify-discord\"",
+        "id=\"notify-discord-webhook\"",
+        "id=\"notify-email\"",
+        "id=\"notify-email-to\"",
+        "id=\"notifications-settings-save\"",
+        "not sent yet",
+    ] {
+        assert!(html.contains(marker), "missing {marker} in index.html");
+    }
+    for marker in [
+        "/api/notifications",
+        "/api/notifications/read",
+        "/api/notifications/clear",
+        "/api/notifications/settings",
+        "renderNotifications",
+        "loadNotifications",
+        "NOTIFICATION_KIND_LABELS",
+    ] {
+        assert!(js.contains(marker), "missing {marker} in panel.js");
+    }
+    assert!(
+        css.contains(".notifications-list"),
+        "missing notifications CSS"
+    );
+    assert!(
+        css.contains(".notification-card"),
+        "missing notification card CSS"
+    );
+}

@@ -1288,3 +1288,16 @@ body.modal-open { overflow: hidden; }
   .identity-grid { grid-template-columns: 1fr; }
   .install-file-form .create-row { grid-template-columns: 1fr; }
 }
+
+/* In-app notifications dialog (same entries as the desktop bell). */
+.notifications-dialog { max-height: 88vh; overflow-y: auto; }
+.notifications-actions { justify-content: flex-start; margin: 10px 0; }
+.notifications-list { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; max-height: 320px; overflow-y: auto; }
+.notification-card { padding: 8px 10px; background: var(--card); border: 1px solid var(--line); border-radius: 6px; display: flex; flex-direction: column; gap: 3px; }
+.notification-card.unread { border-color: var(--accent); background: var(--selected); }
+.notification-meta { font-size: 11px; color: var(--muted); }
+.notification-card strong { font-size: 13px; color: var(--strong); }
+.notifications-settings { display: flex; flex-direction: column; gap: 6px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.notifications-settings h3 { font-size: 13px; margin: 0; color: var(--strong); }
+.notifications-settings input[type="text"], .notifications-settings input[type="email"] { width: 100%; padding: 6px 8px; background: var(--input); color: var(--text); border: 1px solid var(--line); border-radius: 4px; font: inherit; }
+.notify-check { display: flex; align-items: center; gap: 6px; min-height: 28px; }

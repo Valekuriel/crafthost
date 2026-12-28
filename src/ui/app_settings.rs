@@ -87,6 +87,8 @@ impl App {
                         section_title(ui, "General");
                         self.anonymous_usage_card(ui);
                         gap(ui);
+                        self.notifications_card(ui);
+                        gap(ui);
                         self.java_cleanup_card(ui);
                         if !android {
                             gap(ui);

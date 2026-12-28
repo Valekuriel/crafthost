@@ -357,6 +357,7 @@ impl App {
         let nodes = self.nodes_dialog_data();
         self.nodes_dialog(ctx, nodes);
         self.node_connect_dialog(ctx);
+        self.notifications_dialog(ctx);
         self.audit_dialog(ctx);
         self.feedback_dialog(ctx);
         self.import_menu_dialog(ctx);

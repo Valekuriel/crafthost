@@ -169,6 +169,8 @@ pub struct ServerUi {
     pub started_port: Option<u16>,
     /// An automatic relaunch was already attempted for the current crash.
     pub auto_restarted: bool,
+    /// One crash notification was already recorded for the current crash.
+    pub crash_notified: bool,
     /// Cached jar metadata (path, modified, size, required Java) so neither
     /// Settings nor the header reopens the server zip every frame. A changed
     /// or newly dropped jar no longer matches and is re-read.
@@ -239,6 +241,7 @@ impl Default for ServerUi {
             draft: None,
             started_port: None,
             auto_restarted: false,
+            crash_notified: false,
             required_java: None,
             world_commands: Vec::new(),
             moderation_name: String::new(),
@@ -1619,6 +1622,8 @@ pub struct App {
     pub start_remember: bool,
     /// Persistent hub window opened from the top bar.
     pub hub_open: bool,
+    /// Notification list opened from the top-bar bell.
+    pub notifications_open: bool,
     /// Running local web panel, if the desktop app started it. Dropping it
     /// stops the loopback listener.
     pub panel_server: Option<Box<dyn crate::panel_web::RunningPanel>>,
@@ -2197,6 +2202,7 @@ impl App {
             start_chooser_open: false,
             start_remember: false,
             hub_open: false,
+            notifications_open: false,
             panel_server: None,
             panel_launcher: {
                 let dir = data_dir.clone();
@@ -3734,8 +3740,8 @@ impl App {
     fn sync_node_health(&mut self) {
         let snapshot = self.node_health.snapshot();
         let mut changed = false;
-        let mut went_offline: Vec<(String, i64, String)> = Vec::new();
-        let mut came_online: Vec<String> = Vec::new();
+        let mut went_offline: Vec<(String, String, i64, String)> = Vec::new();
+        let mut came_online: Vec<(String, String)> = Vec::new();
         for record in &mut self.nodes.nodes {
             if record.is_disabled() {
                 continue;
@@ -3748,7 +3754,7 @@ impl App {
                     let status_changed = record.status != node::NodeStatus::Online;
                     if status_changed {
                         record.status = node::NodeStatus::Online;
-                        came_online.push(record.name.clone());
+                        came_online.push((record.id.clone(), record.name.clone()));
                     }
                     let seen_changed = contact.last_contact > record.last_seen;
                     if seen_changed {
@@ -3774,6 +3780,7 @@ impl App {
                         contact.last_attempt
                     };
                     went_offline.push((
+                        record.id.clone(),
                         record.name.clone(),
                         since,
                         contact
@@ -3788,7 +3795,7 @@ impl App {
         if changed && self.identity_persisted {
             let _ = self.nodes.save(&crate::model::data_dir());
         }
-        for (name, since, error) in went_offline {
+        for (id, name, since, error) in went_offline {
             let since = format_node_time(since);
             self.toast(
                 format!(
@@ -3796,13 +3803,33 @@ impl App {
                 ),
                 true,
             );
+            crate::notify::push_config(
+                &mut self.cfg,
+                self.schedule_now,
+                crate::notify::NotificationKind::Node,
+                "",
+                &name,
+                &format!("Node offline: {name}"),
+                &format!("Offline since {since}: {error}"),
+                &format!("node-{id}-offline-{}", self.schedule_now / 60),
+            );
             self.log_audit(
                 audit::action::NODE_OFFLINE,
                 name,
                 format!("Offline since {since}: {error}"),
             );
         }
-        for name in came_online {
+        for (id, name) in came_online {
+            crate::notify::push_config(
+                &mut self.cfg,
+                self.schedule_now,
+                crate::notify::NotificationKind::Node,
+                "",
+                &name,
+                &format!("Node online: {name}"),
+                "The node answers again. Its servers can be controlled.",
+                &format!("node-{id}-online-{}", self.schedule_now),
+            );
             self.log_audit(audit::action::NODE_ONLINE, name, "Node is online");
         }
     }
@@ -9081,6 +9108,27 @@ impl App {
             .find(id)
             .map(|server| server.name.clone())
             .unwrap_or_else(|| id.to_string());
+        if matches!(
+            outcome,
+            schedule::RunOutcome::Failed | schedule::RunOutcome::Warning
+        ) {
+            let title = if outcome == schedule::RunOutcome::Failed {
+                format!("Task failed: {target}")
+            } else {
+                format!("Task finished with warnings: {target}")
+            };
+            let key = format!("task-{id}-{task_id}-{}", self.schedule_now / 60);
+            crate::notify::push_config(
+                &mut self.cfg,
+                self.schedule_now,
+                crate::notify::NotificationKind::Task,
+                id,
+                &target,
+                &title,
+                &format!("{label}: {}", outcome.label()),
+                &key,
+            );
+        }
         let detail = format!(
             "{label}{}: {} - {detail}",
             if manual { " (manual)" } else { "" },
@@ -14236,11 +14284,13 @@ impl App {
             .collect();
 
         let mut to_start: Vec<String> = Vec::new();
+        let mut crash_notices: Vec<(String, String, bool)> = Vec::new();
         for (id, crashed, active, auto_restart, restart_at) in snapshot {
             if active {
                 if let Some(state) = self.server_ui.get_mut(&id) {
                     // A successful launch ends the crash episode.
                     state.auto_restarted = false;
+                    state.crash_notified = false;
                     if restart_at.is_some() {
                         // Measure the restart delay from when the server actually
                         // stops; a slow shutdown must not fire the timer later on.
@@ -14248,6 +14298,23 @@ impl App {
                     }
                 }
                 continue;
+            }
+            if crashed {
+                let first_notice = self
+                    .server_ui
+                    .get(&id)
+                    .map(|state| !state.crash_notified)
+                    .unwrap_or(true);
+                if first_notice {
+                    let state = self.server_ui.entry(id.clone()).or_default();
+                    state.crash_notified = true;
+                    let name = self
+                        .cfg
+                        .find(&id)
+                        .map(|server| server.name.clone())
+                        .unwrap_or_else(|| id.clone());
+                    crash_notices.push((id.clone(), name, auto_restart));
+                }
             }
             if crashed && auto_restart {
                 let state = self.server_ui.entry(id.clone()).or_default();
@@ -14271,12 +14338,54 @@ impl App {
                 }
             }
         }
+        for (id, name, auto_restart) in crash_notices {
+            let detail = if auto_restart {
+                format!("{name} stopped unexpectedly. Crafthost starts it again automatically.")
+            } else {
+                format!(
+                    "{name} stopped unexpectedly. Automatic restart is off in the server Settings."
+                )
+            };
+            let key = format!("crash-{id}-{}", self.schedule_now);
+            crate::notify::push_config(
+                &mut self.cfg,
+                self.schedule_now,
+                crate::notify::NotificationKind::Crash,
+                &id,
+                &name,
+                &format!("Server crashed: {name}"),
+                &detail,
+                &key,
+            );
+        }
         for id in to_start {
             if let Some(state) = self.server_ui.get_mut(&id) {
                 state.restart_at = None;
             }
+            let was_crashed = self
+                .runtimes
+                .get(&id)
+                .map(|runtime| runtime.cache.crashed)
+                .unwrap_or(false);
             if let Some(runtime) = self.runtimes.get_mut(&id) {
                 runtime.forget_crash();
+            }
+            if was_crashed {
+                let name = self
+                    .cfg
+                    .find(&id)
+                    .map(|server| server.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                crate::notify::push_config(
+                    &mut self.cfg,
+                    self.schedule_now,
+                    crate::notify::NotificationKind::Restart,
+                    &id,
+                    &name,
+                    &format!("Server started again automatically: {name}"),
+                    "Crafthost restarted the server after an unexpected stop.",
+                    &format!("auto-restart-{id}-{}", self.schedule_now),
+                );
             }
             self.start_server_with_firewall(&id, false);
         }
@@ -14337,6 +14446,18 @@ impl App {
         // rendered to their left in the same right-to-left layout.
         if theme::ghost_button(ui, "Crafthost settings").clicked() {
             self.update.settings_open = true;
+        }
+        let unread = crate::notify::unread_count(&self.cfg);
+        let bell = if unread > 0 {
+            format!("Notifications ({unread})")
+        } else {
+            "Notifications".to_string()
+        };
+        if theme::ghost_button(ui, &bell)
+            .on_hover_text("Crashes, failed tasks, node status and server updates")
+            .clicked()
+        {
+            self.notifications_open = true;
         }
         if theme::ghost_button(ui, "Open CLI").clicked() {
             self.open_cli_terminal();

@@ -27378,3 +27378,79 @@ fn same_version_with_a_higher_build_is_offered_to_the_app() {
     assert!(found.build > crafthost::version::current_build());
     server.join().unwrap();
 }
+
+#[test]
+fn crash_records_one_in_app_notification_and_auto_restart_adds_a_second() {
+    let _guard = serial();
+    let _scratch = scratch();
+
+    let dir = server_dir("notify-crash");
+    let mut cfg = server_config("notify-crash", "Notify Crash Server", &dir);
+    cfg.auto_restart = true;
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    {
+        let runtime = app.runtime("notify-crash");
+        let mut inner = runtime.shared.lock();
+        inner.status = Status::Stopped;
+        inner.crashed = true;
+        inner.user_stopped = false;
+        inner.exit_note = Some("boom".to_string());
+    }
+    {
+        let runtime = app.runtimes.get_mut("notify-crash").unwrap();
+        runtime.cache.crashed = true;
+    }
+
+    let mut harness = harness(app);
+    harness.run_steps(3);
+    let state = harness.state();
+    let crash_entries: Vec<_> = state
+        .cfg
+        .notification_log
+        .iter()
+        .filter(|entry| entry.kind == crafthost::notify::NotificationKind::Crash)
+        .collect();
+    assert_eq!(
+        crash_entries.len(),
+        1,
+        "one crash notification per crash episode"
+    );
+    assert!(crash_entries[0].title.contains("Notify Crash Server"));
+    assert!(crash_entries[0].detail.contains("automatically"));
+    assert!(!crash_entries[0].read);
+    assert!(state.server_ui.get("notify-crash").unwrap().crash_notified);
+
+    // Further frames while the crash stays pending must not repeat the entry.
+    harness.run_steps(3);
+    assert_eq!(
+        harness
+            .state()
+            .cfg
+            .notification_log
+            .iter()
+            .filter(|entry| entry.kind == crafthost::notify::NotificationKind::Crash)
+            .count(),
+        1
+    );
+
+    // The due automatic restart records its own entry.
+    harness
+        .state_mut()
+        .server_ui
+        .get_mut("notify-crash")
+        .unwrap()
+        .restart_at = Some(0.0);
+    harness.run_steps(3);
+    assert!(harness
+        .state()
+        .cfg
+        .notification_log
+        .iter()
+        .any(|entry| entry.kind == crafthost::notify::NotificationKind::Restart));
+
+    // The dialog renders the entries when opened.
+    harness.state_mut().notifications_open = true;
+    harness.run_steps(2);
+    assert!(harness.state().notifications_open);
+}

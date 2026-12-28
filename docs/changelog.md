@@ -3,6 +3,11 @@
 Release notes for Crafthost 0.4.8, the stable release, followed by the beta builds and older release history.
 Publisher: Valekuriel.
 
+## Unreleased (0.4.9)
+
+- In-app notifications in the desktop app and the web panel: a Notifications button in the top bar opens the same list of recent events. Crafthost records server crashes (one entry per crash, saying whether an automatic restart is on), automatic restarts after a crash, failed tasks and automatic backups, nodes going offline or online, and the entry stays until marked read or cleared. The newest 100 entries are kept and the same event is not repeated within 24 hours. The list follows the usual server access rules in the web panel: server entries need view access, node entries are for owners and admins.
+- Notification settings are shared by the desktop app and the web panel. In-app notifications are on by default. The Discord webhook and e-mail fields are prepared switches: Crafthost stores and checks the URL or address, shows that sending is not connected yet, and sends nothing.
+
 ## 0.4.8
 
 This is a normal update for Windows, Linux and Android. It includes every change from 0.4.8-beta.1 and 0.4.8-beta.2. The app shows version 0.4.8 and Android versionCode is 400890. A beta build on the Beta channel receives 0.4.8 through the normal update flow and stays on Beta for later beta builds.

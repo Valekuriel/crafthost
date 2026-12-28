@@ -793,6 +793,15 @@ pub struct SavedNodeView {
     pub timeout_seconds: i64,
 }
 
+/// In-app notifications for the web panel plus the shared switches.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct NotificationsView {
+    pub items: Vec<crate::notify::Notification>,
+    pub unread: usize,
+    pub settings: crate::notify::NotificationSettings,
+    pub can_manage: bool,
+}
+
 /// Result of a manual node connection test.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct NodeConnectionTestView {
@@ -1266,6 +1275,44 @@ fn access_label(access: ServerAccess) -> &'static str {
 
 fn path_display(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+/// Records a node offline or online notification on panel-wide node events.
+fn push_node_status_notification(
+    cfg: &mut crate::model::AppConfig,
+    now: i64,
+    node_id: &str,
+    name: &str,
+    online: bool,
+    detail: Option<&str>,
+) {
+    let (title, text, state) = if online {
+        (
+            format!("Node online: {name}"),
+            detail
+                .unwrap_or("The node answers again. Its servers can be controlled.")
+                .to_string(),
+            "online",
+        )
+    } else {
+        (
+            format!("Node offline: {name}"),
+            detail
+                .unwrap_or("The node did not answer. Its servers keep their last known state.")
+                .to_string(),
+            "offline",
+        )
+    };
+    crate::notify::push(
+        cfg,
+        now,
+        crate::notify::NotificationKind::Node,
+        "",
+        name,
+        &title,
+        &text,
+        &format!("node-{node_id}-{state}-{}", now / 60),
+    );
 }
 
 /// Validates a path from the web API before it reaches the node. The node's
@@ -3555,6 +3602,133 @@ impl PanelService {
 
     /// Returns the newest audit entries. Owners and admins only. The UI view
     /// is capped at `audit::VIEW_LIMIT` (500); the log file keeps full history.
+    /// Returns the in-app notifications visible to this account. Server
+    /// entries follow the server access rules; node and panel entries are for
+    /// owners and admins. The prepared Discord and e-mail switches come with
+    /// the view so the browser can show the same settings as the desktop app.
+    pub fn notifications(&self, user_id: &str) -> Result<NotificationsView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        let can_manage = users::can_manage_nodes(&user);
+        let items: Vec<crate::notify::Notification> = data
+            .config
+            .notification_log
+            .iter()
+            .rev()
+            .filter(|entry| {
+                if entry.server_id.trim().is_empty() {
+                    can_manage
+                } else {
+                    data.server_access(user_id, &entry.server_id).can_view()
+                }
+            })
+            .take(crate::notify::MAX_NOTIFICATIONS)
+            .cloned()
+            .collect();
+        let unread = items.iter().filter(|entry| !entry.read).count();
+        Ok(NotificationsView {
+            items,
+            unread,
+            settings: data.config.notifications.clone(),
+            can_manage,
+        })
+    }
+
+    /// Marks the notifications this account can see as read.
+    pub fn mark_notifications_read(&self, user_id: &str) -> Result<NotificationsView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        let can_manage = users::can_manage_nodes(&user);
+        let visible: Vec<String> = data
+            .config
+            .notification_log
+            .iter()
+            .filter(|entry| {
+                if entry.server_id.trim().is_empty() {
+                    can_manage
+                } else {
+                    data.server_access(user_id, &entry.server_id).can_view()
+                }
+            })
+            .map(|entry| entry.id.clone())
+            .collect();
+        self.store
+            .update(&mut |data| {
+                for entry in &mut data.config.notification_log {
+                    if visible.contains(&entry.id) {
+                        entry.read = true;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        self.notifications(user_id)
+    }
+
+    /// Removes every notification. Owners and admins only.
+    pub fn clear_notifications(&self, user_id: &str) -> Result<NotificationsView, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can clear notifications.".to_string(),
+            ));
+        }
+        self.store
+            .update(&mut |data| {
+                crate::notify::clear(&mut data.config);
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        self.notifications(user_id)
+    }
+
+    /// Saves the notification switches. Owners and admins only. Discord and
+    /// e-mail are prepared switches: values are checked and stored, and no
+    /// message is sent yet.
+    pub fn update_notification_settings(
+        &self,
+        user_id: &str,
+        settings: crate::notify::NotificationSettings,
+    ) -> Result<crate::notify::NotificationSettings, PanelError> {
+        let data = self.store.load().map_err(PanelError::Internal)?;
+        let user = self.user(&data, user_id)?;
+        if !users::can_manage_nodes(&user) {
+            return Err(PanelError::Forbidden(
+                "Only an owner or admin can change notification settings.".to_string(),
+            ));
+        }
+        let valid = settings.validate().map_err(PanelError::BadRequest)?;
+        let entry = AuditEntry::new(
+            user.username.clone(),
+            user.id.clone(),
+            audit::action::CONFIG_CHANGE,
+            "Notifications".to_string(),
+            format!(
+                "Notification settings changed (in-app {}, Discord {}, e-mail {})",
+                if valid.in_app { "on" } else { "off" },
+                if valid.discord_enabled {
+                    "prepared"
+                } else {
+                    "off"
+                },
+                if valid.email_enabled {
+                    "prepared"
+                } else {
+                    "off"
+                }
+            ),
+        );
+        self.store
+            .update(&mut |data| {
+                data.config.notifications = valid.clone();
+                data.audit.push(entry.clone());
+                Ok(())
+            })
+            .map_err(PanelError::Internal)?;
+        Ok(valid)
+    }
+
     pub fn list_audit(&self, actor_id: &str, limit: usize) -> Result<Vec<AuditEntry>, PanelError> {
         self.list_audit_filtered(
             actor_id,
@@ -5035,6 +5209,26 @@ impl PanelService {
             data.config
                 .schedules
                 .record_backup(server_id, now, outcome, detail.clone());
+            if matches!(
+                outcome,
+                schedule::RunOutcome::Failed | schedule::RunOutcome::Warning
+            ) {
+                let title = if outcome == schedule::RunOutcome::Failed {
+                    format!("Automatic backup failed: {}", server.name)
+                } else {
+                    format!("Automatic backup finished with warnings: {}", server.name)
+                };
+                crate::notify::push(
+                    &mut data.config,
+                    now,
+                    crate::notify::NotificationKind::Backup,
+                    &server.id,
+                    &server.name,
+                    &title,
+                    &detail,
+                    &format!("backup-{}-{}", server.id, now / 60),
+                );
+            }
             data.audit.push(audit_entry.clone());
             if let Some(entry) = retention_entry.clone() {
                 data.audit.push(entry);
@@ -5436,6 +5630,7 @@ impl PanelService {
         }
         self.store
             .update(&mut |data| {
+                let mut events: Vec<(String, String, bool)> = Vec::new();
                 for (id, result) in &outcomes {
                     let Some(record) = data.nodes.iter_mut().find(|record| record.id == *id) else {
                         continue;
@@ -5443,6 +5638,7 @@ impl PanelService {
                     if record.is_disabled() {
                         continue;
                     }
+                    let was_online = record.status == NodeStatus::Online;
                     match result {
                         Ok(info) => {
                             record.status = NodeStatus::Online;
@@ -5453,11 +5649,21 @@ impl PanelService {
                             if info.protocol_version != 0 {
                                 record.protocol_version = info.protocol_version;
                             }
+                            if !was_online {
+                                events.push((record.id.clone(), record.name.clone(), true));
+                            }
                         }
-                        Err(_) => {
+                        Err(error) => {
                             record.status = NodeStatus::Offline;
+                            if was_online {
+                                events.push((record.id.clone(), record.name.clone(), false));
+                            }
+                            let _ = error;
                         }
                     }
+                }
+                for (id, name, online) in events {
+                    push_node_status_notification(&mut data.config, now, &id, &name, online, None);
                 }
                 Ok(())
             })
@@ -5562,7 +5768,9 @@ impl PanelService {
         let memory_total_bytes = request.memory_total_bytes;
         self.store
             .update(&mut |data| {
+                let mut came_online = None;
                 if let Some(record) = data.nodes.iter_mut().find(|record| record.id == node_id) {
+                    let was_online = record.effective_status(now) == NodeStatus::Online;
                     record.apply_heartbeat(
                         now,
                         server_count,
@@ -5570,6 +5778,19 @@ impl PanelService {
                         cpu_percent,
                         memory_used_bytes,
                         memory_total_bytes,
+                    );
+                    if !was_online && record.status == NodeStatus::Online {
+                        came_online = Some(record.name.clone());
+                    }
+                }
+                if let Some(name) = came_online {
+                    push_node_status_notification(
+                        &mut data.config,
+                        now,
+                        &node_id,
+                        &name,
+                        true,
+                        None,
                     );
                 }
                 Ok(())
@@ -5594,10 +5815,24 @@ impl PanelService {
         let node_id = record.id.clone();
         self.store
             .update(&mut |data| {
+                let mut went_offline = None;
                 if let Some(record) = data.nodes.iter_mut().find(|record| record.id == node_id) {
                     if !record.is_disabled() {
+                        if record.status == NodeStatus::Online {
+                            went_offline = Some(record.name.clone());
+                        }
                         record.status = NodeStatus::Offline;
                     }
+                }
+                if let Some(name) = went_offline {
+                    push_node_status_notification(
+                        &mut data.config,
+                        now,
+                        &node_id,
+                        &name,
+                        false,
+                        Some("The node stopped and reported offline."),
+                    );
                 }
                 Ok(())
             })
@@ -11468,6 +11703,26 @@ impl PanelService {
                     detail.clone(),
                     manual,
                 );
+                if matches!(
+                    outcome,
+                    schedule::RunOutcome::Failed | schedule::RunOutcome::Warning
+                ) {
+                    let title = if outcome == schedule::RunOutcome::Failed {
+                        format!("Task failed: {}", server.name)
+                    } else {
+                        format!("Task finished with warnings: {}", server.name)
+                    };
+                    crate::notify::push(
+                        &mut data.config,
+                        at,
+                        crate::notify::NotificationKind::Task,
+                        &server.id,
+                        &server.name,
+                        &title,
+                        &format!("{label}: {} - {detail}", outcome.label()),
+                        &format!("task-{}-{}-{}", server.id, task.id, at / 60),
+                    );
+                }
                 if let Some(last) = data.config.schedules(&server.id).task_runs.last().cloned() {
                     recorded = last;
                 }

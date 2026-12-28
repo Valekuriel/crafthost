@@ -41,6 +41,7 @@
       <div class="topbar-right">
         <span id="who" class="muted small"></span>
         <div class="topbar-actions">
+          <button id="notifications-button" class="btn" type="button" aria-haspopup="dialog">Notifications</button>
           <button id="about-button" class="btn" type="button">What's new</button>
           <button id="accounts-button" class="btn" type="button" hidden>Accounts</button>
           <button id="audit-button" class="btn" type="button" hidden>Audit</button>
@@ -1248,6 +1249,39 @@
           <button id="feedback-cancel" class="btn" type="button">Cancel</button>
           <button id="feedback-submit" class="btn primary" type="submit">Send feedback</button>
         </div>
+      </form>
+    </section>
+  </div>
+
+  <div id="notifications-modal" class="modal-backdrop" hidden>
+    <section class="feedback-dialog notifications-dialog" role="dialog" aria-modal="true" aria-labelledby="notifications-title">
+      <div class="feedback-head">
+        <div>
+          <h2 id="notifications-title">Notifications</h2>
+          <p class="muted small">Crashes, failed tasks, node status and server updates. The same list shows in the desktop app.</p>
+        </div>
+        <button id="notifications-close" class="btn feedback-x" type="button" aria-label="Close notifications">&times;</button>
+      </div>
+      <div class="feedback-actions notifications-actions">
+        <button id="notifications-read" class="btn small" type="button">Mark all as read</button>
+        <button id="notifications-clear" class="btn small danger" type="button">Clear all</button>
+      </div>
+      <p id="notifications-empty" class="muted small">No notifications yet. Crashes, failed tasks, node offline and server updates appear here.</p>
+      <div id="notifications-list" class="notifications-list"></div>
+      <form id="notifications-settings-form" class="notifications-settings">
+        <h3>Notification settings</h3>
+        <p class="muted small">Discord and e-mail are prepared switches. Crafthost stores and checks them, but does not send messages yet.</p>
+        <label class="notify-check"><input id="notify-in-app" type="checkbox"> Show notifications in the app</label>
+        <label class="notify-check"><input id="notify-discord" type="checkbox"> Discord webhook (prepared, not sent yet)</label>
+        <label for="notify-discord-webhook">Discord webhook URL</label>
+        <input id="notify-discord-webhook" type="text" maxlength="400" placeholder="https://discord.com/api/webhooks/..." autocomplete="off">
+        <label class="notify-check"><input id="notify-email" type="checkbox"> E-mail (prepared, not sent yet)</label>
+        <label for="notify-email-to">E-mail address</label>
+        <input id="notify-email-to" type="email" maxlength="254" placeholder="you@example.org" autocomplete="off">
+        <p id="notifications-settings-error" class="error" role="alert" hidden></p>
+        <p id="notifications-settings-success" class="notice" role="status" hidden></p>
+        <button id="notifications-settings-save" class="btn small primary" type="submit">Save notification settings</button>
+        <p id="notifications-settings-locked" class="muted small" hidden>Only an owner or admin can see node notifications and change notification settings.</p>
       </form>
     </section>
   </div>

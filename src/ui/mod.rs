@@ -12,6 +12,7 @@ pub mod java_cleanup;
 pub mod mods;
 pub mod node_connect;
 pub mod nodes;
+pub mod notifications;
 pub mod players;
 pub mod resources;
 pub mod server_identity;

@@ -32,6 +32,7 @@
     accessTokens: [],
     sessions: [],
     sessionInfo: null,
+    notifications: null,
     totpSetup: null,
     totpRecovery: [],
     auditEntries: [],
@@ -422,6 +423,74 @@
     setMobileView(view);
     startServerPoll();
     refreshPanelReleaseStatus();
+    if (!mustChange) loadNotifications();
+  }
+
+  const NOTIFICATION_KIND_LABELS = {
+    crash: 'Crash',
+    restart: 'Restart',
+    backup: 'Backup',
+    task: 'Task',
+    node: 'Node',
+    server_update: 'Server update',
+    disk: 'Disk space',
+  };
+
+  function notificationTime(at) {
+    if (!at) return '—';
+    const date = new Date(at * 1000);
+    return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString();
+  }
+
+  function renderNotifications(data) {
+    state.notifications = data;
+    const unread = data.unread || 0;
+    const button = $('notifications-button');
+    if (button) button.textContent = unread > 0 ? `Notifications (${unread})` : 'Notifications';
+    const list = $('notifications-list');
+    if (!list) return;
+    list.textContent = '';
+    const items = data.items || [];
+    $('notifications-empty').hidden = items.length > 0;
+    for (const entry of items) {
+      const card = document.createElement('article');
+      card.className = entry.read ? 'notification-card' : 'notification-card unread';
+      const meta = document.createElement('p');
+      meta.className = 'notification-meta';
+      const kind = NOTIFICATION_KIND_LABELS[entry.kind] || entry.kind || 'Event';
+      meta.textContent = `${entry.read ? '' : 'NEW · '}${kind} · ${notificationTime(entry.at)}`;
+      const title = document.createElement('strong');
+      title.textContent = entry.title || '';
+      const detail = document.createElement('p');
+      detail.className = 'muted small';
+      detail.textContent = entry.detail || '';
+      card.append(meta, title, detail);
+      list.append(card);
+    }
+    const settings = data.settings || {};
+    $('notify-in-app').checked = !!settings.in_app;
+    $('notify-discord').checked = !!settings.discord_enabled;
+    $('notify-discord-webhook').value = settings.discord_webhook || '';
+    $('notify-email').checked = !!settings.email_enabled;
+    $('notify-email-to').value = settings.email_to || '';
+    const canManage = !!data.can_manage;
+    for (const id of ['notify-in-app', 'notify-discord', 'notify-discord-webhook', 'notify-email', 'notify-email-to', 'notifications-settings-save', 'notifications-read', 'notifications-clear']) {
+      const control = $(id);
+      if (control) control.disabled = !canManage;
+    }
+    $('notifications-settings-locked').hidden = canManage;
+    $('notify-discord-webhook').hidden = !settings.discord_enabled;
+    $('notify-email-to').hidden = !settings.email_enabled;
+  }
+
+  async function loadNotifications() {
+    if (!state.user || state.user.must_change_password) return;
+    try {
+      const data = await api('/api/notifications');
+      renderNotifications(data);
+    } catch (_) {
+      // The connection notice already explains a lost panel connection.
+    }
   }
 
   async function checkSession() {
@@ -7435,6 +7504,73 @@
       restoreSaveFocus(focusTarget, button);
     }
   });
+
+  $('notifications-button').addEventListener('click', async () => {
+    $('notifications-modal').hidden = false;
+    $('notifications-settings-error').hidden = true;
+    $('notifications-settings-success').hidden = true;
+    await loadNotifications();
+    $('notifications-close').focus();
+  });
+  $('notifications-close').addEventListener('click', () => {
+    $('notifications-modal').hidden = true;
+  });
+  $('notifications-modal').addEventListener('click', (event) => {
+    if (event.target === $('notifications-modal')) $('notifications-modal').hidden = true;
+  });
+  $('notifications-read').addEventListener('click', async () => {
+    try {
+      const data = await api('/api/notifications/read', { method: 'POST' });
+      renderNotifications(data);
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    }
+  });
+  $('notifications-clear').addEventListener('click', async () => {
+    if (!window.confirm('Remove all notifications? This cannot be undone.')) return;
+    try {
+      const data = await api('/api/notifications/clear', { method: 'POST' });
+      renderNotifications(data);
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message, true);
+    }
+  });
+  $('notifications-settings-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    $('notifications-settings-error').hidden = true;
+    $('notifications-settings-success').hidden = true;
+    const button = $('notifications-settings-save');
+    const focusTarget = document.activeElement;
+    button.disabled = true;
+    try {
+      const data = await api('/api/notifications/settings', {
+        method: 'POST',
+        body: {
+          in_app: $('notify-in-app').checked,
+          discord_enabled: $('notify-discord').checked,
+          discord_webhook: $('notify-discord-webhook').value.trim(),
+          email_enabled: $('notify-email').checked,
+          email_to: $('notify-email-to').value.trim(),
+        },
+      });
+      if (state.notifications) state.notifications.settings = data.settings;
+      $('notify-discord-webhook').hidden = !data.settings.discord_enabled;
+      $('notify-email-to').hidden = !data.settings.email_enabled;
+      $('notifications-settings-success').textContent = 'Notification settings saved. Discord and e-mail are prepared and are not sent yet.';
+      $('notifications-settings-success').hidden = false;
+    } catch (error) {
+      if (error.status !== 401) {
+        $('notifications-settings-error').textContent = error.message;
+        $('notifications-settings-error').hidden = false;
+      }
+    } finally {
+      button.disabled = false;
+      restoreSaveFocus(focusTarget, button);
+    }
+  });
+  setInterval(() => {
+    if (state.user && !state.user.must_change_password && !document.hidden) loadNotifications();
+  }, 20000);
 
   checkSession();
 })();

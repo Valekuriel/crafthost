@@ -395,6 +395,15 @@ pub struct AppConfig {
     /// 0.4.8-beta.1 saved it) and the web panel uses Stable.
     #[serde(default)]
     pub update_channel: Option<crate::update::Channel>,
+    /// Notification switches shared by the desktop app and the web panel.
+    /// In-app notifications are on by default; Discord and e-mail are
+    /// prepared switches and do not send messages yet.
+    #[serde(default)]
+    pub notifications: crate::notify::NotificationSettings,
+    /// The newest in-app notifications shown in the desktop app and the web
+    /// panel. Kept short (`notify::MAX_NOTIFICATIONS`).
+    #[serde(default)]
+    pub notification_log: Vec<crate::notify::Notification>,
 }
 
 #[derive(Deserialize)]

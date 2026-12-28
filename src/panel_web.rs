@@ -1274,6 +1274,35 @@ impl PanelWeb {
             }
             return Ok(self.submit_feedback(&user.id, request, now));
         }
+        if request.path == "/api/notifications" {
+            if method != "GET" {
+                return Ok(method_not_allowed("GET"));
+            }
+            let view = self.service.notifications(&user.id)?;
+            return Ok(HttpResponse::json(200, &view));
+        }
+        if request.path == "/api/notifications/read" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let view = self.service.mark_notifications_read(&user.id)?;
+            return Ok(HttpResponse::json(200, &view));
+        }
+        if request.path == "/api/notifications/clear" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let view = self.service.clear_notifications(&user.id)?;
+            return Ok(HttpResponse::json(200, &view));
+        }
+        if request.path == "/api/notifications/settings" {
+            if method != "POST" {
+                return Ok(method_not_allowed("POST"));
+            }
+            let body: crate::notify::NotificationSettings = parse_json_body(request)?;
+            let saved = self.service.update_notification_settings(&user.id, body)?;
+            return Ok(HttpResponse::json(200, &json!({ "settings": saved })));
+        }
         if request.path == "/api/nodes" {
             if method == "GET" {
                 let nodes = self.service.list_nodes(&user.id)?;
