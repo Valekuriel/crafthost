@@ -14,10 +14,27 @@ use crafthost::users::{self, Role, ServerShare, ShareLevel, UserStore};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+/// Every command in this test binary works on scratch data, never on the real
+/// app data folder. Some commands save settings or switch reports through the
+/// normal app paths, so point `CRAFTHOST_DATA_DIR` at one scratch root before
+/// the first command runs. The root lives for the whole test process because
+/// the variable is shared by all tests in it.
+fn data_root() -> &'static Path {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("crafthost-cli-data-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("CRAFTHOST_DATA_DIR", &dir);
+        dir
+    })
+}
+
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
+        let _ = data_root();
         let serial = NEXT.fetch_add(1, Ordering::SeqCst);
         let dir =
             std::env::temp_dir().join(format!("crafthost-cli-{}-{serial}", std::process::id()));
