@@ -49,7 +49,7 @@ pub fn data_dir() -> PathBuf {
     {
         use std::sync::OnceLock;
         static TEST_DIR: OnceLock<PathBuf> = OnceLock::new();
-        return TEST_DIR
+        TEST_DIR
             .get_or_init(|| {
                 let dir = std::env::temp_dir()
                     .join(format!("crafthost-lib-tests-{}", std::process::id()));
@@ -57,7 +57,7 @@ pub fn data_dir() -> PathBuf {
                 let _ = std::fs::create_dir_all(&dir);
                 dir
             })
-            .clone();
+            .clone()
     }
     // The UI tests point this at a scratch folder so they never touch real settings.
     #[cfg(not(test))]
