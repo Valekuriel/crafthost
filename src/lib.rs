@@ -74,6 +74,7 @@ pub mod rfd {
         ProFolder(String),
         CustomJar(String),
         InstallMoveFolder,
+        ModpackFile,
     }
 
     pub struct FileDialog {

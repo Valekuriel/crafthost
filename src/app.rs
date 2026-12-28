@@ -1268,6 +1268,9 @@ pub struct NewServerForm {
     pub apply_pro_mode: bool,
     /// A single-player world that will be copied into the new server.
     pub import_world: Option<WorldSource>,
+    /// Loader and version detected from a picked `.mrpack` file. This is the
+    /// import preparation: Create server sets up this loader and version.
+    pub mrpack_preview: Option<crate::mrpack::PackPreview>,
     /// Turn the whitelist on for this imported world.
     pub whitelist: bool,
     /// One player name to add when the whitelist is on.
@@ -1310,6 +1313,7 @@ impl Default for NewServerForm {
             apply_whitelist: false,
             apply_pro_mode: false,
             import_world: None,
+            mrpack_preview: None,
             whitelist: false,
             whitelist_player: String::new(),
         }
@@ -15179,6 +15183,7 @@ impl App {
     /// setup and a Guided setup entry; this form stays available for power
     /// users, proxies and the world-import flow.
     pub fn open_new_server(&mut self) {
+        self.new.mrpack_preview = None;
         let base = crate::platform::default_servers_dir();
         let requested = if self.new.name.trim().is_empty() {
             "My Minecraft server".to_string()
@@ -15352,7 +15357,52 @@ impl App {
             PickAction::ProFolder(id) => self.apply_picked_pro_folder(&id, &path),
             PickAction::CustomJar(id) => self.apply_picked_custom_jar(&id, &path),
             PickAction::InstallMoveFolder => {}
+            PickAction::ModpackFile => self.prepare_mrpack_file(&path),
         }
+    }
+
+    /// Picks an `.mrpack` file and prepares the New Server form from its
+    /// loader and Minecraft version. No server folder is changed here.
+    pub fn pick_modpack_file(&mut self) {
+        let dialog = crate::rfd::FileDialog::new()
+            .set_title("Choose a Modrinth modpack")
+            .add_filter("Modrinth modpack", &["mrpack"]);
+        if let Some(path) = self.pick_file_for(dialog, crate::rfd::PickAction::ModpackFile) {
+            self.prepare_mrpack_file(&path);
+        }
+    }
+
+    /// Reads an `.mrpack` index, detects loader and Minecraft version, and
+    /// fills the New Server form so Create installs the matching server. Pack
+    /// files themselves are not installed by this preparation step.
+    pub fn prepare_mrpack_file(&mut self, path: &std::path::Path) {
+        let preview = match crate::mrpack::read_preview(path) {
+            Ok(preview) => preview,
+            Err(error) => {
+                self.toast(format!("Could not import the modpack: {error}"), true);
+                return;
+            }
+        };
+        if !self.new.open {
+            self.open_new_server();
+        }
+        let base = crate::platform::default_servers_dir();
+        let requested = if preview.name.trim().is_empty() {
+            "Imported modpack".to_string()
+        } else {
+            preview.name.trim().to_string()
+        };
+        let name = self.unique_new_server_name(&base, &requested);
+        self.new.name = name.clone();
+        self.new.dir = base.join(sanitize(&name)).to_string_lossy().to_string();
+        self.new.server_type = preview.target.flavor;
+        self.new.version = preview.target.game_version.clone();
+        self.reset_loader_choice();
+        self.ensure_source_versions();
+        self.ensure_loader_versions();
+        self.new.loader_version = preview.target.loader_version.clone();
+        self.new.mrpack_preview = Some(preview);
+        self.new.error = None;
     }
 
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]

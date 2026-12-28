@@ -7140,6 +7140,57 @@ fn installed_mod_offers_a_direct_update_button_for_an_available_build() {
     wait_for_jobs(&mut harness, 5_000);
 }
 
+#[test]
+fn mrpack_import_preparation_detects_loader_and_prefills_the_new_server_form() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let path = ui_root().join("fixtures/prepared-neoforge.mrpack");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let file = fs::File::create(&path).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("modrinth.index.json", options).unwrap();
+    zip.write_all(
+        br#"{"formatVersion":1,"game":"minecraft","versionId":"3.2","name":"Prepared NeoForge Pack","files":[{"path":"mods/server.jar","hashes":{"sha1":"0000000000000000000000000000000000000000"},"env":{"client":"required","server":"required"},"downloads":["https://cdn.example.test/server.jar"]},{"path":"mods/client.jar","hashes":{"sha1":"0000000000000000000000000000000000000000"},"env":{"client":"required","server":"unsupported"},"downloads":["https://cdn.example.test/client.jar"]}],"dependencies":{"minecraft":"1.21.4","neoforge":"21.4.10"}}"#,
+    )
+    .unwrap();
+    zip.finish().unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.open_new_server();
+    app.prepare_mrpack_file(&path);
+    assert_eq!(app.new.server_type, ServerFlavor::NeoForge);
+    assert_eq!(app.new.version, "1.21.4");
+    assert_eq!(app.new.loader_version, "21.4.10");
+    assert_eq!(app.new.name, "Prepared NeoForge Pack");
+    assert!(app.new.dir.contains("prepared-neoforge-pack"));
+    let preview = app.new.mrpack_preview.as_ref().expect("preview stored");
+    assert_eq!(preview.server_files, 1);
+    assert_eq!(preview.skipped_client_only, 1);
+
+    let mut harness = harness(app);
+    render(&mut harness);
+    assert!(harness.query_by_label("Modpack import prepared").is_some());
+    assert!(
+        harness
+            .query_by_label(
+                "Prepared NeoForge Pack 3.2: NeoForge 1.21.4 (loader 21.4.10) - 1 server file, 1 client-only skipped."
+            )
+            .is_some(),
+        "the preparation must show detected loader, version and file counts"
+    );
+    assert!(
+        harness
+            .query_by_label(
+                "Create server installs this loader and Minecraft version. The modpack files are not installed by this preparation step yet."
+            )
+            .is_some(),
+        "preparation must be honest that pack files are not installed yet"
+    );
+    assert!(harness.query_by_label("Import modpack (.mrpack)").is_some());
+}
+
 fn write_resource_pack(path: &Path, description: &str, files: &[(&str, &[u8])]) {
     write_resource_pack_with_meta(
         path,

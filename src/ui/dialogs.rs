@@ -3054,6 +3054,7 @@ impl App {
         let mut create = false;
         let mut cancel = false;
         let mut browse = false;
+        let mut pick_modpack = false;
         let mut retry_versions = false;
         let mut retry_source_versions = false;
         let mut retry_loader = false;
@@ -3110,6 +3111,59 @@ impl App {
                     ,
         |ui| {
                         ui.set_width(theme::dialog_content_width(ui, 690.0));
+                ui.horizontal(|ui| {
+                    if theme::ghost_button(ui, "Import modpack (.mrpack)").clicked() {
+                        pick_modpack = true;
+                    }
+                    ui.label(
+                        RichText::new("Detect loader and Minecraft version from a Modrinth pack file.")
+                            .size(10.0)
+                            .color(theme::muted()),
+                    );
+                });
+                if let Some(preview) = self.new.mrpack_preview.clone() {
+                    theme::inset().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("Modpack import prepared")
+                                .size(12.0)
+                                .strong(),
+                        );
+                        let version_id = if preview.version_id.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" {}", preview.version_id)
+                        };
+                        let loader = if preview.target.loader_version.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (loader {})", preview.target.loader_version)
+                        };
+                        let title = format!("{}{}", preview.name, version_id);
+                        ui.label(
+                            RichText::new(format!(
+                                "{}: {} {}{} - {} server file{}, {} client-only skipped.",
+                                title,
+                                preview.target.flavor.label(),
+                                preview.target.game_version,
+                                loader,
+                                preview.server_files,
+                                if preview.server_files == 1 { "" } else { "s" },
+                                preview.skipped_client_only
+                            ))
+                            .size(10.5)
+                            .color(theme::text()),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Create server installs this loader and Minecraft version. The modpack files are not installed by this preparation step yet.",
+                            )
+                            .size(10.0)
+                            .color(theme::accent()),
+                        );
+                    });
+                    ui.add_space(4.0);
+                }
                 if let Some(source) = self.new.import_world.clone() {
                     let server_dir = PathBuf::from(self.new.dir.trim());
                     let safe_name = world_import::safe_world_name(&source.folder_name);
@@ -4387,6 +4441,9 @@ impl App {
             ) {
                 self.new.dir = dir.to_string_lossy().to_string();
             }
+        }
+        if pick_modpack {
+            self.pick_modpack_file();
         }
         if cancel || !open {
             if self.new.import_world.is_some() {

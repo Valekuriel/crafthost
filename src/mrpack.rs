@@ -17,6 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 
 use crate::content_install::{self, MAX_INSTALL_BYTES};
+use crate::loader::ServerFlavor;
 
 const INDEX_NAME: &str = "modrinth.index.json";
 
@@ -37,6 +38,10 @@ pub struct MrpackIndex {
     pub name: String,
     #[serde(default)]
     pub files: Vec<IndexFile>,
+    /// Modrinth's `dependencies` map, for example `minecraft` plus
+    /// `fabric-loader`, `quilt-loader`, `forge` or `neoforge`.
+    #[serde(default)]
+    pub dependencies: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -90,6 +95,27 @@ pub struct ServerPlan {
     pub skipped_client_only: Vec<String>,
     pub common_overrides: Vec<String>,
     pub server_overrides: Vec<String>,
+}
+
+/// Loader and Minecraft version detected from an `.mrpack` index. This is the
+/// preparation step: a caller can set up the matching server before or while
+/// the pack files are installed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackTarget {
+    pub flavor: ServerFlavor,
+    pub game_version: String,
+    /// Exact loader build from the index, empty for a Vanilla pack.
+    pub loader_version: String,
+}
+
+/// What the New Server preparation shows for a picked `.mrpack` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackPreview {
+    pub name: String,
+    pub version_id: String,
+    pub target: PackTarget,
+    pub server_files: usize,
+    pub skipped_client_only: usize,
 }
 
 /// Result of a successful server install.
@@ -189,6 +215,95 @@ pub fn server_plan(index: &MrpackIndex) -> Result<ServerPlan, String> {
         skipped_client_only: skipped,
         common_overrides: Vec::new(),
         server_overrides: Vec::new(),
+    })
+}
+
+/// Reads loader and Minecraft version from the index dependencies. A pack
+/// without a loader entry is treated as Vanilla; an unknown loader key or two
+/// conflicting loaders is refused with a clear reason.
+pub fn pack_target(index: &MrpackIndex) -> Result<PackTarget, String> {
+    let game_version = index
+        .dependencies
+        .get("minecraft")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            "The modpack index does not name a Minecraft version (dependencies.minecraft)."
+                .to_string()
+        })?
+        .to_string();
+    let mut loaders = Vec::new();
+    for (key, flavor) in [
+        ("fabric-loader", ServerFlavor::Fabric),
+        ("quilt-loader", ServerFlavor::Quilt),
+        ("forge", ServerFlavor::Forge),
+        ("neoforge", ServerFlavor::NeoForge),
+    ] {
+        if let Some(version) = index
+            .dependencies
+            .get(key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+        {
+            loaders.push((key, flavor, version.to_string()));
+        }
+    }
+    if loaders.len() > 1 {
+        let names: Vec<&str> = loaders.iter().map(|(key, _, _)| *key).collect();
+        return Err(format!(
+            "The modpack names more than one loader ({}). Crafthost cannot tell which one to install.",
+            names.join(", ")
+        ));
+    }
+    for key in index.dependencies.keys() {
+        let lower = key.to_ascii_lowercase();
+        if lower.contains("loader") && !matches!(lower.as_str(), "fabric-loader" | "quilt-loader") {
+            return Err(format!(
+                "The modpack uses the unsupported loader dependency {key}. Crafthost supports Fabric, Quilt, Forge, NeoForge and Vanilla packs."
+            ));
+        }
+    }
+    if let Some((_, flavor, version)) = loaders.into_iter().next() {
+        return Ok(PackTarget {
+            flavor,
+            game_version,
+            loader_version: version,
+        });
+    }
+    Ok(PackTarget {
+        flavor: ServerFlavor::Vanilla,
+        game_version,
+        loader_version: String::new(),
+    })
+}
+
+/// Reads only what is needed to prepare a server for a picked `.mrpack`: pack
+/// name, loader, Minecraft version and the number of server/client files.
+pub fn read_preview(archive_path: &Path) -> Result<PackPreview, String> {
+    let mut archive = open_archive(archive_path)?;
+    let index_text = read_index(&mut archive)?;
+    let index = parse_index(&index_text)?;
+    let target = pack_target(&index)?;
+    let server_files = index
+        .files
+        .iter()
+        .filter(|file| file_is_server_wanted(file))
+        .count();
+    let skipped_client_only = index.files.len() - server_files;
+    let name = if index.name.trim().is_empty() {
+        archive_path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Imported modpack".to_string())
+    } else {
+        index.name.trim().to_string()
+    };
+    Ok(PackPreview {
+        name,
+        version_id: index.version_id.trim().to_string(),
+        target,
+        server_files,
+        skipped_client_only,
     })
 }
 
@@ -893,6 +1008,80 @@ mod tests {
             .exists());
         assert!(!fastly.join("client-overrides").exists());
         let _ = fs::remove_dir_all(scratch_root);
+    }
+
+    #[test]
+    fn detects_loader_and_minecraft_version_from_dependencies() {
+        let index = parse_index(
+            r#"{"formatVersion":1,"game":"minecraft","name":"Pack","files":[{"path":"mods/a.jar","hashes":{"sha1":"0000000000000000000000000000000000000000"},"downloads":["https://cdn.example.test/a.jar"]}],"dependencies":{"minecraft":"1.21.4","fabric-loader":"0.16.5"}}"#,
+        )
+        .unwrap();
+        let target = pack_target(&index).unwrap();
+        assert_eq!(target.flavor, ServerFlavor::Fabric);
+        assert_eq!(target.game_version, "1.21.4");
+        assert_eq!(target.loader_version, "0.16.5");
+
+        let quilt = parse_index(
+            r#"{"formatVersion":1,"game":"minecraft","files":[{"path":"mods/a.jar","hashes":{"sha1":"0000000000000000000000000000000000000000"},"downloads":["https://cdn.example.test/a.jar"]}],"dependencies":{"minecraft":"1.21.4","quilt-loader":"0.27.0"}}"#,
+        )
+        .unwrap();
+        assert_eq!(pack_target(&quilt).unwrap().flavor, ServerFlavor::Quilt);
+
+        let vanilla = parse_index(
+            r#"{"formatVersion":1,"game":"minecraft","files":[{"path":"mods/a.jar","hashes":{"sha1":"0000000000000000000000000000000000000000"},"downloads":["https://cdn.example.test/a.jar"]}],"dependencies":{"minecraft":"1.21.4"}}"#,
+        )
+        .unwrap();
+        let target = pack_target(&vanilla).unwrap();
+        assert_eq!(target.flavor, ServerFlavor::Vanilla);
+        assert!(target.loader_version.is_empty());
+    }
+
+    #[test]
+    fn missing_or_conflicting_pack_dependencies_are_explained() {
+        let missing = parse_index(
+            r#"{"formatVersion":1,"game":"minecraft","files":[{"path":"mods/a.jar","hashes":{"sha1":"0000000000000000000000000000000000000000"},"downloads":["https://cdn.example.test/a.jar"]}]}"#,
+        )
+        .unwrap();
+        let error = pack_target(&missing).unwrap_err();
+        assert!(error.contains("Minecraft version"), "{error}");
+
+        let conflict = parse_index(
+            r#"{"formatVersion":1,"game":"minecraft","files":[{"path":"mods/a.jar","hashes":{"sha1":"0000000000000000000000000000000000000000"},"downloads":["https://cdn.example.test/a.jar"]}],"dependencies":{"minecraft":"1.21.4","fabric-loader":"0.16.5","forge":"47.2.0"}}"#,
+        )
+        .unwrap();
+        let error = pack_target(&conflict).unwrap_err();
+        assert!(error.contains("more than one loader"), "{error}");
+
+        let unsupported = parse_index(
+            r#"{"formatVersion":1,"game":"minecraft","files":[{"path":"mods/a.jar","hashes":{"sha1":"0000000000000000000000000000000000000000"},"downloads":["https://cdn.example.test/a.jar"]}],"dependencies":{"minecraft":"1.21.4","liteloader":"1.0"}}"#,
+        )
+        .unwrap();
+        let error = pack_target(&unsupported).unwrap_err();
+        assert!(error.contains("unsupported loader"), "{error}");
+    }
+
+    #[test]
+    fn preview_reads_a_real_mrpack_without_installing_anything() {
+        let dir = scratch("preview");
+        let archive = dir.join("prepared.mrpack");
+        let file = fs::File::create(&archive).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("modrinth.index.json", options).unwrap();
+        zip.write_all(
+            br#"{"formatVersion":1,"game":"minecraft","versionId":"2.1","name":"Prepared Pack","files":[{"path":"mods/server.jar","hashes":{"sha1":"0000000000000000000000000000000000000000"},"env":{"client":"required","server":"required"},"downloads":["https://cdn.example.test/server.jar"]},{"path":"mods/client.jar","hashes":{"sha1":"0000000000000000000000000000000000000000"},"env":{"client":"required","server":"unsupported"},"downloads":["https://cdn.example.test/client.jar"]}],"dependencies":{"minecraft":"1.21.4","neoforge":"21.4.10"}}"#,
+        )
+        .unwrap();
+        zip.finish().unwrap();
+        let preview = read_preview(&archive).unwrap();
+        assert_eq!(preview.name, "Prepared Pack");
+        assert_eq!(preview.version_id, "2.1");
+        assert_eq!(preview.target.flavor, ServerFlavor::NeoForge);
+        assert_eq!(preview.target.game_version, "1.21.4");
+        assert_eq!(preview.target.loader_version, "21.4.10");
+        assert_eq!(preview.server_files, 1);
+        assert_eq!(preview.skipped_client_only, 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
