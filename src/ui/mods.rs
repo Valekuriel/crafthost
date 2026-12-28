@@ -65,6 +65,7 @@ enum Action {
     SetPackLan(bool),
     RefreshInstalled,
     RetryTags,
+    RetrySearch,
 }
 
 impl App {
@@ -178,6 +179,7 @@ impl App {
                         | Action::CancelServe
                         | Action::RefreshInstalled
                         | Action::RetryTags
+                        | Action::RetrySearch
                         | Action::ShowDataPack(_)
                         | Action::AskDelete(_)
                         | Action::CancelDelete
@@ -508,6 +510,11 @@ impl App {
                     cat.browse.tags = Async::new();
                     cat.browse.tags_error = None;
                 }
+                Action::RetrySearch => {
+                    cat.browse.dirty = true;
+                    cat.browse.debounce_until = self.now;
+                    cat.browse.fallback = false;
+                }
             }
         }
         if at_end
@@ -666,11 +673,12 @@ fn begin_search(browse: &mut BrowseUi, base: &str, offset: usize) {
         browse.total = 0;
     }
     browse.error = None;
+    browse.fallback = false;
     browse.page_request = Some(request.clone());
     browse.dirty = false;
     let base = base.to_string();
     browse.page.spawn(move || {
-        content_source::search(&base, &request).map_err(|error| format!("{error:#}"))
+        content_source::search_with_fallback(&base, &request).map_err(|error| format!("{error:#}"))
     });
 }
 
@@ -706,12 +714,14 @@ fn poll_page(browse: &mut BrowseUi) {
             browse.total = page.total_hits;
             browse.next_offset = request.offset.saturating_add(request.limit);
             browse.searched = true;
+            browse.fallback = page.fallback;
             browse.error = None;
         }
         Err(error) => {
             if request.offset == 0 {
                 browse.results.clear();
             }
+            browse.fallback = false;
             browse.error = Some(error);
             browse.searched = true;
         }
@@ -785,6 +795,7 @@ fn ensure_update_hints(browse: &mut BrowseUi, base: &str, id: &str, software: &s
     if browse.update_check_key.as_deref() != Some(key.as_str()) {
         browse.update_check_key = Some(key);
         browse.update_hints.clear();
+        browse.update_choices.clear();
         browse.update_check = Async::new();
         let base = base.to_string();
         let software = software.to_string();
@@ -799,6 +810,7 @@ fn ensure_update_hints(browse: &mut BrowseUi, base: &str, id: &str, software: &s
                     _ => continue,
                 };
                 let loader = kind.default_loader(&software).unwrap_or_default();
+                let mut update_choice = None;
                 let hint = match content_source::project_versions(&base, &record.slug) {
                     Ok(versions) => {
                         let nearest = content_source::nearest_versions_for(
@@ -818,7 +830,12 @@ fn ensure_update_hints(browse: &mut BrowseUi, base: &str, id: &str, software: &s
                                 if choice.version.id == record.version_id {
                                     "Up to date".to_string()
                                 } else {
-                                    format!("Update available: {}", choice.version.version_number)
+                                    let text = format!(
+                                        "Update available: {}",
+                                        choice.version.version_number
+                                    );
+                                    update_choice = Some(choice);
+                                    text
                                 }
                             }
                             _ => "No compatible version found".to_string(),
@@ -826,13 +843,16 @@ fn ensure_update_hints(browse: &mut BrowseUi, base: &str, id: &str, software: &s
                     }
                     Err(_) => "Update check unavailable".to_string(),
                 };
-                hints.push((record.file_name, hint));
+                hints.push((record.file_name, hint, update_choice));
             }
             Ok(hints)
         });
     }
     if let Some(Ok(hints)) = browse.update_check.take() {
-        for (file_name, hint) in hints {
+        for (file_name, hint, choice) in hints {
+            if let Some(choice) = choice {
+                browse.update_choices.insert(file_name.clone(), choice);
+            }
             browse.update_hints.insert(file_name, hint);
         }
     }
@@ -1049,6 +1069,21 @@ fn middle(
     }
     if let Some(error) = &browse.error {
         ui.label(RichText::new(error).size(11.0).color(theme::red()));
+    }
+    if browse.fallback {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(
+                    "Modrinth is unreachable. Showing the built-in curated list for this server; \
+                     project details, installs and update checks need the Modrinth API.",
+                )
+                .size(10.5)
+                .color(theme::accent()),
+            );
+            if theme::ghost_button(ui, "Retry Modrinth").clicked() {
+                actions.push(Action::RetrySearch);
+            }
+        });
     }
     if browse.detail.is_some() {
         detail(
@@ -2015,6 +2050,50 @@ fn installed(
                                     && theme::ghost_button(ui, "Data pack details").clicked()
                                 {
                                     actions.push(Action::ShowDataPack(row.file_name.clone()));
+                                }
+                                if let (Some(record), Some(choice)) = (
+                                    row.record.as_ref(),
+                                    browse.update_choices.get(&row.file_name),
+                                ) {
+                                    if matches!(row.kind, ContentKind::Mods | ContentKind::Plugins) {
+                                        let editable = !status.is_active() && !busy;
+                                        if ui
+                                            .add_enabled(
+                                                editable,
+                                                egui::Button::new("Update").frame(false),
+                                            )
+                                            .on_disabled_hover_text(if status.is_active() {
+                                                "Stop the server before updating content files."
+                                            } else {
+                                                "Wait for the background job to finish before updating files."
+                                            })
+                                            .clicked()
+                                        {
+                                            actions.push(Action::Install {
+                                                project: ProjectHit {
+                                                    project_id: record.project_id.clone(),
+                                                    slug: record.slug.clone(),
+                                                    title: record.title.clone(),
+                                                    description: String::new(),
+                                                    author: String::new(),
+                                                    downloads: 0,
+                                                    icon_url: String::new(),
+                                                    latest_version: choice.version.id.clone(),
+                                                    date_updated: String::new(),
+                                                    versions: Vec::new(),
+                                                    categories: Vec::new(),
+                                                    project_type: String::new(),
+                                                    server_side: None,
+                                                },
+                                                choice: Box::new(choice.clone()),
+                                                source_kind: row.kind,
+                                                kind: install_kind(row.kind),
+                                                overwrite: true,
+                                                include_dependencies: false,
+                                                dependencies: Vec::new(),
+                                            });
+                                        }
+                                    }
                                 }
                                 if row.jar {
                                     let label = if row.disabled { "Enable" } else { "Disable" };

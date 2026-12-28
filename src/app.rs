@@ -15,7 +15,7 @@ use crate::client_provision;
 use crate::content_install::{self, InstallContentKind, InstallRecord};
 use crate::content_source::{
     ContentKind, ProjectHit, ProjectVersion, ResolvedDependency, SearchPage, SearchRequest, Sort,
-    TagData,
+    TagData, VersionChoice,
 };
 use crate::files::{self, FilesState};
 use crate::firewall;
@@ -337,6 +337,9 @@ pub struct BrowseUi {
     pub page: Async<SearchPage>,
     pub page_request: Option<SearchRequest>,
     pub error: Option<String>,
+    /// The current results are the built-in curated list, not live Modrinth
+    /// data, because the API could not be reached.
+    pub fallback: bool,
     pub searched: bool,
     /// A query or filter changed and the debounced reload is due.
     pub dirty: bool,
@@ -367,7 +370,9 @@ pub struct BrowseUi {
     pub installed_rows_loaded: bool,
     /// Update hints for installed Modrinth content, keyed by file name.
     pub update_hints: HashMap<String, String>,
-    pub update_check: Async<Vec<(String, String)>>,
+    /// Newest compatible build for an installed file when an update exists.
+    pub update_choices: HashMap<String, VersionChoice>,
+    pub update_check: Async<Vec<(String, String, Option<VersionChoice>)>>,
     pub update_check_key: Option<String>,
     /// File name whose delete confirmation is open in the Installed view.
     pub pending_delete: Option<String>,
@@ -432,6 +437,7 @@ impl Default for BrowseUi {
             page: Async::new(),
             page_request: None,
             error: None,
+            fallback: false,
             searched: false,
             dirty: true,
             debounce_until: 0.0,
@@ -452,6 +458,7 @@ impl Default for BrowseUi {
             packs_loaded: false,
             pack_checks: HashMap::new(),
             update_hints: HashMap::new(),
+            update_choices: HashMap::new(),
             update_check: Async::new(),
             update_check_key: None,
             pending_delete: None,
@@ -487,6 +494,7 @@ impl BrowseUi {
         self.total = 0;
         self.next_offset = 0;
         self.error = None;
+        self.fallback = false;
         self.searched = false;
         self.dirty = true;
         self.debounce_until = now;
@@ -500,6 +508,7 @@ impl BrowseUi {
         self.installed_rows.clear();
         self.installed_rows_loaded = false;
         self.update_hints.clear();
+        self.update_choices.clear();
         self.update_check_key = None;
         self.update_check = Async::new();
         self.pending_delete = None;
@@ -525,6 +534,7 @@ impl BrowseUi {
         self.total = 0;
         self.next_offset = 0;
         self.searched = false;
+        self.fallback = false;
         self.error = None;
         self.dirty = true;
     }

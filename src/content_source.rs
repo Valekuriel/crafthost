@@ -311,6 +311,10 @@ pub struct SearchPage {
     pub offset: usize,
     #[serde(default)]
     pub limit: usize,
+    /// True when Modrinth could not be reached and this page is the built-in
+    /// curated list instead of live API results.
+    #[serde(default)]
+    pub fallback: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -479,6 +483,247 @@ pub fn search(base: &str, request: &SearchRequest) -> Result<SearchPage> {
         page.hits.retain(|project| !project.is_client_only());
     }
     Ok(page)
+}
+
+/// One entry of the built-in curated list. It is only used when the Modrinth
+/// API is unreachable, so the browser still offers useful server content and
+/// a clear notice instead of an empty error page. Slugs, ids and loaders are
+/// real Modrinth values; downloads and updates still need the live API.
+struct CuratedProject {
+    kind: ContentKind,
+    project_id: &'static str,
+    slug: &'static str,
+    title: &'static str,
+    description: &'static str,
+    author: &'static str,
+    downloads: u64,
+    loaders: &'static [&'static str],
+}
+
+const CURATED: &[CuratedProject] = &[
+    CuratedProject {
+        kind: ContentKind::Mods,
+        project_id: "P7dR8mSH",
+        slug: "fabric-api",
+        title: "Fabric API",
+        description: "Lightweight and modular API providing common hooks and intercompatibility measures utilized by mods using the Fabric toolchain.",
+        author: "modmuss50",
+        downloads: 309_829_459,
+        loaders: &["fabric"],
+    },
+    CuratedProject {
+        kind: ContentKind::Mods,
+        project_id: "gvQqBUqZ",
+        slug: "lithium",
+        title: "Lithium",
+        description: "No-compromises game logic optimization mod, useful for both single-player games and multi-player servers.",
+        author: "jellysquid3",
+        downloads: 156_057_881,
+        loaders: &["fabric", "neoforge", "quilt"],
+    },
+    CuratedProject {
+        kind: ContentKind::Mods,
+        project_id: "uXXizFIs",
+        slug: "ferrite-core",
+        title: "FerriteCore",
+        description: "Memory usage optimizations for Forge, NeoForge, Fabric and Quilt servers.",
+        author: "malte0811",
+        downloads: 179_391_639,
+        loaders: &["fabric", "forge", "neoforge", "quilt"],
+    },
+    CuratedProject {
+        kind: ContentKind::Mods,
+        project_id: "fALzjamp",
+        slug: "chunky",
+        title: "Chunky",
+        description: "Pre-generates chunks, quickly and efficiently.",
+        author: "pop4959",
+        downloads: 21_992_389,
+        loaders: &["fabric", "forge", "neoforge", "quilt"],
+    },
+    CuratedProject {
+        kind: ContentKind::Mods,
+        project_id: "l6YH9Als",
+        slug: "spark",
+        title: "spark",
+        description: "spark is a performance profiler for Minecraft clients, servers and proxies.",
+        author: "lucko",
+        downloads: 26_061_691,
+        loaders: &["fabric", "forge", "neoforge", "quilt"],
+    },
+    CuratedProject {
+        kind: ContentKind::Mods,
+        project_id: "LNytGWDc",
+        slug: "create",
+        title: "Create",
+        description: "Aesthetic Technology that empowers the Player.",
+        author: "simibubi",
+        downloads: 29_474_111,
+        loaders: &["forge", "neoforge"],
+    },
+    CuratedProject {
+        kind: ContentKind::Mods,
+        project_id: "u6dRKJwZ",
+        slug: "jei",
+        title: "Just Enough Items (JEI)",
+        description: "View Items and Recipes.",
+        author: "mezz",
+        downloads: 90_966_230,
+        loaders: &["fabric", "forge", "neoforge"],
+    },
+    CuratedProject {
+        kind: ContentKind::Mods,
+        project_id: "Vebnzrzj",
+        slug: "luckperms",
+        title: "LuckPerms",
+        description: "A permissions plugin and mod for Minecraft servers.",
+        author: "Luck",
+        downloads: 3_388_869,
+        loaders: &["fabric", "forge", "neoforge", "quilt"],
+    },
+    CuratedProject {
+        kind: ContentKind::Mods,
+        project_id: "1u6JkXh5",
+        slug: "worldedit",
+        title: "WorldEdit",
+        description: "A Minecraft map editor that runs in-game, with selections, schematics, brushes and scripting.",
+        author: "EngineHub",
+        downloads: 12_769_999,
+        loaders: &["fabric", "forge", "neoforge", "quilt"],
+    },
+    CuratedProject {
+        kind: ContentKind::Mods,
+        project_id: "PFb7ZqK6",
+        slug: "squaremap",
+        title: "squaremap",
+        description: "A lightweight world map viewer for Minecraft servers.",
+        author: "jpenilla",
+        downloads: 212_376,
+        loaders: &["fabric", "forge", "neoforge"],
+    },
+    CuratedProject {
+        kind: ContentKind::Plugins,
+        project_id: "Vebnzrzj",
+        slug: "luckperms",
+        title: "LuckPerms",
+        description: "A permissions plugin and mod for Minecraft servers.",
+        author: "Luck",
+        downloads: 3_388_869,
+        loaders: &["bukkit", "paper", "spigot", "folia"],
+    },
+    CuratedProject {
+        kind: ContentKind::Plugins,
+        project_id: "hXiIvTyT",
+        slug: "essentialsx",
+        title: "EssentialsX",
+        description: "The essential plugin suite for Paper and Spigot servers.",
+        author: "md678685",
+        downloads: 1_045_036,
+        loaders: &["bukkit", "paper", "spigot"],
+    },
+    CuratedProject {
+        kind: ContentKind::Plugins,
+        project_id: "1u6JkXh5",
+        slug: "worldedit",
+        title: "WorldEdit",
+        description: "A Minecraft map editor that runs in-game, with selections, schematics, brushes and scripting.",
+        author: "EngineHub",
+        downloads: 12_769_999,
+        loaders: &["bukkit", "paper", "spigot", "folia"],
+    },
+    CuratedProject {
+        kind: ContentKind::Plugins,
+        project_id: "fALzjamp",
+        slug: "chunky",
+        title: "Chunky",
+        description: "Pre-generates chunks, quickly and efficiently.",
+        author: "pop4959",
+        downloads: 21_992_389,
+        loaders: &["bukkit", "paper", "spigot", "folia"],
+    },
+    CuratedProject {
+        kind: ContentKind::Plugins,
+        project_id: "PFb7ZqK6",
+        slug: "squaremap",
+        title: "squaremap",
+        description: "A lightweight world map viewer for Minecraft servers.",
+        author: "jpenilla",
+        downloads: 212_376,
+        loaders: &["paper", "folia"],
+    },
+];
+
+/// Builds a page from the built-in curated list when Modrinth is unreachable.
+/// It applies the same kind, loader and text filters as the live search.
+pub fn curated_search(request: &SearchRequest) -> SearchPage {
+    let query = request.query.trim().to_lowercase();
+    let loader = request
+        .loader
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let mut hits: Vec<&CuratedProject> = CURATED
+        .iter()
+        .filter(|entry| entry.kind == request.kind)
+        .filter(|entry| {
+            loader.is_none_or(|requested| {
+                entry
+                    .loaders
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(requested))
+            })
+        })
+        .filter(|entry| {
+            query.is_empty()
+                || entry.title.to_lowercase().contains(&query)
+                || entry.slug.to_lowercase().contains(&query)
+                || entry.description.to_lowercase().contains(&query)
+                || entry.author.to_lowercase().contains(&query)
+        })
+        .collect();
+    if request.sort == Sort::Downloads {
+        hits.sort_by_key(|a| std::cmp::Reverse(a.downloads));
+    }
+    let total_hits = hits.len() as u64;
+    let offset = request.offset.min(hits.len());
+    let limit = request.limit.clamp(1, MAX_SEARCH_LIMIT);
+    let hits = hits
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|entry| ProjectHit {
+            project_id: entry.project_id.to_string(),
+            slug: entry.slug.to_string(),
+            title: entry.title.to_string(),
+            description: entry.description.to_string(),
+            author: entry.author.to_string(),
+            downloads: entry.downloads,
+            icon_url: String::new(),
+            latest_version: String::new(),
+            date_updated: String::new(),
+            versions: Vec::new(),
+            categories: entry.loaders.iter().map(|name| name.to_string()).collect(),
+            project_type: request.kind.project_type().to_string(),
+            server_side: None,
+        })
+        .collect();
+    SearchPage {
+        hits,
+        total_hits,
+        offset: request.offset,
+        limit,
+        fallback: true,
+    }
+}
+
+/// Live Modrinth search with the curated list as a clear fallback when the API
+/// cannot be reached. The web panel keeps the strict `search` function so its
+/// API errors stay explicit for API clients.
+pub fn search_with_fallback(base: &str, request: &SearchRequest) -> Result<SearchPage> {
+    match search(base, request) {
+        Ok(page) => Ok(page),
+        Err(_) => Ok(curated_search(request)),
+    }
 }
 
 /// Loads all three tag lists from one source. The UI uses these lists for the
@@ -1307,5 +1552,45 @@ mod tests {
         assert!(version_key("1.21.10") > version_key("1.21.8"));
         assert!(version_key("26.4") > version_key("26.3"));
         assert_eq!(version_key("v26.4"), vec![26, 4]);
+    }
+
+    #[test]
+    fn curated_fallback_filters_by_kind_loader_and_query() {
+        let mut request = SearchRequest::new(ContentKind::Mods);
+        request.loader = Some("fabric".to_string());
+        request.game_version = Some("1.21.4".to_string());
+        let page = curated_search(&request);
+        assert!(page.fallback, "the page must say it is the fallback list");
+        assert_eq!(page.total_hits as usize, page.hits.len());
+        let slugs: Vec<&str> = page.hits.iter().map(|hit| hit.slug.as_str()).collect();
+        assert!(slugs.contains(&"fabric-api"), "{slugs:?}");
+        assert!(slugs.contains(&"lithium"), "{slugs:?}");
+        assert!(
+            !slugs.contains(&"create"),
+            "Forge-only mod leaked: {slugs:?}"
+        );
+        assert!(
+            page.hits
+                .iter()
+                .all(|hit| hit.categories.iter().any(|name| name == "fabric")),
+            "every fallback hit must fit the loader filter"
+        );
+
+        request.query = "lith".to_string();
+        let page = curated_search(&request);
+        assert_eq!(page.hits.len(), 1);
+        assert_eq!(page.hits[0].slug, "lithium");
+
+        let mut plugins = SearchRequest::new(ContentKind::Plugins);
+        plugins.loader = Some("paper".to_string());
+        plugins.query = "luck".to_string();
+        let page = curated_search(&plugins);
+        assert_eq!(page.hits.len(), 1);
+        assert_eq!(page.hits[0].slug, "luckperms");
+        assert!(page.hits[0].categories.iter().any(|name| name == "paper"));
+        assert!(
+            page.hits.iter().all(|hit| hit.project_type == "plugin"),
+            "plugin fallback hits keep their project type"
+        );
     }
 }

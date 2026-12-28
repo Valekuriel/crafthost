@@ -6961,6 +6961,185 @@ fn mods_browse_live_snapshot() {
     snapshot_only(&mut harness, "mods_browse_live_detail");
 }
 
+#[test]
+fn mods_browse_falls_back_to_the_curated_list_when_modrinth_is_offline() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("mods-fallback");
+    let mut cfg = server_config("mods-fallback", "Fallback Server", &dir);
+    cfg.software = "Fabric".to_string();
+    cfg.version = "1.21.4".to_string();
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    app.catalog_base = format!("http://127.0.0.1:{port}");
+    let mut harness = harness(app);
+
+    harness.get_by_label("Mods & Plugins").click();
+    harness.run_steps(2);
+    wait_until(&mut harness, Duration::from_secs(12), |harness| {
+        harness
+            .state()
+            .server_ui
+            .get("mods-fallback")
+            .is_some_and(|state| {
+                let browse = &state.catalog.browse;
+                browse.searched && !browse.page.running() && browse.fallback
+            })
+    });
+    render(&mut harness);
+    assert!(
+        harness
+            .query_by_label(
+                "Modrinth is unreachable. Showing the built-in curated list for this server; \
+                 project details, installs and update checks need the Modrinth API."
+            )
+            .is_some(),
+        "the fallback list must explain why it is shown"
+    );
+    assert!(harness.query_by_label("Lithium").is_some());
+    assert!(harness.query_by_label("Fabric API").is_some());
+    assert!(
+        harness.query_by_label("Create").is_none(),
+        "a Forge-only fallback project must not show on a Fabric server"
+    );
+    assert!(harness.query_by_label("Retry Modrinth").is_some());
+
+    replace_text(&mut harness, "Search Modrinth", "lithium");
+    wait_until(&mut harness, Duration::from_secs(12), |harness| {
+        harness
+            .state()
+            .server_ui
+            .get("mods-fallback")
+            .is_some_and(|state| {
+                let browse = &state.catalog.browse;
+                browse.fallback && browse.results.len() == 1 && browse.results[0].slug == "lithium"
+            })
+    });
+    render(&mut harness);
+    assert!(harness.query_by_label("Lithium").is_some());
+    assert!(
+        harness.query_by_label("Fabric API").is_none(),
+        "the typed query must filter the fallback list"
+    );
+}
+
+#[test]
+fn installed_mod_offers_a_direct_update_button_for_an_available_build() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("mods-update-button");
+    fs::create_dir_all(dir.join("mods")).unwrap();
+    fs::write(dir.join("mods/lithium.jar"), b"old build").unwrap();
+    fs::write(dir.join("mods/JEI.jar"), b"already current build").unwrap();
+    let mut cfg = server_config("mods-update-button", "Update Server", &dir);
+    cfg.software = "Fabric".to_string();
+    cfg.version = "1.21.4".to_string();
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    app.catalog_base = "http://127.0.0.1:9".to_string();
+    let mut harness = harness(app);
+    harness.get_by_label("Mods & Plugins").click();
+    harness.run_steps(2);
+    harness.get_by_label("Installed").click();
+    harness.run_steps(2);
+    let choice = crafthost::content_source::VersionChoice {
+        version: crafthost::content_source::ProjectVersion {
+            id: "new-version".to_string(),
+            version_number: "0.15.0".to_string(),
+            game_versions: vec!["1.21.4".to_string()],
+            loaders: vec!["fabric".to_string()],
+            environment: "server_only".to_string(),
+            files: vec![crafthost::content_source::VersionFile {
+                url: "http://127.0.0.1:9/lithium-0.15.0.jar".to_string(),
+                filename: "lithium-0.15.0.jar".to_string(),
+                primary: true,
+                size: 12,
+            }],
+            ..Default::default()
+        },
+        game_version: "1.21.4".to_string(),
+        exact: true,
+        relation: crafthost::content_source::VersionRelation::Exact,
+        file: crafthost::content_source::VersionFile {
+            url: "http://127.0.0.1:9/lithium-0.15.0.jar".to_string(),
+            filename: "lithium-0.15.0.jar".to_string(),
+            primary: true,
+            size: 12,
+        },
+    };
+    let record = crafthost::content_install::InstallRecord {
+        project_id: "gvQqBUqZ".to_string(),
+        slug: "lithium".to_string(),
+        title: "Lithium".to_string(),
+        version_id: "old-version".to_string(),
+        version_number: "0.14.0".to_string(),
+        game_version: "1.21.4".to_string(),
+        loader: "fabric".to_string(),
+        kind: crafthost::content_install::InstallContentKind::Mods,
+        file_name: "lithium.jar".to_string(),
+        installed_at_unix: 1,
+        required_dependencies: Vec::new(),
+    };
+    let browse = &mut harness
+        .state_mut()
+        .server_ui
+        .get_mut("mods-update-button")
+        .unwrap()
+        .catalog
+        .browse;
+    browse.show_installed = true;
+    browse.records = vec![record];
+    browse.records_loaded = true;
+    browse.update_check_key =
+        Some("mods-update-button|Fabric|1.21.4|lithium.jar:old-version".to_string());
+    browse.update_hints.insert(
+        "lithium.jar".to_string(),
+        "Update available: 0.15.0".to_string(),
+    );
+    browse
+        .update_choices
+        .insert("lithium.jar".to_string(), choice);
+    browse.installed_rows_loaded = false;
+    render(&mut harness);
+    let browse = &harness
+        .state()
+        .server_ui
+        .get("mods-update-button")
+        .unwrap()
+        .catalog
+        .browse;
+    assert_eq!(
+        browse.update_hints.get("lithium.jar").map(String::as_str),
+        Some("Update available: 0.15.0")
+    );
+    let update = harness.get_by_label("Update");
+    assert!(!update.is_disabled(), "the update button must be clickable");
+    update.click();
+    harness.run_steps(2);
+    let browse = &harness
+        .state()
+        .server_ui
+        .get("mods-update-button")
+        .unwrap()
+        .catalog
+        .browse;
+    assert!(
+        browse.records.is_empty(),
+        "clicking Update must start the install and reload source records"
+    );
+    assert!(
+        !harness
+            .state()
+            .toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("Cannot install")),
+        "the injected update choice is compatible and must not be refused"
+    );
+    wait_for_jobs(&mut harness, 5_000);
+}
+
 fn write_resource_pack(path: &Path, description: &str, files: &[(&str, &[u8])]) {
     write_resource_pack_with_meta(
         path,
