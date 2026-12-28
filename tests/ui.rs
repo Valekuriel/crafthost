@@ -18000,6 +18000,151 @@ fn live_desktop_auto_java_creation_through_ui() {
     let _ = fs::remove_dir_all(&target);
 }
 
+/// Headless live check for Forge and NeoForge creation with automatic Java.
+/// The scratch data folder starts without a detected Java runtime and without
+/// a cached Java runtime, so the real installer must download and unpack the
+/// matching runtime before the official loader installer runs.
+fn live_desktop_auto_java_loader_creation(
+    flavor: ServerFlavor,
+    name: &str,
+    folder: &str,
+    launch_marker: &str,
+) {
+    let _guard = serial();
+    let _scratch = scratch();
+    let target = ui_root().join("servers").join(folder);
+    let _ = fs::remove_dir_all(&target);
+    let major = crafthost::loader::loader_java_major(flavor, "1.21.4");
+    let cache = java_runtime::shared_runtime_root(major);
+    let _ = fs::remove_dir_all(&cache);
+    assert!(
+        !cache.exists(),
+        "the scratch data folder must start without a cached Java runtime"
+    );
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.java_auto_download = true;
+    app.java_list.clear();
+    let mut harness = harness(app);
+
+    open_new_server_for_loader(&mut harness, name, &target);
+    choose_server_software(&mut harness, flavor.label());
+    wait_until(&mut harness, Duration::from_secs(180), |h| {
+        h.state().new.server_type == flavor
+            && h.state().new.version == "1.21.4"
+            && !h.state().loader_catalog.versions.is_empty()
+            && h.state()
+                .loader_catalog
+                .versions
+                .iter()
+                .any(|version| version.game == "1.21.4")
+            && !h.state().new.loader_version.is_empty()
+    });
+    assert!(
+        harness.state().java_list.is_empty(),
+        "the test starts without any detected Java runtime"
+    );
+    assert!(!cache.exists(), "Java must not exist before Create server");
+    assert!(
+        !target.exists(),
+        "the server folder must not exist before Create"
+    );
+    harness.state_mut().new.start_after_create = false;
+    harness.state_mut().new.ram = 1024;
+    harness.run_steps(1);
+
+    harness.get_by_label("Create server").click();
+    wait_for_jobs(&mut harness, 600_000);
+
+    let state = harness.state();
+    let toasts: Vec<&str> = state
+        .toasts
+        .iter()
+        .map(|toast| toast.text.as_str())
+        .collect();
+    assert!(
+        state.new.pending.is_none(),
+        "the creation job must settle: {toasts:?}"
+    );
+    let server = state
+        .cfg
+        .servers
+        .iter()
+        .find(|server| server.name == name)
+        .unwrap_or_else(|| {
+            panic!("the server must be saved after automatic Java setup: {toasts:?}")
+        });
+    assert_eq!(server.software, flavor.software(), "{toasts:?}");
+    assert_eq!(server.version, "1.21.4", "{toasts:?}");
+    assert_eq!(
+        server.dir.canonicalize().unwrap(),
+        target.canonicalize().unwrap(),
+        "the configured folder must be the picked target"
+    );
+    assert!(
+        !state.toasts.iter().any(|toast| toast.error),
+        "automatic creation must finish without an error toast: {toasts:?}"
+    );
+    assert!(
+        server.launch_args.contains(launch_marker),
+        "the launch arguments must use the real {} installer output, got {:?}; {toasts:?}",
+        flavor.label(),
+        server.launch_args
+    );
+    let launch_file = target.join(&server.launch_args);
+    assert!(
+        launch_file.is_file(),
+        "the {} launch argument file {} must exist; {toasts:?}",
+        flavor.label(),
+        launch_file.display()
+    );
+    assert!(
+        target.join("eula.txt").is_file(),
+        "the accepted EULA must be written on creation"
+    );
+    let java_exe = cache
+        .join("bin")
+        .join(if cfg!(windows) { "java.exe" } else { "java" });
+    assert!(
+        java_exe.is_file(),
+        "the background job must download Java {major} into the scratch shared cache at {}",
+        cache.display()
+    );
+    let saved = crafthost::model::AppConfig::load();
+    assert!(
+        saved.servers.iter().any(|saved| saved.id == server.id),
+        "the created server must be in the scratch config.json"
+    );
+    assert!(
+        crafthost::model::data_dir().starts_with(ui_root()),
+        "this test must never use the real app data folder"
+    );
+    let _ = fs::remove_dir_all(&target);
+}
+
+#[test]
+#[ignore = "downloads Java 21 and the official Forge installer; headless live UI test"]
+fn live_desktop_auto_java_creation_forge_through_ui() {
+    live_desktop_auto_java_loader_creation(
+        ServerFlavor::Forge,
+        "Live Auto Java Forge",
+        "live-auto-java-forge",
+        "minecraftforge/forge",
+    );
+}
+
+#[test]
+#[ignore = "downloads Java 21 and the official NeoForge installer; headless live UI test"]
+fn live_desktop_auto_java_creation_neoforge_through_ui() {
+    live_desktop_auto_java_loader_creation(
+        ServerFlavor::NeoForge,
+        "Live Auto Java NeoForge",
+        "live-auto-java-neoforge",
+        "neoforged/neoforge",
+    );
+}
+
 #[test]
 #[ignore = "downloads a Minecraft server jar, needs Java and ~2 GB RAM"]
 fn live_server_flow_through_ui() {
