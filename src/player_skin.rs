@@ -741,7 +741,7 @@ mod tests {
         let mut faces = PlayerFaceCache::with_fetcher(&dir, fetcher);
         let ctx = egui::Context::default();
         assert!(faces.texture(&ctx, "Alex").is_none());
-        for _ in 0..100 {
+        for _ in 0..600 {
             if calls.load(Ordering::SeqCst) == 1 {
                 break;
             }

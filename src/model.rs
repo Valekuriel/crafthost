@@ -43,11 +43,30 @@ impl TunnelProvider {
 }
 
 pub fn data_dir() -> PathBuf {
-    // The UI tests point this at a scratch folder so they never touch real settings.
-    if let Some(dir) = std::env::var_os("CRAFTHOST_DATA_DIR") {
-        return PathBuf::from(dir);
+    // Library unit tests always use one scratch folder per test process so
+    // they never read or write the real app data folder, even in parallel.
+    #[cfg(test)]
+    {
+        use std::sync::OnceLock;
+        static TEST_DIR: OnceLock<PathBuf> = OnceLock::new();
+        return TEST_DIR
+            .get_or_init(|| {
+                let dir = std::env::temp_dir()
+                    .join(format!("crafthost-lib-tests-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                let _ = std::fs::create_dir_all(&dir);
+                dir
+            })
+            .clone();
     }
-    crate::platform::app_data_dir()
+    // The UI tests point this at a scratch folder so they never touch real settings.
+    #[cfg(not(test))]
+    {
+        if let Some(dir) = std::env::var_os("CRAFTHOST_DATA_DIR") {
+            return PathBuf::from(dir);
+        }
+        crate::platform::app_data_dir()
+    }
 }
 
 pub fn config_path() -> PathBuf {

@@ -568,13 +568,39 @@ fn external_backup_dir_in(dir: &Path, server_id: &str) -> Option<PathBuf> {
     Some(dir.join("backups").join(server_id))
 }
 
+/// Temp file for one document save. Tests keep the fixed name so they can
+/// block it with a directory; production uses a unique name per save.
+fn save_temp_path(dir: &Path) -> PathBuf {
+    #[cfg(test)]
+    {
+        PanelData::temp_path_in(dir)
+    }
+    #[cfg(not(test))]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        dir.join(format!(
+            "config.json.{}.{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+}
+
 /// Writes the complete panel document atomically. The previous file is only
 /// replaced after the temporary file is fully written and flushed.
 pub fn save_to(dir: &Path, data: &PanelData) -> Result<(), String> {
+    // Serialise document saves inside one process so two threads never share a
+    // temp file. Outside tests each save also gets its own temp name, so the
+    // desktop app and a separate panel process cannot collide either.
+    static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _save_guard = SAVE_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     fs::create_dir_all(dir)
         .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
     let path = PanelData::path_in(dir);
-    let tmp = PanelData::temp_path_in(dir);
+    let tmp = save_temp_path(dir);
     let mut document = data.clone();
     document.schema_version = SCHEMA_VERSION;
     for entry in &mut document.audit {

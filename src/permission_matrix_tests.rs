@@ -149,7 +149,6 @@ fn matrix_data_dir() -> &'static PathBuf {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("CRAFTHOST_DATA_DIR", &dir);
         dir
     })
 }
