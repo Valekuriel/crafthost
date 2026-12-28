@@ -416,6 +416,20 @@ impl App {
                     );
                 }
                 ui.add_space(6.0);
+                let same_paper_build = self.migration.software == migration::Software::Paper
+                    && cfg.software.trim().eq_ignore_ascii_case("Paper")
+                    && self.migration.target_version.trim() == cfg.version.trim();
+                if same_paper_build {
+                    ui.label(
+                        RichText::new(
+                            "Same software and version: Crafthost installs the latest Paper build \
+                             as a normal switch with a safety backup. Plugins and worlds stay.",
+                        )
+                        .size(10.5)
+                        .color(theme::accent()),
+                    );
+                    ui.add_space(6.0);
+                }
                 let downgrade = migration::downgrade_warning(
                     world_version.as_deref(),
                     &self.migration.target_version,
@@ -459,7 +473,11 @@ impl App {
                     let response = ui.add_enabled(
                         ready,
                         egui::Button::new(
-                            RichText::new("Switch server")
+                            RichText::new(if same_paper_build {
+                                "Update to latest build"
+                            } else {
+                                "Switch server"
+                            })
                                 .color(if ready {
                                     theme::on_accent()
                                 } else {

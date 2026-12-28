@@ -14429,6 +14429,28 @@ fn migration_dialog_offers_a_target_and_poll_updates_the_config() {
 }
 
 #[test]
+fn switch_dialog_marks_same_paper_version_as_build_update() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("switch-same-build");
+    let mut cfg = server_config("switch-same", "Switch Same Build", &dir);
+    cfg.software = "Paper".to_string();
+    cfg.version = "1.21.4".to_string();
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.releases = vec!["1.21.4".to_string(), "1.21.5".to_string()];
+    app.open_migration("switch-same");
+    app.migration.target_version = "1.21.4".to_string();
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label("Update to latest build");
+    harness.get_by_label(
+        "Same software and version: Crafthost installs the latest Paper build as a normal switch with a safety backup. Plugins and worlds stay.",
+    );
+}
+
+#[test]
 fn switch_dialog_and_saved_report_are_readable() {
     let _guard = serial();
     let _scratch = scratch();
