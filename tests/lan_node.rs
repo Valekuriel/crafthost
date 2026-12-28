@@ -239,15 +239,13 @@ fn read_node_port(
 }
 
 fn assert_local_run(node: &Arc<dyn Node>, id: &str, cfg: &ServerConfig, java: &Path, port: u16) {
-    let reply = node
-        .start(StartRequest {
-            config: cfg.clone(),
-            java: java.to_string_lossy().into_owned(),
-            java_major: None,
-            port,
-        })
-        .expect("start local server");
-    let _ = reply;
+    node.start(StartRequest {
+        config: cfg.clone(),
+        java: java.to_string_lossy().into_owned(),
+        java_major: None,
+        port,
+    })
+    .expect("start local server");
     wait_for_running(node, id);
     wait_for_console(node, id, "Done (0.1s)");
     assert!(node.send(id, "say hallo"));
