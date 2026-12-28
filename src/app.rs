@@ -1271,6 +1271,9 @@ pub struct NewServerForm {
     /// Loader and version detected from a picked `.mrpack` file. This is the
     /// import preparation: Create server sets up this loader and version.
     pub mrpack_preview: Option<crate::mrpack::PackPreview>,
+    /// The picked `.mrpack` path that Create server installs after the server
+    /// and its loader are ready.
+    pub mrpack_path: Option<PathBuf>,
     /// Turn the whitelist on for this imported world.
     pub whitelist: bool,
     /// One player name to add when the whitelist is on.
@@ -1314,6 +1317,7 @@ impl Default for NewServerForm {
             apply_pro_mode: false,
             import_world: None,
             mrpack_preview: None,
+            mrpack_path: None,
             whitelist: false,
             whitelist_player: String::new(),
         }
@@ -1485,6 +1489,15 @@ pub enum JobKind {
         /// remove everything; surfaced instead of claiming the folder is gone.
         cleanup_error: Arc<Mutex<Option<String>>>,
     },
+    /// Installs a picked local `.mrpack` into a newly created server. It
+    /// checks existing files first, writes a backup, then downloads and
+    /// applies the pack.
+    LocalModpack {
+        server_id: String,
+        archive: PathBuf,
+        result: Arc<Mutex<Option<crate::mrpack::InstalledModpack>>>,
+        cancel: Arc<AtomicBool>,
+    },
     /// A server created on a chosen node. The node does the folder setup and
     /// jar download; the config is registered only after it succeeds.
     Provision {
@@ -1562,6 +1575,7 @@ impl Job {
             | JobKind::SoftwareCreate { cancel, .. }
             | JobKind::DirectCreate { cancel, .. }
             | JobKind::Provision { cancel, .. }
+            | JobKind::LocalModpack { cancel, .. }
             | JobKind::CatalogInstall { cancel, .. }
             | JobKind::ContentInstall { cancel, .. }
             | JobKind::Multiworld { cancel, .. } => {
@@ -5006,9 +5020,9 @@ impl App {
                 JobKind::Restore { .. } => "a restore",
                 JobKind::Migration { .. } => "a migration",
                 JobKind::ServerDownload { .. } => "a server download",
-                JobKind::CatalogInstall { .. } | JobKind::ContentInstall { .. } => {
-                    "a content install"
-                }
+                JobKind::CatalogInstall { .. }
+                | JobKind::ContentInstall { .. }
+                | JobKind::LocalModpack { .. } => "a content install",
                 JobKind::InstallFile { .. } => "a file install",
                 JobKind::Backup { .. } => "a backup",
                 JobKind::Multiworld { .. } => "a Multiverse install",
@@ -7987,6 +8001,7 @@ impl App {
             | JobKind::SoftwareCreate { cancel, .. }
             | JobKind::DirectCreate { cancel, .. }
             | JobKind::Provision { cancel, .. }
+            | JobKind::LocalModpack { cancel, .. }
             | JobKind::CatalogInstall { cancel, .. }
             | JobKind::ContentInstall { cancel, .. }
             | JobKind::Migration { cancel, .. }
@@ -13328,6 +13343,7 @@ impl App {
         } else {
             Tab::Console
         };
+        let mrpack = self.new.mrpack_path.clone();
         self.new = NewServerForm::default();
         self.action_error = None;
         if let Some(source) = imported_world {
@@ -13363,10 +13379,113 @@ impl App {
         }
         let auto = self.pending_auto_start.as_deref() == Some(config.id.as_str());
         self.pending_auto_start = None;
-        if auto {
+        if let Some(archive) = mrpack {
+            // Install the pack before any automatic start so the server runs
+            // with its mods and overrides in place.
+            if auto {
+                self.pending_auto_start = Some(config.id.clone());
+            }
+            self.start_local_modpack_install(&config.id, &archive);
+        } else if auto {
             // Start owns Java reuse/copy/download.
             self.start_server(&config.id);
         }
+    }
+
+    /// Installs a picked local `.mrpack` into an existing server. Existing
+    /// files are reported before anything is written; a backup is written
+    /// before the first pack file is placed.
+    pub fn start_local_modpack_install(&mut self, server_id: &str, archive: &Path) {
+        let Some(cfg) = self.cfg.find(server_id).cloned() else {
+            self.pending_auto_start = None;
+            return;
+        };
+        let node = match self.node_for_server(server_id) {
+            Ok(node) => node,
+            Err(error) => {
+                self.pending_auto_start = None;
+                self.toast(error, true);
+                return;
+            }
+        };
+        let backup_request = self.content_install_backup_request(&cfg);
+        let server_dir = cfg.dir.clone();
+        let archive = archive.to_path_buf();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let result = Arc::new(Mutex::new(None));
+        let worker_result = result.clone();
+        let label = format!("Installing modpack into {}", cfg.name);
+        self.spawn_job(
+            label,
+            Some(server_id.to_string()),
+            Some(cfg.dir.clone()),
+            JobKind::LocalModpack {
+                server_id: server_id.to_string(),
+                archive: archive.clone(),
+                result,
+                cancel,
+            },
+            Box::new(move |progress| {
+                progress(0.01, "Checking modpack files against the server folder");
+                let conflicts = crate::mrpack::conflicts(&archive, &server_dir)?;
+                if !conflicts.is_empty() {
+                    let list = conflicts
+                        .iter()
+                        .map(|path| format!("- {path}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return Err(format!(
+                        "The modpack was not installed because these files already exist in the server folder:\n{list}\n\nNo files were changed. Remove or rename these files, then install the modpack again."
+                    ));
+                }
+                progress(0.03, "Writing automatic backup");
+                node.create_backup(backup_request).map_err(|error| {
+                    format!(
+                        "Install stopped before any file was placed: the automatic backup failed: {error}"
+                    )
+                })?;
+                if worker_cancel.load(Ordering::Relaxed) {
+                    return Err("Modpack install was cancelled before any file was placed.".to_string());
+                }
+                progress(0.08, "Installing modpack files");
+                let mut download = |url: &str, target: &Path| -> Result<(), String> {
+                    if !crate::mrpack::is_allowed_download_url(url) {
+                        return Err(
+                            "the modpack returned a download address that is not secure".to_string(),
+                        );
+                    }
+                    minecraft::download_to_limited_cancellable(
+                        url,
+                        target,
+                        Some(content_install::MAX_INSTALL_BYTES),
+                        &worker_cancel,
+                        &mut |_, _| {},
+                    )
+                    .map_err(|error| format!("{error:#}"))
+                };
+                // Mod/plugin conflicts were checked above. Config overrides
+                // such as server.properties may replace the freshly created
+                // defaults; the backup keeps the previous state.
+                let installed = crate::mrpack::install_mrpack(
+                    &archive,
+                    &server_dir,
+                    true,
+                    &worker_cancel,
+                    &mut |fraction, note| progress(0.08 + fraction * 0.90, note),
+                    &mut download,
+                )?;
+                progress(0.99, "Saving the modpack result");
+                if let Ok(mut slot) = worker_result.lock() {
+                    *slot = Some(installed.clone());
+                }
+                progress(
+                    1.0,
+                    &format!("Installed {} {}", installed.name, installed.version_id),
+                );
+                Ok(())
+            }),
+        );
     }
 
     /// Registers a server the node already prepared. The panel must not touch
@@ -13617,6 +13736,11 @@ impl App {
                     if matches!(&kind, JobKind::ServerDownload { .. }) {
                         self.pending_auto_start = None;
                     }
+                    if let JobKind::LocalModpack { server_id, .. } = &kind {
+                        if self.pending_auto_start.as_deref() == Some(server_id.as_str()) {
+                            self.pending_auto_start = None;
+                        }
+                    }
                     if matches!(&kind, JobKind::Java { .. }) {
                         self.java_setup.error = Some(err.clone());
                         self.java_setup.done = false;
@@ -13824,6 +13948,38 @@ impl App {
                             }
                             state.files.reload_requested = true;
                             state.catalog.installed_scanned = false;
+                        }
+                    }
+                    JobKind::LocalModpack {
+                        server_id, result, ..
+                    } => {
+                        let installed = result.lock().ok().and_then(|slot| slot.clone());
+                        if let Some(installed) = installed {
+                            let files = installed.installed_files;
+                            let overrides = installed.installed_overrides;
+                            let skipped = installed.skipped_client_only;
+                            self.toast(
+                                format!(
+                                    "Installed {} {} into the server: {files} modpack file(s), {overrides} override(s), {skipped} client-only file(s) skipped. A backup was saved first.",
+                                    installed.name, installed.version_id
+                                ),
+                                false,
+                            );
+                        } else {
+                            self.toast("Installed the modpack files.", false);
+                        }
+                        if let Some(state) = self.server_ui.get_mut(&server_id) {
+                            state.files.reload_requested = true;
+                            state.files.was_busy = false;
+                            state.catalog.installed_scanned = false;
+                            state.catalog.browse.records_loaded = false;
+                            state.catalog.browse.packs_loaded = false;
+                            state.catalog.browse.invalidate_installed_rows();
+                        }
+                        self.refresh_backups(&server_id);
+                        if self.pending_auto_start.as_deref() == Some(server_id.as_str()) {
+                            self.pending_auto_start = None;
+                            self.start_server(&server_id);
                         }
                     }
                     JobKind::SoftwareCreate {
@@ -15184,6 +15340,7 @@ impl App {
     /// users, proxies and the world-import flow.
     pub fn open_new_server(&mut self) {
         self.new.mrpack_preview = None;
+        self.new.mrpack_path = None;
         let base = crate::platform::default_servers_dir();
         let requested = if self.new.name.trim().is_empty() {
             "My Minecraft server".to_string()
@@ -15402,6 +15559,7 @@ impl App {
         self.ensure_loader_versions();
         self.new.loader_version = preview.target.loader_version.clone();
         self.new.mrpack_preview = Some(preview);
+        self.new.mrpack_path = Some(path.to_path_buf());
         self.new.error = None;
     }
 

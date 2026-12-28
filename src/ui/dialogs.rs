@@ -3156,7 +3156,7 @@ impl App {
                         );
                         ui.label(
                             RichText::new(
-                                "Create server installs this loader and Minecraft version. The modpack files are not installed by this preparation step yet.",
+                                "Create server installs this loader and Minecraft version first, then writes a backup and installs the modpack files. Existing files that would be replaced stop the install and are listed.",
                             )
                             .size(10.0)
                             .color(theme::accent()),

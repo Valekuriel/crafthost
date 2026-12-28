@@ -7183,12 +7183,151 @@ fn mrpack_import_preparation_detects_loader_and_prefills_the_new_server_form() {
     assert!(
         harness
             .query_by_label(
-                "Create server installs this loader and Minecraft version. The modpack files are not installed by this preparation step yet."
+                "Create server installs this loader and Minecraft version first, then writes a backup and installs the modpack files. Existing files that would be replaced stop the install and are listed."
             )
             .is_some(),
-        "preparation must be honest that pack files are not installed yet"
+        "preparation must explain the install, backup and conflict check"
     );
     assert!(harness.query_by_label("Import modpack (.mrpack)").is_some());
+}
+
+#[test]
+fn mrpack_created_server_installs_backup_and_reports_existing_mod_conflict() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let fixture_dir = ui_root().join("fixtures/mrpack-install");
+    let _ = fs::remove_dir_all(&fixture_dir);
+    fs::create_dir_all(&fixture_dir).unwrap();
+    let mod_bytes = b"installed mod payload".to_vec();
+    let mod_file = fixture_dir.join("source-mod.jar");
+    fs::write(&mod_file, &mod_bytes).unwrap();
+    let mod_sha1 = crafthost::content_install::sha1_file(&mod_file).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served = mod_bytes.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let read = stream.read(&mut chunk).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    served.len()
+                )
+                .as_bytes(),
+            );
+            let _ = stream.write_all(&served);
+        }
+    });
+    let pack_path = fixture_dir.join("install-me.mrpack");
+    {
+        let file = fs::File::create(&pack_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("modrinth.index.json", options).unwrap();
+        zip.write_all(
+            format!(
+                r#"{{"formatVersion":1,"game":"minecraft","versionId":"1.0","name":"Install Me Pack","files":[{{"path":"mods/server-mod.jar","hashes":{{"sha1":"{mod_sha1}"}},"env":{{"client":"required","server":"required"}},"downloads":["http://127.0.0.1:{port}/mods/server-mod.jar"],"fileSize":{}}}],"dependencies":{{"minecraft":"1.21.4","fabric-loader":"0.16.10"}}}}"#,
+                mod_bytes.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        zip.start_file("overrides/config/pack.cfg", options)
+            .unwrap();
+        zip.write_all(b"pack=true\n").unwrap();
+        zip.finish().unwrap();
+    }
+
+    let (loader_port, _requests) = loader_http(false);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let quilt_launcher = tiny_launcher_jar();
+    let mut app = make_app(&egui::Context::default(), Vec::new());
+    app.loader_sources = crafthost::loader::Sources {
+        fabric: format!("http://127.0.0.1:{loader_port}/fabric/v2"),
+        quilt: format!("http://127.0.0.1:{loader_port}/quilt/v3"),
+        forge: format!("http://127.0.0.1:{loader_port}/forge"),
+        neoforge: format!("http://127.0.0.1:{loader_port}/neoforge"),
+    };
+    app.software_sources.modrinth = format!("http://127.0.0.1:{loader_port}");
+    app.java_list = vec![JavaInstall {
+        path: "C:/fake/java.exe".to_string(),
+        version: Some("21.0.1".to_string()),
+    }];
+    app.installer_runner = loader_installer_double(quilt_launcher, calls);
+    let mut harness = harness(app);
+    let target = ui_root().join("servers/mrpack-installed");
+    open_new_server_for_loader(&mut harness, "Initial", &target);
+    harness.state_mut().prepare_mrpack_file(&pack_path);
+    harness.state_mut().new.start_after_create = false;
+    wait_for_loader_list(&mut harness, "Fabric");
+    harness.get_by_label("Create server").click();
+    wait_until(&mut harness, Duration::from_secs(20), |harness| {
+        harness.state().cfg.servers.len() == 1
+            && harness.state().jobs.is_empty()
+            && harness.state().cfg.servers[0]
+                .dir
+                .join("mods/server-mod.jar")
+                .is_file()
+    });
+    let server = harness.state().cfg.servers[0].clone();
+    assert_eq!(
+        fs::read(server.dir.join("mods/server-mod.jar")).unwrap(),
+        mod_bytes
+    );
+    assert_eq!(
+        fs::read_to_string(server.dir.join("config/pack.cfg")).unwrap(),
+        "pack=true\n"
+    );
+    let backups_before = fs::read_dir(crafthost::backup::backups_dir(&server.dir))
+        .map(|entries| entries.flatten().count())
+        .unwrap_or(0);
+    assert!(
+        backups_before >= 1,
+        "the modpack install must write a backup first"
+    );
+
+    harness
+        .state_mut()
+        .start_local_modpack_install(&server.id, &pack_path);
+    wait_until(&mut harness, Duration::from_secs(10), |harness| {
+        harness.state().jobs.is_empty()
+            && harness
+                .state()
+                .toasts
+                .iter()
+                .any(|toast| toast.error && toast.text.contains("mods/server-mod.jar"))
+    });
+    assert!(
+        harness.state().toasts.iter().any(|toast| toast.error
+            && toast.text.contains("already exist")
+            && toast.text.contains("No files were changed")),
+        "an existing mod must be reported before anything is written"
+    );
+    assert_eq!(
+        fs::read(server.dir.join("mods/server-mod.jar")).unwrap(),
+        mod_bytes
+    );
+    let backups_after = fs::read_dir(crafthost::backup::backups_dir(&server.dir))
+        .map(|entries| entries.flatten().count())
+        .unwrap_or(0);
+    assert_eq!(
+        backups_after, backups_before,
+        "a conflict must stop before writing another backup or any pack file"
+    );
 }
 
 fn write_resource_pack(path: &Path, description: &str, files: &[(&str, &[u8])]) {

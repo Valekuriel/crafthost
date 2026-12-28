@@ -325,6 +325,39 @@ pub fn read_plan(archive_path: &Path) -> Result<ServerPlan, String> {
     Ok(plan)
 }
 
+/// Lists mod or plugin files from the pack that would replace an existing
+/// file in `server_dir`. The comparison is case-insensitive so Windows, Linux
+/// and Android report the same conflicts. Config overrides are not conflicts:
+/// they are applied after the backup like any other pack file. Nothing is
+/// written here.
+pub fn conflicts(archive_path: &Path, server_dir: &Path) -> Result<Vec<String>, String> {
+    let plan = read_plan(archive_path)?;
+    let mut targets: BTreeMap<String, String> = BTreeMap::new();
+    for file in &plan.files {
+        targets.insert(file.path.to_ascii_lowercase(), file.path.clone());
+    }
+    for relative in plan
+        .common_overrides
+        .iter()
+        .chain(plan.server_overrides.iter())
+    {
+        targets.insert(relative.to_ascii_lowercase(), relative.clone());
+    }
+    let mut found = Vec::new();
+    for relative in targets.values() {
+        let lower = relative.to_ascii_lowercase();
+        if !lower.starts_with("mods/") && !lower.starts_with("plugins/") {
+            continue;
+        }
+        let target = server_dir.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if target.exists() {
+            found.push(relative.clone());
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
 /// Downloads the archive's server part into a temporary folder, checks every
 /// hash and only then moves the files into `server_dir`. A failed download,
 /// wrong hash or unexpected layout leaves the server folder untouched.
@@ -700,6 +733,31 @@ mod tests {
             ["config/common.cfg", "config/server.cfg"]
         );
         assert_eq!(plan.server_overrides, ["config/server.cfg"]);
+    }
+
+    #[test]
+    fn conflicts_report_existing_mods_and_overrides_without_writing() {
+        let root = scratch("conflicts");
+        let server = root.join("server");
+        fs::create_dir_all(server.join("mods")).unwrap();
+        fs::create_dir_all(server.join("config")).unwrap();
+        fs::write(server.join("mods/server-mod.jar"), b"old mod").unwrap();
+        fs::write(server.join("config/server.cfg"), b"old config").unwrap();
+        let found = conflicts(&fixture(), &server).unwrap();
+        assert_eq!(
+            found,
+            ["mods/server-mod.jar"],
+            "existing mod files must be reported before any install, config overrides are not mod conflicts"
+        );
+        assert_eq!(
+            fs::read(server.join("mods/server-mod.jar")).unwrap(),
+            b"old mod"
+        );
+        assert!(!server.join("mods/server-only-mod.jar").exists());
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(conflicts(&fixture(), &empty).unwrap().is_empty());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
