@@ -13607,6 +13607,12 @@ impl App {
                                 }
                             }
                         }
+                        if installed.is_some() {
+                            // A cleanup report from before this install can say the
+                            // shared cache is empty while this runtime now fills it.
+                            self.java_cleanup.report = None;
+                            java_cleanup::clear_report();
+                        }
                         self.java_setup.done = installed.is_some();
                         self.java_setup.installed = installed;
                         self.toast(format!("{label} - done."), false);

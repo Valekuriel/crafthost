@@ -82,7 +82,7 @@ impl App {
                 );
             } else if report.is_none() {
                 ui.label(
-                    RichText::new("No cleanup has run yet.")
+                    RichText::new("No cleanup report yet.")
                         .size(11.0)
                         .color(theme::muted()),
                 );

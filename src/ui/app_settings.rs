@@ -1121,7 +1121,7 @@ impl App {
             };
             ui.label(
                 RichText::new(format!(
-                    "This device: {} - Crafthost {} installed.",
+                    "This device: {} - Crafthost {}.",
                     crate::update::platform_name(kind),
                     current
                 ))

@@ -65,10 +65,12 @@ pub struct RuntimeInfo {
 
 impl RuntimeInfo {
     pub fn origin_label(&self) -> String {
-        if let Some(server) = &self.manifest.source_server {
-            format!("{} ({server})", self.manifest.origin)
-        } else {
-            self.manifest.origin.clone()
+        match &self.manifest.source_server {
+            Some(server) if server == "shared cache" => {
+                format!("{} {server}", self.manifest.origin)
+            }
+            Some(server) => format!("{} ({server})", self.manifest.origin),
+            None => self.manifest.origin.clone(),
         }
     }
 }

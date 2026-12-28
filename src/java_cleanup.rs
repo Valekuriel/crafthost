@@ -154,6 +154,12 @@ pub fn load_report() -> Option<CleanupReport> {
     serde_json::from_str(&text).ok()
 }
 
+/// Forget a saved report whose cache notes no longer match the folders on disk,
+/// for example after a later Java install filled the shared cache.
+pub fn clear_report() {
+    let _ = fs::remove_file(report_path());
+}
+
 pub fn save_report(report: &CleanupReport) -> Result<(), String> {
     let path = report_path();
     if let Some(parent) = path.parent() {

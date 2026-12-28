@@ -3591,7 +3591,7 @@ impl App {
                             .color(theme::muted()),
                         );
                     }
-                    if flavor.needs_java_installer() {
+                    if flavor.needs_java_installer() && !self.new.version.trim().is_empty() {
                         let required = crate::loader::required_java_for_game(&self.new.version);
                         let exact_java8 = (flavor == ServerFlavor::Forge
                             && !crate::loader::supports_forge_args(&self.new.version))
@@ -3662,7 +3662,9 @@ impl App {
                 // Vanilla, Paper and Fabric need Java at launch but do not run
                 // an official installer, so give them the same guided runtime
                 // path instead of a dead end at Start.
-                if !self.new.server_type.needs_java_installer() {
+                if !self.new.server_type.needs_java_installer()
+                    && !self.new.version.trim().is_empty()
+                {
                     let required = crate::loader::required_java_for_game(&self.new.version);
                     let compatible = self.java_list.iter().any(|install| {
                         install

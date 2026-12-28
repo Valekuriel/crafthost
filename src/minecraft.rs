@@ -1601,6 +1601,29 @@ pub fn install_java_from(
 /// The cache root is a parameter so the complete download/checksum/extract/
 /// replace path can be exercised against a loopback API without touching the
 /// developer's real managed Java folder.
+/// Windows antivirus scanners can briefly lock freshly unpacked files, so a
+/// directory rename may fail with PermissionDenied for a moment. Retry a few
+/// times before reporting the failure with a next step.
+fn rename_with_retry(source: &Path, target: &Path) -> std::io::Result<()> {
+    let mut last_error = None;
+    for attempt in 0..5 {
+        match fs::rename(source, target) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                last_error = Some(error);
+                std::thread::sleep(std::time::Duration::from_millis(250 * (attempt + 1)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the Java runtime folder stayed locked",
+        )
+    }))
+}
+
 fn install_java_into(
     major: u32,
     api_base: &str,
@@ -1681,7 +1704,8 @@ fn install_java_into(
     let backup = cache.join(format!(".temurin-{major}-old-{id}"));
     let had_old = final_root.exists();
     if had_old {
-        fs::rename(&final_root, &backup).context("could not replace the previous Java runtime")?;
+        rename_with_retry(&final_root, &backup)
+            .context("could not replace the previous Java runtime")?;
     }
     // `find_java_exe` may return a root/bin/java.exe or root/<jdk>/bin/java.exe.
     // Keep the directory that contains the actual distribution root.
@@ -1695,11 +1719,16 @@ fn install_java_into(
             .map(Path::to_path_buf)
             .unwrap_or_else(|| payload.clone())
     };
-    if let Err(error) = fs::rename(&source_root, &final_root) {
+    if let Err(error) = rename_with_retry(&source_root, &final_root) {
         if had_old {
-            let _ = fs::rename(&backup, &final_root);
+            let _ = rename_with_retry(&backup, &final_root);
         }
-        return Err(error).context("could not install the Java runtime");
+        return Err(error).with_context(|| {
+            format!(
+                "could not install the Java runtime into {}. Close programs that scan this folder, then start the install again, or use Get Java manually from Adoptium",
+                final_root.display()
+            )
+        });
     }
     // The staging folder (and its archive) is removed by `_cleanup` after the
     // payload has been moved into place. Do not leave a hidden half-runtime.
