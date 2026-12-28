@@ -1,8 +1,9 @@
 # Run a second computer as a Crafthost node
 
 This page explains how to run `crafthost node` on a second computer (Windows
-or Linux) and attach it to a panel. The node opens **no local port**. It
-connects out to the panel over HTTPS and sends a heartbeat every 30 seconds.
+or Linux) or on an Android phone in the Crafthost app and attach it to a
+panel. The node opens **no local port**. It connects out to the panel over
+HTTPS and sends a heartbeat every 30 seconds.
 
 ## How the connection works
 
@@ -76,6 +77,21 @@ computer address and paste the node token, then click **Connect with token**.
 
 The app saves `node_agent.json` and the node token in the data folder, starts
 the outbound agent right away and resumes it at the next app start.
+
+## Move a server to another node
+
+1. Stop the server. A running server cannot be moved.
+2. Open the server's **Settings > Node** card in the desktop app, or the
+   **Settings > Node** section in the web panel, and choose **Move server**.
+3. Pick the target node and a new or empty folder on that node. Crafthost
+   copies every file except `session.lock` in chunks, checks the folder and
+   keeps files above the 64 MiB transfer limit out with a clear message.
+4. Start the server on the new node when the move finishes. Java is picked
+   automatically there. The old folder and the backups stay on the old node,
+   and an audit entry records the move.
+
+On a phone, the node still only connects out; the panel does the copy between
+the two nodes.
 
 ## 3. Or start the agent from a terminal
 
