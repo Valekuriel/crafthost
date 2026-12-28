@@ -660,11 +660,15 @@ impl App {
             });
         if open_claim {
             if let Some(url) = url {
-                ctx.open_url(egui::OpenUrl::new_tab(url));
+                if let Err(error) = crate::join::open_url(&url) {
+                    self.toast(error, true);
+                }
             }
         }
         if open_dashboard {
-            ctx.open_url(egui::OpenUrl::new_tab("https://playit.gg/account/tunnels"));
+            if let Err(error) = crate::join::open_url("https://playit.gg/account/tunnels") {
+                self.toast(error, true);
+            }
         }
         if retry {
             self.playit.begin_setup();
@@ -2427,7 +2431,9 @@ impl App {
             }
         }
         if open_playit_plans {
-            ctx.open_url(egui::OpenUrl::new_tab("https://playit.gg/pricing"));
+            if let Err(error) = crate::join::open_url("https://playit.gg/pricing") {
+                self.toast(error, true);
+            }
         }
         if retry_tunnel {
             self.start_tunnel(&id);
@@ -2462,10 +2468,14 @@ impl App {
             self.playit.begin_setup();
         }
         if open_playit_dashboard {
-            ctx.open_url(egui::OpenUrl::new_tab("https://playit.gg/account/tunnels"));
+            if let Err(error) = crate::join::open_url("https://playit.gg/account/tunnels") {
+                self.toast(error, true);
+            }
         }
         if open_playit_verification {
-            ctx.open_url(egui::OpenUrl::new_tab("https://playit.gg/account"));
+            if let Err(error) = crate::join::open_url("https://playit.gg/account") {
+                self.toast(error, true);
+            }
         }
         if check_playit_account {
             self.playit.check_account_now();

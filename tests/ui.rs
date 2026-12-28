@@ -6679,6 +6679,10 @@ fn mods_browse_tab_shows_a_dense_list_and_offers_the_nearest_build() {
             .is_some_and(|detail| detail.loaded && detail.error.is_none())
     });
     render(&mut harness);
+    assert!(
+        harness.query_by_label("Open on Modrinth").is_some(),
+        "the detail view must offer the project in the system browser on every platform"
+    );
     assert!(harness
         .query_by_label("Install Multiverse-Core-5.4.1.jar")
         .is_some());

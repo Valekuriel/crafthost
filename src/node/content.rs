@@ -76,7 +76,9 @@ pub fn install_modrinth(
     } else {
         String::new()
     };
-    let temp_root = std::env::temp_dir().join(format!(
+    // Android has no shared writable /tmp, so downloads use the app's own
+    // scratch folder through platform::temp_dir there.
+    let temp_root = crate::platform::temp_dir().join(format!(
         "crafthost-node-content-{}-{}.tmp",
         std::process::id(),
         SystemTime::now()

@@ -66,6 +66,7 @@ enum Action {
     RefreshInstalled,
     RetryTags,
     RetrySearch,
+    OpenOnModrinth(String),
 }
 
 impl App {
@@ -180,6 +181,7 @@ impl App {
                         | Action::RefreshInstalled
                         | Action::RetryTags
                         | Action::RetrySearch
+                        | Action::OpenOnModrinth(_)
                         | Action::ShowDataPack(_)
                         | Action::AskDelete(_)
                         | Action::CancelDelete
@@ -514,6 +516,11 @@ impl App {
                     cat.browse.dirty = true;
                     cat.browse.debounce_until = self.now;
                     cat.browse.fallback = false;
+                }
+                Action::OpenOnModrinth(url) => {
+                    if let Err(error) = crate::join::open_url(&url) {
+                        self.toast(error, true);
+                    }
                 }
             }
         }
@@ -1290,6 +1297,15 @@ fn detail(
             actions.push(Action::Back);
         }
         ui.label(RichText::new(&detail.project.title).size(15.0).strong());
+        if !detail.project.slug.trim().is_empty()
+            && theme::ghost_button(ui, "Open on Modrinth").clicked()
+        {
+            actions.push(Action::OpenOnModrinth(format!(
+                "https://modrinth.com/{}/{}",
+                kind.project_type(),
+                detail.project.slug.trim()
+            )));
+        }
     });
     if let Some(error) = &detail.error {
         ui.label(RichText::new(error).size(11.0).color(theme::red()));

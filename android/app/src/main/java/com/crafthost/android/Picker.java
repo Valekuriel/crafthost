@@ -323,6 +323,13 @@ final class Picker {
                         mimes.add("application/java-archive");
                         mimes.add("application/zip");
                         break;
+                    case "mrpack":
+                        // Providers report .mrpack files as ZIP, generic binary
+                        // or octet-stream; all three must stay selectable.
+                        mimes.add("application/zip");
+                        mimes.add("application/x-zip-compressed");
+                        mimes.add("application/octet-stream");
+                        break;
                     default:
                         return new String[0];
                 }
