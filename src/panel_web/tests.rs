@@ -4853,6 +4853,7 @@ fn about_whats_new_update_check_and_origin_guards_work() {
     let html = fx.web.handle(&HttpRequest::new("GET", "/")).body_text();
     for marker in [
         "id=\"about-button\"",
+        "id=\"appearance-button\"",
         "id=\"about-modal\"",
         "id=\"about-notes\"",
         "id=\"update-check\"",
@@ -4874,6 +4875,8 @@ fn about_whats_new_update_check_and_origin_guards_work() {
         "about-download-row",
         "data.downloads",
         "if (saved) $('update-check').click();",
+        "appearance-button",
+        "openAbout(true)",
     ] {
         assert!(js.contains(marker), "missing {marker} in panel.js");
     }

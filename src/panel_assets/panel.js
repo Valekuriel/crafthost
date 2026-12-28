@@ -6499,8 +6499,9 @@
     box.hidden = !message;
   }
 
-  function openAbout() {
+  function openAbout(focusAppearance = false) {
     if (!state.user) return;
+    state.aboutReturnsTo = focusAppearance ? 'appearance-button' : 'about-button';
     showAboutError('');
     $('about-notes').replaceChildren();
     $('update-result').hidden = true;
@@ -6510,14 +6511,20 @@
     document.body.classList.add('modal-open');
     $('app-view').inert = true;
     $('about-close').focus();
-    loadAbout();
+    loadAbout().finally(() => {
+      if (!focusAppearance || $('about-modal').hidden) return;
+      const section = document.querySelector('.about-appearance');
+      if (section) section.scrollIntoView({ block: 'start' });
+      const first = $('theme-scheme').querySelector('button') || $('theme-auto-enabled');
+      if (first && !first.hidden) first.focus();
+    });
   }
 
   function closeAbout() {
     $('about-modal').hidden = true;
     document.body.classList.remove('modal-open');
     $('app-view').inert = false;
-    if (state.user) $('about-button').focus();
+    if (state.user) ($(state.aboutReturnsTo || 'about-button') || $('about-button')).focus();
   }
 
   const updateChannelNote = (channel) =>
@@ -6629,7 +6636,8 @@
     }
   }
 
-  $('about-button').addEventListener('click', openAbout);
+  $('about-button').addEventListener('click', () => openAbout(false));
+  $('appearance-button').addEventListener('click', () => openAbout(true));
   $('about-close').addEventListener('click', closeAbout);
   $('about-done').addEventListener('click', closeAbout);
   $('about-modal').addEventListener('click', (event) => {
