@@ -16205,7 +16205,9 @@ impl App {
                     );
                     ui.label(RichText::new(jar_state).size(11.0).color(color));
                     let mut file_actions = |ui: &mut egui::Ui| {
-                        if theme::ghost_button(ui, "Open folder").clicked() {
+                        if crate::platform::open_folder_supported()
+                            && theme::ghost_button(ui, "Open folder").clicked()
+                        {
                             minecraft::reveal_dir(&cfg.dir);
                         }
                         if !cfg.has_launch_target()

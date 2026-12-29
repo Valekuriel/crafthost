@@ -1194,7 +1194,9 @@ impl App {
                         ui.add_space(8.0);
                         ui.separator();
                         ui.horizontal(|ui| {
-                            if theme::ghost_button(ui, "Open folder").clicked() {
+                            if crate::platform::open_folder_supported()
+                                && theme::ghost_button(ui, "Open folder").clicked()
+                            {
                                 open_folder = true;
                             }
                             let delete_button = ui.add_enabled_ui(can_control, |ui| {
@@ -1214,7 +1216,11 @@ impl App {
                         });
                         help_text(
                             ui,
-                            "Open folder shows the server files. Delete or remove asks whether to delete the files or only forget the server here.",
+                            if crate::platform::open_folder_supported() {
+                                "Open folder shows the server files. Delete or remove asks whether to delete the files or only forget the server here."
+                            } else {
+                                "The Files tab shows the server files on this device. Delete or remove asks whether to delete the files or only forget the server here."
+                            },
                         );
                     });
 

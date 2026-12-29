@@ -111,7 +111,10 @@ impl App {
                 if theme::ghost_button(ui, "Refresh").clicked() {
                     refresh = true;
                 }
-                if !self.server_is_remote(id) && theme::ghost_button(ui, "Open folder").clicked() {
+                if crate::platform::open_folder_supported()
+                    && !self.server_is_remote(id)
+                    && theme::ghost_button(ui, "Open folder").clicked()
+                {
                     open_folder = true;
                 }
                 if busy {

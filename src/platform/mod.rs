@@ -85,6 +85,13 @@ pub fn temp_dir() -> PathBuf {
     }
 }
 
+/// True when the system file manager can open a server folder. Android keeps
+/// server folders in the app-private storage, where no file manager can open
+/// them; the in-app Files tab shows the same files instead.
+pub fn open_folder_supported() -> bool {
+    !cfg!(target_os = "android")
+}
+
 /// True when an I/O error means the target path cannot be written (read-only
 /// file system or missing permission).
 pub fn is_not_writable(error: &std::io::Error) -> bool {
@@ -500,6 +507,15 @@ mod tests {
             assert!(dir.starts_with(crate::model::data_dir()));
         } else {
             assert!(dir.ends_with("Crafthost servers"));
+        }
+    }
+
+    #[test]
+    fn open_folder_is_offered_only_where_a_file_manager_can_open_it() {
+        if cfg!(target_os = "android") {
+            assert!(!open_folder_supported());
+        } else {
+            assert!(open_folder_supported());
         }
     }
 

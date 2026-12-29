@@ -2050,9 +2050,15 @@ pub fn reveal_dir(path: &Path) {
     {
         let _ = Command::new("open").arg(path).spawn();
     }
-    #[cfg(all(not(windows), not(target_os = "macos")))]
+    #[cfg(all(not(windows), not(target_os = "macos"), not(target_os = "android")))]
     {
         let _ = Command::new("xdg-open").arg(path).spawn();
+    }
+    #[cfg(target_os = "android")]
+    {
+        // Android has no xdg-open and the folder is app-private; the Files
+        // tab inside the app shows the same files.
+        let _ = path;
     }
 }
 
