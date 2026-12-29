@@ -18155,6 +18155,215 @@ fn live_desktop_auto_java_creation_neoforge_through_ui() {
 }
 
 #[test]
+#[ignore = "downloads a real Modrinth modpack, Java 25, the Fabric loader and mods; headless live UI test"]
+fn live_desktop_mrpack_import_creates_fabric_server_through_ui() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let pack_dir = ui_root().join("fixtures/live-mrpack");
+    let _ = fs::remove_dir_all(&pack_dir);
+    fs::create_dir_all(&pack_dir).unwrap();
+    let base = "https://api.modrinth.com/v2";
+    let versions = crafthost::content_source::project_versions(base, "fps").unwrap();
+    let version = versions
+        .iter()
+        .find(|version| version.id == "NzXwW6X3")
+        .expect("FPS Modpack 3.5 on Modrinth");
+    let file = version
+        .files
+        .iter()
+        .find(|file| file.filename.ends_with(".mrpack"))
+        .expect("mrpack file");
+    let pack_path = pack_dir.join("fps.mrpack");
+    let mut response = ureq::get(&file.url)
+        .header("User-Agent", "crafthost-live-test/1.0")
+        .call()
+        .unwrap();
+    let bytes = response.body_mut().read_to_vec().unwrap();
+    fs::write(&pack_path, &bytes).unwrap();
+
+    let major = crafthost::loader::required_java_for_game("26.4");
+    assert_eq!(major, 25);
+    let cache = java_runtime::shared_runtime_root(major);
+    let _ = fs::remove_dir_all(&cache);
+    assert!(
+        !cache.exists(),
+        "the scratch data folder must start without a cached Java runtime"
+    );
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.java_auto_download = true;
+    app.java_list.clear();
+    // The fixture catalog only knows 1.21.4; the live pack needs 26.4 to be a
+    // regular selectable release, as it is in the real catalog.
+    app.releases.retain(|version| version != "26.4");
+    app.releases.insert(0, "26.4".to_string());
+    app.version_list.retain(|version| version.id != "26.4");
+    app.version_list.insert(
+        0,
+        VersionEntry {
+            id: "26.4".to_string(),
+            kind: "release".to_string(),
+            url: String::new(),
+        },
+    );
+    for flavor in ServerFlavor::ALL {
+        if let Some(catalog) = app.source_versions_cache.get_mut(&flavor) {
+            for list in [&mut catalog.stable, &mut catalog.experimental] {
+                list.retain(|version| version != "26.4");
+                list.insert(0, "26.4".to_string());
+            }
+        }
+    }
+    let mut harness = harness(app);
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    harness.state_mut().prepare_mrpack_file(&pack_path);
+    wait_until(&mut harness, Duration::from_secs(120), |h| {
+        h.state().new.server_type == ServerFlavor::Fabric
+            && h.state().new.version == "26.4"
+            && !h.state().loader_catalog.versions.is_empty()
+            && h.state()
+                .loader_catalog
+                .versions
+                .iter()
+                .all(|version| version.game == "26.4")
+            && h.state().jobs.is_empty()
+    });
+    let preview = harness
+        .state()
+        .new
+        .mrpack_preview
+        .clone()
+        .expect("the mrpack preview must be filled");
+    assert_eq!(preview.server_files, 5, "FPS lists five server files");
+    assert_eq!(preview.skipped_client_only, 8, "eight client-only files");
+    assert_eq!(
+        harness.state().new.loader_version,
+        harness.state().loader_catalog.versions[0].id,
+        "the recommended Fabric build for the pack's game version must be selected"
+    );
+    let target = std::path::PathBuf::from(&harness.state().new.dir);
+    assert!(
+        target.starts_with(ui_root()),
+        "the import must stay in the scratch folder, got {}",
+        target.display()
+    );
+    assert!(!target.exists(), "nothing is written before Create server");
+    harness.state_mut().new.start_after_create = false;
+    harness.state_mut().new.ram = 1024;
+    harness.run_steps(1);
+    harness.get_by_label("Create server").click();
+    wait_until(&mut harness, Duration::from_secs(420), |h| {
+        h.state().jobs.is_empty()
+            && h.state().cfg.servers.len() == 1
+            && h.state().cfg.servers[0]
+                .dir
+                .join("mods/fabric-api-0.169.3+26.4.jar")
+                .is_file()
+    });
+    harness.run_steps(2);
+
+    let state = harness.state();
+    let toasts: Vec<&str> = state
+        .toasts
+        .iter()
+        .map(|toast| toast.text.as_str())
+        .collect();
+    assert!(
+        !state.toasts.iter().any(|toast| toast.error),
+        "the import and install must finish without an error toast: {toasts:?}"
+    );
+    let server = state.cfg.servers[0].clone();
+    assert_eq!(server.software, "Fabric", "{toasts:?}");
+    assert_eq!(server.version, "26.4", "{toasts:?}");
+    assert_eq!(server.jar, "fabric-server-launch.jar", "{toasts:?}");
+    assert!(
+        server.dir.join(&server.jar).is_file(),
+        "the Fabric launcher jar must be installed: {toasts:?}"
+    );
+    assert!(server.dir.join("eula.txt").is_file());
+    for installed in [
+        "fabric-api",
+        "c2me",
+        "cloth-config",
+        "ferritecore",
+        "lithium",
+    ] {
+        assert!(
+            fs::read_dir(server.dir.join("mods"))
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().contains(installed)),
+            "{installed} must be installed into mods/: {toasts:?}"
+        );
+    }
+    for skipped in ["sodium", "iris", "modmenu"] {
+        assert!(
+            !fs::read_dir(server.dir.join("mods"))
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with(skipped)),
+            "client-only {skipped} must be skipped"
+        );
+    }
+    assert!(
+        server.dir.join("config/sodium-options.json").is_file(),
+        "overrides must be applied"
+    );
+    assert!(!server.dir.join("client-overrides").exists());
+    let backups = fs::read_dir(crafthost::backup::backups_dir(&server.dir))
+        .map(|entries| entries.flatten().count())
+        .unwrap_or(0);
+    assert!(
+        backups >= 1,
+        "the modpack install must write a backup first"
+    );
+    let java_exe = cache
+        .join("bin")
+        .join(if cfg!(windows) { "java.exe" } else { "java" });
+    assert!(
+        !java_exe.exists(),
+        "Fabric creation must not download Java before the first start"
+    );
+    // First start: auto Java must download Java 25 and copy it into the server
+    // folder, and the Fabric server with its modpack mods must come online.
+    let mut props = Properties::load(&server.dir);
+    props.set("server-ip", "127.0.0.1");
+    props.save(&server.dir).unwrap();
+    let id = server.id.clone();
+    harness.state_mut().start_server(&id);
+    wait_until(&mut harness, Duration::from_secs(420), |h| {
+        h.state().status_of(&id) == Status::Running
+    });
+    let log = console_text(&harness, &id);
+    assert!(
+        log.contains("Done ("),
+        "the Fabric server with the modpack mods must finish loading:\n{log}"
+    );
+    assert!(
+        java_exe.is_file(),
+        "the first start must download Java 25 into the scratch shared cache"
+    );
+    let runtime_java = java_runtime::runtime_root(&server.dir)
+        .join("bin")
+        .join(if cfg!(windows) { "java.exe" } else { "java" });
+    assert!(
+        runtime_java.is_file(),
+        "the server must launch with its own Java 25 copy in the server folder"
+    );
+    harness.state_mut().stop_server(&id);
+    wait_until(&mut harness, Duration::from_secs(180), |h| {
+        h.state().status_of(&id) == Status::Stopped
+    });
+    let saved = crafthost::model::AppConfig::load();
+    assert!(
+        saved.servers.iter().any(|saved| saved.id == server.id),
+        "the created server must be in the scratch config.json"
+    );
+}
+
+#[test]
 #[ignore = "downloads a Minecraft server jar, needs Java and ~2 GB RAM"]
 fn live_server_flow_through_ui() {
     let _guard = serial();
