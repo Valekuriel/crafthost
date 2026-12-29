@@ -15,7 +15,9 @@ use crate::model::ServerConfig;
 use crate::version::BROWSER_USER_AGENT as UA;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SERVER_BYTES: u64 = 512 * 1024 * 1024;
-const BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+// BuildTools clones several repositories, decompiles Minecraft and compiles
+// with Maven. On a slow network this can pass 30 minutes, so allow an hour.
+const BUILD_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// Official source roots. Tests replace these with loopback or fake values;
 /// production uses the public endpoints only.
@@ -831,7 +833,12 @@ impl BuildToolsRunner for ProcessBuildToolsRunner {
                 Ok(Some(status)) if status.success() => return Ok(()),
                 Ok(Some(status)) => {
                     let tail = read_tail(&log_path);
-                    return Err(format!("BuildTools exited with {status}{tail}"));
+                    let detail = if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n{tail}")
+                    };
+                    return Err(format!("BuildTools exited with {status}.{detail}"));
                 }
                 Ok(None) if cancel.load(Ordering::SeqCst) => {
                     let _ = child.kill();
@@ -844,7 +851,7 @@ impl BuildToolsRunner for ProcessBuildToolsRunner {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!(
-                        "BuildTools timed out after 30 minutes{}",
+                        "BuildTools timed out after 60 minutes{}",
                         read_tail(&log_path)
                     ));
                 }
@@ -869,11 +876,31 @@ fn read_tail(path: &Path) -> String {
     let Ok(bytes) = fs::read(path) else {
         return String::new();
     };
-    let start = bytes.len().saturating_sub(600);
-    String::from_utf8_lossy(&bytes[start..])
+    let start = bytes.len().saturating_sub(16384);
+    let text = String::from_utf8_lossy(&bytes[start..]);
+    let lines: Vec<&str> = text
         .lines()
-        .last()
-        .unwrap_or("")
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    // A Java stack trace ends with `at ...` frames, which say nothing about the
+    // failure. Pick the last real message (for example the exception line).
+    let meaningful = lines
+        .iter()
+        .rev()
+        .find(|line| {
+            let lower = line.to_ascii_lowercase();
+            !lower.starts_with("at ")
+                && !lower.starts_with("suppressed:")
+                && !(lower.starts_with("... ") && lower.ends_with(" more"))
+        })
+        .or_else(|| lines.last())
+        .copied()
+        .unwrap_or("");
+    meaningful
+        .chars()
+        .take(400)
+        .collect::<String>()
         .trim()
         .to_string()
 }
@@ -947,7 +974,22 @@ pub fn buildtools_build(
         cancel,
         &mut |fraction, note| progress(fraction, note),
     ) {
+        // Keep the full BuildTools log after the workspace is removed so the
+        // real failure can still be inspected and reported.
+        let saved_log = cache_root.join(format!(
+            "{}-{}-buildtools.log",
+            flavor.software().to_ascii_lowercase(),
+            game.replace(['/', '\\'], "_")
+        ));
+        let log_path = workspace.join("buildtools.crafthost.log");
+        let saved = log_path.is_file() && fs::copy(&log_path, &saved_log).is_ok();
         let _ = fs::remove_dir_all(&workspace);
+        if saved {
+            return Err(anyhow!(
+                "{error}\nThe full BuildTools log was saved to {}.",
+                saved_log.display()
+            ));
+        }
         return Err(anyhow!(error));
     }
     if cancel.load(Ordering::SeqCst) {

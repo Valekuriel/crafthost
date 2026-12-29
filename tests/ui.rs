@@ -2738,6 +2738,39 @@ fn paper_and_fabric_are_first_class_creation_options_with_java_guidance() {
 }
 
 #[test]
+fn buildtools_dialog_offers_managed_java_when_none_is_installed() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.java_list.clear();
+    let mut harness = harness(app);
+    harness.get_by_label("+ New server").click();
+    harness.run_steps(2);
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Server software")
+        .click();
+    harness.run_steps(2);
+    harness.get_all_by_label("Spigot").last().unwrap().click();
+    harness.run_steps(5);
+    harness.state_mut().new.version = "1.21.4".to_string();
+    harness.run_steps(5);
+    assert_eq!(harness.state().new.server_type, ServerFlavor::Spigot);
+    assert!(harness.state().java_list.is_empty());
+    let label = format!(
+        "Install Java {} automatically",
+        crafthost::loader::required_java_for_game(&harness.state().new.version)
+    );
+    scroll(&mut harness, egui::pos2(600.0, 480.0), -500.0);
+    harness.run_steps(3);
+    harness.get_by_label(&label);
+    assert!(
+        harness.state().toasts.is_empty(),
+        "opening the dialog must not need a failed Create first"
+    );
+}
+
+#[test]
 fn direct_forks_and_proxies_are_selectable_without_a_loader_list() {
     let _guard = serial();
     let _scratch = scratch();
@@ -18407,6 +18440,199 @@ fn live_desktop_mrpack_import_creates_fabric_server_through_ui() {
         saved.servers.iter().any(|saved| saved.id == server.id),
         "the created server must be in the scratch config.json"
     );
+}
+
+#[test]
+#[ignore = "builds Spigot/CraftBukkit with BuildTools and downloads the Paper forks; headless live UI test"]
+fn live_desktop_remaining_loaders_create_and_start() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.java_auto_download = true;
+    app.java_list.clear();
+    // Pufferfish only publishes selected patch versions; 1.21.8 is one of its
+    // supported lines and all other tested servers also publish 1.21.4/1.21.8.
+    for extra in ["1.21.8", "26.3"] {
+        if !app.version_list.iter().any(|version| version.id == extra) {
+            app.version_list.insert(
+                0,
+                VersionEntry {
+                    id: extra.to_string(),
+                    kind: "release".to_string(),
+                    url: String::new(),
+                },
+            );
+        }
+        if !app.releases.iter().any(|version| version == extra) {
+            app.releases.insert(0, extra.to_string());
+        }
+        for flavor in ServerFlavor::ALL {
+            if let Some(catalog) = app.source_versions_cache.get_mut(&flavor) {
+                for list in [&mut catalog.stable, &mut catalog.experimental] {
+                    if !list.iter().any(|version| version == extra) {
+                        list.insert(0, extra.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut harness = harness(app);
+    let only = std::env::var("CRAFTHOST_LIVE_LOADER").ok();
+    for (flavor, game) in [
+        (ServerFlavor::Purpur, "1.21.4"),
+        (ServerFlavor::Pufferfish, "1.21.8"),
+        (ServerFlavor::Leaf, "1.21.4"),
+        // Folia 1.21.4 has only experimental builds; 26.3 is its stable line.
+        (ServerFlavor::Folia, "26.3"),
+        (ServerFlavor::Spigot, "1.21.4"),
+        (ServerFlavor::Bukkit, "1.21.4"),
+    ] {
+        if let Some(only) = only.as_deref() {
+            if !only.eq_ignore_ascii_case(flavor.label()) {
+                continue;
+            }
+        }
+        let name = format!("Live {}", flavor.label());
+        let target = ui_root()
+            .join("servers")
+            .join(format!("live-{}", flavor.label().to_lowercase()));
+        let _ = fs::remove_dir_all(&target);
+        harness.get_by_label("+ New server").click();
+        harness.run_steps(2);
+        replace_text(&mut harness, "Server name", &name);
+        replace_text(
+            &mut harness,
+            "Server folder",
+            &target.to_string_lossy().replace('\\', "/"),
+        );
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Minecraft version")
+            .click();
+        harness.run_steps(2);
+        harness
+            .get_all_by_label(game)
+            .last()
+            .unwrap_or_else(|| panic!("{game} release in the version popup"))
+            .click();
+        harness.run_steps(2);
+        choose_server_software(&mut harness, flavor.label());
+        wait_until(&mut harness, Duration::from_secs(240), |h| {
+            h.state().new.server_type == flavor
+                && h.state().new.version == game
+                && !h.get_by_label("Create server").is_disabled()
+                && (!flavor.needs_loader() || !h.state().loader_catalog.versions.is_empty())
+        });
+        // Forge and BuildTools need the managed Java installed before Create.
+        let required_java = crafthost::loader::required_java_for_game(game);
+        let install_java = format!("Install Java {required_java} automatically");
+        // The Java guidance sits below the loader picker in the scrolling dialog.
+        scroll(&mut harness, egui::pos2(600.0, 480.0), -500.0);
+        harness.run_steps(3);
+        wait_until(&mut harness, Duration::from_secs(90), |h| {
+            h.query_by_label(&install_java).is_some()
+                || (!h.state().java.running()
+                    && h.state()
+                        .java_list
+                        .iter()
+                        .any(|install| install.major().is_some_and(|major| major >= required_java)))
+        });
+        if harness.query_by_label(&install_java).is_some() {
+            harness.get_by_label(&install_java).click();
+            wait_for_jobs(&mut harness, 600_000);
+            wait_until(&mut harness, Duration::from_secs(60), |h| {
+                h.query_by_label(&install_java).is_none()
+            });
+        }
+        harness.state_mut().new.start_after_create = false;
+        harness.state_mut().new.ram = 1024;
+        harness.run_steps(1);
+        harness.get_by_label("Create server").click();
+        wait_for_jobs(&mut harness, 3_600_000);
+        harness.run_steps(2);
+        let state = harness.state();
+        let toasts: Vec<String> = state
+            .toasts
+            .iter()
+            .map(|toast| format!("{} (error={})", toast.text, toast.error))
+            .collect();
+        assert!(
+            state.new.pending.is_none(),
+            "{} creation must settle: {toasts:?}",
+            flavor.label()
+        );
+        assert!(
+            !state.toasts.iter().any(|toast| toast.error),
+            "{} creation must finish without an error toast: {toasts:?}",
+            flavor.label()
+        );
+        let server = state
+            .cfg
+            .servers
+            .iter()
+            .find(|server| server.name == name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{} server must be saved after creation: {toasts:?}",
+                    flavor.label()
+                )
+            })
+            .clone();
+        assert_eq!(server.software, flavor.software(), "{toasts:?}");
+        assert_eq!(server.version, game, "{toasts:?}");
+        assert!(
+            server.dir.join("eula.txt").is_file(),
+            "{} must accept the EULA on creation",
+            flavor.label()
+        );
+        let props = Properties::load(&server.dir);
+        assert!(
+            !server.jar.is_empty() && server.dir.join(&server.jar).is_file(),
+            "{} server jar {} must exist",
+            flavor.label(),
+            server.jar
+        );
+        let mut props = props;
+        props.set("server-ip", "127.0.0.1");
+        props.save(&server.dir).unwrap();
+        let id = server.id.clone();
+        harness.state_mut().start_server(&id);
+        let deadline = Instant::now() + Duration::from_secs(480);
+        loop {
+            harness.step();
+            let status = harness.state().status_of(&id);
+            if status == Status::Running {
+                break;
+            }
+            if status == Status::StoppedUnexpectedly
+                || (status == Status::Stopped && Instant::now() > deadline)
+            {
+                panic!(
+                    "{} did not reach Done:\n{}",
+                    flavor.label(),
+                    console_text(&harness, &id)
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{} did not reach Running within 480 s:\n{}",
+                flavor.label(),
+                console_text(&harness, &id)
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let log = console_text(&harness, &id);
+        assert!(
+            log.contains("Done ("),
+            "{} must finish loading with Done (:\n{log}",
+            flavor.label()
+        );
+        harness.state_mut().stop_server(&id);
+        wait_until(&mut harness, Duration::from_secs(180), |h| {
+            h.state().status_of(&id) == Status::Stopped
+        });
+        println!("LIVE_LOADER_OK {}", flavor.label());
+    }
 }
 
 #[test]

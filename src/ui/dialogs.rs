@@ -3691,6 +3691,21 @@ impl App {
                                     .size(10.5)
                                     .color(theme::red()),
                                 );
+                                // A fresh install has no Java at all; offer the
+                                // managed install here too, not only when older
+                                // runtimes exist.
+                                if theme::ghost_button(
+                                    ui,
+                                    &format!(
+                                        "Install Java {} automatically",
+                                        if exact_java8 { 8 } else { required }
+                                    ),
+                                )
+                                .clicked()
+                                {
+                                    install_java_major =
+                                        Some(if exact_java8 { 8 } else { required });
+                                }
                             }
                         } else if !compatible {
                             ui.label(
@@ -3723,6 +3738,72 @@ impl App {
                                 .color(theme::muted()),
                             );
                         }
+                    }
+                }
+
+                // Spigot and Bukkit compile through BuildTools, so they need
+                // a matching JDK before Create. Their guidance must also show
+                // when no loader list is rendered above.
+                if self.new.server_type.is_buildtools()
+                    && !self.new.version.trim().is_empty()
+                {
+                    let flavor = self.new.server_type;
+                    let required = crate::loader::required_java_for_game(&self.new.version);
+                    let exact_java8 = required == 8;
+                    let requirement = if exact_java8 {
+                        "Java 8".to_string()
+                    } else {
+                        format!("Java {required} or newer")
+                    };
+                    let compatible = self.java_list.iter().any(|install| {
+                        install
+                            .major()
+                            .map(|major| if exact_java8 { major == 8 } else { major >= required })
+                            .unwrap_or(false)
+                    });
+                    let auto_major = if exact_java8 { 8 } else { required };
+                    if !compatible {
+                        let text = if self.java_list.is_empty() {
+                            if self.java.running() {
+                                "Detecting Java for the installer...".to_string()
+                            } else {
+                                format!(
+                                    "No Java runtime found. {} needs {requirement} for Minecraft {}.",
+                                    flavor.label(),
+                                    self.new.version
+                                )
+                            }
+                        } else {
+                            format!(
+                                "No installed Java meets the {requirement} requirement for Minecraft {}. Install it here; no manual download is needed.",
+                                self.new.version
+                            )
+                        };
+                        let color = if self.java_list.is_empty() && self.java.running() {
+                            theme::muted()
+                        } else {
+                            theme::red()
+                        };
+                        ui.label(RichText::new(text).size(10.5).color(color));
+                        if !self.java.running()
+                            && (self.java_list.is_empty() || !compatible)
+                            && theme::ghost_button(
+                                ui,
+                                &format!("Install Java {auto_major} automatically"),
+                            )
+                            .clicked()
+                        {
+                            install_java_major = Some(auto_major);
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "Uses the official {} installer; {requirement} is required.",
+                                flavor.label()
+                            ))
+                            .size(10.0)
+                            .color(theme::muted()),
+                        );
                     }
                 }
 
