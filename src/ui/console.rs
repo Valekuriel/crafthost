@@ -115,55 +115,86 @@ impl App {
         };
 
         let mobile = theme::is_mobile(ui.ctx());
+        // The narrow phone input is only about 160 points wide, so keep its
+        // hint short enough to read completely instead of ending mid-word.
+        let input_hint = if mobile && can_control && !offline {
+            match status {
+                Status::Stopped | Status::StoppedUnexpectedly => "Start the server first",
+                Status::Starting => "Waiting for server",
+                Status::Running if !can_type => "Restart to type",
+                Status::RunningUntracked => "Restart to type",
+                Status::Running => "Command, e.g. say hi",
+                Status::Stopping => "Stopping",
+            }
+        } else {
+            input_hint
+        };
         let mut console_label = None;
-        ui.horizontal_wrapped(|ui| {
-            let heading = ui.label(
+        let status_color = if offline {
+            theme::red()
+        } else {
+            match status {
+                Status::Starting | Status::Stopping => theme::accent(),
+                Status::StoppedUnexpectedly => theme::red(),
+                _ => theme::muted(),
+            }
+        };
+        let heading_text = |ui: &mut egui::Ui| {
+            ui.label(
                 RichText::new("Live console")
                     .size(if mobile { 12.5 } else { 13.0 })
                     .strong()
                     .color(theme::text()),
-            );
-            ui.label(
-                RichText::new(format!("{} lines", logs.len()))
-                    .size(11.0)
-                    .color(theme::muted()),
-            );
-            ui.add_space(6.0);
-            ui.label(RichText::new(status_line).size(11.0).color(if offline {
-                theme::red()
-            } else {
-                match status {
-                    Status::Starting | Status::Stopping => theme::accent(),
-                    Status::StoppedUnexpectedly => theme::red(),
-                    _ => theme::muted(),
-                }
-            }));
-            let mut controls = |ui: &mut egui::Ui| {
-                if theme::ghost_button(ui, "Clear").clicked() {
-                    clear = true;
-                }
-                if theme::ghost_button(ui, "Copy").clicked() {
-                    let text = logs
-                        .iter()
-                        .map(|l| l.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    ui.ctx().copy_text(text);
-                }
-                if theme::ghost_button(ui, "Load latest.log").clicked() {
-                    load_history = true;
-                }
-                ui.checkbox(&mut self.autoscroll, "Follow output");
-            };
-            if mobile {
-                controls(ui);
-            } else {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    controls(ui);
-                });
+            )
+        };
+        let mut buttons = |ui: &mut egui::Ui| {
+            if theme::ghost_button(ui, "Clear").clicked() {
+                clear = true;
             }
-            console_label = Some(heading.id);
-        });
+            if theme::ghost_button(ui, "Copy").clicked() {
+                let text = logs
+                    .iter()
+                    .map(|l| l.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ui.ctx().copy_text(text);
+            }
+            if theme::ghost_button(ui, "Load latest.log").clicked() {
+                load_history = true;
+            }
+        };
+        if mobile {
+            // On a narrow phone the status and controls get their own rows.
+            // In one wrapped row the last button sat past the right edge.
+            ui.horizontal(|ui| {
+                let heading = heading_text(ui);
+                console_label = Some(heading.id);
+                ui.label(
+                    RichText::new(format!("{} lines", logs.len()))
+                        .size(11.0)
+                        .color(theme::muted()),
+                );
+            });
+            ui.label(RichText::new(status_line).size(11.0).color(status_color));
+            ui.horizontal_wrapped(|ui| buttons(ui));
+            ui.checkbox(&mut self.autoscroll, "Follow output");
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                let heading = heading_text(ui);
+                ui.label(
+                    RichText::new(format!("{} lines", logs.len()))
+                        .size(11.0)
+                        .color(theme::muted()),
+                );
+                ui.add_space(6.0);
+                ui.label(RichText::new(status_line).size(11.0).color(status_color));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    buttons(ui);
+                    ui.checkbox(&mut self.autoscroll, "Follow output");
+                });
+                console_label = Some(heading.id);
+            });
+        }
         let console_label = console_label.unwrap_or_else(|| ui.id().with("live-console"));
 
         if let Some(note) = crashed_note {
@@ -206,7 +237,7 @@ impl App {
         }
 
         // Space kept for the input row, its spacing and the quick-command row.
-        let footer_height = 96.0;
+        let footer_height = if mobile { 116.0 } else { 96.0 };
         let log_height = (ui.available_height() - footer_height).max(140.0);
 
         egui::Frame::new()

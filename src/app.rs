@@ -16064,17 +16064,7 @@ impl App {
                     ui.label(RichText::new(&cfg.name).size(9.5).color(theme::text()));
                 });
                 ui.add_space(4.0);
-                let title_chips = |ui: &mut egui::Ui| {
-                    ui.label(
-                        RichText::new(&cfg.name)
-                            .size(if theme::is_mobile(ui.ctx()) {
-                                18.0
-                            } else {
-                                22.0
-                            })
-                            .strong()
-                            .color(theme::text_strong()),
-                    );
+                let status_chips = |ui: &mut egui::Ui| {
                     theme::chip(ui, status.label(), status.color());
                     // A start/stop is not a background job, so give the
                     // status chip a moving indicator of its own instead
@@ -16091,6 +16081,8 @@ impl App {
                     {
                         theme::chip(ui, &cfg.software, theme::muted());
                     }
+                };
+                let runtime_chips = |ui: &mut egui::Ui| {
                     theme::chip(ui, &format!("port {port}"), theme::muted());
                     if view_only {
                         theme::chip(ui, "View only", theme::blue());
@@ -16103,11 +16095,32 @@ impl App {
                         }
                     }
                 };
+                let title_label = |ui: &mut egui::Ui| {
+                    ui.label(
+                        RichText::new(&cfg.name)
+                            .size(if theme::is_mobile(ui.ctx()) {
+                                18.0
+                            } else {
+                                22.0
+                            })
+                            .strong()
+                            .color(theme::text_strong()),
+                    );
+                };
                 let server_info = |ui: &mut egui::Ui| {
                     if theme::is_mobile(ui.ctx()) {
-                        ui.horizontal_wrapped(|ui| title_chips(ui));
+                        // A narrow phone has no room for the name and all
+                        // chips on one line. Give the chips their own two
+                        // short rows so none is squeezed off the right edge.
+                        title_label(ui);
+                        ui.horizontal_wrapped(|ui| status_chips(ui));
+                        ui.horizontal_wrapped(|ui| runtime_chips(ui));
                     } else {
-                        ui.horizontal(|ui| title_chips(ui));
+                        ui.horizontal(|ui| {
+                            title_label(ui);
+                            status_chips(ui);
+                            runtime_chips(ui);
+                        });
                     }
                     ui.label(
                         RichText::new(cfg.dir.to_string_lossy().to_string())

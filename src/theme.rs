@@ -1231,7 +1231,13 @@ pub fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
         .corner_radius(egui::CornerRadius::ZERO)
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(10.0).color(color).strong());
+            // Keep a chip on one line. In a wrapped row egui must move a chip
+            // that does not fit to the next line instead of squeezing its text
+            // letter by letter into the last few pixels (seen on narrow phones).
+            ui.add(
+                egui::Label::new(egui::RichText::new(text).size(10.0).color(color).strong())
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            );
         })
         .response
 }
