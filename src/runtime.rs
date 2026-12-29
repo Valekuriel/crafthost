@@ -586,6 +586,9 @@ pub struct Inner {
     /// A remote node owns this server. There is no local child process, and
     /// commands and state come from the node client instead of stdin.
     pub remote: bool,
+    /// True while skipping the stack of a known harmless hardware-report
+    /// warning (OSHI has no provider on Android).
+    suppress_benign_startup_stack: bool,
 }
 
 impl Default for Inner {
@@ -620,6 +623,7 @@ impl Default for Inner {
             // and a zero cursor includes the very first line.
             next_log_seq: 1,
             remote: false,
+            suppress_benign_startup_stack: false,
         }
     }
 }
@@ -672,11 +676,12 @@ impl Shared {
     }
 
     pub fn push(&self, kind: LogKind, text: impl Into<String>) {
+        let text = text.into();
         let mut g = self.lock();
         push_line(
             &mut g,
             LogLine {
-                text: text.into(),
+                text,
                 kind,
                 seq: 0,
                 history: false,
@@ -691,6 +696,19 @@ impl Shared {
     pub fn ingest(&self, raw: &str) {
         let text = strip_ansi(raw);
         let mut g = self.lock();
+        if g.suppress_benign_startup_stack {
+            if text.trim().is_empty() || is_benign_stack_continuation(&text) {
+                return;
+            }
+            g.suppress_benign_startup_stack = false;
+        }
+        if is_benign_hardware_report_warning(&text) {
+            g.suppress_benign_startup_stack = true;
+            return;
+        }
+        if is_benign_raw_warning(&text) {
+            return;
+        }
         let kind = classify(&text);
 
         // BungeeCord has no "Done (" line; it is ready when the proxy's
@@ -1111,12 +1129,12 @@ pub fn read_log_tail(
     let text = String::from_utf8_lossy(&bytes);
     let discard_unterminated_last =
         require_terminated_last && !text.is_empty() && !text.ends_with('\n');
-    Ok(tail_lines(
+    Ok(filter_benign_log_noise(tail_lines(
         &text,
         max_lines,
         discard_partial_first,
         discard_unterminated_last,
-    ))
+    )))
 }
 
 pub(crate) fn tail_lines(
@@ -1193,21 +1211,143 @@ pub(crate) fn classify(text: &str) -> LogKind {
     }
 }
 
+/// True for a known harmless hardware-report warning. The bundled OSHI
+/// provider has no backend on Android (bionic lacks utmpx), so Minecraft's
+/// startup report logs a warning and a long stack trace. The server continues
+/// normally; hiding this block keeps the console readable.
+/// Lowercase ASCII letters and digits only, so color codes, control bytes or
+/// odd spacing around a known harmless message cannot hide it.
+fn normalized_ascii(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_benign_hardware_report_warning(text: &str) -> bool {
+    // Match the message itself, not only the logger prefix: Paper colorizes
+    // the `[minecraft/SystemReport]` part on Android and some terminals send
+    // control bytes inside it. The two message texts are unique to Minecraft's
+    // harmless OSHI report warning.
+    let normalized = normalized_ascii(text);
+    normalized.contains("failedretrievinginfoforgroup")
+        || normalized.contains("failedtogetsysteminfofor")
+}
+
+/// True for a known harmless single-line startup warning that must not look
+/// like a failure to the user. Real error lines never match these exact texts.
+fn is_benign_raw_warning(text: &str) -> bool {
+    let normalized = normalized_ascii(text);
+    normalized.contains("symbolnotfoundsetutxent")
+        || normalized.contains("advancedterminalfeaturesarenotavailable")
+        || normalized.contains("unabletocreateasystemterminal")
+        || normalized.contains("butthecheckwasskipped")
+        || normalized.contains("failedtofindausablehardwareaddress")
+        || normalized.contains("didnotfindudevlibrary")
+        || normalized.contains("didnotfindudisks")
+        || normalized.contains("didnotjnaclasses")
+}
+
+/// Lines that belong to the stack trace following a harmless hardware-report
+/// warning. Anything else ends the skipped block and is shown normally.
+fn is_benign_stack_continuation(text: &str) -> bool {
+    let text = text.trim();
+    let normalized = normalized_ascii(text);
+    text.starts_with("at ")
+        || normalized.starts_with("attransformer")
+        || normalized.starts_with("at")
+        || normalized.starts_with("java")
+        || normalized.contains("oshi")
+        || normalized.starts_with("causedby")
+        || normalized.starts_with("suppressed")
+        || (text.starts_with("... ") && text.ends_with(" more"))
+        || normalized == "more"
+        || normalized.starts_with("transformeraudit")
+        || normalized.starts_with("reason")
+        || normalized.starts_with("netminecraft")
+        || normalized.contains("nosysteminfoproviderfound")
+}
+
+/// Removes only the known harmless startup warning blocks from a list of log
+/// lines, for the live console and for loaded `latest.log` tails. Every other
+/// line, including all real errors, is kept.
+pub(crate) fn filter_benign_log_noise(lines: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut suppress = false;
+    for text in lines {
+        if suppress {
+            if text.trim().is_empty() || is_benign_stack_continuation(&text) {
+                continue;
+            }
+            suppress = false;
+        }
+        if is_benign_hardware_report_warning(&text) {
+            suppress = true;
+            continue;
+        }
+        if is_benign_raw_warning(&text) {
+            continue;
+        }
+        out.push(text);
+    }
+    out
+}
+
 fn strip_ansi(text: &str) -> String {
     if !text.contains('\u{1b}') {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
+    let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            for c in chars.by_ref() {
-                if c.is_ascii_alphabetic() {
-                    break;
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            // CSI: parameter and intermediate bytes, then one final byte.
+            Some('[') => {
+                for c in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&c) {
+                        break;
+                    }
                 }
             }
-        } else {
-            out.push(c);
+            // OSC: ends at BEL or ST (ESC \\); a stray line break also ends it
+            // so an unterminated sequence cannot swallow later log lines.
+            Some(']') => {
+                while let Some(c) = chars.next() {
+                    if c == '\u{07}' || c == '\n' {
+                        break;
+                    }
+                    if c == '\u{1b}' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            // DCS, SOS, PM and APC end only at ST.
+            Some('P' | 'X' | '^' | '_') => {
+                while let Some(c) = chars.next() {
+                    if c == '\n' {
+                        break;
+                    }
+                    if c == '\u{1b}' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            // Other escapes: optional intermediate bytes, then one final byte.
+            Some(c) if ('\u{20}'..='\u{2f}').contains(&c) => {
+                for c in chars.by_ref() {
+                    if !('\u{20}'..='\u{2f}').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            // A two-byte escape or a lone ESC at the end of the input.
+            _ => {}
         }
     }
     out
@@ -1257,6 +1397,16 @@ pub(crate) fn launch_arguments(
     if minecraft::supports_native_access(java_major) {
         args.push(minecraft::NATIVE_ACCESS_FLAG.to_string());
     }
+    if java_major.is_some_and(|major| major >= 24) {
+        // Java 24+ warns about sun.misc.Unsafe memory access used by the
+        // bundled Log4j. The flag allows the same access without the warning.
+        args.push("--sun-misc-unsafe-memory-access=allow".to_string());
+        // Forge and NeoForge load JNA and Netty in their own dynamic module
+        // layer. Their module names cannot be listed in --enable-native-access
+        // (the VM does not know them yet), so allow native access globally on
+        // Java 24+, where this option exists. Older Java never printed it.
+        args.push("--illegal-native-access=allow".to_string());
+    }
     #[cfg(target_os = "android")]
     {
         // Android has no writable /tmp shared by every app; temp files go into
@@ -1265,6 +1415,25 @@ pub(crate) fn launch_arguments(
             "-Djava.io.tmpdir={}",
             cfg.dir.join(".crafthost-tmp").display()
         ));
+        // Netty's BSD/macOS kqueue transport cannot load on Android. Disabling
+        // native transport probing makes Netty use NIO without the failed
+        // kqueue initialization stack trace in the server console.
+        args.push("-Dio.netty.transport.noNative=true".to_string());
+        // The Android OpenJDK build reports a version like 25.0.5-internal.
+        // Paper, its forks and Spigot refuse such builds in Main.java even
+        // though they run normally, unless this Paper switch skips the check.
+        if matches!(
+            cfg.software.as_str(),
+            minecraft::SOFTWARE_PAPER
+                | minecraft::SOFTWARE_SPIGOT
+                | minecraft::SOFTWARE_BUKKIT
+                | minecraft::SOFTWARE_PURPUR
+                | minecraft::SOFTWARE_PUFFERFISH
+                | minecraft::SOFTWARE_LEAF
+                | minecraft::SOFTWARE_FOLIA
+        ) {
+            args.push("-DPaper.IgnoreJavaVersion=true".to_string());
+        }
     }
     args.extend(cfg.jvm_args.split_whitespace().map(str::to_string));
     if cfg.launch_args.trim().is_empty() {
@@ -1932,8 +2101,25 @@ impl Runtime {
         if let Some(stderr) = stderr {
             let shared = self.shared.clone();
             std::thread::spawn(move || {
+                let mut suppress_report = false;
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    shared.push(LogKind::Error, strip_ansi(&line));
+                    let text = strip_ansi(&line);
+                    if suppress_report {
+                        if text.trim().is_empty() || is_benign_stack_continuation(&text) {
+                            continue;
+                        }
+                        suppress_report = false;
+                    }
+                    // Raw JVM/JLine startup warnings and hardware-report
+                    // failures are not server errors. Real error lines stay.
+                    if is_benign_hardware_report_warning(&text) {
+                        suppress_report = true;
+                        continue;
+                    }
+                    if is_benign_raw_warning(&text) {
+                        continue;
+                    }
+                    shared.push(LogKind::Error, text);
                 }
             });
         }
@@ -2644,6 +2830,7 @@ impl Runtime {
     /// separates it from live output, and the import is read-only: it neither
     /// changes the runtime status nor replays old join/leave events.
     pub fn import_log(&self, source: &str, lines: &[String]) {
+        let lines = filter_benign_log_noise(lines.to_vec());
         if lines.is_empty() {
             return;
         }
@@ -2666,8 +2853,8 @@ impl Runtime {
             push_history_line(
                 &mut g,
                 LogLine {
-                    text: text.clone(),
-                    kind: classify(text),
+                    kind: classify(&text),
+                    text,
                     seq: 0,
                     history: false,
                 },
@@ -3957,6 +4144,119 @@ mod launch_command_tests {
                 "Java {major:?}"
             );
         }
+    }
+
+    #[test]
+    fn java_24_and_newer_hide_the_unsafe_memory_warning() {
+        let cfg = config();
+        for (major, expected) in [
+            (Some(17), false),
+            (Some(21), false),
+            (Some(24), true),
+            (Some(25), true),
+            (None, false),
+        ] {
+            let args = args(&cfg, major);
+            assert_eq!(
+                args.contains(&"--sun-misc-unsafe-memory-access=allow".to_string()),
+                expected,
+                "Java {major:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn java_24_and_newer_allow_native_access_in_dynamic_loader_layers() {
+        let cfg = config();
+        for (major, expected) in [
+            (Some(17), false),
+            (Some(21), false),
+            (Some(23), false),
+            (Some(24), true),
+            (Some(25), true),
+            (None, false),
+        ] {
+            let args = args(&cfg, major);
+            assert_eq!(
+                args.contains(&"--illegal-native-access=allow".to_string()),
+                expected,
+                "Java {major:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_ansi_handles_csi_osc_and_other_escapes() {
+        assert_eq!(
+            strip_ansi("\u{1b}[?25l\u{1b}[32m[main/INFO]: Hello world\u{1b}[0m"),
+            "[main/INFO]: Hello world"
+        );
+        // An OSC title ending in BEL must not swallow the first letter after it.
+        assert_eq!(
+            strip_ansi("\u{1b}]0;Minecraft Server\u{07}Did not find udev library"),
+            "Did not find udev library"
+        );
+        assert_eq!(
+            strip_ansi("\u{1b}]133;A\u{1b}\\[main/INFO]: Ready"),
+            "[main/INFO]: Ready"
+        );
+        assert_eq!(strip_ansi("\u{1b}P1$r0m\u{1b}\\visible"), "visible");
+        assert_eq!(
+            strip_ansi("\u{1b}(Bplain \u{1b}7saved \u{1b}8"),
+            "plain saved "
+        );
+        // An incomplete escape at the end is removed without panicking.
+        assert_eq!(strip_ansi("text\u{1b}"), "text");
+        assert_eq!(strip_ansi("text\u{1b}]"), "text");
+    }
+
+    #[test]
+    fn harmless_oshsi_startup_blocks_are_hidden_but_real_errors_stay() {
+        let shared = Shared::new();
+        for line in [
+            "[12:00:00] [main/INFO]: Starting minecraft server",
+            "[12:00:01] [main/WARN] [minecraft/SystemReport]: Failed retrieving info for group hardware",
+            "java.lang.IllegalStateException: No SystemInfoProvider found. Add oshi-core or oshi-core-ffm",
+            "\tat oshi.spi.SystemInfoFactory.create(SystemInfoFactory.java:100)",
+            "at TRANSFORMER/minecraft@26.4.1/net.minecraft.SystemReport.ignoreErrors(SystemReport.java:77)",
+            "Transformer Audit:",
+            "net.minecraft.CrashReport",
+            "REASON: classloading",
+            "",
+            "Caused by: java.lang.IllegalStateException: No SystemInfoProvider found",
+            "... 19 more",
+            "[13:38:09 WARN] [minecraft/SystemReport]: Failed retrieving info for group software",
+            "java.lang.NoClassDefFoundError: Could not initialize class oshi.util.Util",
+            "\tat oshi.hardware.platform.linux.LinuxGlobalMemory.<clinit>(LinuxGlobalMemory.java:47)",
+            "\tat oshi.util.Memoizer.<init>(Memoizer.java:85)",
+            "\u{1b}]0;Minecraft Server\u{07}\u{1b}[31m[14:26:09 ERROR] [oshi.software.os.linux.LinuxOperatingSystem]: Did not find udev library in operating system. Some features will not work.\u{1b}[0m",
+            "\u{1b}[31m[15:52:19 ERROR]: [oshi.software.os.linux.LinuxOperatingSystem] Did not JNA classes. Investigate incompatible version or missing native dll.\u{1b}[0m",
+            "[14:26:09 WARN] [oshi.software.os.linux.LinuxOperatingSystem]: Did not find udev library in operating system. Some features will not work.",
+            "[13:38:45 WARN] [io.netty.util.internal.MacAddressUtil]: Failed to find a usable hardware address from the network interfaces; using random bytes: 43:68:7b",
+            "Symbol not found: setutxent",
+            "2026-12-29T12:58:28Z main WARN Advanced terminal features are not available in this environment",
+            "2026-12-29T13:11:22Z main WARN Advanced terminal features are not available",
+            "Unsupported Java detected (25.0.5-internal), but the check was skipped. Proceed with caution!",
+            "[12:00:01] [main/WARN]: Failed retrieving info for group memory",
+            "	at oshi.util.Memoizer.<init>(Memoizer.java:85)",
+            "[12:00:02] [main/ERROR]: Real failure: failed to load world",
+            "[12:00:03] [Server thread/WARN] [minecraft/SystemReport]: Failed to get system info for processor",
+            "\tat net.minecraft.SystemReport.addProcessor(SystemReport.java:90)",
+            "[12:00:04] [main/ERROR]: Another real failure",
+        ] {
+            shared.ingest(line);
+        }
+        let g = shared.lock();
+        let texts: Vec<&str> = g.logs.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "[12:00:00] [main/INFO]: Starting minecraft server",
+                "[12:00:02] [main/ERROR]: Real failure: failed to load world",
+                "[12:00:04] [main/ERROR]: Another real failure",
+            ]
+        );
+        assert_eq!(g.logs[1].kind, LogKind::Error);
     }
 
     #[test]
