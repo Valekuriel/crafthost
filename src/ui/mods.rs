@@ -83,13 +83,27 @@ impl App {
                 .unwrap_or_else(|| cfg.node_id.trim().to_string());
             ui.label(RichText::new("Mods & Plugins").size(16.0).strong());
             ui.add_space(5.0);
+            if cfg!(target_os = "android") {
+                ui.label(
+                    RichText::new(format!(
+                        "This server runs on another computer ({node_name}). Mods and plugins for it are managed in the Crafthost web panel on the main computer: open that panel, select this server and open its Mods & Plugins tab. The Android app has no web panel, so it cannot browse or change mods and plugins on that node."
+                    ))
+                    .size(12.0)
+                    .color(theme::text()),
+                );
+                return;
+            }
             ui.label(
                 RichText::new(format!(
-                    "Mods & Plugins for a server on another node ({node_name}) are managed in the web panel. Open this server in the web panel to browse and install content on that node."
+                    "Mods & Plugins for a server on another node ({node_name}) are managed in the web panel. The web panel searches Modrinth and changes content on that node while the node is reachable."
                 ))
                 .size(12.0)
                 .color(theme::text()),
             );
+            ui.add_space(8.0);
+            if theme::primary_button(ui, "Open Mods & Plugins in the web panel").clicked() {
+                self.open_panel(&format!("/?server={}&tab=mods", id));
+            }
             return;
         }
         let available = ContentKind::available_for(&cfg.software);

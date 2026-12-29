@@ -510,9 +510,28 @@
       await loadServers();
       await loadNodes();
       await acceptPendingInvite();
+      await applyDeepLink();
     } catch (_) {
       showLogin();
     }
+  }
+
+  // Opens a server and tab from a link such as /?server=<id>&tab=mods, used by
+  // the desktop Mods & Plugins tab for servers on another node.
+  async function applyDeepLink() {
+    if (!state.user || state.user.must_change_password) return;
+    const params = new URLSearchParams(window.location.search);
+    const serverId = params.get('server') || '';
+    const tab = params.get('tab') || '';
+    if (!serverId) return;
+    if (!state.servers.some((server) => server.id === serverId)) return;
+    const cleanUrl = new URL(window.location.href);
+    cleanUrl.searchParams.delete('server');
+    cleanUrl.searchParams.delete('tab');
+    window.history.replaceState(null, '', `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`);
+    state.selectedId = null;
+    selectServer(serverId);
+    if (tab && document.querySelector(`.tab[data-tab="${tab}"]`)) switchTab(tab);
   }
 
   async function acceptPendingInvite() {
@@ -559,6 +578,7 @@
         await loadServers();
         await loadNodes();
         await acceptPendingInvite();
+        await applyDeepLink();
       }
     } catch (error) {
       showLoginError(error.message);

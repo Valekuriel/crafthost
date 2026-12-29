@@ -251,6 +251,12 @@ test taps fixed coordinates for this screen size.
 
 ## Last verified runs
 
+On 29 December 2026 the new 0.5.0 items were checked on the headless emulator `Medium_Phone_API_37.0` with a fresh release APK built from the current source:
+
+- **`.mrpack` picker:** a small `fps.mrpack` was pushed to `/sdcard/Download`. In the new-server dialog, **Import modpack (.mrpack)** opened the Android file picker, listed `fps.mrpack` as selectable and returned to the dialog with the preview: FPS Modpack 3.5, Fabric 26.4, loader 0.20.1, 5 server files and 8 client-only files skipped. **Create server** created `fps-modpack` in the app-private folder, installed Java 25 automatically (37.3 MB), downloaded the Fabric loader and the five server mods, applied the overrides and started the server to **Online**.
+- **Mods & Plugins list:** the tab showed the live Modrinth search (23 results for Fabric 26.4), the categories, filters and the **Installed** list with all five pack mods in `mods/` (c2me, cloth-config, fabric-api, ferritecore, lithium) and their Delete/Disable actions.
+- **Open on Modrinth:** opening Fabric API in the browse list and tapping **Open on Modrinth** started Chrome on `https://modrinth.com/mod/fabric-api`.
+
 On 26 December 2026 the Android side was checked again on the headless
 emulator `Medium_Phone_API_37.0` (x86_64, API 37, Java 25):
 

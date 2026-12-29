@@ -983,14 +983,20 @@ mod tests {
         let base = "https://api.modrinth.com/v2";
         let cancel = AtomicBool::new(false);
 
-        let install_real = |slug: &str, version_id: &str, target: &Path, scratch_root: &Path| {
+        let install_real = |slug: &str,
+                            version_id: &str,
+                            target: &Path,
+                            scratch_root: &Path,
+                            server_pack: bool| {
             let project = content_source::project_info(base, slug).unwrap();
             let versions = content_source::project_versions(base, slug).unwrap();
-            assert_eq!(
-                content_source::server_part(ContentKind::Modpacks, &project, &versions),
-                ServerPart::HasServerPart,
-                "{slug} must declare a server part"
-            );
+            if server_pack {
+                assert_eq!(
+                    content_source::server_part(ContentKind::Modpacks, &project, &versions),
+                    ServerPart::HasServerPart,
+                    "{slug} must declare a server part"
+                );
+            }
             let version = versions
                 .iter()
                 .find(|version| version.id == version_id)
@@ -1038,7 +1044,7 @@ mod tests {
         // Hermitcraft Server 1.0.2 for Fabric 1.21.4: common overrides carry
         // root datapacks, server-overrides carry the Fabric server launcher
         // and start scripts.
-        let result = install_real("hermitcraft", "8WxsDORG", &server_dir, &scratch_root);
+        let result = install_real("hermitcraft", "8WxsDORG", &server_dir, &scratch_root, true);
         assert_eq!(result.installed_files, 21);
         assert_eq!(result.installed_overrides, 24);
         assert_eq!(result.skipped_client_only, 0);
@@ -1057,7 +1063,7 @@ mod tests {
         // never be copied into the server folder; only its listed server files
         // are installed.
         let fastly = scratch_root.join("fastly-server");
-        let result = install_real("fastly-optimised", "ywm5IaoC", &fastly, &scratch_root);
+        let result = install_real("fastly-optimised", "ywm5IaoC", &fastly, &scratch_root, true);
         assert_eq!(result.installed_files, 9);
         assert_eq!(result.installed_overrides, 0);
         assert!(fastly.join("mods/fabric-api-0.119.4+1.21.4.jar").is_file());
@@ -1065,6 +1071,18 @@ mod tests {
             .join("mods/vulkanMod-android-libs-0.2.0.jar")
             .exists());
         assert!(!fastly.join("client-overrides").exists());
+
+        // FPS Modpack 3.5 for Fabric 26.4 is a small pack: five server files,
+        // eight client-only files skipped and six overrides.
+        let fps = scratch_root.join("fps-server");
+        let result = install_real("fps", "NzXwW6X3", &fps, &scratch_root, false);
+        assert_eq!(result.installed_files, 5);
+        assert_eq!(result.installed_overrides, 6);
+        assert_eq!(result.skipped_client_only, 8);
+        assert!(fps.join("mods/fabric-api-0.169.3+26.4.jar").is_file());
+        assert!(!fps.join("mods/sodium-fabric-0.9.4+26.4.jar").exists());
+        assert!(fps.join("config/sodium-options.json").is_file());
+        assert!(!fps.join("client-overrides").exists());
         let _ = fs::remove_dir_all(scratch_root);
     }
 

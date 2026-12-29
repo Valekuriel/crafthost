@@ -9536,7 +9536,13 @@ fn remote_server_mods_tab_points_to_the_web_panel() {
     let mut harness = harness(app);
     harness.run_steps(2);
     harness.get_by_label(
-        "Mods & Plugins for a server on another node (Build box) are managed in the web panel. Open this server in the web panel to browse and install content on that node.",
+        "Mods & Plugins for a server on another node (Build box) are managed in the web panel. The web panel searches Modrinth and changes content on that node while the node is reachable.",
+    );
+    assert!(
+        harness
+            .query_by_label("Open Mods & Plugins in the web panel")
+            .is_some(),
+        "a remote server must offer the web panel button for Mods & Plugins"
     );
     assert!(harness.query_by_label("Browse content").is_none());
     assert!(!remote_dir.exists(), "the local folder must not be touched");

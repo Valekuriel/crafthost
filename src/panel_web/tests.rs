@@ -4877,6 +4877,7 @@ fn about_whats_new_update_check_and_origin_guards_work() {
         "if (saved) $('update-check').click();",
         "appearance-button",
         "openAbout(true)",
+        "applyDeepLink",
     ] {
         assert!(js.contains(marker), "missing {marker} in panel.js");
     }
