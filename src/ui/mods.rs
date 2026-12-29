@@ -1092,19 +1092,22 @@ fn middle(
         ui.label(RichText::new(error).size(11.0).color(theme::red()));
     }
     if browse.fallback {
-        ui.horizontal(|ui| {
-            ui.label(
+        // Wrap the explanation on narrow phone screens and keep the Retry
+        // button on its own line so neither is clipped at the right edge.
+        ui.add(
+            egui::Label::new(
                 RichText::new(
                     "Modrinth is unreachable. Showing the built-in curated list for this server; \
                      project details, installs and update checks need the Modrinth API.",
                 )
                 .size(10.5)
                 .color(theme::accent()),
-            );
-            if theme::ghost_button(ui, "Retry Modrinth").clicked() {
-                actions.push(Action::RetrySearch);
-            }
-        });
+            )
+            .wrap(),
+        );
+        if theme::ghost_button(ui, "Retry Modrinth").clicked() {
+            actions.push(Action::RetrySearch);
+        }
     }
     if browse.detail.is_some() {
         detail(

@@ -7034,6 +7034,52 @@ fn mods_browse_falls_back_to_the_curated_list_when_modrinth_is_offline() {
 }
 
 #[test]
+fn mods_offline_fallback_keeps_the_retry_button_on_a_narrow_phone_screen() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("mods-fallback-narrow");
+    let mut cfg = server_config("mods-fallback-narrow", "Narrow Server", &dir);
+    cfg.software = "Fabric".to_string();
+    cfg.version = "1.21.4".to_string();
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    app.catalog_base = format!("http://127.0.0.1:{port}");
+    let width = 420.0;
+    let mut harness = harness_sized(app, egui::vec2(width, 900.0));
+
+    harness.get_by_label("Mods & Plugins").click();
+    harness.run_steps(2);
+    wait_until(&mut harness, Duration::from_secs(12), |harness| {
+        harness
+            .state()
+            .server_ui
+            .get("mods-fallback-narrow")
+            .is_some_and(|state| {
+                let browse = &state.catalog.browse;
+                browse.searched && !browse.page.running() && browse.fallback
+            })
+    });
+    render(&mut harness);
+    assert!(
+        harness
+            .query_by_label(
+                "Modrinth is unreachable. Showing the built-in curated list for this server; \
+                 project details, installs and update checks need the Modrinth API."
+            )
+            .is_some(),
+        "the fallback explanation must stay readable on a phone screen"
+    );
+    let (x0, _, x1, _) = bounds(&harness, "Retry Modrinth");
+    assert!(
+        x0 >= 0.0 && x1 <= width,
+        "Retry Modrinth must stay inside the phone screen, got {x0}..{x1}"
+    );
+}
+
+#[test]
 fn installed_mod_offers_a_direct_update_button_for_an_available_build() {
     let _guard = serial();
     let _scratch = scratch();
