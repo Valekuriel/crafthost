@@ -1039,7 +1039,17 @@ pub fn run_installer(call: &InstallerCall) -> Result<(), String> {
         .map_err(|error| format!("could not create the installer log: {error}"))?;
     let working_dir = installer_working_dir(call);
     let mut command = minecraft::command(&call.java);
+    // Java's default temp folder is /tmp on Android, which no app can write.
+    // Keep installer temp files inside the staging folder so the installer
+    // works on every platform and they are removed with the staging folder.
+    let installer_tmp = call.dir.join(".crafthost-tmp");
+    if let Err(error) = fs::create_dir_all(&installer_tmp) {
+        return Err(format!(
+            "could not create the installer temp folder: {error}"
+        ));
+    }
     command
+        .arg(format!("-Djava.io.tmpdir={}", installer_tmp.display()))
         .arg("-jar")
         .arg(&call.installer)
         .args(&call.args)
@@ -2112,6 +2122,26 @@ mod tests {
             installer_working_dir(&call),
             Path::new("root/.crafthost-create-id")
         );
+    }
+
+    #[test]
+    fn installer_temp_folder_is_created_inside_the_staging_folder() {
+        let root = scratch("installer-tmp");
+        let call = InstallerCall {
+            java: root.join("no-such-java").to_string_lossy().to_string(),
+            installer: root.join(".crafthost-installer-id.jar"),
+            args: Vec::new(),
+            dir: root.join(".crafthost-create-id"),
+            flavor: ServerFlavor::NeoForge,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let created = run_installer(&call).err();
+        let tmp = call.dir.join(".crafthost-tmp");
+        assert!(
+            tmp.is_dir(),
+            "the installer Java process needs a writable java.io.tmpdir: {created:?}"
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
