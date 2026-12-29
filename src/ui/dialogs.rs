@@ -4,7 +4,7 @@ use egui::{Align2, RichText};
 
 use super::common::{card_header, dialog_auto_focus, help_text};
 
-use crate::app::{suggested_dir, App, DirectCreateRequest, JoinSource};
+use crate::app::{App, DirectCreateRequest, JoinSource};
 use crate::client_provision;
 use crate::firewall;
 use crate::join;
@@ -3277,7 +3277,10 @@ impl App {
                 }
                 theme::field(ui, "Server name", "My Minecraft server", &mut self.new.name);
                 if self.new.dir.trim().is_empty() {
-                    self.new.dir = suggested_dir(&self.new.name).to_string_lossy().to_string();
+                    self.new.dir = self
+                        .suggested_server_dir(&self.new.name)
+                        .to_string_lossy()
+                        .to_string();
                 }
 
                 let folder_label = ui

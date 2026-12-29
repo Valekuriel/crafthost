@@ -1662,6 +1662,9 @@ pub struct App {
     /// Running local web panel, if the desktop app started it. Dropping it
     /// stops the loopback listener.
     pub panel_server: Option<Box<dyn crate::panel_web::RunningPanel>>,
+    /// Overrides the parent folder for new servers. Tests point this into
+    /// their scratch folder so they never write into the real Documents folder.
+    pub default_servers_dir_override: Option<std::path::PathBuf>,
     /// Builds a running panel service. Production starts the real loopback
     /// panel; tests replace it with a small fake.
     pub panel_launcher: PanelLauncher,
@@ -2256,6 +2259,7 @@ impl App {
             hub_open: false,
             notifications_open: false,
             panel_server: None,
+            default_servers_dir_override: None,
             panel_launcher: {
                 let dir = data_dir.clone();
                 Arc::new(move || {
@@ -15338,10 +15342,23 @@ impl App {
     /// The detailed form. The Server Assistant wraps this flow with a Quick
     /// setup and a Guided setup entry; this form stays available for power
     /// users, proxies and the world-import flow.
+    /// Parent folder for new servers: the platform default unless a test set
+    /// an explicit scratch folder.
+    pub fn default_servers_dir(&self) -> std::path::PathBuf {
+        self.default_servers_dir_override
+            .clone()
+            .unwrap_or_else(crate::platform::default_servers_dir)
+    }
+
+    /// Folder for a new server with the given name inside the default parent.
+    pub fn suggested_server_dir(&self, name: &str) -> std::path::PathBuf {
+        self.default_servers_dir().join(sanitize(name))
+    }
+
     pub fn open_new_server(&mut self) {
         self.new.mrpack_preview = None;
         self.new.mrpack_path = None;
-        let base = crate::platform::default_servers_dir();
+        let base = self.default_servers_dir();
         let requested = if self.new.name.trim().is_empty() {
             "My Minecraft server".to_string()
         } else {
@@ -15543,7 +15560,7 @@ impl App {
         if !self.new.open {
             self.open_new_server();
         }
-        let base = crate::platform::default_servers_dir();
+        let base = self.default_servers_dir();
         let requested = if preview.name.trim().is_empty() {
             "Imported modpack".to_string()
         } else {
@@ -15662,7 +15679,7 @@ impl App {
         if name.is_empty() || name.eq_ignore_ascii_case("world") {
             name = "My Minecraft world".to_string();
         }
-        let base = crate::platform::default_servers_dir();
+        let base = self.default_servers_dir();
         let reserved: Vec<u16> = self
             .cfg
             .servers
@@ -17222,11 +17239,6 @@ fn shorten(text: &str, max: usize) -> String {
     let mut shortened: String = text.chars().take(max.saturating_sub(3)).collect();
     shortened.push_str("...");
     shortened
-}
-
-/// Absolute path helper used by the new-server dialog.
-pub fn suggested_dir(name: &str) -> PathBuf {
-    crate::platform::default_servers_dir().join(sanitize(name))
 }
 
 #[cfg(test)]

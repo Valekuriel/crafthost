@@ -526,6 +526,9 @@ fn make_app(ctx: &egui::Context, servers: Vec<ServerConfig>) -> App {
     app.player_faces.set_fetcher(Arc::new(|_| {
         Err("UI tests do not fetch player skins".to_string())
     }));
+    // New-server defaults and modpack imports must stay in the scratch folder,
+    // never in the real Documents/Crafthost servers folder.
+    app.default_servers_dir_override = Some(ui_root().join("servers"));
     app
 }
 
