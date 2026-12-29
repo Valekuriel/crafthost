@@ -1567,20 +1567,28 @@ mod tests {
 
     #[test]
     fn loader_network_failures_name_the_next_step() {
+        // Accept one connection and close it without a response. Dropping a
+        // bound listener instead would free its port, and a parallel test's
+        // mock server could then take that port and answer the request.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let server = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+        });
         let sources = Sources {
             fabric: format!("http://127.0.0.1:{port}/fabric/v2"),
             ..Sources::default()
         };
         let error = fetch_catalog(ServerFlavor::Fabric, "1.21.4", &sources)
-            .expect_err("a closed local port must fail");
+            .expect_err("a dropped local connection must fail");
         let text = format!("{error:#}");
         assert!(
             text.contains("check your internet connection or firewall"),
             "the network error should name the next step: {text}"
         );
+        server.join().unwrap();
     }
 
     #[test]
