@@ -935,7 +935,7 @@ fn render(
     remote: bool,
     actions: &mut Vec<Action>,
 ) -> bool {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Browse").size(17.0).strong());
         theme::chip(ui, "Modrinth", theme::accent());
         theme::chip(ui, &format!("Minecraft {server_version}"), theme::muted());
@@ -948,6 +948,31 @@ fn render(
         }
     });
     ui.add_space(2.0);
+    if theme::is_mobile(ui.ctx()) {
+        // Phones have no room for the three desktop columns. Put the
+        // categories in one wrapping row, tuck the filters into a collapsed
+        // section, and give the Modrinth list the full screen width.
+        categories_inline(ui, browse, available, actions);
+        ui.add_space(2.0);
+        egui::CollapsingHeader::new(RichText::new("Filters").size(11.0).color(theme::muted()))
+            .default_open(false)
+            .show(ui, |ui| filters(ui, browse, actions));
+        ui.add_space(2.0);
+        return middle(
+            ui,
+            browse,
+            icons,
+            available,
+            software,
+            server_version,
+            root,
+            world,
+            status,
+            busy,
+            remote,
+            actions,
+        );
+    }
     let body_height = (ui.available_height() - 8.0).max(180.0);
     let mut at_end = false;
     ui.horizontal_top(|ui| {
@@ -985,6 +1010,47 @@ fn render(
         );
     });
     at_end
+}
+
+fn categories_inline(
+    ui: &mut egui::Ui,
+    browse: &mut BrowseUi,
+    available: &[ContentKind],
+    actions: &mut Vec<Action>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        for kind in available {
+            let active = browse.kind == *kind && !browse.show_installed;
+            let color = if active {
+                theme::accent()
+            } else {
+                theme::text()
+            };
+            if ui
+                .selectable_label(active, RichText::new(kind.label()).size(12.0).color(color))
+                .clicked()
+            {
+                actions.push(Action::SelectKind(*kind));
+            }
+        }
+        let installed = browse.show_installed;
+        if ui
+            .selectable_label(
+                installed,
+                RichText::new("Installed").size(12.0).color(if installed {
+                    theme::accent()
+                } else {
+                    theme::text()
+                }),
+            )
+            .clicked()
+        {
+            actions.push(Action::ShowInstalled(!installed));
+        }
+        if theme::ghost_button(ui, "Refresh folder").clicked() {
+            actions.push(Action::RefreshInstalled);
+        }
+    });
 }
 
 fn categories(
@@ -1205,6 +1271,7 @@ fn browse_row(
             rect.bottom() - 0.5,
             Stroke::new(1.0_f32, theme::line()),
         );
+        let mobile = theme::is_mobile(ui.ctx());
         ui.horizontal(|ui| {
             if !hit.icon_url.trim().is_empty() {
                 if let Some(texture) = icons.texture(ui.ctx(), &hit.icon_url) {
@@ -1228,21 +1295,38 @@ fn browse_row(
                         .size(10.0)
                         .color(theme::muted()),
                 );
+                if mobile {
+                    let (label, color) = hit_state(browse, hit, server_version, root, world);
+                    ui.label(RichText::new(label).size(9.5).color(color));
+                }
                 if !hit.description.is_empty() {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(shorten(&hit.description, 150))
-                                .size(10.0)
-                                .color(theme::muted()),
-                        )
-                        .truncate(),
-                    );
+                    if mobile {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(shorten(&hit.description, 150))
+                                    .size(10.0)
+                                    .color(theme::muted()),
+                            )
+                            .wrap(),
+                        );
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(shorten(&hit.description, 150))
+                                    .size(10.0)
+                                    .color(theme::muted()),
+                            )
+                            .truncate(),
+                        );
+                    }
                 }
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (label, color) = hit_state(browse, hit, server_version, root, world);
-                ui.label(RichText::new(label).size(9.5).color(color));
-            });
+            if !mobile {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (label, color) = hit_state(browse, hit, server_version, root, world);
+                    ui.label(RichText::new(label).size(9.5).color(color));
+                });
+            }
         });
     });
     let click = ui.interact(
@@ -1335,7 +1419,7 @@ fn detail(
     let Some(detail) = browse.detail.as_mut() else {
         return;
     };
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if theme::ghost_button(ui, "Back to results").clicked() {
             actions.push(Action::Back);
         }
@@ -1899,7 +1983,7 @@ fn installed(
         .color(theme::muted()),
     );
     if available.contains(&ContentKind::ResourcePacks) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let count = browse.selected_packs.len();
             if theme::primary_button_enabled(
                 ui,
@@ -2020,7 +2104,13 @@ fn installed(
                         } else {
                             None
                         };
-                        ui.horizontal(|ui| {
+                        let mobile = theme::is_mobile(ui.ctx());
+                        let row_layout = if mobile {
+                            Layout::top_down(Align::Min)
+                        } else {
+                            Layout::left_to_right(Align::Center)
+                        };
+                        ui.with_layout(row_layout, |ui| {
                             if row.kind == ContentKind::ResourcePacks {
                                 let mut selected = browse
                                     .selected_packs
@@ -2041,7 +2131,10 @@ fn installed(
                                 }
                             }
                             ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
+                                if mobile {
+                                    ui.set_width(ui.available_width());
+                                }
+                                ui.horizontal_wrapped(|ui| {
                                     // Singular chip text keeps each row clear without
                                     // duplicating the category buttons beside the list.
                                     let chip = match row.kind {
@@ -2079,19 +2172,22 @@ fn installed(
                                     })
                                     .map(|hint| format!(" - {hint}"))
                                     .unwrap_or_default();
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} - {} - {} - {state}{build}{update_hint}",
-                                        row.folder,
-                                        row.file_name,
-                                        human_bytes(row.size)
-                                    ))
-                                    .size(9.5)
-                                    .color(if row.disabled {
-                                        theme::accent()
-                                    } else {
-                                        theme::muted()
-                                    }),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{} - {} - {} - {state}{build}{update_hint}",
+                                            row.folder,
+                                            row.file_name,
+                                            human_bytes(row.size)
+                                        ))
+                                        .size(9.5)
+                                        .color(if row.disabled {
+                                            theme::accent()
+                                        } else {
+                                            theme::muted()
+                                        }),
+                                    )
+                                    .wrap(),
                                 );
                                 if let Some(error) = &pack_error {
                                     ui.label(
@@ -2101,7 +2197,12 @@ fn installed(
                                     );
                                 }
                             });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let action_layout = if mobile {
+                                Layout::left_to_right(Align::Center)
+                            } else {
+                                Layout::right_to_left(Align::Center)
+                            };
+                            ui.with_layout(action_layout, |ui| {
                                 if row.kind == ContentKind::ResourcePacks {
                                     let serve = theme::ghost_button_enabled(
                                         ui,
