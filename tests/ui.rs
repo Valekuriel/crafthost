@@ -7275,6 +7275,17 @@ fn mrpack_import_preparation_detects_loader_and_prefills_the_new_server_form() {
         "preparation must explain the install, backup and conflict check"
     );
     assert!(harness.query_by_label("Import modpack (.mrpack)").is_some());
+    assert!(harness.query_by_label("Remove modpack import").is_some());
+
+    // A wrong pick must be easy to undo without closing the dialog.
+    harness.get_by_label("Remove modpack import").click();
+    render(&mut harness);
+    assert!(
+        harness.state().new.mrpack_preview.is_none() && harness.state().new.mrpack_path.is_none(),
+        "removing the import must detach the pack from the form"
+    );
+    assert!(harness.query_by_label("Modpack import prepared").is_none());
+    assert!(harness.query_by_label("Import modpack (.mrpack)").is_some());
 }
 
 #[test]

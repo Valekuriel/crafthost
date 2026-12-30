@@ -3065,6 +3065,7 @@ impl App {
         let mut cancel = false;
         let mut browse = false;
         let mut pick_modpack = false;
+        let mut clear_modpack = false;
         let mut retry_versions = false;
         let mut retry_source_versions = false;
         let mut retry_loader = false;
@@ -3171,6 +3172,10 @@ impl App {
                             .size(10.0)
                             .color(theme::accent()),
                         );
+                        ui.add_space(2.0);
+                        if theme::ghost_button(ui, "Remove modpack import").clicked() {
+                            clear_modpack = true;
+                        }
                     });
                     ui.add_space(4.0);
                 }
@@ -4538,6 +4543,10 @@ impl App {
         }
         if pick_modpack {
             self.pick_modpack_file();
+        }
+        if clear_modpack {
+            self.new.mrpack_preview = None;
+            self.new.mrpack_path = None;
         }
         if cancel || !open {
             if self.new.import_world.is_some() {

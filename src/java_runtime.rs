@@ -731,7 +731,7 @@ pub fn install_after_download(
     install_copy(
         server,
         &source,
-        "downloaded from Adoptium",
+        crate::platform::java::managed_origin(),
         None,
         cancel,
         progress,

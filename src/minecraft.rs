@@ -1634,7 +1634,13 @@ fn install_java_into(
     if cancel.load(Ordering::SeqCst) {
         return Err(anyhow!("Java installation was cancelled"));
     }
-    progress(0.01, &format!("Looking up Eclipse Temurin Java {major}"));
+    progress(
+        0.01,
+        &format!(
+            "Looking up {} Java {major}",
+            crate::platform::java::provider_label()
+        ),
+    );
     let package = fetch_java_package(major, api_base)?;
     fs::create_dir_all(cache)?;
     let id = format!(
@@ -1725,8 +1731,9 @@ fn install_java_into(
         }
         return Err(error).with_context(|| {
             format!(
-                "could not install the Java runtime into {}. Close programs that scan this folder, then start the install again, or use Get Java manually from Adoptium",
-                final_root.display()
+                "could not install the Java runtime into {}. Close programs that scan this folder, then start the install again, or use Get Java manually from {}",
+                final_root.display(),
+                crate::platform::java::manual_download_url()
             )
         });
     }
