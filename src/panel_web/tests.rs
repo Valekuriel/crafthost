@@ -4256,6 +4256,10 @@ fn modrinth_search_versions_and_install_work_for_a_local_server() {
         "test-plugin-1.0.jar"
     );
     assert_eq!(updates_body["updates"][0]["hint"], "Up to date");
+    assert_eq!(updates_body["updates"][0]["latest_version"], "1.0");
+    assert_eq!(updates_body["updates"][0]["slug"], "test-plugin");
+    assert_eq!(updates_body["updates"][0]["kind"], "plugins");
+    assert_eq!(updates_body["updates"][0]["version_id"], "");
     let incompatible = fx.web.handle_at(
         &post(
             "/api/servers/s1/modrinth/install",

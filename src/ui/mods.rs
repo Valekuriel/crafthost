@@ -74,37 +74,31 @@ impl App {
         let Some(cfg) = self.cfg.find(id).cloned() else {
             return;
         };
-        if self.server_is_remote(id) {
+        let remote = self.server_is_remote(id);
+        if remote {
             let node_name = self
                 .nodes
                 .find(cfg.node_id.trim())
                 .map(|node| node.name.clone())
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(|| cfg.node_id.trim().to_string());
-            ui.label(RichText::new("Mods & Plugins").size(16.0).strong());
-            ui.add_space(5.0);
-            if cfg!(target_os = "android") {
-                ui.label(
+            ui.add(
+                egui::Label::new(
                     RichText::new(format!(
-                        "This server runs on another computer ({node_name}). Mods and plugins for it are managed in the Crafthost web panel on the main computer: open that panel, select this server and open its Mods & Plugins tab. The Android app has no web panel, so it cannot browse or change mods and plugins on that node."
+                        "Mods & Plugins for a server on another node ({node_name}). Crafthost searches Modrinth and changes content on that node while it is reachable."
                     ))
-                    .size(12.0)
+                    .size(11.5)
                     .color(theme::text()),
-                );
-                return;
-            }
-            ui.label(
-                RichText::new(format!(
-                    "Mods & Plugins for a server on another node ({node_name}) are managed in the web panel. The web panel searches Modrinth and changes content on that node while the node is reachable."
-                ))
-                .size(12.0)
-                .color(theme::text()),
+                )
+                .wrap(),
             );
-            ui.add_space(8.0);
-            if theme::primary_button(ui, "Open Mods & Plugins in the web panel").clicked() {
-                self.open_panel(&format!("/?server={}&tab=mods", id));
+            if !cfg!(target_os = "android") {
+                ui.add_space(4.0);
+                if theme::ghost_button(ui, "Open Mods & Plugins in the web panel").clicked() {
+                    self.open_panel(&format!("/?server={}&tab=mods", id));
+                }
             }
-            return;
+            ui.add_space(6.0);
         }
         let available = ContentKind::available_for(&cfg.software);
         if available.is_empty() {
@@ -135,14 +129,37 @@ impl App {
             cat.browse.records_loaded = true;
         }
         if !cat.browse.packs_loaded {
-            let path = packs::selection_path(&crate::model::data_dir(), id);
-            cat.browse.selected_packs = packs::load_selection(&path);
-            cat.browse.pack_checks = packs::check_installed_packs(&cfg.dir);
-            let checks = &cat.browse.pack_checks;
-            cat.browse
-                .selected_packs
-                .retain(|name| !matches!(checks.get(&name.to_ascii_lowercase()), Some(Err(_))));
+            if remote {
+                // Resource-pack serving builds and checks files on the local
+                // computer, so a remote server keeps the list empty.
+                cat.browse.selected_packs.clear();
+                cat.browse.pack_checks.clear();
+            } else {
+                let path = packs::selection_path(&crate::model::data_dir(), id);
+                cat.browse.selected_packs = packs::load_selection(&path);
+                cat.browse.pack_checks = packs::check_installed_packs(&cfg.dir);
+                let checks = &cat.browse.pack_checks;
+                cat.browse
+                    .selected_packs
+                    .retain(|name| !matches!(checks.get(&name.to_ascii_lowercase()), Some(Err(_))));
+            }
             cat.browse.packs_loaded = true;
+        }
+        if remote && cat.browse.show_installed && !cat.browse.installed_rows_loaded {
+            let listed = self.node_for_server(id).and_then(|node| {
+                remote_installed_rows(node.as_ref(), &cfg.dir, &available, &cat.browse.records)
+            });
+            match listed {
+                Ok(rows) => {
+                    cat.browse.installed_rows = rows;
+                    cat.browse.records_error = None;
+                }
+                Err(error) => {
+                    cat.browse.installed_rows.clear();
+                    cat.browse.records_error = Some(error);
+                }
+            }
+            cat.browse.installed_rows_loaded = true;
         }
         ensure_search(&mut cat.browse, &base, &cfg.version, now);
         if cat.browse.dirty {
@@ -180,6 +197,7 @@ impl App {
             &world,
             status,
             busy,
+            remote,
             &mut actions,
         );
         for action in actions {
@@ -369,6 +387,7 @@ impl App {
                             Err(error) => self.toast(error, true),
                         }
                         cat.browse.records_loaded = false;
+                        cat.browse.records_error = None;
                         cat.browse.invalidate_installed_rows();
                     }
                 }
@@ -396,6 +415,7 @@ impl App {
                         }
                         cat.browse.pending_delete = None;
                         cat.browse.records_loaded = false;
+                        cat.browse.records_error = None;
                         cat.browse.invalidate_installed_rows();
                     }
                 }
@@ -518,6 +538,7 @@ impl App {
                 Action::RefreshInstalled => {
                     cat.browse.records_loaded = false;
                     cat.browse.packs_loaded = false;
+                    cat.browse.records_error = None;
                     cat.browse.invalidate_installed_rows();
                     cat.browse.serve = None;
                 }
@@ -911,6 +932,7 @@ fn render(
     world: &str,
     status: Status,
     busy: bool,
+    remote: bool,
     actions: &mut Vec<Action>,
 ) -> bool {
     ui.horizontal(|ui| {
@@ -950,6 +972,7 @@ fn render(
                     world,
                     status,
                     busy,
+                    remote,
                     actions,
                 );
             },
@@ -1032,10 +1055,13 @@ fn middle(
     world: &str,
     status: Status,
     busy: bool,
+    remote: bool,
     actions: &mut Vec<Action>,
 ) -> bool {
     if browse.show_installed {
-        installed(ui, browse, root, world, status, busy, available, actions);
+        installed(
+            ui, browse, root, world, status, busy, available, remote, actions,
+        );
         return false;
     }
     let field = theme::field(
@@ -1852,6 +1878,7 @@ fn installed(
     status: Status,
     busy: bool,
     available: &[ContentKind],
+    remote: bool,
     actions: &mut Vec<Action>,
 ) {
     ui.horizontal(|ui| {
@@ -1890,8 +1917,20 @@ fn installed(
             );
         });
     }
+    if let Some(error) = &browse.records_error {
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("Could not read the installed content: {error}"))
+                    .size(10.5)
+                    .color(theme::red()),
+            )
+            .wrap(),
+        );
+    }
     if !browse.installed_rows_loaded {
-        browse.installed_rows = installed_rows(root, available, world, &browse.records);
+        if !remote {
+            browse.installed_rows = installed_rows(root, available, world, &browse.records);
+        }
         browse.installed_rows_loaded = true;
     }
     if browse.installed_rows.is_empty() {
@@ -2381,6 +2420,81 @@ fn installed_rows(
         }
     }
     rows
+}
+
+/// Reads the mods and plugins of a server on another node through its node
+/// connection. Missing content folders count as empty, like on a local server.
+fn remote_installed_rows(
+    node: &dyn crate::node::Node,
+    root: &Path,
+    available: &[ContentKind],
+    records: &[InstallRecord],
+) -> Result<Vec<InstalledRow>, String> {
+    let mut rows = Vec::new();
+    for kind in available
+        .iter()
+        .copied()
+        .filter(|kind| matches!(kind, ContentKind::Mods | ContentKind::Plugins))
+    {
+        let install = install_kind(kind);
+        let folder_label = if kind == ContentKind::Mods {
+            "mods"
+        } else {
+            "plugins"
+        };
+        let entries = match node.list_files(root, Path::new(folder_label)) {
+            Ok(entries) => entries,
+            Err(error) => {
+                let lower = error.to_ascii_lowercase();
+                if lower.contains("os error 2")
+                    || lower.contains("no such file")
+                    || lower.contains("cannot find the file")
+                {
+                    Vec::new()
+                } else {
+                    return Err(error);
+                }
+            }
+        };
+        let mut files: Vec<(String, String, bool, u64)> = entries
+            .into_iter()
+            .filter(|entry| matches!(entry.kind, crate::files::EntryKind::File))
+            .filter_map(|entry| {
+                let name = entry.name;
+                let lower = name.to_ascii_lowercase();
+                if lower.ends_with(".jar") {
+                    Some((name.clone(), name, false, entry.size))
+                } else if let Some(base) = name.strip_suffix(".disabled") {
+                    base.to_ascii_lowercase()
+                        .ends_with(".jar")
+                        .then(|| (name.clone(), base.to_string(), true, entry.size))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        files.sort_by_key(|(_, base, _, _)| base.to_ascii_lowercase());
+        for (name, base_name, disabled, size) in files {
+            let record = records.iter().find(|record| {
+                record.kind == install
+                    && (record.file_name.eq_ignore_ascii_case(&name)
+                        || record.file_name.eq_ignore_ascii_case(&base_name))
+            });
+            rows.push(InstalledRow {
+                title: record
+                    .map(|record| record.title.clone())
+                    .unwrap_or_else(|| base_name.clone()),
+                file_name: name,
+                folder: folder_label.to_string(),
+                kind,
+                size,
+                disabled,
+                jar: true,
+                record: record.cloned(),
+            });
+        }
+    }
+    Ok(rows)
 }
 
 /// The server folder for a mod or plugin. Other content kinds use their own

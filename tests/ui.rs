@@ -9615,19 +9615,125 @@ fn remote_server_mods_tab_points_to_the_web_panel() {
     });
     app.load_server("remote-mods");
     app.tab = Tab::Mods;
+    app.catalog_base = "http://127.0.0.1:9".to_string();
     let mut harness = harness(app);
     harness.run_steps(2);
     harness.get_by_label(
-        "Mods & Plugins for a server on another node (Build box) are managed in the web panel. The web panel searches Modrinth and changes content on that node while the node is reachable.",
+        "Mods & Plugins for a server on another node (Build box). Crafthost searches Modrinth and changes content on that node while it is reachable.",
     );
     assert!(
         harness
             .query_by_label("Open Mods & Plugins in the web panel")
             .is_some(),
-        "a remote server must offer the web panel button for Mods & Plugins"
+        "the desktop app keeps the web panel button for remote Mods & Plugins"
     );
-    assert!(harness.query_by_label("Browse content").is_none());
+    assert!(
+        harness.query_by_label("Refresh folder").is_some()
+            && harness.query_by_label("Installed").is_some(),
+        "the app itself must browse Mods & Plugins for a remote server"
+    );
     assert!(!remote_dir.exists(), "the local folder must not be touched");
+}
+
+#[test]
+fn remote_server_mods_installed_list_toggles_and_deletes_through_node() {
+    use crafthost::files::{EntryKind, FileEntry};
+    use crafthost::node::{NodeRecord, NodeStatus};
+
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let remote_dir =
+        std::env::temp_dir().join(format!("crafthost-remote-mods-list-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&remote_dir);
+    let mut cfg = server_config("remote-mods-list", "Remote Mods List", &remote_dir);
+    cfg.node_id = "remote-node-mods-list".to_string();
+    cfg.software = "Fabric".to_string();
+    let mut app = make_app(&ctx, vec![cfg]);
+    app.show_server_list = false;
+    app.identity_persisted = false;
+    let transport = Arc::new(Step5Transport::default());
+    {
+        let mut files = transport.mod_files.lock().unwrap();
+        files.push(FileEntry {
+            name: "lithium.jar".to_string(),
+            relative: PathBuf::from("mods/lithium.jar"),
+            kind: EntryKind::File,
+            size: 1234,
+            modified: None,
+        });
+        files.push(FileEntry {
+            name: "old.jar.disabled".to_string(),
+            relative: PathBuf::from("mods/old.jar.disabled"),
+            kind: EntryKind::File,
+            size: 4321,
+            modified: None,
+        });
+    }
+    app.node_transport = transport.clone();
+    app.nodes.nodes.push(NodeRecord {
+        id: "remote-node-mods-list".to_string(),
+        name: "Build box".to_string(),
+        address: "https://node.example.test:38412".to_string(),
+        certificate_fingerprint: "ab".repeat(32),
+        agent_version: crafthost::version::VERSION.to_string(),
+        protocol_version: crafthost::node::PROTOCOL_VERSION,
+        last_seen: 1_700_000_000,
+        status: NodeStatus::Online,
+        token_hash: crafthost::node::token::hash_token(&"44".repeat(32)),
+        ..Default::default()
+    });
+    app.load_server("remote-mods-list");
+    app.tab = Tab::Mods;
+    app.catalog_base = "http://127.0.0.1:9".to_string();
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    harness.get_by_label("Installed").click();
+    harness.run_steps(4);
+
+    assert!(harness.query_by_label("lithium.jar").is_some());
+    assert!(harness.query_by_label("old.jar").is_some());
+    assert!(transport.count("FileList") >= 1);
+    assert!(!remote_dir.exists(), "the local folder must not be touched");
+
+    // Disable the enabled mod through the node and see the renamed file.
+    harness.get_by_label("Disable").click();
+    harness.run_steps(4);
+    {
+        let files = transport.mod_files.lock().unwrap();
+        assert!(files.iter().any(|file| file.name == "lithium.jar.disabled"));
+    }
+    assert!(transport.count("RenameEntry") >= 1);
+
+    // Delete the disabled mod through the same confirmed path the button uses.
+    let old = crafthost::mods::InstalledFile {
+        name: "old.jar.disabled".to_string(),
+        base_name: "old.jar".to_string(),
+        disabled: true,
+        size: 4321,
+    };
+    harness
+        .state_mut()
+        .delete_content_file(
+            "remote-mods-list",
+            crafthost::files::InstallDestination::Mods,
+            &old,
+        )
+        .expect("delete through the node");
+    harness.run_steps(4);
+    {
+        let files = transport.mod_files.lock().unwrap();
+        assert!(files.iter().all(|file| file.name != "old.jar.disabled"));
+        assert_eq!(files.len(), 1);
+    }
+    assert!(transport.count("DeleteFile") >= 1);
+    harness.get_by_label("Refresh folder").click();
+    harness.run_steps(4);
+    assert!(harness.query_by_label("old.jar").is_none());
+    assert!(
+        !remote_dir.exists(),
+        "no local file may be created or changed"
+    );
 }
 
 #[test]
@@ -26594,6 +26700,7 @@ struct Step5Transport {
     players: Mutex<Vec<Player>>,
     online_count: Mutex<Option<u32>>,
     props: Mutex<String>,
+    mod_files: Mutex<Vec<crafthost::files::FileEntry>>,
 }
 
 impl Default for Step5Transport {
@@ -26606,6 +26713,7 @@ impl Default for Step5Transport {
             players: Mutex::new(Vec::new()),
             online_count: Mutex::new(None),
             props: Mutex::new("server-port=25570\nlevel-name=world\n".to_string()),
+            mod_files: Mutex::new(Vec::new()),
         }
     }
 }
@@ -26723,7 +26831,22 @@ impl crafthost::node::NodeTransport for Step5Transport {
                 online_count: *self.online_count.lock().unwrap_or_else(|e| e.into_inner()),
                 refused: Vec::new(),
             },
-            WireOperation::FileList { .. } => NodeReply::Files(Vec::new()),
+            WireOperation::FileList { relative, .. } => {
+                if relative == Path::new("mods") {
+                    NodeReply::Files(
+                        self.mod_files
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone(),
+                    )
+                } else if relative == Path::new("plugins") {
+                    return Ok(WireResponse::error(
+                        "Could not open plugins: The system cannot find the file specified. (os error 2)",
+                    ));
+                } else {
+                    NodeReply::Files(Vec::new())
+                }
+            }
             WireOperation::FileRead { relative, .. } => {
                 if relative == Path::new("server.properties") {
                     NodeReply::Text(self.props.lock().unwrap_or_else(|e| e.into_inner()).clone())
@@ -26731,11 +26854,30 @@ impl crafthost::node::NodeTransport for Step5Transport {
                     return Ok(WireResponse::error("no such file"));
                 }
             }
+            WireOperation::RenameEntry {
+                relative, new_name, ..
+            } => {
+                let mut files = self.mod_files.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = files.iter_mut().find(|entry| entry.relative == *relative) {
+                    entry.name = new_name.clone();
+                    entry.relative = relative.with_file_name(new_name);
+                    NodeReply::Unit
+                } else {
+                    return Ok(WireResponse::error("that file is no longer in the folder"));
+                }
+            }
+            WireOperation::DeleteFile { relative, .. } => {
+                let mut files = self.mod_files.lock().unwrap_or_else(|e| e.into_inner());
+                let before = files.len();
+                files.retain(|entry| entry.relative != *relative);
+                if files.len() == before && relative.starts_with("mods") {
+                    return Ok(WireResponse::error("that file is no longer in the folder"));
+                }
+                NodeReply::Unit
+            }
             WireOperation::FileWrite { .. }
             | WireOperation::WriteProperties { .. }
             | WireOperation::CreateFolder { .. }
-            | WireOperation::RenameEntry { .. }
-            | WireOperation::DeleteFile { .. }
             | WireOperation::DeleteBackup { .. } => NodeReply::Unit,
             WireOperation::BackupList { .. } => NodeReply::Backups(Vec::new()),
             _ => return Ok(WireResponse::error("unsupported in test transport")),

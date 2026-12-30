@@ -8105,6 +8105,12 @@ pub struct ModUpdateView {
     pub file_name: String,
     pub hint: String,
     pub latest_version: String,
+    /// Project slug and newer compatible version id for the one-click Update
+    /// button. Both are empty when no update is available.
+    pub slug: String,
+    pub version_id: String,
+    /// Content category key (`mods` or `plugins`) for the install request.
+    pub kind: String,
 }
 
 /// Update hints for the installed plugins and mods of one server.
@@ -11455,7 +11461,7 @@ impl PanelService {
                 _ => continue,
             };
             let loader = kind.default_loader(&server.software).unwrap_or_default();
-            let (hint, latest_version) =
+            let (hint, latest_version, version_id) =
                 match content_source::project_versions(&self.modrinth_base, &record.slug) {
                     Ok(versions) => {
                         let nearest = content_source::nearest_versions_for(
@@ -11476,7 +11482,11 @@ impl PanelService {
                                     .is_none() =>
                             {
                                 if choice.version.id == record.version_id {
-                                    ("Up to date".to_string(), choice.version.version_number)
+                                    (
+                                        "Up to date".to_string(),
+                                        choice.version.version_number,
+                                        String::new(),
+                                    )
                                 } else {
                                     (
                                         format!(
@@ -11484,18 +11494,30 @@ impl PanelService {
                                             choice.version.version_number
                                         ),
                                         choice.version.version_number,
+                                        choice.version.id,
                                     )
                                 }
                             }
-                            _ => ("No compatible version found".to_string(), String::new()),
+                            _ => (
+                                "No compatible version found".to_string(),
+                                String::new(),
+                                String::new(),
+                            ),
                         }
                     }
-                    Err(_) => ("Update check unavailable".to_string(), String::new()),
+                    Err(_) => (
+                        "Update check unavailable".to_string(),
+                        String::new(),
+                        String::new(),
+                    ),
                 };
             updates.push(ModUpdateView {
                 file_name: record.file_name,
                 hint,
                 latest_version,
+                slug: record.slug,
+                version_id,
+                kind: kind.key().to_string(),
             });
         }
         Ok(ModUpdatesView { updates })

@@ -9004,7 +9004,16 @@ impl App {
         if self.job_in_flight(id) {
             return Err("Wait for the background job to finish before changing files.".to_string());
         }
-        crate::mods::delete(&cfg.dir, destination, file)?;
+        if self.server_is_remote(id) {
+            if std::path::Path::new(&file.name).components().count() != 1 {
+                return Err("That file name is not inside the plugin or mod folder.".to_string());
+            }
+            let node = self.node_for_server(id)?;
+            let relative = std::path::Path::new(destination.folder()).join(&file.name);
+            node.delete_file(&cfg.dir, &relative)?;
+        } else {
+            crate::mods::delete(&cfg.dir, destination, file)?;
+        }
         let path = content_install::metadata_path(&crate::model::data_dir(), id);
         let mut records = content_install::load_records(&path);
         let kind = match destination {
@@ -9047,7 +9056,23 @@ impl App {
         if self.job_in_flight(id) {
             return Err("Wait for the background job to finish before changing files.".to_string());
         }
-        crate::mods::set_enabled(&cfg.dir, destination, file, enabled)?;
+        if self.server_is_remote(id) {
+            let target_name = if enabled {
+                file.base_name.clone()
+            } else {
+                format!("{}{}", file.base_name, crate::mods::DISABLED_SUFFIX)
+            };
+            if std::path::Path::new(&file.name).components().count() != 1
+                || std::path::Path::new(&target_name).components().count() != 1
+            {
+                return Err("That file name is not inside the plugin or mod folder.".to_string());
+            }
+            let node = self.node_for_server(id)?;
+            let relative = std::path::Path::new(destination.folder()).join(&file.name);
+            node.rename_entry(&cfg.dir, &relative, &target_name)?;
+        } else {
+            crate::mods::set_enabled(&cfg.dir, destination, file, enabled)?;
+        }
         self.log_audit(
             audit::action::FILE_EDIT,
             &cfg.name,

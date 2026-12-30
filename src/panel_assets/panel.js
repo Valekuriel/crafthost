@@ -4336,8 +4336,9 @@
       const source = el('td', '', file.source || 'Local file');
       source.dataset.label = 'Source';
       const hasRecord = file.source === 'Modrinth';
+      const updateInfo = state.modUpdates[file.base_name] || state.modUpdates[file.name];
       const updateHint = hasRecord
-        ? (state.modUpdates[file.base_name] || state.modUpdates[file.name]
+        ? ((updateInfo && updateInfo.hint)
           || (state.modUpdatesFailed ? 'Update check unavailable' : (file.update_hint || 'Not checked')))
         : (file.update_hint || 'Local file');
       const update = el('td', '', updateHint);
@@ -4351,6 +4352,25 @@
       modified.dataset.label = 'Modified';
       const actions = el('td', 'row-actions mod-actions');
       if (data.can_control) {
+        if (updateInfo && updateInfo.version_id && updateInfo.slug
+          && String(updateInfo.hint || '').startsWith('Update available')) {
+          const update = el('button', 'btn small', 'Update');
+          update.type = 'button';
+          update.disabled = !!blockReason;
+          if (blockReason) update.title = blockReason;
+          update.addEventListener('click', () => {
+            if (blockReason) return;
+            installModrinth(updateInfo.kind || data.folder, updateInfo.slug, {
+              installable: true,
+              reason: '',
+              version_id: updateInfo.version_id,
+              version_number: updateInfo.latest_version,
+              game_version: server.version || '',
+              filename: file.base_name,
+            }, update, false);
+          });
+          actions.append(update);
+        }
         const toggle = el('button', 'btn small', file.disabled ? 'Enable' : 'Disable');
         toggle.type = 'button';
         toggle.disabled = !!blockReason;
@@ -4414,7 +4434,7 @@
       const data = await api(`/api/servers/${encodeURIComponent(serverId)}/mods/updates`);
       if (!currentServer() || currentServer().id !== serverId) return;
       const map = {};
-      for (const update of data.updates || []) map[update.file_name] = update.hint;
+      for (const update of data.updates || []) map[update.file_name] = update;
       state.modUpdates = map;
       state.modUpdatesFailed = false;
     } catch (error) {
