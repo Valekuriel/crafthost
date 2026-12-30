@@ -3122,7 +3122,9 @@ impl App {
                     ,
         |ui| {
                         ui.set_width(theme::dialog_content_width(ui, 690.0));
-                ui.horizontal(|ui| {
+                if theme::is_mobile(ui.ctx()) {
+                    // Keep the long hint below the button on phones; beside it,
+                    // the row made the whole dialog wider than the screen.
                     if theme::ghost_button(ui, "Import modpack (.mrpack)").clicked() {
                         pick_modpack = true;
                     }
@@ -3131,7 +3133,20 @@ impl App {
                             .size(10.0)
                             .color(theme::muted()),
                     );
-                });
+                } else {
+                    ui.horizontal(|ui| {
+                        if theme::ghost_button(ui, "Import modpack (.mrpack)").clicked() {
+                            pick_modpack = true;
+                        }
+                        ui.label(
+                            RichText::new(
+                                "Detect loader and Minecraft version from a Modrinth pack file.",
+                            )
+                            .size(10.0)
+                            .color(theme::muted()),
+                        );
+                    });
+                }
                 if let Some(preview) = self.new.mrpack_preview.clone() {
                     theme::inset().show(ui, |ui| {
                         ui.set_width(ui.available_width());
