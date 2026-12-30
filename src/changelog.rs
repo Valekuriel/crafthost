@@ -21,7 +21,7 @@ pub const RELEASES: &[ReleaseNote] = &[ReleaseNote {
         "Direct Rename in the Mods list: every installed mod or plugin row has a Rename button, also on remote nodes. It opens a name field with Confirm rename and Cancel rename, checks invalid or duplicate names inline, renames the file in the server folder, keeps .disabled and updates the install record and audit log.",
         "Modpack import reads .mrpack files, previews loader, version and server/client file counts, installs server files with SHA-1 checks and overrides, skips client-only files, writes a safety backup first and lists conflicting files before any change.",
         "Remote nodes: the Mods & Plugins tab installs, updates, disables, renames and removes mods and plugins through the node without local server files. Android uses the app folders for mods, plugins, downloads, picks and temp files; hidden Open folder buttons point to the Files tab.",
-        "Themes and dashboard: seasonal themes stay selectable during the forced winter period, the Amber palette uses #1c1b19 and #232120 with #d9a441, and the server Dashboard shows live CPU, RAM, disk, players, peaks and a two-minute history; Android now uses the Linux system stats path.",
+        "Themes and dashboard: automatic themes activate by local date for Pride Month (June), Halloween (31 October), Easter weekend, Valentine's Day (14 February) and April Fools' Day (1 April); each optional theme can be switched off or replaced with Amber or Classic, and Settings name the active theme and its period. Winter from 24 December to 5 January stays fixed and cannot be turned off. The Amber palette uses #1c1b19 and #232120 with #d9a441, and the server Dashboard shows live CPU, RAM, disk, players, peaks and a two-minute history; Android now uses the Linux system stats path.",
         "Node overview lists the local computer first and all remote nodes with status, server count, CPU, RAM, disk and last reply, expands server lists on click, shows n/a for offline nodes and uses cards on Android and narrow phones. Local CPU on Android stays n/a because Android 37 denies /proc/stat to apps.",
         "Notifications, server software update notices, one-click Paper build updates, moving a stopped server to another node, web panel crash restart and explanation, collision-safe panel saves and a separate Appearance button are included from the planned 0.4.9 work.",
         "Tests: headless live UI tests cover automatic Java creation and loader installation, the real FPS modpack to a running server, and the full desktop journey from Fabric creation through Modrinth install, rename, confirmed removal, Java 21 setup and reading the server log to Done.",
@@ -72,6 +72,8 @@ mod tests {
             "Node overview",
             "Local CPU on Android",
             "Notifications",
+            "April Fools' Day",
+            "fixed and cannot be turned off",
             "full desktop journey",
         ] {
             assert!(all.contains(expected), "the notes must name {expected:?}");
