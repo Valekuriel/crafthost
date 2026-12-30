@@ -135,10 +135,22 @@ pub fn system_ram() -> Option<(u64, u64)> {
 }
 
 pub fn free_disk(dir: &Path) -> Option<u64> {
+    disk_space(dir).map(|(free, _)| free)
+}
+
+pub fn disk_space(dir: &Path) -> Option<(u64, u64)> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
-    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    // The state folder can be created later, and GetDiskFreeSpaceExW needs an
+    // existing path. Use the nearest existing parent like the Linux backend.
+    let mut existing = dir.to_path_buf();
+    while !existing.exists() {
+        if !existing.pop() {
+            return None;
+        }
+    }
+    let wide: Vec<u16> = existing.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut free = 0u64;
     let mut total = 0u64;
     let mut total_free = 0u64;
@@ -147,7 +159,7 @@ pub fn free_disk(dir: &Path) -> Option<u64> {
             return None;
         }
     }
-    Some(free)
+    (total > 0).then_some((free, total))
 }
 
 pub fn process_usage(pid: u32) -> Option<(u64, u64)> {

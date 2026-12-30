@@ -32,6 +32,10 @@ pub fn free_disk(_dir: &Path) -> Option<u64> {
     None
 }
 
+pub fn disk_space(_dir: &Path) -> Option<(u64, u64)> {
+    None
+}
+
 pub fn process_usage(_pid: u32) -> Option<(u64, u64)> {
     None
 }

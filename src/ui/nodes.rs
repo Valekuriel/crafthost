@@ -1,10 +1,10 @@
 //! The Nodes screen: the local node, enrolled remote records, join tokens and
 //! role-gated add, test, disable and remove actions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use egui::{Align2, RichText};
+use egui::{Align2, RichText, Sense};
 
 use super::common::{card_header, dialog_auto_focus, help_text};
 use crate::app::App;
@@ -13,6 +13,7 @@ use crate::node::{
     self, IssuedJoinToken, JoinTokens, NodeRecord, NodeRegistry, NodeStats, NodeStatus, NodeToken,
     PairingLimiter,
 };
+use crate::node_overview::{self, NodeOverviewRow, NodeServerRow};
 use crate::schedule;
 use crate::theme;
 use crate::users;
@@ -45,6 +46,8 @@ pub struct NodesUi {
     /// Last capacity sample per node id. The local node uses `LOCAL_NODE_ID`.
     pub stats: HashMap<String, NodeStats>,
     pub stats_at: Option<Instant>,
+    /// Node rows whose server list is open. The local row uses `local`.
+    pub expanded_nodes: HashSet<String>,
     /// Pairing code shown to the owner on this main computer. The raw code
     /// lives only in memory and in the storage file as a hash.
     pub pairing_offer: Option<node::IssuedPanelPairing>,
@@ -92,15 +95,6 @@ enum NodesAction {
     Remove(String),
 }
 
-fn role_color(status: NodeStatus) -> egui::Color32 {
-    match status {
-        NodeStatus::Online => theme::accent(),
-        NodeStatus::Offline => theme::red(),
-        NodeStatus::Disabled => theme::muted(),
-        NodeStatus::Unknown => theme::muted(),
-    }
-}
-
 fn last_seen_label(unix: i64) -> String {
     if unix <= 0 {
         return "Never tested".to_string();
@@ -114,16 +108,6 @@ fn last_seen_label(unix: i64) -> String {
         .unwrap_or_else(|| format!("Seen at {unix}"))
 }
 
-fn format_bytes(bytes: u64) -> String {
-    const GIB: u64 = 1024 * 1024 * 1024;
-    const MIB: u64 = 1024 * 1024;
-    if bytes >= GIB {
-        format!("{:.1} GiB", bytes as f64 / GIB as f64)
-    } else {
-        format!("{:.0} MiB", bytes as f64 / MIB as f64)
-    }
-}
-
 /// One compact capacity line for a node card or the wizard node picker.
 pub(crate) fn stats_line(stats: Option<&NodeStats>) -> String {
     let Some(stats) = stats else {
@@ -134,13 +118,17 @@ pub(crate) fn stats_line(stats: Option<&NodeStats>) -> String {
         .map(|value| format!("{value:.0}%"))
         .unwrap_or_else(|| "n/a".to_string());
     let memory = match (stats.memory_used_bytes, stats.memory_total_bytes) {
-        (Some(used), Some(total)) => format!("{} / {}", format_bytes(used), format_bytes(total)),
-        (None, Some(total)) => format!("? / {}", format_bytes(total)),
+        (Some(used), Some(total)) => format!(
+            "{} / {}",
+            node_overview::format_bytes(used),
+            node_overview::format_bytes(total)
+        ),
+        (None, Some(total)) => format!("? / {}", node_overview::format_bytes(total)),
         _ => "n/a".to_string(),
     };
     let disk = stats
         .disk_free_bytes
-        .map(format_bytes)
+        .map(node_overview::format_bytes)
         .unwrap_or_else(|| "n/a".to_string());
     format!("CPU {cpu} | Memory {memory} | Disk free {disk}")
 }
@@ -196,23 +184,12 @@ fn record_stats(record: &NodeRecord) -> NodeStats {
         memory_used_bytes: record.memory_used_bytes,
         memory_total_bytes: record.memory_total_bytes,
         disk_free_bytes: None,
+        disk_total_bytes: None,
         cpu_cores: Some(
             std::thread::available_parallelism()
                 .map(|c| c.get() as u32)
                 .unwrap_or(1),
         ),
-    }
-}
-
-fn records_servers_line(record: &NodeRecord) -> String {
-    if record.servers.is_empty() {
-        format!("Servers: {}", record.server_count)
-    } else {
-        format!(
-            "Servers: {} ({})",
-            record.server_count,
-            record.servers.join(", ")
-        )
     }
 }
 
@@ -227,6 +204,366 @@ pub struct NodesDialogData {
     pub stats: HashMap<String, NodeStats>,
     /// Configured servers assigned to each remote node id.
     pub assigned: HashMap<String, u32>,
+}
+
+enum OverviewAction {
+    Test(String),
+    Reconnect(String),
+    Disable(String),
+    RotateToken(String),
+    Remove(String),
+    Edit(String),
+}
+
+fn overview_status_color(row: &NodeOverviewRow) -> egui::Color32 {
+    if row.online {
+        theme::accent()
+    } else if row.status == "Disabled" || row.status == "Not tested" {
+        theme::muted()
+    } else {
+        theme::red()
+    }
+}
+
+fn server_status_color(status: &str, running: bool) -> egui::Color32 {
+    if running {
+        theme::accent()
+    } else if status == "Offline" || status == "Crashed" {
+        theme::red()
+    } else {
+        theme::muted()
+    }
+}
+
+/// The Node overview: a table on Windows and Linux, cards on phones and
+/// Android. Clicking a node name opens its server list with status.
+fn node_overview_section(
+    ui: &mut egui::Ui,
+    rows: &[NodeOverviewRow],
+    expanded: &mut HashSet<String>,
+    can_manage: bool,
+    pending_remove: Option<&str>,
+    assigned: &HashMap<String, u32>,
+) -> Option<OverviewAction> {
+    let mut result = None;
+    let is_phone = cfg!(target_os = "android") || theme::is_mobile(ui.ctx());
+    ui.label(
+        RichText::new("Node overview")
+            .size(13.0)
+            .strong()
+            .color(theme::text_strong()),
+    );
+    ui.add(
+        egui::Label::new(
+            RichText::new("Click a node name to show its servers. This computer is local; all other nodes are remote.")
+                .size(10.5)
+                .color(theme::muted()),
+        )
+        .wrap(),
+    );
+    ui.add_space(4.0);
+    if is_phone {
+        for row in rows {
+            let open = expanded.contains(&row.id);
+            egui::Frame::new()
+                .fill(theme::card_color())
+                .stroke(egui::Stroke::new(1.0_f32, theme::line()))
+                .corner_radius(egui::CornerRadius::ZERO)
+                .inner_margin(10)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let clicked = node_name_button(ui, row, open);
+                    if clicked {
+                        toggle_expanded(expanded, &row.id);
+                    }
+                    if row.local {
+                        ui.label(
+                            RichText::new("Cannot be removed")
+                                .size(9.5)
+                                .color(theme::muted()),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    let metrics = [
+                        ("SERVERS", server_count_text(row.server_count)),
+                        ("CPU", row.cpu.clone()),
+                        ("RAM", row.ram.clone()),
+                        ("DISK", row.disk.clone()),
+                        ("LAST ANSWER", row.last_answer.clone()),
+                    ];
+                    for chunk in metrics.chunks(2) {
+                        ui.columns(2, |cols| {
+                            for (column, (label, value)) in cols.iter_mut().zip(chunk) {
+                                column.label(
+                                    RichText::new(*label)
+                                        .size(8.5)
+                                        .strong()
+                                        .color(theme::muted()),
+                                );
+                                column.add(
+                                    egui::Label::new(
+                                        RichText::new(value)
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(theme::text()),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+                        ui.add_space(3.0);
+                    }
+                    if open {
+                        if let Some(next) =
+                            expanded_node_panel(ui, row, can_manage, pending_remove, assigned)
+                        {
+                            result = Some(next);
+                        }
+                    }
+                });
+            ui.add_space(6.0);
+        }
+        return result;
+    }
+
+    let widths = [190.0_f32, 78.0, 86.0, 66.0, 155.0, 150.0, 150.0];
+    let headers = [
+        "NODE",
+        "STATUS",
+        "SERVERS",
+        "CPU",
+        "RAM",
+        "DISK",
+        "LAST ANSWER",
+    ];
+    ui.horizontal_top(|ui| {
+        for (width, header) in widths.iter().zip(headers) {
+            table_cell(ui, *width, |ui| {
+                ui.label(
+                    RichText::new(header)
+                        .size(9.0)
+                        .strong()
+                        .color(theme::muted()),
+                );
+            });
+        }
+    });
+    ui.separator();
+    for row in rows {
+        let open = expanded.contains(&row.id);
+        ui.horizontal_top(|ui| {
+            table_cell(ui, widths[0], |ui| {
+                let clicked = node_name_button(ui, row, open);
+                if clicked {
+                    toggle_expanded(expanded, &row.id);
+                }
+                if row.local {
+                    ui.label(
+                        RichText::new("Cannot be removed")
+                            .size(9.5)
+                            .color(theme::muted()),
+                    );
+                }
+            });
+            table_cell(ui, widths[1], |ui| {
+                theme::chip(ui, &row.status, overview_status_color(row));
+            });
+            table_cell(ui, widths[2], |ui| {
+                ui.label(
+                    RichText::new(server_count_text(row.server_count))
+                        .monospace()
+                        .size(11.0)
+                        .color(theme::text()),
+                );
+            });
+            table_cell(ui, widths[3], |ui| {
+                table_value(ui, &row.cpu);
+            });
+            table_cell(ui, widths[4], |ui| {
+                table_value(ui, &row.ram);
+            });
+            table_cell(ui, widths[5], |ui| {
+                table_value(ui, &row.disk);
+            });
+            table_cell(ui, widths[6], |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&row.last_answer)
+                            .size(10.0)
+                            .color(theme::muted()),
+                    )
+                    .wrap(),
+                );
+            });
+        });
+        if open {
+            if let Some(next) = expanded_node_panel(ui, row, can_manage, pending_remove, assigned) {
+                result = Some(next);
+            }
+        }
+        ui.separator();
+    }
+    result
+}
+
+fn server_count_text(count: u32) -> String {
+    if count == 1 {
+        "1 server".to_string()
+    } else {
+        format!("{count} servers")
+    }
+}
+
+fn toggle_expanded(expanded: &mut HashSet<String>, id: &str) {
+    if !expanded.remove(id) {
+        expanded.insert(id.to_string());
+    }
+}
+
+fn table_cell(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 0.0),
+        egui::Layout::top_down(egui::Align::LEFT),
+        |ui| {
+            ui.set_width(width);
+            add(ui);
+        },
+    );
+}
+
+fn table_value(ui: &mut egui::Ui, value: &str) {
+    ui.add(
+        egui::Label::new(
+            RichText::new(value)
+                .monospace()
+                .size(10.5)
+                .color(theme::text()),
+        )
+        .wrap(),
+    );
+}
+
+fn node_name_button(ui: &mut egui::Ui, row: &NodeOverviewRow, open: bool) -> bool {
+    let mut clicked = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(if open { "▾" } else { "▸" })
+                .size(11.0)
+                .color(theme::accent()),
+        );
+        let label = egui::Label::new(
+            RichText::new(&row.name)
+                .size(12.5)
+                .strong()
+                .color(theme::text_strong()),
+        )
+        .sense(Sense::click())
+        .wrap();
+        if ui.add(label).clicked() {
+            clicked = true;
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        if row.local {
+            theme::chip(ui, "This computer", theme::accent());
+        } else {
+            theme::chip(ui, "Remote", theme::muted());
+        }
+    });
+    clicked
+}
+
+fn expanded_node_panel(
+    ui: &mut egui::Ui,
+    row: &NodeOverviewRow,
+    can_manage: bool,
+    pending_remove: Option<&str>,
+    assigned: &HashMap<String, u32>,
+) -> Option<OverviewAction> {
+    let mut result = None;
+    ui.add_space(4.0);
+    egui::Frame::new()
+        .fill(theme::panel())
+        .stroke(egui::Stroke::new(1.0_f32, theme::line()))
+        .inner_margin(10)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Servers on {}", row.name))
+                        .size(11.0)
+                        .strong()
+                        .color(theme::text_strong()),
+                )
+                .wrap(),
+            );
+            if row.servers.is_empty() {
+                ui.label(
+                    RichText::new(if row.local {
+                        "No servers on this computer."
+                    } else {
+                        "No servers on this node."
+                    })
+                    .size(10.5)
+                    .color(theme::muted()),
+                );
+            }
+            for server in &row.servers {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&server.name).size(11.5).color(theme::text()),
+                        )
+                        .wrap(),
+                    );
+                    theme::chip(
+                        ui,
+                        &server.status,
+                        server_status_color(&server.status, server.running),
+                    );
+                });
+            }
+            if !row.detail.is_empty() {
+                ui.add_space(3.0);
+                ui.add(
+                    egui::Label::new(RichText::new(&row.detail).size(10.0).color(theme::muted()))
+                        .wrap(),
+                );
+            }
+            if !row.local {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled_ui(can_manage, |ui| {
+                        let servers_here = assigned.get(&row.id).copied().unwrap_or(0);
+                        if theme::ghost_button(ui, "Test").clicked() {
+                            result = Some(OverviewAction::Test(row.id.clone()));
+                        }
+                        if matches!(row.status.as_str(), "Offline" | "Not tested")
+                            && theme::ghost_button(ui, "Reconnect").clicked()
+                        {
+                            result = Some(OverviewAction::Reconnect(row.id.clone()));
+                        }
+                        if theme::ghost_button(ui, "Edit").clicked() {
+                            result = Some(OverviewAction::Edit(row.id.clone()));
+                        }
+                        if theme::ghost_button(ui, "Rotate token").clicked() {
+                            result = Some(OverviewAction::RotateToken(row.id.clone()));
+                        }
+                        if theme::ghost_button(ui, "Disable").clicked() {
+                            result = Some(OverviewAction::Disable(row.id.clone()));
+                        }
+                        ui.add_enabled_ui(servers_here == 0, |ui| {
+                            if theme::ghost_button(ui, "Remove").clicked()
+                                && pending_remove != Some(row.id.as_str())
+                            {
+                                result = Some(OverviewAction::Remove(row.id.clone()));
+                            }
+                        });
+                    });
+                });
+            }
+        });
+    result
 }
 
 fn labelled_field(
@@ -280,6 +617,118 @@ impl App {
             self.nodes_ui.token_max_servers = "4".to_string();
         }
         self.refresh_node_stats();
+    }
+
+    /// Builds the rows of the Node overview from the live server runtimes, the
+    /// configured servers and the capacity samples. Local comes first, then
+    /// every enrolled remote node, including offline and disabled ones.
+    pub fn node_overview_rows(&self) -> Vec<NodeOverviewRow> {
+        let now = if self.schedule_now > 0 {
+            self.schedule_now
+        } else {
+            schedule::unix_now()
+        };
+        let local_id = self.node_identity.id.clone();
+        let server_row = |server: &crate::model::ServerConfig| {
+            let status = self.status_of(&server.id);
+            NodeServerRow {
+                name: server.name.clone(),
+                status: status.label().to_string(),
+                running: status.is_active(),
+                reported_only: false,
+            }
+        };
+        let mut rows = Vec::new();
+        let local_servers: Vec<NodeServerRow> = self
+            .cfg
+            .servers
+            .iter()
+            .filter(|server| server.is_local_node(&local_id))
+            .map(&server_row)
+            .collect();
+        rows.push(node_overview::build_row(node_overview::NodeOverviewInput {
+            id: node::LOCAL_NODE_ID.to_string(),
+            name: self.node_identity.name.clone(),
+            local: true,
+            status: NodeStatus::Online,
+            disabled: false,
+            servers: local_servers,
+            reported_count: 0,
+            stats: self.nodes_ui.stats.get(node::LOCAL_NODE_ID).cloned(),
+            last_answer_unix: now,
+            now,
+            detail: String::new(),
+        }));
+        for record in &self.nodes.nodes {
+            let status = record.effective_status(now);
+            let disabled = record.is_disabled();
+            let mut servers: Vec<NodeServerRow> = self
+                .cfg
+                .servers
+                .iter()
+                .filter(|server| {
+                    !server.is_local_node(&local_id)
+                        && server.routing_node_id(&local_id) == record.id.trim()
+                })
+                .map(&server_row)
+                .collect();
+            for reported in &record.servers {
+                if !servers
+                    .iter()
+                    .any(|server| server.name.eq_ignore_ascii_case(reported.trim()))
+                {
+                    servers.push(NodeServerRow {
+                        name: reported.clone(),
+                        status: "Reported by node".to_string(),
+                        running: false,
+                        reported_only: true,
+                    });
+                }
+            }
+            let stats = if disabled || status != NodeStatus::Online {
+                None
+            } else {
+                self.nodes_ui.stats.get(&record.id).cloned().or_else(|| {
+                    (record.cpu_percent.is_some()
+                        || record.memory_used_bytes.is_some()
+                        || record.memory_total_bytes.is_some())
+                    .then(|| record_stats(record))
+                })
+            };
+            let health_last = self
+                .node_health
+                .contact(&record.id)
+                .map(|contact| contact.last_contact)
+                .unwrap_or(0);
+            let detail = format!(
+                "Agent {} | Platform {} | Node id {}",
+                if record.agent_version.trim().is_empty() {
+                    "unknown"
+                } else {
+                    record.agent_version.trim()
+                },
+                if record.platform.trim().is_empty() {
+                    "Unknown"
+                } else {
+                    record.platform.trim()
+                },
+                short_hash(&record.id)
+            );
+            rows.push(node_overview::build_row(node_overview::NodeOverviewInput {
+                id: record.id.clone(),
+                name: record.name.clone(),
+                local: false,
+                status,
+                disabled,
+                servers,
+                reported_count: record.server_count,
+                stats,
+                last_answer_unix: record.last_seen.max(health_last),
+                now,
+                detail,
+            }));
+        }
+        rows
     }
 
     /// Samples disk, memory and CPU for the local node and every reachable
@@ -1138,13 +1587,15 @@ impl App {
         }
         let NodesDialogData {
             can_manage,
-            local_name,
-            local_id,
+            local_name: _,
+            local_id: _,
             records,
             issued,
-            stats,
+            stats: _,
             assigned,
         } = data;
+        let overview_rows = self.node_overview_rows();
+        let mut expanded_nodes = self.nodes_ui.expanded_nodes.clone();
 
         let mut open = self.nodes_ui.open;
         let mut pairing_code = self.nodes_ui.pairing_code.clone();
@@ -1185,9 +1636,9 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(theme::dialog_width(ctx, 760.0))
+            .default_width(theme::dialog_width(ctx, 1010.0))
             .show(ctx, |ui| {
-                ui.set_width(theme::dialog_content_width(ui, 730.0));
+                ui.set_width(theme::dialog_content_width(ui, 980.0));
                 ui.label(
                     RichText::new(
                         "A node is another machine that hosts Crafthost servers and that this app manages with it.",
@@ -1286,7 +1737,7 @@ impl App {
                             .corner_radius(egui::CornerRadius::ZERO)
                             .inner_margin(10)
                             .show(ui, |ui| {
-                                ui.set_width(theme::dialog_content_width(ui, 700.0));
+                                ui.set_width(theme::dialog_content_width(ui, 960.0));
                                 ui.label(
                                     RichText::new("Pair a node")
                                         .size(13.0)
@@ -1391,264 +1842,57 @@ impl App {
                             });
 
                         ui.add_space(6.0);
-                        egui::Frame::new()
-                            .fill(theme::card_color())
-                            .corner_radius(egui::CornerRadius::ZERO)
-                            .inner_margin(10)
-                            .show(ui, |ui| {
-                                ui.set_width(theme::dialog_content_width(ui, 700.0));
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(&local_name)
-                                            .size(13.0)
-                                            .strong()
-                                            .color(theme::text_strong()),
-                                    );
-                                    theme::chip(ui, "Local", theme::accent());
-                                    theme::chip(ui, "Online", theme::accent());
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new("Cannot be removed")
-                                                    .size(10.5)
-                                                    .color(theme::muted()),
-                                            );
-                                        },
-                                    );
-                                });
-                                ui.label(
-                                    RichText::new(format!(
-                                        "This computer - loopback 127.0.0.1 only (id {})",
-                                        short_hash(&local_id)
-                                    ))
-                                    .size(10.5)
-                                    .color(theme::muted()),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Agent {} | Local loopback service",
-                                        crate::version::VERSION
-                                    ))
-                                    .size(10.5)
-                                    .color(theme::muted()),
-                                );
-                                ui.label(
-                                    RichText::new(stats_line(
-                                        stats.get(node::LOCAL_NODE_ID),
-                                    ))
-                                    .size(10.5)
-                                    .color(theme::muted()),
-                                );
-                            });
-
+                        if let Some(next) = node_overview_section(
+                            ui,
+                            &overview_rows,
+                            &mut expanded_nodes,
+                            can_manage,
+                            pending_remove.as_deref(),
+                            &assigned,
+                        ) {
+                            match next {
+                                OverviewAction::Test(id) => {
+                                    action = Some(NodesAction::Test(id));
+                                }
+                                OverviewAction::Reconnect(id) => {
+                                    action = Some(NodesAction::Reconnect(id));
+                                }
+                                OverviewAction::Disable(id) => {
+                                    action = Some(NodesAction::Disable(id));
+                                }
+                                OverviewAction::RotateToken(id) => {
+                                    action = Some(NodesAction::RotateToken(id));
+                                }
+                                OverviewAction::Remove(id) => {
+                                    pending_remove = Some(id);
+                                }
+                                OverviewAction::Edit(id) => {
+                                    if let Some(record) = records.iter().find(|record| record.id == id)
+                                    {
+                                        token_name = record.name.clone();
+                                        token_address = record.address.clone();
+                                        token_port = if record.port > 0 {
+                                            record.port.to_string()
+                                        } else {
+                                            String::new()
+                                        };
+                                        token_secret.clear();
+                                        token_total_ram = record.total_ram_mb.to_string();
+                                        token_total_disk = record.total_disk_mb.to_string();
+                                        token_max_servers = record.max_servers.to_string();
+                                        editing_id = Some(record.id.clone());
+                                        pending_remove = None;
+                                    }
+                                }
+                            }
+                        }
                         if records.is_empty() {
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
                             ui.label(
                                 RichText::new("No remote nodes are enrolled yet.")
-                                    .size(12.0)
+                                    .size(11.0)
                                     .color(theme::muted()),
                             );
-                        }
-                        for record in &records {
-                            ui.add_space(6.0);
-                            egui::Frame::new()
-                                .fill(theme::card_color())
-                                .corner_radius(egui::CornerRadius::ZERO)
-                                .inner_margin(10)
-                                .show(ui, |ui| {
-                                    ui.set_width(theme::dialog_content_width(ui, 700.0));
-                                    let shown_status = record.effective_status(schedule::unix_now());
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(&record.name)
-                                                        .size(13.0)
-                                                        .strong()
-                                                        .color(theme::text_strong()),
-                                                );
-                                                theme::chip(
-                                                    ui,
-                                                    shown_status.label(),
-                                                    role_color(shown_status),
-                                                );
-                                                if record.protocol_version != 0
-                                                    && record.protocol_version
-                                                        != node::PROTOCOL_VERSION
-                                                {
-                                                    theme::chip(
-                                                        ui,
-                                                        &format!(
-                                                            "Protocol v{}",
-                                                            record.protocol_version
-                                                        ),
-                                                        theme::red(),
-                                                    );
-                                                }
-                                            });
-                                            ui.label(
-                                                RichText::new(&record.address)
-                                                    .size(10.5)
-                                                    .color(theme::muted()),
-                                            );
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Platform {}",
-                                                    if record.platform.trim().is_empty() {
-                                                        "Unknown"
-                                                    } else {
-                                                        &record.platform
-                                                    }
-                                                ))
-                                                .size(10.5)
-                                                .color(theme::muted()),
-                                            );
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Agent {} | Last successful response: {} | id {}",
-                                                    if record.agent_version.trim().is_empty() {
-                                                        "unknown"
-                                                    } else {
-                                                        &record.agent_version
-                                                    },
-                                                    last_seen_label(record.last_seen),
-                                                    short_hash(&record.id)
-                                                ))
-                                                .size(10.5)
-                                                .color(theme::muted()),
-                                            );
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Fingerprint {} | token hash {}",
-                                                    short_hash(&record.certificate_fingerprint),
-                                                    short_hash(&record.token_hash)
-                                                ))
-                                                .size(10.0)
-                                                .color(theme::muted()),
-                                            );
-                                            ui.label(
-                                                RichText::new(records_servers_line(record))
-                                                    .size(10.5)
-                                                    .color(theme::muted()),
-                                            );
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Endpoint {} | {} MB RAM, {} MB disk, max {} servers | assigned {} | reported {}",
-                                                    record.endpoint(),
-                                                    record.total_ram_mb,
-                                                    record.total_disk_mb,
-                                                    record.max_servers,
-                                                    assigned.get(&record.id).copied().unwrap_or(0),
-                                                    record.server_count
-                                                ))
-                                                .size(10.5)
-                                                .color(theme::muted()),
-                                            );
-                                            let load_line = if record.is_disabled() {
-                                                "Capacity unavailable (node disabled)".to_string()
-                                            } else if shown_status == NodeStatus::Offline {
-                                                if record.last_seen > 0 {
-                                                    format!(
-                                                        "Node is offline. Last heartbeat report: {}",
-                                                        last_seen_label(record.last_seen)
-                                                    )
-                                                } else {
-                                                    "Node is offline. No heartbeat received yet."
-                                                        .to_string()
-                                                }
-                                            } else if shown_status == NodeStatus::Unknown {
-                                                "Node has not connected yet. On that device open Crafthost settings > Connect as node > Set up by hand and enter the panel address and node token."
-                                                    .to_string()
-                                            } else {
-                                                let shown_stats = stats.get(&record.id).cloned().or_else(|| {
-                                                    (record.cpu_percent.is_some()
-                                                        || record.memory_used_bytes.is_some()
-                                                        || record.memory_total_bytes.is_some())
-                                                        .then(|| record_stats(record))
-                                                });
-                                                stats_line(shown_stats.as_ref())
-                                            };
-                                            ui.label(
-                                                RichText::new(load_line)
-                                                    .size(10.5)
-                                                    .color(theme::muted()),
-                                            );
-                                        });
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.add_enabled_ui(can_manage, |ui| {
-                                                    let servers_here = assigned
-                                                        .get(&record.id)
-                                                        .copied()
-                                                        .unwrap_or(0);
-                                                    ui.add_enabled_ui(servers_here == 0, |ui| {
-                                                        if theme::ghost_button(ui, "Remove").clicked() {
-                                                            pending_remove =
-                                                                Some(record.id.clone());
-                                                        }
-                                                    });
-                                                    if theme::ghost_button(ui, "Edit").clicked() {
-                                                        token_name = record.name.clone();
-                                                        token_address = record.address.clone();
-                                                        token_port = if record.port > 0 {
-                                                            record.port.to_string()
-                                                        } else {
-                                                            String::new()
-                                                        };
-                                                        token_secret.clear();
-                                                        token_total_ram =
-                                                            record.total_ram_mb.to_string();
-                                                        token_total_disk =
-                                                            record.total_disk_mb.to_string();
-                                                        token_max_servers =
-                                                            record.max_servers.to_string();
-                                                        editing_id = Some(record.id.clone());
-                                                        pending_remove = None;
-                                                    }
-                                                    if theme::ghost_button(ui, "Rotate token").clicked() {
-                                                        action = Some(NodesAction::RotateToken(
-                                                            record.id.clone(),
-                                                        ));
-                                                    }
-                                                    ui.add_enabled_ui(
-                                                        !record.is_disabled(),
-                                                        |ui| {
-                                                            if theme::ghost_button(ui, "Disable")
-                                                                .clicked()
-                                                            {
-                                                                action = Some(NodesAction::Disable(
-                                                                    record.id.clone(),
-                                                                ));
-                                                            }
-                                                            if theme::ghost_button(ui, "Test")
-                                                                .clicked()
-                                                            {
-                                                                action = Some(NodesAction::Test(
-                                                                    record.id.clone(),
-                                                                ));
-                                                            }
-                                                            if matches!(
-                                                                record.effective_status(schedule::unix_now()),
-                                                                NodeStatus::Offline
-                                                                    | NodeStatus::Unknown
-                                                            ) && theme::ghost_button(ui, "Reconnect")
-                                                                .clicked()
-                                                            {
-                                                                action = Some(
-                                                                    NodesAction::Reconnect(
-                                                                        record.id.clone(),
-                                                                    ),
-                                                                );
-                                                            }
-                                                        },
-                                                    );
-                                                });
-                                            },
-                                        );
-                                    });
-                                });
                         }
 
                         help_text(
@@ -1920,6 +2164,7 @@ impl App {
         self.nodes_ui.token_total_disk = token_total_disk;
         self.nodes_ui.token_max_servers = token_max_servers;
         self.nodes_ui.editing_id = editing_id;
+        self.nodes_ui.expanded_nodes = expanded_nodes;
         self.nodes_ui.test_result = test_result;
         self.nodes_ui.pending_remove = pending_remove;
         if copied_token {

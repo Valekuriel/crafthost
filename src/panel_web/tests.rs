@@ -425,6 +425,7 @@ impl Node for FakeNode {
                 memory_used_bytes: Some(2 * 1024 * 1024 * 1024),
                 memory_total_bytes: Some(8 * 1024 * 1024 * 1024),
                 disk_free_bytes: Some(100 * 1024 * 1024 * 1024),
+                disk_total_bytes: Some(200 * 1024 * 1024 * 1024),
                 cpu_cores: Some(8),
             })),
             NodeRequest::ServerUsage { .. } => {

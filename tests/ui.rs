@@ -26475,6 +26475,22 @@ impl crafthost::node::NodeTransport for FakeNodeTransport {
                     protocol_version: crafthost::node::PROTOCOL_VERSION,
                 })
             }
+            crafthost::node::WireOperation::NodeStats => {
+                crafthost::node::NodeReply::Stats(crafthost::node::NodeStats::default())
+            }
+            crafthost::node::WireOperation::Console { .. } => crafthost::node::NodeReply::Console {
+                lines: Vec::new(),
+                cursor: 0,
+                reset: false,
+            },
+            crafthost::node::WireOperation::Players { .. } => crafthost::node::NodeReply::Players {
+                players: Vec::new(),
+                online_count: Some(0),
+                refused: Vec::new(),
+            },
+            crafthost::node::WireOperation::ServerUsage { .. } => {
+                crafthost::node::NodeReply::ServerUsage(crafthost::node::ServerUsageInfo::default())
+            }
             _ => crafthost::node::NodeReply::Status(Status::Stopped),
         };
         Ok(crafthost::node::WireResponse::ok(reply))
@@ -26637,6 +26653,20 @@ fn nodes_screen_shows_local_node_and_remote_actions() {
     assert!(harness.query_by_label("Nodes").is_some());
     assert!(harness.query_by_label("Build box").is_some());
     assert!(harness.query_by_label("Cannot be removed").is_some());
+    assert!(
+        harness.query_by_label("NODE").is_some(),
+        "desktop shows the table header"
+    );
+    assert!(harness.query_by_label("LAST ANSWER").is_some());
+    assert!(harness.query_by_label("This computer").is_some());
+    assert!(harness.query_by_label("Remote").is_some());
+    assert!(
+        harness.query_by_label("Test").is_none(),
+        "actions open with the node row"
+    );
+    harness.get_by_label("Build box").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Servers on Build box").is_some());
     assert!(harness.query_by_label("Test").is_some());
     assert!(harness.query_by_label("Disable").is_some());
     assert!(harness.query_by_label("Remove").is_some());
@@ -26698,7 +26728,11 @@ fn nodes_dialog_adds_a_token_node_and_shows_the_token_once() {
     let mut harness = harness(app);
     harness.run_steps(2);
     assert!(harness.query_by_label("Android phone").is_some());
-    assert!(harness.query_by_label("Servers: 0").is_some());
+    harness.get_by_label("Android phone").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Servers on Android phone").is_some());
+    assert!(harness.query_by_label("No servers on this node.").is_some());
+    assert!(harness.query_all_by_label("0 servers").count() >= 1);
     // The token form and its one-time token live under Advanced.
     harness.get_by_label("Advanced").click();
     harness.run_steps(2);
@@ -26736,9 +26770,12 @@ fn nodes_dialog_shows_offline_fallback_and_rotates_the_token() {
     let mut harness = harness(app);
     harness.run_steps(2);
     assert!(harness.query_by_label("Offline").is_some());
-    assert!(harness
-        .query_by_label("Servers: 2 (Survival, Creative)")
-        .is_some());
+    harness.get_by_label("Android phone").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Servers on Android phone").is_some());
+    assert!(harness.query_by_label("Survival").is_some());
+    assert!(harness.query_by_label("Creative").is_some());
+    assert!(harness.query_all_by_label("Reported by node").count() >= 2);
     assert!(harness.query_by_label("Rotate token").is_some());
     let state = harness.state_mut();
     let (rotated, new_token) = state.rotate_node_token(&record.id).unwrap();
@@ -26758,11 +26795,230 @@ fn nodes_dialog_shows_offline_fallback_and_rotates_the_token() {
         .as_deref()
         .is_some_and(|notice| notice.contains("Token rotated for Android phone")));
     harness.run_steps(2);
-    assert!(harness.query_by_label("Servers: 0").is_some());
+    assert!(harness.query_by_label("No servers on this node.").is_some());
+    assert!(harness.query_all_by_label("0 servers").count() >= 2);
     harness.get_by_label("Advanced").click();
     harness.run_steps(2);
     assert!(harness.query_by_label(&new_token).is_some());
     assert!(harness.query_by_label("Copy token").is_some());
+}
+
+#[test]
+fn node_overview_table_shows_load_last_answer_and_expands_server_statuses() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let local_dir = server_dir("overview-local");
+    let remote_dir = server_dir("overview-remote");
+    let ctx = egui::Context::default();
+    let local_cfg = server_config("overview-local-srv", "Survival", &local_dir);
+    let mut remote_cfg = server_config("overview-remote-srv", "Creative", &remote_dir);
+    remote_cfg.node_id = "remote-node-1".to_string();
+    let mut app = make_app(&ctx, vec![local_cfg, remote_cfg]);
+    app.identity_persisted = false;
+    {
+        let runtime = app.runtime("overview-local-srv");
+        runtime.shared.lock().status = Status::Running;
+        runtime.cache.status = Status::Running;
+    }
+    let now = crafthost::schedule::unix_now();
+    app.schedule_clock_fixed = true;
+    app.schedule_now = now;
+    app.nodes.nodes.push(crafthost::node::NodeRecord {
+        id: "remote-node-1".to_string(),
+        name: "Build box".to_string(),
+        address: "https://node.example.test".to_string(),
+        certificate_fingerprint: "ab".repeat(32),
+        agent_version: crafthost::version::VERSION.to_string(),
+        platform: "Linux".to_string(),
+        protocol_version: crafthost::node::PROTOCOL_VERSION,
+        last_seen: now - 5,
+        status: crafthost::node::NodeStatus::Online,
+        token_hash: crafthost::node::token::hash_token(&"11".repeat(32)),
+        server_count: 1,
+        servers: vec!["Creative".to_string()],
+        ..Default::default()
+    });
+    app.node_transport = Arc::new(FakeNodeTransport::default());
+    app.open_nodes();
+    let stats = || crafthost::node::NodeStats {
+        cpu_percent: Some(12.6),
+        memory_used_bytes: Some(4 * 1024 * 1024 * 1024),
+        memory_total_bytes: Some(16 * 1024 * 1024 * 1024),
+        disk_free_bytes: Some(60 * 1024 * 1024 * 1024),
+        disk_total_bytes: Some(100 * 1024 * 1024 * 1024),
+        cpu_cores: Some(8),
+    };
+    app.nodes_ui.stats.insert("local".to_string(), stats());
+    app.nodes_ui
+        .stats
+        .insert("remote-node-1".to_string(), stats());
+
+    let mut harness = harness(app);
+    harness.run_steps(2);
+    for header in [
+        "NODE",
+        "STATUS",
+        "SERVERS",
+        "CPU",
+        "RAM",
+        "DISK",
+        "LAST ANSWER",
+    ] {
+        assert!(
+            harness.query_all_by_label(header).next().is_some(),
+            "desktop table must show the header {header}"
+        );
+        if header == "SERVERS" {
+            assert!(
+                harness.query_all_by_label(header).count() >= 2,
+                "the node table has its own SERVERS column next to the sidebar"
+            );
+        }
+    }
+    assert!(harness.query_all_by_label("Local node").next().is_some());
+    assert!(harness.query_by_label("Build box").is_some());
+    let overview = harness.state().node_overview_rows();
+    assert_eq!(
+        overview.len(),
+        2,
+        "local and one remote node expected: {overview:?}"
+    );
+    assert_eq!(overview[0].cpu, "13%", "local stats: {:?}", overview[0]);
+    assert_eq!(overview[1].cpu, "13%", "remote stats: {:?}", overview[1]);
+    assert!(harness.query_all_by_label("This computer").count() >= 1);
+    assert!(harness.query_all_by_label("Remote").count() >= 1);
+    assert!(harness.query_all_by_label("Online").count() >= 2);
+    assert!(harness.query_all_by_label("1 server").count() >= 2);
+    assert!(harness.query_all_by_label("13%").count() >= 2);
+    assert!(
+        harness
+            .query_all_by_label("4.0 GiB / 16.0 GiB (25%)")
+            .count()
+            >= 2
+    );
+    assert!(
+        harness
+            .query_all_by_label("60.0 GiB free (40% used)")
+            .count()
+            >= 2
+    );
+    let rows = harness.state().node_overview_rows();
+    let remote = rows
+        .iter()
+        .find(|row| row.id == "remote-node-1")
+        .expect("remote overview row");
+    assert!(
+        remote.last_answer.starts_with(char::is_numeric) && remote.last_answer.ends_with(")"),
+        "remote last answer must show a clock time and age: {}",
+        remote.last_answer
+    );
+    assert!(harness
+        .query_all_by_label(&remote.last_answer)
+        .next()
+        .is_some());
+    assert!(harness.query_by_label("Servers on Build box").is_none());
+    assert!(harness.query_by_label("Servers on Local node").is_none());
+
+    harness.get_by_label("Build box").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Servers on Build box").is_some());
+    assert!(harness.query_all_by_label("Creative").next().is_some());
+    assert!(harness.query_all_by_label("Offline").next().is_some());
+    harness
+        .get_all_by_label("Local node")
+        .last()
+        .expect("local overview row")
+        .click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Servers on Local node").is_some());
+    assert!(harness.query_all_by_label("Survival").next().is_some());
+    harness.get_by_label("Build box").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Servers on Build box").is_none());
+}
+
+#[test]
+fn node_overview_cards_fit_a_narrow_phone_screen_without_clipping() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let local_dir = server_dir("overview-phone-local");
+    let remote_dir = server_dir("overview-phone-remote");
+    let ctx = egui::Context::default();
+    let local_cfg = server_config("overview-phone-local-srv", "Survival", &local_dir);
+    let mut remote_cfg = server_config("overview-phone-remote-srv", "Creative", &remote_dir);
+    remote_cfg.node_id = "remote-node-1".to_string();
+    let mut app = make_app(&ctx, vec![local_cfg, remote_cfg]);
+    app.identity_persisted = false;
+    let now = crafthost::schedule::unix_now();
+    app.schedule_clock_fixed = true;
+    app.schedule_now = now;
+    app.nodes.nodes.push(crafthost::node::NodeRecord {
+        id: "remote-node-1".to_string(),
+        name: "Build box".to_string(),
+        address: "https://node.example.test".to_string(),
+        certificate_fingerprint: "ab".repeat(32),
+        agent_version: crafthost::version::VERSION.to_string(),
+        platform: "Linux".to_string(),
+        protocol_version: crafthost::node::PROTOCOL_VERSION,
+        last_seen: now - 5,
+        status: crafthost::node::NodeStatus::Online,
+        token_hash: crafthost::node::token::hash_token(&"11".repeat(32)),
+        server_count: 1,
+        servers: vec!["Creative".to_string()],
+        ..Default::default()
+    });
+    app.node_transport = Arc::new(FakeNodeTransport::default());
+    app.open_nodes();
+    let stats = || crafthost::node::NodeStats {
+        cpu_percent: Some(12.6),
+        memory_used_bytes: Some(4 * 1024 * 1024 * 1024),
+        memory_total_bytes: Some(16 * 1024 * 1024 * 1024),
+        disk_free_bytes: Some(60 * 1024 * 1024 * 1024),
+        disk_total_bytes: Some(100 * 1024 * 1024 * 1024),
+        cpu_cores: Some(8),
+    };
+    app.nodes_ui.stats.insert("local".to_string(), stats());
+    app.nodes_ui
+        .stats
+        .insert("remote-node-1".to_string(), stats());
+    app.nodes_ui
+        .expanded_nodes
+        .insert("remote-node-1".to_string());
+    let width = 420.0;
+    let mut harness = harness_sized(app, egui::vec2(width, 900.0));
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("NODE").is_none(),
+        "phone layout must use cards, not the desktop table"
+    );
+    for label in [
+        "This computer",
+        "Remote",
+        "SERVERS",
+        "CPU",
+        "RAM",
+        "DISK",
+        "LAST ANSWER",
+        "13%",
+        "4.0 GiB / 16.0 GiB (25%)",
+        "60.0 GiB free (40% used)",
+        "Servers on Build box",
+        "Creative",
+        "Offline",
+    ] {
+        let mut seen = false;
+        for node in harness.get_all_by_label(label) {
+            if let Some(b) = node.raw_bounds() {
+                seen = true;
+                let (x0, x1) = (b.x0 as f32, b.x1 as f32);
+                assert!(
+                    x0 >= 0.0 && x1 <= width,
+                    "{label} must stay inside the phone screen, got {x0}..{x1}"
+                );
+            }
+        }
+        assert!(seen, "the phone node card must show {label:?}");
+    }
 }
 
 struct PairingTransport {

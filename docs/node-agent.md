@@ -186,9 +186,12 @@ a heartbeat.
 ## 4. Check it in the views
 
 - Desktop: **Settings > Nodes > Open Nodes** reloads every 5 seconds while
-  open. A remote node shows name, status, server count, server names, CPU, RAM
-  and last heartbeat. Offline nodes keep the last reported server count and
-  show `Node is offline. Last heartbeat report: ...`.
+  open. The **Node overview** lists this computer and every remote node with
+  status, server count, CPU, RAM, disk usage and last answer time. Click a
+  node name to show its servers with status. Windows and Linux use a table;
+  Android and narrow phone screens use cards. Offline or disabled nodes show
+  `n/a` instead of old load values. A real loopback test with a second node on
+  another port is `cargo test --test node_overview_live -- --ignored`.
 - Web panel: the **Nodes** table shows status, last response, server count,
   agent version, CPU, memory and free disk. Click **Refresh** to load the
   latest heartbeat. `offline` is shown after a clean stop or after the timeout.

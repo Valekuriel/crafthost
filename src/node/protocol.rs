@@ -149,6 +149,8 @@ pub struct NodeStats {
     pub memory_total_bytes: Option<u64>,
     pub disk_free_bytes: Option<u64>,
     #[serde(default)]
+    pub disk_total_bytes: Option<u64>,
+    #[serde(default)]
     pub cpu_cores: Option<u32>,
 }
 

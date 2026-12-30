@@ -660,6 +660,7 @@ mod tests {
             memory_used_bytes: Some(1),
             memory_total_bytes: Some(2),
             disk_free_bytes: Some(3),
+            disk_total_bytes: Some(9),
             cpu_cores: Some(4),
         }))));
         assert_eq!(node.node_stats().disk_free_bytes, Some(3));

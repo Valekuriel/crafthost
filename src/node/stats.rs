@@ -22,11 +22,16 @@ pub fn system_sample() -> (Option<f32>, Option<u64>, Option<u64>) {
 /// stay `None` instead of being guessed.
 pub fn collect(disk_path: &Path) -> NodeStats {
     let (cpu_percent, memory_used_bytes, memory_total_bytes) = system_sample();
+    let (disk_free_bytes, disk_total_bytes) = match resources::disk_space(disk_path) {
+        Some((free, total)) => (Some(free), Some(total)),
+        None => (resources::disk_free(disk_path), None),
+    };
     NodeStats {
         cpu_percent,
         memory_used_bytes,
         memory_total_bytes,
-        disk_free_bytes: resources::disk_free(disk_path),
+        disk_free_bytes,
+        disk_total_bytes,
         cpu_cores: std::thread::available_parallelism()
             .ok()
             .map(|cores| cores.get() as u32),

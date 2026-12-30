@@ -35,6 +35,7 @@ pub mod motd;
 pub mod mrpack;
 pub mod multiworld;
 pub mod node;
+pub mod node_overview;
 pub mod notify;
 pub mod pack_host;
 pub mod packs;

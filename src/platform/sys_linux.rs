@@ -108,6 +108,10 @@ pub fn system_ram() -> Option<(u64, u64)> {
 }
 
 pub fn free_disk(dir: &Path) -> Option<u64> {
+    disk_space(dir).map(|(free, _)| free)
+}
+
+pub fn disk_space(dir: &Path) -> Option<(u64, u64)> {
     // XDG_DATA_HOME or ~/.local/share can be absent before the first run.
     // statvfs needs an existing path, so use the nearest existing parent.
     let mut existing = dir.to_path_buf();
@@ -122,7 +126,9 @@ pub fn free_disk(dir: &Path) -> Option<u64> {
     if result != 0 {
         return None;
     }
-    Some(stats.f_bavail.saturating_mul(stats.f_frsize))
+    let free = stats.f_bavail.saturating_mul(stats.f_frsize);
+    let total = stats.f_blocks.saturating_mul(stats.f_frsize);
+    (total > 0).then_some((free, total))
 }
 
 pub fn process_usage(pid: u32) -> Option<(u64, u64)> {

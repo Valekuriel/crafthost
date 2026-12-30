@@ -468,6 +468,11 @@ pub mod resources {
         sys::free_disk(path)
     }
 
+    /// Free and total bytes of the filesystem that holds `path`.
+    pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
+        sys::disk_space(path)
+    }
+
     /// CPU ticks for a process and its children, and resident memory bytes.
     pub fn process_usage(pid: u32) -> Option<(u64, u64)> {
         sys::process_usage(pid)
