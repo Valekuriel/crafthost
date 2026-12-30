@@ -28499,7 +28499,7 @@ fn connect_as_node_offers_manual_setup_with_token() {
 }
 
 #[test]
-fn winter_theme_is_forced_and_has_no_appearance_choice() {
+fn winter_theme_is_forced_but_other_choices_stay_configurable() {
     let _guard = serial();
     let _scratch = scratch();
     let show = std::env::var_os("CRAFTHOST_WINTER_SHOTS").is_some();
@@ -28532,10 +28532,61 @@ fn winter_theme_is_forced_and_has_no_appearance_choice() {
     let mut settings = harness(app);
     settings.run_steps(2);
     settings.get_by_label("Winter is active from 24 December to 5 January.");
-    assert!(settings.query_by_label("Amber").is_none());
-    assert!(settings.query_by_label("Classic").is_none());
+    // Winter stays fixed, but the saved base scheme and the other automatic
+    // themes can still be configured for after 5 January.
+    assert!(settings.query_by_label("Amber").is_some());
+    assert!(settings.query_by_label("Classic").is_some());
+    assert!(settings.query_by_label("Pride Month").is_some());
+    settings.get_by_label("Classic").click();
+    settings.run_steps(2);
+    assert_eq!(
+        settings.state().cfg.color_scheme,
+        theme::ColorScheme::Classic
+    );
+    assert_eq!(theme::scheme(), theme::ColorScheme::Winter);
+    settings.get_by_label("Pride Month").click();
+    settings.run_steps(2);
+    assert!(settings
+        .state()
+        .cfg
+        .disabled_auto_themes
+        .contains(&theme::ColorScheme::Pride));
+    assert_eq!(theme::scheme(), theme::ColorScheme::Winter);
+    theme::set_theme_date_override(Some(chrono::NaiveDate::from_ymd_opt(2026, 6, 15).unwrap()));
+    settings.run_steps(2);
+    assert_eq!(theme::scheme(), theme::ColorScheme::Classic);
+    assert_eq!(theme::accent(), theme::CLASSIC.accent);
     if show {
         snapshot_only(&mut settings, "winter-03-settings");
+    }
+    theme::set_theme_date_override(None);
+}
+
+#[test]
+fn theme_choice_fits_a_narrow_phone_screen_during_winter() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    theme::set_theme_date_override(Some(chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap()));
+    app.update.settings_open = true;
+    let width = 420.0;
+    let mut harness = harness_sized(app, egui::vec2(width, 900.0));
+    harness.run_steps(2);
+    for label in [
+        "Amber",
+        "Classic",
+        "Automatic themes",
+        "Pride Month",
+        "Halloween",
+        "Easter",
+        "Valentine's Day",
+    ] {
+        let (x0, _, x1, _) = bounds(&harness, label);
+        assert!(
+            x0 >= 0.0 && x1 <= width,
+            "{label} must stay inside the phone screen, got {x0}..{x1}"
+        );
     }
     theme::set_theme_date_override(None);
 }

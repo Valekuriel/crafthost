@@ -1,11 +1,11 @@
 :root {
   color-scheme: dark;
-  --bg: #201f1d;
-  --panel: #252320;
-  --card: #2a2724;
-  --input: #181715;
-  --line: #39352e;
-  --line-strong: #4a443a;
+  --bg: #232120;
+  --panel: #292725;
+  --card: #2e2b28;
+  --input: #1b1a18;
+  --line: #3f3a33;
+  --line-strong: #594f3e;
   --text: #e7e1d6;
   --muted: #a09788;
   --label: #baae9a;

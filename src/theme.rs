@@ -47,14 +47,14 @@ pub struct Palette {
 /// The default warm-dark scheme with the amber accent.
 pub const AMBER: Palette = Palette {
     sidebar: Color32::from_rgb(28, 27, 25),
-    bg: Color32::from_rgb(32, 31, 29),
-    panel: Color32::from_rgb(37, 35, 32),
-    card: Color32::from_rgb(41, 39, 35),
-    card_hover: Color32::from_rgb(48, 45, 40),
-    card_selected: Color32::from_rgb(55, 47, 33),
-    input: Color32::from_rgb(24, 23, 21),
-    line: Color32::from_rgb(57, 53, 46),
-    line_strong: Color32::from_rgb(82, 73, 58),
+    bg: Color32::from_rgb(35, 33, 32),
+    panel: Color32::from_rgb(41, 39, 37),
+    card: Color32::from_rgb(46, 43, 40),
+    card_hover: Color32::from_rgb(53, 50, 46),
+    card_selected: Color32::from_rgb(61, 51, 35),
+    input: Color32::from_rgb(27, 26, 24),
+    line: Color32::from_rgb(63, 58, 51),
+    line_strong: Color32::from_rgb(89, 79, 62),
     text: Color32::from_rgb(231, 225, 214),
     text_strong: Color32::from_rgb(245, 239, 228),
     muted: Color32::from_rgb(160, 151, 136),
@@ -66,8 +66,8 @@ pub const AMBER: Palette = Palette {
     red: Color32::from_rgb(207, 123, 104),
     red_dim: Color32::from_rgb(58, 38, 34),
     blue: Color32::from_rgb(154, 171, 173),
-    scroll_track: Color32::from_rgb(32, 31, 29),
-    scroll_handle: Color32::from_rgb(82, 76, 65),
+    scroll_track: Color32::from_rgb(35, 33, 32),
+    scroll_handle: Color32::from_rgb(88, 81, 69),
     scroll_handle_hover: Color32::from_rgb(217, 164, 65),
 };
 
@@ -1412,6 +1412,7 @@ mod tests {
     #[test]
     fn palette_is_flat_sharp_and_has_two_real_schemes() {
         assert_eq!(AMBER.sidebar, Color32::from_rgb(28, 27, 25));
+        assert_eq!(AMBER.bg, Color32::from_rgb(35, 33, 32));
         assert_eq!(AMBER.accent, Color32::from_rgb(217, 164, 65));
         assert_eq!(CLASSIC.accent, Color32::from_rgb(104, 196, 92));
         assert_eq!(CLASSIC.bg, Color32::from_rgb(16, 18, 21));

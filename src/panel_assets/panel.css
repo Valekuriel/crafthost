@@ -1,13 +1,13 @@
 :root {
   --sidebar: #1c1b19;
-  --bg: #201f1d;
-  --panel: #252320;
-  --card: #292723;
-  --card-hover: #302d28;
-  --selected: #372f21;
-  --input: #181715;
-  --line: #39352e;
-  --line-strong: #52493a;
+  --bg: #232120;
+  --panel: #292725;
+  --card: #2e2b28;
+  --card-hover: #35322e;
+  --selected: #3d3323;
+  --input: #1b1a18;
+  --line: #3f3a33;
+  --line-strong: #594f3e;
   --text: #e7e1d6;
   --strong: #f5efe4;
   --muted: #a09788;

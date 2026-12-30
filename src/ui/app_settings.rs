@@ -517,11 +517,9 @@ impl App {
                 );
                 help_text(
                     ui,
-                    "This theme is fixed for its period and cannot be turned off. Your saved colour scheme returns after the period.",
+                    "This theme is fixed for its period and cannot be turned off. The choices below are saved and apply again after the period.",
                 );
-                return;
-            }
-            if let Some(active) = state.active {
+            } else if let Some(active) = state.active {
                 ui.label(
                     RichText::new(active.active_sentence())
                         .size(11.5)
@@ -549,9 +547,19 @@ impl App {
                 );
             }
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            if let Some(active) = forced {
+                help_text(
+                    ui,
+                    &format!(
+                        "Saved colour scheme for after {}: choose Amber or Classic below.",
+                        active.label()
+                    ),
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
                 for scheme in theme::ColorScheme::ALL {
-                    let selected = scheme == state.configured && state.active.is_none();
+                    let selected = scheme == state.configured
+                        && (state.active.is_none() || forced.is_some());
                     let response = if selected {
                         theme::primary_button(ui, scheme.label())
                     } else {
@@ -578,12 +586,19 @@ impl App {
             ui.add_enabled_ui(auto_switch, |ui| {
                 for spec in theme::optional_themes() {
                     let mut enabled = !self.cfg.disabled_auto_themes.contains(&spec.scheme);
-                    let response = ui
-                        .checkbox(&mut enabled, spec.label())
-                        .on_hover_text(spec.period.schedule_text());
-                    if response.changed() {
-                        theme_toggle = Some((spec.scheme, enabled));
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let response = ui
+                            .checkbox(&mut enabled, spec.label())
+                            .on_hover_text(spec.period.schedule_text());
+                        ui.label(
+                            RichText::new(spec.period.schedule_text())
+                                .size(10.0)
+                                .color(theme::muted()),
+                        );
+                        if response.changed() {
+                            theme_toggle = Some((spec.scheme, enabled));
+                        }
+                    });
                 }
             });
             help_text(
@@ -591,9 +606,6 @@ impl App {
                 &format!("Automatic themes: {}.", theme::automatic_schedule_text()),
             );
         });
-        if forced.is_some() {
-            return;
-        }
         let mut changed = false;
         if let Some(scheme) = picked {
             self.cfg.color_scheme = scheme;
