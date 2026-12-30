@@ -183,8 +183,8 @@ fn record_stats(record: &NodeRecord) -> NodeStats {
         cpu_percent: record.cpu_percent,
         memory_used_bytes: record.memory_used_bytes,
         memory_total_bytes: record.memory_total_bytes,
-        disk_free_bytes: None,
-        disk_total_bytes: None,
+        disk_free_bytes: record.disk_free_bytes,
+        disk_total_bytes: record.disk_total_bytes,
         cpu_cores: Some(
             std::thread::available_parallelism()
                 .map(|c| c.get() as u32)

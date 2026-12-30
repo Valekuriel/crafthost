@@ -1186,6 +1186,8 @@ mod tests {
             Some(42.0),
             Some(700),
             Some(2_000),
+            None,
+            None,
         );
         save_to(&dir, &migrated).unwrap();
         let reloaded = load_from(&dir).unwrap();

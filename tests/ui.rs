@@ -26764,6 +26764,8 @@ fn nodes_dialog_shows_offline_fallback_and_rotates_the_token() {
             Some(12.5),
             Some(512 * 1024 * 1024),
             Some(8 * 1024 * 1024 * 1024),
+            None,
+            None,
         );
     }
     app.refresh_node_stats();

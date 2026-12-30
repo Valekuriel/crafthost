@@ -67,6 +67,10 @@ pub struct NodeHeartbeatRequest {
     pub memory_used_bytes: Option<u64>,
     #[serde(default)]
     pub memory_total_bytes: Option<u64>,
+    #[serde(default)]
+    pub disk_free_bytes: Option<u64>,
+    #[serde(default)]
+    pub disk_total_bytes: Option<u64>,
 }
 
 impl NodeHeartbeatRequest {

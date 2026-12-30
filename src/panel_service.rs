@@ -4306,8 +4306,8 @@ impl PanelService {
                             cpu_percent: record.cpu_percent,
                             memory_used_bytes: record.memory_used_bytes,
                             memory_total_bytes: record.memory_total_bytes,
-                            disk_free_bytes: None,
-                            disk_total_bytes: None,
+                            disk_free_bytes: record.disk_free_bytes,
+                            disk_total_bytes: record.disk_total_bytes,
                             cpu_cores: None,
                         },
                         None,
@@ -5875,6 +5875,8 @@ impl PanelService {
         let cpu_percent = request.cpu_percent;
         let memory_used_bytes = request.memory_used_bytes;
         let memory_total_bytes = request.memory_total_bytes;
+        let disk_free_bytes = request.disk_free_bytes;
+        let disk_total_bytes = request.disk_total_bytes;
         self.store
             .update(&mut |data| {
                 let mut came_online = None;
@@ -5887,6 +5889,8 @@ impl PanelService {
                         cpu_percent,
                         memory_used_bytes,
                         memory_total_bytes,
+                        disk_free_bytes,
+                        disk_total_bytes,
                     );
                     if !was_online && record.status == NodeStatus::Online {
                         came_online = Some(record.name.clone());
@@ -7038,8 +7042,8 @@ impl PanelService {
                             cpu_percent: record.cpu_percent,
                             memory_used_bytes: record.memory_used_bytes,
                             memory_total_bytes: record.memory_total_bytes,
-                            disk_free_bytes: None,
-                            disk_total_bytes: None,
+                            disk_free_bytes: record.disk_free_bytes,
+                            disk_total_bytes: record.disk_total_bytes,
                             cpu_cores: None,
                         },
                     ),

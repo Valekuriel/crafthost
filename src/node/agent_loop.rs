@@ -223,16 +223,7 @@ impl AgentBackend for SystemBackend {
     }
 
     fn stats(&self) -> NodeStats {
-        let (cpu_percent, memory_used_bytes, memory_total_bytes) =
-            crate::node::stats::system_sample();
-        NodeStats {
-            cpu_percent,
-            memory_used_bytes,
-            memory_total_bytes,
-            disk_free_bytes: None,
-            disk_total_bytes: None,
-            cpu_cores: None,
-        }
+        crate::node::stats::collect(&self.data_dir)
     }
 }
 
@@ -307,6 +298,8 @@ pub fn run_agent(
             heartbeat.cpu_percent = stats.cpu_percent;
             heartbeat.memory_used_bytes = stats.memory_used_bytes;
             heartbeat.memory_total_bytes = stats.memory_total_bytes;
+            heartbeat.disk_free_bytes = stats.disk_free_bytes;
+            heartbeat.disk_total_bytes = stats.disk_total_bytes;
             match transport.heartbeat(&panel, &heartbeat) {
                 Ok(_) => {
                     if backoff != config.retry_initial {

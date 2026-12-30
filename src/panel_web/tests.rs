@@ -6351,6 +6351,8 @@ fn node_list_rotate_and_remove_work_over_http() {
         Some(12.5),
         Some(1024),
         Some(4096),
+        None,
+        None,
     );
     fx.store
         .update(&mut |data| {

@@ -76,6 +76,11 @@ pub struct NodeRecord {
     pub cpu_percent: Option<f32>,
     pub memory_used_bytes: Option<u64>,
     pub memory_total_bytes: Option<u64>,
+    /// Last reported disk space of the node's data folder.
+    #[serde(default)]
+    pub disk_free_bytes: Option<u64>,
+    #[serde(default)]
+    pub disk_total_bytes: Option<u64>,
     /// Unix time when the node token expires; zero means no expiry. Rotation
     /// replaces the hash and makes the old token invalid at once.
     pub token_expires_at: i64,
@@ -132,6 +137,8 @@ impl NodeRecord {
         self.cpu_percent = None;
         self.memory_used_bytes = None;
         self.memory_total_bytes = None;
+        self.disk_free_bytes = None;
+        self.disk_total_bytes = None;
         token
     }
 
@@ -175,6 +182,7 @@ impl NodeRecord {
 
     /// Applies one heartbeat: marks the node online, updates the last seen
     /// time and stores the reported server list and load values.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_heartbeat(
         &mut self,
         now: i64,
@@ -183,6 +191,8 @@ impl NodeRecord {
         cpu_percent: Option<f32>,
         memory_used_bytes: Option<u64>,
         memory_total_bytes: Option<u64>,
+        disk_free_bytes: Option<u64>,
+        disk_total_bytes: Option<u64>,
     ) {
         if self.is_disabled() {
             return;
@@ -194,6 +204,8 @@ impl NodeRecord {
         self.cpu_percent = cpu_percent;
         self.memory_used_bytes = memory_used_bytes;
         self.memory_total_bytes = memory_total_bytes;
+        self.disk_free_bytes = disk_free_bytes;
+        self.disk_total_bytes = disk_total_bytes;
         self.normalize_heartbeat();
     }
 }
@@ -441,6 +453,8 @@ mod tests {
             Some(37.5),
             Some(1_500),
             Some(4_000),
+            Some(10_000),
+            Some(20_000),
         );
         assert_eq!(record.status, NodeStatus::Online);
         assert_eq!(record.last_seen, 1_000);
@@ -449,6 +463,8 @@ mod tests {
         assert_eq!(record.cpu_percent, Some(37.5));
         assert_eq!(record.memory_used_bytes, Some(1_500));
         assert_eq!(record.memory_total_bytes, Some(4_000));
+        assert_eq!(record.disk_free_bytes, Some(10_000));
+        assert_eq!(record.disk_total_bytes, Some(20_000));
         assert!(record.verify_token(&token));
         let mut registry = NodeRegistry::default();
         registry.add(record).unwrap();
@@ -460,7 +476,16 @@ mod tests {
     fn a_missing_heartbeat_turns_online_into_offline() {
         let (mut record, _) =
             NodeRecord::new_token_node("node-phone", "Phone", "https://phone.example.test:38412");
-        record.apply_heartbeat(1_000, 1, vec!["Survival".to_string()], None, None, None);
+        record.apply_heartbeat(
+            1_000,
+            1,
+            vec!["Survival".to_string()],
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
         assert_eq!(record.effective_status(1_000), NodeStatus::Online);
         assert_eq!(
             record.effective_status(1_000 + NODE_HEARTBEAT_TIMEOUT_SECONDS),
@@ -472,7 +497,16 @@ mod tests {
         );
         record.mark_disabled();
         assert_eq!(record.effective_status(9_999), NodeStatus::Disabled);
-        record.apply_heartbeat(10_000, 3, Vec::new(), Some(1.0), Some(2), Some(4));
+        record.apply_heartbeat(
+            10_000,
+            3,
+            Vec::new(),
+            Some(1.0),
+            Some(2),
+            Some(4),
+            None,
+            None,
+        );
         assert_eq!(record.status, NodeStatus::Disabled);
         assert_eq!(record.last_seen, 1_000);
     }
@@ -488,6 +522,8 @@ mod tests {
             Some(10.0),
             Some(100),
             Some(200),
+            Some(300),
+            Some(400),
         );
         let new_token = record.rotate_token();
         assert_ne!(new_token, old_token);
@@ -497,6 +533,8 @@ mod tests {
         assert_eq!(record.server_count, 0);
         assert!(record.servers.is_empty());
         assert_eq!(record.cpu_percent, None);
+        assert_eq!(record.disk_free_bytes, None);
+        assert_eq!(record.disk_total_bytes, None);
         assert!(!serde_json::to_string(&record).unwrap().contains(&new_token));
     }
 
