@@ -56,6 +56,15 @@ enum Action {
         file: InstalledFile,
         kind: ContentKind,
     },
+    AskRename {
+        file: InstalledFile,
+    },
+    CancelRename,
+    Rename {
+        file: InstalledFile,
+        kind: ContentKind,
+        new_name: String,
+    },
     Serve(String),
     ServeSelected,
     TogglePack(String, bool),
@@ -217,6 +226,8 @@ impl App {
                         | Action::ShowDataPack(_)
                         | Action::AskDelete(_)
                         | Action::CancelDelete
+                        | Action::AskRename { .. }
+                        | Action::CancelRename
                 )
             {
                 self.toast("You have view-only access to this server.", true);
@@ -393,9 +404,57 @@ impl App {
                 }
                 Action::AskDelete(name) => {
                     cat.browse.pending_delete = Some(name);
+                    cat.browse.pending_rename = None;
+                    cat.browse.rename_error = None;
                 }
                 Action::CancelDelete => {
                     cat.browse.pending_delete = None;
+                }
+                Action::AskRename { file } => {
+                    cat.browse.pending_delete = None;
+                    cat.browse.pending_rename = Some(file.name.clone());
+                    cat.browse.rename_value = file.base_name.clone();
+                    cat.browse.rename_error = None;
+                    cat.browse.rename_focus = true;
+                }
+                Action::CancelRename => {
+                    cat.browse.pending_rename = None;
+                    cat.browse.rename_value.clear();
+                    cat.browse.rename_error = None;
+                    cat.browse.rename_focus = false;
+                }
+                Action::Rename {
+                    file,
+                    kind,
+                    new_name,
+                } => {
+                    if status.is_active() {
+                        cat.browse.rename_error =
+                            Some("Stop the server before changing content files.".to_string());
+                    } else if busy {
+                        cat.browse.rename_error = Some(
+                            "Wait for the background job to finish before changing files."
+                                .to_string(),
+                        );
+                    } else {
+                        let destination = destination_for(kind);
+                        match self.rename_content_file(id, destination, &file, &new_name) {
+                            Ok(target) => {
+                                self.toast(format!("Renamed {} to {}.", file.name, target), false);
+                                cat.browse.pending_rename = None;
+                                cat.browse.rename_value.clear();
+                                cat.browse.rename_error = None;
+                                cat.browse.rename_focus = false;
+                                cat.browse.records_loaded = false;
+                                cat.browse.records_error = None;
+                                cat.browse.invalidate_installed_rows();
+                            }
+                            Err(error) => {
+                                self.toast(error.clone(), true);
+                                cat.browse.rename_error = Some(error);
+                            }
+                        }
+                    }
                 }
                 Action::Delete { file, kind } => {
                     if status.is_active() {
@@ -2084,7 +2143,8 @@ fn installed(
             .auto_shrink([false, false])
             .max_height(height),
         |ui| {
-            for row in &browse.installed_rows {
+            let rows = browse.installed_rows.clone();
+            for row in &rows {
                 egui::Frame::new()
                     .fill(egui::Color32::TRANSPARENT)
                     .inner_margin(egui::Margin::symmetric(4, 5))
@@ -2280,6 +2340,8 @@ fn installed(
                                         size: row.size,
                                     };
                                     let editable = !status.is_active() && !busy;
+                                    let renaming = browse.pending_rename.as_deref()
+                                        == Some(row.file_name.as_str());
                                     if ui
                                         .add_enabled(
                                             editable,
@@ -2293,42 +2355,141 @@ fn installed(
                                             kind: row.kind,
                                         });
                                     }
-                                    if browse.pending_delete.as_deref()
-                                        == Some(row.file_name.as_str())
-                                    {
-                                        if ui
+                                    if !renaming {
+                                        if browse.pending_delete.as_deref()
+                                            == Some(row.file_name.as_str())
+                                        {
+                                            if ui
+                                                .add_enabled(
+                                                    editable,
+                                                    egui::Button::new("Confirm delete").frame(false),
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(Action::Delete {
+                                                    file: file.clone(),
+                                                    kind: row.kind,
+                                                });
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    editable,
+                                                    egui::Button::new("Cancel").frame(false),
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(Action::CancelDelete);
+                                            }
+                                        } else if ui
                                             .add_enabled(
                                                 editable,
-                                                egui::Button::new("Confirm delete").frame(false),
+                                                egui::Button::new("Delete").frame(false),
                                             )
                                             .clicked()
                                         {
-                                            actions.push(Action::Delete {
-                                                file: file.clone(),
-                                                kind: row.kind,
-                                            });
+                                            actions.push(Action::AskDelete(row.file_name.clone()));
                                         }
                                         if ui
                                             .add_enabled(
                                                 editable,
-                                                egui::Button::new("Cancel").frame(false),
+                                                egui::Button::new("Rename").frame(false),
                                             )
+                                            .on_disabled_hover_text(if status.is_active() {
+                                                "Stop the server before renaming content files."
+                                            } else {
+                                                "Wait for the background job to finish before renaming files."
+                                            })
                                             .clicked()
                                         {
-                                            actions.push(Action::CancelDelete);
+                                            actions.push(Action::AskRename { file: file.clone() });
                                         }
-                                    } else if ui
-                                        .add_enabled(
-                                            editable,
-                                            egui::Button::new("Delete").frame(false),
-                                        )
-                                        .clicked()
-                                    {
-                                        actions.push(Action::AskDelete(row.file_name.clone()));
                                     }
                                 }
                             });
                         });
+                        if row.jar
+                            && browse.pending_rename.as_deref()
+                                == Some(row.file_name.as_str())
+                        {
+                            let file = InstalledFile {
+                                name: row.file_name.clone(),
+                                base_name: row
+                                    .file_name
+                                    .trim_end_matches(".disabled")
+                                    .to_string(),
+                                disabled: row.disabled,
+                                size: row.size,
+                            };
+                            theme::inset().show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    let label = ui.label(
+                                        RichText::new("New file name")
+                                            .size(11.5)
+                                            .color(theme::muted()),
+                                    );
+                                    let mut output = egui::TextEdit::singleline(
+                                        &mut browse.rename_value,
+                                    )
+                                    .hint_text("new-name.jar")
+                                    .desired_width(240.0)
+                                    .show(ui);
+                                    let response = output.response.labelled_by(label.id);
+                                    if browse.rename_focus {
+                                        response.request_focus();
+                                        output.state.cursor.set_char_range(Some(
+                                            egui::text::CCursorRange::two(
+                                                egui::text::CCursor::new(0),
+                                                egui::text::CCursor::new(
+                                                    browse.rename_value.chars().count(),
+                                                ),
+                                            ),
+                                        ));
+                                        output.state.store(ui.ctx(), response.id);
+                                        browse.rename_focus = false;
+                                    }
+                                    if response.changed() {
+                                        browse.rename_error = None;
+                                    }
+                                    let entered = response.has_focus()
+                                        && ui.input(|input| {
+                                            input.key_pressed(egui::Key::Enter)
+                                        });
+                                    if theme::primary_button(ui, "Confirm rename").clicked()
+                                        || entered
+                                    {
+                                        actions.push(Action::Rename {
+                                            file: file.clone(),
+                                            kind: row.kind,
+                                            new_name: browse.rename_value.clone(),
+                                        });
+                                    }
+                                    if theme::ghost_button(ui, "Cancel rename").clicked() {
+                                        actions.push(Action::CancelRename);
+                                    }
+                                });
+                                if let Some(error) = &browse.rename_error {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(error).size(10.5).color(theme::red()),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(if row.disabled {
+                                            "Only this name changes. The file stays disabled (.disabled)."
+                                        } else {
+                                            "Only this name changes. The file stays in this folder."
+                                        })
+                                        .size(10.0)
+                                        .color(theme::muted()),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        }
                     });
                 ui.add_space(2.0);
             }

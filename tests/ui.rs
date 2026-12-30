@@ -7227,6 +7227,150 @@ fn installed_mod_offers_a_direct_update_button_for_an_available_build() {
 }
 
 #[test]
+fn mods_tab_renames_an_installed_file_and_keeps_the_record() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("mods-rename");
+    fs::create_dir_all(dir.join("mods")).unwrap();
+    fs::write(dir.join("mods/lithium.jar"), b"mod bytes").unwrap();
+    let mut cfg = server_config("mods-rename", "Rename Server", &dir);
+    cfg.software = "Fabric".to_string();
+    cfg.version = "1.21.4".to_string();
+    let record_path =
+        crafthost::content_install::metadata_path(&crafthost::model::data_dir(), "mods-rename");
+    crafthost::content_install::save_records(
+        &record_path,
+        &[crafthost::content_install::InstallRecord {
+            project_id: "gvQqBUqZ".to_string(),
+            slug: "lithium".to_string(),
+            title: "Lithium".to_string(),
+            version_id: "old-version".to_string(),
+            version_number: "0.14.0".to_string(),
+            game_version: "1.21.4".to_string(),
+            loader: "fabric".to_string(),
+            kind: crafthost::content_install::InstallContentKind::Mods,
+            file_name: "lithium.jar".to_string(),
+            installed_at_unix: 1,
+            required_dependencies: Vec::new(),
+        }],
+    )
+    .unwrap();
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    app.catalog_base = "http://127.0.0.1:9".to_string();
+    let mut harness = harness(app);
+    harness.get_by_label("Mods & Plugins").click();
+    harness.run_steps(2);
+    harness.get_by_label("Installed").click();
+    harness.run_steps(2);
+    render(&mut harness);
+    assert!(harness.query_by_label("Lithium").is_some());
+    assert_eq!(
+        harness.state().server_ui["mods-rename"]
+            .catalog
+            .browse
+            .installed_rows[0]
+            .file_name,
+        "lithium.jar"
+    );
+    harness.get_by_label("Rename").click();
+    harness.run_steps(2);
+    render(&mut harness);
+    assert!(
+        harness.query_by_label("New file name").is_some()
+            && harness.query_by_label("Confirm rename").is_some()
+            && harness.query_by_label("Cancel rename").is_some(),
+        "Rename must open a name field with a confirmation and a cancel button"
+    );
+    assert_eq!(
+        harness.state().server_ui["mods-rename"]
+            .catalog
+            .browse
+            .rename_value,
+        "lithium.jar"
+    );
+    replace_text(&mut harness, "New file name", "lithium-renamed.jar");
+    harness.get_by_label("Confirm rename").click();
+    harness.run_steps(3);
+    render(&mut harness);
+    assert!(!dir.join("mods/lithium.jar").exists());
+    assert_eq!(
+        fs::read(dir.join("mods/lithium-renamed.jar")).unwrap(),
+        b"mod bytes"
+    );
+    let rows = &harness.state().server_ui["mods-rename"]
+        .catalog
+        .browse
+        .installed_rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].file_name, "lithium-renamed.jar");
+    assert_eq!(rows[0].title, "Lithium");
+    assert!(
+        harness.query_by_label("Lithium").is_some(),
+        "the installed list must show the renamed file row"
+    );
+    assert!(harness.state().server_ui["mods-rename"]
+        .catalog
+        .browse
+        .pending_rename
+        .is_none());
+    let records = crafthost::content_install::load_records(&record_path);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].file_name, "lithium-renamed.jar");
+    assert!(harness
+        .state()
+        .toasts
+        .iter()
+        .any(|toast| toast.text == "Renamed lithium.jar to lithium-renamed.jar."));
+}
+
+#[test]
+fn content_rename_keeps_disabled_suffix_and_refuses_bad_names() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let dir = server_dir("mods-rename-rules");
+    fs::create_dir_all(dir.join("mods")).unwrap();
+    fs::write(dir.join("mods/old.jar.disabled"), b"disabled mod").unwrap();
+    fs::write(dir.join("mods/taken.jar.disabled"), b"taken").unwrap();
+    let mut cfg = server_config("mods-rename-rules", "Rename Rules", &dir);
+    cfg.software = "Fabric".to_string();
+    let mut app = make_app(&egui::Context::default(), vec![cfg]);
+    let file = crafthost::mods::InstalledFile {
+        name: "old.jar.disabled".to_string(),
+        base_name: "old.jar".to_string(),
+        disabled: true,
+        size: 12,
+    };
+    let destination = crafthost::files::InstallDestination::Mods;
+    for bad in [
+        "",
+        "../escape.jar",
+        "folder/name.jar",
+        "name.txt",
+        "name.jar.disabled",
+    ] {
+        assert!(
+            app.rename_content_file("mods-rename-rules", destination, &file, bad)
+                .is_err(),
+            "{bad:?} must be refused"
+        );
+    }
+    let conflict = app
+        .rename_content_file("mods-rename-rules", destination, &file, "taken.jar")
+        .unwrap_err();
+    assert!(conflict.contains("already exists"), "{conflict}");
+    assert!(dir.join("mods/old.jar.disabled").is_file());
+    let renamed = app
+        .rename_content_file("mods-rename-rules", destination, &file, "new.jar")
+        .unwrap();
+    assert_eq!(renamed, "new.jar.disabled");
+    assert!(!dir.join("mods/old.jar.disabled").exists());
+    assert_eq!(
+        fs::read(dir.join("mods/new.jar.disabled")).unwrap(),
+        b"disabled mod"
+    );
+}
+
+#[test]
 fn mrpack_import_preparation_detects_loader_and_prefills_the_new_server_form() {
     let _guard = serial();
     let _scratch = scratch();
@@ -9715,6 +9859,34 @@ fn remote_server_mods_installed_list_toggles_and_deletes_through_node() {
         assert!(files.iter().any(|file| file.name == "lithium.jar.disabled"));
     }
     assert!(transport.count("RenameEntry") >= 1);
+
+    // Rename the disabled mod through the node and keep the .disabled suffix.
+    let disabled = crafthost::mods::InstalledFile {
+        name: "lithium.jar.disabled".to_string(),
+        base_name: "lithium.jar".to_string(),
+        disabled: true,
+        size: 1234,
+    };
+    let renamed = harness
+        .state_mut()
+        .rename_content_file(
+            "remote-mods-list",
+            crafthost::files::InstallDestination::Mods,
+            &disabled,
+            "lithium-new.jar",
+        )
+        .expect("rename through the node");
+    assert_eq!(renamed, "lithium-new.jar.disabled");
+    {
+        let files = transport.mod_files.lock().unwrap();
+        assert!(files
+            .iter()
+            .any(|file| file.name == "lithium-new.jar.disabled"));
+        assert!(files.iter().all(|file| file.name != "lithium.jar.disabled"));
+    }
+    assert!(transport.count("RenameEntry") >= 2);
+    harness.get_by_label("Refresh folder").click();
+    harness.run_steps(4);
 
     // Delete the disabled mod through the same confirmed path the button uses.
     let old = crafthost::mods::InstalledFile {
@@ -18560,6 +18732,303 @@ fn live_desktop_mrpack_import_creates_fabric_server_through_ui() {
 }
 
 #[test]
+#[ignore = "creates a live Fabric server with auto Java, installs a real Modrinth mod, renames it, deletes it and starts the server; headless live UI test"]
+fn live_desktop_full_user_journey_through_ui() {
+    let _guard = serial();
+    let _scratch = scratch();
+    let name = "Live Full Journey";
+    let target = ui_root().join("servers/live-full-journey");
+    let _ = fs::remove_dir_all(&target);
+    let cache = java_runtime::shared_runtime_root(21);
+    let _ = fs::remove_dir_all(&cache);
+
+    let ctx = egui::Context::default();
+    let mut app = make_app(&ctx, Vec::new());
+    app.java_auto_download = true;
+    app.java_list.clear();
+    let mut harness = harness(app);
+
+    // 1. Create a Fabric 1.21.4 server through the real dialog.
+    open_new_server_for_loader(&mut harness, name, &target);
+    choose_server_software(&mut harness, "Fabric");
+    wait_until(&mut harness, Duration::from_secs(180), |h| {
+        h.state().new.server_type == ServerFlavor::Fabric
+            && h.state().new.version == "1.21.4"
+            && !h.state().loader_catalog.versions.is_empty()
+            && !h.state().new.loader_version.is_empty()
+    });
+    assert!(
+        harness.state().java_list.is_empty(),
+        "the live journey starts without a detected Java runtime"
+    );
+    harness.state_mut().new.start_after_create = false;
+    harness.state_mut().new.ram = 1024;
+    harness.run_steps(1);
+    harness.get_by_label("Create server").click();
+    wait_for_jobs(&mut harness, 300_000);
+    let toasts: Vec<&str> = harness
+        .state()
+        .toasts
+        .iter()
+        .map(|toast| toast.text.as_str())
+        .collect();
+    assert!(
+        !harness.state().toasts.iter().any(|toast| toast.error),
+        "creation must finish without an error toast: {toasts:?}"
+    );
+    let server = harness
+        .state()
+        .cfg
+        .servers
+        .iter()
+        .find(|server| server.name == name)
+        .cloned()
+        .unwrap_or_else(|| panic!("the server must be saved: {toasts:?}"));
+    let id = server.id.clone();
+    assert_eq!(server.software, "Fabric", "{toasts:?}");
+    assert_eq!(server.version, "1.21.4", "{toasts:?}");
+    assert!(target.join(&server.jar).is_file(), "{toasts:?}");
+
+    // 2. Find a real Lithium build for this server and install it from the UI.
+    harness.get_by_label("Mods & Plugins").click();
+    harness.run_steps(2);
+    replace_text(&mut harness, "Search Modrinth", "Lithium");
+    let search_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        harness.step();
+        let ready = harness.state().server_ui.get(&id).is_some_and(|state| {
+            let browse = &state.catalog.browse;
+            browse.query == "Lithium"
+                && browse.searched
+                && !browse.page.running()
+                && browse.results.iter().any(|hit| hit.slug == "lithium")
+        });
+        if ready {
+            break;
+        }
+        if Instant::now() >= search_deadline {
+            let browse = &harness.state().server_ui[&id].catalog.browse;
+            panic!(
+                "Lithium result did not appear: query={:?} searched={} running={} fallback={} error={:?} hits={:?} toasts={:?}",
+                browse.query,
+                browse.searched,
+                browse.page.running(),
+                browse.fallback,
+                browse.error,
+                browse.results.iter().map(|hit| hit.title.clone()).collect::<Vec<_>>(),
+                harness.state().toasts.iter().map(|toast| toast.text.clone()).collect::<Vec<_>>()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    harness.run_steps(2);
+    render(&mut harness);
+    assert!(
+        harness.query_by_label("Lithium").is_some(),
+        "the Lithium result must be visible"
+    );
+    click_label_with(&mut harness, "Lithium", egui::PointerButton::Primary);
+    eprintln!(
+        "LIVE_JOURNEY detail after click: {}",
+        harness.state().server_ui[&id]
+            .catalog
+            .browse
+            .detail
+            .is_some()
+    );
+    let detail_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        harness.step();
+        let ready = harness
+            .state()
+            .server_ui
+            .get(&id)
+            .and_then(|state| state.catalog.browse.detail.as_ref())
+            .is_some_and(|detail| detail.loaded && detail.error.is_none());
+        if ready {
+            break;
+        }
+        if Instant::now() >= detail_deadline {
+            let browse = &harness.state().server_ui[&id].catalog.browse;
+            panic!(
+                "Lithium detail did not load: detail={:?} toasts={:?}",
+                browse.detail.as_ref().map(|detail| (
+                    detail.project.title.clone(),
+                    detail.loaded,
+                    detail.error.clone(),
+                    detail.versions.running(),
+                    detail.versions_data.len()
+                )),
+                harness
+                    .state()
+                    .toasts
+                    .iter()
+                    .map(|toast| toast.text.clone())
+                    .collect::<Vec<_>>()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    harness.run_steps(2);
+    let (filename, label) = {
+        let browse = &harness.state().server_ui[&id].catalog.browse;
+        let detail = browse.detail.as_ref().expect("detail");
+        let loader = browse.loader.as_deref().unwrap_or("fabric");
+        let nearest = crafthost::content_source::nearest_versions_for(
+            crafthost::content_source::ContentKind::Mods,
+            &detail.versions_data,
+            loader,
+            "1.21.4",
+        );
+        let choice = nearest
+            .chosen
+            .expect("Lithium must have a Fabric build for 1.21.4");
+        (
+            choice.file.filename.clone(),
+            format!("Install {}", choice.file.filename),
+        )
+    };
+    wait_until(&mut harness, Duration::from_secs(60), |h| {
+        h.query_by_label(&label).is_some()
+    });
+    harness.get_by_label(&label).click();
+    wait_for_jobs(&mut harness, 180_000);
+    let toasts: Vec<&str> = harness
+        .state()
+        .toasts
+        .iter()
+        .map(|toast| toast.text.as_str())
+        .collect();
+    assert!(
+        !harness.state().toasts.iter().any(|toast| toast.error),
+        "mod install must finish without an error toast: {toasts:?}"
+    );
+    assert!(
+        target.join("mods").join(&filename).is_file(),
+        "the installed mod file must exist: {filename} ({toasts:?})"
+    );
+
+    // 3. Rename the installed mod from the Mods list and check list + file.
+    harness.get_by_label("Installed").click();
+    harness.run_steps(2);
+    wait_until(&mut harness, Duration::from_secs(20), |h| {
+        h.state().server_ui.get(&id).is_some_and(|state| {
+            state
+                .catalog
+                .browse
+                .installed_rows
+                .iter()
+                .any(|row| row.file_name == filename)
+        })
+    });
+    render(&mut harness);
+    assert!(harness.query_by_label("Lithium").is_some());
+    harness.get_by_label("Rename").click();
+    harness.run_steps(2);
+    render(&mut harness);
+    assert!(harness.query_by_label("New file name").is_some());
+    replace_text(&mut harness, "New file name", "lithium-renamed.jar");
+    harness.get_by_label("Confirm rename").click();
+    harness.run_steps(3);
+    render(&mut harness);
+    assert!(!target.join("mods").join(&filename).exists());
+    assert!(target.join("mods/lithium-renamed.jar").is_file());
+    let rows = &harness.state().server_ui[&id].catalog.browse.installed_rows;
+    assert!(
+        rows.iter()
+            .any(|row| row.file_name == "lithium-renamed.jar" && row.title == "Lithium"),
+        "the installed list must show the renamed file"
+    );
+    assert!(harness.query_by_label("Lithium").is_some());
+
+    // 4. Delete the renamed mod with confirmation.
+    harness.get_by_label("Delete").click();
+    harness.run_steps(2);
+    render(&mut harness);
+    assert!(
+        harness.query_by_label("Confirm delete").is_some(),
+        "Delete must ask for confirmation"
+    );
+    harness.get_by_label("Confirm delete").click();
+    wait_for_jobs(&mut harness, 60_000);
+    assert!(!target.join("mods/lithium-renamed.jar").exists());
+    assert!(harness.state().server_ui[&id]
+        .catalog
+        .browse
+        .installed_rows
+        .iter()
+        .all(|row| row.file_name != "lithium-renamed.jar"));
+
+    // 5. Start the server: auto Java downloads Java 21, then read the log.
+    // Use a free port so a real server already listening on 25565 cannot block it.
+    let mut props = Properties::load(&target);
+    props.set("server-ip", "127.0.0.1");
+    props.set("server-port", support::closed_port().to_string());
+    props.save(&target).unwrap();
+    harness.state_mut().start_server(&id);
+    let start_deadline = Instant::now() + Duration::from_secs(420);
+    loop {
+        harness.step();
+        if harness.state().status_of(&id) == Status::Running {
+            break;
+        }
+        if Instant::now() >= start_deadline {
+            panic!(
+                "the server did not reach Running: status={:?} toasts={:?} log={}\nfiles={:?}",
+                harness.state().status_of(&id),
+                harness
+                    .state()
+                    .toasts
+                    .iter()
+                    .map(|toast| toast.text.clone())
+                    .collect::<Vec<_>>(),
+                console_text(&harness, &id),
+                fs::read_dir(&target)
+                    .map(|entries| entries
+                        .flatten()
+                        .map(|entry| entry.file_name())
+                        .collect::<Vec<_>>())
+                    .unwrap_or_default()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let log = console_text(&harness, &id);
+    assert!(
+        log.contains("Done ("),
+        "the server must finish loading:\n{log}"
+    );
+    let java_exe = cache
+        .join("bin")
+        .join(if cfg!(windows) { "java.exe" } else { "java" });
+    assert!(
+        java_exe.is_file(),
+        "the first start must download Java 21 into the scratch shared cache at {}",
+        cache.display()
+    );
+    let runtime_java = java_runtime::runtime_root(&target)
+        .join("bin")
+        .join(if cfg!(windows) { "java.exe" } else { "java" });
+    assert!(
+        runtime_java.is_file(),
+        "the server must launch with its own Java 21 copy in the server folder"
+    );
+    assert!(
+        !harness.state().toasts.iter().any(|toast| toast.error),
+        "the full journey must finish without an error toast"
+    );
+    harness.state_mut().stop_server(&id);
+    wait_until(&mut harness, Duration::from_secs(180), |h| {
+        h.state().status_of(&id) == Status::Stopped
+    });
+    let saved = crafthost::model::AppConfig::load();
+    assert!(
+        saved.servers.iter().any(|saved| saved.id == server.id),
+        "the created server must be in the scratch config.json"
+    );
+}
+
+#[test]
 #[ignore = "builds Spigot/CraftBukkit with BuildTools and downloads the Paper forks; headless live UI test"]
 fn live_desktop_remaining_loaders_create_and_start() {
     let _guard = serial();
@@ -27306,7 +27775,7 @@ impl crafthost::node::NodeTransport for Step5Transport {
                 if let Some(entry) = files.iter_mut().find(|entry| entry.relative == *relative) {
                     entry.name = new_name.clone();
                     entry.relative = relative.with_file_name(new_name);
-                    NodeReply::Unit
+                    NodeReply::Path(entry.relative.clone())
                 } else {
                     return Ok(WireResponse::error("that file is no longer in the folder"));
                 }

@@ -376,9 +376,18 @@ pub struct BrowseUi {
     pub update_check_key: Option<String>,
     /// File name whose delete confirmation is open in the Installed view.
     pub pending_delete: Option<String>,
+    /// File name whose rename field is open in the Installed view.
+    pub pending_rename: Option<String>,
+    /// Text in the open rename field. It holds the base name without `.disabled`.
+    pub rename_value: String,
+    /// Error from the last rename attempt; the field stays open until fixed.
+    pub rename_error: Option<String>,
+    /// Give the rename field focus once when it opens.
+    pub rename_focus: bool,
 }
 
 /// One row of the Mods-tab Installed view.
+#[derive(Clone)]
 pub struct InstalledRow {
     pub title: String,
     pub file_name: String,
@@ -462,6 +471,10 @@ impl Default for BrowseUi {
             update_check: Async::new(),
             update_check_key: None,
             pending_delete: None,
+            pending_rename: None,
+            rename_value: String::new(),
+            rename_error: None,
+            rename_focus: false,
         }
     }
 }
@@ -512,6 +525,10 @@ impl BrowseUi {
         self.update_check_key = None;
         self.update_check = Async::new();
         self.pending_delete = None;
+        self.pending_rename = None;
+        self.rename_value.clear();
+        self.rename_error = None;
+        self.rename_focus = false;
     }
 
     /// Drops the cached Installed-view rows after the content folders or the
@@ -9050,6 +9067,98 @@ impl App {
             format!("Deleted {} ({})", file.display_name(), destination.folder()),
         );
         Ok(())
+    }
+
+    /// Renames one installed mod or plugin inside its own `mods/` or
+    /// `plugins/` folder. A disabled file keeps its `.disabled` suffix and the
+    /// saved install record follows the new base name. View-only access is
+    /// refused before anything on disk changes.
+    pub fn rename_content_file(
+        &mut self,
+        id: &str,
+        destination: crate::files::InstallDestination,
+        file: &crate::mods::InstalledFile,
+        new_name: &str,
+    ) -> Result<String, String> {
+        if !self.can_control_server(id) {
+            return Err("You have view-only access to this server.".to_string());
+        }
+        let cfg = self
+            .cfg
+            .find(id)
+            .cloned()
+            .ok_or_else(|| "That server is no longer in the list.".to_string())?;
+        if self.live_status_of(id).is_active() {
+            return Err("Stop the server before changing content files.".to_string());
+        }
+        if self.job_in_flight(id) {
+            return Err("Wait for the background job to finish before changing files.".to_string());
+        }
+        let clean = new_name.trim();
+        if clean.is_empty() {
+            return Err("Enter a new name.".to_string());
+        }
+        if std::path::Path::new(clean).components().count() != 1
+            || clean.contains('/')
+            || clean.contains('\\')
+        {
+            return Err("Enter only a file name, without a folder.".to_string());
+        }
+        let lower = clean.to_ascii_lowercase();
+        if lower.ends_with(".disabled") {
+            return Err(
+                "Enter the file name without .disabled. Crafthost keeps the disabled state."
+                    .to_string(),
+            );
+        }
+        if !lower.ends_with(".jar") {
+            return Err("A mod or plugin file name must end with .jar.".to_string());
+        }
+        let target_name = if file.disabled {
+            format!("{}{}", clean, crate::mods::DISABLED_SUFFIX)
+        } else {
+            clean.to_string()
+        };
+        if target_name == file.name {
+            return Err("The name did not change.".to_string());
+        }
+        let relative = std::path::Path::new(destination.folder()).join(&file.name);
+        if self.server_is_remote(id) {
+            let node = self.node_for_server(id)?;
+            node.rename_entry(&cfg.dir, &relative, &target_name)?;
+        } else {
+            crate::files::rename_entry(&cfg.dir, &relative, &target_name)?;
+        }
+        let path = content_install::metadata_path(&crate::model::data_dir(), id);
+        let mut records = content_install::load_records(&path);
+        let kind = match destination {
+            crate::files::InstallDestination::Mods => InstallContentKind::Mods,
+            crate::files::InstallDestination::Plugins => InstallContentKind::Plugins,
+        };
+        let mut changed = false;
+        for record in &mut records {
+            if record.kind == kind
+                && (record.file_name.eq_ignore_ascii_case(&file.name)
+                    || record.file_name.eq_ignore_ascii_case(&file.base_name))
+            {
+                record.file_name = clean.to_string();
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = content_install::save_records(&path, &records);
+        }
+        self.log_audit(
+            audit::action::FILE_RENAME,
+            &cfg.name,
+            format!(
+                "Renamed {} to {} ({})",
+                file.name,
+                target_name,
+                destination.folder()
+            ),
+        );
+        Ok(target_name)
     }
 
     pub fn set_content_enabled(
